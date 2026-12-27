@@ -275,8 +275,9 @@ impl ConversationStore {
         let mut summaries = if can_fast_path {
             index_summaries
         } else {
-            let scanned = scan_conversation_records(&root, &notices)?;
-            let index_matches_records = summaries_match(&index_summaries, &scanned);
+            let (scanned, restored_any) = scan_conversation_records_with_status(&root, &notices)?;
+            let index_matches_records =
+                !restored_any && summaries_match(&index_summaries, &scanned);
             let resolved = if index_matches_records {
                 index_summaries
             } else {
@@ -334,10 +335,11 @@ impl ConversationStore {
                 const MAX_RETRIES: usize = 2;
                 for _ in 0..=MAX_RETRIES {
                     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-                    let Ok(outcome) = scan_conversation_records_raw(&store.root) else {
+                    let Ok(mut outcome) = scan_conversation_records_raw(&store.root) else {
                         return;
                     };
                     if outcome.corrupt.is_empty()
+                        && outcome.recoverable.is_empty()
                         && outcome.oversized.is_empty()
                         && summaries_match(&store.summaries.read(), &outcome.summaries)
                     {
@@ -348,8 +350,17 @@ impl ConversationStore {
                         continue;
                     }
                     record_oversized_notices(&outcome.oversized, &store.notices);
+                    let restored_any = restore_recoverable_records(
+                        &outcome.recoverable,
+                        &mut outcome.summaries,
+                        &store.notices,
+                    );
+                    if restored_any {
+                        store.write_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
                     quarantine_corrupt_records(&outcome.corrupt, &store.notices);
-                    if summaries_match(&store.summaries.read(), &outcome.summaries) {
+                    if !restored_any && summaries_match(&store.summaries.read(), &outcome.summaries)
+                    {
                         return;
                     }
                     if atomic_write_json(
@@ -428,14 +439,26 @@ impl ConversationStore {
                         );
                     } else {
                         self.write_epoch.fetch_add(1, Ordering::AcqRel);
+                        // IMPORTANT: Never acquire `self.write_gate` here.
+                        // When `acquire_write_gate == true`, `_gate` above already
+                        // holds `self.write_gate`; when `acquire_write_gate == false`,
+                        // the caller (e.g. `import_codex`) holds `self.write_gate`
+                        // across this call. Re-acquiring it would deadlock.
+                        self.upsert_summary(file.conversation.summary.clone());
+                        if let Err(index_error) = self.write_index() {
+                            log::warn!(
+                                "Restored conversation {id} from {} but failed to sync index.json: {index_error}",
+                                backup.display()
+                            );
+                        }
+                        push_recovery_notice(
+                            &self.notices,
+                            "conversation record",
+                            "restored-backup",
+                            &path,
+                            format!("Restored conversation {id} from a validated backup"),
+                        );
                     }
-                    push_recovery_notice(
-                        &self.notices,
-                        "conversation record",
-                        "restored-backup",
-                        &path,
-                        format!("Restored conversation {id} from a validated backup"),
-                    );
                     return Ok(file.conversation);
                 }
                 Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
@@ -717,6 +740,7 @@ impl ConversationStore {
                 if existing.source == ConversationSource::Codex
                     && existing.source_size == size
                     && existing.source_modified_at == modified_at
+                    && existing.archived == source.archived
                     && self.record_path(&existing.id).is_file()
                 {
                     result.skipped += 1;
@@ -786,7 +810,10 @@ impl ConversationStore {
                         record.summary.updated_at =
                             record.summary.updated_at.max(existing.updated_at);
                     }
-                    self.write_record(&record)?;
+                    if let Err(error) = self.write_record(&record) {
+                        record_import_failure(&mut result, &source.path, &error.to_string());
+                        continue;
+                    }
                     result.messages = result.messages.saturating_add(record.messages.len());
                     if existed {
                         result.updated += 1;
@@ -810,13 +837,36 @@ impl ConversationStore {
     }
 
     fn write_record(&self, record: &ConversationRecord) -> AppResult<()> {
-        atomic_write_json(
-            &self.record_path(&record.summary.id),
-            &ConversationFileRef {
-                version: DATA_SCHEMA_VERSION,
-                conversation: record,
-            },
-        )
+        let mut data = serde_json::to_vec_pretty(&ConversationFileRef {
+            version: DATA_SCHEMA_VERSION,
+            conversation: record,
+        })?;
+        data.push(b'\n');
+        if data.len() > MAX_CONVERSATION_RECORD_BYTES {
+            return Err(AppError::new(
+                crate::error::codes::REQUEST_TOO_LARGE,
+                format!(
+                    "Conversation record exceeds maximum size of {MAX_CONVERSATION_RECORD_BYTES} bytes"
+                ),
+            )
+            .with_details(serde_json::json!({
+                "kind": "conversation-record",
+                "id": record.summary.id,
+                "actualBytes": data.len(),
+                "limitBytes": MAX_CONVERSATION_RECORD_BYTES,
+            })));
+        }
+        let path = self.record_path(&record.summary.id);
+        if let Ok(existing) = fs::read(&path) {
+            if existing == data {
+                return Ok(());
+            }
+            if decode_versioned_json::<serde::de::IgnoredAny>(&existing, "conversation").is_ok() {
+                let backup = path.with_file_name(format!("{}.json.bak", record.summary.id));
+                crate::files::atomic::write_atomic(&backup, &existing)?;
+            }
+        }
+        crate::files::atomic::write_atomic(&path, &data)
     }
 
     fn record_path(&self, id: &str) -> PathBuf {

@@ -103,6 +103,14 @@ pub(super) struct CorruptConversationRecord {
     pub(super) reason: String,
 }
 
+pub(super) struct RecoverableConversationRecord {
+    pub(super) id: String,
+    pub(super) path: PathBuf,
+    pub(super) backup_bytes: Vec<u8>,
+    pub(super) summary: Arc<ConversationSummary>,
+    pub(super) reason: String,
+}
+
 pub(super) struct OversizedConversationRecord {
     pub(super) path: PathBuf,
     pub(super) read_bytes: usize,
@@ -110,12 +118,34 @@ pub(super) struct OversizedConversationRecord {
 
 pub(super) struct ScanOutcome {
     pub(super) summaries: Vec<Arc<ConversationSummary>>,
+    pub(super) recoverable: Vec<RecoverableConversationRecord>,
     pub(super) corrupt: Vec<CorruptConversationRecord>,
     pub(super) oversized: Vec<OversizedConversationRecord>,
 }
 
+fn try_load_valid_backup(
+    primary_path: &Path,
+    id: &str,
+) -> AppResult<Option<(Vec<u8>, Arc<ConversationSummary>)>> {
+    let backup_path = primary_path.with_file_name(format!("{id}.json.bak"));
+    let backup_bytes = match read_if_present(&backup_path) {
+        Ok(CappedReadIfPresent::Present(data)) => data,
+        Ok(CappedReadIfPresent::Missing | CappedReadIfPresent::TooLarge { .. }) | Err(_) => {
+            return Ok(None);
+        }
+    };
+    match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
+        Ok(file) if file.conversation.summary.id == id => {
+            Ok(Some((backup_bytes, Arc::new(file.conversation.summary))))
+        }
+        Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => Err(error),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
 pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcome> {
     let mut summaries = Vec::new();
+    let mut recoverable = Vec::new();
     let mut corrupt = Vec::new();
     let mut oversized = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -148,26 +178,37 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
                 continue;
             }
         };
-        match decode_versioned_json::<ConversationFile>(&data, "conversation") {
+        let corrupt_reason = match decode_versioned_json::<ConversationFile>(&data, "conversation")
+        {
             Ok(file) if file.conversation.summary.id == id => {
-                summaries.push(Arc::new(file.conversation.summary))
+                summaries.push(Arc::new(file.conversation.summary));
+                continue;
             }
-            Ok(_) => corrupt.push(CorruptConversationRecord {
-                path,
-                reason: "Conversation id does not match its file name".to_owned(),
-            }),
+            Ok(_) => "Conversation id does not match its file name".to_owned(),
             Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
                 return Err(error)
             }
-            Err(error) => corrupt.push(CorruptConversationRecord {
+            Err(error) => error.to_string(),
+        };
+        if let Some((backup_bytes, summary)) = try_load_valid_backup(&path, id)? {
+            recoverable.push(RecoverableConversationRecord {
+                id: id.to_owned(),
                 path,
-                reason: error.to_string(),
-            }),
+                backup_bytes,
+                summary,
+                reason: corrupt_reason,
+            });
+        } else {
+            corrupt.push(CorruptConversationRecord {
+                path,
+                reason: corrupt_reason,
+            });
         }
     }
     sort_summaries(&mut summaries);
     Ok(ScanOutcome {
         summaries,
+        recoverable,
         corrupt,
         oversized,
     })
@@ -189,6 +230,59 @@ pub(super) fn record_oversized_notices(
             ),
         );
     }
+}
+
+pub(super) fn restore_recoverable_records(
+    recoverable: &[RecoverableConversationRecord],
+    summaries: &mut Vec<Arc<ConversationSummary>>,
+    notices: &RecoveryNotices,
+) -> bool {
+    let mut restored_any = false;
+    for record in recoverable {
+        match crate::state::quarantine(&record.path) {
+            Ok(quarantined) => {
+                match crate::files::atomic::write_atomic(&record.path, &record.backup_bytes) {
+                    Ok(()) => {
+                        upsert_summary_into(summaries, Arc::clone(&record.summary));
+                        push_recovery_notice(
+                            notices,
+                            "conversation record",
+                            "restored-backup",
+                            &record.path,
+                            format!(
+                                "Restored conversation {} from a validated backup (isolated damaged primary at {})",
+                                record.id,
+                                quarantined.display()
+                            ),
+                        );
+                        restored_any = true;
+                    }
+                    Err(restore_error) => push_recovery_notice(
+                        notices,
+                        "conversation record",
+                        "quarantined",
+                        &quarantined,
+                        format!(
+                            "Isolated damaged conversation record ({}); backup restore failed: {restore_error}",
+                            record.reason
+                        ),
+                    ),
+                }
+            }
+            Err(error) if error.code == crate::error::codes::NOT_FOUND => {}
+            Err(error) => push_recovery_notice(
+                notices,
+                "conversation record",
+                "record-corrupt",
+                &record.path,
+                format!(
+                    "Skipped a damaged conversation record ({}): {error}",
+                    record.reason
+                ),
+            ),
+        }
+    }
+    restored_any
 }
 
 pub(super) fn quarantine_corrupt_records(
@@ -219,14 +313,25 @@ pub(super) fn quarantine_corrupt_records(
     }
 }
 
+pub(super) fn scan_conversation_records_with_status(
+    root: &Path,
+    notices: &RecoveryNotices,
+) -> AppResult<(Vec<Arc<ConversationSummary>>, bool)> {
+    let mut outcome = scan_conversation_records_raw(root)?;
+    record_oversized_notices(&outcome.oversized, notices);
+    let restored_any =
+        restore_recoverable_records(&outcome.recoverable, &mut outcome.summaries, notices);
+    quarantine_corrupt_records(&outcome.corrupt, notices);
+    Ok((outcome.summaries, restored_any))
+}
+
+#[cfg(test)]
 pub(super) fn scan_conversation_records(
     root: &Path,
     notices: &RecoveryNotices,
 ) -> AppResult<Vec<Arc<ConversationSummary>>> {
-    let outcome = scan_conversation_records_raw(root)?;
-    record_oversized_notices(&outcome.oversized, notices);
-    quarantine_corrupt_records(&outcome.corrupt, notices);
-    Ok(outcome.summaries)
+    let (summaries, _) = scan_conversation_records_with_status(root, notices)?;
+    Ok(summaries)
 }
 
 pub(super) fn summaries_match(
@@ -241,11 +346,22 @@ pub(super) fn summaries_match(
         .map(|summary| {
             (
                 summary.id.as_str(),
-                (summary.updated_at, summary.message_count),
+                (
+                    summary.updated_at,
+                    summary.message_count,
+                    summary.title.as_str(),
+                    summary.archived,
+                ),
             )
         })
         .collect::<HashMap<_, _>>();
     right.iter().all(|summary| {
-        left.get(summary.id.as_str()) == Some(&(summary.updated_at, summary.message_count))
+        left.get(summary.id.as_str())
+            == Some(&(
+                summary.updated_at,
+                summary.message_count,
+                summary.title.as_str(),
+                summary.archived,
+            ))
     })
 }

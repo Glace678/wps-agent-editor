@@ -1060,3 +1060,538 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
         .unwrap();
     assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
 }
+
+#[test]
+fn startup_slow_path_restores_corrupt_primary_from_valid_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-startup-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    drop(store);
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-startup-primary").unwrap();
+    // Removing index.json forces the startup slow path.
+    fs::remove_file(root.join("index.json")).unwrap();
+
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    let summaries = reopened.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, id);
+    assert_eq!(summaries[0].title, "First Version");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+
+    let quarantined: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(
+        fs::read(&quarantined[0]).unwrap(),
+        b"{corrupt-startup-primary"
+    );
+
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations.len(), 1);
+    assert_eq!(index.conversations[0].title, "First Version");
+
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "restored-backup"
+    }));
+}
+
+#[test]
+fn background_reconcile_restores_corrupt_primary_from_valid_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-reconcile-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    drop(store);
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    // Keep index.json intact so startup takes the fast path and triggers background reconcile.
+    fs::write(&record_path, b"{corrupt-reconcile-primary").unwrap();
+
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if reopened
+            .list()
+            .first()
+            .is_some_and(|summary| summary.title == "First Version")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let summaries = reopened.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].title, "First Version");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations.len(), 1);
+    assert_eq!(index.conversations[0].title, "First Version");
+
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "restored-backup"
+    }));
+}
+
+#[test]
+fn runtime_get_backup_restore_syncs_index_and_only_notifies_on_write_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-runtime-sync";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    fs::write(&record_path, b"{corrupt-runtime").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary.title, "First Version");
+    assert_eq!(store.list()[0].title, "First Version");
+
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations[0].title, "First Version");
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "restored-backup"
+    }));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ro_root = temp.path().join("conversations-ro");
+        let ro_notices = new_recovery_notices();
+        let ro_store =
+            ConversationStore::new_with_recovery(ro_root.clone(), temp.path(), ro_notices.clone())
+                .unwrap();
+        let ro_id = "conv-runtime-ro";
+        ro_store
+            .save(ConversationSaveRequest {
+                id: ro_id.into(),
+                title: Some("V1".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "v1".into(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+        ro_store
+            .save(ConversationSaveRequest {
+                id: ro_id.into(),
+                title: Some("V2".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "v2".into(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+
+        let ro_record_path = ro_root.join(format!("{ro_id}.json"));
+        fs::write(&ro_record_path, b"{corrupt-ro").unwrap();
+        fs::set_permissions(&ro_record_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let ro_recovered = ro_store.get(ro_id).unwrap();
+        fs::set_permissions(&ro_record_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(ro_recovered.summary.title, "V1");
+        assert!(
+            !ro_notices
+                .lock()
+                .iter()
+                .any(|notice| notice.action == "restored-backup"),
+            "restored-backup notice must not be emitted when write_atomic fails"
+        );
+    }
+}
+
+#[test]
+fn import_codex_backup_restore_does_not_deadlock_and_syncs_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let sessions = home.join(".codex/sessions/2026/08/30");
+    fs::create_dir_all(&sessions).unwrap();
+    let id = "01a0508c-c581-73f1-80e2-158bf3a08701";
+    let rollout = sessions.join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Initial codex turn\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let root = temp.path().join("data");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::with_codex_home(root.clone(), home.join(".codex"), notices.clone())
+            .unwrap();
+    assert_eq!(store.import_codex().unwrap().imported, 1);
+
+    // Trigger a local save so `{id}.json.bak` holds the v1 codex record and primary holds v2.
+    let mut local_messages = store.get(id).unwrap().messages;
+    local_messages.push(ConversationMessage {
+        role: ChatRole::User,
+        content: "Local continuation".into(),
+        attachments: None,
+        timestamp: None,
+    });
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Local V2 Title".into()),
+            messages: local_messages,
+        })
+        .unwrap();
+
+    // Corrupt primary while keeping valid `.bak` (v1), and update rollout so `import_codex`
+    // enters `get_with_limit_inner(..., false)` while holding `write_gate`.
+    let record_path = root.join(format!("{id}.json"));
+    fs::write(&record_path, b"{corrupt-during-import").unwrap();
+
+    // Make the updated rollout exceed 32 MiB so `write_record` rejects the new payload,
+    // verifying both no-deadlock during `.bak` restore AND that summaries + index.json
+    // reflect the restored `.bak` record.
+    let mut big_rollout =
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n");
+    let pad = "x".repeat(MAX_MESSAGE_CONTENT_BYTES - 16);
+    for index in 0..34 {
+        big_rollout.push_str(&format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"m{index:02}-{pad}\"}}}}\n"
+        ));
+    }
+    fs::write(&rollout, big_rollout).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let import_store = store.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(import_store.import_codex());
+    });
+    let import_result = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("import_codex must not deadlock when restoring .bak under write_gate")
+        .unwrap();
+    assert_eq!(import_result.failed, 1);
+
+    // Primary was restored from `.bak`, and both summaries & index.json were synced to `.bak`.
+    assert_eq!(store.list()[0].message_count, 1);
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations[0].message_count, 1);
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "restored-backup"
+    }));
+}
+
+#[test]
+fn save_and_import_codex_reject_records_exceeding_32mib_without_corrupting_existing() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let sessions = home.join(".codex/sessions/2026/08/30");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::with_codex_home(
+        root.clone(),
+        home.join(".codex"),
+        new_recovery_notices(),
+    )
+    .unwrap();
+
+    let id = "conv-size-cap";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    let index_path = root.join("index.json");
+    let primary_before = fs::read(&record_path).unwrap();
+    let backup_before = fs::read(&backup_path).unwrap();
+    let index_before = fs::read(&index_path).unwrap();
+
+    let oversized_messages: Vec<ConversationMessage> = (0..34)
+        .map(|_| ConversationMessage {
+            role: ChatRole::User,
+            content: "a".repeat(MAX_MESSAGE_CONTENT_BYTES),
+            attachments: None,
+            timestamp: None,
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Oversized".into()),
+            messages: oversized_messages,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(fs::read(&record_path).unwrap(), primary_before);
+    assert_eq!(fs::read(&backup_path).unwrap(), backup_before);
+    assert_eq!(fs::read(&index_path).unwrap(), index_before);
+    assert_eq!(store.get(id).unwrap().summary.title, "V2");
+
+    // Verify `import_codex` also rejects >32 MiB serialized records before writing to disk.
+    let codex_id = "01a0508c-c581-73f1-80e2-158bf3a08702";
+    let rollout = sessions.join(format!("rollout-2026-08-30T01-00-00-{codex_id}.jsonl"));
+    let mut big_rollout =
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{codex_id}\"}}}}\n");
+    let pad = "b".repeat(MAX_MESSAGE_CONTENT_BYTES - 16);
+    for index in 0..34 {
+        big_rollout.push_str(&format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"b{index:02}-{pad}\"}}}}\n"
+        ));
+    }
+    fs::write(&rollout, big_rollout).unwrap();
+
+    let import_result = store.import_codex().unwrap();
+    assert_eq!(import_result.failed, 1);
+    assert_eq!(import_result.imported, 0);
+    assert!(!root.join(format!("{codex_id}.json")).exists());
+    assert!(store.list().iter().all(|summary| summary.id != codex_id));
+}
+
+#[test]
+fn import_codex_syncs_archived_state_and_flushes_index_on_partial_write_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let sessions = home.join(".codex/sessions/2026/08/30");
+    let archived_sessions = home.join(".codex/archived_sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&archived_sessions).unwrap();
+
+    let id_a = "01a0508c-c581-73f1-80e2-158bf3a08711";
+    let rollout_a = sessions.join(format!("rollout-2026-08-30T01-00-01-{id_a}.jsonl"));
+    fs::write(
+        &rollout_a,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_a}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Hello A\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let root = temp.path().join("data");
+    let store = ConversationStore::with_codex_home(
+        root.clone(),
+        home.join(".codex"),
+        new_recovery_notices(),
+    )
+    .unwrap();
+
+    let first = store.import_codex().unwrap();
+    assert_eq!(first.imported, 1);
+    assert!(!store.list()[0].archived);
+
+    // Move rollout_a to archived_sessions preserving file size and mtime.
+    let archived_a = archived_sessions.join(format!("rollout-2026-08-30T01-00-01-{id_a}.jsonl"));
+    fs::rename(&rollout_a, &archived_a).unwrap();
+
+    let second = store.import_codex().unwrap();
+    assert_eq!(second.updated, 1);
+    assert_eq!(second.skipped, 0);
+    assert!(store.list()[0].archived);
+    let index_after_archive: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert!(index_after_archive.conversations[0].archived);
+
+    // Batch import with a failing middle record (>32 MiB) must still import the
+    // preceding and following valid records and flush all of them to `index.json`.
+    let id_b = "01a0508c-c581-73f1-80e2-158bf3a08712";
+    let id_c = "01a0508c-c581-73f1-80e2-158bf3a08713";
+    let id_d = "01a0508c-c581-73f1-80e2-158bf3a08714";
+
+    fs::write(
+        sessions.join(format!("rollout-2026-08-30T01-00-02-{id_b}.jsonl")),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_b}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Hello B\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut big_c = format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_c}\"}}}}\n");
+    let pad = "c".repeat(MAX_MESSAGE_CONTENT_BYTES - 16);
+    for index in 0..34 {
+        big_c.push_str(&format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"c{index:02}-{pad}\"}}}}\n"
+        ));
+    }
+    fs::write(
+        sessions.join(format!("rollout-2026-08-30T01-00-03-{id_c}.jsonl")),
+        big_c,
+    )
+    .unwrap();
+
+    fs::write(
+        sessions.join(format!("rollout-2026-08-30T01-00-04-{id_d}.jsonl")),
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id_d}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Hello D\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let batch = store.import_codex().unwrap();
+    assert_eq!(batch.imported, 2);
+    assert_eq!(batch.failed, 1);
+
+    let index_after_batch: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    let indexed_ids: std::collections::HashSet<&str> = index_after_batch
+        .conversations
+        .iter()
+        .map(|summary| summary.id.as_str())
+        .collect();
+    assert!(indexed_ids.contains(id_a));
+    assert!(indexed_ids.contains(id_b));
+    assert!(!indexed_ids.contains(id_c));
+    assert!(indexed_ids.contains(id_d));
+}
