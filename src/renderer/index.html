@@ -10,15 +10,23 @@
         margin: 0;
         background-color: hsl(0 0% 100%);
         color: hsl(220 13% 18%);
+        color-scheme: light;
+      }
+      html.dark, html.dark body {
+        background-color: hsl(220 13% 12%);
+        color: hsl(220 14% 90%);
+        color-scheme: dark;
       }
       @media (prefers-color-scheme: dark) {
         html:not(.light) {
           background-color: hsl(220 13% 12%);
           color: hsl(220 14% 90%);
+          color-scheme: dark;
         }
         html:not(.light) body {
           background-color: hsl(220 13% 12%);
           color: hsl(220 14% 90%);
+          color-scheme: dark;
         }
       }
     </style>

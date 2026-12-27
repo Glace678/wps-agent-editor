@@ -21,6 +21,7 @@ use quick_xml::{
     Reader, Writer,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     io::{Cursor, Read, Write},
     path::{Component, Path},
@@ -60,9 +61,24 @@ pub struct WordNormalization {
     pub removed_underline_run_count: usize,
 }
 
+/// Serialized XML produced directly from a validated `XmlDocument` tree within
+/// `MAX_XML_BYTES`, allowing `Package::finish` to skip redundant DOM re-parsing.
+#[derive(Debug)]
+struct ValidatedXml(Vec<u8>);
+
+impl ValidatedXml {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Debug, Default)]
 struct XmlNormalization {
-    data: Vec<u8>,
+    data: Option<ValidatedXml>,
     legacy_images: usize,
     tables: usize,
     underline_runs: usize,
@@ -81,7 +97,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
     }
 
     let package = Package::open(&source)?;
-    let preserve_trailing_underline_spaces = match package.optional_part("word/settings.xml")? {
+    let preserve_trailing_underline_spaces = match package.settings_part()? {
         Some(settings) if is_utf8_xml(&settings) => contains_element(&settings, "w:ulTrailSpace")?,
         // OOXML also permits UTF-16 XML. The compatibility normalizer is
         // deliberately UTF-8-only, so an unparsed settings part must choose
@@ -92,7 +108,7 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
 
     let mut drawing_ids = DrawingIds::for_package(&package)?;
     let empty_image_rels = HashSet::new();
-    let mut replacements = BTreeMap::new();
+    let mut replacements: BTreeMap<String, ValidatedXml> = BTreeMap::new();
     let mut normalized_legacy_image_count = 0_usize;
     let mut normalized_table_count = 0_usize;
     let mut removed_underline_run_count = 0_usize;
@@ -119,10 +135,9 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
             image_relationship_ids,
             drawing_ids.as_mut(),
         )?;
-        if normalized.legacy_images == 0 && normalized.tables == 0 && normalized.underline_runs == 0
-        {
+        let Some(normalized_xml) = normalized.data else {
             continue;
-        }
+        };
         normalized_legacy_image_count = normalized_legacy_image_count
             .checked_add(normalized.legacy_images)
             .ok_or_else(|| invalid_word("Legacy image normalization count overflow"))?;
@@ -132,10 +147,15 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
         removed_underline_run_count = removed_underline_run_count
             .checked_add(normalized.underline_runs)
             .ok_or_else(|| invalid_word("Underline normalization count overflow"))?;
-        replacements.insert(part_name, normalized.data);
+        replacements.insert(part_name, normalized_xml);
     }
 
+    // Release temporary inventory state before building the output ZIP archive.
+    drop(drawing_ids);
+    drop(empty_image_rels);
+
     let data = if replacements.is_empty() {
+        drop(package);
         source
     } else {
         package.finish(replacements)?
@@ -148,10 +168,72 @@ pub fn normalize_package(source: Vec<u8>) -> AppResult<WordNormalization> {
     })
 }
 
+/// Streaming sink that scans word content XML for VML markup tags (`<v:`,
+/// `<w:pict`, `<o:`) in O(1) stack memory while `Package::open` validates part
+/// CRCs and expanded sizes.
+struct VmlScanSink {
+    found_vml: bool,
+    tail: [u8; 6],
+    tail_len: usize,
+}
+
+impl VmlScanSink {
+    fn new() -> Self {
+        Self {
+            found_vml: false,
+            tail: [0; 6],
+            tail_len: 0,
+        }
+    }
+}
+
+impl Write for VmlScanSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if !self.found_vml && !buf.is_empty() {
+            if self.tail_len > 0 {
+                let take = buf.len().min(6);
+                let mut boundary = [0u8; 12];
+                boundary[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+                boundary[self.tail_len..self.tail_len + take].copy_from_slice(&buf[..take]);
+                if drawing_ids::contains_vml_markup_bytes(&boundary[..self.tail_len + take]) {
+                    self.found_vml = true;
+                }
+            }
+            if !self.found_vml && drawing_ids::contains_vml_markup_bytes(buf) {
+                self.found_vml = true;
+            }
+            if !self.found_vml {
+                if buf.len() >= 6 {
+                    self.tail.copy_from_slice(&buf[buf.len() - 6..]);
+                    self.tail_len = 6;
+                } else {
+                    let keep = (self.tail_len + buf.len()).min(6);
+                    let drop_from_tail = (self.tail_len + buf.len()).saturating_sub(6);
+                    let remaining_tail = self.tail_len - drop_from_tail;
+                    if remaining_tail > 0 && drop_from_tail > 0 {
+                        self.tail.copy_within(drop_from_tail..self.tail_len, 0);
+                    }
+                    self.tail[remaining_tail..remaining_tail + buf.len()].copy_from_slice(buf);
+                    self.tail_len = keep;
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Package<'a> {
-    source: &'a [u8],
+    archive: RefCell<ZipArchive<Cursor<&'a [u8]>>>,
     names: HashSet<String>,
-    cached_parts: HashMap<String, Vec<u8>>,
+    folded_names: HashMap<String, String>,
+    part_indices: HashMap<String, usize>,
+    main_document_part: String,
+    discovered_content_parts: HashSet<String>,
+    has_vml_markup: bool,
 }
 
 impl<'a> Package<'a> {
@@ -166,8 +248,9 @@ impl<'a> Package<'a> {
         }
 
         let mut names = HashSet::with_capacity(archive.len());
-        let mut folded_names = HashSet::with_capacity(archive.len());
-        let mut cached_parts = HashMap::new();
+        let mut folded_names = HashMap::with_capacity(archive.len());
+        let mut part_indices = HashMap::with_capacity(archive.len());
+        let mut has_vml_markup = false;
         let mut total = 0_u64;
         for index in 0..archive.len() {
             let mut file = archive.by_index(index).map_err(zip_error)?;
@@ -181,7 +264,11 @@ impl<'a> Package<'a> {
             }
             let name = file.name().to_owned();
             validate_part_name(&name)?;
-            if !names.insert(name.clone()) || !folded_names.insert(name.to_ascii_lowercase()) {
+            if !names.insert(name.clone())
+                || folded_names
+                    .insert(name.to_ascii_lowercase(), name.clone())
+                    .is_some()
+            {
                 return Err(invalid_word(format!("Duplicate ZIP part: {name}")));
             }
             if file.size() > MAX_PART_BYTES {
@@ -201,70 +288,281 @@ impl<'a> Package<'a> {
             }
             if !file.is_dir() {
                 let declared_size = file.size();
-                if processed_xml {
-                    let limit = MAX_XML_BYTES as u64;
-                    let mut bytes = Vec::with_capacity(declared_size.min(limit) as usize);
-                    file.by_ref()
-                        .take(limit + 1)
-                        .read_to_end(&mut bytes)
+                let limit = if processed_xml {
+                    MAX_XML_BYTES as u64
+                } else {
+                    MAX_PART_BYTES
+                };
+                let expanded = if is_word_content_part(&name) && !has_vml_markup {
+                    let mut sink = VmlScanSink::new();
+                    let expanded = std::io::copy(&mut file.by_ref().take(limit + 1), &mut sink)
                         .map_err(|error| {
                             invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
                         })?;
-                    let expanded = bytes.len() as u64;
-                    if expanded > limit {
-                        return Err(limit_error("expanded-part", expanded, limit)
-                            .with_details(serde_json::json!({ "part": name })));
-                    }
-                    if expanded != declared_size {
-                        return Err(invalid_word(format!(
-                            "Expanded size does not match ZIP metadata for part: {name}"
-                        )));
-                    }
-                    cached_parts.insert(name, bytes);
+                    has_vml_markup |= sink.found_vml;
+                    expanded
                 } else {
-                    let expanded = std::io::copy(
-                        &mut file.by_ref().take(MAX_PART_BYTES + 1),
-                        &mut std::io::sink(),
-                    )
-                    .map_err(|error| {
-                        invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
-                    })?;
-                    if expanded > MAX_PART_BYTES {
-                        return Err(limit_error("expanded-part", expanded, MAX_PART_BYTES)
-                            .with_details(serde_json::json!({ "part": name })));
+                    std::io::copy(&mut file.by_ref().take(limit + 1), &mut std::io::sink())
+                        .map_err(|error| {
+                            invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
+                        })?
+                };
+                if expanded > limit {
+                    return Err(limit_error("expanded-part", expanded, limit)
+                        .with_details(serde_json::json!({ "part": name })));
+                }
+                if expanded != declared_size {
+                    return Err(invalid_word(format!(
+                        "Expanded size does not match ZIP metadata for part: {name}"
+                    )));
+                }
+            }
+            part_indices.insert(name, index);
+        }
+
+        if !folded_names.contains_key("[content_types].xml") {
+            return Err(invalid_word(
+                "Required OOXML part is missing: [Content_Types].xml",
+            ));
+        }
+
+        let mut package = Self {
+            archive: RefCell::new(archive),
+            names,
+            folded_names,
+            part_indices,
+            main_document_part: String::new(),
+            discovered_content_parts: HashSet::new(),
+            has_vml_markup,
+        };
+        let main_document_part = package.resolve_main_document_part()?;
+        package.main_document_part = main_document_part.clone();
+        package.discovered_content_parts.insert(main_document_part);
+        package.discover_related_content_parts()?;
+        package.validate_and_scan_discovered_content_parts()?;
+        Ok(package)
+    }
+
+    fn resolve_part_name(&self, name: &str) -> Option<&str> {
+        self.folded_names
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    fn resolve_main_document_part(&self) -> AppResult<String> {
+        if let Some(rels_bytes) = self.optional_part("_rels/.rels")? {
+            if is_utf8_xml(&rels_bytes) {
+                let document = XmlDocument::parse(&rels_bytes)?;
+                if !document.root().is("Relationships")
+                    || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
+                    || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
+                {
+                    return Err(invalid_word("Invalid package relationships XML"));
+                }
+                let mut resolved_main = None;
+                for node in &document.root().children {
+                    let XmlNode::Element(element) = node else {
+                        continue;
+                    };
+                    if !element.is("Relationship") {
+                        continue;
                     }
-                    if expanded != declared_size {
+                    let Some(kind) = element.attribute("Type") else {
+                        continue;
+                    };
+                    if !is_office_document_relationship_type(kind) {
+                        continue;
+                    }
+                    let external = element
+                        .attribute("TargetMode")
+                        .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+                    if external {
+                        return Err(invalid_word(
+                            "Main document relationship target cannot be external",
+                        ));
+                    }
+                    let Some(target) = element.attribute("Target") else {
+                        return Err(invalid_word("Main document relationship is missing Target"));
+                    };
+                    let Some(resolved) = resolve_relationship_target("", target) else {
                         return Err(invalid_word(format!(
-                            "Expanded size does not match ZIP metadata for part: {name}"
+                            "Invalid main document relationship target: {target}"
                         )));
+                    };
+                    let Some(canonical) = self.resolve_part_name(&resolved) else {
+                        return Err(invalid_word(format!(
+                            "Required OOXML part is missing: {resolved}"
+                        )));
+                    };
+                    if resolved_main.is_none() {
+                        resolved_main = Some(canonical.to_owned());
                     }
+                }
+                if let Some(main_part) = resolved_main {
+                    return Ok(main_part);
                 }
             }
         }
+        self.resolve_part_name("word/document.xml")
+            .map(str::to_owned)
+            .ok_or_else(|| invalid_word("Required OOXML part is missing: word/document.xml"))
+    }
 
-        for required in ["[Content_Types].xml", "word/document.xml"] {
-            if !names.contains(required) {
-                return Err(invalid_word(format!(
-                    "Required OOXML part is missing: {required}"
-                )));
+    fn discover_related_content_parts(&mut self) -> AppResult<()> {
+        let Some(relationship_name) = relationship_part_name(&self.main_document_part) else {
+            return Ok(());
+        };
+        let Some(xml) = self.optional_part(&relationship_name)? else {
+            return Ok(());
+        };
+        if !is_utf8_xml(&xml) {
+            return Ok(());
+        }
+        let document = XmlDocument::parse(&xml)?;
+        if !document.root().is("Relationships")
+            || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
+            || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
+        {
+            return Ok(());
+        }
+        let mut discovered = Vec::new();
+        for node in &document.root().children {
+            let XmlNode::Element(element) = node else {
+                continue;
+            };
+            if !element.is("Relationship") {
+                continue;
+            }
+            let Some(kind) = element.attribute("Type") else {
+                continue;
+            };
+            if !is_word_content_relationship_type(kind) {
+                continue;
+            }
+            let external = element
+                .attribute("TargetMode")
+                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+            if external {
+                continue;
+            }
+            let Some(target) = element.attribute("Target") else {
+                continue;
+            };
+            if let Some(canonical) = resolve_relationship_target(&self.main_document_part, target)
+                .and_then(|resolved| self.resolve_part_name(&resolved))
+            {
+                discovered.push(canonical.to_owned());
             }
         }
-        Ok(Self {
-            source,
-            names,
-            cached_parts,
-        })
+        self.discovered_content_parts.extend(discovered);
+        Ok(())
+    }
+
+    fn validate_and_scan_discovered_content_parts(&mut self) -> AppResult<()> {
+        let mut custom_parts: Vec<String> = self
+            .discovered_content_parts
+            .iter()
+            .filter(|name| !is_word_content_part(name))
+            .cloned()
+            .collect();
+        custom_parts.sort();
+        if custom_parts.is_empty() {
+            return Ok(());
+        }
+        let mut archive = self.archive.borrow_mut();
+        for name in custom_parts {
+            let Some(&index) = self.part_indices.get(&name) else {
+                continue;
+            };
+            let mut file = archive.by_index(index).map_err(zip_error)?;
+            if file.is_dir() {
+                continue;
+            }
+            let limit = MAX_XML_BYTES as u64;
+            let declared_size = file.size();
+            if declared_size > limit {
+                return Err(limit_error("xml-part", declared_size, limit)
+                    .with_details(serde_json::json!({ "part": name })));
+            }
+            if !self.has_vml_markup {
+                let mut sink = VmlScanSink::new();
+                let expanded = std::io::copy(&mut file.by_ref().take(limit + 1), &mut sink)
+                    .map_err(|error| {
+                        invalid_word(format!("Cannot validate DOCX part {name}: {error}"))
+                    })?;
+                if expanded > limit {
+                    return Err(limit_error("expanded-part", expanded, limit)
+                        .with_details(serde_json::json!({ "part": name })));
+                }
+                if expanded != declared_size {
+                    return Err(invalid_word(format!(
+                        "Expanded size does not match ZIP metadata for part: {name}"
+                    )));
+                }
+                self.has_vml_markup |= sink.found_vml;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_word_content_part(&self, name: &str) -> bool {
+        is_word_content_part(name) || self.discovered_content_parts.contains(name)
     }
 
     fn word_content_parts(&self) -> Vec<String> {
         let mut names = self
             .names
             .iter()
-            .filter(|name| is_word_content_part(name))
+            .filter(|name| self.is_word_content_part(name))
             .cloned()
             .collect::<Vec<_>>();
         names.sort();
         names
+    }
+
+    fn settings_part(&self) -> AppResult<Option<Vec<u8>>> {
+        if let Some(relationship_name) = relationship_part_name(&self.main_document_part) {
+            if let Some(xml) = self.optional_part(&relationship_name)? {
+                if is_utf8_xml(&xml) {
+                    let document = XmlDocument::parse(&xml)?;
+                    if document.root().is("Relationships")
+                        && document.root().attribute("xmlns") == Some(PACKAGE_RELATIONSHIPS_NS)
+                        && namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
+                    {
+                        for node in &document.root().children {
+                            let XmlNode::Element(element) = node else {
+                                continue;
+                            };
+                            if !element.is("Relationship") {
+                                continue;
+                            }
+                            let Some(kind) = element.attribute("Type") else {
+                                continue;
+                            };
+                            if !is_settings_relationship_type(kind) {
+                                continue;
+                            }
+                            let external = element
+                                .attribute("TargetMode")
+                                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+                            if external {
+                                continue;
+                            }
+                            if let Some(target) = element.attribute("Target") {
+                                if let Some(resolved) =
+                                    resolve_relationship_target(&self.main_document_part, target)
+                                {
+                                    if let Some(bytes) = self.optional_xml_part(&resolved)? {
+                                        return Ok(Some(bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.optional_xml_part("word/settings.xml")
     }
 
     fn required_part(&self, name: &str) -> AppResult<Vec<u8>> {
@@ -273,27 +571,54 @@ impl<'a> Package<'a> {
     }
 
     fn optional_part(&self, name: &str) -> AppResult<Option<Vec<u8>>> {
-        if let Some(cached) = self.cached_parts.get(name) {
-            return Ok(Some(cached.clone()));
-        }
-        if !self.names.contains(name) {
+        self.read_optional_part(name, None)
+    }
+
+    fn optional_xml_part(&self, name: &str) -> AppResult<Option<Vec<u8>>> {
+        self.read_optional_part(name, Some(MAX_XML_BYTES as u64))
+    }
+
+    /// Lazily inflates a single part into a move-once buffer without retaining
+    /// eager XML caches or cloning cached bytes across reads.
+    fn read_optional_part(
+        &self,
+        name: &str,
+        limit_override: Option<u64>,
+    ) -> AppResult<Option<Vec<u8>>> {
+        let Some(canonical_name) = self.resolve_part_name(name) else {
+            return Ok(None);
+        };
+        let Some(&index) = self.part_indices.get(canonical_name) else {
+            return Ok(None);
+        };
+        let mut archive = self.archive.borrow_mut();
+        let mut file = archive.by_index(index).map_err(zip_error)?;
+        if file.is_dir() {
             return Ok(None);
         }
-        let mut archive = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
-        let mut file = archive.by_name(name).map_err(zip_error)?;
-        let limit = if is_processed_xml_part(name) {
-            MAX_XML_BYTES as u64
-        } else {
-            MAX_PART_BYTES
-        };
+        let limit = limit_override.unwrap_or_else(|| {
+            if is_processed_xml_part(canonical_name)
+                || self.discovered_content_parts.contains(canonical_name)
+            {
+                MAX_XML_BYTES as u64
+            } else {
+                MAX_PART_BYTES
+            }
+        });
+        if file.size() > limit {
+            return Err(limit_error("expanded-part", file.size(), limit)
+                .with_details(serde_json::json!({ "part": canonical_name })));
+        }
         let mut bytes = Vec::with_capacity(file.size().min(limit) as usize);
         file.by_ref()
             .take(limit + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| invalid_word(format!("Cannot expand DOCX part {name}: {error}")))?;
+            .map_err(|error| {
+                invalid_word(format!("Cannot expand DOCX part {canonical_name}: {error}"))
+            })?;
         if bytes.len() as u64 > limit {
             return Err(limit_error("expanded-part", bytes.len() as u64, limit)
-                .with_details(serde_json::json!({ "part": name })));
+                .with_details(serde_json::json!({ "part": canonical_name })));
         }
         Ok(Some(bytes))
     }
@@ -336,7 +661,7 @@ impl<'a> Package<'a> {
                 .attribute("TargetMode")
                 .is_some_and(|value| value.eq_ignore_ascii_case("external"));
             let target_exists = resolve_relationship_target(owner_part, target)
-                .is_some_and(|target| self.names.contains(&target));
+                .is_some_and(|target| self.resolve_part_name(&target).is_some());
             if !external && kind.ends_with("/image") && target_exists {
                 ids.insert(id.to_owned());
             }
@@ -344,27 +669,24 @@ impl<'a> Package<'a> {
         Ok(ids)
     }
 
-    fn finish(&self, mut replacements: BTreeMap<String, Vec<u8>>) -> AppResult<Vec<u8>> {
-        for (name, bytes) in &replacements {
+    fn finish(self, mut replacements: BTreeMap<String, ValidatedXml>) -> AppResult<Vec<u8>> {
+        for (name, xml) in &replacements {
             if !self.names.contains(name) {
                 return Err(invalid_word(format!(
                     "Cannot replace missing OOXML part: {name}"
                 )));
             }
-            if bytes.len() > MAX_XML_BYTES {
+            if xml.len() > MAX_XML_BYTES {
                 return Err(limit_error(
                     "normalized-xml",
-                    bytes.len() as u64,
+                    xml.len() as u64,
                     MAX_XML_BYTES as u64,
                 ));
             }
-            // Validate every completed replacement before starting the ZIP
-            // transaction. A malformed intermediate XML document never escapes.
-            XmlDocument::parse(bytes)?;
         }
 
         let replaced_names: Vec<String> = replacements.keys().cloned().collect();
-        let mut source = ZipArchive::new(Cursor::new(self.source)).map_err(zip_error)?;
+        let mut source = self.archive.into_inner();
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.set_raw_comment(source.comment().to_vec().into_boxed_slice());
         for index in 0..source.len() {
@@ -381,13 +703,16 @@ impl<'a> Package<'a> {
                             .unix_permissions(permissions),
                     )
                     .map_err(zip_error)?;
-                writer.write_all(&data).map_err(AppError::from)?;
+                writer.write_all(data.as_bytes()).map_err(AppError::from)?;
+                // Drop each replacement buffer as soon as it is compressed into the output ZIP.
+                drop(data);
             } else {
                 // Unknown parts and all relationship parts retain their original
                 // compressed payload and metadata.
                 writer.raw_copy_file(file).map_err(zip_error)?;
             }
         }
+        drop(source);
         if !replacements.is_empty() {
             return Err(invalid_word("Not every normalized OOXML part was written"));
         }
@@ -626,6 +951,10 @@ impl XmlDocument {
             }
         }
         visit(&self.nodes, visitor);
+    }
+
+    fn serialize_validated(&self) -> AppResult<ValidatedXml> {
+        self.serialize().map(ValidatedXml)
     }
 
     fn serialize(&self) -> AppResult<Vec<u8>> {

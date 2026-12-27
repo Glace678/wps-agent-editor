@@ -12,6 +12,7 @@ import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const mod = await loadVerifierEntry("export * from './src/lib/collaboration-transcript.ts'", root)
+const sessionCacheMod = await loadVerifierEntry("export * from './src/lib/agent-session-cache.ts'", root)
 const {
   buildCollaborationTranscript,
   createCollaborationTranscriptBuilder,
@@ -21,6 +22,7 @@ const {
   stripToolFencesLive,
   isSystemLineKey,
 } = mod
+const { computeSessionCacheMetrics } = sessionCacheMod
 
 const AGENTS = [
   { id: 'doubao', name: '豆包', providerId: 'custom-uuid', model: 'custom-uuid/doubao-pro', color: '#1f6bff', enabled: true },
@@ -545,6 +547,55 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'scoped error event settles only the failed peer and keeps sibling typing and streaming intact',
+    events: [
+      { type: 'run-start', runId: 'p2', content: '并行分析' },
+      { type: 'task-created', runId: 'p2', agentId: 'root', agentName: '主管' },
+      { type: 'agent-start', runId: 'p2', operationId: 'start:a:inv1:0', agentId: 'a', agentName: '阿A' },
+      { type: 'agent-start', runId: 'p2', operationId: 'start:b:inv2:0', agentId: 'b', agentName: '阿B' },
+      { type: 'agent-start', runId: 'p2', operationId: 'start:root:inv3:0', agentId: 'root', agentName: '主管' },
+      { type: 'agent-stream', runId: 'p2', operationId: 'stream:root:inv3:0', agentId: 'root', agentName: '主管', content: '主管正在输出' },
+      { type: 'error', runId: 'p2', agentId: 'a', agentName: '阿A', error: 'peer A timeout' },
+    ],
+    agents: AGENTS3,
+    mode: 'parallel',
+    expect: (items) => {
+      const typingAgents = items.filter((i) => i.kind === 'typing').map((i) => i.agent.agentId)
+      const rootBubbles = speechOf(items, 'root')
+      const errorLine = items.find((i) => i.kind === 'system' && i.messageKey === 'error')
+      return [
+        [!typingAgents.includes('a'), 'failed peer A typing indicator is cleared'],
+        [typingAgents.includes('b'), 'healthy sibling B typing indicator remains active'],
+        [rootBubbles.length === 1 && rootBubbles[0].streaming === true, 'healthy sibling root streaming bubble remains streaming'],
+        [errorLine !== undefined && errorLine.tone === 'error' && errorLine.params.error === 'peer A timeout', 'scoped error line surfaces peer failure message'],
+      ]
+    },
+  },
+
+  {
+    name: 'run-level error without agentId settles all typing indicators and streaming bubbles',
+    events: [
+      { type: 'run-start', runId: 'p3', content: '并行分析' },
+      { type: 'agent-start', runId: 'p3', operationId: 'start:a:inv1:0', agentId: 'a', agentName: '阿A' },
+      { type: 'agent-start', runId: 'p3', operationId: 'start:b:inv2:0', agentId: 'b', agentName: '阿B' },
+      { type: 'agent-stream', runId: 'p3', operationId: 'stream:b:inv2:0', agentId: 'b', agentName: '阿B', content: '阿B半句' },
+      { type: 'error', runId: 'p3', error: 'fatal run error' },
+    ],
+    agents: AGENTS3,
+    mode: 'parallel',
+    expect: (items) => {
+      const typing = items.filter((i) => i.kind === 'typing')
+      const bBubbles = speechOf(items, 'b')
+      const errorLine = items.find((i) => i.kind === 'system' && i.messageKey === 'error')
+      return [
+        [typing.length === 0, 'all typing indicators are cleared on run-level error'],
+        [bBubbles.length === 1 && bBubbles[0].streaming === false, 'all streaming bubbles are finalized on run-level error'],
+        [errorLine !== undefined && errorLine.params.error === 'fatal run error', 'run-level error line is emitted'],
+      ]
+    },
+  },
 ]
 
 let failures = 0
@@ -636,6 +687,102 @@ const unitAssertions = [
   [Math.abs(cacheSummaryWithWrite.hitRate - (100 / 600)) < 1e-9, 'summarizeCollaborationCacheUsage includes cacheWriteTokens in hitRate denominator'],
   [cacheSummaryWithWrite.cacheWriteTokens === 500 && cacheSummaryWithWrite.measured === true, 'summarizeCollaborationCacheUsage aggregates cacheWriteTokens'],
 ]
+
+// ---- summarizeCollaborationCacheUsage --------------------------------------
+const makeCompleteEvent = (cacheUsage) => ({
+  type: 'agent-complete',
+  runId: 'r-cache',
+  agentId: 'claude',
+  agentName: 'Claude',
+  cacheUsage,
+})
+
+const writeHeavyWithMiss = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 5100,
+    cacheReadTokens: 1000,
+    cacheWriteTokens: 4000,
+    cacheMissTokens: 100,
+    completionTokens: 200,
+    reasoningTokens: 0,
+    totalTokens: 5300,
+    hitRate: 1000 / 5100,
+  }),
+])
+const writeHeavyWithMissRef = computeSessionCacheMetrics(1000, 4000, 100, 1)
+
+const writeHeavyZeroMiss = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 5000,
+    cacheReadTokens: 1000,
+    cacheWriteTokens: 4000,
+    cacheMissTokens: 0,
+    completionTokens: 200,
+    reasoningTokens: 0,
+    totalTokens: 5200,
+    hitRate: 0.2,
+  }),
+])
+const writeHeavyZeroMissRef = computeSessionCacheMetrics(1000, 4000, 0, 1)
+
+const zeroDenominatorSummary = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 0,
+    completionTokens: 10,
+    reasoningTokens: 0,
+    totalTokens: 10,
+    hitRate: 0,
+  }),
+])
+
+const unmeasuredOnlySummary = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: false,
+    requests: 1,
+    promptTokens: 1000,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 0,
+    completionTokens: 50,
+    reasoningTokens: 0,
+    totalTokens: 1050,
+    hitRate: 0,
+  }),
+])
+
+unitAssertions.push(
+  [
+    writeHeavyWithMiss.measured === true
+      && Math.abs(writeHeavyWithMiss.hitRate - 1000 / 5100) < 1e-12
+      && (writeHeavyWithMiss.hitRate * 100).toFixed(1) === '19.6'
+      && Math.abs(writeHeavyWithMiss.hitRate - writeHeavyWithMissRef.hitRate) < 1e-12,
+    'summarizeCollaborationCacheUsage includes cacheWriteTokens for Anthropic write-heavy turn (read=1000, write=4000, miss=100 -> 19.6%)',
+  ],
+  [
+    writeHeavyZeroMiss.measured === true
+      && Math.abs(writeHeavyZeroMiss.hitRate - 0.2) < 1e-12
+      && (writeHeavyZeroMiss.hitRate * 100).toFixed(1) === '20.0'
+      && Math.abs(writeHeavyZeroMiss.hitRate - writeHeavyZeroMissRef.hitRate) < 1e-12,
+    'summarizeCollaborationCacheUsage includes cacheWriteTokens when miss=0 (read=1000, write=4000, miss=0 -> 20.0%)',
+  ],
+  [
+    zeroDenominatorSummary.measured === true && zeroDenominatorSummary.hitRate === 0,
+    'summarizeCollaborationCacheUsage returns hitRate=0 when denominator is 0',
+  ],
+  [
+    unmeasuredOnlySummary.measured === false && unmeasuredOnlySummary.hitRate === 0 && unmeasuredOnlySummary.requests === 0,
+    'summarizeCollaborationCacheUsage ignores unmeasured agent-complete events',
+  ],
+)
 for (const [cond, description] of unitAssertions) {
   totalAssertions++
   if (!cond) fail(`unit :: ${description}`)

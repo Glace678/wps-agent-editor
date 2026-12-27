@@ -2,15 +2,216 @@ import { create } from 'zustand'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, ChatMessage } from '@/types/agent'
 import type {
   CodexImportResult,
+  ConversationMessage,
   ConversationRecord,
   ConversationSummary,
 } from '@/types/generated'
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
+import type { TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
 
+export const MAX_MESSAGES_PER_AGENT = 200
+
 const MAX_CLOSED_RUN_IDS = 64
 const closedRunIds = new Set<string>()
+
+function isInFlightStreamingMessage(message: ChatMessage): boolean {
+  return message.streamingRunId !== undefined || message.streamingOwnerRunId !== undefined
+}
+
+function capAgentMessagesWithStats(
+  messages: ChatMessage[],
+  limit: number = MAX_MESSAGES_PER_AGENT,
+): { messages: ChatMessage[]; droppedPersistedCount: number } {
+  if (limit <= 0) {
+    let droppedPersistedCount = 0
+    for (const message of messages) {
+      if (!isInFlightStreamingMessage(message)) droppedPersistedCount++
+    }
+    return { messages: [], droppedPersistedCount }
+  }
+  if (messages.length <= limit) {
+    return { messages, droppedPersistedCount: 0 }
+  }
+
+  const dropCount = messages.length - limit
+  let hasStreamingInDroppedPrefix = false
+  for (let i = 0; i < dropCount; i++) {
+    if (isInFlightStreamingMessage(messages[i]!)) {
+      hasStreamingInDroppedPrefix = true
+      break
+    }
+  }
+  if (!hasStreamingInDroppedPrefix) {
+    return {
+      messages: messages.slice(dropCount),
+      droppedPersistedCount: dropCount,
+    }
+  }
+
+  // Keep in-flight streaming bubbles when trimming older history so
+  // completeAssistantStream can still match streamingRunId or
+  // streamingOwnerRunId. Drop the oldest non-streaming entries first.
+  const keep = new Uint8Array(messages.length)
+  let kept = 0
+  for (let i = messages.length - 1; i >= 0 && kept < limit; i--) {
+    if (isInFlightStreamingMessage(messages[i]!)) {
+      keep[i] = 1
+      kept++
+    }
+  }
+  for (let i = messages.length - 1; i >= 0 && kept < limit; i--) {
+    if (!keep[i]) {
+      keep[i] = 1
+      kept++
+    }
+  }
+
+  const result: ChatMessage[] = []
+  let droppedPersistedCount = 0
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]!
+    if (keep[i]) {
+      result.push(message)
+    } else if (!isInFlightStreamingMessage(message)) {
+      droppedPersistedCount++
+    }
+  }
+  return { messages: result, droppedPersistedCount }
+}
+
+export function capAgentMessages(
+  messages: ChatMessage[],
+  limit: number = MAX_MESSAGES_PER_AGENT,
+): ChatMessage[] {
+  return capAgentMessagesWithStats(messages, limit).messages
+}
+
+function sameConversationMessage(
+  left: ConversationMessage,
+  right: ConversationMessage,
+  strictTimestamp: boolean,
+): boolean {
+  if (left.role !== right.role || left.content !== right.content) return false
+  if (strictTimestamp && left.timestamp !== right.timestamp) return false
+  const leftAttachments = left.attachments ?? []
+  const rightAttachments = right.attachments ?? []
+  if (leftAttachments.length !== rightAttachments.length) return false
+  for (let i = 0; i < leftAttachments.length; i++) {
+    if (
+      leftAttachments[i]!.name !== rightAttachments[i]!.name
+      || leftAttachments[i]!.path !== rightAttachments[i]!.path
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Merges a memory-capped tail (`incoming`) onto the full on-disk history
+ * (`onDisk`) by aligning the longest matching suffix of `onDisk` with a prefix
+ * of `incoming`, so older turns beyond `MAX_MESSAGES_PER_AGENT` are preserved
+ * on disk without duplication or silent truncation.
+ */
+export function mergePreservedConversationMessages(
+  onDisk: readonly ConversationMessage[],
+  incoming: readonly ConversationMessage[],
+): ConversationMessage[] {
+  if (onDisk.length === 0) return [...incoming]
+  if (incoming.length === 0) return [...onDisk]
+
+  const maxOverlap = Math.min(onDisk.length, incoming.length)
+  const findOverlap = (strictTimestamp: boolean): number => {
+    for (let overlap = maxOverlap; overlap > 0; overlap--) {
+      const diskStart = onDisk.length - overlap
+      let matched = true
+      for (let i = 0; i < overlap; i++) {
+        if (!sameConversationMessage(onDisk[diskStart + i]!, incoming[i]!, strictTimestamp)) {
+          matched = false
+          break
+        }
+      }
+      if (matched) return overlap
+    }
+    return 0
+  }
+
+  const overlap = findOverlap(true) || findOverlap(false)
+  if (overlap > 0) {
+    return [...onDisk.slice(0, onDisk.length - overlap), ...incoming]
+  }
+  return [...onDisk, ...incoming]
+}
+
+export async function resolveMessagesForConversationSave(
+  conversationId: string,
+  incoming: ConversationMessage[],
+  deps: {
+    isTruncated: (conversationId: string) => boolean
+    getConversation: (conversationId: string) => Promise<ConversationRecord>
+  },
+): Promise<ConversationMessage[]> {
+  if (!deps.isTruncated(conversationId)) {
+    return incoming
+  }
+  try {
+    const existing = await deps.getConversation(conversationId)
+    return mergePreservedConversationMessages(existing.messages, incoming)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const code = typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : ''
+    if (code === 'not-found' || /not found|enoent|no such file/i.test(message)) {
+      return incoming
+    }
+    throw error
+  }
+}
+
+function pruneRecordByKeys<T>(
+  record: Record<string, T>,
+  validKeys: ReadonlySet<string>,
+): Record<string, T> {
+  let hasOrphan = false
+  for (const key of Object.keys(record)) {
+    if (!validKeys.has(key)) {
+      hasOrphan = true
+      break
+    }
+  }
+  if (!hasOrphan) return record
+  const next: Record<string, T> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (validKeys.has(key)) {
+      next[key] = value
+    }
+  }
+  return next
+}
+
+function omitRecordKey<T>(
+  record: Record<string, T>,
+  key: string,
+): Record<string, T> {
+  if (!(key in record)) return record
+  const next = { ...record }
+  delete next[key]
+  return next
+}
+
+function isConversationReferencedByOtherAgent(
+  conversationIds: Record<string, string>,
+  excludedAgentId: string,
+  conversationId: string,
+): boolean {
+  for (const [agentId, id] of Object.entries(conversationIds)) {
+    if (agentId !== excludedAgentId && id === conversationId) return true
+  }
+  return false
+}
 
 function markRunClosed(runId: string | null | undefined): void {
   if (!runId) return
@@ -34,6 +235,10 @@ interface AgentState {
   activeAgentId: string | null
   messages: Record<string, ChatMessage[]>
   conversationIds: Record<string, string>
+  /** Number of persisted older messages trimmed from memory per agent. */
+  archivedMessageCounts: Record<string, number>
+  /** Conversations whose in-memory history was trimmed below full disk length. */
+  truncatedConversationIds: Record<string, true>
   conversationSummaries: ConversationSummary[]
   codexImportResult: CodexImportResult | null
   isImportingCodex: boolean
@@ -41,6 +246,8 @@ interface AgentState {
   activeRunId: string | null
   isStopping: boolean
   taskStatus: string
+  taskStatusTone: TaskStatusTone
+  taskStatusRetryable: boolean
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
@@ -55,12 +262,13 @@ interface AgentState {
   completeAssistantStream: (agentId: string, runIdOrKey: string, message: ChatMessage) => void
   /**
    * Finalizes every streaming bubble belonging to `runId` (or all runs when
-   * null), preserving partial text. Empty cancelled bubbles are dropped.
+   * null), preserving partial text. Empty streaming bubbles are dropped.
    * wps_06 A4: stop/error used to leave placeholders spinning forever.
    */
   settleStreamingMessages: (runId: string | null, outcome: 'cancelled' | 'error') => void
   clearMessages: (agentId: string) => void
   ensureConversationId: (agentId: string) => string
+  isConversationTruncated: (conversationId: string) => boolean
   loadConversation: (agentId: string, conversation: ConversationRecord) => void
   setConversationSummaries: (summaries: ConversationSummary[]) => void
   upsertConversationSummary: (summary: ConversationSummary) => void
@@ -69,7 +277,7 @@ interface AgentState {
   setIsRunning: (v: boolean) => void
   setActiveRunId: (runId: string | null) => void
   setIsStopping: (v: boolean) => void
-  setTaskStatus: (status: string) => void
+  setTaskStatus: (status: string, tone?: TaskStatusTone, options?: { retryable?: boolean }) => void
   setDraft: (agentId: string, value: string) => void
   appendDraft: (agentId: string, value: string) => void
   addDraftAttachments: (agentId: string, attachments: AgentAttachment[]) => void
@@ -78,6 +286,29 @@ interface AgentState {
   addCollaborationEvent: (event: AgentCollaborationEvent) => void
   addCollaborationEventBatch: (events: ReadonlyArray<AgentCollaborationEvent>) => void
   clearCollaborationEvents: () => void
+}
+
+function recordTruncationForAgent(
+  state: Pick<AgentState, 'archivedMessageCounts' | 'truncatedConversationIds' | 'conversationIds'>,
+  agentId: string,
+  droppedPersistedCount: number,
+): Partial<Pick<AgentState, 'archivedMessageCounts' | 'truncatedConversationIds'>> {
+  if (droppedPersistedCount <= 0) return {}
+  const nextArchivedMessageCounts = {
+    ...state.archivedMessageCounts,
+    [agentId]: (state.archivedMessageCounts[agentId] ?? 0) + droppedPersistedCount,
+  }
+  const conversationId = state.conversationIds[agentId]
+  if (conversationId && !state.truncatedConversationIds[conversationId]) {
+    return {
+      archivedMessageCounts: nextArchivedMessageCounts,
+      truncatedConversationIds: {
+        ...state.truncatedConversationIds,
+        [conversationId]: true,
+      },
+    }
+  }
+  return { archivedMessageCounts: nextArchivedMessageCounts }
 }
 
 const collaborationEventIndexByArray = new WeakMap<
@@ -179,6 +410,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   activeAgentId: null,
   messages: {},
   conversationIds: {},
+  archivedMessageCounts: {},
+  truncatedConversationIds: {},
   conversationSummaries: [],
   codexImportResult: null,
   isImportingCodex: false,
@@ -186,19 +419,54 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   activeRunId: null,
   isStopping: false,
   taskStatus: '',
+  taskStatusTone: 'idle',
+  taskStatusRetryable: false,
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
 
-  setAgents: (agents) => set({ agents }),
+  setAgents: (agents) => set((state) => {
+    const validIds = new Set(agents.map((agent) => agent.id))
+    for (const [agentId, agentMessages] of Object.entries(state.messages)) {
+      if (validIds.has(agentId)) continue
+      for (const message of agentMessages) {
+        const runId = message.streamingOwnerRunId ?? message.streamingRunId
+        if (runId) {
+          markRunClosed(runId)
+        }
+      }
+    }
+    const nextActiveAgentId = state.activeAgentId && !validIds.has(state.activeAgentId)
+      ? null
+      : state.activeAgentId
+    const nextConversationIds = pruneRecordByKeys(state.conversationIds, validIds)
+    const validConversationIds = new Set(Object.values(nextConversationIds))
+    return {
+      agents,
+      activeAgentId: nextActiveAgentId,
+      messages: pruneRecordByKeys(state.messages, validIds),
+      conversationIds: nextConversationIds,
+      archivedMessageCounts: pruneRecordByKeys(state.archivedMessageCounts, validIds),
+      truncatedConversationIds: pruneRecordByKeys(state.truncatedConversationIds, validConversationIds),
+      drafts: pruneRecordByKeys(state.drafts, validIds),
+      attachmentDrafts: pruneRecordByKeys(state.attachmentDrafts, validIds),
+    }
+  }),
   setActiveAgentId: (id) => set({ activeAgentId: id }),
   addMessage: (agentId, message) =>
-    set((state) => ({
-      messages: {
-        ...state.messages,
-        [agentId]: [...(state.messages[agentId] || []), { ...message, timestamp: Date.now() }],
-      },
-    })),
+    set((state) => {
+      const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats([
+        ...(state.messages[agentId] || []),
+        { ...message, timestamp: message.timestamp ?? Date.now() },
+      ])
+      return {
+        messages: {
+          ...state.messages,
+          [agentId]: capped,
+        },
+        ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
+      }
+    }),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
     if (!content || isStaleStreamRun(state.activeRunId, runId)) return state
     const current = state.messages[agentId] || []
@@ -216,11 +484,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     } else {
       next[index] = { ...next[index], content: `${next[index].content}${content}` }
     }
-    return { messages: { ...state.messages, [agentId]: next } }
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(next)
+    return {
+      messages: { ...state.messages, [agentId]: capped },
+      ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
+    }
   }),
   appendAssistantStreamBatch: (entries) => set((state) => {
     if (entries.length === 0) return state
     let nextMessages: Record<string, ChatMessage[]> | null = null
+    const touchedAgentIds = new Set<string>()
     const now = Date.now()
     for (const entry of entries) {
       if (!entry.content || isStaleStreamRun(state.activeRunId, entry.runId)) continue
@@ -242,8 +515,33 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
       if (!nextMessages) nextMessages = { ...state.messages }
       nextMessages[entry.agentId] = nextList
+      touchedAgentIds.add(entry.agentId)
     }
-    return nextMessages ? { messages: nextMessages } : state
+    if (!nextMessages) return state
+    let nextArchived = state.archivedMessageCounts
+    let nextTruncated = state.truncatedConversationIds
+    for (const agentId of touchedAgentIds) {
+      const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(nextMessages[agentId]!)
+      nextMessages[agentId] = capped
+      if (droppedPersistedCount > 0) {
+        if (nextArchived === state.archivedMessageCounts) {
+          nextArchived = { ...state.archivedMessageCounts }
+        }
+        nextArchived[agentId] = (nextArchived[agentId] ?? 0) + droppedPersistedCount
+        const conversationId = state.conversationIds[agentId]
+        if (conversationId && !nextTruncated[conversationId]) {
+          if (nextTruncated === state.truncatedConversationIds) {
+            nextTruncated = { ...state.truncatedConversationIds }
+          }
+          nextTruncated[conversationId] = true
+        }
+      }
+    }
+    return {
+      messages: nextMessages,
+      ...(nextArchived !== state.archivedMessageCounts ? { archivedMessageCounts: nextArchived } : {}),
+      ...(nextTruncated !== state.truncatedConversationIds ? { truncatedConversationIds: nextTruncated } : {}),
+    }
   }),
   completeAssistantStream: (agentId, runIdOrKey, message) => set((state) => {
     const current = state.messages[agentId] || []
@@ -263,27 +561,31 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const completed = {
       ...message,
       id: index >= 0 ? current[index].id : crypto.randomUUID(),
-      timestamp: Date.now(),
+      timestamp: message.timestamp ?? Date.now(),
       streamingRunId: undefined,
       streamingOwnerRunId: undefined,
     }
+    let nextList: ChatMessage[]
     if (index < 0) {
-      return { messages: { ...state.messages, [agentId]: [...current, completed] } }
+      nextList = [...current, completed]
+    } else if (!matchedByRunId) {
+      nextList = [...current]
+      nextList[index] = completed
+    } else {
+      nextList = current.flatMap((entry, candidate) => {
+        if (candidate === index) return [completed]
+        if (entry.streamingOwnerRunId !== runIdOrKey) return [entry]
+        if (!entry.content.trim()) return []
+        return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+      })
     }
-    if (!matchedByRunId) {
-      const next = [...current]
-      next[index] = completed
-      return { messages: { ...state.messages, [agentId]: next } }
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(nextList)
+    return {
+      messages: { ...state.messages, [agentId]: capped },
+      ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
     }
-    const next = current.flatMap((entry, candidate) => {
-      if (candidate === index) return [completed]
-      if (entry.streamingOwnerRunId !== runIdOrKey) return [entry]
-      if (!entry.content.trim()) return []
-      return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
-    })
-    return { messages: { ...state.messages, [agentId]: next } }
   }),
-  settleStreamingMessages: (runId, outcome) => set((state) => {
+  settleStreamingMessages: (runId, _outcome) => set((state) => {
     if (runId) markRunClosed(runId)
     const messages = { ...state.messages }
     let changed = false
@@ -294,7 +596,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       changed = true
       messages[agentId] = current.flatMap((message) => {
         if (!targets(message)) return [message]
-        if (outcome === 'cancelled' && !message.content.trim()) return []
+        if (!message.content.trim()) return []
         return [{ ...message, streamingRunId: undefined, streamingOwnerRunId: undefined }]
       })
     }
@@ -307,9 +609,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           markRunClosed(message.streamingOwnerRunId)
         }
       }
+      const prevConversationId = state.conversationIds[agentId]
+      const nextTruncated = prevConversationId
+        && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
+        ? omitRecordKey(state.truncatedConversationIds, prevConversationId)
+        : state.truncatedConversationIds
       return {
         messages: { ...state.messages, [agentId]: [] },
         conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
+        archivedMessageCounts: omitRecordKey(state.archivedMessageCounts, agentId),
+        truncatedConversationIds: nextTruncated,
       }
     }),
   // wps_09 A-2: the fast path stays outside set(), but the mint is a
@@ -317,31 +626,79 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   // both mint and have the later write win. The authoritative value is read
   // back after set (zustand applies set synchronously).
   ensureConversationId: (agentId) => {
-    const existing = get().conversationIds[agentId]
-    if (existing) return existing
-    set((state) => (
-      state.conversationIds[agentId]
-        ? state
-        : { conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() } }
-    ))
+    const current = get()
+    const existing = current.conversationIds[agentId]
+    if (
+      existing
+      && !((current.archivedMessageCounts[agentId] ?? 0) > 0 && !current.truncatedConversationIds[existing])
+    ) {
+      return existing
+    }
+    set((state) => {
+      const id = state.conversationIds[agentId] ?? crypto.randomUUID()
+      const hasArchived = (state.archivedMessageCounts[agentId] ?? 0) > 0
+      const needsConversationId = !state.conversationIds[agentId]
+      const needsTruncatedFlag = hasArchived && !state.truncatedConversationIds[id]
+      if (!needsConversationId && !needsTruncatedFlag) return state
+      return {
+        ...(needsConversationId ? { conversationIds: { ...state.conversationIds, [agentId]: id } } : {}),
+        ...(needsTruncatedFlag ? { truncatedConversationIds: { ...state.truncatedConversationIds, [id]: true } } : {}),
+      }
+    })
     return get().conversationIds[agentId]
   },
-  loadConversation: (agentId, conversation) => set((state) => ({
-    messages: {
-      ...state.messages,
-      // ConversationMessage has no renderer id; mint one for the session so
-      // loaded bubbles have stable keys for as long as they stay in the store.
-      [agentId]: conversation.messages.map(({ attachments, ...message }) => ({
+  isConversationTruncated: (conversationId) => {
+    const state = get()
+    if (state.truncatedConversationIds[conversationId]) return true
+    for (const [agentId, activeId] of Object.entries(state.conversationIds)) {
+      if (activeId === conversationId && (state.archivedMessageCounts[agentId] ?? 0) > 0) {
+        return true
+      }
+    }
+    return false
+  },
+  loadConversation: (agentId, conversation) => set((state) => {
+    // ConversationMessage has no renderer id; mint one for the session so
+    // loaded bubbles have stable keys for as long as they stay in the store.
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(
+      conversation.messages.map(({ attachments, ...message }) => ({
         ...message,
         attachmentPreviews: attachments,
         id: crypto.randomUUID(),
       })),
-    },
-    conversationIds: {
-      ...state.conversationIds,
-      [agentId]: conversation.summary.id,
-    },
-  })),
+    )
+    const convId = conversation.summary.id
+    const prevConversationId = state.conversationIds[agentId]
+    let nextTruncated = state.truncatedConversationIds
+    if (
+      prevConversationId
+      && prevConversationId !== convId
+      && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
+    ) {
+      nextTruncated = omitRecordKey(nextTruncated, prevConversationId)
+    }
+    if (droppedPersistedCount > 0) {
+      nextTruncated = nextTruncated[convId]
+        ? nextTruncated
+        : { ...nextTruncated, [convId]: true }
+    } else {
+      nextTruncated = omitRecordKey(nextTruncated, convId)
+    }
+    return {
+      messages: {
+        ...state.messages,
+        [agentId]: capped,
+      },
+      conversationIds: {
+        ...state.conversationIds,
+        [agentId]: convId,
+      },
+      archivedMessageCounts: droppedPersistedCount > 0
+        ? { ...state.archivedMessageCounts, [agentId]: droppedPersistedCount }
+        : omitRecordKey(state.archivedMessageCounts, agentId),
+      truncatedConversationIds: nextTruncated,
+    }
+  }),
   setConversationSummaries: (conversationSummaries) => set({ conversationSummaries }),
   upsertConversationSummary: (summary) => set((state) => ({
     conversationSummaries: [
@@ -362,7 +719,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return { activeRunId: runId }
   }),
   setIsStopping: (v) => set({ isStopping: v }),
-  setTaskStatus: (status) => set({ taskStatus: status }),
+  setTaskStatus: (status, tone, options) => set({
+    taskStatus: status,
+    taskStatusTone: status ? (tone ?? 'idle') : 'idle',
+    taskStatusRetryable: status && tone === 'error' ? Boolean(options?.retryable) : false,
+  }),
   setDraft: (agentId, value) => set((state) => ({
     drafts: { ...state.drafts, [agentId]: value },
   })),

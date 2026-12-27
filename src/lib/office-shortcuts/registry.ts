@@ -4,6 +4,7 @@ import type {
   DispatchResult,
   KeyEventLike,
   OfficeActionId,
+  OfficeActionInvocation,
   ShortcutContext,
   ShortcutHandlerMap,
 } from './types'
@@ -168,7 +169,7 @@ export function dispatchOfficeShortcut(event: KeyEventLike): DispatchResult {
   }
 
   try {
-    const result = handler()
+    const result = handler({ source: 'keyboard' })
     // Explicit false means "not handled, let browser continue"
     if (result === false) {
       return {
@@ -212,11 +213,14 @@ export function resolveOfficeShortcut(
  * Invoke a registered action by id (menu bridge / programmatic).
  * Uses the same handler map as keyboard dispatch — no separate chord table.
  */
-export function invokeOfficeAction(actionId: OfficeActionId): boolean {
+export function invokeOfficeAction(
+  actionId: OfficeActionId,
+  invocation?: OfficeActionInvocation,
+): boolean {
   const handler = getActiveRegistration()?.handlers[actionId]
   if (!handler) return false
   try {
-    const result = handler()
+    const result = handler(invocation)
     if (result === false) return false
     observeHandlerResult(result, actionId)
   } catch (err) {

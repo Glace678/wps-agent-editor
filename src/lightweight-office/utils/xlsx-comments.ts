@@ -17,7 +17,12 @@ function noteText(note: unknown): string {
   return ''
 }
 
-export type FortuneCommentEntry = { r: number; c: number; value: string }
+export type FortuneCommentEntry = { r: number; c: number; value: string; isShow?: boolean }
+
+export type XlsxCommentMetadata = {
+  fallbackCommentsBySheet: Map<number, FortuneCommentEntry[]>
+  visibleCommentsBySheet: Map<number, Set<string>>
+}
 
 const COMMENTS_MARKER_LOWER = [99, 111, 109, 109, 101, 110, 116, 115] // "comments"
 
@@ -76,6 +81,8 @@ const ATTR_TARGET_PATTERN = /(?:^|\s)Target\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_TYPE_PATTERN = /(?:^|\s)Type\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_TARGET_MODE_PATTERN = /(?:^|\s)TargetMode\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_REF_PATTERN = /(?:^|\s)ref\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_STYLE_PATTERN = /(?:^|\s)style\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const ATTR_OBJECT_TYPE_PATTERN = /(?:^|\s)ObjectType\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 
 function extractAttr(attrs: string, pattern: RegExp): string | undefined {
   const match = pattern.exec(attrs)
@@ -201,22 +208,73 @@ function parseCommentsXml(xml: string): FortuneCommentEntry[] {
   return comments
 }
 
+function parseVmlVisibleComments(vmlXml: string): Set<string> {
+  const visible = new Set<string>()
+  const shapePattern = /<(?:[A-Za-z_][\w.-]*:)?shape\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?shape>/gi
+  let match: RegExpExecArray | null
+  while ((match = shapePattern.exec(vmlXml)) !== null) {
+    const shapeAttrs = match[1] ?? ''
+    const shapeBody = match[2] ?? ''
+    const clientDataMatch = /<(?:[A-Za-z_][\w.-]*:)?ClientData\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?ClientData>/i.exec(shapeBody)
+    if (!clientDataMatch) continue
+    const objectType = extractAttr(clientDataMatch[1] ?? '', ATTR_OBJECT_TYPE_PATTERN)
+    if (objectType?.toLowerCase() !== 'note') continue
+
+    const clientDataBody = clientDataMatch[2] ?? ''
+    const rowMatch = /<(?:[A-Za-z_][\w.-]*:)?Row\b[^>]*>\s*(\d+)\s*<\/(?:[A-Za-z_][\w.-]*:)?Row>/i.exec(clientDataBody)
+    const colMatch = /<(?:[A-Za-z_][\w.-]*:)?Column\b[^>]*>\s*(\d+)\s*<\/(?:[A-Za-z_][\w.-]*:)?Column>/i.exec(clientDataBody)
+    if (!rowMatch || !colMatch) continue
+    const r = Number.parseInt(rowMatch[1], 10)
+    const c = Number.parseInt(colMatch[1], 10)
+    if (!validCellCoord(r, c)) continue
+
+    let isVisible = false
+    const selfClosingVisible = /<(?:[A-Za-z_][\w.-]*:)?Visible\b[^>]*\/>/i.test(clientDataBody)
+    if (selfClosingVisible) {
+      isVisible = true
+    } else {
+      const visibleTagMatch = /<(?:[A-Za-z_][\w.-]*:)?Visible\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?Visible>/i.exec(clientDataBody)
+      if (visibleTagMatch) {
+        const rawText = (visibleTagMatch[1] ?? '').trim().toLowerCase()
+        isVisible = rawText === '' || rawText === 'true' || rawText === 't' || rawText === '1'
+      } else {
+        const styleAttr = extractAttr(shapeAttrs, ATTR_STYLE_PATTERN) ?? ''
+        const cssVisMatch = /(?:^|;)\s*visibility\s*:\s*([^;\s]+)/i.exec(styleAttr)
+        if (cssVisMatch && cssVisMatch[1].toLowerCase() === 'visible') {
+          isVisible = true
+        }
+      }
+    }
+
+    if (isVisible) {
+      visible.add(`${r}_${c}`)
+    }
+  }
+  return visible
+}
+
 /**
- * Fallback comment reader for blank cells omitted from `<sheetData>`.
+ * Extract fallback comments (for blank cells omitted from `<sheetData>`) and
+ * VML comment visibility metadata in a single ZIP pass.
  * Fast-paths out before loading JSZip when the archive has no comment parts.
  */
-export async function extractFallbackXlsxComments(
+export async function extractXlsxCommentMetadata(
   buffer: ArrayBuffer,
-): Promise<Map<number, FortuneCommentEntry[]>> {
-  const commentsBySheet = new Map<number, FortuneCommentEntry[]>()
-  if (!hasCommentsMarker(buffer)) return commentsBySheet
+): Promise<XlsxCommentMetadata> {
+  const fallbackCommentsBySheet = new Map<number, FortuneCommentEntry[]>()
+  const visibleCommentsBySheet = new Map<number, Set<string>>()
+  if (!hasCommentsMarker(buffer)) {
+    return { fallbackCommentsBySheet, visibleCommentsBySheet }
+  }
 
   try {
     const { default: JSZip } = await import('jszip')
     const zip = await JSZip.loadAsync(buffer) as unknown as ZipLike
     const workbookEntry = getZipEntry(zip, 'xl/workbook.xml')
     const workbookRelsEntry = getZipEntry(zip, 'xl/_rels/workbook.xml.rels')
-    if (!workbookEntry || !workbookRelsEntry) return commentsBySheet
+    if (!workbookEntry || !workbookRelsEntry) {
+      return { fallbackCommentsBySheet, visibleCommentsBySheet }
+    }
 
     const [workbookXml, workbookRelsXml] = await Promise.all([
       workbookEntry.async('string'),
@@ -239,7 +297,33 @@ export async function extractFallbackXlsxComments(
         if (!sheetRelsEntry) continue
 
         const sheetRelsXml = await sheetRelsEntry.async('string')
-        const commentPaths = parseRelationshipsXml(sheetRelsXml)
+        const sheetRels = parseRelationshipsXml(sheetRelsXml)
+
+        const vmlPaths = sheetRels
+          .filter((rel) => !rel.external && (
+            /\/vmlDrawing$/i.test(rel.type)
+            || (!rel.type && /(?:^|\/)vmlDrawing\d*\.vml$/i.test(rel.target))
+          ))
+          .map((rel) => resolveOpcPath(sheetPath, rel.target))
+
+        const visibleCoords = new Set<string>()
+        for (const vmlPath of vmlPaths) {
+          try {
+            const vmlEntry = getZipEntry(zip, vmlPath)
+            if (!vmlEntry) continue
+            const vmlXml = await vmlEntry.async('string')
+            for (const coord of parseVmlVisibleComments(vmlXml)) {
+              visibleCoords.add(coord)
+            }
+          } catch {
+            // Swallow corrupt VML XML so workbook opening never crashes.
+          }
+        }
+        if (visibleCoords.size > 0) {
+          visibleCommentsBySheet.set(sheetIndex, visibleCoords)
+        }
+
+        const commentPaths = sheetRels
           .filter((rel) => !rel.external && (
             /\/comments$/i.test(rel.type)
             || (!rel.type && /(?:^|\/)comments\d*\.xml$/i.test(rel.target))
@@ -253,27 +337,46 @@ export async function extractFallbackXlsxComments(
             const commentEntry = getZipEntry(zip, commentPath)
             if (!commentEntry) continue
             const commentXml = await commentEntry.async('string')
-            sheetComments.push(...parseCommentsXml(commentXml))
+            for (const comment of parseCommentsXml(commentXml)) {
+              sheetComments.push({
+                ...comment,
+                isShow: visibleCoords.has(`${comment.r}_${comment.c}`),
+              })
+            }
           } catch {
             // Swallow corrupt comment XML so workbook opening never crashes.
           }
         }
         if (sheetComments.length > 0) {
-          commentsBySheet.set(sheetIndex, sheetComments)
+          fallbackCommentsBySheet.set(sheetIndex, sheetComments)
         }
       } catch {
         // Swallow per-sheet relationship errors and continue with other sheets.
       }
     }
   } catch {
-    return new Map()
+    return { fallbackCommentsBySheet: new Map(), visibleCommentsBySheet: new Map() }
   }
 
-  return commentsBySheet
+  return { fallbackCommentsBySheet, visibleCommentsBySheet }
+}
+
+/**
+ * Fallback comment reader for blank cells omitted from `<sheetData>`.
+ * Fast-paths out before loading JSZip when the archive has no comment parts.
+ */
+export async function extractFallbackXlsxComments(
+  buffer: ArrayBuffer,
+): Promise<Map<number, FortuneCommentEntry[]>> {
+  const { fallbackCommentsBySheet } = await extractXlsxCommentMetadata(buffer)
+  return fallbackCommentsBySheet
 }
 
 /** Extract a Fortune `ps` comment descriptor for a single cell (single-pass import). */
-export function extractFortuneCellComment(cell: ExcelCell): Cell['ps'] | undefined {
+export function extractFortuneCellComment(
+  cell: ExcelCell,
+  isShow = false,
+): Cell['ps'] | undefined {
   const value = noteText((cell as { note?: unknown }).note)
   if (!value) return undefined
   return {
@@ -282,7 +385,7 @@ export function extractFortuneCellComment(cell: ExcelCell): Cell['ps'] | undefin
     width: null,
     height: null,
     value,
-    isShow: false,
+    isShow,
   }
 }
 
@@ -323,7 +426,7 @@ export function applyCommentsToCelldata(
       width: null,
       height: null,
       value: comment.value,
-      isShow: false,
+      isShow: Boolean(comment.isShow),
     }
     if (index !== undefined && celldata[index].v) {
       celldata[index] = { ...celldata[index], v: { ...celldata[index].v, ps } }
@@ -336,10 +439,119 @@ export function applyCommentsToCelldata(
   }
 }
 
-/** F2 export: a Fortune `ps` descriptor becomes an ExcelJS cell note. */
-export function applyFortuneCellComment(excelCell: ExcelCell, cell: Cell | null | undefined): void {
+/** F2 export: a Fortune `ps` descriptor becomes an ExcelJS cell note. Returns true if a note was written. */
+export function applyFortuneCellComment(excelCell: ExcelCell, cell: Cell | null | undefined): boolean {
   const value = cell?.ps?.value
   if (typeof value === 'string' && value.trim()) {
     excelCell.note = value
+    return true
   }
+  return false
+}
+
+function setVmlStyleVisible(shapeAttrs: string): string {
+  const styleAttrPattern = /(\sstyle\s*=\s*)(?:"([^"]*)"|'([^']*)')/i
+  if (styleAttrPattern.test(shapeAttrs)) {
+    return shapeAttrs.replace(styleAttrPattern, (_full, prefix: string, dq?: string, sq?: string) => {
+      const quote = dq !== undefined ? '"' : '\''
+      const rawStyle = dq ?? sq ?? ''
+      const nextStyle = /(?:^|;)\s*visibility\s*:\s*[^;]+/i.test(rawStyle)
+        ? rawStyle.replace(/(^|;)(\s*visibility\s*:\s*)[^;]+/i, '$1$2visible')
+        : `${rawStyle.replace(/;\s*$/, '')};visibility:visible`
+      return `${prefix}${quote}${nextStyle}${quote}`
+    })
+  }
+  return `${shapeAttrs} style="visibility:visible"`
+}
+
+function patchVmlVisibleShapes(vmlXml: string, visibleCoords: Set<string>): { xml: string; modified: boolean } {
+  let modified = false
+  const shapePattern = /(<(?:[A-Za-z_][\w.-]*:)?shape\b)([^>]*)(>)([\s\S]*?)(<\/(?:[A-Za-z_][\w.-]*:)?shape>)/gi
+  const patched = vmlXml.replace(
+    shapePattern,
+    (full, openPrefix: string, shapeAttrs: string, openSuffix: string, shapeBody: string, closeTag: string) => {
+      const clientDataPattern = /(<(?:[A-Za-z_][\w.-]*:)?ClientData\b([^>]*)>)([\s\S]*?)(<\/(?:[A-Za-z_][\w.-]*:)?ClientData>)/i
+      const clientDataMatch = clientDataPattern.exec(shapeBody)
+      if (!clientDataMatch) return full
+      const objectType = extractAttr(clientDataMatch[2] ?? '', ATTR_OBJECT_TYPE_PATTERN)
+      if (objectType?.toLowerCase() !== 'note') return full
+
+      const clientDataBody = clientDataMatch[3] ?? ''
+      const rowMatch = /<(?:[A-Za-z_][\w.-]*:)?Row\b[^>]*>\s*(\d+)\s*<\/(?:[A-Za-z_][\w.-]*:)?Row>/i.exec(clientDataBody)
+      const colMatch = /<(?:[A-Za-z_][\w.-]*:)?Column\b[^>]*>\s*(\d+)\s*<\/(?:[A-Za-z_][\w.-]*:)?Column>/i.exec(clientDataBody)
+      if (!rowMatch || !colMatch) return full
+      const r = Number.parseInt(rowMatch[1], 10)
+      const c = Number.parseInt(colMatch[1], 10)
+      if (!visibleCoords.has(`${r}_${c}`)) return full
+
+      const nextAttrs = setVmlStyleVisible(shapeAttrs)
+      const nextBody = shapeBody.replace(
+        clientDataPattern,
+        (_cdFull, cdOpen: string, _cdAttrs: string, cdInner: string, cdClose: string) => {
+          if (/<(?:[A-Za-z_][\w.-]*:)?Visible\b[^>]*\/>/i.test(cdInner)) {
+            return `${cdOpen}${cdInner}${cdClose}`
+          }
+          if (/<(?:[A-Za-z_][\w.-]*:)?Visible\b[^>]*>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?Visible>/i.test(cdInner)) {
+            return `${cdOpen}${cdInner.replace(/<(?:[A-Za-z_][\w.-]*:)?Visible\b[^>]*>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?Visible>/i, '<x:Visible/>')}${cdClose}`
+          }
+          return `${cdOpen}${cdInner}<x:Visible/>${cdClose}`
+        },
+      )
+      modified = true
+      return `${openPrefix}${nextAttrs}${openSuffix}${nextBody}${closeTag}`
+    },
+  )
+  return { xml: patched, modified }
+}
+
+/**
+ * ExcelJS 4.4.0 hardcodes `visibility:hidden` and omits `<x:Visible/>` in
+ * `xl/drawings/vmlDrawing*.vml`. Patch exported VML shapes for comments marked
+ * `ps.isShow === true` so Excel and reopened sessions keep them pinned.
+ */
+export async function patchVisibleCommentsInXlsxBuffer(
+  visibleCommentsBySheetId: Map<number, Set<string>>,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  if (visibleCommentsBySheetId.size === 0) return buffer
+
+  const { default: JSZip } = await import('jszip')
+  const zip = await JSZip.loadAsync(buffer)
+  const zipLike = zip as unknown as ZipLike
+  let modified = false
+
+  for (const [worksheetId, visibleCoords] of visibleCommentsBySheetId) {
+    if (visibleCoords.size === 0) continue
+    const sheetPath = `xl/worksheets/sheet${worksheetId}.xml`
+    const vmlPaths: string[] = []
+    const relsEntry = getZipEntry(zipLike, toRelsPath(sheetPath))
+    if (relsEntry) {
+      const relsXml = await relsEntry.async('string')
+      for (const rel of parseRelationshipsXml(relsXml)) {
+        if (!rel.external && (
+          /\/vmlDrawing$/i.test(rel.type)
+          || (!rel.type && /(?:^|\/)vmlDrawing\d*\.vml$/i.test(rel.target))
+        )) {
+          vmlPaths.push(resolveOpcPath(sheetPath, rel.target))
+        }
+      }
+    }
+    if (vmlPaths.length === 0) {
+      vmlPaths.push(`xl/drawings/vmlDrawing${worksheetId}.vml`)
+    }
+
+    for (const vmlPath of vmlPaths) {
+      const vmlFile = zip.file(vmlPath)
+      if (!vmlFile) continue
+      const vmlXml = await vmlFile.async('string')
+      const patched = patchVmlVisibleShapes(vmlXml, visibleCoords)
+      if (patched.modified) {
+        zip.file(vmlPath, patched.xml)
+        modified = true
+      }
+    }
+  }
+
+  if (!modified) return buffer
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }
