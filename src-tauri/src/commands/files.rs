@@ -70,6 +70,7 @@ fn list_files_in_dir(
     let directory = files
         .access
         .resolve(owner, path, grant_id, false, Some(true))?;
+    files.sweep_granted_dir_once(&directory);
     operations::list_directory(owner, grant_id, &directory, &files.access)
 }
 
@@ -2125,5 +2126,56 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[test]
+    fn list_files_in_dir_sweeps_stale_wae_temp_files_once() {
+        use std::time::{Duration, Instant, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let doc = workspace.join("notes.txt");
+        let stale_wae = workspace.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let fresh_wae = workspace.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let foreign_tmp = workspace.join(format!(".otherapp.{}.tmp", uuid::Uuid::new_v4()));
+
+        for path in [&doc, &stale_wae, &fresh_wae, &foreign_tmp] {
+            std::fs::write(path, b"data").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_wae)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+
+        let services =
+            FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap();
+        let dir_grant = services
+            .access
+            .grant_existing("main", &workspace, false, GrantSource::Dialog)
+            .unwrap();
+
+        let entries =
+            list_files_in_dir("main", &dir_grant.path, &dir_grant.grant_id, &services).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "notes.txt");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stale_wae.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !stale_wae.exists(),
+            "list_files_in_dir must trigger cleanup of stale .wae.<uuid>.tmp"
+        );
+        assert!(
+            fresh_wae.exists(),
+            "fresh .wae.<uuid>.tmp must be preserved"
+        );
+        assert!(foreign_tmp.exists(), "foreign temp file must be preserved");
+        assert!(doc.exists(), "regular document must be preserved");
     }
 }
