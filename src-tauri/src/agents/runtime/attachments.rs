@@ -90,27 +90,30 @@ async fn render_attachment_at_path(
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
         let (converted, target_extension) = match extension.as_str() {
             "doc" | "odt" => (
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_word(path) => result?,
-                },
+                await_legacy_attachment_preparation_with_timeout(
+                    crate::documents::converter::prepare_word(path),
+                    MAX_ATTACHMENT_EXTRACTION_TIME,
+                    cancellation,
+                )
+                .await?,
                 "docx",
             ),
             "ppt" | "odp" => (
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_presentation(path) => result?,
-                },
+                await_legacy_attachment_preparation_with_timeout(
+                    crate::documents::converter::prepare_presentation(path),
+                    MAX_ATTACHMENT_EXTRACTION_TIME,
+                    cancellation,
+                )
+                .await?,
                 "pptx",
             ),
             "xls" => (
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_spreadsheet(path) => result?,
-                },
+                await_legacy_attachment_preparation_with_timeout(
+                    crate::documents::converter::prepare_spreadsheet(path),
+                    MAX_ATTACHMENT_EXTRACTION_TIME,
+                    cancellation,
+                )
+                .await?,
                 "xlsx",
             ),
             _ => unreachable!("legacy extension checked"),
@@ -170,6 +173,27 @@ async fn render_attachment_at_path(
         read_truncated,
         maximum_chars,
     ))
+}
+
+async fn await_legacy_attachment_preparation_with_timeout<T, F>(
+    future: F,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> AppResult<T>
+where
+    F: std::future::Future<Output = AppResult<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(provider::cancelled_error()),
+        timed = tokio::time::timeout(timeout, future) => match timed {
+            Ok(result) => result,
+            Err(_) => Err(AppError::new(
+                crate::error::codes::ATTACHMENT_TIMEOUT,
+                "Attachment text extraction exceeded 20 seconds",
+            )),
+        }
+    }
 }
 
 pub(super) async fn await_attachment_extraction(
@@ -3384,5 +3408,75 @@ mod tests {
 
         let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
         assert_eq!(bounded.chars().count(), 41);
+    }
+
+    #[tokio::test]
+    async fn legacy_attachment_preparation_times_out_and_drops_stalled_future() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let cancellation = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+
+        let err = await_legacy_attachment_preparation_with_timeout(
+            async move {
+                let _guard = flag;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<Vec<u8>, AppError>(Vec::new())
+            },
+            Duration::from_millis(50),
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code, crate::error::codes::ATTACHMENT_TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "legacy attachment preparation timeout waited too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stalled legacy preparation future was not dropped on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_attachment_preparation_honors_cancellation_and_normal_completion() {
+        let cancellation = CancellationToken::new();
+        let trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            trigger.cancel();
+        });
+
+        let err = await_legacy_attachment_preparation_with_timeout(
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<Vec<u8>, AppError>(Vec::new())
+            },
+            Duration::from_secs(20),
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::CANCELLED);
+
+        let active_token = CancellationToken::new();
+        let bytes = await_legacy_attachment_preparation_with_timeout(
+            async { Ok::<Vec<u8>, AppError>(b"converted-ooxml".to_vec()) },
+            Duration::from_secs(20),
+            &active_token,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"converted-ooxml");
     }
 }
