@@ -52,9 +52,13 @@ const docxBytesPromise = createShortcutTestDocx()
 async function installWordShortcutsMock(page: Page): Promise<void> {
   const bytes = Array.from(await docxBytesPromise)
   await page.addInitScript((rawBytes: number[]) => {
+    const STORAGE_KEY = '__WAE_WORD_SHORTCUT_MOCK_DOCX__'
     const savedWrites: Array<{ grantId: string; bytes: number[] }> = []
     let selectSaveFileCalls = 0
-    let currentBytes: Uint8Array = Uint8Array.from(rawBytes)
+    const persistedRaw = window.sessionStorage.getItem(STORAGE_KEY)
+    let currentBytes: Uint8Array = persistedRaw
+      ? Uint8Array.from(JSON.parse(persistedRaw) as number[])
+      : Uint8Array.from(rawBytes)
 
     Object.assign(window, {
       __WORD_SHORTCUT_MOCK__: {
@@ -112,6 +116,11 @@ async function installWordShortcutsMock(page: Page): Promise<void> {
               ? Uint8Array.from(args)
               : new Uint8Array()
         currentBytes = data
+        try {
+          window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(data)))
+        } catch {
+          // Ignore sessionStorage quota errors in mock
+        }
         savedWrites.push({
           grantId: options?.headers?.['x-wae-grant-id'] ?? '',
           bytes: Array.from(data),
@@ -345,4 +354,106 @@ test('Word keyboard shortcuts work end-to-end and persist into exported DOCX XML
   const alignParaMatch = docXml.match(/<w:p\b[^>]*>(?:(?!<\/w:p>).)*AlignmentTargetParagraph(?:(?!<\/w:p>).)*<\/w:p>/)
   expect(alignParaMatch).not.toBeNull()
   expect(alignParaMatch?.[0]).toMatch(/<w:b(?:\s|\/|>)/)
+})
+
+test('Ctrl+K expands overflow menu and persists hyperlink at 760x800 narrow viewport', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installWordShortcutsMock(page)
+  await page.setViewportSize({ width: 760, height: 800 })
+  await page.goto('/')
+  await page.locator('.superdoc-toolbar').waitFor({ timeout: 30_000 })
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(600)
+
+  // Verify the overflow trigger is visible and the link button is NOT directly mounted in the primary toolbar.
+  const overflowTrigger = page.locator('.overflow-menu-trigger button, [data-item="btn-overflow"]').first()
+  await expect(overflowTrigger).toBeVisible({ timeout: 10_000 })
+  const primaryLinkCount = await page.evaluate(() => {
+    const candidates = Array.from(
+      document.querySelectorAll<HTMLElement>('[aria-label="Link dropdown"], [data-item="btn-link"]'),
+    )
+    return candidates.filter((el) => !el.closest('.superdoc-toolbar-overflow')).length
+  })
+  expect(primaryLinkCount).toBe(0)
+
+  // Edge case: when the overflow menu is already open, Ctrl+K must not toggle it closed;
+  // it should directly open the link popover from the mounted overflow toolbar.
+  await clickLineContaining(page, 'Alpha')
+  await overflowTrigger.click()
+  await expect(page.locator('.superdoc-toolbar-overflow')).toBeVisible({ timeout: 5_000 })
+  await page.keyboard.press('Control+k')
+  const linkPopover = page.locator('.link-input-ctn')
+  await expect(linkPopover).toBeVisible({ timeout: 5_000 })
+  const urlInput = linkPopover.locator('.url-input-row input:not([readonly])').first()
+  await expect(urlInput).toBeFocused()
+
+  // Close the popover and overflow menu by clicking back into the document.
+  await clickLineContaining(page, 'AlignmentTargetParagraph')
+  await expect(linkPopover).toBeHidden({ timeout: 5_000 })
+  await expect(page.locator('.superdoc-toolbar-overflow')).toBeHidden({ timeout: 5_000 })
+
+  // Select body text and press Ctrl+K while overflow is closed to open the link popover through two-stage expansion.
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await page.waitForTimeout(100)
+  await page.keyboard.press('Control+k')
+
+  await expect(linkPopover).toBeVisible({ timeout: 5_000 })
+  await expect(urlInput).toBeFocused()
+
+  if (process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR) {
+    await page.screenshot({
+      path: `${process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR}/word-link-popover-overflow-760x800.png`,
+    })
+  }
+
+  // Fill a valid hyperlink URL and submit with Enter.
+  const targetUrl = 'https://example.com/overflow-link'
+  await urlInput.fill(targetUrl)
+  await page.keyboard.press('Enter')
+  await expect(linkPopover).toBeHidden({ timeout: 5_000 })
+  await page.waitForTimeout(200)
+
+  // Trigger Save As (Ctrl+Shift+S) and inspect exported DOCX XML.
+  await page.keyboard.press('Control+Shift+S')
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const mock = (window as unknown as {
+        __WORD_SHORTCUT_MOCK__?: { getSelectSaveFileCalls: () => number; getSavedWrites: () => Array<{ bytes: number[] }> }
+      }).__WORD_SHORTCUT_MOCK__
+      return {
+        selectCalls: mock?.getSelectSaveFileCalls() ?? 0,
+        writes: mock?.getSavedWrites().length ?? 0,
+      }
+    })
+  }, { timeout: 15_000 }).toEqual({ selectCalls: 1, writes: 1 })
+
+  const exportedBytes = await page.evaluate(() => {
+    const mock = (window as unknown as {
+      __WORD_SHORTCUT_MOCK__?: { getSavedWrites: () => Array<{ bytes: number[] }> }
+    }).__WORD_SHORTCUT_MOCK__
+    return mock?.getSavedWrites().at(-1)?.bytes ?? []
+  })
+  expect(exportedBytes.length).toBeGreaterThan(500)
+
+  const exportedZip = await JSZip.loadAsync(Uint8Array.from(exportedBytes))
+  const docXml = await exportedZip.file('word/document.xml')?.async('string')
+  const relsXml = await exportedZip.file('word/_rels/document.xml.rels')?.async('string')
+  expect(docXml).toBeTruthy()
+  expect(relsXml).toBeTruthy()
+  expect(docXml).toMatch(/<w:hyperlink\b/)
+  expect(docXml).toContain('AlignmentTargetParagraph')
+  expect(relsXml).toContain(targetUrl)
+
+  // Reopen the saved document via reload and verify the hyperlink persisted in the rendered document.
+  await page.reload()
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(600)
+  const reopenedHref = await page.evaluate(() => {
+    const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>('.ProseMirror a[href]'))
+    return anchors.map((a) => ({ href: a.getAttribute('href'), text: a.textContent ?? '' }))
+  })
+  expect(
+    reopenedHref.some((entry) => entry.href === targetUrl && entry.text.includes('AlignmentTargetParagraph')),
+  ).toBe(true)
 })

@@ -1853,47 +1853,196 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       return true
     }
 
+    let linkPopoverRequestId = 0
+    let linkPopoverRafId: number | null = null
+    const cancelPendingLinkPopover = () => {
+      linkPopoverRequestId += 1
+      if (linkPopoverRafId !== null) {
+        cancelAnimationFrame(linkPopoverRafId)
+        linkPopoverRafId = null
+      }
+    }
+
+    const isControlDisabled = (el: HTMLElement | null): boolean =>
+      Boolean(
+        el && (
+          (el as HTMLButtonElement).disabled
+          || el.getAttribute('aria-disabled') === 'true'
+          || el.classList.contains('sd-disabled')
+          || el.closest('.sd-disabled')
+        ),
+      )
+
+    const focusLinkPopoverInput = (popover: Element): void => {
+      const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
+        ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
+      if (urlInput) {
+        urlInput.focus({ preventScroll: true })
+        urlInput.select()
+      }
+    }
+
     const openLinkPopover = (): boolean => {
-      if (!canRunEditingCommand()) return false
+      if (!canRunEditingCommand() || documentModeRef.current === 'viewing') return false
+
+      const existingPopover = globalThis.document.querySelector('.link-input-ctn')
+      if (existingPopover) {
+        cancelPendingLinkPopover()
+        focusLinkPopoverInput(existingPopover)
+        return true
+      }
+
+      type ToolbarItemState = {
+        name?: { value?: string }
+        type?: string
+        expand?: { value: boolean }
+        disabled?: { value?: boolean }
+      }
       const inst = (instanceRef.current ?? superdocInstance) as WordSuperdocWithCleanups | null
       const toolbar = inst?.toolbar as {
-        getToolbarItemByName?: (name: string) => { expand?: { value: boolean } } | undefined
+        toolbarItems?: ToolbarItemState[]
+        overflowItems?: ToolbarItemState[]
+        getToolbarItemByName?: (name: string) => ToolbarItemState | undefined
       } | null | undefined
 
-      let opened = false
+      const root = editorRootRef.current
       const linkItem = toolbar?.getToolbarItemByName?.('link')
+      if (linkItem?.disabled?.value) return false
+
+      const findPrimaryLinkButton = (): HTMLElement | null => {
+        if (!root) return null
+        const candidates = root.querySelectorAll<HTMLElement>(
+          '[aria-label="Link dropdown"], [data-item="btn-link"]',
+        )
+        for (const candidate of candidates) {
+          if (!candidate.closest('.superdoc-toolbar-overflow')) return candidate
+        }
+        return null
+      }
+
+      const findOverflowLinkButton = (): HTMLElement | null =>
+        root?.querySelector<HTMLElement>(
+          '.superdoc-toolbar-overflow [aria-label="Link dropdown"], .superdoc-toolbar-overflow [data-item="btn-link"]',
+        ) ?? null
+
+      const scheduleFocusLinkInput = (requestId: number) => {
+        let attempts = 0
+        const focusLinkInput = () => {
+          linkPopoverRafId = null
+          if (requestId !== linkPopoverRequestId) return
+          const popover = globalThis.document.querySelector('.link-input-ctn')
+          if (popover) {
+            focusLinkPopoverInput(popover)
+            return
+          }
+          attempts += 1
+          if (attempts < 20) {
+            linkPopoverRafId = requestAnimationFrame(focusLinkInput)
+          }
+        }
+        linkPopoverRafId = requestAnimationFrame(focusLinkInput)
+      }
+
+      const primaryLinkBtn = findPrimaryLinkButton()
+      const isLinkInOverflow = Boolean(
+        toolbar?.overflowItems?.some((item) => item === linkItem || item.name?.value === 'link'),
+      )
+
+      if (isLinkInOverflow && !primaryLinkBtn) {
+        const overflowItem = toolbar?.getToolbarItemByName?.('overflow')
+          ?? toolbar?.toolbarItems?.find((item) => item.type === 'overflow' || item.name?.value === 'overflow')
+        const isOverflowOpen = Boolean(overflowItem?.expand?.value)
+          || Boolean(root?.querySelector('.superdoc-toolbar-overflow'))
+
+        if (!isOverflowOpen) {
+          if (overflowItem?.disabled?.value) return false
+          const overflowTrigger = root?.querySelector<HTMLElement>(
+            '.overflow-menu-trigger button, [aria-label="Overflow items"], [data-item="btn-overflow"]',
+          ) ?? null
+          if (isControlDisabled(overflowTrigger)) return false
+
+          cancelPendingLinkPopover()
+          const requestId = linkPopoverRequestId
+
+          if (overflowTrigger) {
+            overflowTrigger.click()
+          } else if (overflowItem?.expand) {
+            overflowItem.expand.value = true
+          } else {
+            return false
+          }
+
+          let mountAttempts = 0
+          const pollOverflowLinkButton = () => {
+            linkPopoverRafId = null
+            if (requestId !== linkPopoverRequestId) return
+            const overflowLinkBtn = findOverflowLinkButton()
+            if (overflowLinkBtn) {
+              if (isControlDisabled(overflowLinkBtn) || linkItem?.disabled?.value) return
+              overflowLinkBtn.click()
+              if (linkItem?.expand && !linkItem.expand.value) {
+                linkItem.expand.value = true
+              }
+              scheduleFocusLinkInput(requestId)
+              return
+            }
+            mountAttempts += 1
+            if (mountAttempts < 20) {
+              linkPopoverRafId = requestAnimationFrame(pollOverflowLinkButton)
+            }
+          }
+          linkPopoverRafId = requestAnimationFrame(pollOverflowLinkButton)
+          return true
+        }
+
+        cancelPendingLinkPopover()
+        const requestId = linkPopoverRequestId
+        const openFromOverflow = (overflowLinkBtn: HTMLElement): boolean => {
+          if (isControlDisabled(overflowLinkBtn) || linkItem?.disabled?.value) return false
+          overflowLinkBtn.click()
+          if (linkItem?.expand && !linkItem.expand.value) {
+            linkItem.expand.value = true
+          }
+          scheduleFocusLinkInput(requestId)
+          return true
+        }
+
+        const mountedOverflowLinkBtn = findOverflowLinkButton()
+        if (mountedOverflowLinkBtn) {
+          return openFromOverflow(mountedOverflowLinkBtn)
+        }
+
+        let mountAttempts = 0
+        const pollOverflowLinkButton = () => {
+          linkPopoverRafId = null
+          if (requestId !== linkPopoverRequestId) return
+          const overflowLinkBtn = findOverflowLinkButton()
+          if (overflowLinkBtn) {
+            openFromOverflow(overflowLinkBtn)
+            return
+          }
+          mountAttempts += 1
+          if (mountAttempts < 20) {
+            linkPopoverRafId = requestAnimationFrame(pollOverflowLinkButton)
+          }
+        }
+        linkPopoverRafId = requestAnimationFrame(pollOverflowLinkButton)
+        return true
+      }
+
+      cancelPendingLinkPopover()
+      const requestId = linkPopoverRequestId
+      let opened = false
       if (linkItem?.expand) {
         linkItem.expand.value = true
         opened = true
-      } else {
-        const linkBtn = editorRootRef.current?.querySelector<HTMLElement>(
-          '[aria-label="Link dropdown"], [data-item="btn-link"]',
-        )
-        if (linkBtn) {
-          linkBtn.click()
-          opened = true
-        }
+      } else if (primaryLinkBtn && !isControlDisabled(primaryLinkBtn)) {
+        primaryLinkBtn.click()
+        opened = true
       }
       if (!opened) return false
 
-      let attempts = 0
-      const focusLinkInput = () => {
-        const popover = globalThis.document.querySelector('.link-input-ctn')
-        if (popover) {
-          const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
-            ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
-          if (urlInput) {
-            urlInput.focus({ preventScroll: true })
-            urlInput.select()
-          }
-          return
-        }
-        attempts += 1
-        if (attempts < 20) {
-          requestAnimationFrame(focusLinkInput)
-        }
-      }
-      requestAnimationFrame(focusLinkInput)
+      scheduleFocusLinkInput(requestId)
       return true
     }
 
@@ -2045,7 +2194,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     onRegisterShortcuts(handlers)
-    return () => onRegisterShortcuts(null)
+    return () => {
+      cancelPendingLinkPopover()
+      onRegisterShortcuts(null)
+    }
   }, [
     applyZoomWithAnchor,
     armDirtyTracking,
