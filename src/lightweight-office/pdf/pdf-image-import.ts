@@ -34,8 +34,19 @@ async function transcodeWebpToPng(data: ArrayBuffer): Promise<ArrayBuffer> {
   }
 }
 
-/** Reading/decoding is asynchronous. The caller supplies the identity of the worker which received the file. */
-export async function preparePdfImage(file: File, language: LanguageCode, target: ImageTarget, isCurrent: () => boolean) {
+export interface PreparedPdfImageBytes {
+  data: ArrayBuffer
+  mimeType: PdfImageAnnotationRecord['mimeType']
+  width: number
+  height: number
+}
+
+/** Validate, read, and transcode (WebP -> PNG) an image file without computing placement geometry. */
+export async function preparePdfImageBytes(
+  file: File,
+  language: LanguageCode,
+  isCurrent: () => boolean,
+): Promise<PreparedPdfImageBytes | null> {
   if (file.size <= 0 || file.size > MAX_IMAGE_BYTES) throw new Error(pdfMessage(language, 'imageTooLarge'))
   const mime = file.type
   if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp') throw new Error(pdfMessage(language, 'invalidImage'))
@@ -56,19 +67,36 @@ export async function preparePdfImage(file: File, language: LanguageCode, target
     if (data.byteLength <= 0 || data.byteLength > MAX_IMAGE_BYTES) throw new Error(pdfMessage(language, 'imageTooLarge'))
     if (detectImageMime(new Uint8Array(data)) === 'image/png') outputMime = 'image/png'
   }
-  const aspect = dimensions.height / dimensions.width
-  let width = Math.min(0.6, Math.max(0.08, dimensions.width / target.width))
-  let height = width * target.width * aspect / target.height
-  if (height > 0.8) {
-    height = 0.8
-    width = Math.min(0.6, Math.max(0.04, height * target.height / (aspect * target.width)))
-  } else if (height < 0.04) {
-    height = 0.04
+  return {
+    data,
+    mimeType: outputMime,
+    width: dimensions.width,
+    height: dimensions.height,
   }
-  const viewRect = normalizePdfRect({ x: (1 - width) / 2, y: 0.06, width, height })
+}
+
+/** Reading/decoding is asynchronous. The caller supplies the identity of the worker which received the file. */
+export async function preparePdfImage(file: File, language: LanguageCode, target: ImageTarget, isCurrent: () => boolean) {
+  const prepared = await preparePdfImageBytes(file, language, isCurrent)
+  if (!prepared) return null
+  const swapped = target.rotation === 90 || target.rotation === 270
+  const canonicalWidth = Math.max(swapped ? target.height : target.width, 1)
+  const canonicalHeight = Math.max(swapped ? target.width : target.height, 1)
+  const aspect = prepared.height / prepared.width
+  let boxW = Math.min(0.6, Math.max(0.08, prepared.width / canonicalWidth))
+  let boxH = boxW * canonicalWidth * aspect / canonicalHeight
+  if (boxH > 0.8) {
+    boxH = 0.8
+    boxW = Math.min(0.6, Math.max(0.04, boxH * canonicalHeight / (aspect * canonicalWidth)))
+  } else if (boxH < 0.04) {
+    boxH = 0.04
+  }
+  const viewWidth = swapped ? boxH : boxW
+  const viewHeight = swapped ? boxW : boxH
+  const viewRect = normalizePdfRect({ x: (1 - viewWidth) / 2, y: 0.06, width: viewWidth, height: viewHeight })
   const record: PdfImageAnnotationRecord = {
-    id: crypto.randomUUID(), type: 'image', pageIndex: target.pageIndex, mimeType: outputMime,
+    id: crypto.randomUUID(), type: 'image', pageIndex: target.pageIndex, mimeType: prepared.mimeType,
     rect: pdfViewToCanonicalRect(viewRect, target.rotation),
   }
-  return { data, record }
+  return { data: prepared.data, record }
 }

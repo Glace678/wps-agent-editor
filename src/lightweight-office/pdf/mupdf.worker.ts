@@ -1,30 +1,37 @@
 import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
-import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
-import { mutationResult, mutationTransfer, openResult } from './mupdf-annotations'
-import { extractText, renderPage, saveDocument, textLayerForPage } from './mupdf-content'
-import { createImageAnnotation, deleteAnnotation, deletePageImage, replaceBodyText, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { PdfFontLruCache } from './worker/font-cache'
+import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
+import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
+import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
+import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
 const pendingQueue: PdfWorkerRequest[] = []
 let draining = false
 let latestRenderEpochByDoc: { documentId: string; epoch: number } | null = null
+let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
 
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
     && request.type !== 'loadTextLayer'
     && request.type !== 'extractText'
+    && request.type !== 'searchText'
+    && request.type !== 'renderStampPreview'
     && request.type !== 'warmup'
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
+    && request.type !== 'cancelSearch'
 }
 
 function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'render') return request.priority === 'low' ? 2 : 0
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
-  if (request.type === 'extractText') return 4
-  return 5
+  if (request.type === 'renderStampPreview') return 2
+  if (request.type === 'searchText') return 4
+  if (request.type === 'extractText') return 5
+  return 6
 }
 
 function scheduleMacrotask(callback: () => void): void {
@@ -45,6 +52,9 @@ function collectWorkerTelemetry(): PdfWorkerMemoryTelemetry {
   return {
     ...(wasmMemoryBytes !== null ? { wasmMemoryBytes } : {}),
     shrinkStoreCalls: getShrinkStoreCalls(),
+    cachedCustomFonts: current ? current.fonts.customSize : 0,
+    cachedCustomFontBytes: current ? current.fonts.customBytes : 0,
+    journalSteps: current ? getJournalStepCount(current) : 0,
   }
 }
 
@@ -52,7 +62,10 @@ function disposeCurrent(): void {
   renderedPixelsSinceTrim = 0
   renderCountSinceTrim = 0
   if (!current) return
-  for (const font of current.fonts.values()) destroyObject(font)
+  current.password = undefined
+  current.fonts.clear()
+  current.annotationsByPage?.clear()
+  current.annotationPageById?.clear()
   destroyObject(current.document)
   current = null
   try {
@@ -77,6 +90,10 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'warmup') {
     return { result: { ready: true } }
   }
+  if (request.type === 'optimizeSavedPdf') {
+    const result = optimizeSavedPdfBuffer(request.data)
+    return { result, transfer: [result.data] }
+  }
   if (request.type === 'open') {
     // Construct the new document BEFORE disposing the current one: if opening
     // fails we must not have already destroyed the (possibly dirty) previous doc.
@@ -100,8 +117,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         encrypted: needsPassword || Boolean(encryption && encryption !== 'none'),
         authenticated: !needsPassword,
         journalEnabled: false,
-        fonts: new Map(),
+        savedJournalPosition: 0,
+        fonts: new PdfFontLruCache<CachedMuPdfFont>(),
         fontDescriptors: new Map(),
+        annotationsByPage: new Map(),
+        annotationPageById: new Map(),
       }
       const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,
@@ -124,11 +144,6 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
 
   if (request.type === 'close') {
-    // Idempotent close (behavior change, wps_09 A-5): closing an already
-    // closed or stale document returns { closed: true } instead of throwing
-    // stale-document, so a duplicated close (unmount + tab switch) cannot
-    // surface a spurious error. Registered here as the externally observable
-    // protocol change; no renderer path relies on the stale throw.
     if (current && current.documentId === request.documentId) disposeCurrent()
     return { result: { closed: true } }
   }
@@ -143,8 +158,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       return { result: { authenticated: false } }
     }
     // MuPDF's needsPassword() remains true for an encrypted file after a
-    // successful unlock. Retain that authorization only on this document.
+    // successful unlock. Retain that authorization (and password in worker RAM
+    // only, for scratch-copy font subsetting on save) on this document alone.
     state.authenticated = true
+    const { password: pwd } = request
+    state.password = pwd
     const document = openResult(state)
     return { result: { authenticated: true, document }, transfer: mutationTransfer(document) }
   }
@@ -156,6 +174,10 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       request.pageIndex,
       request.targetWidth,
       request.rotation,
+      {
+        includeWaeAnnotations: request.includeWaeAnnotations === true,
+        format: request.format,
+      },
     )
     renderedPixelsSinceTrim += result.width * result.height
     renderCountSinceTrim += 1
@@ -167,7 +189,8 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       renderedPixelsSinceTrim = 0
       renderCountSinceTrim = 0
     }
-    const supersededWhileRendering = request.epoch !== undefined
+    const supersededWhileRendering = !request.includeWaeAnnotations
+      && request.epoch !== undefined
       && latestRenderEpochByDoc?.documentId === request.documentId
       && request.epoch < latestRenderEpochByDoc.epoch
     if (supersededWhileRendering) {
@@ -177,6 +200,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     const transfer: Transferable[] = []
     if (result.bitmap) transfer.push(result.bitmap)
     else if (result.rgba) transfer.push(result.rgba)
+    else if (result.png) transfer.push(result.png)
     return { result, transfer }
   }
   if (request.type === 'extractText') {
@@ -185,6 +209,14 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         startPage: request.startPage,
         endPage: request.endPage,
         search: request.search,
+      }),
+    }
+  }
+  if (request.type === 'searchText') {
+    return {
+      result: searchDocumentText(state, request.query, {
+        maxHits: request.maxHits,
+        epoch: request.epoch,
       }),
     }
   }
@@ -198,11 +230,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
     return { result: textLayerForPage(state, request.pageIndex) }
   }
+  if (request.type === 'renderStampPreview') {
+    const result = renderStampPreview(state, request.annotationId, request.pageIndex)
+    return { result, transfer: [result.previewPng] }
+  }
   if (request.type === 'upsertText') {
+    let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Edit PDF text', () => {
-      upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
+      affectedPage = upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -220,7 +257,18 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         request.auxFonts,
       )
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'batchReplaceText') {
+    let dirtyPages: number[] = []
+    withOperation(state, 'Replace PDF text', () => {
+      dirtyPages = batchReplaceText(state, request.steps)
+    })
+    const result = mutationResult(state, { dirtyPages })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -230,32 +278,40 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
     })
-    const result = mutationResult(state, { previewImageIds: new Set([request.annotation.id]) })
+    const result = mutationResult(state, {
+      dirtyPages: [request.annotation.pageIndex],
+      previewImageIds: new Set([request.annotation.id]),
+    })
     return {
       result,
       transfer: mutationTransfer(result),
     }
   }
   if (request.type === 'updateGeometry') {
+    let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Move or resize PDF annotation', () => {
-      updateAnnotationGeometry(state, request.annotation)
+      affectedPage = updateAnnotationGeometry(state, request.annotation)
     })
-    const result = mutationResult(
-      state,
-      request.annotation.type === 'image'
+    const result = mutationResult(state, {
+      dirtyPages: [affectedPage],
+      ...(request.annotation.type === 'image'
         ? { previewImageIds: new Set([request.annotation.id]) }
-        : undefined,
-    )
+        : {}),
+    })
     return {
       result,
       transfer: mutationTransfer(result),
     }
   }
   if (request.type === 'deleteAnnotation') {
+    let affectedPage: number | undefined
     withOperation(state, 'Delete PDF annotation', () => {
-      deleteAnnotation(state, request.annotationId)
+      affectedPage = deleteAnnotation(state, request.annotationId)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(
+      state,
+      affectedPage !== undefined ? { dirtyPages: [affectedPage] } : undefined,
+    )
     return {
       result,
       transfer: mutationTransfer(result),
@@ -265,25 +321,102 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     withOperation(state, 'Delete PDF image', () => {
       deletePageImage(state, request.pageIndex, request.rect)
     })
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
     return {
       result,
       transfer: mutationTransfer(result),
     }
   }
+  if (request.type === 'replacePageImage') {
+    withOperation(state, 'Replace PDF image', () => {
+      replacePageImage(state, request.pageIndex, request.rect, request.annotation, request.imageData)
+    })
+    const result = mutationResult(state, {
+      dirtyPages: [request.pageIndex],
+      previewImageIds: new Set([request.annotation.id]),
+    })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'rotatePages') {
+    withOperation(state, 'Rotate PDF pages', () => {
+      rotatePages(state, request.pageIndices, request.delta)
+    })
+    const result = mutationResult(state, { includePages: true, fullRebuild: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'insertBlankPage') {
+    withOperation(state, 'Insert blank PDF page', () => {
+      insertBlankPage(state, request.index, request.width, request.height)
+    })
+    const result = mutationResult(state, { includePages: true, fullRebuild: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'deletePages') {
+    withOperation(state, 'Delete PDF pages', () => {
+      deletePages(state, request.pageIndices)
+    })
+    const result = mutationResult(state, { includePages: true, fullRebuild: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'reorderPages') {
+    withOperation(state, 'Reorder PDF pages', () => {
+      reorderPages(state, request.order)
+    })
+    const result = mutationResult(state, { includePages: true, fullRebuild: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'mergePdf') {
+    withOperation(state, 'Merge PDF pages', () => {
+      mergePdf(state, request.data, request.insertAt)
+    })
+    const result = mutationResult(state, { includePages: true, fullRebuild: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'extractPages') {
+    const result = extractPages(state, request.pageIndices)
+    return { result, transfer: [result.data] }
+  }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
     if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
-    const result = mutationResult(state, { previewImageIds: 'all' })
+    const result = mutationResult(state, { fullRebuild: true, includePages: true })
     return {
       result,
       transfer: mutationTransfer(result),
     }
   }
   if (request.type === 'save') {
-    const result = saveDocument(state)
+    const result = saveDocument(state, {
+      ephemeralThresholdBytes: request.ephemeralThresholdBytes,
+    })
     return { result, transfer: [result.data] }
+  }
+  if (request.type === 'markSaved') {
+    markDocumentSaved(state)
+    const result = mutationResult(state)
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
   }
 
   throw new PdfWorkerError('unsupported-request', 'Unsupported PDF worker request')
@@ -293,12 +426,18 @@ function postResponse(response: PdfWorkerResponse, transfer: Transferable[] = []
   self.postMessage(response, { transfer })
 }
 
-function postError(request: PdfWorkerRequest, code: string, message: string): void {
+function postError(
+  request: PdfWorkerRequest,
+  code: string,
+  message: string,
+  telemetry?: PdfWorkerMemoryTelemetry,
+): void {
   postResponse({
     requestId: request.requestId,
     documentId: request.documentId,
     ok: false,
     error: { code, message },
+    ...(telemetry ? { telemetry } : {}),
   })
 }
 
@@ -311,6 +450,28 @@ function recordLatestRenderEpoch(documentId: string, epoch: number | undefined):
   }
 }
 
+function recordLatestSearchEpoch(documentId: string, epoch: number | undefined): void {
+  if (epoch === undefined) return
+  if (!latestSearchEpochByDoc || latestSearchEpochByDoc.documentId !== documentId) {
+    latestSearchEpochByDoc = { documentId, epoch }
+  } else if (epoch > latestSearchEpochByDoc.epoch) {
+    latestSearchEpochByDoc.epoch = epoch
+  }
+}
+
+function cancelQueuedSearches(documentId: string, minEpoch?: number): void {
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'searchText' || existing.documentId !== documentId) continue
+    const staleEpoch = minEpoch === undefined
+      || (existing.epoch !== undefined && existing.epoch < minEpoch)
+    if (staleEpoch) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'search-cancelled', 'Superseded by a newer search request')
+    }
+  }
+}
+
 function cancelQueuedRenders(
   documentId: string,
   keepPages?: readonly number[],
@@ -320,6 +481,7 @@ function cancelQueuedRenders(
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
     if (existing.type !== 'render' || existing.documentId !== documentId) continue
+    if (existing.includeWaeAnnotations) continue
     const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
     const staleEpoch = minEpoch !== undefined
       && existing.epoch !== undefined
@@ -374,19 +536,31 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
     const firstBarrier = pendingQueue.findIndex(isBarrierRequest)
     if (firstBarrier === 0) return pendingQueue.shift()
     const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
-    // Evict any stale-epoch renders before renderPage runs.
-    if (latestRenderEpochByDoc) {
+    // Evict any stale-epoch renders or searches before running.
+    if (latestRenderEpochByDoc || latestSearchEpochByDoc) {
       let evicted = false
       for (let i = readWindowEnd - 1; i >= 0; i -= 1) {
         const item = pendingQueue[i]
         if (
-          item.type === 'render'
+          latestRenderEpochByDoc
+          && item.type === 'render'
+          && !item.includeWaeAnnotations
           && item.documentId === latestRenderEpochByDoc.documentId
           && item.epoch !== undefined
           && item.epoch < latestRenderEpochByDoc.epoch
         ) {
           pendingQueue.splice(i, 1)
           postError(item, 'render-superseded', 'Superseded by a newer render request')
+          evicted = true
+        } else if (
+          latestSearchEpochByDoc
+          && item.type === 'searchText'
+          && item.documentId === latestSearchEpochByDoc.documentId
+          && item.epoch !== undefined
+          && item.epoch < latestSearchEpochByDoc.epoch
+        ) {
+          pendingQueue.splice(i, 1)
+          postError(item, 'search-cancelled', 'Superseded by a newer search request')
           evicted = true
         }
       }
@@ -420,10 +594,12 @@ async function runNextStep(): Promise<void> {
       ...(includeTelemetry ? { telemetry: collectWorkerTelemetry() } : {}),
     }, response.transfer)
   } catch (error) {
+    const includeTelemetry = request.type !== 'close' && request.type !== 'warmup'
     postError(
       request,
       error instanceof PdfWorkerError ? error.code : 'pdf-worker-error',
       error instanceof Error ? error.message : String(error),
+      includeTelemetry ? collectWorkerTelemetry() : undefined,
     )
   }
   if (pendingQueue.length > 0) {
@@ -446,19 +622,31 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     cancelQueuedTextLayers(request.documentId, request.pages, request.keepPages)
     return
   }
+  if (request.type === 'cancelSearch') {
+    recordLatestSearchEpoch(request.documentId, request.minEpoch)
+    cancelQueuedSearches(request.documentId, request.minEpoch)
+    return
+  }
   if (request.type === 'render') {
-    recordLatestRenderEpoch(request.documentId, request.epoch)
-    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
-      const existing = pendingQueue[i]
-      if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
-      const staleEpoch = request.epoch !== undefined
-        && existing.epoch !== undefined
-        && existing.epoch < request.epoch
-      if (existing.pageIndex === request.pageIndex || staleEpoch) {
-        pendingQueue.splice(i, 1)
-        postError(existing, 'render-superseded', 'Superseded by a newer render request')
+    if (!request.includeWaeAnnotations) {
+      recordLatestRenderEpoch(request.documentId, request.epoch)
+      for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+        const existing = pendingQueue[i]
+        if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
+        if (existing.includeWaeAnnotations) continue
+        const staleEpoch = request.epoch !== undefined
+          && existing.epoch !== undefined
+          && existing.epoch < request.epoch
+        if (existing.pageIndex === request.pageIndex || staleEpoch) {
+          pendingQueue.splice(i, 1)
+          postError(existing, 'render-superseded', 'Superseded by a newer render request')
+        }
       }
     }
+  } else if (request.type === 'searchText') {
+    recordLatestSearchEpoch(request.documentId, request.epoch)
+    // Latest-request-wins: supersede any older queued search for this document.
+    cancelQueuedSearches(request.documentId)
   } else if (request.type === 'loadTextLayer') {
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
@@ -473,9 +661,13 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     }
   } else if (request.type === 'open') {
     latestRenderEpochByDoc = null
+    latestSearchEpochByDoc = null
   } else if (request.type === 'close') {
     if (latestRenderEpochByDoc?.documentId === request.documentId) {
       latestRenderEpochByDoc = null
+    }
+    if (latestSearchEpochByDoc?.documentId === request.documentId) {
+      latestSearchEpochByDoc = null
     }
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]

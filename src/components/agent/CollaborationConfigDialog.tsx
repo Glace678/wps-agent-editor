@@ -9,6 +9,7 @@ import type { LanguageCode } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { modelDisplayName } from '@/lib/agent-model'
 import { usePopover } from '@/hooks/use-popover'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 import type { AgentConfig, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
 
@@ -59,6 +60,11 @@ export function CollaborationConfigDialog({
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [rootAgentId, setRootAgentId] = useState('')
   const [mode, setMode] = useState<CollaborationMode>('directed')
+  const dialogRef = useModalDialog<HTMLFormElement>({
+    onClose,
+    closeOnEsc: !isRunning,
+    initialFocus: 'first',
+  })
 
   useEffect(() => {
     if (initialProviders && initialProviders.length > 0) {
@@ -160,6 +166,7 @@ export function CollaborationConfigDialog({
         left: position?.left ?? -9999,
         top: position?.top ?? -9999,
         width: position?.width ?? Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 280),
+        maxHeight: position?.maxHeight,
         visibility: position ? 'visible' : 'hidden',
       }}
       data-testid="collaboration-root-agent-menu"
@@ -257,10 +264,12 @@ export function CollaborationConfigDialog({
     document.body,
   )
 
-  return (
+  const modal = (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <form
-        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card shadow-2xl outline-none"
         role="dialog"
         aria-modal="true"
         aria-label={t('agentUi.collaborate')}
@@ -439,10 +448,10 @@ export function CollaborationConfigDialog({
               })}
             </div>
             {selectedIds.length < 2 && (
-              <p className="text-xs text-destructive">{t('agentUi.enableAtLeastTwo')}</p>
+              <p role="alert" className="text-xs text-destructive">{t('agentUi.enableAtLeastTwo')}</p>
             )}
             {hasAgentWithoutModel && (
-              <p className="text-xs text-destructive">{t('agentUi.modelRequired')}</p>
+              <p role="alert" className="text-xs text-destructive">{t('agentUi.modelRequired')}</p>
             )}
           </div>
         </div>
@@ -459,4 +468,8 @@ export function CollaborationConfigDialog({
       </form>
     </div>
   )
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(modal, document.body)
+    : modal
 }

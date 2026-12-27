@@ -72,6 +72,8 @@ export function WordCaret({
   )
 
   const isEditorFocused = useCallback((root: HTMLElement, proseMirror: HTMLElement): boolean => {
+    if (document.visibilityState === 'hidden') return false
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
     const activeEl = document.activeElement
     return (
       proseMirror.contains(activeEl) ||
@@ -256,6 +258,20 @@ export function WordCaret({
       scheduleUpdate()
     }
 
+    const hideCaretImmediately = () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+      if (typingTimerRef.current !== null) {
+        window.clearTimeout(typingTimerRef.current)
+        typingTimerRef.current = null
+      }
+      setIsTyping(false)
+      caretVisibleRef.current = false
+      setCaretRect((prev) => (prev.visible ? { left: 0, top: 0, height: 0, visible: false } : prev))
+    }
+
     const onFocus = () => {
       resolveProseMirror(root, true)
       triggerTypingState()
@@ -265,12 +281,31 @@ export function WordCaret({
       scheduleUpdate()
     }
 
+    const onWindowBlur = () => {
+      hideCaretImmediately()
+    }
+
+    const onWindowFocus = () => {
+      scheduleUpdate()
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        hideCaretImmediately()
+      } else {
+        scheduleUpdate()
+      }
+    }
+
     document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     root.addEventListener('keydown', onKeyDown, { capture: true, passive: true })
     root.addEventListener('input', onInput, { capture: true, passive: true })
     root.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
     root.addEventListener('focusin', onFocus, { capture: true, passive: true })
     root.addEventListener('focusout', onBlur, { capture: true, passive: true })
+    window.addEventListener('blur', onWindowBlur, { passive: true })
+    window.addEventListener('focus', onWindowFocus, { passive: true })
     window.addEventListener('scroll', onScroll, { capture: true, passive: true })
     window.addEventListener('resize', scheduleUpdate, { passive: true })
 
@@ -278,11 +313,14 @@ export function WordCaret({
 
     return () => {
       document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       root.removeEventListener('keydown', onKeyDown, true)
       root.removeEventListener('input', onInput, true)
       root.removeEventListener('pointerdown', onPointerDown, true)
       root.removeEventListener('focusin', onFocus, true)
       root.removeEventListener('focusout', onBlur, true)
+      window.removeEventListener('blur', onWindowBlur)
+      window.removeEventListener('focus', onWindowFocus)
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', scheduleUpdate)
       if (rafIdRef.current !== null) {

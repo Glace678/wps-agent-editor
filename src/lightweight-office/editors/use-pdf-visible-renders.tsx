@@ -18,10 +18,10 @@ export type PdfRenderClient = Pick<MuPdfWorkerClient, 'render'>
 // pinning hundreds of MiB of decoded bitmaps in Chromium image/GPU caches.
 export const MAX_RENDERED_PAGES = 20
 export const DEFAULT_MAX_RENDERED_RGBA_BYTES = 96 * 1024 * 1024
-export const MIN_PDF_DEVICE_SCALE = 1.5
+export const MIN_PDF_DEVICE_SCALE = 2
 export const MAX_PDF_DEVICE_SCALE = 2.5
 // Debounce re-rasterization during continuous Ctrl+Wheel zoom / sidebar drag
-// resize while CSS smoothly scales the existing crisp bitmap at 60fps.
+// resize while CSS smoothly scales the existing crisp 2x bitmap at 60fps.
 const WIDTH_CHANGE_DEBOUNCE_MS = 100
 let nextRenderedPageId = 1
 
@@ -255,7 +255,7 @@ export function dispatchPdfVisibleRenders(
 
   // 正文行替换成功后需要新位图，但保留旧图垫底，等新位图就绪后再替换，
   // 避免提交后出现空白帧（点击外部时的闪烁）。
-  // 按 DPR 分档预算（1x 保持 1.5x 锐度、HiDPI 保持原生上限 2.5x）并受单页 RGBA 预算约束。
+  // 1K / 100% DPI 屏幕下默认保持 2x 锐度、HiDPI 上限 2.5x，并受单页 RGBA 预算约束。
   const baseDeviceScale = computePdfDeviceScale(devicePixelRatio)
   const targetWidthAll = Math.max(64, Math.round(displayWidth * baseDeviceScale))
   const { staleWidths, evictedCachedBitmap } = consumeForcedRerenders(

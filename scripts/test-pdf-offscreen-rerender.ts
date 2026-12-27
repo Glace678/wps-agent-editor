@@ -209,8 +209,8 @@ async function testOffscreenForcedRerenderEvictsAndRerendersOnScrollBack(): Prom
   // 1. Render initial visible range [0, 1] and cache page 0's bitmap.
   harness.dispatch([0, 1], [0])
   assert.equal(harness.requests.length, 2)
-  // At DPR=1 and displayWidth=500, deviceScale is 1.5 -> requiredWidth = 750.
-  assert.equal(harness.requests[0]!.width, 750)
+  // At DPR=1 and displayWidth=500, preserved MIN_PDF_DEVICE_SCALE=2 -> requiredWidth = 1000.
+  assert.equal(harness.requests[0]!.width, 1000)
   const firstPage0Bitmap = harness.requests[0]!.resolveBitmap('page-0-v1')
   harness.requests[1]!.resolveBitmap('page-1-v1')
   await flushMicrotasks()
@@ -324,20 +324,20 @@ function testConsumeForcedRerendersUnit(): void {
   const forced = new Set([0, 2, 5])
   const targets = new Set([0, 1])
   const renderedPages = new Map<number, RenderedPage>([
-    [0, { renderId: 1, targetWidth: 750, rotation: 0, deviceScale: 1.5, width: 750, height: 1050, decodedBytes: 750 * 1050 * 4 }],
-    [2, { renderId: 2, targetWidth: 750, rotation: 0, deviceScale: 1.5, width: 750, height: 1050, decodedBytes: 750 * 1050 * 4 }],
+    [0, { renderId: 1, targetWidth: 1000, rotation: 0, deviceScale: 2, width: 1000, height: 1400, decodedBytes: 1000 * 1400 * 4 }],
+    [2, { renderId: 2, targetWidth: 1000, rotation: 0, deviceScale: 2, width: 1000, height: 1400, decodedBytes: 1000 * 1400 * 4 }],
   ])
   const inFlight = new Map<number, InFlightRender>([
-    [0, { width: 750, rotation: 0, sequence: 1 }],
-    [2, { width: 750, rotation: 0, sequence: 2 }],
-    [5, { width: 750, rotation: 0, sequence: 3 }],
+    [0, { width: 1000, rotation: 0, sequence: 1 }],
+    [2, { width: 1000, rotation: 0, sequence: 2 }],
+    [5, { width: 1000, rotation: 0, sequence: 3 }],
   ])
 
-  const result = consumeForcedRerenders(forced, targets, 750, renderedPages, inFlight, (rendered) => evictedIds.push(rendered.renderId))
+  const result = consumeForcedRerenders(forced, targets, 1000, renderedPages, inFlight, (rendered) => evictedIds.push(rendered.renderId))
 
   assert.equal(forced.size, 0)
   assert.equal(result.evictedCachedBitmap, true)
-  assert.deepEqual([...result.staleWidths.entries()], [[0, 750]])
+  assert.deepEqual([...result.staleWidths.entries()], [[0, 1000]])
   assert.equal(renderedPages.has(0), true, 'visible page keeps placeholder bitmap')
   assert.equal(renderedPages.has(2), false, 'off-screen cached page is evicted')
   assert.deepEqual(evictedIds, [2])

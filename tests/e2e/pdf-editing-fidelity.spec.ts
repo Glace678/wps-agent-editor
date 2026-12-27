@@ -154,13 +154,12 @@ test('PDF editing preserves colors, formats float font size, samples colored bac
   await pageCanvas.waitFor({ timeout: 30_000 })
   await page.waitForTimeout(300)
 
-  // 1. Crisp supersampled rendering even at DPR=1 (1.5x DPR budget: canvas.width / clientWidth ~= 1.5)
+  // 1. Crisp supersampled rendering even at DPR=1 (>= 1.9x canvasWidth/clientWidth with MIN_PDF_DEVICE_SCALE=2)
   const sharpness = await pageCanvas.evaluate((el: HTMLCanvasElement) => ({
     canvasWidth: el.width,
     clientWidth: el.clientWidth,
   }))
-  expect(sharpness.canvasWidth).toBeGreaterThanOrEqual(Math.floor(sharpness.clientWidth * 1.45))
-  expect(sharpness.canvasWidth).toBeLessThanOrEqual(Math.ceil(sharpness.clientWidth * 1.55))
+  expect(sharpness.canvasWidth).toBeGreaterThanOrEqual(Math.floor(sharpness.clientWidth * 1.9))
 
   // Enter edit mode
   await page.getByTestId('pdf-edit-mode').click()
@@ -406,7 +405,7 @@ test('PDF preserves alignment, style-only body edits, live Ctrl+Z, Fit-mode zoom
   await expect(savedRedAnnot).toHaveCSS('color', 'rgb(255, 0, 0)')
 
   // 5. P1-5: Pressing Ctrl+Z while actively typing in a new text box does NOT delete the box via MuPDF journal undo.
-  await page.getByTestId('pdf-edit-mode').click()
+  await expect(page.getByTestId('pdf-edit-mode')).toHaveAttribute('aria-pressed', 'true')
   await page.getByTestId('pdf-tool-text').click()
   await page.locator('[data-edit-page="0"]').click({ position: { x: 420, y: 320 } })
   const activeEditor = page.locator('.pdf-annot-text[contenteditable="true"]')

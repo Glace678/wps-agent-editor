@@ -75,17 +75,24 @@ export function getCachedSystemFontFaces(language: LanguageCode): SystemFontFace
 }
 
 export function loadSystemFontFaces(language: LanguageCode): Promise<SystemFontFace[]> {
+  const cached = resolvedSystemFontFaces.get(language)
+  if (cached) {
+    return Promise.resolve(cached)
+  }
   let request = systemFontFacesPromises.get(language)
   if (!request) {
     const fallback = createFallbackSystemFontFaces(language)
     request = desktopApi.documents.listFonts(language)
       .then((faces) => {
-        const result = faces.length > 0 ? faces : fallback
-        resolvedSystemFontFaces.set(language, result)
-        return result
+        if (faces.length > 0) {
+          resolvedSystemFontFaces.set(language, faces)
+          return faces
+        }
+        systemFontFacesPromises.delete(language)
+        return fallback
       })
       .catch(() => {
-        resolvedSystemFontFaces.set(language, fallback)
+        systemFontFacesPromises.delete(language)
         return fallback
       })
     systemFontFacesPromises.set(language, request)
