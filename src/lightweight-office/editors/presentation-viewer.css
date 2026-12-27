@@ -797,6 +797,12 @@
     filter: none;
   }
 
+  .presentation-animation-target--exit {
+    animation: none;
+    visibility: hidden;
+    opacity: 0;
+  }
+
   .presentation-viewer--presenting .presentation-toolbar {
     transition: none;
   }
