@@ -1,10 +1,23 @@
+import type { FileStatInfo } from '@/types/generated/FileStatInfo'
 import type { PresentationEditOperation, PresentationEditRequest, PresentationEditResult } from '@/types/presentation'
 import { copyBinaryData, resolvePresentationSavePath } from './presentation-viewer-constants'
+import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from './save-conflict'
+
+export interface PresentationSaveOptions {
+  stat?: (path: string) => Promise<FileStatInfo>
+  confirm?: (message: string) => boolean
+  conflictMessage?: string
+  selectSaveAsTarget?: (suggestedPath: string) => Promise<string | null>
+  reload?: (path: string) => Promise<{ bytes: ArrayBuffer; baselineStat: FileBaselineStat | null }>
+  onReloaded?: (path: string) => void
+}
 
 /** One opening of one document. Even opening the same path again creates a different owner. */
 export class PresentationFileSession {
   bytes: ArrayBuffer | null = null
+  baselineStat: FileBaselineStat | null = null
   private target: string
+  private savedToTarget = false
   private generation = 0
   private active = false
   private edits = 0
@@ -14,12 +27,27 @@ export class PresentationFileSession {
     this.target = resolvePresentationSavePath(path)
   }
 
+  get targetPath(): string {
+    return this.target
+  }
+
+  get hasSavedTarget(): boolean {
+    return this.savedToTarget
+  }
+
+  setBaselineStat(stat: FileBaselineStat | null) {
+    this.baselineStat = stat ? { size: stat.size, modifiedAt: stat.modifiedAt } : null
+  }
+
   open() { this.active = true }
 
   close() {
     this.active = false
     this.generation++
     this.bytes = null
+    this.baselineStat = null
+    this.savedToTarget = false
+    this.target = resolvePresentationSavePath(this.path)
     this.edits = 0
     this.tail = Promise.resolve()
   }
@@ -71,15 +99,49 @@ export class PresentationFileSession {
     selectTarget: (suggestedPath: string) => Promise<string | null>,
     write: (path: string, buffer: ArrayBuffer) => Promise<void>,
     saved: (path: string) => void,
+    options?: PresentationSaveOptions,
   ): Promise<string | null> {
     return this.enqueue(async (current) => {
       const buffer = this.bytes
       if (!buffer) return null
-      const path = await selectTarget(this.target)
+
+      let forceSaveAs = false
+      if (options?.stat && options.confirm && options.conflictMessage && this.baselineStat) {
+        const decision = await checkSaveConflict({
+          filePath: this.target,
+          baseline: this.baselineStat,
+          stat: options.stat,
+          confirm: options.confirm,
+          conflictMessage: options.conflictMessage,
+        })
+        if (!current()) return null
+        if (decision === 'reload') {
+          if (!options.reload) return null
+          const reloaded = await options.reload(this.target)
+          if (!current()) return null
+          this.bytes = reloaded.bytes
+          this.baselineStat = reloaded.baselineStat
+          options.onReloaded?.(this.target)
+          return this.target
+        }
+        if (decision === 'save-as') {
+          forceSaveAs = true
+        }
+      }
+
+      const path = forceSaveAs && options?.selectSaveAsTarget
+        ? await options.selectSaveAsTarget(this.target)
+        : await selectTarget(this.target)
       if (!path || !current()) return null
       await write(path, buffer)
       if (!current()) return null
       this.target = path
+      this.savedToTarget = true
+      if (options?.stat) {
+        const nextBaseline = await readFileBaselineStat(path, options.stat)
+        if (!current()) return null
+        this.baselineStat = nextBaseline
+      }
       saved(path)
       return path
     })
