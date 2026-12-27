@@ -48,6 +48,17 @@ export function resolvePresentationEditor(superdoc: SuperDocInstance): Presentat
   return editor?.presentationEditor ?? null
 }
 
+function restoreVirtualizationGap(
+  virtualization: VirtualizationOptionsLike,
+  original: { gap: number | undefined; hasGap: boolean },
+): void {
+  if (original.gap === undefined && !original.hasGap) {
+    delete virtualization.gap
+  } else {
+    virtualization.gap = original.gap
+  }
+}
+
 interface WordPageStitchProps {
   superdoc: SuperDocInstance | null
   /** 仅 vertical 布局启用；进入对开（book）时拼接自动还原 */
@@ -225,8 +236,12 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
   const [ready, setReady] = useState(false)
   const stitchedRef = useRef(stitched)
   stitchedRef.current = stitched
-  /** 首次拼接前记录原始配置，拆分时按原值恢复 */
-  const originalRef = useRef<{ gap: number | undefined; enabled: boolean | undefined } | null>(null)
+  /** 首次拼接前记录原始配置，拆分或离开垂直模式时按原值恢复 */
+  const originalRef = useRef<{
+    gap: number | undefined
+    enabled: boolean | undefined
+    hasGap: boolean
+  } | null>(null)
   const rafRef = useRef<number | null>(null)
   /** Handle for the post-toggle scroll-anchoring settle loop. */
   const settleRafRef = useRef<number | null>(null)
@@ -308,10 +323,23 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
     })
   }, [refresh])
 
-  // 换文件（新实例）时回到未拼接状态
+  // 换文件（新实例）或组件卸载时回到未拼接状态，并还原残留的 virtualization.gap
   useEffect(() => {
     setStitched(false)
     originalRef.current = null
+    return () => {
+      if (!superdoc || !originalRef.current) return
+      const presentation = resolvePresentationEditor(superdoc)
+      const virtualization = presentation?.getLayoutOptions?.()?.virtualization
+      if (
+        virtualization &&
+        typeof virtualization === 'object' &&
+        (virtualization.gap === 0 || stitchedRef.current)
+      ) {
+        restoreVirtualizationGap(virtualization, originalRef.current)
+      }
+      originalRef.current = null
+    }
   }, [superdoc])
 
   // Cancel a pending scroll-anchoring settle loop on unmount.
@@ -319,10 +347,23 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
     if (settleRafRef.current != null) cancelAnimationFrame(settleRafRef.current)
   }, [])
 
-  // 进入对开时引擎已把 virtualization 关掉、间距回到默认，拼接状态同步归零
+  // 进入对开等非垂直模式时还原 virtualization.gap，防止 gap: 0 泄漏到布局配置中
   useEffect(() => {
-    if (!active) setStitched(false)
-  }, [active])
+    if (active) return
+    if (originalRef.current && superdoc) {
+      const presentation = resolvePresentationEditor(superdoc)
+      const virtualization = presentation?.getLayoutOptions?.()?.virtualization
+      if (
+        virtualization &&
+        typeof virtualization === 'object' &&
+        (virtualization.gap === 0 || stitchedRef.current)
+      ) {
+        restoreVirtualizationGap(virtualization, originalRef.current)
+      }
+    }
+    setStitched(false)
+    originalRef.current = null
+  }, [active, superdoc])
 
   // 刚从 book 切回 vertical 时引擎正在重建单列 DOM，延迟激活命中带计算，
   // 避免在过渡关键帧抢布局资源造成卡顿。
@@ -451,6 +492,7 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
         originalRef.current = {
           gap: typeof virtualization.gap === 'number' ? virtualization.gap : undefined,
           enabled: virtualization.enabled,
+          hasGap: Object.prototype.hasOwnProperty.call(virtualization, 'gap'),
         }
       }
 

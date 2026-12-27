@@ -193,3 +193,119 @@ test('WordPageStitch updates hit bands on page resize and stitch/split toggle', 
   await page.locator('[data-testid="word-page-gap"]').first().waitFor({ timeout: 10_000 })
   await expect(page.locator('.word-document-layout')).not.toHaveAttribute('data-word-stitched', 'true')
 })
+
+async function readVirtualizationGap(page: Page): Promise<{
+  found: boolean
+  gap: number | undefined
+  hasGap: boolean
+}> {
+  return page.evaluate(() => {
+    const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+      __vueParentComponent?: {
+        proxy?: {
+          $superdoc?: {
+            activeEditor?: {
+              presentationEditor?: {
+                getLayoutOptions?: () => {
+                  virtualization?: { gap?: number; enabled?: boolean }
+                } | null
+              } | null
+            } | null
+          }
+        }
+      }
+    }) | null
+    const virt =
+      superdocEl?.__vueParentComponent?.proxy?.$superdoc?.activeEditor?.presentationEditor?.getLayoutOptions?.()
+        ?.virtualization
+    if (!virt || typeof virt !== 'object') {
+      return { found: false, gap: undefined, hasGap: false }
+    }
+    return {
+      found: true,
+      gap: virt.gap,
+      hasGap: Object.prototype.hasOwnProperty.call(virt, 'gap'),
+    }
+  })
+}
+
+async function setZoomPercent(page: Page, percent: number): Promise<void> {
+  const trigger = page.getByTestId('word-zoom-trigger')
+  await trigger.click()
+  const input = page.getByTestId('word-zoom-custom-input')
+  await input.waitFor({ state: 'visible', timeout: 5_000 })
+  await input.fill(String(percent))
+  await input.press('Enter')
+  await expect(trigger).toContainText(`${percent}%`, { timeout: 10_000 })
+}
+
+test('WordPageStitch restores virtualization.gap when leaving vertical mode via zoom 100% -> 50% -> 100%', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installWordDesktopMock(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.locator('[data-testid="word-page-stitch-overlay"]').waitFor({ timeout: 10_000 })
+  await page.waitForTimeout(300)
+  await page.evaluate(() => {
+    const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+    const p0 = document.querySelector<HTMLElement>('.superdoc-page[data-page-index="0"]')
+    if (sc && p0) {
+      const p0Rect = p0.getBoundingClientRect()
+      const scRect = sc.getBoundingClientRect()
+      sc.scrollTop += (p0Rect.bottom - scRect.top) - scRect.height / 2
+    }
+  })
+  await page.locator('[data-testid="word-page-gap"]').first().waitFor({ timeout: 10_000 })
+  await page.waitForTimeout(400)
+
+  const layout = page.locator('.word-document-layout')
+  await expect(layout).toHaveAttribute('data-word-layout-mode', 'vertical')
+
+  const preStitch = await readVirtualizationGap(page)
+  expect(preStitch.found, 'expected SuperDoc virtualization options to be present').toBe(true)
+  expect(preStitch.gap, 'pre-stitch virtualization.gap should not be 0').not.toBe(0)
+
+  // Stitch pages by double-clicking the inter-page gap.
+  await page.locator('[data-testid="word-page-gap"]').first().dblclick()
+  await page.locator('[data-testid="word-page-seam"]').first().waitFor({ timeout: 10_000 })
+  await expect(layout).toHaveAttribute('data-word-stitched', 'true')
+  await expect
+    .poll(async () => (await readVirtualizationGap(page)).gap, { timeout: 5_000 })
+    .toBe(0)
+
+  // Zoom 100% -> 50% (enters book mode, leaving vertical mode).
+  await setZoomPercent(page, 50)
+  await expect(layout).toHaveAttribute('data-word-layout-mode', 'book', { timeout: 10_000 })
+  await expect(layout).not.toHaveAttribute('data-word-stitched', 'true')
+
+  // Zoom 50% -> 100% (returns to vertical mode).
+  await setZoomPercent(page, 100)
+  await expect(layout).toHaveAttribute('data-word-layout-mode', 'vertical', { timeout: 10_000 })
+  await expect(layout).not.toHaveAttribute('data-word-stitched', 'true')
+
+  const postZoom = await readVirtualizationGap(page)
+  expect(postZoom.found).toBe(true)
+  expect(postZoom.gap, 'virtualization.gap must not remain 0 after returning from book mode').not.toBe(0)
+  expect(postZoom.gap, 'virtualization.gap must match pre-stitch baseline').toBe(preStitch.gap)
+
+  // Verify re-stitching in vertical mode still works cleanly.
+  await page.locator('[data-testid="word-page-stitch-overlay"]').waitFor({ timeout: 10_000 })
+  await page.evaluate(() => {
+    const sc = document.querySelector<HTMLElement>('.super-editor-container.contained')
+    const p0 = document.querySelector<HTMLElement>('.superdoc-page[data-page-index="0"]')
+    if (sc && p0) {
+      const p0Rect = p0.getBoundingClientRect()
+      const scRect = sc.getBoundingClientRect()
+      sc.scrollTop += (p0Rect.bottom - scRect.top) - scRect.height / 2
+    }
+  })
+  const restoredGap = page.locator('[data-testid="word-page-gap"]').first()
+  await restoredGap.waitFor({ timeout: 10_000 })
+  await restoredGap.dblclick()
+  await page.locator('[data-testid="word-page-seam"]').first().waitFor({ timeout: 10_000 })
+  await expect(layout).toHaveAttribute('data-word-stitched', 'true')
+  await expect
+    .poll(async () => (await readVirtualizationGap(page)).gap, { timeout: 5_000 })
+    .toBe(0)
+})
