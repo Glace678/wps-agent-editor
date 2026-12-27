@@ -141,11 +141,11 @@ test('CJK text wraps at character boundaries, obeys kinsoku rules, and preserves
   }
 
   // 3. Surrogate pair integrity: no line in the document may contain lone UTF-16 surrogates,
-  //    and emoji + CJK Extension B characters must be preserved intact.
+  //    and emoji + CJK Extension B characters must be preserved intact across any wrap boundary.
   for (const line of lines) {
     expect(hasLoneSurrogate(line), `Found lone UTF-16 surrogate in rendered line: ${JSON.stringify(line)}`).toBe(false)
   }
-  expect(combinedText).toContain('😀🎉🚀𠀀𠀁𠀂')
+  expect(lines.join('')).toContain('😀🎉🚀𠀀𠀁𠀂')
 
   if (process.env.WAE_CJK_SCREENSHOT_PATH) {
     await page.locator('.superdoc-page').first().screenshot({

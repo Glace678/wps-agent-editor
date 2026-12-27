@@ -1,8 +1,51 @@
 use super::*;
 
+pub(super) const OFFICE_DOCUMENT_REL_TYPES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+];
+
+pub(super) const WORD_CONTENT_REL_TYPES: [&str; 10] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/header",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/footer",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/comments",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/footnotes",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/endnotes",
+];
+
+pub(super) const SETTINGS_REL_TYPES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
+];
+
+pub(super) fn is_office_document_relationship_type(kind: &str) -> bool {
+    OFFICE_DOCUMENT_REL_TYPES.contains(&kind)
+}
+
+pub(super) fn is_word_content_relationship_type(kind: &str) -> bool {
+    WORD_CONTENT_REL_TYPES.contains(&kind)
+}
+
+pub(super) fn is_settings_relationship_type(kind: &str) -> bool {
+    SETTINGS_REL_TYPES.contains(&kind)
+}
+
 pub(super) fn relationship_part_name(owner: &str) -> Option<String> {
-    let (directory, file_name) = owner.rsplit_once('/')?;
-    Some(format!("{directory}/_rels/{file_name}.rels"))
+    if owner.is_empty() {
+        return None;
+    }
+    match owner.rsplit_once('/') {
+        Some((directory, file_name)) if !file_name.is_empty() => {
+            Some(format!("{directory}/_rels/{file_name}.rels"))
+        }
+        Some(_) => None,
+        None => Some(format!("_rels/{owner}.rels")),
+    }
 }
 
 pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> Option<String> {
@@ -18,13 +61,10 @@ pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> Option<S
         .ok()?;
     let mut segments = if decoded.starts_with('/') {
         Vec::new()
+    } else if let Some((directory, _)) = owner.rsplit_once('/') {
+        directory.split('/').map(str::to_owned).collect::<Vec<_>>()
     } else {
-        owner
-            .rsplit_once('/')?
-            .0
-            .split('/')
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        Vec::new()
     };
     for segment in decoded.trim_start_matches('/').split('/') {
         match segment {
@@ -41,21 +81,25 @@ pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> Option<S
 }
 
 pub(super) fn is_processed_xml_part(name: &str) -> bool {
-    name == "word/settings.xml"
-        || is_word_content_part(name)
-        || name.ends_with(".xml.rels") && name.starts_with("word/_rels/")
-        || name.contains("/_rels/") && name.ends_with(".xml.rels") && name.starts_with("word/")
+    let lower = name.to_ascii_lowercase();
+    lower == "_rels/.rels"
+        || lower == "word/settings.xml"
+        || is_word_content_part(&lower)
+        || (lower.ends_with(".xml.rels")
+            && (lower.starts_with("_rels/") || lower.contains("/_rels/")))
 }
 
 pub(super) fn is_word_content_part(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     if matches!(
-        name,
-        "word/document.xml" | "word/footnotes.xml" | "word/endnotes.xml"
+        lower.as_str(),
+        "word/document.xml" | "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
     ) {
         return true;
     }
     ["word/header", "word/footer"].iter().any(|prefix| {
-        name.strip_prefix(prefix)
+        lower
+            .strip_prefix(prefix)
             .and_then(|suffix| suffix.strip_suffix(".xml"))
             .is_some_and(|number| {
                 !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())

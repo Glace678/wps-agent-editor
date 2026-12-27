@@ -82,8 +82,8 @@ for (const chunkName of layoutChunks) {
     `${chunkName}: measureParagraphBlock must enable CJK remaining-width breaking`,
   )
   assert.ok(
-    source.includes('let shouldBreak = !inActiveTabGroup && currentLine.width + boundarySpacing + wordOnlyWidth > availableWidth && currentLine.width > 0 && !isTocEntry;'),
-    `${chunkName}: measureParagraphBlock must preserve inActiveTabGroup and isTocEntry guards`,
+    source.includes('let shouldBreak = !inActiveTabGroup && currentLine.width + boundarySpacing + wordOnlyWidth > availableWidth && currentLine.width > 0;'),
+    `${chunkName}: measureParagraphBlock must preserve inActiveTabGroup guard`,
   )
   assert.ok(
     source.includes('if (shouldBreak && justifyAlignment) {')
