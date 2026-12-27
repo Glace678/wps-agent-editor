@@ -4,9 +4,50 @@ use super::*;
 
 const CANCELLATION_CHECK_INTERVAL: usize = 256;
 const MAX_WAE_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_PDF_FREETEXT_ANNOTATIONS_PER_PAGE: usize = 512;
+const MAX_PDF_FREETEXT_ANNOTATIONS_TOTAL: usize = 2_048;
+const MAX_PDF_TEXT_STRING_BYTES: usize = 64 * 1024;
+const XLSX_CELL_BUFFER_HEADROOM_CHARS: usize = 64;
 const ATTACHMENT_CONTEXT_HEADER: &str = "[User-selected local attachments]\n";
 const ATTACHMENT_BLOCK_SEPARATOR: &str = "\n\n";
 const MIN_ATTACHMENT_RENDER_CHARS: usize = 128;
+
+fn slice_prefix_chars(value: &str, max_chars: usize) -> &str {
+    match value.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &value[..byte_idx],
+        None => value,
+    }
+}
+
+fn push_str_capped_chars(buf: &mut String, buf_chars: &mut usize, text: &str, max_chars: usize) {
+    let remaining = max_chars.saturating_sub(*buf_chars);
+    if remaining == 0 {
+        return;
+    }
+    let slice = slice_prefix_chars(text, remaining);
+    buf.push_str(slice);
+    *buf_chars = buf_chars.saturating_add(slice.chars().count());
+}
+
+fn push_char_capped(buf: &mut String, buf_chars: &mut usize, ch: char, max_chars: usize) {
+    if *buf_chars < max_chars {
+        buf.push(ch);
+        *buf_chars = buf_chars.saturating_add(1);
+    }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(err) => {
+            if err.error_len().is_none() {
+                &bytes[..err.valid_up_to()]
+            } else {
+                bytes
+            }
+        }
+    }
+}
 
 fn check_extraction_cancelled(cancel: &AtomicBool) -> AppResult<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -248,9 +289,14 @@ fn extract_pdf_freetext_annotations(
     }
     let mut sections = Vec::new();
     let mut total_chars = 0usize;
+    let mut seen_annot_ids = std::collections::HashSet::new();
+    let mut total_freetext_count = 0usize;
 
     for (page_num, page_id) in doc.get_pages() {
         check_extraction_cancelled(cancel)?;
+        if total_chars >= max_chars || total_freetext_count >= MAX_PDF_FREETEXT_ANNOTATIONS_TOTAL {
+            break;
+        }
         let Ok(page_dict) = doc.get_dictionary(page_id) else {
             continue;
         };
@@ -263,16 +309,29 @@ fn extract_pdf_freetext_annotations(
 
         let mut body_edits = Vec::new();
         let mut free_notes = Vec::new();
+        let mut page_freetext_count = 0usize;
+        let mut running_chars = total_chars;
 
         for (annot_idx, annot_item) in annots_array.iter().enumerate() {
             if annot_idx & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
                 check_extraction_cancelled(cancel)?;
             }
+            if running_chars >= max_chars
+                || page_freetext_count >= MAX_PDF_FREETEXT_ANNOTATIONS_PER_PAGE
+                || total_freetext_count >= MAX_PDF_FREETEXT_ANNOTATIONS_TOTAL
+            {
+                break;
+            }
             let annot_dict = match annot_item {
-                lopdf::Object::Reference(id) => match doc.get_dictionary(*id) {
-                    Ok(dict) => dict,
-                    Err(_) => continue,
-                },
+                lopdf::Object::Reference(id) => {
+                    if !seen_annot_ids.insert(*id) {
+                        continue;
+                    }
+                    match doc.get_dictionary(*id) {
+                        Ok(dict) => dict,
+                        Err(_) => continue,
+                    }
+                }
                 lopdf::Object::Dictionary(dict) => dict,
                 _ => continue,
             };
@@ -283,10 +342,18 @@ fn extract_pdf_freetext_annotations(
             if !is_freetext {
                 continue;
             }
+            page_freetext_count = page_freetext_count.saturating_add(1);
+            total_freetext_count = total_freetext_count.saturating_add(1);
+
+            let remaining_chars = max_chars.saturating_sub(running_chars);
+            let max_content_bytes = remaining_chars
+                .saturating_add(1)
+                .saturating_mul(4)
+                .clamp(64, MAX_PDF_TEXT_STRING_BYTES);
             let Some(raw_contents) = annot_dict
                 .get_deref(b"Contents", doc)
                 .ok()
-                .and_then(decode_pdf_text_string)
+                .and_then(|obj| decode_pdf_text_string_limited(obj, max_content_bytes))
             else {
                 continue;
             };
@@ -295,10 +362,27 @@ fn extract_pdf_freetext_annotations(
             if trimmed.is_empty() {
                 continue;
             }
+            let bounded = slice_prefix_chars(trimmed, remaining_chars);
+            let bounded_chars = bounded.chars().count();
+            if bounded_chars == 0 {
+                break;
+            }
             if is_wae_body_edit(annot_dict, doc) {
-                body_edits.push(trimmed.to_owned());
+                let sep = if body_edits.is_empty() { 0 } else { 1 };
+                body_edits.push(bounded.to_owned());
+                running_chars = running_chars
+                    .saturating_add(sep)
+                    .saturating_add(bounded_chars);
             } else {
-                free_notes.push(trimmed.to_owned());
+                let sep = if free_notes.is_empty() { 0 } else { 1 };
+                free_notes.push(bounded.to_owned());
+                running_chars = running_chars
+                    .saturating_add(sep)
+                    .saturating_add(2)
+                    .saturating_add(bounded_chars);
+            }
+            if running_chars >= max_chars {
+                break;
             }
         }
 
@@ -331,6 +415,10 @@ fn extract_pdf_freetext_annotations(
             if total_chars >= max_chars {
                 break;
             }
+        }
+        if running_chars >= max_chars || total_freetext_count >= MAX_PDF_FREETEXT_ANNOTATIONS_TOTAL
+        {
+            break;
         }
     }
 
@@ -381,24 +469,61 @@ fn is_wae_body_edit(annot_dict: &lopdf::Dictionary, doc: &lopdf::Document) -> bo
 }
 
 fn decode_pdf_text_string(obj: &lopdf::Object) -> Option<String> {
-    let bytes = obj.as_str().ok()?;
-    if let Some(utf16_bytes) = bytes.strip_prefix(b"\xFE\xFF") {
-        let units: Vec<u16> = utf16_bytes
+    decode_pdf_text_string_limited(obj, MAX_PDF_TEXT_STRING_BYTES)
+}
+
+fn decode_pdf_text_string_limited(obj: &lopdf::Object, max_bytes: usize) -> Option<String> {
+    let raw_bytes = obj.as_str().ok()?;
+    if max_bytes == 0 {
+        return Some(String::new());
+    }
+    if let Some(utf16_bytes) = raw_bytes.strip_prefix(b"\xFE\xFF") {
+        let capped_len = utf16_bytes.len().min(max_bytes) & !1;
+        let mut units: Vec<u16> = utf16_bytes[..capped_len]
             .chunks_exact(2)
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
+        if capped_len < utf16_bytes.len()
+            && units
+                .last()
+                .is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
+        {
+            units.pop();
+        }
         return Some(String::from_utf16_lossy(&units));
     }
-    if let Some(utf8_bytes) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
-        return Some(String::from_utf8_lossy(utf8_bytes).into_owned());
+    if let Some(utf8_bytes) = raw_bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        let capped = &utf8_bytes[..utf8_bytes.len().min(max_bytes)];
+        let trimmed = if capped.len() < utf8_bytes.len() {
+            trim_incomplete_utf8_tail(capped)
+        } else {
+            capped
+        };
+        return Some(String::from_utf8_lossy(trimmed).into_owned());
     }
+    let bytes = &raw_bytes[..raw_bytes.len().min(max_bytes)];
     if bytes.is_ascii() {
         return Some(String::from_utf8_lossy(bytes).into_owned());
     }
     if let Ok(utf8) = std::str::from_utf8(bytes) {
         return Some(utf8.to_owned());
     }
-    lopdf::decode_text_string(obj)
+    if bytes.len() < raw_bytes.len() {
+        let trimmed = trim_incomplete_utf8_tail(bytes);
+        if !trimmed.is_empty() {
+            if let Ok(utf8) = std::str::from_utf8(trimmed) {
+                return Some(utf8.to_owned());
+            }
+        }
+    }
+    let truncated_obj;
+    let decode_target = if bytes.len() < raw_bytes.len() {
+        truncated_obj = lopdf::Object::String(bytes.to_vec(), lopdf::StringFormat::Literal);
+        &truncated_obj
+    } else {
+        obj
+    };
+    lopdf::decode_text_string(decode_target)
         .ok()
         .or_else(|| Some(String::from_utf8_lossy(bytes).into_owned()))
 }
@@ -1204,6 +1329,10 @@ fn parse_xlsx_worksheet(
     use quick_xml::{events::Event, Reader};
     use std::collections::BTreeMap;
 
+    if max_chars == 0 {
+        return Ok(BTreeMap::new());
+    }
+
     let mut reader = Reader::from_reader(bytes);
     let mut rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
     let mut estimated_chars = 0usize;
@@ -1219,8 +1348,11 @@ fn parse_xlsx_worksheet(
     let mut in_is = false;
     let mut in_is_t = false;
     let mut value_buf = String::new();
+    let mut value_buf_chars = 0usize;
     let mut formula_buf = String::new();
+    let mut formula_buf_chars = 0usize;
     let mut inline_buf = String::new();
+    let mut inline_buf_chars = 0usize;
 
     loop {
         if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
@@ -1250,8 +1382,11 @@ fn parse_xlsx_worksheet(
                     cell_col = next_col_in_row;
                     cell_type.clear();
                     value_buf.clear();
+                    value_buf_chars = 0;
                     formula_buf.clear();
+                    formula_buf_chars = 0;
                     inline_buf.clear();
+                    inline_buf_chars = 0;
                     for attr in e.attributes().flatten() {
                         let key = attr.key.as_ref();
                         if key == b"r" {
@@ -1289,34 +1424,40 @@ fn parse_xlsx_worksheet(
                     in_f = false;
                     in_is = false;
                     in_is_t = false;
-                    let resolved_value = match cell_type.as_str() {
+                    let resolved_value: &str = match cell_type.as_str() {
                         "s" => value_buf
                             .trim()
                             .parse::<usize>()
                             .ok()
                             .and_then(|idx| shared_strings.get(idx))
-                            .cloned()
-                            .unwrap_or_default(),
-                        "inlineStr" => inline_buf.clone(),
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        "inlineStr" => inline_buf.as_str(),
                         "b" => match value_buf.trim() {
-                            "1" => "TRUE".to_owned(),
-                            "0" => "FALSE".to_owned(),
-                            other => other.to_owned(),
+                            "1" => "TRUE",
+                            "0" => "FALSE",
+                            other => other,
                         },
-                        _ => value_buf.trim().to_owned(),
+                        _ => value_buf.trim(),
                     };
-                    let formula = formula_buf.trim();
+                    let cell_budget = max_chars.saturating_sub(estimated_chars).saturating_add(1);
+                    let resolved_slice = slice_prefix_chars(resolved_value.trim(), cell_budget);
+                    let formula = slice_prefix_chars(formula_buf.trim(), cell_budget);
                     let formatted = if !formula.is_empty() {
-                        let clean_val = resolved_value.trim();
-                        if clean_val.is_empty() {
+                        if resolved_slice.is_empty() {
                             format!("[={formula}]")
                         } else {
-                            format!("{clean_val} [={formula}]")
+                            format!("{resolved_slice} [={formula}]")
                         }
                     } else {
-                        resolved_value
+                        resolved_slice.to_owned()
                     };
                     let sanitized = sanitize_markdown_cell(&formatted);
+                    let sanitized = if sanitized.chars().count() > cell_budget {
+                        slice_prefix_chars(&sanitized, cell_budget).to_owned()
+                    } else {
+                        sanitized
+                    };
                     if !sanitized.is_empty() {
                         let cell_chars = sanitized.chars().count();
                         let row_entry = rows.entry(cell_row).or_default();
@@ -1341,22 +1482,46 @@ fn parse_xlsx_worksheet(
                                     estimated_chars.saturating_add(cell_chars.saturating_add(3));
                             }
                         }
+                        if estimated_chars > max_chars {
+                            break;
+                        }
                     }
                 }
                 b"row" if estimated_chars > max_chars => break,
                 _ => {}
             },
             Ok(Event::Text(ref e)) if in_cell => {
+                let cell_buf_cap = max_chars
+                    .saturating_sub(estimated_chars)
+                    .saturating_add(XLSX_CELL_BUFFER_HEADROOM_CHARS);
                 let text = decode_xml_text_event(e)?;
                 if in_v {
-                    value_buf.push_str(&text);
+                    push_str_capped_chars(
+                        &mut value_buf,
+                        &mut value_buf_chars,
+                        &text,
+                        cell_buf_cap,
+                    );
                 } else if in_f {
-                    formula_buf.push_str(&text);
+                    push_str_capped_chars(
+                        &mut formula_buf,
+                        &mut formula_buf_chars,
+                        &text,
+                        cell_buf_cap,
+                    );
                 } else if in_is_t {
-                    inline_buf.push_str(&text);
+                    push_str_capped_chars(
+                        &mut inline_buf,
+                        &mut inline_buf_chars,
+                        &text,
+                        cell_buf_cap,
+                    );
                 }
             }
             Ok(Event::CData(ref e)) if in_cell => {
+                let cell_buf_cap = max_chars
+                    .saturating_sub(estimated_chars)
+                    .saturating_add(XLSX_CELL_BUFFER_HEADROOM_CHARS);
                 let decoded = e.decode().map_err(|error| {
                     AppError::new(
                         crate::error::codes::INVALID_ATTACHMENT,
@@ -1364,14 +1529,32 @@ fn parse_xlsx_worksheet(
                     )
                 })?;
                 if in_v {
-                    value_buf.push_str(&decoded);
+                    push_str_capped_chars(
+                        &mut value_buf,
+                        &mut value_buf_chars,
+                        &decoded,
+                        cell_buf_cap,
+                    );
                 } else if in_f {
-                    formula_buf.push_str(&decoded);
+                    push_str_capped_chars(
+                        &mut formula_buf,
+                        &mut formula_buf_chars,
+                        &decoded,
+                        cell_buf_cap,
+                    );
                 } else if in_is_t {
-                    inline_buf.push_str(&decoded);
+                    push_str_capped_chars(
+                        &mut inline_buf,
+                        &mut inline_buf_chars,
+                        &decoded,
+                        cell_buf_cap,
+                    );
                 }
             }
             Ok(Event::GeneralRef(ref e)) if in_cell => {
+                let cell_buf_cap = max_chars
+                    .saturating_sub(estimated_chars)
+                    .saturating_add(XLSX_CELL_BUFFER_HEADROOM_CHARS);
                 let reference = e.decode().map_err(|error| {
                     AppError::new(
                         crate::error::codes::INVALID_ATTACHMENT,
@@ -1380,11 +1563,11 @@ fn parse_xlsx_worksheet(
                 })?;
                 let ch = resolve_xml_reference(&reference)?;
                 if in_v {
-                    value_buf.push(ch);
+                    push_char_capped(&mut value_buf, &mut value_buf_chars, ch, cell_buf_cap);
                 } else if in_f {
-                    formula_buf.push(ch);
+                    push_char_capped(&mut formula_buf, &mut formula_buf_chars, ch, cell_buf_cap);
                 } else if in_is_t {
-                    inline_buf.push(ch);
+                    push_char_capped(&mut inline_buf, &mut inline_buf_chars, ch, cell_buf_cap);
                 }
             }
             Ok(Event::DocType(_)) => {
@@ -3384,5 +3567,188 @@ mod tests {
 
         let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
         assert_eq!(bounded.chars().count(), 41);
+    }
+
+    #[test]
+    fn parse_xlsx_worksheet_stops_mid_row_on_repeated_large_shared_string() {
+        let large_shared = "中".repeat(4_096);
+        let shared_strings = vec![large_shared];
+        let mut sheet_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData><row r="1">"#,
+        );
+        for col_idx in 0..2_000 {
+            let col = col_index_to_letters(col_idx);
+            sheet_xml.push_str(&format!(r#"<c r="{col}1" t="s"><v>0</v></c>"#));
+        }
+        sheet_xml.push_str("</row></sheetData></worksheet>");
+
+        let max_chars = 128;
+        let rows = parse_xlsx_worksheet(
+            sheet_xml.as_bytes(),
+            &shared_strings,
+            max_chars,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let row = rows.get(&1).expect("expected row 1");
+        assert!(
+            row.len() <= 2,
+            "expected mid-row early exit, parsed {} cells",
+            row.len()
+        );
+        let total_chars: usize = row.values().map(|cell| cell.chars().count()).sum();
+        assert!(
+            total_chars <= max_chars + 1,
+            "expected bounded cell characters <= {}, got {}",
+            max_chars + 1,
+            total_chars
+        );
+    }
+
+    #[test]
+    fn extract_pdf_freetext_annotations_deduplicates_refs_and_stops_at_max_chars() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let mut doc = build_test_pdf(vec![(None, vec![], false)]);
+        let page_id = *doc.get_pages().values().next().unwrap();
+
+        let repeated_annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(b"Repeated ref note".to_vec(), StringFormat::Literal),
+        });
+        let inline_annot = Object::Dictionary(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(b"Inline dict note".to_vec(), StringFormat::Literal),
+        });
+        let oversized_annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String("测".repeat(50_000).into_bytes(), StringFormat::Literal),
+        });
+        let trailing_annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Contents" => Object::String(b"Should not be reached".to_vec(), StringFormat::Literal),
+        });
+
+        let mut annots = Vec::with_capacity(5_003);
+        for _ in 0..5_000 {
+            annots.push(Object::Reference(repeated_annot_id));
+        }
+        annots.push(inline_annot);
+        annots.push(Object::Reference(oversized_annot_id));
+        annots.push(Object::Reference(trailing_annot_id));
+
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", Object::Array(annots));
+
+        let max_chars = 160;
+        let extracted =
+            extract_pdf_freetext_annotations(&doc, max_chars, &AtomicBool::new(false)).unwrap();
+
+        assert_eq!(
+            extracted.matches("Repeated ref note").count(),
+            1,
+            "duplicate Object::Reference should be deduplicated:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("Inline dict note"),
+            "inline Object::Dictionary annotation should be preserved:\n{extracted}"
+        );
+        assert!(
+            !extracted.contains("Should not be reached"),
+            "loop should stop once max_chars is reached:\n{extracted}"
+        );
+        assert!(
+            extracted.chars().count() <= max_chars,
+            "output exceeded max_chars ({max_chars}): {}",
+            extracted.chars().count()
+        );
+    }
+
+    #[test]
+    fn parse_xlsx_worksheet_caps_oversized_inline_cell_and_handles_overwrite_without_underflow() {
+        let huge_inline = "😀".repeat(10_000);
+        let sheet_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData><row r="1">"#,
+                r#"<c r="A1" t="inlineStr"><is><t>longer initial value</t></is></c>"#,
+                r#"<c r="A1" t="inlineStr"><is><t>ok</t></is></c>"#,
+                r#"<c r="B1" t="inlineStr"><is><t>{}</t></is></c>"#,
+                r#"<c r="C1" t="inlineStr"><is><t>unreachable</t></is></c>"#,
+                r#"</row></sheetData></worksheet>"#,
+            ),
+            huge_inline
+        );
+
+        let max_chars = 64;
+        let rows = parse_xlsx_worksheet(
+            sheet_xml.as_bytes(),
+            &[],
+            max_chars,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        let row = rows.get(&1).expect("expected row 1");
+        assert_eq!(row.get(&0).map(String::as_str), Some("ok"));
+        assert!(row.get(&1).is_some());
+        assert!(
+            !row.contains_key(&2),
+            "C1 should not be parsed after B1 exceeds max_chars"
+        );
+        assert!(
+            row.get(&1).unwrap().chars().count() <= max_chars + 1,
+            "B1 should be truncated to remaining budget"
+        );
+    }
+
+    #[test]
+    fn decode_pdf_text_string_limited_preserves_utf16_and_utf8_boundaries() {
+        use lopdf::{Object, StringFormat};
+
+        let utf16_obj = utf16be_pdf_string("中文😀测试");
+        // "中文" = 4 bytes, "😀" = 4 bytes (surrogate pair). Cap at 6 bytes -> splits surrogate pair!
+        let decoded_utf16 = decode_pdf_text_string_limited(&utf16_obj, 6).unwrap();
+        assert_eq!(decoded_utf16, "中文");
+
+        let mut utf8_bom = b"\xEF\xBB\xBF".to_vec();
+        utf8_bom.extend_from_slice("中文测试".as_bytes());
+        let utf8_obj = Object::String(utf8_bom, StringFormat::Literal);
+        // Each CJK char is 3 bytes in UTF-8; capping at 5 bytes should cleanly yield "中" (3 bytes).
+        let decoded_utf8 = decode_pdf_text_string_limited(&utf8_obj, 5).unwrap();
+        assert_eq!(decoded_utf8, "中");
+    }
+
+    #[test]
+    fn extract_pdf_freetext_annotations_enforces_per_page_count_limit() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let mut doc = build_test_pdf(vec![(None, vec![], false)]);
+        let page_id = *doc.get_pages().values().next().unwrap();
+
+        let mut annots = Vec::with_capacity(MAX_PDF_FREETEXT_ANNOTATIONS_PER_PAGE + 50);
+        for idx in 0..(MAX_PDF_FREETEXT_ANNOTATIONS_PER_PAGE + 50) {
+            annots.push(Object::Dictionary(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "FreeText",
+                "Contents" => Object::String(format!("n{idx}").into_bytes(), StringFormat::Literal),
+            }));
+        }
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", Object::Array(annots));
+
+        let extracted =
+            extract_pdf_freetext_annotations(&doc, 1_000_000, &AtomicBool::new(false)).unwrap();
+        let line_count = extracted
+            .lines()
+            .filter(|line| line.starts_with("- n"))
+            .count();
+        assert_eq!(line_count, MAX_PDF_FREETEXT_ANNOTATIONS_PER_PAGE);
     }
 }
