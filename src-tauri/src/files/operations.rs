@@ -314,6 +314,7 @@ pub fn rename_file(
                 path: Some(path_string(path)?),
                 grant_id: None,
                 recent: None,
+                history_warning: None,
             },
             Some(path.to_path_buf()),
         ));
@@ -331,6 +332,7 @@ pub fn rename_file(
                 path: Some(path_string(&target)?),
                 grant_id: None,
                 recent: None,
+                history_warning: None,
             },
             Some(target),
         )),
@@ -346,6 +348,7 @@ pub fn trash_file(path: &Path) -> AppResult<FileOperationResult> {
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: None,
         });
     }
     if !path.is_file() {
@@ -358,6 +361,7 @@ pub fn trash_file(path: &Path) -> AppResult<FileOperationResult> {
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: None,
         }),
         Err(_) => Ok(FileOperationResult::failure("failed")),
     }

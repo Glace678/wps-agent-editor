@@ -73,6 +73,17 @@ impl Drop for PendingSnapshotGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub restored: bool,
+    pub history_warning: Option<String>,
+}
+
+enum CommitIndexFailurePolicy {
+    RemoveOrphan,
+    PreserveBackup,
+}
+
 struct PreparedSnapshot {
     directory: PathBuf,
     index: Vec<HistoryIndexEntry>,
@@ -263,7 +274,7 @@ impl HistoryStore {
         .map_err(|error| AppError::internal(format!("History list task failed: {error}")))?
     }
 
-    pub async fn restore(&self, path: &Path, version_id: &str) -> AppResult<bool> {
+    pub async fn restore(&self, path: &Path, version_id: &str) -> AppResult<RestoreOutcome> {
         self.drain_pending(path).await;
         let this = self.clone();
         let path = path.to_owned();
@@ -316,14 +327,20 @@ impl HistoryStore {
             .collect())
     }
 
-    fn restore_blocking(&self, path: &Path, version_id: &str) -> AppResult<bool> {
+    fn restore_blocking(&self, path: &Path, version_id: &str) -> AppResult<RestoreOutcome> {
         if !valid_version_id(version_id) {
-            return Ok(false);
+            return Ok(RestoreOutcome {
+                restored: false,
+                history_warning: None,
+            });
         }
         let directory = self.directory_for(path);
         let snapshot = directory.join(version_id);
         let Some((mut snapshot_file, _, _)) = open_snapshot_candidate(&snapshot)? else {
-            return Ok(false);
+            return Ok(RestoreOutcome {
+                restored: false,
+                history_warning: None,
+            });
         };
         // Stage the pre-restore backup without mutating `index.json` or pruning
         // old snapshots until `write_atomic_from_reader` has committed and
@@ -334,16 +351,31 @@ impl HistoryStore {
         drop(snapshot_file);
         match write_result {
             Ok(Some(_)) => {
-                if let Some(prepared) = prepared_backup {
-                    self.commit_snapshot(prepared)?;
-                }
-                Ok(true)
+                let history_warning = if let Some(prepared) = prepared_backup {
+                    let backup_id = prepared.entry.id.clone();
+                    match self.commit_snapshot(prepared, CommitIndexFailurePolicy::PreserveBackup) {
+                        Ok(()) => None,
+                        Err(error) => Some(format!(
+                            "Document restored, but local version history index could not be updated (backup preserved as {backup_id}): {}",
+                            error.message
+                        )),
+                    }
+                } else {
+                    None
+                };
+                Ok(RestoreOutcome {
+                    restored: true,
+                    history_warning,
+                })
             }
             Ok(None) => {
                 if let Some(prepared) = prepared_backup {
                     prepared.discard();
                 }
-                Ok(false)
+                Ok(RestoreOutcome {
+                    restored: false,
+                    history_warning: None,
+                })
             }
             Err(error) => {
                 if let Some(prepared) = prepared_backup {
@@ -390,7 +422,7 @@ impl HistoryStore {
         let Some(prepared) = self.prepare_snapshot(path, force)? else {
             return Ok(false);
         };
-        self.commit_snapshot(prepared)?;
+        self.commit_snapshot(prepared, CommitIndexFailurePolicy::RemoveOrphan)?;
         Ok(true)
     }
 
@@ -461,22 +493,39 @@ impl HistoryStore {
         }))
     }
 
-    fn commit_snapshot(&self, mut prepared: PreparedSnapshot) -> AppResult<()> {
+    fn commit_snapshot(
+        &self,
+        mut prepared: PreparedSnapshot,
+        failure_policy: CommitIndexFailurePolicy,
+    ) -> AppResult<()> {
         let new_id = prepared.entry.id.clone();
         prepared.index.insert(0, prepared.entry);
         let removed = prepared
             .index
             .split_off(prepared.index.len().min(MAX_VERSIONS));
         if let Err(error) = self.write_index(&prepared.directory, &prepared.index) {
-            // wps_10 B4: the index on disk still describes the old version set,
-            // so the snapshot written above is referenced nowhere and would be
-            // an uncollectable orphan. Remove it before propagating.
-            if let Err(remove_error) = std::fs::remove_file(prepared.directory.join(&new_id)) {
-                log::warn!(
-                    "failed to remove orphaned snapshot {} in {} after index write failure: {remove_error}",
-                    new_id,
-                    prepared.directory.display()
-                );
+            match failure_policy {
+                CommitIndexFailurePolicy::RemoveOrphan => {
+                    // wps_10 B4: the index on disk still describes the old version set,
+                    // so the snapshot written above is referenced nowhere and would be
+                    // an uncollectable orphan. Remove it before propagating.
+                    if let Err(remove_error) =
+                        std::fs::remove_file(prepared.directory.join(&new_id))
+                    {
+                        log::warn!(
+                            "failed to remove orphaned snapshot {} in {} after index write failure: {remove_error}",
+                            new_id,
+                            prepared.directory.display()
+                        );
+                    }
+                }
+                CommitIndexFailurePolicy::PreserveBackup => {
+                    log::warn!(
+                        "failed to update history index after restore; preserving pre-restore backup {} in {}: {error}",
+                        new_id,
+                        prepared.directory.display()
+                    );
+                }
             }
             return Err(error);
         }
@@ -666,7 +715,9 @@ mod tests {
             }
         }
         let first = store.list(&document).await.unwrap().remove(0);
-        assert!(store.restore(&document, &first.id).await.unwrap());
+        let outcome = store.restore(&document, &first.id).await.unwrap();
+        assert!(outcome.restored);
+        assert!(outcome.history_warning.is_none());
         assert_eq!(std::fs::read(&document).unwrap(), b"version 1");
         let versions = store.list(&document).await.unwrap();
         assert_eq!(versions.len(), 2);
@@ -690,7 +741,9 @@ mod tests {
             .unwrap()
             .set_len(MAX_SNAPSHOT_SIZE + 1)
             .unwrap();
-        assert!(!store.restore(&document, &version.id).await.unwrap());
+        let outcome = store.restore(&document, &version.id).await.unwrap();
+        assert!(!outcome.restored);
+        assert!(outcome.history_warning.is_none());
         assert_eq!(std::fs::read(&document).unwrap(), b"keep current data");
     }
 
@@ -787,7 +840,9 @@ mod tests {
         let oldest_path = store.directory_for(&document).join(&oldest.id);
         assert!(oldest_path.exists());
 
-        assert!(store.restore(&document, &oldest.id).await.unwrap());
+        let outcome = store.restore(&document, &oldest.id).await.unwrap();
+        assert!(outcome.restored);
+        assert!(outcome.history_warning.is_none());
         assert_eq!(std::fs::read_to_string(&document).unwrap(), "version-0");
         assert!(
             !oldest_path.exists(),
@@ -938,9 +993,69 @@ mod tests {
         );
 
         // Retrying restore after permissions are restored must now succeed and prune cleanly.
-        assert!(store.restore(&document, &oldest.id).await.unwrap());
+        let retry_outcome = store.restore(&document, &oldest.id).await.unwrap();
+        assert!(retry_outcome.restored);
+        assert!(retry_outcome.history_warning.is_none());
         assert_eq!(std::fs::read_to_string(&document).unwrap(), "version-0");
         assert!(!oldest_path.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_backup_and_returns_warning_when_index_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("document.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        std::fs::write(&document, b"version 1").unwrap();
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let first = store.list(&document).await.unwrap().remove(0);
+
+        std::fs::write(&document, b"version 2 unsaved edits").unwrap();
+
+        // Replace `index.json.bak` with a directory so reading `index.json` and
+        // staging the pre-restore backup succeed, while `write_index` fails
+        // inside `atomic_write_json` after the target document is overwritten.
+        let history_dir = store.directory_for(&document);
+        let index_backup_path = history_dir.join("index.json.bak");
+        if index_backup_path.is_file() {
+            std::fs::remove_file(&index_backup_path).unwrap();
+        }
+        std::fs::create_dir(&index_backup_path).unwrap();
+
+        let outcome = store.restore(&document, &first.id).await.unwrap();
+        assert!(
+            outcome.restored,
+            "restore must report restored=true after overwriting target document"
+        );
+        assert!(
+            outcome.history_warning.is_some(),
+            "post-write index failure must return a non-fatal history warning"
+        );
+        assert_eq!(
+            std::fs::read(&document).unwrap(),
+            b"version 1",
+            "target document must contain the restored historical version"
+        );
+
+        let preserved_backups: Vec<PathBuf> = std::fs::read_dir(&history_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path.file_name().and_then(|name| name.to_str()) != Some("index.json")
+                    && path.file_name().and_then(|name| name.to_str()) != Some(first.id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            preserved_backups.len(),
+            1,
+            "pre-restore backup blob must be preserved on disk when write_index fails"
+        );
+        assert_eq!(
+            std::fs::read(&preserved_backups[0]).unwrap(),
+            b"version 2 unsaved edits",
+            "preserved backup blob must retain the pre-restore document contents"
+        );
     }
 
     #[tokio::test]

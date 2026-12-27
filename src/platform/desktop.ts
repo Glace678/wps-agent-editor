@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -8,7 +8,9 @@ import type {
   DesktopPlatform,
   DocumentsApi,
   FileClipboardResult,
+  FileHistoryRestoreResult,
   FileMutationResult,
+  FileOperationErrorCode,
   FileRevealResult,
   FileSessionState,
   FileStatInfo,
@@ -442,7 +444,15 @@ const files: FilesApi = {
     if (value.success) {
       notifyFileMutated(filePath)
     }
-    return value as unknown as FileRevealResult
+    const historyWarning = extractHistoryWarning(value)
+    const result: FileHistoryRestoreResult = {
+      success: value.success,
+      ...(typeof value.errorCode === 'string'
+        ? { errorCode: value.errorCode as FileOperationErrorCode }
+        : {}),
+      ...(historyWarning ? { historyWarning } : {}),
+    }
+    return result
   },
   getGrantId: getFileGrantId,
   registerGrant: registerFileGrant,

@@ -130,6 +130,10 @@ export interface FileRevealResult {
   errorCode?: FileOperationErrorCode
 }
 
+export interface FileHistoryRestoreResult extends FileRevealResult {
+  historyWarning?: string
+}
+
 export interface FileClipboardResult extends FileRevealResult {
   method?: 'file' | 'path'
 }
@@ -154,7 +158,7 @@ export interface FilesApi {
   removeRecent: (filePath: string) => Promise<GrantedRecentFile[]>
   copyToClipboard: (filePaths: string | string[]) => Promise<FileClipboardResult>
   historyList: (filePath: string) => Promise<FileVersion[]>
-  historyRestore: (filePath: string, versionId: string) => Promise<FileRevealResult>
+  historyRestore: (filePath: string, versionId: string) => Promise<FileHistoryRestoreResult>
   getGrantId: (filePath: string) => string | undefined
   registerGrant: (grant: GrantedPath) => void
   forgetGrant: (filePath: string) => void

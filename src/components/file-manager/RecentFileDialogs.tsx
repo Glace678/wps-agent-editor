@@ -266,6 +266,7 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
   const [versions, setVersions] = useState<FileVersion[] | null>(null)
   const [confirming, setConfirming] = useState<FileVersion | null>(null)
   const [restoredId, setRestoredId] = useState<string | null>(null)
+  const [warning, setWarning] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const historyRequestRef = useRef(0)
@@ -304,6 +305,7 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
     if (busy) return
     setBusy(true)
     setError(null)
+    setWarning(null)
     try {
       const outcome = await executeHistoryRestore(file.path, version.id, {
         restore: desktopApi.files.historyRestore,
@@ -314,6 +316,7 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
         return
       }
       setRestoredId(version.id)
+      setWarning(outcome.historyWarning ?? null)
       await reload()
     } catch (thrown) {
       setError(describeHistoryError(thrown))
@@ -329,6 +332,15 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
         <FileIcon filePath={file.path} />
         <span className="break-all text-[13px] text-muted-foreground">{file.name}</span>
       </div>
+      {warning && (
+        <p
+          role="status"
+          data-testid="history-restore-warning"
+          className="mb-2 break-words rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-600 dark:text-amber-400"
+        >
+          {warning}
+        </p>
+      )}
       {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
       {confirming ? (
         <div>

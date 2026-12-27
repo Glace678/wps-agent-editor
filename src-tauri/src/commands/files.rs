@@ -813,6 +813,7 @@ pub async fn files_show_in_folder(
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: None,
         })
     })
     .await
@@ -971,17 +972,18 @@ async fn restore_file_history_for_owner(
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
-    let restored = files.history.restore(&file, version_id).await?;
-    if restored {
+    let outcome = files.history.restore(&file, version_id).await?;
+    if outcome.restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
     }
-    Ok(if restored {
+    Ok(if outcome.restored {
         FileOperationResult {
             success: true,
             error_code: None,
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: outcome.history_warning,
         }
     } else {
         FileOperationResult::failure("not-found")
@@ -2013,6 +2015,105 @@ mod tests {
         .unwrap();
         assert!(restore_result.success);
         assert_eq!(cached_bytes_for_path(&history_canonical), 0);
+
+        let reopened = prepare_spreadsheet(&history_canonical).await.unwrap();
+        assert_eq!(reopened, v1_payload);
+        crate::documents::converter::evict_prepare_cache_path(&history_canonical);
+    }
+
+    #[tokio::test]
+    async fn restore_file_history_evicts_prepare_cache_and_returns_warning_on_index_failure() {
+        use crate::documents::converter::{
+            cached_bytes_for_path, global_cache_test_lock, prepare_spreadsheet,
+        };
+
+        let _cache_guard = global_cache_test_lock().lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(data.clone(), workspace.clone()).unwrap();
+
+        let history_file = workspace.join("degraded-restore.xlsx");
+        let v1_payload = vec![b'1'; 1024];
+        let v2_payload = vec![b'2'; 2048];
+        tokio::fs::write(&history_file, &v1_payload).await.unwrap();
+        let history_canonical = tokio::fs::canonicalize(&history_file).await.unwrap();
+        services
+            .history
+            .write_with_snapshot(&history_canonical, &v2_payload)
+            .await
+            .unwrap();
+
+        let cached_v2 = prepare_spreadsheet(&history_canonical).await.unwrap();
+        assert_eq!(cached_v2, v2_payload);
+        assert_eq!(cached_bytes_for_path(&history_canonical), v2_payload.len());
+
+        let grant = services
+            .access
+            .grant_existing(
+                "main",
+                &history_canonical,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let versions = services.history.list(&history_canonical).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        let v1_id = versions[0].id.clone();
+
+        // Locate the file's history directory and replace `index.json.bak` with
+        // a directory so `write_index` fails after the document is overwritten.
+        let history_root = data.join("file-history");
+        let history_dir = std::fs::read_dir(&history_root)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|dir| dir.join(&v1_id).is_file())
+            .expect("expected file history directory");
+        let index_backup = history_dir.join("index.json.bak");
+        if index_backup.is_file() {
+            std::fs::remove_file(&index_backup).unwrap();
+        }
+        std::fs::create_dir(&index_backup).unwrap();
+
+        let restore_result = restore_file_history_for_owner(
+            "main",
+            &grant.path,
+            &grant.grant_id,
+            &v1_id,
+            &services,
+            |_| false,
+        )
+        .await
+        .unwrap();
+
+        assert!(restore_result.success);
+        assert!(
+            restore_result.history_warning.is_some(),
+            "post-write index failure must propagate history_warning"
+        );
+        assert_eq!(
+            cached_bytes_for_path(&history_canonical),
+            0,
+            "prepare cache must be evicted even when post-write index update fails"
+        );
+        assert_eq!(
+            std::fs::read(&history_canonical).unwrap(),
+            v1_payload,
+            "target document must be restored to v1 on disk"
+        );
+
+        let preserved_backups: Vec<PathBuf> = std::fs::read_dir(&history_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path.file_name().and_then(|name| name.to_str()) != Some("index.json")
+                    && path.file_name().and_then(|name| name.to_str()) != Some(v1_id.as_str())
+            })
+            .collect();
+        assert_eq!(preserved_backups.len(), 1);
+        assert_eq!(std::fs::read(&preserved_backups[0]).unwrap(), v2_payload);
 
         let reopened = prepare_spreadsheet(&history_canonical).await.unwrap();
         assert_eq!(reopened, v1_payload);
