@@ -41,6 +41,9 @@ import { useExcelViewportLayout } from './use-excel-viewport-layout'
 import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { useExcelFontPickers } from './use-excel-font-pickers'
 import { createExcelPrintController } from '../excel-print'
+import { isEditable, showPasteHint } from '@/lib/clipboard-paste'
+import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
+import { registerActiveEditorCommands } from '../document-shortcuts'
 
 configureFortuneRendering()
 
@@ -85,6 +88,92 @@ const INITIAL_CONTENT_OPS = new Set([
   'addSheet',
   'deleteSheet',
 ])
+
+function isNonCanvasExcelEditableFocused(
+  shell: HTMLElement | null,
+  api: { isEditingCell?: () => boolean } | null,
+): boolean {
+  const active = document.activeElement
+  if (!(active instanceof Element) || !isEditable(active)) return false
+  if (shell && shell.contains(active) && active.closest('.luckysheet-cell-input')) {
+    return Boolean(api?.isEditingCell?.())
+  }
+  return true
+}
+
+function dispatchExcelOverlayKeyChord(
+  shell: HTMLElement | null,
+  key: string,
+  code: string,
+): boolean {
+  const overlay = shell?.querySelector<HTMLElement>('.fortune-sheet-overlay')
+  if (!overlay) return false
+  try {
+    overlay.focus({ preventScroll: true })
+  } catch {
+    overlay.focus()
+  }
+  runWithoutGlobalOfficeShortcuts(() => {
+    overlay.dispatchEvent(new KeyboardEvent('keydown', {
+      key,
+      code,
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    }))
+  })
+  return true
+}
+
+async function readExcelClipboardForPaste(): Promise<{ html: string; text: string } | null> {
+  let html = ''
+  let text = ''
+  let readable = false
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+  if (clipboard && typeof clipboard.read === 'function') {
+    try {
+      const items = await clipboard.read()
+      readable = true
+      for (const item of items) {
+        for (const type of item.types) {
+          try {
+            if (type === 'text/html') {
+              html += await (await item.getType(type)).text()
+            } else if (type === 'text/plain') {
+              text += await (await item.getType(type)).text()
+            }
+          } catch {
+            // Ignore unreadable MIME entry and keep other representations.
+          }
+        }
+      }
+    } catch {
+      // Fall back to readText() when read() is unavailable or rejected.
+    }
+  }
+  if (!readable && clipboard && typeof clipboard.readText === 'function') {
+    try {
+      text = await clipboard.readText()
+      readable = true
+    } catch {
+      // Permission denied / unavailable; check Fortune's internal copy buffer below.
+    }
+  }
+  const internalCopy = document.getElementById('fortune-copy-content')
+  const internalHtml = internalCopy?.innerHTML ?? ''
+  const internalText = internalCopy?.textContent ?? ''
+  if (!html && internalHtml.includes('fortune-copy-action-table')) {
+    const normalizedText = text.replace(/\s+/g, ' ').trim()
+    const normalizedInternal = internalText.replace(/\s+/g, ' ').trim()
+    if (!readable || !normalizedText || normalizedText === normalizedInternal) {
+      html = internalHtml
+      if (!text) text = internalText
+      readable = true
+    }
+  }
+  if (!readable) return null
+  return { html, text }
+}
 
 // --- color logic moved to utils/excel-color.ts ---
 export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint }: ExcelEditorProps) {
@@ -337,108 +426,184 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
   }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
 
-  useEffect(() => {
-    onRegisterSave(() => {
-      const generation = loadGenerationRef.current
-      const isCurrent = () => loadGenerationRef.current === generation
-        && useEditorStore.getState().currentFile === filePath
-      const save = saveChainRef.current.then(async () => {
-        // A keyboard save can reach this callback while loading or after a
-        // failed parse. Never serialize an empty or previous document then.
-        if (!isCurrent() || !readyRef.current || !workbookRef.current) {
-          throw new Error(t('excelEditor.cannotLoadGeneric'))
-        }
-        const decision = desktopApi.files.getGrantId(filePath)
-          ? await checkSaveConflict({
-              filePath,
-              baseline: baselineStatRef.current,
-              stat: (path) => desktopApi.files.stat(path),
-              confirm: (message) => window.confirm(message),
-              conflictMessage: t('appShell.externalSaveConflict'),
-            })
-          : 'proceed'
-        if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        if (decision === 'reload') {
-          pendingConflictReloadRef.current = filePath
-          cancelPendingDirtyCheck()
-          setReloadToken((value) => value + 1)
-          return
-        }
-
-        let target = savePathRef.current
-        if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
-          const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
-          const selected = await desktopApi.files.selectSaveFile(defaultName)
-          if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
-          target = selected.path
-        }
-        const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
-        if (hasUnsupportedChartsRef.current && overwritesOriginal) {
-          const confirmed = window.confirm(t('excelEditor.unsupportedChartsSaveConfirm'))
-          if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
-        }
-        // Snapshot after confirmation. Edits to the same tab while serializing
-        // or writing must remain dirty instead of being mistaken for saved.
-        const snapshot = workbookRef.current?.getAllSheets()
-        if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
-        const writtenFingerprint = fingerprintExcelSheets(snapshot)
-        let buffer: ArrayBuffer | null = getExtension(target) === 'csv'
-          ? sheetsToCsvBuffer(snapshot)
-          : await sheetsToXlsxBuffer(snapshot)
-        if (!isCurrent()) {
-          buffer = null
-          throw new Error(t('errors.cancelled'))
-        }
-        try {
-          await saveFileBuffer(target, buffer)
-        } finally {
-          buffer = null
-        }
-        invalidateCachedWorkbookSheets(filePath)
-        if (target !== filePath) invalidateCachedWorkbookSheets(target)
-        if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        if (overwritesOriginal && hasUnsupportedChartsRef.current) {
-          hasUnsupportedChartsRef.current = false
-          setUnsupportedChartCount(0)
-        }
-        const previousBaselineStat = baselineStatRef.current
-        try {
-          const stat = await desktopApi.files.stat(target)
-          if (!isCurrent()) throw new Error(t('errors.cancelled'))
-          baselineStatRef.current = stat.exists ? stat : null
-        } catch (statError) {
-          if (!isCurrent()) throw statError
-          baselineStatRef.current = null
-          // A transient post-save stat failure must not reject a completed write.
-        }
-        const latest = workbookRef.current?.getAllSheets()
-        const changed = !latest
-          || (!excelSheetsShareContentReferences(snapshot, latest)
-            && fingerprintExcelSheets(latest) !== writtenFingerprint)
+  const saveWorkbook = useCallback((mode: 'save' | 'save-as') => {
+    const generation = loadGenerationRef.current
+    const isCurrent = () => loadGenerationRef.current === generation
+      && useEditorStore.getState().currentFile === filePath
+    const save = saveChainRef.current.then(async () => {
+      // A keyboard save can reach this callback while loading or after a
+      // failed parse. Never serialize an empty or previous document then.
+      if (!isCurrent() || !readyRef.current || !workbookRef.current) {
+        throw new Error(t('excelEditor.cannotLoadGeneric'))
+      }
+      let decision: 'proceed' | 'reload' | 'save-as' = mode === 'save-as' ? 'save-as' : 'proceed'
+      if (mode === 'save' && desktopApi.files.getGrantId(filePath)) {
+        decision = await checkSaveConflict({
+          filePath,
+          baseline: baselineStatRef.current,
+          stat: (path) => desktopApi.files.stat(path),
+          confirm: (message) => window.confirm(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+        })
+      }
+      if (!isCurrent()) throw new Error(t('errors.cancelled'))
+      if (decision === 'reload') {
+        pendingConflictReloadRef.current = filePath
         cancelPendingDirtyCheck()
-        dirtyReportedRef.current = changed
-        if (changed) {
-          if (target !== filePath) {
-            baselineStatRef.current = previousBaselineStat
-          } else {
-            baselineFingerprintRef.current = writtenFingerprint
-          }
-          onDirtyRef.current()
+        setReloadToken((value) => value + 1)
+        return
+      }
+
+      let target = savePathRef.current
+      if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
+        const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
+        const selected = await desktopApi.files.selectSaveFile(defaultName)
+        if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
+        target = selected.path
+      }
+      const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
+      if (hasUnsupportedChartsRef.current && overwritesOriginal) {
+        const confirmed = window.confirm(t('excelEditor.unsupportedChartsSaveConfirm'))
+        if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
+      }
+      // Snapshot after confirmation. Edits to the same tab while serializing
+      // or writing must remain dirty instead of being mistaken for saved.
+      const snapshot = workbookRef.current?.getAllSheets()
+      if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
+      const writtenFingerprint = fingerprintExcelSheets(snapshot)
+      let buffer: ArrayBuffer | null = getExtension(target) === 'csv'
+        ? sheetsToCsvBuffer(snapshot)
+        : await sheetsToXlsxBuffer(snapshot)
+      if (!isCurrent()) {
+        buffer = null
+        throw new Error(t('errors.cancelled'))
+      }
+      try {
+        await saveFileBuffer(target, buffer)
+      } finally {
+        buffer = null
+      }
+      invalidateCachedWorkbookSheets(filePath)
+      if (target !== filePath) invalidateCachedWorkbookSheets(target)
+      if (!isCurrent()) throw new Error(t('errors.cancelled'))
+      if (overwritesOriginal && hasUnsupportedChartsRef.current) {
+        hasUnsupportedChartsRef.current = false
+        setUnsupportedChartCount(0)
+      }
+      const previousBaselineStat = baselineStatRef.current
+      try {
+        const stat = await desktopApi.files.stat(target)
+        if (!isCurrent()) throw new Error(t('errors.cancelled'))
+        baselineStatRef.current = stat.exists ? stat : null
+      } catch (statError) {
+        if (!isCurrent()) throw statError
+        baselineStatRef.current = null
+        // A transient post-save stat failure must not reject a completed write.
+      }
+      const latest = workbookRef.current?.getAllSheets()
+      const changed = !latest
+        || (!excelSheetsShareContentReferences(snapshot, latest)
+          && fingerprintExcelSheets(latest) !== writtenFingerprint)
+      cancelPendingDirtyCheck()
+      dirtyReportedRef.current = changed
+      if (changed) {
+        if (target !== filePath) {
+          baselineStatRef.current = previousBaselineStat
+        } else {
+          baselineFingerprintRef.current = writtenFingerprint
+        }
+        onDirtyRef.current()
+        return
+      }
+      baselineFingerprintRef.current = writtenFingerprint
+      if (target !== filePath) {
+        savePathRef.current = target
+      }
+      onSaveSuccess()
+      if (target !== filePath) setCurrentFile(target)
+    })
+    // Failure belongs to the individual caller and must not block the next save.
+    saveChainRef.current = save.catch(() => undefined)
+    return save
+  }, [cancelPendingDirtyCheck, filePath, onSaveSuccess, setCurrentFile, t])
+
+  useEffect(() => {
+    onRegisterSave(() => saveWorkbook('save'))
+    return () => onRegisterSave(null)
+  }, [onRegisterSave, saveWorkbook])
+
+  useEffect(() => registerActiveEditorCommands({
+    ownsNonEditableDocument: true,
+    saveAs: () => saveWorkbook('save-as'),
+    undo: () => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      api.handleUndo()
+      return true
+    },
+    redo: () => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      api.handleRedo()
+      return true
+    },
+    selectAll: () => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      if (dispatchExcelOverlayKeyChord(shellRef.current, 'a', 'KeyA')) return true
+      const activeSheet = api.getSheet?.()
+      const rows = activeSheet?.data?.length ?? 0
+      const cols = activeSheet?.data?.[0]?.length ?? 0
+      if (rows > 0 && cols > 0 && typeof api.setSelection === 'function') {
+        api.setSelection([{ row: [0, rows - 1], column: [0, cols - 1] }])
+        return true
+      }
+      return false
+    },
+    copy: () => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      return dispatchExcelOverlayKeyChord(shellRef.current, 'c', 'KeyC')
+    },
+    cut: () => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      return dispatchExcelOverlayKeyChord(shellRef.current, 'x', 'KeyX')
+    },
+    paste: (invocation) => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      const overlay = shellRef.current?.querySelector<HTMLElement>('.fortune-sheet-overlay')
+      if (!overlay) return false
+      return (async () => {
+        const payload = await readExcelClipboardForPaste()
+        if (!payload) {
+          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
           return
         }
-        baselineFingerprintRef.current = writtenFingerprint
-        if (target !== filePath) {
-          savePathRef.current = target
+        if (!payload.html && !payload.text) return
+        if (typeof DataTransfer === 'undefined' || typeof ClipboardEvent === 'undefined') {
+          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+          return
         }
-        onSaveSuccess()
-        if (target !== filePath) setCurrentFile(target)
-      })
-      // Failure belongs to the individual caller and must not block the next save.
-      saveChainRef.current = save.catch(() => undefined)
-      return save
-    })
-    return () => onRegisterSave(null)
-  }, [cancelPendingDirtyCheck, filePath, onRegisterSave, onSaveSuccess, reloadToken, setCurrentFile, t])
+        if (!dispatchExcelOverlayKeyChord(shellRef.current, 'v', 'KeyV')) return
+        const dataTransfer = new DataTransfer()
+        if (payload.html) dataTransfer.setData('text/html', payload.html)
+        if (payload.text) dataTransfer.setData('text/plain', payload.text)
+        overlay.dispatchEvent(new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dataTransfer,
+        }))
+      })()
+    },
+  }), [saveWorkbook])
 
   useEffect(() => {
     if (!sheets) {

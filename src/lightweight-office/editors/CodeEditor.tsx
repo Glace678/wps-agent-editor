@@ -26,6 +26,9 @@ import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
 import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
+import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
+import { invokeOfficeAction } from '@/lib/office-shortcuts'
+import { registerActiveEditorCommands } from '../document-shortcuts'
 import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
 
@@ -267,10 +270,171 @@ export function CodeEditor({
     }
   }, [onSaveSuccess, setCurrentFile, t])
 
+  const saveAsCurrent = useCallback(async () => {
+    const model = modelRef.current
+    if (!model) return
+    const targetPath = filePathRef.current
+    // Fail closed: preserve non-UTF-8 save protection on Save As as well.
+    if (nonUtf8Ref.current) {
+      console.warn('[CodeEditor] Refusing to save non-UTF-8 file:', targetPath)
+      setStatus(t('recentFiles.errorOperationFailed'))
+      throw new Error('Cannot save non-UTF-8 file without risking corruption')
+    }
+    const isStillCurrent = () => !unmountedRef.current
+      && isSamePath(filePathRef.current, targetPath)
+      && modelRef.current === model
+
+    try {
+      const defaultName = baseName(targetPath) || 'file.txt'
+      const selected = await desktopApi.files.selectSaveFile(defaultName)
+      if (!selected || !isStillCurrent()) {
+        throw new Error(t('errors.cancelled'))
+      }
+      const writePath = selected.path
+      const savedValue = model.getValue()
+      await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+      invalidatePreparedFileCache(writePath)
+      const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+
+      if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
+      baselineStatRef.current = nextBaseline
+      if (!isSamePath(writePath, targetPath)) {
+        onSaveSuccess(writePath)
+        setCurrentFile(writePath, baseName(writePath))
+        return
+      }
+      if (modelRef.current !== model || model.getValue() !== savedValue) {
+        onDirtyRef.current()
+        return
+      }
+      onSaveSuccess()
+    } catch (error) {
+      if (error instanceof Error && error.message === t('errors.cancelled')) {
+        throw error
+      }
+      if (!unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
+        setStatus(t('recentFiles.errorOperationFailed'))
+      }
+      throw error
+    }
+  }, [onSaveSuccess, setCurrentFile, t])
+
   useEffect(() => {
     onRegisterSave(saveCurrent)
     return () => onRegisterSave(null)
   }, [onRegisterSave, saveCurrent])
+
+  useEffect(() => {
+    const isExternalEditableFocused = () => {
+      const active = document.activeElement
+      if (!(active instanceof Element) || !isEditable(active)) return false
+      return !active.closest('[data-code-editor-root], .monaco-editor')
+    }
+    return registerActiveEditorCommands({
+      saveAs: saveAsCurrent,
+      undo: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        editor.trigger('menu', 'undo', null)
+        return true
+      },
+      redo: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        editor.trigger('menu', 'redo', null)
+        return true
+      },
+      selectAll: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        const model = modelRef.current
+        if (!editor || !model) return false
+        editor.focus()
+        const action = editor.getAction('editor.action.selectAll')
+        if (action?.isSupported()) {
+          void action.run()
+        } else {
+          editor.setSelection(model.getFullModelRange())
+        }
+        return true
+      },
+      copy: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        const model = modelRef.current
+        if (!editor || !model) return false
+        editor.focus()
+        const selection = editor.getSelection()
+        const selectedText = selection && !selection.isEmpty() ? model.getValueInRange(selection) : ''
+        const action = editor.getAction('editor.action.clipboardCopyAction')
+        if (action?.isSupported()) {
+          void action.run()
+        } else {
+          editor.trigger('menu', 'editor.action.clipboardCopyAction', null)
+        }
+        if (selectedText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selectedText).catch(() => undefined)
+        }
+        return true
+      },
+      cut: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        const model = modelRef.current
+        if (!editor || !model) return false
+        editor.focus()
+        const selection = editor.getSelection()
+        const selectedText = selection && !selection.isEmpty() ? model.getValueInRange(selection) : ''
+        if (selectedText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selectedText).catch(() => undefined)
+        }
+        const versionBefore = model.getAlternativeVersionId()
+        const action = editor.getAction('editor.action.clipboardCutAction')
+        if (action?.isSupported()) {
+          void Promise.resolve(action.run()).then(() => {
+            if (
+              selection
+              && !selection.isEmpty()
+              && modelRef.current === model
+              && model.getAlternativeVersionId() === versionBefore
+            ) {
+              editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
+            }
+          })
+        } else if (selection && !selection.isEmpty()) {
+          editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
+        } else {
+          editor.trigger('menu', 'editor.action.clipboardCutAction', null)
+        }
+        return true
+      },
+      paste: (invocation) => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        return (async () => {
+          const read = await readClipboardText()
+          if (read.ok) {
+            if (read.text.length > 0 && editorRef.current === editor) {
+              editor.trigger('menu', 'paste', { text: read.text })
+            }
+            return
+          }
+          const action = editor.getAction('editor.action.clipboardPasteAction')
+          if (action?.isSupported()) {
+            await action.run()
+            return
+          }
+          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+        })()
+      },
+    })
+  }, [saveAsCurrent])
 
   const getWordAtCursor = useCallback(() => {
     const editor = editorRef.current
@@ -615,6 +779,34 @@ export function CodeEditor({
       if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
       const target = event.target
       if (!(target instanceof Element) || !target.closest('[data-code-editor-root]')) return
+      const keyLower = event.key.toLowerCase()
+      if (event.shiftKey && (keyLower === 's' || event.code === 'KeyS')) {
+        event.preventDefault()
+        event.stopPropagation()
+        void saveAsCurrent().catch((error: unknown) => {
+          if (error instanceof Error && error.message === t('errors.cancelled')) return
+          console.error('[CodeEditor] Save As failed:', error)
+        })
+        return
+      }
+      if (!event.shiftKey && (keyLower === 'o' || event.code === 'KeyO')) {
+        event.preventDefault()
+        event.stopPropagation()
+        invokeOfficeAction('open', { source: 'keyboard' })
+        return
+      }
+      if (event.shiftKey && (keyLower === 'n' || event.code === 'KeyN')) {
+        event.preventDefault()
+        event.stopPropagation()
+        invokeOfficeAction('newWindow', { source: 'keyboard' })
+        return
+      }
+      if (!event.shiftKey && (keyLower === 'p' || event.code === 'KeyP')) {
+        event.preventDefault()
+        event.stopPropagation()
+        invokeOfficeAction('print', { source: 'keyboard' })
+        return
+      }
       const isPlus = event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'
       const isMinus = event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract'
       const isReset = event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0'
@@ -626,7 +818,7 @@ export function CodeEditor({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [changeFontSize, resetFontSize])
+  }, [changeFontSize, resetFontSize, saveAsCurrent, t])
 
   useEffect(() => {
     const applyTheme = () => monaco.editor.setTheme(getDarkTheme() ? 'officeagentic-code-dark' : 'officeagentic-code-light')

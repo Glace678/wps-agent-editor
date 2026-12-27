@@ -69,19 +69,114 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
 
 export { formatBinarySaveError, handleBinaryDocSave, isSaveCancelledError, type BinaryDocKind } from './utils/binary-doc-save'
 
+export type ActiveEditorEditAction =
+  | 'undo'
+  | 'redo'
+  | 'cut'
+  | 'copy'
+  | 'paste'
+  | 'selectAll'
+
+export type ActiveEditorCommandAction = ActiveEditorEditAction | 'saveAs'
+
+export interface ActiveEditorCommandHandlers {
+  undo?: (invocation?: OfficeActionInvocation) => boolean | void
+  redo?: (invocation?: OfficeActionInvocation) => boolean | void
+  cut?: (invocation?: OfficeActionInvocation) => boolean | void
+  copy?: (invocation?: OfficeActionInvocation) => boolean | void
+  paste?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
+  selectAll?: (invocation?: OfficeActionInvocation) => boolean | void
+  saveAs?: () => Promise<void> | void
+  /**
+   * True when the active editor renders its document on a non-editable canvas
+   * (e.g. Excel, PDF, Presentation) so `selectAll` must not fall back to
+   * `document.execCommand('selectAll')` and select app chrome text.
+   */
+  ownsNonEditableDocument?: boolean
+}
+
 type AsyncDocumentAction = () => Promise<void>
 
-let registeredSaveAsHandler: AsyncDocumentAction | null = null
+interface ActiveEditorCommandEntry {
+  token: number
+  handlers: ActiveEditorCommandHandlers
+}
+
+const activeEditorCommandStack: ActiveEditorCommandEntry[] = []
+let activeEditorCommandToken = 0
+
+function findActiveEditorCommand<K extends ActiveEditorCommandAction>(
+  action: K,
+): ActiveEditorCommandHandlers[K] | null {
+  for (let index = activeEditorCommandStack.length - 1; index >= 0; index -= 1) {
+    const fn = activeEditorCommandStack[index].handlers[action]
+    if (fn) return fn
+  }
+  return null
+}
+
+/**
+ * Register typed Edit / Save As command handlers for the active editor.
+ * Returns an unregister function that removes only this registration.
+ */
+export function registerActiveEditorCommands(
+  handlers: ActiveEditorCommandHandlers | null,
+): () => void {
+  if (!handlers) return () => {}
+  const token = ++activeEditorCommandToken
+  activeEditorCommandStack.push({ token, handlers })
+  return () => {
+    const index = activeEditorCommandStack.findIndex((entry) => entry.token === token)
+    if (index !== -1) activeEditorCommandStack.splice(index, 1)
+  }
+}
+
+export function hasActiveNonEditableDocumentOwner(): boolean {
+  for (let index = activeEditorCommandStack.length - 1; index >= 0; index -= 1) {
+    const owns = activeEditorCommandStack[index].handlers.ownsNonEditableDocument
+    if (owns !== undefined) return owns
+  }
+  return false
+}
+
+export function executeActiveEditorEditAction(
+  action: ActiveEditorEditAction,
+  invocation?: OfficeActionInvocation,
+): boolean {
+  const handler = findActiveEditorCommand(action)
+  if (!handler) return false
+  const result = handler(invocation)
+  if (result === false) return false
+  if (result && typeof (result as Promise<void>).then === 'function') {
+    void Promise.resolve(result).catch((error) => {
+      console.error('[document-shortcuts] Active editor edit action failed:', action, error)
+    })
+  }
+  return true
+}
+
+export function executeActiveEditorSaveAs(
+  onSaveError?: (error: unknown) => void,
+): boolean {
+  const handler = findActiveEditorCommand('saveAs')
+  if (!handler) return false
+  const result = handler()
+  if (result && typeof (result as Promise<void>).then === 'function') {
+    void Promise.resolve(result).catch((error) => {
+      if (onSaveError) onSaveError(error)
+      else console.error('Document saveAs failed', error)
+    })
+  }
+  return true
+}
 
 /**
  * Register a Save As handler for the active binary document viewer.
  * Returns an unregister function that clears only this registration.
  */
 export function registerDocumentSaveAs(handler: AsyncDocumentAction | null): () => void {
-  registeredSaveAsHandler = handler
-  return () => {
-    if (registeredSaveAsHandler === handler) registeredSaveAsHandler = null
-  }
+  if (!handler) return () => {}
+  return registerActiveEditorCommands({ saveAs: handler })
 }
 
 const WORD_DELEGATED_ACTIONS: readonly OfficeActionId[] = [
@@ -146,16 +241,21 @@ export function useBinaryDocShortcuts(
         }
       }
     }
-    const runWordEditMenuAction = (
-      action: WordEditMenuAction,
+    const runEditMenuCommand = (
+      action: ActiveEditorEditAction,
       invocation?: OfficeActionInvocation,
     ): boolean => {
       // Keep native WebView / editor handling for keyboard shortcuts.
-      // Only top-menu invocations route through the SuperDoc command bridge.
-      if (invocation?.source !== 'menu' || kind !== 'word') return false
-      return documentBridge.executeWordEditAction(action, {
-        pasteHint: invocation.pasteHint,
-      })
+      // Only menu invocations route through the active-editor command bridge.
+      if (invocation?.source !== 'menu') return false
+      if (kind === 'word') {
+        if (documentBridge.executeWordEditAction(action as WordEditMenuAction, {
+          pasteHint: invocation.pasteHint,
+        })) {
+          return true
+        }
+      }
+      return executeActiveEditorEditAction(action, invocation)
     }
     return {
       ...delegated,
@@ -165,16 +265,17 @@ export function useBinaryDocShortcuts(
       saveAs: (invocation) => {
         const delegatedSaveAs = kind === 'word' ? editorHandlersRef?.current?.saveAs : undefined
         if (delegatedSaveAs) return delegatedSaveAs(invocation)
-        const handler = saveAsRef?.current ?? registeredSaveAsHandler
-        if (!handler) return false
-        const pending = handler()
-        if (pending) {
-          void pending.catch((error) => {
-            if (onSaveError) onSaveError(error)
-            else console.error('Document saveAs failed', error)
-          })
+        if (saveAsRef?.current) {
+          const pending = saveAsRef.current()
+          if (pending) {
+            void pending.catch((error) => {
+              if (onSaveError) onSaveError(error)
+              else console.error('Document saveAs failed', error)
+            })
+          }
+          return true
         }
-        return true
+        return executeActiveEditorSaveAs(onSaveError)
       },
       newWindow: () => {
         void desktopApi.app.newWindow()
@@ -215,18 +316,18 @@ export function useBinaryDocShortcuts(
       },
       // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel delegates to Fortune Sheet.
       // Keyboard clipboard/history chords stay with the native webview (return false),
-      // while menu clicks in Word route through the SuperDoc edit-action bridge and
+      // while menu clicks route through the active-editor command bridge and
       // PDF edit-mode undo/redo routes through undoRef/redoRef.
-      cut: (invocation) => runWordEditMenuAction('cut', invocation),
-      copy: (invocation) => runWordEditMenuAction('copy', invocation),
-      paste: (invocation) => runWordEditMenuAction('paste', invocation),
-      selectAll: (invocation) => runWordEditMenuAction('selectAll', invocation),
+      cut: (invocation) => runEditMenuCommand('cut', invocation),
+      copy: (invocation) => runEditMenuCommand('copy', invocation),
+      paste: (invocation) => runEditMenuCommand('paste', invocation),
+      selectAll: (invocation) => runEditMenuCommand('selectAll', invocation),
       undo: (invocation) => {
-        if (runWordEditMenuAction('undo', invocation)) return true
+        if (runEditMenuCommand('undo', invocation)) return true
         return undoRef?.current?.() ?? false
       },
       redo: (invocation) => {
-        if (runWordEditMenuAction('redo', invocation)) return true
+        if (runEditMenuCommand('redo', invocation)) return true
         return redoRef?.current?.() ?? false
       },
     }

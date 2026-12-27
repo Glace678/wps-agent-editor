@@ -5,7 +5,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { registerDocumentSaveAs } from '../document-shortcuts'
+import { registerActiveEditorCommands } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { readFileBaselineStat } from '../utils/save-conflict'
@@ -178,7 +178,10 @@ export function usePresentationFileActions({
 
   useEffect(() => {
     onRegisterSaveAs?.(saveAs)
-    const unregisterBridge = registerDocumentSaveAs(saveAs)
+    const unregisterBridge = registerActiveEditorCommands({
+      ownsNonEditableDocument: true,
+      saveAs,
+    })
     return () => {
       onRegisterSaveAs?.(null)
       unregisterBridge()

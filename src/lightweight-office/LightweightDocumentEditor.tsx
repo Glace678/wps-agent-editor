@@ -16,7 +16,13 @@ import { tabIndexByOffset } from './document-tabs'
 import { DocumentTabBar } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
-import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } from './document-shortcuts'
+import {
+  executeActiveEditorEditAction,
+  executeActiveEditorSaveAs,
+  ShortcutFloatButton,
+  ShortcutSettingsModal,
+  useBinaryDocShortcuts,
+} from './document-shortcuts'
 
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
 const SAVE_HANDLER_POLL_INTERVAL_MS = 25
@@ -902,6 +908,35 @@ export function LightweightDocumentEditor() {
   useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef, undoRef, redoRef, wordShortcutsRef)
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
+    open: () => {
+      void (async () => {
+        const selected = await desktopApi.files.selectFile('all')
+        if (!selected) return
+        const target = selected.path
+        if (isImageFile(target)) {
+          await desktopApi.files.openExternal(target)
+          return
+        }
+        preloadEditorForPath(target)
+        await desktopApi.files.open(target)
+        setCurrentFile(target)
+      })().catch((error: unknown) => {
+        console.error('Failed to open the selected document', error)
+      })
+    },
+    newWindow: () => {
+      void desktopApi.app.newWindow()
+    },
+    closeWindow: () => {
+      void desktopApi.app.close()
+    },
+    print: () => {
+      if (printRef.current) {
+        printRef.current()
+      } else {
+        window.print()
+      }
+    },
     save: () => {
       const pending = saveRef.current?.()
       if (pending) {
@@ -910,16 +945,41 @@ export function LightweightDocumentEditor() {
         })
       }
     },
+    saveAs: () => executeActiveEditorSaveAs(),
     nextTab: () => switchTabByOffset(1),
     previousTab: () => switchTabByOffset(-1),
     close: closeActiveTab,
-    cut: () => delegateCodeEditorClipboardAction('cut'),
-    copy: () => delegateCodeEditorClipboardAction('copy'),
-    paste: () => delegateCodeEditorClipboardAction('paste'),
-    selectAll: () => false,
-    undo: () => false,
-    redo: () => false,
-  }), [closeActiveTab, switchTabByOffset])
+    cut: (invocation) => (
+      invocation?.source === 'menu'
+        ? (executeActiveEditorEditAction('cut', invocation) || delegateCodeEditorClipboardAction('cut'))
+        : false
+    ),
+    copy: (invocation) => (
+      invocation?.source === 'menu'
+        ? (executeActiveEditorEditAction('copy', invocation) || delegateCodeEditorClipboardAction('copy'))
+        : false
+    ),
+    paste: (invocation) => (
+      invocation?.source === 'menu'
+        ? (executeActiveEditorEditAction('paste', invocation) || delegateCodeEditorClipboardAction('paste'))
+        : false
+    ),
+    selectAll: (invocation) => (
+      invocation?.source === 'menu'
+        ? executeActiveEditorEditAction('selectAll', invocation)
+        : false
+    ),
+    undo: (invocation) => (
+      invocation?.source === 'menu'
+        ? executeActiveEditorEditAction('undo', invocation)
+        : false
+    ),
+    redo: (invocation) => (
+      invocation?.source === 'menu'
+        ? executeActiveEditorEditAction('redo', invocation)
+        : false
+    ),
+  }), [closeActiveTab, setCurrentFile, switchTabByOffset])
   useOfficeShortcuts('text', codeHandlers, kind === 'code')
 
   // Empty-state still supports open / new window / shortcut settings

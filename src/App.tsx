@@ -21,6 +21,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
+import { hasActiveNonEditableDocumentOwner } from '@/lightweight-office/document-shortcuts'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
@@ -80,6 +81,11 @@ export function runEditMenuAction(
       // execCommand('paste') is rejected by Chromium: read the clipboard and
       // insert ourselves, or hint the user to press Ctrl+V.
       void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste', restoredTarget)
+      return
+    }
+    if (action === 'selectAll' && !restoredTarget && hasActiveNonEditableDocumentOwner()) {
+      // Canvas-backed editors (Excel, PDF, Presentation) own the document surface;
+      // falling back to document.execCommand('selectAll') would select app chrome text.
       return
     }
     document.execCommand(fallbackCommand)
@@ -297,9 +303,13 @@ export default function App() {
       }
     })
 
-    // File menu Save / Print → same Office action handlers as Ctrl+S / Ctrl+P
+    // File menu Save / Save As / Print → same Office action handlers as Ctrl+S / Ctrl+Shift+S / Ctrl+P
     const disposeSave = subscribeDesktopEvent('menu:save', () => {
       invokeOfficeAction('save')
+    })
+
+    const disposeSaveAs = subscribeDesktopEvent('menu:save-as', () => {
+      invokeOfficeAction('saveAs', { source: 'menu' })
     })
 
     const disposePrint = subscribeDesktopEvent('menu:print', () => {
@@ -355,6 +365,7 @@ export default function App() {
       disposeOpenFile()
       disposeOpenFolder()
       disposeSave()
+      disposeSaveAs()
       disposePrint()
       disposeUndo()
       disposeRedo()

@@ -46,8 +46,8 @@ const menus: ReadonlyArray<{ top: AppMenuTop; label: TranslationKey; items: read
   ] },
   { top: 'view', label: 'menu.view', items: [
     ['reload', 'menu.reload', shortcutLabel('Ctrl', 'R')],
-    ['force-reload', 'menu.forceReload', shortcutLabel('Ctrl', 'Alt', 'Shift', 'R')],
-    ...(import.meta.env.DEV
+    ['force-reload', 'menu.forceReload', shortcutLabel('Ctrl', 'Alt', 'R')],
+    ...(import.meta.env?.DEV
       ? [[
         'toggle-dev-tools',
         'menu.toggleDevTools',
@@ -151,7 +151,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const handleAction = (action: AppMenuEntryAction) => {
     setMenu(null)
     if (action === 'save-as') {
-      invokeOfficeAction('saveAs')
+      invokeOfficeAction('saveAs', { source: 'menu' })
       return
     }
     if (action === 'open-terminal') {

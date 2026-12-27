@@ -41,6 +41,7 @@ export const STRUCTURAL_TESTS = [
   'test-document-tab-displacement.ts',
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
+  'test-editor-command-bridge.mjs',
   'test-editor-preload-scheduling.mjs',
   'test-editor-save-conflict.mjs',
   'test-editor-state-regressions.mjs',
@@ -174,6 +175,7 @@ export const STRUCTURAL_TESTS = [
 const NEEDS_TSX = new Set([
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
+  'test-editor-command-bridge.mjs',
   'test-editor-save-conflict.mjs',
   'test-editor-state-regressions.mjs',
   'test-excel-dirty-fingerprint.mjs',

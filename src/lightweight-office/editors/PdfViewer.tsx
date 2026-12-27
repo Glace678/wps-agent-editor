@@ -39,6 +39,7 @@ import { PdfAnnotationText } from './PdfAnnotationText'
 import { isBlockedShortcutTarget, usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
 import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document-session'
 import { usePdfSave, type PdfExportFormat } from './use-pdf-save'
+import { registerActiveEditorCommands } from '../document-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
@@ -2362,6 +2363,18 @@ export function PdfViewer({
       console.warn('[PdfViewer] Save As did not complete:', cause)
     })
   }, [saveAsDocument])
+
+  useEffect(() => registerActiveEditorCommands({
+    ownsNonEditableDocument: true,
+    saveAs: async () => {
+      try {
+        await saveAsDocument()
+      } catch (cause: unknown) {
+        if (cause instanceof MuPdfClientError && ['save-cancelled', 'save-unavailable', 'stale-document'].includes(cause.code)) return
+        console.warn('[PdfViewer] Save As did not complete:', cause)
+      }
+    },
+  }), [saveAsDocument])
 
   const runExport = useCallback((format: PdfExportFormat, pageIndices?: number[]) => {
     const targets = pageIndices && pageIndices.length > 0

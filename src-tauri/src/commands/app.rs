@@ -684,8 +684,8 @@ fn route_menu_action(action: &str) -> Option<MenuActionDispatch<'_>> {
         "force-reload" => Some(MenuActionDispatch::Reload { force: true }),
         "toggle-dev-tools" => Some(MenuActionDispatch::ToggleDevTools),
         "show-about" => Some(MenuActionDispatch::ShowAbout),
-        "open-file" | "open-folder" | "save" | "print" | "undo" | "redo" | "cut" | "copy"
-        | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
+        "open-file" | "open-folder" | "save" | "save-as" | "print" | "undo" | "redo" | "cut"
+        | "copy" | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
         | "open-terminal" | "run-multi-agent" => Some(MenuActionDispatch::EmitMenuEvent(action)),
         _ => None,
     }
@@ -973,6 +973,11 @@ const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
         accelerator: Some("CmdOrCtrl+S"),
     },
     NativeMenuItemSpec {
+        id: "save-as",
+        label: "Save As…",
+        accelerator: Some("CmdOrCtrl+Shift+S"),
+    },
+    NativeMenuItemSpec {
         id: "print",
         label: "Print…",
         accelerator: Some("CmdOrCtrl+P"),
@@ -1008,7 +1013,22 @@ const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
     NativeMenuItemSpec {
         id: "force-reload",
         label: "Force Reload",
-        accelerator: Some("CmdOrCtrl+Alt+Shift+R"),
+        accelerator: Some("CmdOrCtrl+Alt+R"),
+    },
+    NativeMenuItemSpec {
+        id: "reset-zoom",
+        label: "Actual Size",
+        accelerator: Some("CmdOrCtrl+0"),
+    },
+    NativeMenuItemSpec {
+        id: "zoom-in",
+        label: "Zoom In",
+        accelerator: Some("CmdOrCtrl+="),
+    },
+    NativeMenuItemSpec {
+        id: "zoom-out",
+        label: "Zoom Out",
+        accelerator: Some("CmdOrCtrl+-"),
     },
     NativeMenuItemSpec {
         id: "open-terminal",
@@ -1506,6 +1526,10 @@ mod tests {
             Some(MenuActionDispatch::EmitMenuEvent("open-file"))
         );
         assert_eq!(
+            route_menu_action("save-as"),
+            Some(MenuActionDispatch::EmitMenuEvent("save-as"))
+        );
+        assert_eq!(
             route_menu_action("open-terminal"),
             Some(MenuActionDispatch::EmitMenuEvent("open-terminal"))
         );
@@ -1527,12 +1551,28 @@ mod tests {
                 "macOS menu item '{}' must not bind CmdOrCtrl+W so Cmd+W reaches renderer tab close",
                 spec.id
             );
+            assert_ne!(
+                spec.accelerator,
+                Some("CmdOrCtrl+Alt+Shift+R"),
+                "macOS menu item '{}' must not bind CmdOrCtrl+Alt+Shift+R (reserved for PDF Rotate Left)",
+                spec.id
+            );
             assert!(
                 route_menu_action(spec.id).is_some(),
                 "macOS menu item '{}' must be handled by route_menu_action",
                 spec.id
             );
         }
+
+        let save_as = MACOS_FILE_MENU_PRIMARY_ITEMS
+            .iter()
+            .find(|spec| spec.id == "save-as")
+            .expect("save-as menu item must exist");
+        assert_eq!(save_as.accelerator, Some("CmdOrCtrl+Shift+S"));
+        assert_eq!(
+            route_menu_action("save-as"),
+            Some(MenuActionDispatch::EmitMenuEvent("save-as"))
+        );
 
         let close_window = MACOS_FILE_MENU_LIFECYCLE_ITEMS
             .iter()
@@ -1543,7 +1583,15 @@ mod tests {
         let view_ids: Vec<&str> = MACOS_VIEW_MENU_ITEMS.iter().map(|spec| spec.id).collect();
         assert!(view_ids.contains(&"reload"));
         assert!(view_ids.contains(&"force-reload"));
+        assert!(view_ids.contains(&"reset-zoom"));
+        assert!(view_ids.contains(&"zoom-in"));
+        assert!(view_ids.contains(&"zoom-out"));
         assert!(view_ids.contains(&"toggle-fullscreen"));
+        let force_reload = MACOS_VIEW_MENU_ITEMS
+            .iter()
+            .find(|spec| spec.id == "force-reload")
+            .expect("force-reload menu item must exist");
+        assert_eq!(force_reload.accelerator, Some("CmdOrCtrl+Alt+R"));
         assert_eq!(
             route_menu_action("reload"),
             Some(MenuActionDispatch::Reload { force: false })
@@ -1551,6 +1599,18 @@ mod tests {
         assert_eq!(
             route_menu_action("force-reload"),
             Some(MenuActionDispatch::Reload { force: true })
+        );
+        assert_eq!(
+            route_menu_action("reset-zoom"),
+            Some(MenuActionDispatch::EmitMenuEvent("reset-zoom"))
+        );
+        assert_eq!(
+            route_menu_action("zoom-in"),
+            Some(MenuActionDispatch::EmitMenuEvent("zoom-in"))
+        );
+        assert_eq!(
+            route_menu_action("zoom-out"),
+            Some(MenuActionDispatch::EmitMenuEvent("zoom-out"))
         );
         assert_eq!(
             route_menu_action("toggle-fullscreen"),
