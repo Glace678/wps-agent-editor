@@ -60,6 +60,7 @@ const OFFICE_RELATIONSHIPS_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const STRICT_OFFICE_RELATIONSHIPS_NS: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships";
+const MARKUP_COMPATIBILITY_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 /// 100 MiB input/archive cap. Local `usize` alias over the shared value so existing call
 /// sites (`source.len() > MAX_ARCHIVE_BYTES`) keep their name and type.
 const MAX_ARCHIVE_BYTES: usize = super::limits::MAX_DOCUMENT_INPUT_BYTES as usize;
@@ -816,6 +817,10 @@ fn is_office_relationships_namespace(value: &str) -> bool {
         value,
         OFFICE_RELATIONSHIPS_NS | STRICT_OFFICE_RELATIONSHIPS_NS
     )
+}
+
+fn is_markup_compatibility_namespace(value: &str) -> bool {
+    value == MARKUP_COMPATIBILITY_NS
 }
 
 fn is_office_document_relationship(value: &str) -> bool {

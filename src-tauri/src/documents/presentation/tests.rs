@@ -976,3 +976,89 @@ fn rewrite_shape_text_splits_paragraphs_and_drops_trailing_empty_bullets() {
     let parsed_expanded = parse_shapes(&expanded).unwrap();
     assert_eq!(parsed_expanded[0].text, "Line A\nLine B\nLine C");
 }
+
+#[test]
+fn inspect_and_update_preserve_math_tabs_mid_fields_and_sanitize_extra_lines() {
+    const MATH_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+    const A14_NS: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+
+    let mut parts = read_test_zip(&make_pptx(&[("Title", "Body")], b"media"));
+    let rich_slide = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="{A_NS}" xmlns:r="{R_NS}" xmlns:p="{P_NS}" xmlns:mc="{MARKUP_COMPATIBILITY_NS}" xmlns:a14="{A14_NS}" xmlns:m="{MATH_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Col1</a:t></a:r><a:tab/><a:r><a:t>Col2</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr b="1"/><a:t>Page </a:t></a:r><a:fld id="{{77777777-7777-7777-7777-777777777777}}" type="slidenum"><a:t>1</a:t></a:fld><a:r><a:t> Formula: </a:t></a:r><mc:AlternateContent><mc:Choice Requires="a14"><a14:m><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath></a14:m></mc:Choice><mc:Fallback><a:r><a:t>x+1</a:t></a:r></mc:Fallback></mc:AlternateContent></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    );
+    parts.insert("ppt/slides/slide1.xml".to_owned(), rich_slide.into_bytes());
+    let pptx = write_test_zip(parts);
+
+    let inspected = edit(
+        request(
+            pptx.clone(),
+            PresentationEditOperation::Inspect { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap();
+    let slide_text = inspected.slide.unwrap();
+    assert_eq!(slide_text.title, "Col1\tCol2");
+    assert_eq!(slide_text.body, "Page 1 Formula: ");
+
+    let updated = edit(
+        request(
+            pptx,
+            PresentationEditOperation::UpdateText {
+                slide_index: 0,
+                title: "Header1\tHeader2".to_owned(),
+                body: "Slide 1 Equation:\nSecond line\tTabbed".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let updated_bytes = updated.data.unwrap();
+    let updated_parts = read_test_zip(&updated_bytes);
+    let updated_slide = String::from_utf8(updated_parts["ppt/slides/slide1.xml"].clone()).unwrap();
+    assert!(updated_slide.contains("<m:t>x+1</m:t>"));
+    assert_eq!(
+        updated_slide
+            .matches("{77777777-7777-7777-7777-777777777777}")
+            .count(),
+        1
+    );
+    assert_eq!(updated_slide.matches("<mc:AlternateContent>").count(), 1);
+
+    let reinspected = edit(
+        request(
+            updated_bytes.clone(),
+            PresentationEditOperation::Inspect { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap();
+    let reinspected_text = reinspected.slide.unwrap();
+    assert_eq!(reinspected_text.title, "Header1\tHeader2");
+    assert_eq!(
+        reinspected_text.body,
+        "Slide 1 Equation:\nSecond line\tTabbed"
+    );
+
+    let node_updated = edit(
+        request(
+            updated_bytes,
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "3".to_owned(),
+                text: "Deck 1 Note:".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let final_inspect = edit(
+        request(
+            node_updated.data.unwrap(),
+            PresentationEditOperation::Inspect { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(final_inspect.slide.unwrap().body, "Deck 1 Note:");
+}
