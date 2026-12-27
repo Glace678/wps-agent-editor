@@ -76,6 +76,7 @@ export const STRUCTURAL_TESTS = [
   'test-file-tree-hover-windowing.mjs',
   'test-generated-dto-tree.mjs',
   'test-grants-and-path.ts',
+  'test-idle-animations-and-excel-scrim.ts',
   'test-idle-wakeup-elimination.ts',
   'test-ime-composition-guard.ts',
   'test-memory-tier-caches-and-observers.ts',

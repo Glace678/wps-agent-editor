@@ -1,5 +1,5 @@
 import { getCacheIdleTtlMs } from './memory-tier'
-import { isWindowEffectivelyHidden, subscribeWindowOccluded } from './window-events'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded, syncWindowHiddenAttribute } from './window-events'
 
 export const DEFAULT_HIDDEN_EVICT_DELAY_MS = 120_000
 
@@ -135,6 +135,7 @@ export function installCacheVisibilityLifecycle(
   }
 
   const onVisibilityOrOcclusionChange = () => {
+    syncWindowHiddenAttribute()
     if (isWindowEffectivelyHidden()) {
       stopSweepTimer()
       if (hiddenTimer !== null) return
@@ -164,6 +165,7 @@ export function installCacheVisibilityLifecycle(
     onVisibilityOrOcclusionChange()
   })
 
+  syncWindowHiddenAttribute()
   if (!isWindowEffectivelyHidden()) {
     startSweepTimer()
   }

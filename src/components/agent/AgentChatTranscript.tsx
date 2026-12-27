@@ -72,7 +72,7 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
         {isRunning && (
           <div className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/60 px-3 py-2 text-xs text-muted-foreground shadow-xs">
             <span className="relative flex h-2.5 w-2.5">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
+              <span className="absolute inline-flex h-full w-full animate-ping motion-reduce:animate-none pause-when-window-hidden rounded-full bg-primary opacity-75" />
               <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-primary" />
             </span>
             <span className="font-medium text-foreground">

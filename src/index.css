@@ -922,10 +922,26 @@
 @media (prefers-reduced-motion: reduce) {
   .animate-ellipsis-dot-1,
   .animate-ellipsis-dot-2,
-  .animate-ellipsis-dot-3 {
+  .animate-ellipsis-dot-3,
+  .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after {
     animation: none;
     opacity: 1;
   }
+}
+
+:root[data-window-occluded="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after,
+:root[data-window-hidden="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after,
+:root[data-window-occluded="true"] .animate-ping,
+:root[data-window-hidden="true"] .animate-ping,
+:root[data-window-occluded="true"] .pause-when-window-hidden,
+:root[data-window-hidden="true"] .pause-when-window-hidden,
+:root[data-window-occluded="true"] .animate-ellipsis-dot-1,
+:root[data-window-hidden="true"] .animate-ellipsis-dot-1,
+:root[data-window-occluded="true"] .animate-ellipsis-dot-2,
+:root[data-window-hidden="true"] .animate-ellipsis-dot-2,
+:root[data-window-occluded="true"] .animate-ellipsis-dot-3,
+:root[data-window-hidden="true"] .animate-ellipsis-dot-3 {
+  animation-play-state: paused;
 }
 
 @media (forced-colors: active) {
