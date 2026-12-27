@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -224,6 +224,11 @@ function filteredChannel<T>(
 
 const activeDebugChannels = new Map<string, DesktopChannel<RoutedDebugEvent>>()
 const activeTerminalChannels = new Map<string, DesktopChannel<TerminalEvent>>()
+const NOOP_CHANNEL_HANDLER = (): void => undefined
+
+function detachChannel<T>(channel: DesktopChannel<T>): void {
+  channel.onmessage = NOOP_CHANNEL_HANDLER
+}
 
 function detachTrackedChannel<T>(
   registry: Map<string, DesktopChannel<T>>,
@@ -231,12 +236,12 @@ function detachTrackedChannel<T>(
   expectedChannel?: DesktopChannel<T>,
 ): void {
   if (expectedChannel) {
-    expectedChannel.onmessage = null
+    detachChannel(expectedChannel)
   }
   const current = registry.get(sessionId)
   if (!current) return
   if (expectedChannel && current !== expectedChannel) return
-  current.onmessage = null
+  detachChannel(current)
   registry.delete(sessionId)
 }
 
@@ -764,7 +769,7 @@ const agents: AgentsApi = {
       )
       return { runId, result }
     } finally {
-      channel.onmessage = null
+      detachChannel(channel)
     }
   },
   async runTask({ agentIds, task, runId, rootAgentId, mode, onEvent }) {
@@ -783,7 +788,7 @@ const agents: AgentsApi = {
       )
       return { runId, result }
     } finally {
-      channel.onmessage = null
+      detachChannel(channel)
     }
   },
   async cancel(runId) {
@@ -967,13 +972,16 @@ const processApi: ProcessApi = {
     }
   },
   async debugStop(sessionId) {
+    const expectedChannel = activeDebugChannels.get(sessionId)
     try {
       return await invokeDesktop<{ success: boolean }>(
         DESKTOP_COMMANDS.process.debugStop,
         { sessionId },
       )
     } finally {
-      detachTrackedChannel(activeDebugChannels, sessionId)
+      if (expectedChannel) {
+        detachTrackedChannel(activeDebugChannels, sessionId, expectedChannel)
+      }
     }
   },
   debugCommand: (sessionId, command) => invokeDesktop(
@@ -1032,13 +1040,16 @@ const processApi: ProcessApi = {
     { request: { sessionId, cols, rows } },
   ),
   async terminalKill(sessionId) {
+    const expectedChannel = activeTerminalChannels.get(sessionId)
     try {
       return await invokeDesktop<{ success: boolean }>(
         DESKTOP_COMMANDS.process.terminalKill,
         { sessionId },
       )
     } finally {
-      detachTrackedChannel(activeTerminalChannels, sessionId)
+      if (expectedChannel) {
+        detachTrackedChannel(activeTerminalChannels, sessionId, expectedChannel)
+      }
     }
   },
 }

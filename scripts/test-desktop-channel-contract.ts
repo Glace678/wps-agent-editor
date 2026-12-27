@@ -23,6 +23,33 @@ class MockChannel<T> implements DesktopChannel<T> {
   }
 }
 
+// Simulates Tauri v2 Channel which invokes its internal callback unconditionally
+// without a null guard, throwing TypeError if onmessage was set to null.
+class StrictTauriChannel<T> implements DesktopChannel<T> {
+  readonly id = ++nextChannelId
+  private __onmessage: (message: T) => void
+
+  constructor(handler?: (message: T) => void) {
+    this.__onmessage = handler ?? (() => undefined)
+  }
+
+  get onmessage(): ((message: T) => void) | null {
+    return this.__onmessage
+  }
+
+  set onmessage(handler: ((message: T) => void) | null) {
+    this.__onmessage = handler as (message: T) => void
+  }
+
+  deliver(message: T): void {
+    this.__onmessage(message)
+  }
+
+  toJSON(): string {
+    return `__CHANNEL__:${this.id}`
+  }
+}
+
 interface Deferred<T> {
   promise: Promise<T>
   resolve: (value: T) => void
@@ -45,7 +72,20 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 function emitChannel(channel: DesktopChannel<unknown>, payload: unknown): void {
-  channel.onmessage?.(payload)
+  const handler = channel.onmessage
+  assert.equal(typeof handler, 'function', 'Channel onmessage must remain a callable function')
+  if (typeof handler === 'function') {
+    handler(payload)
+  }
+}
+
+function assertChannelDetached(
+  channel: DesktopChannel<unknown>,
+  previousHandler: DesktopChannel<unknown>['onmessage'],
+  message: string,
+): void {
+  assert.equal(typeof channel.onmessage, 'function', `${message} (must remain callable)`)
+  assert.notEqual(channel.onmessage, previousHandler, `${message} (must release original handler)`)
 }
 
 const channels: DesktopChannel<unknown>[] = []
@@ -159,13 +199,14 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const chatResolveChannel = captured[0]
-  assert.notEqual(chatResolveChannel.onmessage, null)
+  const chatResolveActiveHandler = chatResolveChannel.onmessage
+  assert.equal(typeof chatResolveActiveHandler, 'function')
   chatResolveChannel.onmessage?.({ runId: 'chat-other' })
   chatResolveChannel.onmessage?.({ runId: 'chat-ok' })
   assert.deepEqual(delivered, ['chat-ok'])
   pendingChat!.resolve({ success: true, runId: 'chat-ok' })
   await chatResolvePromise
-  assert.equal(chatResolveChannel.onmessage, null, 'agents.chat must detach onmessage on resolution')
+  assertChannelDetached(chatResolveChannel, chatResolveActiveHandler, 'agents.chat must detach onmessage on resolution')
   emitChannel(chatResolveChannel, { runId: 'chat-ok' })
   assert.deepEqual(delivered, ['chat-ok'])
 
@@ -178,10 +219,13 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const chatRejectChannel = captured[1]
-  assert.notEqual(chatRejectChannel.onmessage, null)
+  const chatRejectActiveHandler = chatRejectChannel.onmessage
+  assert.equal(typeof chatRejectActiveHandler, 'function')
   pendingChat!.reject(new Error('chat failed'))
   await assert.rejects(chatRejectPromise, /chat failed/)
-  assert.equal(chatRejectChannel.onmessage, null, 'agents.chat must detach onmessage on rejection')
+  assertChannelDetached(chatRejectChannel, chatRejectActiveHandler, 'agents.chat must detach onmessage on rejection')
+  emitChannel(chatRejectChannel, { runId: 'chat-fail' })
+  assert.deepEqual(delivered, ['chat-ok'])
 
   // 3. agents.runTask resolves -> delivers while pending, detaches in finally
   const taskResolvePromise = desktopApi.agents.runTask({
@@ -193,13 +237,14 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const taskResolveChannel = captured[2]
-  assert.notEqual(taskResolveChannel.onmessage, null)
+  const taskResolveActiveHandler = taskResolveChannel.onmessage
+  assert.equal(typeof taskResolveActiveHandler, 'function')
   taskResolveChannel.onmessage?.({ runId: 'task-other' })
   taskResolveChannel.onmessage?.({ runId: 'task-ok' })
   assert.deepEqual(delivered, ['chat-ok', 'task-ok'])
   pendingTask!.resolve([])
   await taskResolvePromise
-  assert.equal(taskResolveChannel.onmessage, null, 'agents.runTask must detach onmessage on resolution')
+  assertChannelDetached(taskResolveChannel, taskResolveActiveHandler, 'agents.runTask must detach onmessage on resolution')
   emitChannel(taskResolveChannel, { runId: 'task-ok' })
   assert.deepEqual(delivered, ['chat-ok', 'task-ok'])
 
@@ -213,10 +258,13 @@ async function testBoundedChannelDetachment(): Promise<void> {
     onEvent: (event) => delivered.push(event.runId),
   })
   const taskRejectChannel = captured[3]
-  assert.notEqual(taskRejectChannel.onmessage, null)
+  const taskRejectActiveHandler = taskRejectChannel.onmessage
+  assert.equal(typeof taskRejectActiveHandler, 'function')
   pendingTask!.reject(new Error('task failed'))
   await assert.rejects(taskRejectPromise, /task failed/)
-  assert.equal(taskRejectChannel.onmessage, null, 'agents.runTask must detach onmessage on rejection')
+  assertChannelDetached(taskRejectChannel, taskRejectActiveHandler, 'agents.runTask must detach onmessage on rejection')
+  emitChannel(taskRejectChannel, { runId: 'task-fail' })
+  assert.deepEqual(delivered, ['chat-ok', 'task-ok'])
 }
 
 async function testLongLivedChannelCleanup(): Promise<void> {
@@ -258,60 +306,386 @@ async function testLongLivedChannelCleanup(): Promise<void> {
     delivered.push(`${event.sessionId}:${event.event}`)
   })
   const dbgStopChannel = captured[0]
-  assert.notEqual(dbgStopChannel.onmessage, null, 'debugStart must keep channel active on success')
+  const dbgStopActiveHandler = dbgStopChannel.onmessage
+  assert.equal(typeof dbgStopActiveHandler, 'function', 'debugStart must keep channel active on success')
   dbgStopChannel.onmessage?.({ sessionId: 'dbg-stop', windowLabel: 'main', event: 'resumed' })
   assert.deepEqual(delivered, ['dbg-stop:resumed'])
   await desktopApi.process.debugStop('dbg-stop')
-  assert.equal(dbgStopChannel.onmessage, null, 'debugStop must detach session channel')
+  assertChannelDetached(dbgStopChannel, dbgStopActiveHandler, 'debugStop must detach session channel')
+  emitChannel(dbgStopChannel, { sessionId: 'dbg-stop', windowLabel: 'main', event: 'resumed' })
+  assert.deepEqual(delivered, ['dbg-stop:resumed'])
 
   // Debug: detaches after exit event (delivering exit first)
   await desktopApi.process.debugStart('dbg-exit', 'C:\\workspace\\example.ts', [], (event) => {
     delivered.push(`${event.sessionId}:${event.event}`)
   })
   const dbgExitChannel = captured[1]
+  const dbgExitActiveHandler = dbgExitChannel.onmessage
   dbgExitChannel.onmessage?.({ sessionId: 'dbg-exit', windowLabel: 'main', event: 'exit', code: 0 })
   assert.deepEqual(delivered, ['dbg-stop:resumed', 'dbg-exit:exit'])
-  assert.equal(dbgExitChannel.onmessage, null, 'debug exit event must detach session channel')
+  assertChannelDetached(dbgExitChannel, dbgExitActiveHandler, 'debug exit event must detach session channel')
+  emitChannel(dbgExitChannel, { sessionId: 'dbg-exit', windowLabel: 'main', event: 'resumed' })
+  assert.deepEqual(delivered, ['dbg-stop:resumed', 'dbg-exit:exit'])
 
   // Debug: detaches on startup rejection and ok:false failure
   await assert.rejects(
-    desktopApi.process.debugStart('dbg-reject', 'C:\\workspace\\example.ts', [], () => undefined),
+    desktopApi.process.debugStart('dbg-reject', 'C:\\workspace\\example.ts', [], (event) => {
+      delivered.push(`${event.sessionId}:${event.event}`)
+    }),
     /debug spawn failed/,
   )
-  assert.equal(captured[2].onmessage, null, 'debugStart rejection must detach channel')
-  const dbgFailResult = await desktopApi.process.debugStart('dbg-fail', 'C:\\workspace\\example.ts', [], () => undefined)
+  assert.equal(typeof captured[2].onmessage, 'function', 'debugStart rejection must keep channel callable')
+  emitChannel(captured[2], { sessionId: 'dbg-reject', windowLabel: 'main', event: 'resumed' })
+  assert.deepEqual(delivered, ['dbg-stop:resumed', 'dbg-exit:exit'])
+  const dbgFailResult = await desktopApi.process.debugStart('dbg-fail', 'C:\\workspace\\example.ts', [], (event) => {
+    delivered.push(`${event.sessionId}:${event.event}`)
+  })
   assert.equal(dbgFailResult.ok, false)
-  assert.equal(captured[3].onmessage, null, 'debugStart ok:false must detach channel')
+  assert.equal(typeof captured[3].onmessage, 'function', 'debugStart ok:false must keep channel callable')
+  emitChannel(captured[3], { sessionId: 'dbg-fail', windowLabel: 'main', event: 'resumed' })
+  assert.deepEqual(delivered, ['dbg-stop:resumed', 'dbg-exit:exit'])
 
   // Terminal: stays active after started:true, detaches on terminalKill
   await desktopApi.process.terminalStart('term-kill', undefined, (event) => {
     delivered.push(`${event.sessionId}:${event.type}`)
   })
   const termKillChannel = captured[4]
-  assert.notEqual(termKillChannel.onmessage, null, 'terminalStart must keep channel active on success')
+  const termKillActiveHandler = termKillChannel.onmessage
+  assert.equal(typeof termKillActiveHandler, 'function', 'terminalStart must keep channel active on success')
   termKillChannel.onmessage?.({ sessionId: 'term-kill', windowLabel: 'main', type: 'output', text: 'hi' })
   assert.equal(delivered.at(-1), 'term-kill:output')
   await desktopApi.process.terminalKill('term-kill')
-  assert.equal(termKillChannel.onmessage, null, 'terminalKill must detach session channel')
+  assertChannelDetached(termKillChannel, termKillActiveHandler, 'terminalKill must detach session channel')
+  emitChannel(termKillChannel, { sessionId: 'term-kill', windowLabel: 'main', type: 'output', text: 'late' })
+  assert.equal(delivered.at(-1), 'term-kill:output')
 
   // Terminal: detaches after exit event (delivering exit first)
   await desktopApi.process.terminalStart('term-exit', undefined, (event) => {
     delivered.push(`${event.sessionId}:${event.type}`)
   })
   const termExitChannel = captured[5]
+  const termExitActiveHandler = termExitChannel.onmessage
   termExitChannel.onmessage?.({ sessionId: 'term-exit', windowLabel: 'main', type: 'exit', code: 0 })
   assert.equal(delivered.at(-1), 'term-exit:exit')
-  assert.equal(termExitChannel.onmessage, null, 'terminal exit event must detach session channel')
+  assertChannelDetached(termExitChannel, termExitActiveHandler, 'terminal exit event must detach session channel')
+  emitChannel(termExitChannel, { sessionId: 'term-exit', windowLabel: 'main', type: 'output', text: 'late' })
+  assert.equal(delivered.at(-1), 'term-exit:exit')
 
   // Terminal: detaches on startup rejection and started:false failure
   await assert.rejects(
-    desktopApi.process.terminalStart('term-reject', undefined, () => undefined),
+    desktopApi.process.terminalStart('term-reject', undefined, (event) => {
+      delivered.push(`${event.sessionId}:${event.type}`)
+    }),
     /terminal spawn failed/,
   )
-  assert.equal(captured[6].onmessage, null, 'terminalStart rejection must detach channel')
-  const termFailResult = await desktopApi.process.terminalStart('term-fail', undefined, () => undefined)
+  assert.equal(typeof captured[6].onmessage, 'function', 'terminalStart rejection must keep channel callable')
+  emitChannel(captured[6], { sessionId: 'term-reject', windowLabel: 'main', type: 'output', text: 'late' })
+  assert.equal(delivered.at(-1), 'term-exit:exit')
+  const termFailResult = await desktopApi.process.terminalStart('term-fail', undefined, (event) => {
+    delivered.push(`${event.sessionId}:${event.type}`)
+  })
   assert.equal(termFailResult.started, false)
-  assert.equal(captured[7].onmessage, null, 'terminalStart started:false must detach channel')
+  assert.equal(typeof captured[7].onmessage, 'function', 'terminalStart started:false must keep channel callable')
+  emitChannel(captured[7], { sessionId: 'term-fail', windowLabel: 'main', type: 'output', text: 'late' })
+  assert.equal(delivered.at(-1), 'term-exit:exit')
+}
+
+async function testStrictTauriV2TrailingFrames(): Promise<void> {
+  const captured: StrictTauriChannel<unknown>[] = []
+  const delivered: string[] = []
+
+  configureTauriBindings({
+    channel: StrictTauriChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+      const payload = args as Record<string, unknown> | undefined
+      if (payload?.onEvent) captured.push(payload.onEvent as StrictTauriChannel<unknown>)
+      if (command === 'agents_chat') return { success: true, runId: 'strict-chat' } as T
+      if (command === 'agents_run_task') return [] as T
+      if (command === 'process_debug_start') {
+        const sessionId = (payload?.request as { sessionId: string }).sessionId
+        return { ok: true, kind: 'node', sessionId } as T
+      }
+      if (command === 'process_debug_stop') return { success: true } as T
+      if (command === 'process_terminal_start') {
+        const sessionId = (payload?.request as { sessionId: string }).sessionId
+        return { started: true, cwd: '.', sessionId } as T
+      }
+      if (command === 'process_terminal_kill') return { success: true } as T
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.ts', grantId: 'debug-grant' })
+
+  // 1. agents.chat trailing frame after resolution
+  await desktopApi.agents.chat({
+    agentId: 'agent',
+    messages: [],
+    conversationId: undefined,
+    runId: 'strict-chat',
+    onEvent: (event) => delivered.push(`chat:${event.runId}`),
+  })
+  assert.doesNotThrow(() => captured[0].deliver({ runId: 'strict-chat' }))
+
+  // 2. agents.runTask trailing frame after resolution
+  await desktopApi.agents.runTask({
+    agentIds: ['agent'],
+    task: 'strict test',
+    runId: 'strict-task',
+    rootAgentId: 'agent',
+    mode: 'directed',
+    onEvent: (event) => delivered.push(`task:${event.runId}`),
+  })
+  assert.doesNotThrow(() => captured[1].deliver({ runId: 'strict-task' }))
+
+  // 3. debugStop trailing frame
+  await desktopApi.process.debugStart('strict-dbg-stop', 'C:\\workspace\\example.ts', [], (event) => {
+    delivered.push(`dbg-stop:${event.event}`)
+  })
+  await desktopApi.process.debugStop('strict-dbg-stop')
+  assert.doesNotThrow(() => captured[2].deliver({ sessionId: 'strict-dbg-stop', windowLabel: 'main', event: 'resumed' }))
+
+  // 4. debug exit event trailing frame
+  await desktopApi.process.debugStart('strict-dbg-exit', 'C:\\workspace\\example.ts', [], (event) => {
+    delivered.push(`dbg-exit:${event.event}`)
+  })
+  captured[3].deliver({ sessionId: 'strict-dbg-exit', windowLabel: 'main', event: 'exit', code: 0 })
+  assert.doesNotThrow(() => captured[3].deliver({ sessionId: 'strict-dbg-exit', windowLabel: 'main', event: 'resumed' }))
+
+  // 5. terminalKill trailing frame
+  await desktopApi.process.terminalStart('strict-term-kill', undefined, (event) => {
+    delivered.push(`term-kill:${event.type}`)
+  })
+  await desktopApi.process.terminalKill('strict-term-kill')
+  assert.doesNotThrow(() => captured[4].deliver({ sessionId: 'strict-term-kill', windowLabel: 'main', type: 'output', text: 'late' }))
+
+  // 6. terminal exit event trailing frame
+  await desktopApi.process.terminalStart('strict-term-exit', undefined, (event) => {
+    delivered.push(`term-exit:${event.type}`)
+  })
+  captured[5].deliver({ sessionId: 'strict-term-exit', windowLabel: 'main', type: 'exit', code: 0 })
+  assert.doesNotThrow(() => captured[5].deliver({ sessionId: 'strict-term-exit', windowLabel: 'main', type: 'output', text: 'late' }))
+
+  assert.deepEqual(delivered, ['dbg-exit:exit', 'term-exit:exit'])
+
+  // 7. Real TauriChannel adapter (SafeTauriChannel in transport.ts) guards external null/undefined writes
+  const globalTarget = globalThis as unknown as { window?: unknown }
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalTarget, 'window')
+  const previousWindow = globalTarget.window
+  const registeredCallbacks = new Map<number, (message: unknown) => void>()
+  let nextCbId = 100
+  try {
+    configureTauriBindings(undefined)
+    globalTarget.window = {
+      __TAURI_INTERNALS__: {
+        transformCallback: (callback?: (message: unknown) => void) => {
+          const id = nextCbId++
+          if (callback) registeredCallbacks.set(id, callback)
+          return id
+        },
+        unregisterCallback: (id: number) => {
+          registeredCallbacks.delete(id)
+        },
+      },
+    }
+    const received: string[] = []
+    const realChannel = desktopTransport.channel<string>((msg) => received.push(msg))
+    assert.equal(realChannel.toJSON(), `__CHANNEL__:${realChannel.id}`)
+    const tauriDispatch = registeredCallbacks.get(realChannel.id)
+    assert.equal(typeof tauriDispatch, 'function')
+
+    tauriDispatch!({ index: 0, message: 'live' })
+    assert.deepEqual(received, ['live'])
+
+    realChannel.onmessage = null
+    assert.equal(typeof realChannel.onmessage, 'function', 'SafeTauriChannel must coerce null assignment to noop')
+    assert.doesNotThrow(() => tauriDispatch!({ index: 1, message: 'after-null' }))
+
+    realChannel.onmessage = undefined as unknown as null
+    assert.equal(typeof realChannel.onmessage, 'function', 'SafeTauriChannel must coerce undefined assignment to noop')
+    assert.doesNotThrow(() => tauriDispatch!({ index: 2, message: 'after-undefined' }))
+
+    assert.deepEqual(received, ['live'])
+  } finally {
+    configureTauriBindings(undefined)
+    if (hadWindow) {
+      globalTarget.window = previousWindow
+    } else {
+      delete globalTarget.window
+    }
+  }
+}
+
+async function testStopRestartSameSessionIdRace(): Promise<void> {
+  const captured: StrictTauriChannel<unknown>[] = []
+  let pendingDebugStop: Deferred<{ success: boolean }> | undefined
+  let pendingTerminalKill: Deferred<{ success: boolean }> | undefined
+
+  configureTauriBindings({
+    channel: StrictTauriChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+      const payload = args as Record<string, unknown> | undefined
+      if (payload?.onEvent) captured.push(payload.onEvent as StrictTauriChannel<unknown>)
+      if (command === 'process_debug_start') {
+        const sessionId = (payload?.request as { sessionId: string }).sessionId
+        return { ok: true, kind: 'node', sessionId } as T
+      }
+      if (command === 'process_debug_stop') {
+        pendingDebugStop = createDeferred<{ success: boolean }>()
+        return pendingDebugStop.promise as Promise<T>
+      }
+      if (command === 'process_terminal_start') {
+        const sessionId = (payload?.request as { sessionId: string }).sessionId
+        return { started: true, cwd: '.', sessionId } as T
+      }
+      if (command === 'process_terminal_kill') {
+        pendingTerminalKill = createDeferred<{ success: boolean }>()
+        return pendingTerminalKill.promise as Promise<T>
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.ts', grantId: 'debug-grant' })
+
+  // 1. Debug stop-restart race on the same sessionId
+  const oldDbgEvents: string[] = []
+  const newDbgEvents: string[] = []
+  await desktopApi.process.debugStart('dbg-race', 'C:\\workspace\\example.ts', [], (event) => {
+    oldDbgEvents.push(event.event)
+  })
+  const oldDbgChannel = captured[0]
+
+  const oldDbgStopPromise = desktopApi.process.debugStop('dbg-race')
+  const firstDebugStopDeferred = pendingDebugStop!
+
+  await desktopApi.process.debugStart('dbg-race', 'C:\\workspace\\example.ts', [], (event) => {
+    newDbgEvents.push(event.event)
+  })
+  const newDbgChannel = captured[1]
+
+  firstDebugStopDeferred.resolve({ success: true })
+  await oldDbgStopPromise
+
+  // Old trailing frame must be ignored safely; new channel must keep receiving events
+  assert.doesNotThrow(() => oldDbgChannel.deliver({ sessionId: 'dbg-race', windowLabel: 'main', event: 'resumed' }))
+  newDbgChannel.deliver({ sessionId: 'dbg-race', windowLabel: 'main', event: 'resumed' })
+  assert.deepEqual(oldDbgEvents, [])
+  assert.deepEqual(newDbgEvents, ['resumed'])
+
+  // Clean up new debug channel
+  const cleanupDbgStop = desktopApi.process.debugStop('dbg-race')
+  pendingDebugStop!.resolve({ success: true })
+  await cleanupDbgStop
+  assert.doesNotThrow(() => newDbgChannel.deliver({ sessionId: 'dbg-race', windowLabel: 'main', event: 'resumed' }))
+  assert.deepEqual(newDbgEvents, ['resumed'])
+
+  // 2. Terminal kill-restart race on the same sessionId
+  const oldTermEvents: string[] = []
+  const newTermEvents: string[] = []
+  await desktopApi.process.terminalStart('term-race', undefined, (event) => {
+    oldTermEvents.push(event.type)
+  })
+  const oldTermChannel = captured[2]
+
+  const oldTermKillPromise = desktopApi.process.terminalKill('term-race')
+  const firstTerminalKillDeferred = pendingTerminalKill!
+
+  await desktopApi.process.terminalStart('term-race', undefined, (event) => {
+    newTermEvents.push(event.type)
+  })
+  const newTermChannel = captured[3]
+
+  firstTerminalKillDeferred.resolve({ success: true })
+  await oldTermKillPromise
+
+  assert.doesNotThrow(() => oldTermChannel.deliver({ sessionId: 'term-race', windowLabel: 'main', type: 'output', text: 'stale' }))
+  newTermChannel.deliver({ sessionId: 'term-race', windowLabel: 'main', type: 'output', text: 'live' })
+  assert.deepEqual(oldTermEvents, [])
+  assert.deepEqual(newTermEvents, ['output'])
+
+  // Clean up new terminal channel
+  const cleanupTermKill = desktopApi.process.terminalKill('term-race')
+  pendingTerminalKill!.resolve({ success: true })
+  await cleanupTermKill
+  assert.doesNotThrow(() => newTermChannel.deliver({ sessionId: 'term-race', windowLabel: 'main', type: 'output', text: 'late' }))
+  assert.deepEqual(newTermEvents, ['output'])
+}
+
+async function testStopNonExistentSessionDoesNotDetachLaterStart(): Promise<void> {
+  const captured: DesktopChannel<unknown>[] = []
+  let pendingDebugStop: Deferred<{ success: boolean }> | undefined
+  let pendingTerminalKill: Deferred<{ success: boolean }> | undefined
+
+  configureTauriBindings({
+    channel: MockChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+      const payload = args as Record<string, unknown> | undefined
+      if (payload?.onEvent) captured.push(payload.onEvent as DesktopChannel<unknown>)
+      if (command === 'process_debug_start') {
+        const sessionId = (payload?.request as { sessionId: string }).sessionId
+        return { ok: true, kind: 'node', sessionId } as T
+      }
+      if (command === 'process_debug_stop') {
+        pendingDebugStop = createDeferred<{ success: boolean }>()
+        return pendingDebugStop.promise as Promise<T>
+      }
+      if (command === 'process_terminal_start') {
+        const sessionId = (payload?.request as { sessionId: string }).sessionId
+        return { started: true, cwd: '.', sessionId } as T
+      }
+      if (command === 'process_terminal_kill') {
+        pendingTerminalKill = createDeferred<{ success: boolean }>()
+        return pendingTerminalKill.promise as Promise<T>
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.ts', grantId: 'debug-grant' })
+
+  // 1. Untracked debugStop in flight while new debug session starts with same sessionId
+  const dbgEvents: string[] = []
+  const staleDebugStopPromise = desktopApi.process.debugStop('dbg-untracked')
+  const staleDebugStopDeferred = pendingDebugStop!
+
+  await desktopApi.process.debugStart('dbg-untracked', 'C:\\workspace\\example.ts', [], (event) => {
+    dbgEvents.push(event.event)
+  })
+  const dbgChannel = captured[0]
+
+  staleDebugStopDeferred.resolve({ success: true })
+  await staleDebugStopPromise
+
+  emitChannel(dbgChannel, { sessionId: 'dbg-untracked', windowLabel: 'main', event: 'resumed' })
+  assert.deepEqual(dbgEvents, ['resumed'], 'Untracked debugStop must not detach a session started while stop was in flight')
+
+  const finalDebugStop = desktopApi.process.debugStop('dbg-untracked')
+  pendingDebugStop!.resolve({ success: true })
+  await finalDebugStop
+
+  // 2. Untracked terminalKill in flight while new terminal session starts with same sessionId
+  const termEvents: string[] = []
+  const staleTerminalKillPromise = desktopApi.process.terminalKill('term-untracked')
+  const staleTerminalKillDeferred = pendingTerminalKill!
+
+  await desktopApi.process.terminalStart('term-untracked', undefined, (event) => {
+    termEvents.push(event.type)
+  })
+  const termChannel = captured[1]
+
+  staleTerminalKillDeferred.resolve({ success: true })
+  await staleTerminalKillPromise
+
+  emitChannel(termChannel, { sessionId: 'term-untracked', windowLabel: 'main', type: 'output', text: 'alive' })
+  assert.deepEqual(termEvents, ['output'], 'Untracked terminalKill must not detach a session started while kill was in flight')
+
+  const finalTerminalKill = desktopApi.process.terminalKill('term-untracked')
+  pendingTerminalKill!.resolve({ success: true })
+  await finalTerminalKill
 }
 
 async function testCallbackErrorIsolationAndRegistrationRaces(): Promise<void> {
@@ -881,11 +1255,12 @@ async function main(): Promise<void> {
   assert.equal(channels.length, 8)
   assert.equal(new Set(channels).size, channels.length)
   assert.deepEqual(channels.map((channel) => channel.id), [1, 2, 3, 4, 5, 6, 7, 8])
-  // Bounded channels (chat / runTask) are detached after settlement, so late frames are ignored.
-  assert.equal(channels[0].onmessage, null)
-  assert.equal(channels[1].onmessage, null)
-  assert.equal(channels[6].onmessage, null)
-  assert.equal(channels[7].onmessage, null)
+  // Bounded channels (chat / runTask) are detached to a noop handler after settlement,
+  // so late frames do not throw and are ignored.
+  assert.equal(typeof channels[0].onmessage, 'function')
+  assert.equal(typeof channels[1].onmessage, 'function')
+  assert.equal(typeof channels[6].onmessage, 'function')
+  assert.equal(typeof channels[7].onmessage, 'function')
   emitChannel(channels[0], { runId: 'agent-1' })
   emitChannel(channels[6], { runId: 'collaboration-directed' })
   emitChannel(channels[7], { runId: 'collaboration-parallel' })
@@ -898,6 +1273,9 @@ async function main(): Promise<void> {
 
   await testBoundedChannelDetachment()
   await testLongLivedChannelCleanup()
+  await testStrictTauriV2TrailingFrames()
+  await testStopRestartSameSessionIdRace()
+  await testStopNonExistentSessionDoesNotDetachLaterStart()
   await testCallbackErrorIsolationAndRegistrationRaces()
   await testConfirmReloadForwardsForceFlag()
 
