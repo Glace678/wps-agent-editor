@@ -99,7 +99,9 @@ impl WindowGuard {
 
     /// Begin a quit flow for the given window labels and final [`ExitMode`].
     /// Returns `None` if no windows exist, if exit is already approved, or if a
-    /// quit flow is already armed (duplicate menu/shortcut invocation — ignore).
+    /// quit flow is already armed (duplicate menu/shortcut invocation — ignore,
+    /// except that an armed [`ExitMode::Exit`] flow is upgraded to
+    /// [`ExitMode::Restart`] when a restart is requested).
     /// Otherwise returns the new quit generation token for the
     /// unresponsive-renderer fallback timer.
     pub(crate) fn arm_quit_with_mode<I, S>(&mut self, labels: I, mode: ExitMode) -> Option<u64>
@@ -107,7 +109,13 @@ impl WindowGuard {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if self.quit.armed || self.exit_approved {
+        if self.exit_approved {
+            return None;
+        }
+        if self.quit.armed {
+            if mode == ExitMode::Restart {
+                self.quit.mode = ExitMode::Restart;
+            }
             return None;
         }
         let pending: HashSet<String> = labels.into_iter().map(Into::into).collect();
@@ -156,13 +164,19 @@ impl WindowGuard {
     }
 
     /// Abort the whole flow (a user pressed Cancel in any window).
-    pub(crate) fn cancel_quit(&mut self) {
+    /// Returns `true` if an active quit flow was cancelled, or `false` if exit
+    /// was already approved or no quit flow was armed.
+    pub(crate) fn cancel_quit(&mut self) -> bool {
+        if self.exit_approved {
+            return false;
+        }
+        let was_armed = self.quit.armed;
         self.quit.armed = false;
         self.quit.mode = ExitMode::Exit;
         self.quit.pending.clear();
         self.quit.acknowledged.clear();
         self.quit.total = 0;
-        self.exit_approved = false;
+        was_armed
     }
 
     /// Advance the per-window occlusion generation before spawning an async
@@ -316,8 +330,12 @@ mod tests {
         assert!(guard.is_quit_armed());
         assert!(guard.ack_quit("main"));
         assert!(!guard.quit_completely_unanswered(first));
-        guard.cancel_quit();
+        assert!(guard.cancel_quit());
         assert!(!guard.is_quit_armed());
+        assert!(
+            !guard.cancel_quit(),
+            "second cancel when already disarmed returns false"
+        );
         assert!(!guard.ack_quit("main"), "ack ignored when quit is disarmed");
         assert_eq!(guard.confirm_quit("main"), None, "no exit after cancel");
         assert_eq!(guard.note_window_destroyed("doc-1"), None);
@@ -443,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn approved_exit_prevents_rearming_and_resets_on_cancel() {
+    fn approved_exit_prevents_rearming_and_ignores_late_cancel() {
         let mut guard = WindowGuard::default();
         assert!(!guard.is_exit_approved());
         guard.approve_exit();
@@ -459,9 +477,53 @@ mod tests {
             "already-approved exit must not arm a new restart flow"
         );
 
-        guard.cancel_quit();
-        assert!(!guard.is_exit_approved());
-        assert!(guard.arm_quit(["main"]).is_some());
+        assert!(
+            !guard.cancel_quit(),
+            "late cancel after approve_exit must return false"
+        );
+        assert!(
+            guard.is_exit_approved(),
+            "late cancel after approve_exit must not clear exit_approved"
+        );
+        assert!(
+            guard.arm_quit(["main"]).is_none(),
+            "approved exit remains terminal after a late cancel"
+        );
+    }
+
+    #[test]
+    fn arm_quit_with_restart_upgrades_active_exit_mode_without_downgrading() {
+        // Confirm path: Exit -> Restart upgrade.
+        let mut guard = WindowGuard::default();
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(
+            guard
+                .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+                .is_none(),
+            "upgrading an already-armed quit returns None"
+        );
+        // Subsequent Exit request must not downgrade Restart back to Exit.
+        assert!(guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Exit)
+            .is_none());
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            guard.confirm_quit("doc-1"),
+            Some(ExitMode::Restart),
+            "upgraded quit completes as Restart"
+        );
+
+        // Fallback timer path: Exit -> Restart upgrade.
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).expect("arms Exit quit");
+        assert!(guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+            .is_none());
+        assert_eq!(
+            guard.take_unanswered_quit(generation),
+            Some(ExitMode::Restart),
+            "unanswered fallback completes as Restart after upgrade"
+        );
     }
 
     #[test]

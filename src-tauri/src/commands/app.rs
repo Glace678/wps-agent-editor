@@ -8,7 +8,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 #[cfg(target_os = "macos")]
@@ -93,7 +93,7 @@ fn open_url_with_windows_shell(url: &str) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
+pub async fn app_open_url(url: String) -> AppResult<SuccessResult> {
     let parsed = url::Url::parse(&url).map_err(|error| {
         AppError::new(
             crate::error::codes::INVALID_ARGUMENT,
@@ -108,40 +108,45 @@ pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
         ));
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        open_url_with_windows_shell(parsed.as_str())?;
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let status = if cfg!(target_os = "macos") {
-            std::process::Command::new("open")
-                .arg(parsed.as_str())
-                .status()
-        } else {
-            std::process::Command::new("xdg-open")
-                .arg(parsed.as_str())
-                .status()
-        };
-        let status = status.map_err(|error| {
-            AppError::new(
-                crate::error::codes::OPEN_FAILED,
-                format!("Failed to open URL: {error}"),
-            )
-        })?;
-        if !status.success() {
-            let code = status.code().unwrap_or(-1);
-            log::warn!(
-                "External opener exited unsuccessfully for {} with exit code {code}",
-                parsed.as_str()
-            );
-            return Err(AppError::new(
-                crate::error::codes::OPEN_FAILED,
-                format!("External opener exited with status {code}"),
-            ));
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        #[cfg(target_os = "windows")]
+        {
+            open_url_with_windows_shell(parsed.as_str())?;
         }
-    }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let status = if cfg!(target_os = "macos") {
+                std::process::Command::new("open")
+                    .arg(parsed.as_str())
+                    .status()
+            } else {
+                std::process::Command::new("xdg-open")
+                    .arg(parsed.as_str())
+                    .status()
+            };
+            let status = status.map_err(|error| {
+                AppError::new(
+                    crate::error::codes::OPEN_FAILED,
+                    format!("Failed to open URL: {error}"),
+                )
+            })?;
+            if !status.success() {
+                let code = status.code().unwrap_or(-1);
+                log::warn!(
+                    "External opener exited unsuccessfully for {} with exit code {code}",
+                    parsed.as_str()
+                );
+                return Err(AppError::new(
+                    crate::error::codes::OPEN_FAILED,
+                    format!("External opener exited with status {code}"),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("External URL open task failed: {error}")))??;
     Ok(SuccessResult { success: true })
 }
 
@@ -381,7 +386,7 @@ fn derive_window_startup_grant(
 }
 
 #[tauri::command]
-pub fn app_window_new(
+pub async fn app_window_new(
     app: tauri::AppHandle,
     path: Option<String>,
     grant_id: Option<String>,
@@ -391,13 +396,23 @@ pub fn app_window_new(
     ensure_new_window_allowed(&state.window_guard)?;
     let label = format!("document-{}", Uuid::new_v4());
     if let Some(path) = path {
-        let child_grant = derive_window_startup_grant(
-            &state.files.access,
-            window.label(),
-            &label,
-            &path,
-            grant_id.as_deref(),
-        )?;
+        let app_for_grant = app.clone();
+        let source_owner = window.label().to_owned();
+        let target_owner = label.clone();
+        let child_grant = tokio::task::spawn_blocking(move || {
+            let state = app_for_grant.state::<AppState>();
+            derive_window_startup_grant(
+                &state.files.access,
+                &source_owner,
+                &target_owner,
+                &path,
+                grant_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Window startup grant task failed: {error}"))
+        })??;
         state.enqueue_startup_file(&label, child_grant);
         if let Err(error) = ensure_new_window_allowed(&state.window_guard) {
             state.revoke_window(&label);
@@ -572,7 +587,9 @@ pub fn app_quit_cancelled(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state.window_guard.lock().cancel_quit();
+    if !state.window_guard.lock().cancel_quit() {
+        return Ok(success());
+    }
     // Tell every window to close its save prompt.
     for window in app.webview_windows().values() {
         let _ = window.emit_to(window.label(), QUIT_CANCEL_EVENT, ());
@@ -823,12 +840,40 @@ pub async fn app_update_check(app: tauri::AppHandle) -> AppResult<UpdateInfo> {
     })
 }
 
+static UPDATE_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct UpdateInstallGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> UpdateInstallGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> AppResult<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(AppError::new(
+                crate::error::codes::UNAVAILABLE,
+                "An application update installation is already in progress",
+            ));
+        }
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for UpdateInstallGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub async fn app_update_install(
     app: tauri::AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
+    let _install_guard = UpdateInstallGuard::acquire(&UPDATE_INSTALL_IN_FLIGHT)?;
     let update = app.updater()?.check().await?.ok_or_else(|| {
         AppError::new(
             crate::error::codes::UPDATE_NOT_AVAILABLE,
@@ -884,12 +929,19 @@ pub async fn app_update_install(
             },
         );
     }
-    let health = UpdateHealthTransaction::prepare(&app, &version)?;
-    if let Err(error) = update.install(&payload) {
-        let error: AppError = error.into();
-        let _ = health.abort(error.to_string());
-        return Err(error);
-    }
+    let install_app = app.clone();
+    let install_version = version.clone();
+    tokio::task::spawn_blocking(move || {
+        let health = UpdateHealthTransaction::prepare(&install_app, &install_version)?;
+        if let Err(error) = update.install(&payload) {
+            let error: AppError = error.into();
+            let _ = health.abort(error.to_string());
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Update install task failed: {error}")))??;
 
     if throttle
         .lock()
@@ -910,8 +962,10 @@ pub async fn app_update_install(
 }
 
 #[tauri::command]
-pub fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResult> {
-    crate::update_health::mark_startup_healthy(&app)?;
+pub async fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResult> {
+    tokio::task::spawn_blocking(move || crate::update_health::mark_startup_healthy(&app))
+        .await
+        .map_err(|error| AppError::internal(format!("Startup health task failed: {error}")))??;
     Ok(success())
 }
 
@@ -1282,7 +1336,7 @@ mod tests {
         assert!(!guard.lock().quit_completely_unanswered(generation));
         assert!(ensure_new_window_allowed(&guard).is_err());
 
-        guard.lock().cancel_quit();
+        assert!(guard.lock().cancel_quit());
         assert!(ensure_new_window_allowed(&guard).is_ok());
 
         guard.lock().approve_exit();
@@ -1578,5 +1632,75 @@ mod tests {
 
         let blank = url::Url::parse("about:blank").unwrap();
         assert_eq!(build_force_reload_url(&blank, "789-3"), None);
+    }
+
+    #[test]
+    fn update_install_guard_enforces_single_flight_and_releases_on_drop_and_panic() {
+        let in_flight = AtomicBool::new(false);
+
+        let guard = UpdateInstallGuard::acquire(&in_flight)
+            .expect("first update install acquisition should succeed");
+        let conflict = UpdateInstallGuard::acquire(&in_flight)
+            .err()
+            .expect("concurrent update install acquisition must be rejected");
+        assert_eq!(conflict.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            conflict.message.contains("already in progress"),
+            "unexpected conflict message: {}",
+            conflict.message
+        );
+
+        drop(guard);
+        let reacquired = UpdateInstallGuard::acquire(&in_flight)
+            .expect("acquisition should succeed after guard is dropped");
+        drop(reacquired);
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = UpdateInstallGuard::acquire(&in_flight)
+                .expect("acquisition before panic should succeed");
+            panic!("simulated update install panic");
+        }));
+        assert!(panic_result.is_err());
+
+        let after_panic = UpdateInstallGuard::acquire(&in_flight)
+            .expect("acquisition must succeed after panic unwind drops the guard");
+        drop(after_panic);
+    }
+
+    #[test]
+    fn dispatch_quit_requests_upgrades_armed_exit_to_restart() {
+        let guard = Mutex::new(WindowGuard::default());
+        let first = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
+            |_| Ok(()),
+        )
+        .expect("initial Exit quit should arm");
+        assert!(matches!(first, QuitDispatchOutcome::Armed(_)));
+
+        let mut re_emitted = false;
+        let second = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
+            |_| {
+                re_emitted = true;
+                Ok(())
+            },
+        )
+        .expect("Restart while Exit is armed should return AlreadyArmed");
+        assert_eq!(second, QuitDispatchOutcome::AlreadyArmed);
+        assert!(
+            !re_emitted,
+            "upgrading an armed quit must not re-emit quit requests"
+        );
+
+        assert_eq!(guard.lock().confirm_quit("main"), None);
+        assert_eq!(
+            guard.lock().confirm_quit("doc-1"),
+            Some(ExitMode::Restart),
+            "upgraded quit flow must finalize in Restart mode"
+        );
     }
 }
