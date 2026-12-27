@@ -57,20 +57,27 @@ type ExcelBordersShape = {
 }
 
 type FortuneBorderSide = {
-  style: number
-  color: string
+  readonly style: number
+  readonly color: string
 }
 
-/** Convert one ExcelJS border side (`{style, color}`) to a Fortune side. */
+/** Convert one ExcelJS border side (`{style, color}`) to an interned Fortune side. */
 function toFortuneBorderSide(
   side: ExcelBorderSide | undefined,
   themeColors: string[],
+  sideCache: Map<string, FortuneBorderSide>,
 ): FortuneBorderSide | null {
   if (!side || !side.style) return null
   const code = EXCEL_BORDER_STYLE_TO_CODE[String(side.style)]
   if (!code) return null
   const color = resolveExcelColor(side.color, themeColors) ?? '#000000'
-  return { style: code, color }
+  const key = `${code}:${color}`
+  let interned = sideCache.get(key)
+  if (!interned) {
+    interned = { style: code, color }
+    sideCache.set(key, interned)
+  }
+  return interned
 }
 
 type FortuneBorderSides = {
@@ -85,7 +92,8 @@ export type FortuneBorderInfoEntry = NonNullable<NonNullable<Sheet['config']>['b
 /**
  * Create a per-workbook memoized border converter keyed by ExcelJS's shared
  * `cell.border` object reference so large tables avoid repeating border/color
- * conversions on every cell.
+ * conversions on every cell. Individual side descriptors are interned by
+ * `${style}:${color}` and shared as immutable references across cells.
  */
 export function createFortuneBorderConverter(
   themeColors: string[],
@@ -95,15 +103,16 @@ export function createFortuneBorderConverter(
   colIndex: number,
 ) => FortuneBorderInfoEntry | undefined {
   const cache = new WeakMap<object, FortuneBorderSides | null>()
+  const sideCache = new Map<string, FortuneBorderSide>()
 
   return (borders, rowIndex, colIndex) => {
     if (!borders || typeof borders !== 'object') return undefined
     let sides = cache.get(borders)
     if (sides === undefined) {
-      const l = toFortuneBorderSide(borders.left, themeColors)
-      const r = toFortuneBorderSide(borders.right, themeColors)
-      const t = toFortuneBorderSide(borders.top, themeColors)
-      const b = toFortuneBorderSide(borders.bottom, themeColors)
+      const l = toFortuneBorderSide(borders.left, themeColors, sideCache)
+      const r = toFortuneBorderSide(borders.right, themeColors, sideCache)
+      const t = toFortuneBorderSide(borders.top, themeColors, sideCache)
+      const b = toFortuneBorderSide(borders.bottom, themeColors, sideCache)
       sides = (l || r || t || b) ? { l, r, t, b } : null
       cache.set(borders, sides)
     }
@@ -113,10 +122,12 @@ export function createFortuneBorderConverter(
       value: {
         row_index: rowIndex,
         col_index: colIndex,
-        l: sides.l ? { ...sides.l } : null,
-        r: sides.r ? { ...sides.r } : null,
-        t: sides.t ? { ...sides.t } : null,
-        b: sides.b ? { ...sides.b } : null,
+        // Share immutable side references across cells so applyFortuneBorders
+        // hits its reference-based sideByRef and adjacent-cell fast paths.
+        l: sides.l,
+        r: sides.r,
+        t: sides.t,
+        b: sides.b,
       },
     }
   }
