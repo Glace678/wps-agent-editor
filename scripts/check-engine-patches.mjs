@@ -115,7 +115,7 @@ for (const chunk of layoutChunks) {
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
       && !source.includes('&& !isTocEntry')
-      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
+      && !/\.superdoc-toc-entry \{\r?\n  white-space: nowrap !important;/.test(source),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -149,7 +149,7 @@ for (const chunk of converterChunks) {
   const source = readText(path.join(chunksDir, chunk))
   check(
     source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
-      && source.includes('case "left":\n\t\tcase "right": return value;')
+      && /case "left":\r?\n\t\tcase "right": return value;/.test(source)
       && source.includes('kinsoku: resolvedParagraphProperties.kinsoku,')
       && source.includes('type: nextSection.type')
       && source.includes('typeIsExplicit: nextSection.typeIsExplicit')
