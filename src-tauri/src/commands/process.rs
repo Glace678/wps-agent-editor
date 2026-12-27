@@ -13,7 +13,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tauri::{ipc::Channel, State, WebviewWindow};
+use tauri::{ipc::Channel, Manager, State, WebviewWindow};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,26 +117,41 @@ pub async fn process_run_code(
     crate::process::runner::run_file(&path).await
 }
 
+async fn run_blocking_debug_task<T, F>(task_name: &'static str, f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| AppError::internal(format!("{task_name} failed: {error}")))?
+}
+
 #[tauri::command]
 pub async fn process_debug_start(
     request: DebugStartRequest,
     on_event: Channel<Value>,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> AppResult<DebugStartResult> {
-    let path = resolve_execution_target(
-        &state.files.access,
-        window.label(),
-        &request.path,
-        &request.grant_id,
-    )?;
-    crate::process::debugger::start(
-        window,
-        on_event,
-        request.session_id,
-        path,
-        request.breakpoints,
-    )
+    run_blocking_debug_task("Debug start task", move || {
+        let path = {
+            let state = window.state::<AppState>();
+            resolve_execution_target(
+                &state.files.access,
+                window.label(),
+                &request.path,
+                &request.grant_id,
+            )?
+        };
+        crate::process::debugger::start(
+            window,
+            on_event,
+            request.session_id,
+            path,
+            request.breakpoints,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -144,9 +159,11 @@ pub async fn process_debug_stop(
     session_id: String,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    Ok(SuccessResult {
-        success: crate::process::debugger::stop(&window, &session_id)?,
+    let success = run_blocking_debug_task("Debug stop task", move || {
+        crate::process::debugger::stop(&window, &session_id)
     })
+    .await?;
+    Ok(SuccessResult { success })
 }
 
 #[tauri::command]
@@ -154,7 +171,10 @@ pub async fn process_debug_command(
     request: DebugCommandRequest,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    crate::process::debugger::send_command(&window, &request.session_id, request.command)?;
+    run_blocking_debug_task("Debug command task", move || {
+        crate::process::debugger::send_command(&window, &request.session_id, request.command)
+    })
+    .await?;
     Ok(SuccessResult { success: true })
 }
 
@@ -163,12 +183,15 @@ pub async fn process_debug_evaluate(
     request: DebugEvaluateRequest,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    crate::process::debugger::evaluate(
-        &window,
-        &request.session_id,
-        request.expression,
-        request.id,
-    )?;
+    run_blocking_debug_task("Debug evaluate task", move || {
+        crate::process::debugger::evaluate(
+            &window,
+            &request.session_id,
+            request.expression,
+            request.id,
+        )
+    })
+    .await?;
     Ok(SuccessResult { success: true })
 }
 
@@ -388,5 +411,58 @@ mod tests {
         let resolved_dialog =
             resolve_execution_target(&access, "main", &dialog.path, &dialog.grant_id).unwrap();
         assert_eq!(resolved_dialog, canonical_file);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_debug_tasks_offloaded_via_spawn_blocking_do_not_stall_single_threaded_runtime(
+    ) {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("main.py");
+        std::fs::write(&file, b"print('hello')\n").unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+
+        let access = Arc::new(AccessRegistry::default());
+        let grant = access
+            .grant_existing("main", &file, true, GrantSource::Dialog)
+            .unwrap();
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let access_for_task = Arc::clone(&access);
+        let path = grant.path.clone();
+        let grant_id = grant.grant_id.clone();
+
+        let blocking_handle = tokio::spawn(async move {
+            run_blocking_debug_task("Test debug start task", move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                resolve_execution_target(&access_for_task, "main", &path, &grant_id)
+            })
+            .await
+        });
+
+        let sibling_handle = tokio::spawn(async move {
+            while started_rx.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release_tx.send(()).unwrap();
+            true
+        });
+
+        let (debug_result, sibling_result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(blocking_handle, sibling_handle)
+        })
+        .await
+        .expect("single-threaded Tokio runtime stalled while blocking debug task was running");
+
+        assert!(sibling_result.unwrap());
+        assert_eq!(debug_result.unwrap().unwrap(), canonical_file);
     }
 }
