@@ -308,9 +308,25 @@ export function searchDocumentText(
       query: needle,
       matches: [],
       truncated: false,
-      hasSelectableText: totalPages > 0,
+      hasSelectableText: totalPages > 0 && state.hasSelectableText !== false,
     }
   }
+  if (state.hasSelectableText === false) {
+    return {
+      query: needle,
+      matches: [],
+      truncated: false,
+      hasSelectableText: false,
+    }
+  }
+  const startPage = Math.min(
+    Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
+    totalPages,
+  )
+  const endPage = Math.min(
+    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+    totalPages,
+  )
   const maxHits = Math.max(
     1,
     Math.min(
@@ -320,45 +336,66 @@ export function searchDocumentText(
   )
   const matches: PdfSearchMatch[] = []
   let truncated = false
-  let hasSelectableText = false
+  const cachedSelectable = state.hasSelectableText
+  let hasSelectableText = cachedSelectable === true
+  const skipProbe = options?.skipSelectableTextProbe === true || cachedSelectable === true
+  let processedPages = 0
 
-  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
-    const page = state.document.loadPage(pageIndex)
-    try {
-      const bounds = pageBounds(page)
-      const rawHits = page.search(needle, 'ignore-case')
-      if (rawHits.length > 0) {
-        hasSelectableText = true
-        for (const hitQuads of rawHits) {
-          const rects: PdfNormalizedRect[] = []
-          for (const quad of hitQuads) {
-            const rect = normalizeQuadToRect(quad, bounds)
-            if (rect) rects.push(rect)
+  try {
+    for (let pageIndex = startPage - 1; pageIndex < endPage; pageIndex += 1) {
+      const page = state.document.loadPage(pageIndex)
+      try {
+        const bounds = pageBounds(page)
+        const rawHits = page.search(needle, 'ignore-case')
+        if (rawHits.length > 0) {
+          hasSelectableText = true
+          state.hasSelectableText = true
+          for (const hitQuads of rawHits) {
+            const rects: PdfNormalizedRect[] = []
+            for (const quad of hitQuads) {
+              const rect = normalizeQuadToRect(quad, bounds)
+              if (rect) rects.push(rect)
+            }
+            if (rects.length === 0) continue
+            if (matches.length >= maxHits) {
+              truncated = true
+              break
+            }
+            matches.push({ pageIndex, rects })
           }
-          if (rects.length === 0) continue
-          if (matches.length >= maxHits) {
-            truncated = true
-            break
+        } else if (!hasSelectableText && !skipProbe) {
+          const probedThrough = state.selectableTextProbedThroughPage ?? 0
+          if (pageIndex >= probedThrough) {
+            const structuredText = page.toStructuredText('')
+            try {
+              if (structuredText.asText().trim().length > 0) {
+                hasSelectableText = true
+                state.hasSelectableText = true
+              } else if (pageIndex === probedThrough) {
+                state.selectableTextProbedThroughPage = pageIndex + 1
+              }
+            } finally {
+              destroyObject(structuredText)
+            }
           }
-          matches.push({ pageIndex, rects })
         }
-      } else if (!hasSelectableText) {
-        const structuredText = page.toStructuredText('')
-        try {
-          if (structuredText.asText().trim().length > 0) {
-            hasSelectableText = true
-          }
-        } finally {
-          destroyObject(structuredText)
+        if (truncated) break
+      } finally {
+        destroyObject(page)
+        processedPages += 1
+        if (processedPages % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
+          trimStore(0)
         }
-      }
-      if (truncated) break
-    } finally {
-      destroyObject(page)
-      if ((pageIndex + 1) % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
       }
     }
+  } finally {
+    if (processedPages > 0 && processedPages % SEARCH_TEXT_SHRINK_INTERVAL !== 0) {
+      trimStore(0)
+    }
+  }
+
+  if (!hasSelectableText && !skipProbe && !truncated && (state.selectableTextProbedThroughPage ?? 0) >= totalPages) {
+    state.hasSelectableText = false
   }
 
   return {

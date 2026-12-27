@@ -122,6 +122,8 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         fontDescriptors: new Map(),
         annotationsByPage: new Map(),
         annotationPageById: new Map(),
+        hasSelectableText: 'unknown',
+        selectableTextProbedThroughPage: 0,
       }
       const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,
@@ -217,6 +219,9 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       result: searchDocumentText(state, request.query, {
         maxHits: request.maxHits,
         epoch: request.epoch,
+        startPage: request.startPage,
+        endPage: request.endPage,
+        skipSelectableTextProbe: request.skipSelectableTextProbe,
       }),
     }
   }
@@ -396,8 +401,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
-    if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
-    if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
+    if (request.type === 'undo' && state.document.canUndo()) {
+      state.document.undo()
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
+    if (request.type === 'redo' && state.document.canRedo()) {
+      state.document.redo()
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
     const result = mutationResult(state, { fullRebuild: true, includePages: true })
     return {
       result,

@@ -85,6 +85,8 @@ export function withOperation(
   try {
     operation()
     state.document.endOperation()
+    state.hasSelectableText = 'unknown'
+    state.selectableTextProbedThroughPage = 0
     if (
       state.savedJournalPosition !== undefined
       && state.savedJournalPosition !== null
@@ -94,6 +96,8 @@ export function withOperation(
     }
   } catch (error) {
     state.document.abandonOperation()
+    state.hasSelectableText = 'unknown'
+    state.selectableTextProbedThroughPage = 0
     if (
       state.savedJournalPosition !== undefined
       && state.savedJournalPosition !== null

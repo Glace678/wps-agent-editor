@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
-import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { getShrinkStoreCalls, initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
-import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
+import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { MuPdfWorkerClient, SEARCH_TEXT_CHUNK_PAGES } from '../src/lightweight-office/pdf/mupdf-client'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import {
   validPdfResult,
@@ -195,15 +196,189 @@ async function testMuPdfSearchIntegration(): Promise<void> {
     textState.document.destroy()
   }
 
-  // Image-only / blank PDF with zero selectable text.
-  const scannedState = makeDocState(buildMultiPagePdf([null, null]))
+  // Image-only / blank PDF with zero selectable text + cached probe & mutation invalidation.
+  const scannedState = makeDocState(buildMultiPagePdf([null, null, null]))
   try {
+    let structuredTextCalls = 0
+    const origLoadPage = scannedState.document.loadPage.bind(scannedState.document)
+    scannedState.document.loadPage = ((pageIndex: number) => {
+      const page = origLoadPage(pageIndex)
+      const origToStructured = page.toStructuredText.bind(page)
+      page.toStructuredText = ((options?: string) => {
+        structuredTextCalls += 1
+        return origToStructured(options)
+      }) as typeof page.toStructuredText
+      return page
+    }) as typeof scannedState.document.loadPage
+
+    const shrinkBefore = getShrinkStoreCalls()
     const scannedRes = searchDocumentText(scannedState, 'anything')
     assert.equal(scannedRes.matches.length, 0)
     assert.equal(scannedRes.hasSelectableText, false, 'scanned/blank PDF must report hasSelectableText=false')
     assert.equal(scannedRes.truncated, false)
+    assert.equal(structuredTextCalls, 3, 'initial scan of 3-page scanned PDF should probe each page once')
+    assert.equal(scannedState.hasSelectableText, false, 'full scanned pass should cache hasSelectableText=false')
+    assert.ok(getShrinkStoreCalls() > shrinkBefore, 'partial search chunk must call trimStore(0) at chunk end')
+
+    // Subsequent searches on the same scanned document must NOT re-run toStructuredText('').
+    const secondScannedRes = searchDocumentText(scannedState, 'another-query')
+    assert.equal(secondScannedRes.matches.length, 0)
+    assert.equal(secondScannedRes.hasSelectableText, false)
+    assert.equal(structuredTextCalls, 3, 'cached scanned PDF must not re-run toStructuredText on repeated searches')
+
+    // Document mutation invalidates cached hasSelectableText so newly added text is discoverable.
+    scannedState.document.enableJournal()
+    scannedState.journalEnabled = true
+    withOperation(scannedState, 'Add text to scanned PDF', () => {
+      upsertTextAnnotation(scannedState, {
+        id: crypto.randomUUID(),
+        type: 'text',
+        pageIndex: 1,
+        rect: { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+        text: 'Newly Added Selectable Token',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 12,
+        underline: false,
+        color: '#000000',
+      })
+    })
+    assert.equal(scannedState.hasSelectableText, 'unknown', 'mutation must invalidate cached hasSelectableText')
+    const afterEditRes = searchDocumentText(scannedState, 'other-miss')
+    assert.ok(structuredTextCalls > 3, 'post-mutation search must re-probe selectable text')
+    assert.equal(afterEditRes.matches.length, 0)
   } finally {
     scannedState.document.destroy()
+  }
+
+  // Chunked searchText via MuPdfWorkerClient: 25-page parity, exact maxHits truncation boundary,
+  // and scanned-document probe caching across multi-chunk searches.
+  const pageTexts25 = Array.from({ length: 25 }, (_, i) => {
+    if (i === 0) return 'Alpha needle one and needle two'
+    if (i === 14) return 'Middle chunk needle three'
+    if (i === 23) return 'Final chunk needle four'
+    return `Ordinary body text on page ${i + 1}`
+  })
+  const pdf25Bytes = buildMultiPagePdf(pageTexts25)
+  const singlePassState = makeDocState(pdf25Bytes)
+  const chunkedWorkerState = makeDocState(pdf25Bytes)
+  try {
+    class LocalSearchWorker extends EventTarget {
+      readonly posted: PdfWorkerRequest[] = []
+      postMessage(req: PdfWorkerRequest): void {
+        const cloned = structuredClone(req)
+        this.posted.push(cloned)
+        if (cloned.type === 'cancelSearch') return
+        queueMicrotask(() => {
+          if (cloned.type === 'open') {
+            const pages = Array.from({ length: chunkedWorkerState.document.countPages() }, (_, index) => ({
+              index,
+              width: 300,
+              height: 400,
+            }))
+            this.dispatchEvent(new MessageEvent('message', {
+              data: {
+                requestId: cloned.requestId,
+                documentId: cloned.documentId,
+                ok: true,
+                result: {
+                  needsPassword: false,
+                  encrypted: false,
+                  canAnnotate: true,
+                  hasSignatures: false,
+                  pages,
+                  annotations: [],
+                  canUndo: false,
+                  canRedo: false,
+                  dirty: false,
+                },
+              },
+            }))
+            return
+          }
+          if (cloned.type === 'searchText') {
+            const result = searchDocumentText(chunkedWorkerState, cloned.query, {
+              maxHits: cloned.maxHits,
+              epoch: cloned.epoch,
+              startPage: cloned.startPage,
+              endPage: cloned.endPage,
+              skipSelectableTextProbe: cloned.skipSelectableTextProbe,
+            })
+            this.dispatchEvent(new MessageEvent('message', {
+              data: { requestId: cloned.requestId, documentId: cloned.documentId, ok: true, result },
+            }))
+          }
+        })
+      }
+      terminate(): void {}
+    }
+
+    const worker = new LocalSearchWorker()
+    const client = new MuPdfWorkerClient('chunked-search-parity', { worker: worker as unknown as Worker })
+    try {
+      await client.open(pdf25Bytes.slice().buffer)
+      worker.posted.length = 0
+
+      // 1. Full 25-page search dispatches ceil(25/10)=3 chunks and matches single-pass output identically.
+      const chunkedAll = await client.searchText('needle', { epoch: 1 })
+      const singleAll = searchDocumentText(singlePassState, 'needle')
+      const searchReqs = worker.posted.filter((r) => r.type === 'searchText')
+      assert.equal(searchReqs.length, Math.ceil(25 / SEARCH_TEXT_CHUNK_PAGES), '25-page search must split into 3 chunks')
+      assert.deepEqual(
+        searchReqs.map((r) => [r.startPage, r.endPage]),
+        [[1, 10], [11, 20], [21, 25]],
+      )
+      assert.deepEqual(chunkedAll, singleAll, 'chunked search result must match single-pass search identically')
+      assert.equal(searchReqs[1]?.skipSelectableTextProbe, true, 'subsequent chunks should skip probe once selectable text is found')
+
+      // 2. Exact maxHits boundary across chunks (2 matches on chunk 1, 3rd match on chunk 2 -> truncated=true).
+      const chunkedExactCap = await client.searchText('needle', { maxHits: 2, epoch: 2 })
+      const singleExactCap = searchDocumentText(singlePassState, 'needle', { maxHits: 2 })
+      assert.deepEqual(chunkedExactCap, singleExactCap, 'maxHits boundary across chunks must match single-pass truncation')
+      assert.equal(chunkedExactCap.matches.length, 2)
+      assert.equal(chunkedExactCap.truncated, true)
+
+      // 3. maxHits equal to total matches (4) -> truncated=false.
+      const chunkedExactTotal = await client.searchText('needle', { maxHits: 4, epoch: 3 })
+      const singleExactTotal = searchDocumentText(singlePassState, 'needle', { maxHits: 4 })
+      assert.deepEqual(chunkedExactTotal, singleExactTotal)
+      assert.equal(chunkedExactTotal.truncated, false)
+    } finally {
+      client.dispose()
+    }
+  } finally {
+    singlePassState.document.destroy()
+    chunkedWorkerState.document.destroy()
+  }
+
+  // Multi-chunk scanned PDF caches hasSelectableText=false after scanning all chunks.
+  const scanned25State = makeDocState(buildMultiPagePdf(Array.from({ length: 25 }, () => null)))
+  try {
+    let scanned25ProbeCalls = 0
+    const origLoadPage = scanned25State.document.loadPage.bind(scanned25State.document)
+    scanned25State.document.loadPage = ((pageIndex: number) => {
+      const page = origLoadPage(pageIndex)
+      const origToStructured = page.toStructuredText.bind(page)
+      page.toStructuredText = ((options?: string) => {
+        scanned25ProbeCalls += 1
+        return origToStructured(options)
+      }) as typeof page.toStructuredText
+      return page
+    }) as typeof scanned25State.document.loadPage
+
+    for (const [startPage, endPage] of [[1, 10], [11, 20], [21, 25]] as const) {
+      const chunk = searchDocumentText(scanned25State, 'missing', { startPage, endPage })
+      assert.equal(chunk.hasSelectableText, false)
+    }
+    assert.equal(scanned25ProbeCalls, 25)
+    assert.equal(scanned25State.hasSelectableText, false, 'completing all chunks on scanned PDF should cache false')
+
+    for (const [startPage, endPage] of [[1, 10], [11, 20], [21, 25]] as const) {
+      const chunk = searchDocumentText(scanned25State, 'second-missing', { startPage, endPage })
+      assert.equal(chunk.hasSelectableText, false)
+    }
+    assert.equal(scanned25ProbeCalls, 25, 'second chunked search on scanned PDF must perform 0 toStructuredText calls')
+  } finally {
+    scanned25State.document.destroy()
   }
 }
 
@@ -239,6 +414,70 @@ async function testClientCancellation(): Promise<void> {
     }))
     const resolved = await p2
     assert.deepEqual(resolved, expected)
+
+    // Mid-chunk cancellation via cancelSearch AND higher-epoch supersession on a 25-page document.
+    const openPromise = client.open(new ArrayBuffer(8))
+    const openReq = [...worker.posted].reverse().find((r) => r.type === 'open')!
+    worker.dispatchEvent(new MessageEvent('message', {
+      data: {
+        requestId: openReq.requestId,
+        documentId: 'cancel-search-doc',
+        ok: true,
+        result: {
+          needsPassword: false,
+          encrypted: false,
+          canAnnotate: true,
+          hasSignatures: false,
+          pages: Array.from({ length: 25 }, (_, index) => ({ index, width: 300, height: 400 })),
+          annotations: [],
+          canUndo: false,
+          canRedo: false,
+          dirty: false,
+        },
+      },
+    }))
+    await openPromise
+    worker.posted.length = 0
+
+    // Case A: cancelSearch({ minEpoch }) stops chunk 2 and rejects stale search with search-cancelled.
+    const chunkedA = client.searchText('alpha', { epoch: 10 })
+    const chunkA1 = worker.posted.find((r): r is Extract<PdfWorkerRequest, { type: 'searchText' }> => r.type === 'searchText' && r.query === 'alpha')!
+    assert.equal(chunkA1.startPage, 1)
+    assert.equal(chunkA1.endPage, 10)
+    client.cancelSearch({ minEpoch: 11 })
+    await assert.rejects(
+      chunkedA,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+    )
+    const alphaChunks = worker.posted.filter((r) => r.type === 'searchText' && r.query === 'alpha')
+    assert.equal(alphaChunks.length, 1, 'cancelSearch must stop subsequent chunks')
+
+    // Case B: Issuing a higher epoch during chunk 1 stops chunk 2 even without explicit cancelSearch.
+    const chunkedB1 = client.searchText('beta', { epoch: 20 })
+    const chunkB1Req = worker.posted.find((r) => r.type === 'searchText' && r.query === 'beta')!
+    const chunkedB2 = client.searchText('gamma', { epoch: 21 })
+    // Resolve chunk 1 of beta AFTER epoch 21 was issued -> beta must reject with search-cancelled and never send chunk 2.
+    worker.dispatchEvent(new MessageEvent('message', {
+      data: {
+        requestId: chunkB1Req.requestId,
+        documentId: 'cancel-search-doc',
+        ok: true,
+        result: { query: 'beta', matches: [], truncated: false, hasSelectableText: true },
+      },
+    }))
+    await assert.rejects(
+      chunkedB1,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+      'higher epoch must stop subsequent chunks and reject stale promise with search-cancelled',
+    )
+    const betaChunks = worker.posted.filter((r) => r.type === 'searchText' && r.query === 'beta')
+    assert.equal(betaChunks.length, 1, 'stale higher-epoch search must not dispatch chunk 2')
+    client.cancelSearch()
+    await assert.rejects(
+      chunkedB2,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+    )
+    assert.equal(client.isDegraded, false, 'chunk cancellation must never degrade the client')
   } finally {
     client.dispose()
   }

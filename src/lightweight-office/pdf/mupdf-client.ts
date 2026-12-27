@@ -10,6 +10,7 @@ import type {
   PdfRenderResult,
   PdfRotation,
   PdfSaveResult,
+  PdfSearchMatch,
   PdfSearchTextOptions,
   PdfSearchTextResult,
   PdfStampPreviewResult,
@@ -18,6 +19,7 @@ import type {
   PdfWorkerRequest,
 } from './mupdf-protocol'
 import { isPdfMutationResult, isPdfWorkerResponse, validPdfResult } from './mupdf-protocol'
+import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS } from './pdf-search'
 import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
 
 interface PendingRequest {
@@ -44,6 +46,7 @@ export interface LateMutation {
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const WARM_WORKER_IDLE_TTL_MS = 60_000
 export const EXTRACT_TEXT_CHUNK_PAGES = 10
+export const SEARCH_TEXT_CHUNK_PAGES = 10
 
 function parseExtractTextChunk(
   chunk: string,
@@ -265,6 +268,8 @@ export class MuPdfWorkerClient {
   private opened = false
   private documentPageCount: number | null = null
   private documentEpoch = 0
+  private latestSearchEpoch = Number.NEGATIVE_INFINITY
+  private unqualifiedSearchCancelGen = 0
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -635,6 +640,7 @@ export class MuPdfWorkerClient {
     this.opened = true
     this.documentPageCount = null
     this.documentEpoch += 1
+    this.latestSearchEpoch = Number.NEGATIVE_INFINITY
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
@@ -743,13 +749,128 @@ export class MuPdfWorkerClient {
     return stitchExtractTextChunks(chunks, startPage, endPage, totalPages, searchQuery)
   }
 
-  searchText(query: string, options?: PdfSearchTextOptions): Promise<PdfSearchTextResult> {
-    return this.request<PdfSearchTextResult>({
-      type: 'searchText',
-      query,
-      maxHits: options?.maxHits,
-      epoch: options?.epoch,
-    })
+  private isSearchCancelled(epoch: number | undefined, startCancelGen: number): boolean {
+    if (this.unqualifiedSearchCancelGen !== startCancelGen) return true
+    if (epoch !== undefined && epoch < this.latestSearchEpoch) return true
+    return false
+  }
+
+  async searchText(query: string, options?: PdfSearchTextOptions): Promise<PdfSearchTextResult> {
+    const epoch = options?.epoch
+    if (epoch !== undefined && epoch > this.latestSearchEpoch) {
+      this.latestSearchEpoch = epoch
+    }
+    const startCancelGen = this.unqualifiedSearchCancelGen
+    const startDocumentEpoch = this.documentEpoch
+    if (this.isSearchCancelled(epoch, startCancelGen)) {
+      throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
+    }
+    const totalPages = this.documentPageCount
+    const trimmedQuery = query.trim()
+    if (totalPages === null || totalPages <= 0 || !trimmedQuery) {
+      const singleResult = await this.request<PdfSearchTextResult>({
+        type: 'searchText',
+        query,
+        maxHits: options?.maxHits,
+        epoch,
+        startPage: options?.startPage,
+        endPage: options?.endPage,
+        skipSelectableTextProbe: options?.skipSelectableTextProbe,
+      })
+      if (this.isSearchCancelled(epoch, startCancelGen)) {
+        throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
+      }
+      return singleResult
+    }
+    const startPage = Math.min(
+      Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
+      totalPages,
+    )
+    const endPage = Math.min(
+      Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+      totalPages,
+    )
+    if (endPage - startPage + 1 <= SEARCH_TEXT_CHUNK_PAGES) {
+      const singleResult = await this.request<PdfSearchTextResult>({
+        type: 'searchText',
+        query,
+        maxHits: options?.maxHits,
+        epoch,
+        startPage: options?.startPage,
+        endPage: options?.endPage,
+        skipSelectableTextProbe: options?.skipSelectableTextProbe,
+      })
+      if (this.isSearchCancelled(epoch, startCancelGen)) {
+        throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
+      }
+      return singleResult
+    }
+    const maxHits = Math.max(
+      1,
+      Math.min(
+        Number.isFinite(options?.maxHits) ? Math.floor(options!.maxHits!) : DEFAULT_PDF_SEARCH_MAX_HITS,
+        MAX_PDF_SEARCH_MAX_HITS,
+      ),
+    )
+    const matches: PdfSearchMatch[] = []
+    let truncated = false
+    let hasSelectableText = false
+    let resolvedQuery = trimmedQuery
+
+    for (let chunkStart = startPage; chunkStart <= endPage; chunkStart += SEARCH_TEXT_CHUNK_PAGES) {
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (this.documentEpoch !== startDocumentEpoch) {
+        throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
+      }
+      if (this.isSearchCancelled(epoch, startCancelGen)) {
+        throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
+      }
+      const chunkEnd = Math.min(endPage, chunkStart + SEARCH_TEXT_CHUNK_PAGES - 1)
+      const remainingHits = maxHits - matches.length
+      const probeOnlyForTruncation = remainingHits <= 0
+      const chunkResult = await this.request<PdfSearchTextResult>({
+        type: 'searchText',
+        query,
+        maxHits: probeOnlyForTruncation ? 1 : remainingHits,
+        epoch,
+        startPage: chunkStart,
+        endPage: chunkEnd,
+        skipSelectableTextProbe: options?.skipSelectableTextProbe === true || hasSelectableText || probeOnlyForTruncation,
+      })
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (this.documentEpoch !== startDocumentEpoch) {
+        throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
+      }
+      if (this.isSearchCancelled(epoch, startCancelGen)) {
+        throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
+      }
+      resolvedQuery = chunkResult.query
+      if (chunkResult.hasSelectableText) hasSelectableText = true
+      if (probeOnlyForTruncation) {
+        if (chunkResult.matches.length > 0 || chunkResult.truncated) {
+          truncated = true
+          break
+        }
+        continue
+      }
+      if (chunkResult.matches.length > 0) {
+        matches.push(...chunkResult.matches)
+      }
+      if (chunkResult.truncated) {
+        truncated = true
+        break
+      }
+    }
+    return {
+      query: resolvedQuery,
+      matches,
+      truncated,
+      hasSelectableText,
+    }
   }
 
   /**
@@ -757,8 +878,13 @@ export class MuPdfWorkerClient {
    * without degrading the worker.
    */
   cancelSearch(options?: { minEpoch?: number }): void {
-    if (this.disposed || this.workerFailed || this.degraded) return
     const minEpoch = options?.minEpoch
+    if (minEpoch === undefined) {
+      this.unqualifiedSearchCancelGen += 1
+    } else if (minEpoch > this.latestSearchEpoch) {
+      this.latestSearchEpoch = minEpoch
+    }
+    if (this.disposed || this.workerFailed || this.degraded) return
     for (const [requestId, pending] of [...this.pending.entries()]) {
       if (pending.type !== 'searchText') continue
       const staleEpoch = minEpoch === undefined

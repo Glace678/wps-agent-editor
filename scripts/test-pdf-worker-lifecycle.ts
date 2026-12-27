@@ -961,6 +961,124 @@ async function productionWorkerRoundTrip(): Promise<void> {
       client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
     ]), 'same-epoch FIFO render order')
     assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
+
+    // 5. Chunked searchText preemption: a viewport render or close barrier enqueued during
+    // chunk 1 executes before chunk 2 starts in the real MuPDF worker.
+    const pdf25Buf = withPdfHandles((own) => {
+      const outBuf = own(new module.Buffer())
+      const writer = own(new module.DocumentWriter(outBuf, 'pdf', 'compress'))
+      const helv = own(new module.Font('Helvetica'))
+      for (let i = 0; i < 25; i += 1) {
+        const d = writer.beginPage([0, 0, 300, 400])
+        const t = own(new module.Text())
+        const label = i % 10 === 0 ? `Page ${i + 1} PREEMPT_NEEDLE` : `Page ${i + 1} filler text`
+        t.showString(helv, [12, 0, 0, -12, 30, 60], label)
+        d.fillText(t, module.Matrix.identity, module.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+        writer.endPage()
+      }
+      writer.close()
+      return Uint8Array.from(outBuf.asUint8Array()).buffer
+    })
+    await deadline(client.open(pdf25Buf.slice(0)), 'open 25-page PDF for search preemption')
+
+    const preemptionEvents: string[] = []
+    let renderPromise: Promise<unknown> | undefined
+    const baseReceive = WorkerPort.receive
+    const basePostMessage = (scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage
+    let chunk1RequestId: string | undefined
+    let chunk2RequestId: string | undefined
+    let renderRequestId: string | undefined
+    try {
+      WorkerPort.receive = (request, port) => {
+        if (request.type === 'searchText') {
+          if (request.startPage === 1) chunk1RequestId = request.requestId
+          else if (request.startPage === 11) chunk2RequestId = request.requestId
+        } else if (request.type === 'render' && request.epoch === 10) {
+          renderRequestId = request.requestId
+        }
+        baseReceive?.(request, port)
+      }
+      ;(scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage = (response, options) => {
+        if (response.requestId === chunk1RequestId) {
+          preemptionEvents.push('chunk-1-done')
+          // Enqueue high-priority viewport render before chunk 2 executes.
+          renderPromise = client.render(0, 150, 0, { priority: 'high', epoch: 10 })
+        } else if (response.requestId === renderRequestId) {
+          preemptionEvents.push('render-done')
+        } else if (response.requestId === chunk2RequestId) {
+          preemptionEvents.push('chunk-2-done')
+        }
+        basePostMessage(response, options)
+      }
+
+      const searchResult = await deadline(client.searchText('PREEMPT_NEEDLE', { epoch: 10 }), 'preempted chunked search')
+      assert.ok(renderPromise, 'viewport render should have been enqueued after chunk 1')
+      await deadline(renderPromise, 'viewport render during chunked search')
+      assert.equal(searchResult.matches.length, 3, 'search must still find all 3 matches across 25 pages')
+      assert.deepEqual(
+        preemptionEvents,
+        ['chunk-1-done', 'render-done', 'chunk-2-done'],
+        `viewport render must execute between chunk 1 and chunk 2, got ${preemptionEvents.join(' -> ')}`,
+      )
+    } finally {
+      WorkerPort.receive = baseReceive
+      ;(scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage = basePostMessage
+    }
+
+    // Close barrier enqueued while chunk 1 completes executes before chunk 2 starts.
+    const closeOrder: string[] = []
+    let closeAck!: Promise<PdfWorkerResponse>
+    let closeSearchChunk1Id: string | undefined
+    let closeReqId: string | undefined
+    let closeChunk2Dispatched = false
+    try {
+      WorkerPort.receive = (request, port) => {
+        if (request.type === 'searchText') {
+          if (request.startPage === 1) closeSearchChunk1Id = request.requestId
+          else if (request.startPage === 11) closeChunk2Dispatched = true
+        }
+        baseReceive?.(request, port)
+      }
+      ;(scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage = (response, options) => {
+        if (response.requestId === closeSearchChunk1Id) {
+          closeOrder.push('chunk-1-done')
+          const closeReq = { type: 'close', requestId: crypto.randomUUID(), documentId: client.documentId } as const
+          closeReqId = closeReq.requestId
+          closeAck = new Promise<PdfWorkerResponse>((resolve) => {
+            const innerPost = (scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage
+            ;(scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage = (res, opts) => {
+              if (res.requestId === closeReqId) {
+                closeOrder.push('close-done')
+                resolve(structuredClone(res, opts))
+                return
+              }
+              innerPost(res, opts)
+            }
+          })
+          baseReceive?.(closeReq, WorkerPort.latest)
+        }
+        basePostMessage(response, options)
+      }
+
+      await assert.rejects(
+        deadline(client.searchText('PREEMPT_NEEDLE', { epoch: 11 }), 'search interrupted by close barrier'),
+        (err: unknown) => err instanceof MuPdfClientError && err.code === 'stale-document',
+      )
+      const closedResp = await deadline(closeAck, 'close barrier after chunk 1')
+      assert.equal(closedResp.ok, true)
+      assert.deepEqual(
+        closeOrder,
+        ['chunk-1-done', 'close-done'],
+        `close barrier must execute before chunk 2, got ${closeOrder.join(' -> ')}`,
+      )
+      assert.equal(closeChunk2Dispatched, true, 'chunk 2 should fail with stale-document after close barrier')
+      assert.equal(client.isDegraded, false)
+    } finally {
+      WorkerPort.receive = baseReceive
+      ;(scope as unknown as { postMessage: (r: PdfWorkerResponse, o: { transfer: Transferable[] }) => void }).postMessage = basePostMessage
+    }
+    // Reopen a document so the finally-block close handshake succeeds cleanly.
+    await deadline(client.open(makePdf()), 'reopen after close preemption test')
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.

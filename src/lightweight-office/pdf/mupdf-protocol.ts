@@ -137,6 +137,12 @@ export interface PdfSearchMatch {
 export interface PdfSearchTextOptions {
   maxHits?: number
   epoch?: number
+  /** 1-based inclusive start page (defaults to 1), matching PdfExtractTextOptions. */
+  startPage?: number
+  /** 1-based inclusive end page (defaults to totalPages), matching PdfExtractTextOptions. */
+  endPage?: number
+  /** When true, skip the fallback page.toStructuredText('') probe on no-match pages. */
+  skipSelectableTextProbe?: boolean
 }
 
 export interface PdfSearchTextResult {
@@ -191,6 +197,9 @@ export type PdfWorkerRequest =
       query: string
       maxHits?: number
       epoch?: number
+      startPage?: number
+      endPage?: number
+      skipSelectableTextProbe?: boolean
     }
   | {
       type: 'cancelSearch'
