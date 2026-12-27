@@ -2,13 +2,15 @@ import { useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
-import { searchProviders } from '@/lib/provider-search'
+import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { usePopover } from '@/hooks/use-popover'
 import type { ProviderDefinition } from '@/types/provider'
 
 interface AgentProviderPickerProps {
+  id?: string
+  ariaLabelledBy?: string
   providers: ProviderDefinition[]
   value: string
   loading: boolean
@@ -17,6 +19,8 @@ interface AgentProviderPickerProps {
 }
 
 export function AgentProviderPicker({
+  id,
+  ariaLabelledBy,
   providers,
   value,
   loading,
@@ -26,9 +30,13 @@ export function AgentProviderPicker({
   const { language, t } = useTranslation()
   const [query, setQuery] = useState('')
 
+  const searchIndex = useMemo(
+    () => createProviderSearchIndex(providers, language),
+    [language, providers],
+  )
   const filteredProviders = useMemo(
-    () => searchProviders(providers, query, language).map(({ provider }) => provider),
-    [language, providers, query],
+    () => searchProviderIndex(searchIndex, query).map(({ provider }) => provider),
+    [query, searchIndex],
   )
   const selectedProvider = providers.find((provider) => provider.id === value)
   const selectedLabel = selectedProvider
@@ -63,6 +71,7 @@ export function AgentProviderPicker({
         left: position?.left ?? -9999,
         top: position?.top ?? -9999,
         width: position?.width ?? Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 256),
+        maxHeight: position?.maxHeight,
         visibility: position ? 'visible' : 'hidden',
       }}
       data-testid="agent-provider-menu"
@@ -138,13 +147,15 @@ export function AgentProviderPicker({
   return (
     <>
       <button
+        id={id}
         ref={(node) => { triggerRef.current = node }}
         type="button"
         className="flex h-9 w-full items-center gap-2 rounded-md border border-input bg-card px-3 text-left text-sm text-card-foreground outline-none transition-colors hover:bg-accent focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
         disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label="LLM Provider"
+        aria-labelledby={ariaLabelledBy}
+        aria-label={ariaLabelledBy ? undefined : 'LLM Provider'}
         onClick={() => open ? close() : show()}
         onKeyDown={(event) => {
           if (!open && (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ')) {
