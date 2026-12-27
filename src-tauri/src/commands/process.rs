@@ -1,7 +1,7 @@
 use super::SuccessResult;
 use crate::{
-    error::{AppError, AppResult},
-    files::ensure_file_can_be_opened,
+    error::{codes, AppError, AppResult},
+    files::{access::AccessRegistry, ensure_file_can_be_opened},
     process::{
         debugger::{DebugBreakpoint, DebugCommand, DebugStartResult},
         dependencies::DependencyStatus,
@@ -12,6 +12,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use tauri::{ipc::Channel, State, WebviewWindow};
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +95,17 @@ pub async fn process_probe_dependencies() -> AppResult<Vec<DependencyStatus>> {
     Ok(dependencies)
 }
 
+fn resolve_execution_target(
+    access: &AccessRegistry,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+) -> AppResult<PathBuf> {
+    let path = access.resolve(owner, path, grant_id, true, Some(false))?;
+    ensure_file_can_be_opened(&path)?;
+    Ok(path)
+}
+
 #[tauri::command]
 pub async fn process_run_code(
     path: String,
@@ -101,11 +113,7 @@ pub async fn process_run_code(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<CodeRunResult> {
-    let path = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    ensure_file_can_be_opened(&path)?;
+    let path = resolve_execution_target(&state.files.access, window.label(), &path, &grant_id)?;
     crate::process::runner::run_file(&path).await
 }
 
@@ -116,14 +124,12 @@ pub async fn process_debug_start(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<DebugStartResult> {
-    let path = state.files.access.resolve(
+    let path = resolve_execution_target(
+        &state.files.access,
         window.label(),
         &request.path,
         &request.grant_id,
-        false,
-        Some(false),
     )?;
-    ensure_file_can_be_opened(&path)?;
     crate::process::debugger::start(
         window,
         on_event,
@@ -166,6 +172,24 @@ pub async fn process_debug_evaluate(
     Ok(SuccessResult { success: true })
 }
 
+fn resolve_terminal_cwd(
+    access: &AccessRegistry,
+    owner: &str,
+    home_dir: &Path,
+    cwd: Option<&str>,
+    grant_id: Option<&str>,
+) -> AppResult<PathBuf> {
+    match (cwd, grant_id) {
+        (Some(path), Some(grant_id)) => access.resolve(owner, path, grant_id, true, Some(true)),
+        (Some(_), None) => Err(AppError::new(
+            codes::ACCESS_DENIED,
+            "A writable directory grant is required",
+        )),
+        (None, Some(grant_id)) => access.resolve_grant(owner, grant_id, true, Some(true)),
+        (None, None) => Ok(home_dir.to_path_buf()),
+    }
+}
+
 #[tauri::command]
 pub async fn process_terminal_start(
     request: TerminalStartRequest,
@@ -176,27 +200,15 @@ pub async fn process_terminal_start(
     // wps_01 N-9: a terminal inherits the full powers of the user (the child
     // can cd and write anywhere the user can), so starting one from a
     // read-only grant contradicted the read/write capability split. Both
-    // grant-backed paths now require a writable directory grant. The grantless
-    // default (the user's home) stays, as no read-only grant is involved there.
-    let cwd = match request.cwd {
-        Some(path) => state.files.access.resolve(
-            window.label(),
-            &path,
-            request
-                .grant_id
-                .as_deref()
-                .ok_or_else(|| crate::error::AppError::denied("A directory grant is required"))?,
-            true,
-            Some(true),
-        )?,
-        None if request.grant_id.is_some() => state.files.access.resolve_grant(
-            window.label(),
-            request.grant_id.as_deref().expect("grant id checked"),
-            true,
-            Some(true),
-        )?,
-        None => state.files.home_dir().to_path_buf(),
-    };
+    // grant-backed paths require a writable directory grant. The grantless
+    // default (the user's home) stays so TerminalView can launch out of the box.
+    let cwd = resolve_terminal_cwd(
+        &state.files.access,
+        window.label(),
+        state.files.home_dir(),
+        request.cwd.as_deref(),
+        request.grant_id.as_deref(),
+    )?;
     let cols = request.cols.unwrap_or(120);
     let rows = request.rows.unwrap_or(30);
     let session_id = request.session_id;
@@ -245,4 +257,136 @@ pub async fn process_terminal_kill(
     .await
     .map_err(|error| AppError::internal(format!("Terminal kill task failed: {error}")))??;
     Ok(SuccessResult { success })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::access::GrantSource;
+
+    #[test]
+    fn resolve_terminal_cwd_preserves_grantless_home_default_and_rejects_ungranted_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let access = AccessRegistry::default();
+
+        let default_cwd = resolve_terminal_cwd(&access, "main", &home, None, None).unwrap();
+        assert_eq!(default_cwd, home);
+
+        let workspace_str = workspace.to_string_lossy().into_owned();
+        let err_with_cwd =
+            resolve_terminal_cwd(&access, "main", &home, Some(&workspace_str), None).unwrap_err();
+        assert_eq!(err_with_cwd.code, codes::ACCESS_DENIED);
+    }
+
+    #[test]
+    fn resolve_terminal_cwd_rejects_readonly_directory_and_allows_writable_dialog_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let canonical_dir = std::fs::canonicalize(&workspace).unwrap();
+        let access = AccessRegistry::default();
+
+        let home_grant = access
+            .grant_existing("main", &workspace, false, GrantSource::Home)
+            .unwrap();
+        let err_with_cwd = resolve_terminal_cwd(
+            &access,
+            "main",
+            &home,
+            Some(&home_grant.path),
+            Some(&home_grant.grant_id),
+        )
+        .unwrap_err();
+        assert_eq!(err_with_cwd.code, codes::ACCESS_DENIED);
+
+        let err_without_cwd =
+            resolve_terminal_cwd(&access, "main", &home, None, Some(&home_grant.grant_id))
+                .unwrap_err();
+        assert_eq!(err_without_cwd.code, codes::ACCESS_DENIED);
+
+        let dialog_grant = access
+            .grant_existing("main", &workspace, true, GrantSource::Dialog)
+            .unwrap();
+        let resolved_with_cwd = resolve_terminal_cwd(
+            &access,
+            "main",
+            &home,
+            Some(&dialog_grant.path),
+            Some(&dialog_grant.grant_id),
+        )
+        .unwrap();
+        assert_eq!(resolved_with_cwd, canonical_dir);
+
+        let resolved_without_cwd =
+            resolve_terminal_cwd(&access, "main", &home, None, Some(&dialog_grant.grant_id))
+                .unwrap();
+        assert_eq!(resolved_without_cwd, canonical_dir);
+    }
+
+    #[test]
+    fn resolve_execution_target_rejects_readonly_file_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("main.py");
+        std::fs::write(&file, b"print('hello')\n").unwrap();
+        let access = AccessRegistry::default();
+
+        let attachment = access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let err_attachment =
+            resolve_execution_target(&access, "main", &attachment.path, &attachment.grant_id)
+                .unwrap_err();
+        assert_eq!(err_attachment.code, codes::ACCESS_DENIED);
+
+        let recent = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        let err_recent =
+            resolve_execution_target(&access, "main", &recent.path, &recent.grant_id).unwrap_err();
+        assert_eq!(err_recent.code, codes::ACCESS_DENIED);
+
+        let home = access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        let child = access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        let err_child =
+            resolve_execution_target(&access, "main", &child.path, &child.grant_id).unwrap_err();
+        assert_eq!(err_child.code, codes::ACCESS_DENIED);
+    }
+
+    #[test]
+    fn resolve_execution_target_allows_writable_file_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("main.py");
+        std::fs::write(&file, b"print('hello')\n").unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        let access = AccessRegistry::default();
+
+        let current_doc = access
+            .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let resolved_current =
+            resolve_execution_target(&access, "main", &current_doc.path, &current_doc.grant_id)
+                .unwrap();
+        assert_eq!(resolved_current, canonical_file);
+
+        let dialog = access
+            .grant_existing("main", &file, true, GrantSource::Dialog)
+            .unwrap();
+        let resolved_dialog =
+            resolve_execution_target(&access, "main", &dialog.path, &dialog.grant_id).unwrap();
+        assert_eq!(resolved_dialog, canonical_file);
+    }
 }

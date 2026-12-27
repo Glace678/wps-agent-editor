@@ -5,6 +5,13 @@ const EMU_PER_PIXEL = 9525
 const COLUMNS = 16_384
 const ROWS = 1_048_576
 
+export const MAX_SHEET_IMAGES = 100
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024 // 10 MiB
+export const MAX_SHEET_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024 // 32 MiB
+
+type RasterImageFormat = 'png' | 'jpeg' | 'gif'
+const DATA_URI_RASTER_PATTERN = /^data:image\/(png|jpe?g|gif);base64,(.+)$/i
+
 /** Excel stores a zero-based cell plus a physical EMU offset, not a fractional index. */
 type NativePoint = Pick<ExcelJS.Anchor, 'nativeCol' | 'nativeRow' | 'nativeColOff' | 'nativeRowOff'>
 type ImageBounds = { tl: NativePoint; br?: NativePoint; ext?: { width: number; height: number } }
@@ -18,12 +25,114 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
-function imageBufferToBase64(buffer: unknown): string | undefined {
-  if (buffer instanceof Uint8Array) return bytesToBase64(buffer)
-  if (buffer instanceof ArrayBuffer) return bytesToBase64(new Uint8Array(buffer))
-  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(buffer)) {
-    return bytesToBase64(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength))
+function normalizeRasterExtension(extension: unknown): RasterImageFormat | undefined {
+  if (typeof extension !== 'string') return undefined
+  const normalized = extension.trim().toLowerCase()
+  if (normalized === 'png') return 'png'
+  if (normalized === 'jpeg' || normalized === 'jpg') return 'jpeg'
+  if (normalized === 'gif') return 'gif'
+  return undefined
+}
+
+function detectRasterImageFormat(bytes: Uint8Array): RasterImageFormat | undefined {
+  if (
+    bytes.byteLength >= 8
+    && bytes[0] === 0x89
+    && bytes[1] === 0x50
+    && bytes[2] === 0x4e
+    && bytes[3] === 0x47
+    && bytes[4] === 0x0d
+    && bytes[5] === 0x0a
+    && bytes[6] === 0x1a
+    && bytes[7] === 0x0a
+  ) {
+    return 'png'
   }
+  if (
+    bytes.byteLength >= 3
+    && bytes[0] === 0xff
+    && bytes[1] === 0xd8
+    && bytes[2] === 0xff
+  ) {
+    return 'jpeg'
+  }
+  if (
+    bytes.byteLength >= 6
+    && bytes[0] === 0x47
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39)
+    && bytes[5] === 0x61
+  ) {
+    return 'gif'
+  }
+  return undefined
+}
+
+function base64ToBytes(encoded: string, maxBytes: number): Uint8Array | undefined {
+  const cleaned = encoded.replace(/\s+/g, '')
+  if (!cleaned.length) return undefined
+  const padding = cleaned.endsWith('==') ? 2 : cleaned.endsWith('=') ? 1 : 0
+  const estimatedBytes = Math.floor((cleaned.length * 3) / 4) - padding
+  if (estimatedBytes <= 0 || estimatedBytes > maxBytes) return undefined
+  try {
+    const binary = atob(cleaned)
+    if (binary.length === 0 || binary.length > maxBytes) return undefined
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index++) {
+      bytes[index] = binary.charCodeAt(index)
+    }
+    return bytes
+  } catch {
+    return undefined
+  }
+}
+
+function bufferToBytes(buffer: unknown): Uint8Array | undefined {
+  if (buffer instanceof Uint8Array) {
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+  }
+  if (buffer instanceof ArrayBuffer) {
+    return new Uint8Array(buffer)
+  }
+  if (ArrayBuffer.isView(buffer)) {
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+  }
+  return undefined
+}
+
+function normalizeImagePayload(image: ExcelJS.Image | undefined): {
+  bytes: Uint8Array
+  declaredFormat?: RasterImageFormat
+} | undefined {
+  if (!image) return undefined
+  const rawExtension = typeof image.extension === 'string' ? image.extension.trim() : ''
+  const extensionFormat = rawExtension ? normalizeRasterExtension(rawExtension) : undefined
+  if (rawExtension && !extensionFormat) return undefined
+
+  const bufferBytes = bufferToBytes(image.buffer)
+  if (bufferBytes) {
+    return { bytes: bufferBytes, declaredFormat: extensionFormat }
+  }
+
+  if (typeof image.base64 === 'string' && image.base64.length > 0) {
+    const trimmed = image.base64.trim()
+    if (trimmed.toLowerCase().startsWith('data:')) {
+      const match = DATA_URI_RASTER_PATTERN.exec(trimmed)
+      if (!match) return undefined
+      const uriFormat = normalizeRasterExtension(match[1])
+      if (!uriFormat) return undefined
+      if (extensionFormat && extensionFormat !== uriFormat) return undefined
+      const bytes = base64ToBytes(match[2], MAX_IMAGE_BYTES)
+      if (!bytes) return undefined
+      return { bytes, declaredFormat: uriFormat }
+    }
+    const bytes = base64ToBytes(trimmed, MAX_IMAGE_BYTES)
+    if (!bytes) return undefined
+    return { bytes, declaredFormat: extensionFormat }
+  }
+
   return undefined
 }
 
@@ -76,7 +185,9 @@ export function collectFortuneImages(
   if (!images.length) return undefined
   const { x, y } = geometry(config)
   const result: NonNullable<Sheet['images']> = []
+  let totalImageBytes = 0
   for (const [index, entry] of images.entries()) {
+    if (result.length >= MAX_SHEET_IMAGES) break
     const { tl, br, ext }: ImageBounds = entry.range
     const left = x.start(tl.nativeCol) + (tl.nativeColOff ?? 0) / EMU_PER_PIXEL
     const top = y.start(tl.nativeRow) + (tl.nativeRowOff ?? 0) / EMU_PER_PIXEL
@@ -84,13 +195,20 @@ export function collectFortuneImages(
     const height = br ? y.start(br.nativeRow) + (br.nativeRowOff ?? 0) / EMU_PER_PIXEL - top : ext?.height
     if (!width || !height || width <= 0 || height <= 0) continue
     const image = workbook.getImage(Number(entry.imageId))
-    const src = image?.base64 || imageBufferToBase64(image?.buffer)
-    if (!src) continue
+    const payload = normalizeImagePayload(image)
+    if (!payload) continue
+    const { bytes, declaredFormat } = payload
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_BYTES) continue
+    if (totalImageBytes + bytes.byteLength > MAX_SHEET_IMAGE_TOTAL_BYTES) continue
+    const verifiedFormat = detectRasterImageFormat(bytes)
+    if (!verifiedFormat) continue
+    if (declaredFormat && declaredFormat !== verifiedFormat) continue
+    totalImageBytes += bytes.byteLength
     result.push({
       id: 'img_' + index + '_' + entry.imageId,
       left: Math.round(left), top: Math.round(top),
       width: Math.round(width), height: Math.round(height),
-      src: src.startsWith('data:') ? src : 'data:image/' + image.extension + ';base64,' + src,
+      src: 'data:image/' + verifiedFormat + ';base64,' + bytesToBase64(bytes),
     })
   }
   return result.length ? result : undefined

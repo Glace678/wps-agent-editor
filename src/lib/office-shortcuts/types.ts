@@ -106,7 +106,16 @@ export interface KeyEventLike {
   shiftKey: boolean
 }
 
-export type ShortcutHandler = () => void | boolean | Promise<void>
+export type OfficeActionSource = 'keyboard' | 'menu'
+
+export interface OfficeActionInvocation {
+  source: OfficeActionSource
+  pasteHint?: string
+}
+
+export type ShortcutHandler = (
+  invocation?: OfficeActionInvocation,
+) => void | boolean | Promise<void>
 
 export type ShortcutHandlerMap = Partial<Record<OfficeActionId, ShortcutHandler>>
 

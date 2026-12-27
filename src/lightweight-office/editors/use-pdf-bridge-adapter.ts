@@ -9,6 +9,7 @@ import type { MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import type {
   PdfAuxFontPayload,
+  PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
   PdfMutationResult,
@@ -484,6 +485,46 @@ export function createPdfBridgeAdapter(
   }
 
   return {
+    isReady(): boolean {
+      return Boolean(getOptions().clientRef.current)
+    },
+
+    canEdit(): boolean {
+      const ctx = getOptions()
+      return Boolean(ctx.clientRef.current && ctx.canAnnotate)
+    },
+
+    async undoSteps(count: number, mutatedBodyPages: number[] = []): Promise<boolean> {
+      if (!Number.isInteger(count) || count <= 0) return true
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client || typeof client.undo !== 'function') return false
+
+      const res = await enqueueAgentMutation(ctx, client, async () => {
+        let remaining = count
+        let lastUndoResult: PdfMutationResult | null = null
+        while (remaining > 0) {
+          if (ctx.clientRef.current !== client) break
+          try {
+            ctx.editEpochRef.current += 1
+            lastUndoResult = await client.undo()
+            remaining -= 1
+          } catch {
+            break
+          }
+        }
+        if (ctx.clientRef.current === client) {
+          if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
+          for (const pageIndex of new Set(mutatedBodyPages)) {
+            refreshPage(client, pageIndex)
+          }
+        }
+        cachedExtractRef.current = null
+        return { success: remaining === 0, changed: remaining !== 0 }
+      })
+      return res.success
+    },
+
     async readDocument(readOptions?: PdfExtractTextOptions): Promise<string> {
       const { clientRef, editEpochRef } = getOptions()
       const client = clientRef.current
@@ -648,7 +689,196 @@ export function createPdfBridgeAdapter(
           }
         }
 
-        // Phase 2: Execute planned mutations sequentially and roll back via worker undo on failure or client swap.
+        const buildBodyReplacementRecord = (step: Extract<PlannedPdfMutation, { kind: 'body' }>) => {
+          const { paragraph, pageIndex } = step
+          const fontSize = paragraph.fontSize && Number.isFinite(paragraph.fontSize) ? paragraph.fontSize : 12
+          const face = matchPdfBodyFont(ctx.eligibleFontFaces, paragraph)
+          const canonicalRect: PdfNormalizedRect = {
+            x: paragraph.x,
+            y: paragraph.y,
+            width: paragraph.width,
+            height: paragraph.height,
+          }
+          const redactionRects = paragraph.lines.map((line) => ({
+            x: line.x,
+            y: line.y,
+            width: line.width,
+            height: line.height,
+          }))
+          const remappedLineSpans = remapPdfLineSpans(paragraph.text, paragraph.lineSpans, step.ranges, replace)
+          const record: PdfTextAnnotationRecord = {
+            id: crypto.randomUUID(),
+            type: 'text',
+            pageIndex,
+            rect: canonicalRect,
+            text: step.next,
+            font: fontDescriptor(face),
+            fontSize,
+            baseline: paragraph.baseline,
+            lineHeight: paragraph.lineHeight,
+            firstLineIndent: paragraph.firstLineIndent,
+            paragraph: paragraph.lines.length > 1,
+            align: paragraph.align ?? 'left',
+            ...(remappedLineSpans ? { lineSpans: remappedLineSpans } : {}),
+            fontMono: paragraph.fontMono,
+            underline: false,
+            color: paragraph.color ?? '#000000',
+          }
+          const pageInfo = ctx.pagesRef.current[pageIndex]
+          if (pageInfo) {
+            const tracked = computeBodyLetterSpacingPt(record, paragraph.lines, pageInfo.width)
+            if (tracked !== undefined) record.letterSpacingPt = tracked
+          }
+          return { canonicalRect, redactionRects, record }
+        }
+
+        // Phase 2a: Atomic single-journal-entry batchReplaceText when supported by the worker client.
+        if (typeof client.batchReplaceText === 'function') {
+          let totalReplaced = 0
+          const updatedPages = new Set<number>()
+          const mutatedBodyPages = new Set<number>()
+
+          type PreparedStep =
+            | { kind: 'delete'; annotationId: string }
+            | { kind: 'annotation'; record: PdfTextAnnotationRecord }
+            | {
+                kind: 'body'
+                pageIndex: number
+                redactionRect: PdfNormalizedRect
+                redactionRects: PdfNormalizedRect[]
+                record: PdfTextAnnotationRecord
+              }
+
+          const prepared: PreparedStep[] = []
+          for (const step of planned) {
+            totalReplaced += step.count
+            updatedPages.add(step.pageIndex + 1)
+            if (step.kind === 'annotation') {
+              if (step.next.trim() === '') {
+                prepared.push({ kind: 'delete', annotationId: step.annot.id })
+              } else {
+                const updated: PdfTextAnnotationRecord = {
+                  ...step.annot,
+                  text: step.next,
+                  lineSpans: remapPdfLineSpans(step.annot.text, step.annot.lineSpans, step.ranges, replace),
+                }
+                prepared.push({ kind: 'annotation', record: updated })
+              }
+            } else {
+              const { canonicalRect, redactionRects, record } = buildBodyReplacementRecord(step)
+              mutatedBodyPages.add(step.pageIndex)
+              prepared.push({
+                kind: 'body',
+                pageIndex: step.pageIndex,
+                redactionRect: canonicalRect,
+                redactionRects,
+                record,
+              })
+            }
+          }
+
+          const attachedFontIds = new Set<string>()
+          const resolveAndDispatch = (
+            index: number,
+            steps: PdfBatchReplaceStep[],
+          ): Promise<PdfMutationResult> => {
+            if (index >= prepared.length) {
+              if (ctx.clientRef.current !== client) {
+                return Promise.reject(new Error('PDF changed during edit'))
+              }
+              ctx.editEpochRef.current += 1
+              return client.batchReplaceText(steps)
+            }
+            const item = prepared[index]
+            if (item.kind === 'delete') {
+              steps.push({ kind: 'delete', annotationId: item.annotationId })
+              return resolveAndDispatch(index + 1, steps)
+            }
+            const installsFonts = item.kind === 'annotation' || item.record.text.length > 0
+            return ctx.withWorkerTextFonts(client, item.record, (primaryBytes, rawAuxFonts) => {
+              let fontData = primaryBytes
+              if (fontData && installsFonts) {
+                if (attachedFontIds.has(item.record.font.fontId)) {
+                  fontData = undefined
+                } else {
+                  attachedFontIds.add(item.record.font.fontId)
+                }
+              }
+              const auxFonts = rawAuxFonts?.map((aux) => {
+                if (aux.data && installsFonts) {
+                  if (attachedFontIds.has(aux.descriptor.fontId)) {
+                    return { descriptor: aux.descriptor }
+                  }
+                  attachedFontIds.add(aux.descriptor.fontId)
+                }
+                return aux
+              })
+              if (item.kind === 'annotation') {
+                steps.push({
+                  kind: 'annotation',
+                  annotation: item.record,
+                  fontData,
+                  auxFonts,
+                })
+              } else {
+                steps.push({
+                  kind: 'body',
+                  pageIndex: item.pageIndex,
+                  redactionRect: item.redactionRect,
+                  redactionRects: item.redactionRects,
+                  annotation: item.record,
+                  fontData,
+                  auxFonts,
+                })
+              }
+              return resolveAndDispatch(index + 1, steps)
+            })
+          }
+
+          try {
+            const result = await resolveAndDispatch(0, [])
+            if (ctx.clientRef.current !== client) {
+              let rolledBack = false
+              try {
+                if (typeof client.undo === 'function') {
+                  await client.undo()
+                  rolledBack = true
+                }
+              } catch {
+                rolledBack = false
+              }
+              return {
+                success: false,
+                changed: !rolledBack,
+                rolledBack,
+                error: 'PDF changed during edit',
+              }
+            }
+            ctx.applyMutationResult(result)
+            for (const pageIndex of mutatedBodyPages) {
+              refreshPage(client, pageIndex)
+            }
+          } catch (cause) {
+            cachedExtractRef.current = null
+            return {
+              success: false,
+              changed: false,
+              error: cause instanceof Error ? cause.message : String(cause),
+            }
+          }
+
+          cachedExtractRef.current = null
+          return {
+            success: true,
+            changed: true,
+            replaced: totalReplaced,
+            updatedPages: [...updatedPages].sort((a, b) => a - b),
+            appliedSteps: 1,
+            mutatedBodyPages: [...mutatedBodyPages].sort((a, b) => a - b),
+          }
+        }
+
+        // Phase 2b: Sequential fallback for clients without batchReplaceText (e.g. legacy test harnesses).
         let appliedSteps = 0
         let totalReplaced = 0
         const updatedPages = new Set<number>()
@@ -714,51 +944,13 @@ export function createPdfBridgeAdapter(
               totalReplaced += step.count
               updatedPages.add(step.pageIndex + 1)
             } else {
-              const { paragraph, pageIndex } = step
-              const fontSize = paragraph.fontSize && Number.isFinite(paragraph.fontSize) ? paragraph.fontSize : 12
-              const face = matchPdfBodyFont(ctx.eligibleFontFaces, paragraph)
-              const canonicalRect: PdfNormalizedRect = {
-                x: paragraph.x,
-                y: paragraph.y,
-                width: paragraph.width,
-                height: paragraph.height,
-              }
-              const redactionRects = paragraph.lines.map((line) => ({
-                x: line.x,
-                y: line.y,
-                width: line.width,
-                height: line.height,
-              }))
-              const remappedLineSpans = remapPdfLineSpans(paragraph.text, paragraph.lineSpans, step.ranges, replace)
-              const record: PdfTextAnnotationRecord = {
-                id: crypto.randomUUID(),
-                type: 'text',
-                pageIndex,
-                rect: canonicalRect,
-                text: step.next,
-                font: fontDescriptor(face),
-                fontSize,
-                baseline: paragraph.baseline,
-                lineHeight: paragraph.lineHeight,
-                firstLineIndent: paragraph.firstLineIndent,
-                paragraph: paragraph.lines.length > 1,
-                align: paragraph.align ?? 'left',
-                ...(remappedLineSpans ? { lineSpans: remappedLineSpans } : {}),
-                fontMono: paragraph.fontMono,
-                underline: false,
-                color: paragraph.color ?? '#000000',
-              }
-              const pageInfo = ctx.pagesRef.current[pageIndex]
-              if (pageInfo) {
-                const tracked = computeBodyLetterSpacingPt(record, paragraph.lines, pageInfo.width)
-                if (tracked !== undefined) record.letterSpacingPt = tracked
-              }
+              const { canonicalRect, redactionRects, record } = buildBodyReplacementRecord(step)
               ctx.editEpochRef.current += 1
               const result = await ctx.withWorkerTextFonts(client, record, (fontData, auxFonts) => (
-                client.replaceBodyText(pageIndex, canonicalRect, record, fontData, redactionRects, auxFonts)
+                client.replaceBodyText(step.pageIndex, canonicalRect, record, fontData, redactionRects, auxFonts)
               ))
               appliedSteps += 1
-              mutatedBodyPages.add(pageIndex)
+              mutatedBodyPages.add(step.pageIndex)
               if (ctx.clientRef.current !== client) {
                 const rolledBack = await rollbackAppliedMutations()
                 return {
@@ -769,9 +961,9 @@ export function createPdfBridgeAdapter(
                 }
               }
               ctx.applyMutationResult(result)
-              refreshPage(client, pageIndex)
+              refreshPage(client, step.pageIndex)
               totalReplaced += step.count
-              updatedPages.add(pageIndex + 1)
+              updatedPages.add(step.pageIndex + 1)
             }
           }
         } catch (cause) {
@@ -790,6 +982,8 @@ export function createPdfBridgeAdapter(
           changed: true,
           replaced: totalReplaced,
           updatedPages: [...updatedPages].sort((a, b) => a - b),
+          appliedSteps,
+          mutatedBodyPages: [...mutatedBodyPages].sort((a, b) => a - b),
         }
       })
     },
@@ -837,7 +1031,7 @@ export function createPdfBridgeAdapter(
         if (ctx.clientRef.current !== client) return { success: false, changed: false, error: 'PDF changed during edit' }
         ctx.applyMutationResult(result)
         cachedExtractRef.current = null
-        return { success: true, changed: true, page: pageIndex + 1 }
+        return { success: true, changed: true, page: pageIndex + 1, appliedSteps: 1 }
       })
     },
   }
