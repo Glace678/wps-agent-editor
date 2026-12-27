@@ -79,7 +79,6 @@ impl AgentRuntime {
         window_label: &str,
         result: Value,
     ) -> AppResult<()> {
-        ensure_json_size(&result, MAX_DOCUMENT_RESULT_BYTES, "Document result")?;
         let mut commands = self.pending_documents.lock();
         let Some(expected_window) = commands
             .get(request_id)
@@ -104,6 +103,12 @@ impl AgentRuntime {
             .remove(request_id)
             .ok_or_else(|| AppError::internal("Document result registry changed unexpectedly"))?;
         drop(commands);
+        if let Err(size_err) =
+            ensure_json_size(&result, MAX_DOCUMENT_RESULT_BYTES, "Document result")
+        {
+            let _ = pending.sender.send(Err(size_err.clone()));
+            return Err(size_err);
+        }
         pending.sender.send(Ok(result)).map_err(|_| {
             AppError::new(
                 codes::DOCUMENT_REQUEST_EXPIRED,
@@ -650,5 +655,144 @@ mod tests {
             let result = wait_fut.await;
             assert!(matches!(result, Err(DocumentResultFailure::Cancelled)));
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_document_result_notifies_waiter_and_releases_document_lock_immediately() {
+        let runtime = Arc::new(AgentRuntime::default());
+        let cancellation = CancellationToken::new();
+        let request_id = "req-big".to_owned();
+
+        let document_guard = runtime
+            .acquire_document_lock("main", &cancellation)
+            .await
+            .expect("first caller should acquire document lock");
+        let (receiver, pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-big-1", "main");
+
+        let runtime_second = Arc::clone(&runtime);
+        let second_cancel = CancellationToken::new();
+        let second_waiter = tokio::spawn(async move {
+            let _guard = runtime_second
+                .acquire_document_lock("main", &second_cancel)
+                .await
+                .expect("second caller should acquire lock after oversized failure");
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !second_waiter.is_finished(),
+            "second caller must wait while first caller holds document_guard"
+        );
+
+        let oversized = json!({
+            "success": true,
+            "content": "x".repeat(MAX_DOCUMENT_RESULT_BYTES + 1024),
+        });
+        let accept_err = runtime
+            .accept_document_result(&request_id, "main", oversized)
+            .expect_err("oversized document result must be rejected");
+        assert_eq!(accept_err.code, codes::RESPONSE_TOO_LARGE);
+        assert!(
+            runtime.pending_documents.lock().is_empty(),
+            "pending_documents must be cleared immediately on oversized result"
+        );
+
+        let awaited = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            await_document_result(receiver, &cancellation),
+        )
+        .await
+        .expect("await_document_result should resolve immediately without timing out");
+        drop(pending_guard);
+
+        let waiter_err = match awaited {
+            Ok(Err(err)) => err,
+            other => panic!("expected Ok(Err(RESPONSE_TOO_LARGE)), got {other:?}"),
+        };
+        assert_eq!(waiter_err.code, codes::RESPONSE_TOO_LARGE);
+        assert_eq!(waiter_err.message, accept_err.message);
+
+        let agent = test_agent();
+        let mut emitted_events = Vec::new();
+        let mut cancels = Vec::new();
+        let final_err = finalize_document_tool_outcome(
+            document_guard,
+            Ok(Err(waiter_err)),
+            DocumentOperationMeta {
+                run_id: "run-big-1",
+                agent: &agent,
+                operation_id: "op-big-1".to_owned(),
+                action: "read_document",
+            },
+            |event| {
+                emitted_events.push(event.clone());
+                Ok(())
+            },
+            |target| cancels.push(record_cancel(target)),
+        )
+        .expect_err("finalize_document_tool_outcome should propagate RESPONSE_TOO_LARGE");
+
+        assert_eq!(final_err.code, codes::RESPONSE_TOO_LARGE);
+        assert!(cancels.is_empty());
+        assert_eq!(emitted_events.len(), 1);
+        assert_eq!(emitted_events[0].event_type, "document-operation-rejected");
+        assert_eq!(emitted_events[0].phase.as_deref(), Some("rejected"));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), second_waiter)
+            .await
+            .expect("second concurrent caller should acquire document_guard immediately")
+            .expect("second waiter task should not panic");
+    }
+
+    #[tokio::test]
+    async fn cross_window_oversized_document_result_is_denied_without_removing_pending_entry() {
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let request_id = "req-cross-window-big".to_owned();
+
+        let (receiver, _pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-cw-1", "main");
+
+        let oversized = json!({
+            "success": true,
+            "content": "x".repeat(MAX_DOCUMENT_RESULT_BYTES + 1024),
+        });
+        let denied = runtime
+            .accept_document_result(&request_id, "other-window", oversized)
+            .expect_err("cross-window oversized result must be denied");
+        assert_eq!(denied.code, codes::PERMISSION_DENIED);
+        assert!(
+            runtime.pending_documents.lock().contains_key(&request_id),
+            "pending_documents entry must remain intact after cross-window oversized attempt"
+        );
+
+        runtime
+            .accept_document_result(&request_id, "main", json!({ "success": true }))
+            .expect("legitimate window should still be able to complete the pending request");
+        let received = await_document_result(receiver, &cancellation)
+            .await
+            .expect("waiter should receive legitimate result")
+            .expect("legitimate result should succeed");
+        assert_eq!(received, json!({ "success": true }));
+    }
+
+    #[tokio::test]
+    async fn oversized_document_result_after_dropped_receiver_still_returns_response_too_large() {
+        let runtime = AgentRuntime::default();
+        let request_id = "req-big-dropped-rx".to_owned();
+
+        let (receiver, _pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-rx-1", "main");
+        drop(receiver);
+
+        let oversized = json!({
+            "success": true,
+            "content": "x".repeat(MAX_DOCUMENT_RESULT_BYTES + 1024),
+        });
+        let err = runtime
+            .accept_document_result(&request_id, "main", oversized)
+            .expect_err("oversized result should still return RESPONSE_TOO_LARGE");
+        assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+        assert!(runtime.pending_documents.lock().is_empty());
     }
 }
