@@ -1,0 +1,3 @@
+# Keep patch-package diffs on LF across platforms so Windows core.autocrlf=true
+# does not inject CRLF into patched node_modules files during postinstall.
+patches/*.patch text eol=lf
