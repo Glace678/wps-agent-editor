@@ -137,14 +137,33 @@ function normalizeImagePayload(image: ExcelJS.Image | undefined): {
 }
 
 /** Only store authored sizes. An image anchored near the last row must not allocate a million edges. */
-function axis(lengths: Record<string, number> = {}, defaultPx: number, count: number) {
+function axis(
+  lengths: Record<string, number> = {},
+  defaultPx: number,
+  count: number,
+  hidden: Record<string, number> = {},
+) {
+  const effectiveSizes = new Map<number, number>()
+  const hiddenIndices = new Set<number>()
+  for (const [key, size] of Object.entries(lengths)) {
+    const index = Number(key)
+    if (Number.isInteger(index) && index >= 0 && index < count
+      && Number.isFinite(size) && size >= 0) {
+      effectiveSizes.set(index, size)
+    }
+  }
+  for (const [key, flag] of Object.entries(hidden)) {
+    const index = Number(key)
+    if (Number.isInteger(index) && index >= 0 && index < count && flag) {
+      hiddenIndices.add(index)
+      effectiveSizes.set(index, 0)
+    }
+  }
   let delta = 0
-  const overrides = Object.entries(lengths)
-    .map(([key, size]) => ({ index: Number(key), size }))
-    .filter(({ index, size }) => Number.isInteger(index) && index >= 0 && index < count
-      && Number.isFinite(size) && size > 0 && size !== defaultPx)
-    .sort((a, b) => a.index - b.index)
-    .map(({ index, size }) => {
+  const overrides = Array.from(effectiveSizes.entries())
+    .filter(([, size]) => size !== defaultPx)
+    .sort(([a], [b]) => a - b)
+    .map(([index, size]) => {
       delta += size - defaultPx
       return { index, delta }
     })
@@ -168,13 +187,16 @@ function axis(lengths: Record<string, number> = {}, defaultPx: number, count: nu
     }
     return { index: lo, offset: Math.round((pixel - start(lo)) * EMU_PER_PIXEL) }
   }
-  return { start, point, max: start(count) }
+  function isHidden(index: number): boolean {
+    return hiddenIndices.has(index)
+  }
+  return { start, point, isHidden, max: start(count) }
 }
 
 function geometry(config: Sheet['config']) {
   return {
-    x: axis(config?.columnlen, 73, COLUMNS),
-    y: axis(config?.rowlen, 19, ROWS),
+    x: axis(config?.columnlen, 73, COLUMNS, config?.colhidden),
+    y: axis(config?.rowlen, 19, ROWS, config?.rowhidden),
   }
 }
 
@@ -189,10 +211,14 @@ export function collectFortuneImages(
   for (const [index, entry] of images.entries()) {
     if (result.length >= MAX_SHEET_IMAGES) break
     const { tl, br, ext }: ImageBounds = entry.range
-    const left = x.start(tl.nativeCol) + (tl.nativeColOff ?? 0) / EMU_PER_PIXEL
-    const top = y.start(tl.nativeRow) + (tl.nativeRowOff ?? 0) / EMU_PER_PIXEL
-    const width = br ? x.start(br.nativeCol) + (br.nativeColOff ?? 0) / EMU_PER_PIXEL - left : ext?.width
-    const height = br ? y.start(br.nativeRow) + (br.nativeRowOff ?? 0) / EMU_PER_PIXEL - top : ext?.height
+    const tlColOff = x.isHidden(tl.nativeCol) ? 0 : (tl.nativeColOff ?? 0)
+    const tlRowOff = y.isHidden(tl.nativeRow) ? 0 : (tl.nativeRowOff ?? 0)
+    const left = x.start(tl.nativeCol) + tlColOff / EMU_PER_PIXEL
+    const top = y.start(tl.nativeRow) + tlRowOff / EMU_PER_PIXEL
+    const brColOff = br && !x.isHidden(br.nativeCol) ? (br.nativeColOff ?? 0) : 0
+    const brRowOff = br && !y.isHidden(br.nativeRow) ? (br.nativeRowOff ?? 0) : 0
+    const width = br ? x.start(br.nativeCol) + brColOff / EMU_PER_PIXEL - left : ext?.width
+    const height = br ? y.start(br.nativeRow) + brRowOff / EMU_PER_PIXEL - top : ext?.height
     if (!width || !height || width <= 0 || height <= 0) continue
     const image = workbook.getImage(Number(entry.imageId))
     const payload = normalizeImagePayload(image)
