@@ -786,7 +786,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           agentName={activeAgent?.name ?? ''}
           providerId={activeAgent?.providerId ?? ''}
           model={activeAgent?.model ?? ''}
-          reasoning={activeAgent?.reasoning}
+          reasoning={activeAgent?.reasoning ?? undefined}
           conversations={conversationSummaries}
           activeConversationId={activeConversationId}
           isImportingCodex={isImportingCodex}

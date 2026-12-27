@@ -135,6 +135,11 @@ export type DocumentEventType =
   | 'conflict'
   | 'run-cancelled'
 
+/**
+ * Renderer-local document event emitted on in-memory editor event buses.
+ * May omit `runId` for local-only events and carries UI-local `eventId`/`text`.
+ * IPC calls to Rust (`agents_document_event`) use {@link WireDocumentEvent}.
+ */
 export interface DocumentEvent {
   eventId: string
   type: DocumentEventType
@@ -150,6 +155,26 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  message?: string
+}
+
+/**
+ * Wire payload sent over IPC to Rust `AgentDocumentEvent`
+ * (`src/types/generated/AgentDocumentEvent.ts`), where `runId` is required.
+ */
+export interface WireDocumentEvent {
+  type: DocumentEventType
+  runId: string
+  timestamp?: number
+  operationId?: string
+  agentId?: string
+  agentName?: string
+  documentId?: string
+  engine?: DocumentEngine
+  revision?: number
+  baseRevision?: number
+  position?: DocumentPosition
+  range?: DocumentRange
   message?: string
 }
 

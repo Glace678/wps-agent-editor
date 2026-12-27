@@ -7,6 +7,7 @@ import type {
   DebugStartResult,
   RoutedDebugEvent,
 } from './code'
+import type { WireDocumentEvent } from './document'
 import type {
   AuthStatus,
   CodexImportResult,
@@ -130,6 +131,11 @@ export interface FileRevealResult {
   errorCode?: FileOperationErrorCode
 }
 
+/**
+ * Wire payload returned by `files_copy_to_clipboard` (`src-tauri/src/commands/files.rs`
+ * `ClipboardResult`). Backend `#[derive(ts_rs::TS)]` export is tracked in a separate
+ * Rust follow-up PR so this interface stays aligned with the current wire shape.
+ */
 export interface FileClipboardResult extends FileRevealResult {
   method?: 'file' | 'path'
 }
@@ -250,7 +256,7 @@ export interface AgentsApi {
   }) => Promise<{ runId: string; result: AgentTaskResult[] }>
   cancel: (runId: string) => Promise<CommandSuccess>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<{ success: boolean }>
-  sendDocumentEvent: (event: unknown) => Promise<{ success: boolean }>
+  sendDocumentEvent: (event: WireDocumentEvent) => Promise<{ success: boolean }>
 }
 
 export interface ProvidersApi {
@@ -345,7 +351,7 @@ export interface AppApi {
 
 export interface RecoveryNotice {
   resource: string
-  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt'
+  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt' | 'skipped-invalid-url'
   path: string
   message: string
 }

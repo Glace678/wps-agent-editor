@@ -7,22 +7,55 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { desktopApi } from '../src/platform/desktop'
 import { configureTauriBindings } from '../src/platform/transport'
+import type { AgentConfig } from '../src/types/agent'
+import type {
+  CodeRunResult,
+  DebugBreakpoint,
+  DebugCommand,
+  DebugStartResult,
+} from '../src/types/code'
 import type {
   AgentsApi,
   DesktopChannel,
   FileMutationResult,
   InvokeBody,
   ProvidersApi,
+  RecoveryNotice,
 } from '../src/types/desktop-api'
+import type { WireDocumentEvent } from '../src/types/document'
 import type {
+  FileEntry,
+  FileStatInfo,
+  FileVersion,
+  RecentFile,
+} from '../src/types/file'
+import type {
+  AgentConfig as GeneratedAgentConfig,
   AuthInput,
+  CodeRunResult as GeneratedCodeRunResult,
+  CustomProviderConfig as GeneratedCustomProviderConfig,
   CustomProviderTestInput,
   CustomProviderTestResult,
+  DebugBreakpoint as GeneratedDebugBreakpoint,
+  DebugCommand as GeneratedDebugCommand,
+  DebugStartResult as GeneratedDebugStartResult,
+  FileEntry as GeneratedFileEntry,
   FileOperationResult,
+  FileStatInfo as GeneratedFileStatInfo,
+  FileVersion as GeneratedFileVersion,
   ProviderBaseUrlInput,
   ProviderBaseUrlResult,
-  ProviderProtocol,
+  ProviderDefinition as GeneratedProviderDefinition,
+  ProviderModel as GeneratedProviderModel,
+  ProviderProtocol as GeneratedProviderProtocol,
+  RecentFile as GeneratedRecentFile,
 } from '../src/types/generated'
+import type {
+  CustomProviderConfig,
+  ProviderDefinition,
+  ProviderModel,
+  ProviderProtocol,
+} from '../src/types/provider'
 
 // Compile-time contract assertions (checked by `tsc` and verified structurally).
 type Assert<T extends true> = T
@@ -52,6 +85,51 @@ type _GeneratedProviderDtosShape = Assert<
   & Equal<keyof CustomProviderTestInput, 'baseUrl' | 'apiKey' | 'protocol'>
 >
 
+type _RecoveryNoticeAcceptsSkippedInvalidUrl = Assert<
+  'skipped-invalid-url' extends RecoveryNotice['action'] ? true : false
+>
+type _AgentConfigMatchesWireNullability = Assert<
+  (null extends AgentConfig['description'] ? true : false)
+  & (null extends AgentConfig['reasoning'] ? true : false)
+  & Equal<
+    Omit<AgentConfig, 'description' | 'reasoning'>,
+    Omit<GeneratedAgentConfig, 'description' | 'reasoning'>
+  >
+>
+type _WireDocumentEventRequiresRunId = Assert<
+  Equal<WireDocumentEvent['runId'], string>
+  & (undefined extends WireDocumentEvent['runId'] ? false : true)
+>
+type _SendDocumentEventUsesWireDocumentEvent = Assert<
+  Equal<Parameters<AgentsApi['sendDocumentEvent']>, [event: WireDocumentEvent]>
+>
+type _FileTypesAlignedWithGenerated = Assert<
+  Equal<FileStatInfo, GeneratedFileStatInfo>
+  & Equal<FileVersion, GeneratedFileVersion>
+  & Equal<FileEntry, Omit<GeneratedFileEntry, 'grantId'>>
+  & Equal<RecentFile, Omit<GeneratedRecentFile, 'grantId'>>
+>
+type _ProviderTypesAlignedWithGenerated = Assert<
+  Equal<ProviderProtocol, GeneratedProviderProtocol>
+  & Equal<Omit<ProviderModel, 'reasoningOptions'>, GeneratedProviderModel>
+  & Equal<
+    Omit<ProviderDefinition, 'sortName' | 'models' | 'isApiOverridden' | 'isCustom' | 'isLocal'>,
+    Omit<GeneratedProviderDefinition, 'models' | 'isApiOverridden' | 'isCustom' | 'isLocal'>
+  >
+  & Equal<
+    Omit<CustomProviderConfig, 'baseURL' | 'models'>,
+    Omit<GeneratedCustomProviderConfig, 'baseUrl' | 'models'>
+  >
+>
+type _CodeTypesAlignedWithGenerated = Assert<
+  Equal<DebugBreakpoint, GeneratedDebugBreakpoint>
+  & Equal<DebugCommand, GeneratedDebugCommand>
+  & (CodeRunResult extends GeneratedCodeRunResult ? true : false)
+  & Equal<keyof CodeRunResult, keyof GeneratedCodeRunResult>
+  & (DebugStartResult extends GeneratedDebugStartResult ? true : false)
+  & Equal<keyof DebugStartResult, keyof GeneratedDebugStartResult>
+>
+
 const _compileGuards: [
   _FileMutationMatchesGenerated,
   _FileMutationHasNoPhantomNewPath,
@@ -60,7 +138,14 @@ const _compileGuards: [
   _TestConnectionAcceptsOptionalProtocol,
   _TestConnectionReturnsGeneratedDto,
   _GeneratedProviderDtosShape,
-] = [true, true, true, true, true, true, true]
+  _RecoveryNoticeAcceptsSkippedInvalidUrl,
+  _AgentConfigMatchesWireNullability,
+  _WireDocumentEventRequiresRunId,
+  _SendDocumentEventUsesWireDocumentEvent,
+  _FileTypesAlignedWithGenerated,
+  _ProviderTypesAlignedWithGenerated,
+  _CodeTypesAlignedWithGenerated,
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true]
 assert.equal(_compileGuards.every(Boolean), true)
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -234,9 +319,139 @@ async function testWrapperKeyValidation(): Promise<void> {
     )
     const newGreenWrapper = wrapperFixture.run('--write')
     assert.equal(newGreenWrapper.status, 0, `fixed wrapper keys must pass: ${newGreenWrapper.stderr}`)
+
+    // 3. Old-red / new-green: arrow-function generic `invokeDesktop<() => void>(...)` must not be skipped.
+    const arrowGenericFixture = await createContractFixture(temp, 'arrow-generic', {
+      libRs: 'fn build() { tauri::generate_handler![commands::app::app_reload_confirmed]; }',
+      commandModules: {
+        app: `
+          #[tauri::command]
+          pub fn app_reload_confirmed(window: WebviewWindow) -> AppResult<()> { Ok(()) }
+        `,
+      },
+      commandsTs: `
+        export const DESKTOP_COMMANDS = {
+          app: { reloadConfirm: 'app_reload_confirmed' },
+        } as const
+      `,
+      desktopTs: `
+        const app = {
+          confirmReload: () => invokeDesktop<() => void>(
+            DESKTOP_COMMANDS.app.reloadConfirm,
+            { bogus: 1 },
+          ),
+        }
+      `,
+    })
+    const oldRedArrow = arrowGenericFixture.run('--write')
+    assert.notEqual(oldRedArrow.status, 0, 'arrow-function generic invoke with bogus payload must fail')
+    assert.match(oldRedArrow.stderr, /app_reload_confirmed.*no payload parameters/i)
+
+    await writeFile(
+      join(arrowGenericFixture.repo, 'src/platform/desktop.ts'),
+      'const app = { confirmReload: () => invokeDesktop<() => void>(DESKTOP_COMMANDS.app.reloadConfirm) }\n',
+    )
+    const newGreenArrow = arrowGenericFixture.run('--write')
+    assert.equal(newGreenArrow.status, 0, `valid arrow-function generic invoke must pass: ${newGreenArrow.stderr}`)
+
+    // 4. Old-red / new-green: #[tauri::command(rename_all = "snake_case")] honors declared key casing.
+    const snakeCaseSig = extractRustCommandParams(
+      `
+      #[tauri::command(rename_all = "snake_case")]
+      pub async fn providers_list_snake(
+        force_refresh: Option<bool>,
+        state: State<'_, AppState>,
+      ) -> AppResult<()> { Ok(()) }
+      `,
+      'providers_list_snake',
+    )
+    assert.ok(snakeCaseSig)
+    assert.deepEqual(snakeCaseSig.expectedKeys, ['force_refresh'])
+    assert.deepEqual(snakeCaseSig.requiredKeys, [])
+
+    const renameAllFixture = await createContractFixture(temp, 'rename-all', {
+      libRs: 'fn build() { tauri::generate_handler![commands::providers::providers_list_snake]; }',
+      commandModules: {
+        providers: `
+          #[tauri::command(rename_all = "snake_case")]
+          pub async fn providers_list_snake(
+            force_refresh: Option<bool>,
+            state: State<'_, AppState>,
+          ) -> AppResult<()> { Ok(()) }
+        `,
+      },
+      commandsTs: `
+        export const DESKTOP_COMMANDS = {
+          providers: { listSnake: 'providers_list_snake' },
+        } as const
+      `,
+      desktopTs: `
+        invokeDesktop(DESKTOP_COMMANDS.providers.listSnake, { forceRefresh: true })
+      `,
+    })
+    const oldRedRename = renameAllFixture.run('--write')
+    assert.notEqual(oldRedRename.status, 0, 'camelCase key for snake_case rename_all command must fail')
+    assert.match(oldRedRename.stderr, /providers_list_snake.*unexpected payload key.*forceRefresh/i)
+
+    await writeFile(
+      join(renameAllFixture.repo, 'src/platform/desktop.ts'),
+      'invokeDesktop(DESKTOP_COMMANDS.providers.listSnake, { force_refresh: true })\n',
+    )
+    const newGreenRename = renameAllFixture.run('--write')
+    assert.equal(newGreenRename.status, 0, `snake_case key for rename_all="snake_case" must pass: ${newGreenRename.stderr}`)
   } finally {
     await rm(temp, { recursive: true, force: true })
   }
+}
+
+async function testRustTypesContractHardening(): Promise<void> {
+  const rustTypesModuleUrl = pathToFileURL(join(root, 'scripts/generate-rust-types.mjs')).href
+  const rustTypesMod = await import(rustTypesModuleUrl) as {
+    EXPECTED_DTOS?: Set<string>
+    parseRegistryCodes?: (source?: string) => string[]
+    validateProducedDtos?: (produced: Iterable<string>, expected?: Set<string>) => void
+  }
+  const { parseRegistryCodes, validateProducedDtos, EXPECTED_DTOS } = rustTypesMod
+  assert.equal(typeof parseRegistryCodes, 'function', 'generate-rust-types.mjs must export parseRegistryCodes')
+  assert.equal(typeof validateProducedDtos, 'function', 'generate-rust-types.mjs must export validateProducedDtos')
+  assert.ok(EXPECTED_DTOS instanceof Set, 'generate-rust-types.mjs must export EXPECTED_DTOS')
+
+  // Commented-out pub const lines and commented-out ALL members must be ignored.
+  const codes = parseRegistryCodes!(`
+    pub mod codes {
+      // pub const COMMENTED_OUT: &str = "commented-out";
+      /* pub const BLOCK_COMMENTED: &str = "block-commented"; */
+      pub const ACTIVE_CODE: &str = "active-code";
+      pub const SECOND_CODE: &str = "second-code";
+
+      pub const ALL: &[&str] = &[
+        // COMMENTED_OUT,
+        /* BLOCK_COMMENTED, */
+        SECOND_CODE,
+        ACTIVE_CODE,
+      ];
+    }
+  `)
+  assert.deepEqual(codes, ['active-code', 'second-code'])
+
+  // Referencing a commented-out pub const in ALL must throw rather than silently matching.
+  assert.throws(
+    () => parseRegistryCodes!(`
+      pub mod codes {
+        // pub const GHOST_CODE: &str = "ghost-code";
+        pub const ALL: &[&str] = &[GHOST_CODE];
+      }
+    `),
+    /GHOST_CODE/,
+  )
+
+  // Unlisted extra DTOs must throw an error instead of only logging a warning.
+  const expected = new Set(['AlphaDto', 'BetaDto'])
+  assert.doesNotThrow(() => validateProducedDtos!(['AlphaDto', 'BetaDto'], expected))
+  assert.throws(
+    () => validateProducedDtos!(['AlphaDto', 'BetaDto', 'UnlistedDto'], expected),
+    /unexpected DTO.*UnlistedDto/i,
+  )
 }
 
 async function testSourceAndGeneratedDtoContracts(): Promise<void> {
@@ -328,6 +543,7 @@ async function testRuntimeIpcPayloads(): Promise<void> {
 
 async function main(): Promise<void> {
   await testWrapperKeyValidation()
+  await testRustTypesContractHardening()
   await testSourceAndGeneratedDtoContracts()
   await testRuntimeIpcPayloads()
   console.log('Command contract drift tests passed')

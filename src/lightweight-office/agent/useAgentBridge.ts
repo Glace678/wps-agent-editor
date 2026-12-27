@@ -224,7 +224,7 @@ export function useAgentBridge() {
     })
     const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => {
       if (!event.runId) return
-      void desktopApi.agents.sendDocumentEvent(event).catch((error: unknown) => {
+      void desktopApi.agents.sendDocumentEvent({ ...event, runId: event.runId }).catch((error: unknown) => {
         console.warn('[AgentBridge] Failed to forward document event:', error)
       })
     })

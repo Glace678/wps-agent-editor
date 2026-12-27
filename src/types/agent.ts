@@ -17,9 +17,10 @@ export interface AgentConfig {
   /** Explicit model used by this Agent. Saved Agent requests never infer a default. */
   model: string
   /** Provider/model-specific reasoning selection. */
-  reasoning?: AgentReasoningSelection
+  reasoning?: AgentReasoningSelection | null
   color: string
   enabled: boolean
+  description?: string | null
 }
 
 export type AgentAttachmentSource = 'browse' | 'recent' | 'tab' | 'picker'
