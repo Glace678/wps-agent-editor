@@ -119,11 +119,11 @@ pub fn run() {
             // window label via `WindowGuard`.
             tauri::WindowEvent::Resized(size) => {
                 let occluded = size.width == 0 || size.height == 0;
-                emit_window_occluded_if_changed(window, occluded);
+                emit_window_occluded_if_generation(window, None, occluded);
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
-                    emit_window_occluded_if_changed(window, false);
+                    emit_window_occluded_if_generation(window, None, false);
                 } else {
                     // Querying `is_visible`/`is_minimized` dispatches onto the
                     // event loop, so probe asynchronously off the callback to
@@ -305,23 +305,6 @@ pub fn run() {
                 }
             }
         });
-}
-
-fn emit_window_occluded_if_changed(window: &tauri::Window, occluded: bool) {
-    let should_emit = match window.app_handle().try_state::<AppState>() {
-        Some(state) => state
-            .window_guard
-            .lock()
-            .set_window_occluded(window.label(), occluded),
-        None => true,
-    };
-    if should_emit {
-        let _ = window.emit_to(
-            window.label(),
-            commands::app::WINDOW_OCCLUDED_EVENT,
-            commands::app::WindowOccludedPayload { occluded },
-        );
-    }
 }
 
 fn emit_window_occluded_if_generation(
