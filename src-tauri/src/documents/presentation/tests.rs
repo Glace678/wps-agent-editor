@@ -976,3 +976,153 @@ fn rewrite_shape_text_splits_paragraphs_and_drops_trailing_empty_bullets() {
     let parsed_expanded = parse_shapes(&expanded).unwrap();
     assert_eq!(parsed_expanded[0].text, "Line A\nLine B\nLine C");
 }
+
+fn sp_tree_direct_children(xml: &[u8]) -> Vec<String> {
+    let mut reader = Reader::from_reader(xml);
+    let mut sp_tree_depth = 0_usize;
+    let mut children = Vec::new();
+    loop {
+        match reader.read_event().expect("valid XML") {
+            Event::Start(event) => {
+                let name = String::from_utf8_lossy(local_name(event.name().as_ref())).into_owned();
+                if sp_tree_depth == 0 && name == "spTree" {
+                    sp_tree_depth = 1;
+                } else if sp_tree_depth == 1 {
+                    children.push(name);
+                    sp_tree_depth = 2;
+                } else if sp_tree_depth > 1 {
+                    sp_tree_depth += 1;
+                }
+            }
+            Event::Empty(event) => {
+                if sp_tree_depth == 1 {
+                    let name =
+                        String::from_utf8_lossy(local_name(event.name().as_ref())).into_owned();
+                    children.push(name);
+                }
+            }
+            Event::End(_) => {
+                sp_tree_depth = sp_tree_depth.saturating_sub(1);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    children
+}
+
+#[test]
+fn append_text_shape_inserts_before_sp_tree_ext_lst() {
+    let xml = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old Title</a:t></a:r></a:p></p:txBody></p:sp><p:extLst><p:ext uri="{{11111111-1111-1111-1111-111111111111}}"/></p:extLst></p:spTree></p:cSld></p:sld>"#
+    );
+
+    let updated = update_slide_text(xml.as_bytes(), "New Title", "Appended Body").unwrap();
+    assert_eq!(
+        sp_tree_direct_children(&updated),
+        vec!["nvGrpSpPr", "grpSpPr", "sp", "sp", "extLst"]
+    );
+    let saved = String::from_utf8(updated.clone()).unwrap();
+    let body_pos = saved.find("Appended Body").unwrap();
+    let ext_pos = saved.find("<p:extLst>").unwrap();
+    assert!(body_pos < ext_pos);
+
+    let shapes = parse_shapes(&updated).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0].text, "New Title");
+    assert_eq!(shapes[1].text, "Appended Body");
+}
+
+#[test]
+fn append_text_shape_inserts_before_self_closing_sp_tree_ext_lst() {
+    let xml = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:extLst/></p:spTree></p:cSld></p:sld>"#
+    );
+
+    let updated = update_slide_text(xml.as_bytes(), "New Title", "New Body").unwrap();
+    assert_eq!(
+        sp_tree_direct_children(&updated),
+        vec!["nvGrpSpPr", "grpSpPr", "sp", "sp", "extLst"]
+    );
+    let saved = String::from_utf8(updated.clone()).unwrap();
+    let title_pos = saved.find("New Title").unwrap();
+    let body_pos = saved.find("New Body").unwrap();
+    let ext_pos = saved.find("<p:extLst/>").unwrap();
+    assert!(title_pos < body_pos);
+    assert!(body_pos < ext_pos);
+
+    let shapes = parse_shapes(&updated).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0].text, "New Title");
+    assert_eq!(shapes[1].text, "New Body");
+}
+
+#[test]
+fn append_text_shape_ignores_nested_shape_ext_lst() {
+    let xml_with_tree_ext = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/><p:extLst><p:ext uri="{{nested-nvpr}}"/></p:extLst></p:nvPr></p:nvSpPr><p:spPr><p:extLst/></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old Title</a:t></a:r></a:p></p:txBody><p:extLst><p:ext uri="{{nested-sp}}"/></p:extLst></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="3" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:extLst><p:ext uri="{{nested-grp}}"/></p:extLst></p:grpSp><p:extLst><p:ext uri="{{tree-ext}}"/></p:extLst></p:spTree></p:cSld></p:sld>"#
+    );
+
+    let updated =
+        update_slide_text(xml_with_tree_ext.as_bytes(), "Updated Title", "New Body").unwrap();
+    assert_eq!(
+        sp_tree_direct_children(&updated),
+        vec!["nvGrpSpPr", "grpSpPr", "sp", "grpSp", "sp", "extLst"]
+    );
+    let saved = String::from_utf8(updated.clone()).unwrap();
+    let grp_end_pos = saved.find("</p:grpSp>").unwrap();
+    let body_pos = saved.find("New Body").unwrap();
+    let tree_ext_pos = saved
+        .find(r#"<p:extLst><p:ext uri="{tree-ext}"/>"#)
+        .unwrap();
+    assert!(grp_end_pos < body_pos);
+    assert!(body_pos < tree_ext_pos);
+
+    let shapes = parse_shapes(&updated).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0].text, "Updated Title");
+    assert_eq!(shapes[1].text, "New Body");
+
+    // Also verify when nested shapes have extLst but spTree itself has no extLst.
+    let xml_without_tree_ext = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old Title</a:t></a:r></a:p></p:txBody><p:extLst><p:ext uri="{{nested-sp}}"/></p:extLst></p:sp></p:spTree></p:cSld></p:sld>"#
+    );
+    let updated_no_ext =
+        update_slide_text(xml_without_tree_ext.as_bytes(), "Updated Title", "New Body").unwrap();
+    assert_eq!(
+        sp_tree_direct_children(&updated_no_ext),
+        vec!["nvGrpSpPr", "grpSpPr", "sp", "sp"]
+    );
+    let saved_no_ext = String::from_utf8(updated_no_ext.clone()).unwrap();
+    let nested_ext_end = saved_no_ext
+        .find(r#"<p:ext uri="{nested-sp}"/></p:extLst></p:sp>"#)
+        .unwrap();
+    let new_body_pos = saved_no_ext.find("New Body").unwrap();
+    assert!(nested_ext_end < new_body_pos);
+}
+
+#[test]
+fn append_text_shape_appends_before_sp_tree_end_without_ext_lst() {
+    let xml = format!(
+        r#"<p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Title</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:extLst><p:ext uri="{{slide-level-ext}}"/></p:extLst></p:sld>"#
+    );
+
+    let updated = update_slide_text(xml.as_bytes(), "Title", "Body").unwrap();
+    assert_eq!(
+        sp_tree_direct_children(&updated),
+        vec!["nvGrpSpPr", "grpSpPr", "sp", "sp"]
+    );
+    let saved = String::from_utf8(updated.clone()).unwrap();
+    let body_pos = saved.find("Body").unwrap();
+    let tree_end_pos = saved.find("</p:spTree>").unwrap();
+    let slide_ext_pos = saved
+        .find(r#"<p:extLst><p:ext uri="{slide-level-ext}"/>"#)
+        .unwrap();
+    assert!(body_pos < tree_end_pos);
+    assert!(tree_end_pos < slide_ext_pos);
+
+    let shapes = parse_shapes(&updated).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0].text, "Title");
+    assert_eq!(shapes[1].text, "Body");
+}

@@ -1004,19 +1004,54 @@ fn append_text_shape(
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + text.len() + 512));
+    let height = if placeholder_type == "title" {
+        800_000
+    } else {
+        4_000_000
+    };
     let mut inserted = false;
+    let mut sp_tree_depth = 0_usize;
     let mut guard = XmlLoopGuard::new();
     loop {
         let event = reader.read_event().map_err(xml_error)?;
         guard.observe(&event)?;
         match event {
-            Event::Empty(event) if local_name(event.name().as_ref()) == b"spTree" => {
+            Event::Start(event)
+                if sp_tree_depth == 0 && local_name(event.name().as_ref()) == b"spTree" =>
+            {
+                sp_tree_depth = 1;
+                writer.write_event(Event::Start(event)).map_err(xml_error)?;
+            }
+            Event::Start(event)
+                if sp_tree_depth == 1
+                    && !inserted
+                    && local_name(event.name().as_ref()) == b"extLst" =>
+            {
+                write_generated_text_shape_with_prefixes(
+                    &mut writer,
+                    id,
+                    placeholder_type,
+                    text,
+                    y,
+                    height,
+                    &namespaces,
+                )?;
+                inserted = true;
+                sp_tree_depth += 1;
+                writer.write_event(Event::Start(event)).map_err(xml_error)?;
+            }
+            Event::Start(event) => {
+                if sp_tree_depth > 0 {
+                    sp_tree_depth += 1;
+                }
+                writer.write_event(Event::Start(event)).map_err(xml_error)?;
+            }
+            Event::Empty(event)
+                if sp_tree_depth == 0
+                    && !inserted
+                    && local_name(event.name().as_ref()) == b"spTree" =>
+            {
                 let tag_name = String::from_utf8_lossy(event.name().as_ref()).into_owned();
-                let height = if placeholder_type == "title" {
-                    800_000
-                } else {
-                    4_000_000
-                };
                 writer.write_event(Event::Start(event)).map_err(xml_error)?;
                 write_minimal_group_shape_properties(&mut writer, id, &namespaces.presentation)?;
                 write_generated_text_shape_with_prefixes(
@@ -1033,12 +1068,11 @@ fn append_text_shape(
                     .map_err(xml_error)?;
                 inserted = true;
             }
-            Event::End(event) if local_name(event.name().as_ref()) == b"spTree" => {
-                let height = if placeholder_type == "title" {
-                    800_000
-                } else {
-                    4_000_000
-                };
+            Event::Empty(event)
+                if sp_tree_depth == 1
+                    && !inserted
+                    && local_name(event.name().as_ref()) == b"extLst" =>
+            {
                 write_generated_text_shape_with_prefixes(
                     &mut writer,
                     id,
@@ -1048,8 +1082,30 @@ fn append_text_shape(
                     height,
                     &namespaces,
                 )?;
-                writer.write_event(Event::End(event)).map_err(xml_error)?;
                 inserted = true;
+                writer.write_event(Event::Empty(event)).map_err(xml_error)?;
+            }
+            Event::End(event)
+                if sp_tree_depth == 1 && local_name(event.name().as_ref()) == b"spTree" =>
+            {
+                if !inserted {
+                    write_generated_text_shape_with_prefixes(
+                        &mut writer,
+                        id,
+                        placeholder_type,
+                        text,
+                        y,
+                        height,
+                        &namespaces,
+                    )?;
+                    inserted = true;
+                }
+                sp_tree_depth = 0;
+                writer.write_event(Event::End(event)).map_err(xml_error)?;
+            }
+            Event::End(event) => {
+                sp_tree_depth = sp_tree_depth.saturating_sub(1);
+                writer.write_event(Event::End(event)).map_err(xml_error)?;
             }
             Event::Eof => break,
             event => writer.write_event(event).map_err(xml_error)?,
