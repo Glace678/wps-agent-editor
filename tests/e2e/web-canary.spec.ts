@@ -585,6 +585,14 @@ test('restores persisted folders and all document tabs through granted session p
   await expect(tabBar).toContainText('notes.txt')
   await expect(page.getByTestId('text-editor-input')).toHaveValue('typed desktop bridge\n')
   await expect(page.getByRole('button', { name: '/mock/workspace', exact: true })).toBeVisible()
+  // Initial hydration must not immediately write back to disk before any user mutation.
+  const commandsAfterHydration = await page.evaluate(() => (
+    (window as unknown as { __WAE_TEST_COMMANDS__: string[] }).__WAE_TEST_COMMANDS__.slice()
+  ))
+  expect(commandsAfterHydration).not.toContain('files_session_save')
+
+  // Switching tabs after hydration mutates the session and triggers persistence.
+  await tabBar.getByText('first.txt').click()
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_TEST_COMMANDS__: string[] }).__WAE_TEST_COMMANDS__
       .includes('files_session_save')
