@@ -86,7 +86,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const triggerPointerDownRef = useRef<{ top: AppMenuTop; wasOpen: boolean } | null>(null)
   const closeTimerRef = useRef<number | null>(null)
   const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
-  const restoreFocusOnCloseRef = useRef(false)
+  const restoreFocusTargetRef = useRef<AppMenuTop | null>(null)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
@@ -96,6 +96,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const setMenu = (top: AppMenuTop | null) => {
     clearCloseTimer()
     if (top === null) hoverOpenedMenuRef.current = null
+    else restoreFocusTargetRef.current = null
     openMenuRef.current = top
     setOpenMenu(top)
   }
@@ -171,7 +172,7 @@ export function AppMenuBar({ className }: { className?: string }) {
     const nextIndex = (currentIndex + directionalDelta + menus.length) % menus.length
     const nextTop = menus[nextIndex].top
     if (openAdjacent) {
-      restoreFocusOnCloseRef.current = false
+      restoreFocusTargetRef.current = null
       setMenu(nextTop)
     } else {
       triggerRefs.current[nextTop]?.focus()
@@ -250,14 +251,16 @@ export function AppMenuBar({ className }: { className?: string }) {
               data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
-                if (restoreFocusOnCloseRef.current) {
-                  restoreFocusOnCloseRef.current = false
+                if (restoreFocusTargetRef.current === menu.top) {
+                  restoreFocusTargetRef.current = null
+                  event.preventDefault()
+                  triggerRefs.current[menu.top]?.focus()
                   return
                 }
                 event.preventDefault()
               }}
               onEscapeKeyDown={() => {
-                restoreFocusOnCloseRef.current = true
+                restoreFocusTargetRef.current = menu.top
                 setMenu(null)
               }}
             >
