@@ -6,7 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
-import { isImeComposing } from '@/lib/ime'
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 
 export interface PopoverRect {
   left: number
@@ -55,6 +55,8 @@ interface UsePopoverOptions {
 interface PopoverKeyboardResult {
   /** Place on a focusable container that wraps the `[role="option"]` elements. */
   onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void
+  /** Place on a search input inside the popover to focus option 0 on ArrowDown (IME-guarded). */
+  onSearchKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void
   /** Move keyboard focus to the option at the given index, wrapping around. */
   focusOption: (index: number) => void
 }
@@ -273,6 +275,7 @@ export function usePopover({
 
   useEffect(() => {
     if (!open) return
+    ensureImeCompositionTracking(document)
     const isInside = (target: EventTarget | null) => target instanceof Node
       && (popoverRef.current?.contains(target) || triggerRef.current?.contains(target))
 
@@ -331,7 +334,15 @@ export function usePopover({
     }
   }, [focusOption])
 
-  const keyboard: PopoverKeyboardResult = { onKeyDown, focusOption }
+  const onSearchKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      focusOption(0)
+    }
+  }, [focusOption])
+
+  const keyboard: PopoverKeyboardResult = { onKeyDown, onSearchKeyDown, focusOption }
 
   return {
     open,

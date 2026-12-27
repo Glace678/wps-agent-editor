@@ -85,12 +85,7 @@ export function AgentProviderPicker({
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                keyboard.focusOption(0)
-              }
-            }}
+            onKeyDown={keyboard.onSearchKeyDown}
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             placeholder={t('providerSettings.search')}
             aria-label={t('providerSettings.search')}

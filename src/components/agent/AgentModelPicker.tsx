@@ -19,6 +19,7 @@ import {
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { modelDisplayName, stripCustomPrefix } from '@/lib/agent-model'
+import { isImeComposing } from '@/lib/ime'
 import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -214,6 +215,7 @@ export function AgentModelPicker({
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         setOpen(false)
@@ -398,6 +400,7 @@ export function AgentModelPicker({
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return
                   if (event.key === 'ArrowDown') {
                     event.preventDefault()
                     focusOption(0)

@@ -180,12 +180,7 @@ export function CollaborationConfigDialog({
             type="search"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                keyboard.focusOption(0)
-              }
-            }}
+            onKeyDown={keyboard.onSearchKeyDown}
             className="min-w-0 flex-1 bg-transparent text-xs text-popover-foreground outline-none placeholder:text-muted-foreground"
             placeholder={AGENT_SEARCH_PLACEHOLDER[lang]}
             aria-label={t('agentUi.rootAgent')}
