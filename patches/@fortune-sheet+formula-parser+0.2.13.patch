@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/error.js b/node_modules/@fortune-sheet/formula-parser/es/error.js
-index aecd95e..43b7ea6 100644
+index aecd95e..11d01f0 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/error.js
 @@ -1,3 +1,4 @@
@@ -64,6 +64,7 @@ index aecd95e..43b7ea6 100644
 +
 +  return null;
 +}
+\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
 index 8618270..e28c273 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
@@ -410,7 +411,7 @@ index 6e2a78c..af75d25 100644
  
    return result;
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
-index 9f98237..bfa1210 100644
+index 9f98237..3afa6ce 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
 @@ -74,13 +74,13 @@
@@ -474,6 +475,18 @@ index 9f98237..bfa1210 100644
          }
  
          break;
+@@ -1401,6 +1413,11 @@ var lexer = function () {
+             continue;
+           }
+ 
++          if (rules[i] === 8 && /^(?:TRUE|FALSE)$/i.test(match[0])) {
++            match = false;
++            continue;
++          }
++
+           if (this.options.backtrack_lexer) {
+             token = this.test_match(tempMatch, rules[i]);
+ 
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/helper/cell.js b/node_modules/@fortune-sheet/formula-parser/es/helper/cell.js
 index cf6c632..53e1a97 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/helper/cell.js
@@ -518,7 +531,7 @@ index cf6c632..53e1a97 100644
      index: rowLabelToIndex(row),
      label: row,
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/parser.js b/node_modules/@fortune-sheet/formula-parser/es/parser.js
-index 132fba5..99ac650 100644
+index 132fba5..7c19d68 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/parser.js
 @@ -37,7 +37,7 @@ import evaluateByOperator from "./evaluate-by-operator/evaluate-by-operator";
@@ -538,7 +551,23 @@ index 132fba5..99ac650 100644
        throwError: function throwError(errorName) {
          return _this._throwError(errorName);
        },
-@@ -338,7 +339,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -165,6 +166,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_callVariable",
+     value: function _callVariable(name) {
+       var value = this.getVariable(name);
++
++      if (value === void 0 && typeof name === "string") {
++        var upperName = name.toUpperCase();
++
++        if (upperName === "TRUE" || upperName === "FALSE") {
++          value = this.getVariable(upperName);
++        }
++      }
++
+       this.emit("callVariable", name, function (newValue) {
+         if (newValue !== void 0) {
+           value = newValue;
+@@ -338,7 +348,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_throwError",
      value: function _throwError(errorName) {
        if (isErrorValid(errorName)) {
@@ -559,7 +588,7 @@ index e3f8d76..8c928aa 100644
  export default SUPPORTED_FORMULAS;
 \ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/error.js b/node_modules/@fortune-sheet/formula-parser/lib/error.js
-index 5e72dae..54566f7 100644
+index 5e72dae..2603405 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/error.js
 @@ -6,6 +6,11 @@ Object.defineProperty(exports, "__esModule", {
@@ -631,6 +660,7 @@ index 5e72dae..54566f7 100644
 +
 +  return null;
 +}
+\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
 index eb63c5b..7157121 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
@@ -1003,7 +1033,7 @@ index 51fae85..32f28e7 100644
  
    return result;
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
-index 3b3c220..a9499b9 100644
+index 3b3c220..9d15a14 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
 @@ -81,13 +81,13 @@ exports.Parser = Parser;
@@ -1067,6 +1097,18 @@ index 3b3c220..a9499b9 100644
          }
  
          break;
+@@ -1408,6 +1420,11 @@ var lexer = function () {
+             continue;
+           }
+ 
++          if (rules[i] === 8 && /^(?:TRUE|FALSE)$/i.test(match[0])) {
++            match = false;
++            continue;
++          }
++
+           if (this.options.backtrack_lexer) {
+             token = this.test_match(tempMatch, rules[i]);
+ 
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/helper/cell.js b/node_modules/@fortune-sheet/formula-parser/lib/helper/cell.js
 index a36ebdc..33c17ca 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/helper/cell.js
@@ -1111,7 +1153,7 @@ index a36ebdc..33c17ca 100644
      index: rowLabelToIndex(row),
      label: row,
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/parser.js b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
-index a028739..6466253 100644
+index a028739..da6b639 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
 @@ -78,6 +78,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
@@ -1122,7 +1164,23 @@ index a028739..6466253 100644
        throwError: function throwError(errorName) {
          return _this._throwError(errorName);
        },
-@@ -357,7 +358,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -184,6 +185,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_callVariable",
+     value: function _callVariable(name) {
+       var value = this.getVariable(name);
++
++      if (value === void 0 && typeof name === "string") {
++        var upperName = name.toUpperCase();
++
++        if (upperName === "TRUE" || upperName === "FALSE") {
++          value = this.getVariable(upperName);
++        }
++      }
++
+       this.emit("callVariable", name, function (newValue) {
+         if (newValue !== void 0) {
+           value = newValue;
+@@ -357,7 +367,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_throwError",
      value: function _throwError(errorName) {
        if ((0, _error.isValidStrict)(errorName)) {

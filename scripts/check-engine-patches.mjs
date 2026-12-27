@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@formulajs+formulajs+2.9.3.patch',
   'patches/@fortune-sheet+core+1.0.4.patch',
   'patches/@fortune-sheet+formula-parser+0.2.13.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
@@ -54,6 +55,10 @@ check(
 check(
   installedVersion(path.join('@fortune-sheet', 'formula-parser')) === '0.2.13',
   '@fortune-sheet/formula-parser version drifted from 0.2.13; regenerate its patch with patch-package',
+)
+check(
+  installedVersion(path.join('@formulajs', 'formulajs')) === '2.9.3',
+  '@formulajs/formulajs version drifted from 2.9.3; regenerate its patch with patch-package',
 )
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
@@ -292,8 +297,15 @@ for (const dir of ['es', 'lib']) {
   const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
   check(
     gpSrc.includes('yy.toFormulaError')
-      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && gpSrc.includes('rules[i] === 8 && /^(?:TRUE|FALSE)$/i.test(match[0])'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
+  )
+  const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
+  const parserSrc = existsSync(parserFile) ? readText(parserFile) : ''
+  check(
+    parserSrc.includes('upperName === "TRUE" || upperName === "FALSE"'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
   const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
@@ -302,6 +314,49 @@ for (const dir of ['es', 'lib']) {
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
 }
+
+const formulajsLib = path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib')
+const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.js'))
+  ? readText(path.join(formulajsLib, 'utils', 'common.js'))
+  : ''
+check(
+  formulajsCommonSrc.includes('exports.roundHalfAwayFromZero = function(')
+    && formulajsCommonSrc.includes('exports.excelWildcardToRegExp = function(')
+    && formulajsCommonSrc.includes('exports.compileExcelCriteria = function('),
+  '@formulajs/formulajs patch markers missing from lib/utils/common.js',
+)
+const formulajsTextSrc = existsSync(path.join(formulajsLib, 'text.js'))
+  ? readText(path.join(formulajsLib, 'text.js'))
+  : ''
+check(
+  formulajsTextSrc.includes('function formatExcelDateSection(')
+    && formulajsTextSrc.includes('function formatExcelNumberSection(')
+    && !formulajsTextSrc.includes("throw new Error('TEXT is not implemented')"),
+  '@formulajs/formulajs patch markers missing from lib/text.js',
+)
+const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
+  ? readText(path.join(formulajsLib, 'math-trig.js'))
+  : ''
+check(
+  formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  '@formulajs/formulajs patch markers missing from lib/math-trig.js',
+)
+const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
+  ? readText(path.join(formulajsLib, 'lookup-reference.js'))
+  : ''
+check(
+  formulajsLookupSrc.includes('utils.excelWildcardToRegExp(lookupValue)')
+    && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)'),
+  '@formulajs/formulajs patch markers missing from lib/lookup-reference.js',
+)
+const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
+  ? readText(path.join(formulajsLib, 'statistical.js'))
+  : ''
+check(
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  '@formulajs/formulajs patch markers missing from lib/statistical.js',
+)
 
 if (failures.length > 0) {
   console.error('Engine patch verification failed:')
