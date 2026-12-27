@@ -38,6 +38,19 @@ import {
   resolveAgentError,
   settleSingleAgentTurn,
 } from '@/lib/agent-turn-settlement'
+import {
+  type ActiveAgentRunMeta,
+  clearLastConversationId,
+  clearLastConversationIdIfMatches,
+  flushActiveAgentRun,
+  readLastActiveAgentId,
+  registerAgentLifecycleFlusher,
+  restoreLastAgentConversation,
+  setLastConversationId,
+  STREAM_FLUSH_FALLBACK_MS,
+  writeLastActiveAgentId,
+} from '@/lib/agent-session-lifecycle'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
 
@@ -94,12 +107,19 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     content: string
   }>>(new Map())
   const streamFlushRafRef = useRef<number | null>(null)
+  const streamFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pendingCollaborationEventsRef = useRef<AgentCollaborationEvent[]>([])
   const collaborationFlushRafRef = useRef<number | null>(null)
   const conversationsLoadedRef = useRef(false)
+  const [agentsLoaded, setAgentsLoaded] = useState(false)
+  const [conversationsLoaded, setConversationsLoaded] = useState(false)
   const loadRequestSeqRef = useRef(0)
   const isDeletingConversationRef = useRef(false)
   const pendingCancelRef = useRef<{ runId: string; promise: Promise<void> } | null>(null)
+  const activeRunMetaRef = useRef<ActiveAgentRunMeta | null>(null)
+  const inFlightPersistRef = useRef<Promise<unknown> | null>(null)
+  const userInteractedAgentsRef = useRef<Set<string>>(new Set())
+  const restoredAgentsRef = useRef<Set<string>>(new Set())
   const stopLatchRef = useRef(createStopIntentLatch())
 
   const flushPendingStreamDeltas = useCallback(() => {
@@ -107,6 +127,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       cancelAnimationFrame(streamFlushRafRef.current)
     }
     streamFlushRafRef.current = null
+    if (streamFlushTimerRef.current !== null) {
+      clearTimeout(streamFlushTimerRef.current)
+      streamFlushTimerRef.current = null
+    }
     if (pendingStreamDeltasRef.current.size === 0) return
     const batch = [...pendingStreamDeltasRef.current.values()]
     pendingStreamDeltasRef.current.clear()
@@ -129,6 +153,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       cancelAnimationFrame(streamFlushRafRef.current)
       streamFlushRafRef.current = null
     }
+    if (streamFlushTimerRef.current !== null) {
+      clearTimeout(streamFlushTimerRef.current)
+      streamFlushTimerRef.current = null
+    }
     pendingStreamDeltasRef.current.clear()
     flushPendingCollaborationEvents()
     const currentRunId = useAgentStore.getState().activeRunId
@@ -141,6 +169,25 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       }
     }
   }, [flushPendingCollaborationEvents])
+
+  useEffect(() => {
+    const flushOnVisibilityOrOcclusion = () => {
+      flushPendingStreamDeltas()
+      flushPendingCollaborationEvents()
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', flushOnVisibilityOrOcclusion)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      flushOnVisibilityOrOcclusion()
+    })
+    return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', flushOnVisibilityOrOcclusion)
+      }
+      unsubscribeOccluded()
+    }
+  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
 
   const ensureProvidersLoaded = useCallback((force = false) => {
     if (!isTauriAvailable()) return
@@ -155,6 +202,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     conversationsLoadedRef.current = true
     const summaries = await desktopApi.agents.conversations.list()
     setConversationSummaries(summaries)
+    setConversationsLoaded(true)
     return summaries
   }, [setConversationSummaries])
 
@@ -192,32 +240,100 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     conversationId: string,
     history: ChatMessage[],
   ) => {
-    const messagesToSave = await resolveMessagesForConversationSave(
-      conversationId,
-      persistedMessages(history),
-      {
-        isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
-        getConversation: (id) => desktopApi.agents.conversations.get(id),
-      },
-    )
-    const record = await desktopApi.agents.conversations.save({
-      id: conversationId,
-      messages: messagesToSave,
-    })
-    upsertConversationSummary(record.summary)
-    return record
+    const task = (async () => {
+      const messagesToSave = await resolveMessagesForConversationSave(
+        conversationId,
+        persistedMessages(history),
+        {
+          isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
+          getConversation: (id) => desktopApi.agents.conversations.get(id),
+        },
+      )
+      const record = await desktopApi.agents.conversations.save({
+        id: conversationId,
+        messages: messagesToSave,
+      })
+      upsertConversationSummary(record.summary)
+      return record
+    })()
+    inFlightPersistRef.current = task
+    try {
+      return await task
+    } finally {
+      if (inFlightPersistRef.current === task) {
+        inFlightPersistRef.current = null
+      }
+    }
   }, [upsertConversationSummary])
+
+  useEffect(() => registerAgentLifecycleFlusher(async () => {
+    await flushActiveAgentRun({
+      getActiveRunId: () => useAgentStore.getState().activeRunId,
+      setActiveRunId,
+      latchStop: (runId) => stopLatchRef.current.latch(runId),
+      setIsStopping,
+      endRun: (runId) => documentBridge.endRun(runId),
+      cancelRun: async (runId) => {
+        if (pendingCancelRef.current?.runId === runId) {
+          await pendingCancelRef.current.promise
+          return
+        }
+        if (!isTauriAvailable()) return
+        const result = await desktopApi.agents.cancel(runId)
+        if (result?.alreadyFinished) {
+          stopLatchRef.current.markAlreadyFinished(runId)
+        }
+      },
+      flushPendingStreamDeltas,
+      flushPendingCollaborationEvents,
+      settleStreamingMessages,
+      getActiveRunMeta: () => activeRunMetaRef.current,
+      getAgentMessages: (agentId) => useAgentStore.getState().messages[agentId] || [],
+      persistConversation,
+      awaitInFlightPersist: async () => {
+        if (inFlightPersistRef.current) {
+          await inFlightPersistRef.current
+        }
+      },
+      onCancelError: (error) => {
+        console.warn('[AgentSidebar] Failed to cancel active run during lifecycle flush:', error)
+      },
+      onPersistError: (error) => {
+        console.warn('[AgentSidebar] Failed to persist conversation during lifecycle flush:', error)
+      },
+    })
+  }), [
+    flushPendingCollaborationEvents,
+    flushPendingStreamDeltas,
+    persistConversation,
+    setActiveRunId,
+    setIsStopping,
+    settleStreamingMessages,
+  ])
 
   useEffect(() => {
     if (!isTauriAvailable()) return
     let cancelled = false
     void desktopApi.agents.list().then((list) => {
-      if (!cancelled) setAgents(list.map((agent) => localizeAgentDefaults(agent, language)))
+      if (cancelled) return
+      const localized = list.map((agent) => localizeAgentDefaults(agent, language))
+      setAgents(localized)
+      if (!useAgentStore.getState().activeAgentId) {
+        const savedAgentId = readLastActiveAgentId()
+        if (savedAgentId) {
+          if (localized.some((agent) => agent.id === savedAgentId)) {
+            setActiveAgentId(savedAgentId)
+          } else {
+            writeLastActiveAgentId(null)
+          }
+        }
+      }
+      setAgentsLoaded(true)
     }).catch((error: unknown) => {
       if (!cancelled) console.error('[AgentSidebar] Failed to load agents:', error)
     })
     return () => { cancelled = true }
-  }, [language, setAgents])
+  }, [language, setActiveAgentId, setAgents])
 
   // Defer conversation list until after initial shell paint (or immediately when
   // the user opens Chat History). Codex disk import runs strictly on demand when
@@ -250,6 +366,40 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       if (listTimer !== null) window.clearTimeout(listTimer)
     }
   }, [refreshConversations])
+
+  // Restore the last active conversation after agents and summaries load on mount,
+  // unless the user already started a new chat or active run.
+  useEffect(() => {
+    if (!isTauriAvailable() || !agentsLoaded || !conversationsLoaded || !activeAgentId) return
+    if (restoredAgentsRef.current.has(activeAgentId)) return
+    restoredAgentsRef.current.add(activeAgentId)
+    let cancelled = false
+    const targetAgentId = activeAgentId
+    void restoreLastAgentConversation({
+      agentId: targetAgentId,
+      summaries: useAgentStore.getState().conversationSummaries,
+      hasUserInteracted: () => userInteractedAgentsRef.current.has(targetAgentId),
+      isRunning: () => {
+        const s = useAgentStore.getState()
+        return s.isRunning || s.activeRunId !== null
+      },
+      hasExistingMessages: () => (useAgentStore.getState().messages[targetAgentId]?.length ?? 0) > 0,
+      isStillActiveAgent: () => !cancelled && useAgentStore.getState().activeAgentId === targetAgentId,
+      beginLoadRequest: () => ++loadRequestSeqRef.current,
+      isCurrentLoadRequest: (seq) => loadRequestSeqRef.current === seq,
+      getConversation: (conversationId) => desktopApi.agents.conversations.get(conversationId),
+      applyConversation: (agentId, conversation) => {
+        loadConversation(agentId, conversation)
+        clearCollaborationEvents()
+      },
+      onError: (error) => {
+        console.warn('[AgentSidebar] Failed to restore last conversation:', error)
+      },
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [activeAgentId, agentsLoaded, clearCollaborationEvents, conversationsLoaded, loadConversation])
 
   // Defer the full 5,485-model provider catalog IPC off the cold-start critical
   // path; load lazily on idle or immediately when collaboration/dialogs need it.
@@ -319,8 +469,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         })
       }
       if (typeof requestAnimationFrame === 'function') {
-        if (streamFlushRafRef.current === null) {
+        if (!isWindowEffectivelyHidden() && streamFlushRafRef.current === null) {
           streamFlushRafRef.current = requestAnimationFrame(flushPendingStreamDeltas)
+        }
+        if (streamFlushTimerRef.current === null) {
+          streamFlushTimerRef.current = setTimeout(flushPendingStreamDeltas, STREAM_FLUSH_FALLBACK_MS)
         }
       } else {
         flushPendingStreamDeltas()
@@ -354,6 +507,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setTaskStatus(t('agentUi.processing'), 'running')
 
     const conversationId = ensureConversationId(activeAgentId)
+    userInteractedAgentsRef.current.add(activeAgentId)
+    setLastConversationId(activeAgentId, conversationId)
+    writeLastActiveAgentId(activeAgentId)
 
     try {
       // Overlap initial user-turn disk write with the model request to cut TTFT,
@@ -361,6 +517,12 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const initialPersist = persistConversation(conversationId, history).catch((persistError) => {
         console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
       })
+      activeRunMetaRef.current = {
+        runId,
+        agentId: activeAgentId,
+        conversationId,
+        initialPersist,
+      }
       await settleSingleAgentTurn({
         agentId: activeAgentId,
         conversationId,
@@ -423,6 +585,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
       settleStreamingMessages(runId, wasStopped ? 'cancelled' : 'error')
       stopLatchRef.current.clear(runId)
+      if (activeRunMetaRef.current?.runId === runId) {
+        activeRunMetaRef.current = null
+      }
       setIsRunning(false)
       setActiveRunId(null)
       setIsStopping(false)
@@ -433,6 +598,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     if (!activeAgentId || isRunning || useAgentStore.getState().isRunning) return
     const requestSeq = ++loadRequestSeqRef.current
     const targetAgentId = activeAgentId
+    userInteractedAgentsRef.current.add(targetAgentId)
     const conversation = await desktopApi.agents.conversations.get(conversationId)
     const state = useAgentStore.getState()
     if (
@@ -443,6 +609,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       return
     }
     loadConversation(targetAgentId, conversation)
+    setLastConversationId(targetAgentId, conversation.summary.id)
+    writeLastActiveAgentId(targetAgentId)
     clearCollaborationEvents()
     setTaskStatus(t('agentUi.conversationLoaded', { title: conversation.summary.title }), 'success')
   }, [activeAgentId, clearCollaborationEvents, isRunning, loadConversation, setTaskStatus, t])
@@ -450,6 +618,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleNewConversation = useCallback(() => {
     if (!activeAgentId || isRunning) return
     loadRequestSeqRef.current += 1
+    userInteractedAgentsRef.current.add(activeAgentId)
+    clearLastConversationId(activeAgentId)
     clearMessages(activeAgentId)
     clearCollaborationEvents()
     setTaskStatus('')
@@ -470,7 +640,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const targetAgentId = activeAgentId
       const targetConversationId = activeConversationId
       const deleteSeq = ++loadRequestSeqRef.current
+      userInteractedAgentsRef.current.add(targetAgentId)
       await desktopApi.agents.conversations.delete(targetConversationId)
+      clearLastConversationId(targetAgentId)
+      clearLastConversationIdIfMatches(targetConversationId)
       setConversationSummaries(
         useAgentStore.getState().conversationSummaries.filter((item) => item.id !== targetConversationId),
       )
@@ -661,13 +834,17 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleSaveAgent = useCallback(async (agent: AgentConfig) => {
     const updated = await desktopApi.agents.save(agent)
     setAgents(updated.map((item) => localizeAgentDefaults(item, language)))
-    if (!activeAgentId) setActiveAgentId(agent.id)
+    if (!activeAgentId) {
+      setActiveAgentId(agent.id)
+      writeLastActiveAgentId(agent.id)
+    }
     openAgentAssistant()
   }, [activeAgentId, language, setActiveAgentId, setAgents])
 
   const handleSelectAgent = useCallback((agentId: string) => {
     if (isRunning || useAgentStore.getState().isRunning) return
     setActiveAgentId(agentId)
+    writeLastActiveAgentId(agentId)
   }, [isRunning, setActiveAgentId])
 
   const handleSelectModel = useCallback(async (providerId: string, model: string) => {

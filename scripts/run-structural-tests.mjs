@@ -27,6 +27,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-reasoning-switch-and-cache-scope.ts',
   'test-agent-store-memory-bounds.ts',
   'test-agent-store-state.ts',
+  'test-agent-stream-flush-and-restore.ts',
   'test-agent-turn-settlement.ts',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',

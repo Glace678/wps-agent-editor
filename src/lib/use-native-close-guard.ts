@@ -4,6 +4,7 @@ import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useAgentStore } from '@/stores/agent.store'
 import { runCloseGuard } from './close-guard'
 import { flushFileSession } from './file-session-persistence'
+import { flushAgentLifecycle, hasAgentLifecycleFlusher } from './agent-session-lifecycle'
 
 // Native shell event names; must match the constants in
 // src-tauri/src/commands/app.rs (wps_10 A1).
@@ -13,6 +14,7 @@ const QUIT_CANCEL_EVENT = 'app:quit-cancel'
 const RELOAD_REQUEST_EVENT = 'app:reload-request'
 
 export const FILE_SESSION_FLUSH_TIMEOUT_MS = 1000
+export const AGENT_LIFECYCLE_FLUSH_TIMEOUT_MS = 1500
 
 type ReloadPayload = { force?: boolean } | null
 
@@ -34,6 +36,30 @@ export async function cancelActiveAgentRunBeforeReload(
     console.warn('[close-guard] Failed to cancel active agent run before reload', error)
   }
   return activeRunId
+}
+
+async function awaitAgentLifecycleFlush(timeoutMs = AGENT_LIFECYCLE_FLUSH_TIMEOUT_MS): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    await Promise.race([
+      (async () => {
+        if (hasAgentLifecycleFlusher()) {
+          await flushAgentLifecycle()
+        } else {
+          await cancelActiveAgentRunBeforeReload()
+        }
+      })(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      }),
+    ])
+  } catch (error) {
+    console.error('[close-guard] Failed to flush agent lifecycle before proceeding', error)
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
+  }
 }
 
 async function awaitFileSessionFlush(timeoutMs = FILE_SESSION_FLUSH_TIMEOUT_MS): Promise<void> {
@@ -60,8 +86,9 @@ export async function runNativeCloseFlow(options: {
   onProceed: () => void | Promise<void>
   onCancel?: () => void
   flushTimeoutMs?: number
+  agentFlushTimeoutMs?: number
 }): Promise<void> {
-  const { signal, isDisposed, onProceed, onCancel, flushTimeoutMs } = options
+  const { signal, isDisposed, onProceed, onCancel, flushTimeoutMs, agentFlushTimeoutMs } = options
   let allowed: boolean
   try {
     allowed = await runCloseGuard(signal)
@@ -71,7 +98,10 @@ export async function runNativeCloseFlow(options: {
   }
   if (isDisposed?.() || signal.aborted) return
   if (allowed) {
-    await awaitFileSessionFlush(flushTimeoutMs)
+    await Promise.all([
+      awaitAgentLifecycleFlush(agentFlushTimeoutMs ?? flushTimeoutMs ?? AGENT_LIFECYCLE_FLUSH_TIMEOUT_MS),
+      awaitFileSessionFlush(flushTimeoutMs),
+    ])
     if (isDisposed?.() || signal.aborted) return
     await onProceed()
   } else {
