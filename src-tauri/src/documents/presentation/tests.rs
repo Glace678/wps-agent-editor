@@ -748,6 +748,46 @@ fn legacy_metafile_replacement_changes_only_successful_items() {
 }
 
 #[test]
+fn legacy_metafile_replacement_rewrites_case_varied_and_root_level_relationship_parts() {
+    let mut entries = read_test_zip(&with_legacy_metafiles(make_pptx(
+        &[("Only", "Slide")],
+        b"media",
+    )));
+    let slide_rels = entries
+        .remove("ppt/slides/_rels/slide1.xml.rels")
+        .expect("slide1 relationships exist");
+    entries.insert("PPT/SLIDES/_RELS/SLIDE1.XML.RELS".to_owned(), slide_rels);
+    entries.insert(
+        "_RELS/Presentation.xml.RELS".to_owned(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId30\" Type=\"{R_NS}/image\" Target=\"ppt/media/image1.wmf\"/></Relationships>"
+        )
+        .into_bytes(),
+    );
+    let input = write_test_zip(entries);
+
+    let converted = BTreeMap::from([("ppt/media/image1.wmf".to_owned(), test_png(b"wmf-png"))]);
+    let (output, count) = replace_legacy_presentation_metafiles(&input, &converted).unwrap();
+    assert_eq!(count, 1);
+
+    let out_entries = read_test_zip(&output);
+    assert!(!out_entries.contains_key("ppt/media/image1.wmf"));
+    assert_eq!(
+        out_entries["ppt/media/image1_wae1.png"],
+        test_png(b"wmf-png")
+    );
+
+    let nested_rels =
+        String::from_utf8(out_entries["PPT/SLIDES/_RELS/SLIDE1.XML.RELS"].clone()).unwrap();
+    assert!(!nested_rels.contains("image1.wmf"));
+    assert!(nested_rels.contains("Target=\"../../ppt/media/image1_wae1.png\""));
+
+    let root_rels = String::from_utf8(out_entries["_RELS/Presentation.xml.RELS"].clone()).unwrap();
+    assert!(!root_rels.contains("image1.wmf"));
+    assert!(root_rels.contains("Target=\"ppt/media/image1_wae1.png\""));
+}
+
+#[test]
 fn rasterized_png_validation_checks_dimensions_checksums_and_end() {
     let valid = test_png(b"valid");
     validate_rasterized_png("ppt/media/valid.wmf", &valid).unwrap();
