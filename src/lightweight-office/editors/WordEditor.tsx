@@ -1253,44 +1253,6 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
   }, [applyZoomWithAnchor])
 
-  // Word 自管快捷键（Ctrl+=, Ctrl+-, Ctrl+0, NumpadAdd/Subtract/0, Ctrl++）以视口中心为焦点平稳缩放
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
-      if (isComposingRef.current || isImeComposingKeyEvent(e)) return
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
-      if (hasOpenModalDialog()) return
-      if (isUnrelatedPanelTarget(e.target)) return
-      if (isEditableFormControl(e.target)) return
-      const isZoomIn = e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd'
-      const isZoomOut = e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract'
-      const isZoomReset = !e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
-
-      if (isZoomIn) {
-        e.preventDefault()
-        e.stopPropagation()
-        const currentPercent = Math.round(zoomRef.current * 100)
-        applyZoomWithAnchor(clampWordPercent(currentPercent + 10))
-        return
-      }
-      if (isZoomOut) {
-        e.preventDefault()
-        e.stopPropagation()
-        const currentPercent = Math.round(zoomRef.current * 100)
-        applyZoomWithAnchor(clampWordPercent(currentPercent - 10))
-        return
-      }
-      if (isZoomReset) {
-        e.preventDefault()
-        e.stopPropagation()
-        applyZoomWithAnchor(100)
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [applyZoomWithAnchor])
-
   /**
    * Word 表格拖动调整大小后的撤销/重做修复。
    *

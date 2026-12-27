@@ -100,13 +100,15 @@ export function matchKeyEvent(event: KeyEventLike, chord: string): boolean {
     (eventKey === '+' || event.code === 'Equal')
   if (parsed.shift !== event.shiftKey && !shiftedMainKeyboardPlus) return false
 
-  // Zoom: Ctrl+= and Ctrl++ both produce various key values
-  if (parsed.key === '+' || parsed.key === '=') {
+  // Zoom: keep Ctrl+= and Ctrl++ distinct so rebinding view.zoomIn releases Ctrl+=
+  if (parsed.key === '=') {
+    return eventKey === '=' || (!event.shiftKey && event.code === 'Equal')
+  }
+  if (parsed.key === '+') {
     return (
       eventKey === '+'
-      || eventKey === '='
       || event.code === 'NumpadAdd'
-      || event.code === 'Equal'
+      || shiftedMainKeyboardPlus
     )
   }
   if (parsed.key === '-') {

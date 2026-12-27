@@ -224,6 +224,74 @@ test('parseChord handles Ctrl++ (trailing Plus) and Ctrl+=', () => {
     { context: 'word' },
   )
   assert.equal(zoomPlus?.actionId, 'zoomIn')
+  assert.equal(zoomPlus?.binding.id, 'view.zoomIn.plus')
+})
+
+test('zoom match boundaries separate Ctrl+= from Ctrl++ and exclude Ctrl+Shift+-', () => {
+  // Ctrl+= must not match Ctrl++ (view.zoomIn.plus)
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), 'Ctrl++'),
+    false,
+  )
+  // Ctrl+Shift+= (US keyboard '+') and NumpadAdd / dedicated '+' still match Ctrl++
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }), 'Ctrl++'),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }), 'Ctrl++'),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, code: 'BracketRight' }), 'Ctrl++'),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }), 'Ctrl+='),
+    false,
+  )
+
+  // Rebinding view.zoomIn releases Ctrl+= instead of falling through to view.zoomIn.plus
+  const overrides = { 'view.zoomIn': 'Ctrl+Alt+I' }
+  assert.equal(
+    resolveActionFromEvent(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), {
+      context: 'word',
+      chordOverrides: overrides,
+    }),
+    null,
+  )
+  const reboundZoomIn = resolveActionFromEvent(
+    keyEvent({ key: 'i', ctrlKey: true, altKey: true }),
+    { context: 'word', chordOverrides: overrides },
+  )
+  assert.equal(reboundZoomIn?.binding.id, 'view.zoomIn')
+  assert.equal(reboundZoomIn?.actionId, 'zoomIn')
+
+  // view.zoomIn.plus still resolves for US Ctrl+Shift+= and NumpadAdd
+  const usPlus = resolveActionFromEvent(
+    keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }),
+    { context: 'word', chordOverrides: overrides },
+  )
+  assert.equal(usPlus?.binding.id, 'view.zoomIn.plus')
+  assert.equal(usPlus?.actionId, 'zoomIn')
+
+  // Ctrl+Shift+- must not match Ctrl+- / view.zoomOut
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '_', ctrlKey: true, shiftKey: true, code: 'Minus' }), 'Ctrl+-'),
+    false,
+  )
+  assert.equal(
+    resolveActionFromEvent(keyEvent({ key: '_', ctrlKey: true, shiftKey: true, code: 'Minus' }), {
+      context: 'word',
+    }),
+    null,
+  )
+  assert.equal(
+    resolveActionFromEvent(keyEvent({ key: '-', ctrlKey: true, code: 'Minus' }), {
+      context: 'word',
+    })?.actionId,
+    'zoomOut',
+  )
 })
 
 test('every catalog binding has unique id and valid defaultChord', () => {
