@@ -429,7 +429,12 @@ fn normalize_underlines(nodes: &mut [XmlNode]) -> usize {
             continue;
         };
         removed += normalize_underlines(&mut element.children);
-        if !element.is("w:p") || !paragraph_is_invisible_text_only(element) {
+        if !element.is("w:p")
+            || !element.children.iter().any(
+                |child| matches!(child, XmlNode::Element(run) if removable_underlined_run(run)),
+            )
+            || !paragraph_is_invisible_text_only(element)
+        {
             continue;
         }
         for child in &mut element.children {
@@ -460,57 +465,69 @@ fn normalize_underlines(nodes: &mut [XmlNode]) -> usize {
 }
 
 fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
-    const FORBIDDEN: [&str; 35] = [
-        "w:tab",
-        "w:br",
-        "w:cr",
-        "w:ptab",
-        "w:drawing",
-        "w:object",
-        "w:pict",
-        "w:fldChar",
-        "w:fldSimple",
-        "w:instrText",
-        "w:delText",
-        "w:sym",
-        "w:noBreakHyphen",
-        "w:softHyphen",
-        "w:pgNum",
-        "w:dayShort",
-        "w:dayLong",
-        "w:monthShort",
-        "w:monthLong",
-        "w:yearShort",
-        "w:yearLong",
-        "w:control",
-        "w:contentPart",
-        "w:lastRenderedPageBreak",
-        "m:oMath",
-        "m:oMathPara",
-        "mc:AlternateContent",
-        "w:footnoteReference",
-        "w:endnoteReference",
-        "w:commentReference",
-        "w:footnoteRef",
-        "w:endnoteRef",
-        "w:annotationRef",
-        "w:separator",
-        "w:continuationSeparator",
-    ];
-    if FORBIDDEN.iter().any(|name| has_descendant(paragraph, name)) {
-        return false;
+    fn scan(nodes: &[XmlNode], has_text: &mut bool) -> bool {
+        for node in nodes {
+            let XmlNode::Element(child) = node else {
+                continue;
+            };
+            match child.name() {
+                b"w:tab"
+                | b"w:br"
+                | b"w:cr"
+                | b"w:ptab"
+                | b"w:drawing"
+                | b"w:object"
+                | b"w:pict"
+                | b"w:fldChar"
+                | b"w:fldSimple"
+                | b"w:instrText"
+                | b"w:delText"
+                | b"w:sym"
+                | b"w:noBreakHyphen"
+                | b"w:softHyphen"
+                | b"w:pgNum"
+                | b"w:dayShort"
+                | b"w:dayLong"
+                | b"w:monthShort"
+                | b"w:monthLong"
+                | b"w:yearShort"
+                | b"w:yearLong"
+                | b"w:control"
+                | b"w:contentPart"
+                | b"w:lastRenderedPageBreak"
+                | b"m:oMath"
+                | b"m:oMathPara"
+                | b"mc:AlternateContent"
+                | b"w:footnoteReference"
+                | b"w:endnoteReference"
+                | b"w:commentReference"
+                | b"w:footnoteRef"
+                | b"w:endnoteRef"
+                | b"w:annotationRef"
+                | b"w:separator"
+                | b"w:continuationSeparator" => return false,
+                b"w:rPr" => {
+                    if has_visible_run_formatting(child) {
+                        return false;
+                    }
+                }
+                b"w:t" => {
+                    *has_text = true;
+                    if !element_text(child).is_some_and(|value| xml_whitespace_only(&value)) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            if !scan(&child.children, has_text) {
+                return false;
+            }
+        }
+        true
     }
-    if descendants(paragraph, "w:rPr")
-        .into_iter()
-        .any(has_visible_run_formatting)
-    {
-        return false;
-    }
-    let texts = descendants(paragraph, "w:t");
-    !texts.is_empty()
-        && texts
-            .into_iter()
-            .all(|text| element_text(text).is_some_and(|value| xml_whitespace_only(&value)))
+
+    let mut has_text = false;
+    scan(&paragraph.children, &mut has_text) && has_text
 }
 
 fn has_visible_run_formatting(properties: &XmlElement) -> bool {
@@ -571,4 +588,325 @@ fn removable_underlined_run(run: &XmlElement) -> bool {
     !underline
         .attribute("w:val")
         .is_some_and(|value| value == "nil" || value == "none")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const ALL_FORBIDDEN_TAGS: [&str; 35] = [
+        "w:tab",
+        "w:br",
+        "w:cr",
+        "w:ptab",
+        "w:drawing",
+        "w:object",
+        "w:pict",
+        "w:fldChar",
+        "w:fldSimple",
+        "w:instrText",
+        "w:delText",
+        "w:sym",
+        "w:noBreakHyphen",
+        "w:softHyphen",
+        "w:pgNum",
+        "w:dayShort",
+        "w:dayLong",
+        "w:monthShort",
+        "w:monthLong",
+        "w:yearShort",
+        "w:yearLong",
+        "w:control",
+        "w:contentPart",
+        "w:lastRenderedPageBreak",
+        "m:oMath",
+        "m:oMathPara",
+        "mc:AlternateContent",
+        "w:footnoteReference",
+        "w:endnoteReference",
+        "w:commentReference",
+        "w:footnoteRef",
+        "w:endnoteRef",
+        "w:annotationRef",
+        "w:separator",
+        "w:continuationSeparator",
+    ];
+
+    fn baseline_paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
+        if ALL_FORBIDDEN_TAGS
+            .iter()
+            .any(|name| has_descendant(paragraph, name))
+        {
+            return false;
+        }
+        if descendants(paragraph, "w:rPr")
+            .into_iter()
+            .any(has_visible_run_formatting)
+        {
+            return false;
+        }
+        let texts = descendants(paragraph, "w:t");
+        !texts.is_empty()
+            && texts
+                .into_iter()
+                .all(|text| element_text(text).is_some_and(|value| xml_whitespace_only(&value)))
+    }
+
+    fn baseline_normalize_underlines(nodes: &mut [XmlNode]) -> usize {
+        let mut removed = 0_usize;
+        for node in nodes.iter_mut() {
+            let XmlNode::Element(element) = node else {
+                continue;
+            };
+            removed += baseline_normalize_underlines(&mut element.children);
+            if !element.is("w:p") || !baseline_paragraph_is_invisible_text_only(element) {
+                continue;
+            }
+            for child in &mut element.children {
+                let XmlNode::Element(run) = child else {
+                    continue;
+                };
+                if !removable_underlined_run(run) {
+                    continue;
+                }
+                if let Some(properties) = run.direct_element_mut("w:rPr") {
+                    properties
+                        .children
+                        .retain(|node| !matches!(node, XmlNode::Element(el) if el.is("w:u")));
+                    let properties_empty = properties.attributes.is_empty()
+                        && properties.children.iter().all(|node| {
+                            matches!(node, XmlNode::Raw(event) if raw_event_is_whitespace(event))
+                        });
+                    if properties_empty {
+                        run.children
+                            .retain(|node| !matches!(node, XmlNode::Element(el) if el.is("w:rPr")));
+                    }
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    fn parse_paragraph(inner_xml: &str) -> XmlDocument {
+        let xml = format!(
+            r#"<w:p xmlns:w="{WORD_NS}" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">{inner_xml}</w:p>"#
+        );
+        XmlDocument::parse(xml.as_bytes()).expect("valid paragraph xml")
+    }
+
+    fn build_large_docx(normal_paragraphs: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{WORD_NS}"><w:body>"#
+        );
+        document.push_str(
+            r#"<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#,
+        );
+        for index in 0..normal_paragraphs {
+            document.push_str(&format!(
+                r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Paragraph {index} body text with normal content.</w:t></w:r></w:p>"#
+            ));
+        }
+        document.push_str("</w:body></w:document>");
+        let xml_bytes = document.into_bytes();
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let content_types = br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        for (name, data) in [
+            ("[Content_Types].xml", content_types.as_slice()),
+            ("word/document.xml", xml_bytes.as_slice()),
+        ] {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .expect("start zip entry");
+            writer.write_all(data).expect("write zip entry");
+        }
+        let zip_bytes = writer.finish().expect("finish zip").into_inner();
+        (zip_bytes, xml_bytes)
+    }
+
+    #[test]
+    fn paragraph_is_invisible_text_only_rejects_every_forbidden_tag() {
+        let baseline_valid = parse_paragraph(r#"<w:r><w:t xml:space="preserve">   </w:t></w:r>"#);
+        assert!(paragraph_is_invisible_text_only(baseline_valid.root()));
+
+        for tag in ALL_FORBIDDEN_TAGS {
+            let depth_one = parse_paragraph(&format!(
+                r#"<{tag}/><w:r><w:t xml:space="preserve">   </w:t></w:r>"#
+            ));
+            assert!(
+                !paragraph_is_invisible_text_only(depth_one.root()),
+                "expected depth-1 forbidden tag {tag} to be rejected"
+            );
+
+            let depth_two = parse_paragraph(&format!(
+                r#"<w:r><{tag}/><w:t xml:space="preserve">   </w:t></w:r>"#
+            ));
+            assert!(
+                !paragraph_is_invisible_text_only(depth_two.root()),
+                "expected depth-2 forbidden tag {tag} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn paragraph_is_invisible_text_only_rejects_visible_formatting_and_empty_text() {
+        let cases = [
+            (
+                "rStyle",
+                r#"<w:r><w:rPr><w:rStyle w:val="Emphasis"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            ),
+            (
+                "highlight",
+                r#"<w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            ),
+            (
+                "shd",
+                r#"<w:r><w:rPr><w:shd w:val="clear" w:fill="FFFF00"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            ),
+            (
+                "bdr",
+                r#"<w:r><w:rPr><w:bdr w:val="single"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            ),
+            (
+                "strike",
+                r#"<w:r><w:rPr><w:strike/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            ),
+            (
+                "dstrike",
+                r#"<w:r><w:rPr><w:dstrike w:val="true"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            ),
+            (
+                "nested rPr inside hyperlink",
+                r#"<w:hyperlink><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r></w:hyperlink>"#,
+            ),
+            (
+                "nested rPr inside ins",
+                r#"<w:ins><w:r><w:rPr><w:strike/></w:rPr><w:t xml:space="preserve"> </w:t></w:r></w:ins>"#,
+            ),
+            ("non-whitespace text", r#"<w:r><w:t>visible</w:t></w:r>"#),
+            (
+                "no w:t elements",
+                r#"<w:r><w:rPr><w:u w:val="single"/></w:rPr></w:r>"#,
+            ),
+        ];
+
+        for (label, inner) in cases {
+            let doc = parse_paragraph(inner);
+            assert!(
+                !paragraph_is_invisible_text_only(doc.root()),
+                "expected case '{label}' to return false"
+            );
+            assert_eq!(
+                paragraph_is_invisible_text_only(doc.root()),
+                baseline_paragraph_is_invisible_text_only(doc.root()),
+                "mismatch with baseline for case '{label}'"
+            );
+        }
+
+        // Disabled/invisible run formatting with whitespace-only text still returns true.
+        let benign = parse_paragraph(
+            r#"<w:r><w:rPr><w:highlight w:val="none"/><w:shd w:val="nil"/><w:bdr w:val="none"/><w:strike w:val="0"/><w:dstrike w:val="false"/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r>"#,
+        );
+        assert!(paragraph_is_invisible_text_only(benign.root()));
+    }
+
+    #[test]
+    fn normalize_underlines_matches_reference_output_byte_for_byte() {
+        let xml = format!(
+            r#"<?xml version="1.0"?><w:document xmlns:w="{WORD_NS}"><w:body>
+<w:p><w:r><w:t>Normal text</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:b/><w:u w:val="single"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:u w:val="double"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:tab/></w:r></w:p>
+<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:hyperlink><w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r></w:hyperlink></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>Keep underline</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+</w:body></w:document>"#
+        );
+
+        let mut optimized_doc = XmlDocument::parse(xml.as_bytes()).expect("valid fixture xml");
+        let mut baseline_doc = XmlDocument::parse(xml.as_bytes()).expect("valid fixture xml");
+
+        let optimized_removed = normalize_underlines(&mut optimized_doc.nodes);
+        let baseline_removed = baseline_normalize_underlines(&mut baseline_doc.nodes);
+
+        assert_eq!(optimized_removed, baseline_removed);
+        assert_eq!(optimized_removed, 4);
+        assert_eq!(
+            optimized_doc.serialize().expect("serialize optimized"),
+            baseline_doc.serialize().expect("serialize baseline")
+        );
+    }
+
+    #[test]
+    #[ignore = "release A/B latency benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn normalize_underlines_release_ab_benchmark() {
+        let (docx_bytes, xml_bytes) = build_large_docx(1_999);
+        let normalized_pkg = normalize_package(docx_bytes).expect("normalize_package succeeds");
+        assert_eq!(normalized_pkg.removed_underline_run_count, 1);
+
+        let trials = 15_usize;
+        let mut baseline_ns = Vec::with_capacity(trials);
+        let mut optimized_ns = Vec::with_capacity(trials);
+        let mut expected_output: Option<Vec<u8>> = None;
+
+        for trial in 0..trials {
+            let run_baseline = || -> (u128, Vec<u8>, usize) {
+                let start = Instant::now();
+                let mut doc = XmlDocument::parse(&xml_bytes).expect("parse xml");
+                let removed = baseline_normalize_underlines(&mut doc.nodes);
+                let out = doc.serialize_validated().expect("serialize xml").0;
+                (start.elapsed().as_nanos(), out, removed)
+            };
+            let run_optimized = || -> (u128, Vec<u8>, usize) {
+                let start = Instant::now();
+                let mut doc = XmlDocument::parse(&xml_bytes).expect("parse xml");
+                let removed = normalize_underlines(&mut doc.nodes);
+                let out = doc.serialize_validated().expect("serialize xml").0;
+                (start.elapsed().as_nanos(), out, removed)
+            };
+
+            let ((b_ns, b_out, b_rem), (o_ns, o_out, o_rem)) = if trial % 2 == 0 {
+                (run_baseline(), run_optimized())
+            } else {
+                let o = run_optimized();
+                let b = run_baseline();
+                (b, o)
+            };
+
+            assert_eq!(o_rem, 1);
+            assert_eq!(b_rem, o_rem);
+            assert_eq!(b_out, o_out);
+            if let Some(ref prev) = expected_output {
+                assert_eq!(prev, &o_out);
+            } else {
+                expected_output = Some(o_out);
+            }
+            baseline_ns.push(b_ns);
+            optimized_ns.push(o_ns);
+        }
+
+        baseline_ns.sort_unstable();
+        optimized_ns.sort_unstable();
+        let median_idx = trials / 2;
+        let p95_idx = (trials * 95) / 100;
+        let base_med_ms = baseline_ns[median_idx] as f64 / 1_000_000.0;
+        let opt_med_ms = optimized_ns[median_idx] as f64 / 1_000_000.0;
+        let base_p95_ms = baseline_ns[p95_idx] as f64 / 1_000_000.0;
+        let opt_p95_ms = optimized_ns[p95_idx] as f64 / 1_000_000.0;
+        let reduction_pct = (base_med_ms - opt_med_ms) / base_med_ms * 100.0;
+        let p95_reduction_pct = (base_p95_ms - opt_p95_ms) / base_p95_ms * 100.0;
+
+        eprintln!(
+            "A/B benchmark ({trials} trials, 2000 paragraphs): baseline median={base_med_ms:.3}ms p95={base_p95_ms:.3}ms | optimized median={opt_med_ms:.3}ms p95={opt_p95_ms:.3}ms | median reduction={reduction_pct:.2}% p95 reduction={p95_reduction_pct:.2}%"
+        );
+        assert!(
+            reduction_pct >= 15.0,
+            "expected at least 15% median latency reduction, got {reduction_pct:.2}% (baseline {base_med_ms:.3}ms -> optimized {opt_med_ms:.3}ms)"
+        );
+    }
 }

@@ -89,6 +89,7 @@ pub(super) fn has_descendant(element: &XmlElement, name: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(super) fn descendants<'a>(element: &'a XmlElement, name: &str) -> Vec<&'a XmlElement> {
     fn collect<'a>(nodes: &'a [XmlNode], name: &str, output: &mut Vec<&'a XmlElement>) {
         for node in nodes {
