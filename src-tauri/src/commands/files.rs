@@ -362,28 +362,33 @@ fn save_file_session(
     files: &FileServices,
     session: FileSessionSaveRequest,
 ) -> AppResult<()> {
-    let main_directory = session
-        .main_directory
-        .map(|request| resolve_session_path(owner, files, request, true))
-        .transpose()?;
-    let current_directory = session
-        .current_directory
-        .map(|request| resolve_session_path(owner, files, request, true))
-        .transpose()?;
-    let recent_directories = resolve_session_paths(owner, files, session.recent_directories, true)?;
-    let open_files = resolve_session_paths(owner, files, session.open_files, false)?;
+    let main_directory =
+        resolve_optional_session_directory(owner, files, session.main_directory, "main_directory");
+    let current_directory = resolve_optional_session_directory(
+        owner,
+        files,
+        session.current_directory,
+        "current_directory",
+    );
+    let (recent_directories, _) =
+        resolve_session_paths(owner, files, session.recent_directories, true);
+    let (open_files, skipped_open_keys) =
+        resolve_session_paths(owner, files, session.open_files, false);
 
     let active_file = match session.active_file {
         Some(active) => {
             let key = normalize_session_active_key(&active);
-            Some(
-                open_files
-                    .iter()
-                    .find(|entry| path_key(Path::new(&entry.path)) == key)
-                    .ok_or_else(|| AppError::invalid("The active file must be an open file"))?
-                    .path
-                    .clone(),
-            )
+            let raw_key = path_key(Path::new(&active));
+            if let Some(entry) = open_files
+                .iter()
+                .find(|entry| path_key(Path::new(&entry.path)) == key)
+            {
+                Some(entry.path.clone())
+            } else if skipped_open_keys.contains(&key) || skipped_open_keys.contains(&raw_key) {
+                open_files.last().map(|entry| entry.path.clone())
+            } else {
+                return Err(AppError::invalid("The active file must be an open file"));
+            }
         }
         None => None,
     };
@@ -491,21 +496,55 @@ fn resolve_session_path(
     })
 }
 
+fn resolve_optional_session_directory(
+    owner: &str,
+    files: &FileServices,
+    request: Option<PathAccessRequest>,
+    field_name: &'static str,
+) -> Option<StoredSessionPath> {
+    let request = request?;
+    let raw_path = request.path.clone();
+    match resolve_session_path(owner, files, request, true) {
+        Ok(entry) => Some(entry),
+        Err(error) => {
+            log::warn!(
+                "Skipping invalid session {field_name} path {raw_path} during save: {error}"
+            );
+            None
+        }
+    }
+}
+
 fn resolve_session_paths(
     owner: &str,
     files: &FileServices,
     requests: Vec<PathAccessRequest>,
     expect_directory: bool,
-) -> AppResult<Vec<StoredSessionPath>> {
+) -> (Vec<StoredSessionPath>, HashSet<String>) {
     let mut seen = HashSet::new();
     let mut resolved = Vec::with_capacity(requests.len());
+    let mut skipped_keys = HashSet::new();
+    let kind = if expect_directory {
+        "directory"
+    } else {
+        "file"
+    };
     for request in requests {
-        let entry = resolve_session_path(owner, files, request, expect_directory)?;
-        if seen.insert(path_key(Path::new(&entry.path))) {
-            resolved.push(entry);
+        let raw_path = request.path.clone();
+        match resolve_session_path(owner, files, request, expect_directory) {
+            Ok(entry) => {
+                if seen.insert(path_key(Path::new(&entry.path))) {
+                    resolved.push(entry);
+                }
+            }
+            Err(error) => {
+                log::warn!("Skipping invalid session {kind} path {raw_path} during save: {error}");
+                skipped_keys.insert(path_key(Path::new(&raw_path)));
+                skipped_keys.insert(normalize_session_active_key(&raw_path));
+            }
         }
     }
-    Ok(resolved)
+    (resolved, skipped_keys)
 }
 
 fn stat_granted_file(
@@ -2125,5 +2164,304 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[test]
+    fn session_save_skips_deleted_files_and_unmounted_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let valid_dir = temp.path().join("valid-workspace");
+        let removed_main_dir = temp.path().join("removed-main");
+        let removed_current_dir = temp.path().join("removed-current");
+        let removed_recent_dir = temp.path().join("removed-recent");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&removed_main_dir).unwrap();
+        std::fs::create_dir_all(&removed_current_dir).unwrap();
+        std::fs::create_dir_all(&removed_recent_dir).unwrap();
+
+        let valid_file_a = valid_dir.join("a.txt");
+        let valid_file_b = valid_dir.join("b.txt");
+        let deleted_file = valid_dir.join("deleted.txt");
+        std::fs::write(&valid_file_a, "alpha").unwrap();
+        std::fs::write(&valid_file_b, "beta").unwrap();
+        std::fs::write(&deleted_file, "gone").unwrap();
+
+        let services = FileServices::new(data, temp.path().to_path_buf()).unwrap();
+        let valid_dir_grant = services
+            .access
+            .grant_existing("main", &valid_dir, true, GrantSource::Dialog)
+            .unwrap();
+        let removed_main_grant = services
+            .access
+            .grant_existing("main", &removed_main_dir, true, GrantSource::Dialog)
+            .unwrap();
+        let removed_current_grant = services
+            .access
+            .grant_existing("main", &removed_current_dir, true, GrantSource::Dialog)
+            .unwrap();
+        let removed_recent_grant = services
+            .access
+            .grant_existing("main", &removed_recent_dir, true, GrantSource::Dialog)
+            .unwrap();
+
+        let file_a_grant = services
+            .access
+            .grant_existing("main", &valid_file_a, true, GrantSource::Dialog)
+            .unwrap();
+        let file_b_grant = services
+            .access
+            .grant_existing("main", &valid_file_b, true, GrantSource::Dialog)
+            .unwrap();
+        let deleted_file_grant = services
+            .access
+            .grant_existing("main", &deleted_file, true, GrantSource::Dialog)
+            .unwrap();
+
+        // Simulate directories being unmounted/deleted and one open file deleted on disk.
+        std::fs::remove_dir(&removed_main_dir).unwrap();
+        std::fs::remove_dir(&removed_current_dir).unwrap();
+        std::fs::remove_dir(&removed_recent_dir).unwrap();
+        std::fs::remove_file(&deleted_file).unwrap();
+
+        save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: Some(PathAccessRequest {
+                    path: removed_main_grant.path,
+                    grant_id: removed_main_grant.grant_id,
+                }),
+                current_directory: Some(PathAccessRequest {
+                    path: removed_current_grant.path,
+                    grant_id: removed_current_grant.grant_id,
+                }),
+                recent_directories: vec![
+                    PathAccessRequest {
+                        path: removed_recent_grant.path,
+                        grant_id: removed_recent_grant.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: valid_dir_grant.path.clone(),
+                        grant_id: valid_dir_grant.grant_id,
+                    },
+                ],
+                open_files: vec![
+                    PathAccessRequest {
+                        path: file_a_grant.path.clone(),
+                        grant_id: file_a_grant.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: deleted_file_grant.path,
+                        grant_id: deleted_file_grant.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: file_b_grant.path.clone(),
+                        grant_id: file_b_grant.grant_id,
+                    },
+                ],
+                active_file: Some(file_a_grant.path.clone()),
+            },
+        )
+        .unwrap();
+
+        let saved = services.session.load().unwrap();
+        assert!(saved.main_directory.is_none());
+        assert!(saved.current_directory.is_none());
+        assert_eq!(saved.recent_directories.len(), 1);
+        assert_eq!(saved.recent_directories[0].path, valid_dir_grant.path);
+        let saved_open_paths: Vec<&str> =
+            saved.open_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            saved_open_paths,
+            vec![file_a_grant.path.as_str(), file_b_grant.path.as_str()]
+        );
+        assert_eq!(
+            saved.active_file.as_deref(),
+            Some(file_a_grant.path.as_str())
+        );
+    }
+
+    #[test]
+    fn session_save_skips_revoked_and_disallowed_grants_without_persisting_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let valid_file = workspace.join("valid.txt");
+        let revoked_file = workspace.join("revoked.txt");
+        let attachment_file = workspace.join("attachment.txt");
+        let startup_file = workspace.join("startup.txt");
+        std::fs::write(&valid_file, "valid").unwrap();
+        std::fs::write(&revoked_file, "revoked").unwrap();
+        std::fs::write(&attachment_file, "attachment").unwrap();
+        std::fs::write(&startup_file, "startup").unwrap();
+
+        let services = FileServices::new(data, temp.path().to_path_buf()).unwrap();
+        let valid_grant = services
+            .access
+            .grant_existing("main", &valid_file, true, GrantSource::Dialog)
+            .unwrap();
+        let revoked_grant = services
+            .access
+            .grant_existing("main", &revoked_file, true, GrantSource::Dialog)
+            .unwrap();
+        services.access.revoke("main", &revoked_grant.grant_id);
+
+        let attachment_grant = services
+            .access
+            .grant_existing("main", &attachment_file, false, GrantSource::Attachment)
+            .unwrap();
+        let startup_grant = services
+            .access
+            .grant_existing("main", &startup_file, false, GrantSource::Startup)
+            .unwrap();
+
+        save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: None,
+                current_directory: None,
+                recent_directories: Vec::new(),
+                open_files: vec![
+                    PathAccessRequest {
+                        path: revoked_grant.path,
+                        grant_id: revoked_grant.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: attachment_grant.path,
+                        grant_id: attachment_grant.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: startup_grant.path,
+                        grant_id: startup_grant.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: valid_grant.path.clone(),
+                        grant_id: valid_grant.grant_id,
+                    },
+                ],
+                active_file: Some(valid_grant.path.clone()),
+            },
+        )
+        .unwrap();
+
+        let saved = services.session.load().unwrap();
+        assert_eq!(saved.open_files.len(), 1);
+        assert_eq!(saved.open_files[0].path, valid_grant.path);
+        assert_eq!(
+            saved.active_file.as_deref(),
+            Some(valid_grant.path.as_str())
+        );
+    }
+
+    #[test]
+    fn session_save_handles_skipped_active_file_and_still_rejects_unopened_active_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let file_a = workspace.join("a.txt");
+        let file_b = workspace.join("b.txt");
+        let deleted_active = workspace.join("deleted-active.txt");
+        let unopened_file = workspace.join("unopened.txt");
+        std::fs::write(&file_a, "a").unwrap();
+        std::fs::write(&file_b, "b").unwrap();
+        std::fs::write(&deleted_active, "deleted").unwrap();
+        std::fs::write(&unopened_file, "unopened").unwrap();
+
+        let services = FileServices::new(data, temp.path().to_path_buf()).unwrap();
+        let grant_a = services
+            .access
+            .grant_existing("main", &file_a, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = services
+            .access
+            .grant_existing("main", &file_b, true, GrantSource::Dialog)
+            .unwrap();
+        let deleted_grant = services
+            .access
+            .grant_existing("main", &deleted_active, true, GrantSource::Dialog)
+            .unwrap();
+
+        std::fs::remove_file(&deleted_active).unwrap();
+
+        // When active_file matches a skipped open_files entry, fall back to the last valid open file.
+        save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: None,
+                current_directory: None,
+                recent_directories: Vec::new(),
+                open_files: vec![
+                    PathAccessRequest {
+                        path: grant_a.path.clone(),
+                        grant_id: grant_a.grant_id.clone(),
+                    },
+                    PathAccessRequest {
+                        path: grant_b.path.clone(),
+                        grant_id: grant_b.grant_id.clone(),
+                    },
+                    PathAccessRequest {
+                        path: deleted_grant.path.clone(),
+                        grant_id: deleted_grant.grant_id.clone(),
+                    },
+                ],
+                active_file: Some(deleted_grant.path.clone()),
+            },
+        )
+        .unwrap();
+
+        let saved = services.session.load().unwrap();
+        assert_eq!(saved.open_files.len(), 2);
+        assert_eq!(saved.active_file.as_deref(), Some(grant_b.path.as_str()));
+
+        // When every entry in open_files is skipped and active_file matched one, persist empty list + None.
+        save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: None,
+                current_directory: None,
+                recent_directories: Vec::new(),
+                open_files: vec![PathAccessRequest {
+                    path: deleted_grant.path.clone(),
+                    grant_id: deleted_grant.grant_id.clone(),
+                }],
+                active_file: Some(deleted_grant.path.clone()),
+            },
+        )
+        .unwrap();
+
+        let saved_empty = services.session.load().unwrap();
+        assert!(saved_empty.open_files.is_empty());
+        assert!(saved_empty.active_file.is_none());
+
+        // When active_file matches neither resolved nor skipped open_files, return invalid-argument.
+        let err = save_file_session(
+            "main",
+            &services,
+            FileSessionSaveRequest {
+                main_directory: None,
+                current_directory: None,
+                recent_directories: Vec::new(),
+                open_files: vec![
+                    PathAccessRequest {
+                        path: grant_a.path,
+                        grant_id: grant_a.grant_id,
+                    },
+                    PathAccessRequest {
+                        path: deleted_grant.path,
+                        grant_id: deleted_grant.grant_id,
+                    },
+                ],
+                active_file: Some(unopened_file.to_string_lossy().into_owned()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid-argument");
     }
 }
