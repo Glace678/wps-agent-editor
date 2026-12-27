@@ -504,6 +504,22 @@ impl ProviderStore {
 
     pub async fn custom_delete(&self, id: &str) -> AppResult<bool> {
         let id = validate_provider_id(id)?;
+        let exists = self.custom.read().iter().any(|provider| provider.id == id);
+        if !exists {
+            return Ok(false);
+        }
+        // Guard keyring cleanup on index/cache membership so deleting a
+        // keyless local custom provider never touches the OS keyring (and
+        // never fails on headless Linux environments without Secret Service).
+        // Remove the stored credential before persisting the config removal so
+        // a transient keyring error leaves custom-providers.json intact and
+        // subsequent retries can converge idempotently without orphaning keys.
+        let has_stored_key = self.credential_index.read().providers.contains(id)
+            || self.api_key_cache.read().contains_key(id);
+        if has_stored_key {
+            self.remove_api_key(id).await?;
+        }
+        self.set_base_url(id, "")?;
         let removed = {
             let mut providers = self.custom.write();
             let mut candidate = providers.clone();
@@ -512,24 +528,12 @@ impl ProviderStore {
             let removed = candidate.len() != original_len;
             if removed {
                 // Persist the custom-provider list before mutating memory so an I/O
-                // error never desyncs memory from disk, then drop the custom write
-                // guard before clearing any base-url override or stored credential.
+                // error never desyncs memory from disk.
                 self.persist_custom(&candidate)?;
                 *providers = candidate;
             }
             removed
         };
-        if removed {
-            self.set_base_url(id, "")?;
-            // Guard keyring cleanup on index/cache membership so deleting a
-            // keyless local custom provider never touches the OS keyring (and
-            // never fails on headless Linux environments without Secret Service).
-            let has_stored_key = self.credential_index.read().providers.contains(id)
-                || self.api_key_cache.read().contains_key(id);
-            if has_stored_key {
-                self.remove_api_key(id).await?;
-            }
-        }
         Ok(removed)
     }
 
@@ -1358,6 +1362,147 @@ mod tests {
         assert!(store.custom_delete(&saved.id).await.unwrap());
         assert!(store.custom_get(&saved.id).is_none());
         assert!(!store.custom_delete(&saved.id).await.unwrap());
+    }
+
+    struct TransientFailCredentialBackend {
+        inner: MemoryCredentialBackend,
+        fail_delete: std::sync::atomic::AtomicBool,
+        keyring_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TransientFailCredentialBackend {
+        fn new() -> Self {
+            Self {
+                inner: MemoryCredentialBackend::new(),
+                fail_delete: std::sync::atomic::AtomicBool::new(false),
+                keyring_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_fail_delete(&self, fail: bool) {
+            self.fail_delete
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn keyring_calls(&self) -> usize {
+            self.keyring_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl CredentialBackend for TransientFailCredentialBackend {
+        fn get_password(&self, provider_id: &str) -> Result<String, keyring::Error> {
+            self.keyring_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_password(provider_id)
+        }
+
+        fn set_password(&self, provider_id: &str, secret: &str) -> Result<(), keyring::Error> {
+            self.keyring_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.set_password(provider_id, secret)
+        }
+
+        fn delete_credential(&self, provider_id: &str) -> Result<(), keyring::Error> {
+            self.keyring_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(keyring::Error::PlatformFailure(
+                    "transient keyring delete failure".into(),
+                ));
+            }
+            self.inner.delete_credential(provider_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_delete_preserves_config_on_keyring_error_and_converges_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(TransientFailCredentialBackend::new());
+        let store = ProviderStore::new_with_credentials(
+            temp.path().to_path_buf(),
+            Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+        )
+        .unwrap();
+
+        let saved = store
+            .custom_save(sample_custom_provider("custom-retry"))
+            .unwrap();
+        store
+            .set_base_url(&saved.id, "https://override.example.com/v1")
+            .unwrap();
+        store
+            .set_api_key(&saved.id, "placeholder-retry-secret")
+            .await
+            .unwrap();
+
+        // Inject a transient keyring delete failure on the first attempt.
+        backend.set_fail_delete(true);
+        let err = store
+            .custom_delete(&saved.id)
+            .await
+            .expect_err("first delete should surface keyring error");
+        assert_eq!(err.code, crate::error::codes::CREDENTIAL_STORE_FAILED);
+
+        // Config, base URL override, keyring entry, and credential-index.json must stay intact.
+        assert!(store.custom_get(&saved.id).is_some());
+        let custom_file: CustomProviderFile = read_versioned_json(
+            &temp.path().join("custom-providers.json"),
+            "custom provider",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert!(custom_file.providers.iter().any(|p| p.id == saved.id));
+        assert_eq!(
+            store.base_url(&saved.id).as_deref(),
+            Some("https://override.example.com/v1")
+        );
+        assert!(store.credential_index.read().providers.contains(&saved.id));
+        let index_file: CredentialIndexFile = read_versioned_json(
+            &temp.path().join("credential-index.json"),
+            "credential index",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert!(index_file.providers.contains(&saved.id));
+        assert_eq!(
+            backend.inner.get_password(&saved.id).unwrap(),
+            "placeholder-retry-secret"
+        );
+
+        // Clear the transient failure and retry deletion: must converge idempotently.
+        backend.set_fail_delete(false);
+        assert!(store.custom_delete(&saved.id).await.unwrap());
+        assert!(store.custom_get(&saved.id).is_none());
+        let custom_file: CustomProviderFile = read_versioned_json(
+            &temp.path().join("custom-providers.json"),
+            "custom provider",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert!(!custom_file.providers.iter().any(|p| p.id == saved.id));
+        assert!(store.base_url(&saved.id).is_none());
+        assert!(!store.api_key_cache.read().contains_key(&saved.id));
+        assert!(!store.credential_index.read().providers.contains(&saved.id));
+        let index_file: CredentialIndexFile = read_versioned_json(
+            &temp.path().join("credential-index.json"),
+            "credential index",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert!(!index_file.providers.contains(&saved.id));
+        assert!(matches!(
+            backend.inner.get_password(&saved.id),
+            Err(keyring::Error::NoEntry)
+        ));
+
+        // Deleting a keyless custom provider must not touch the keyring at all.
+        let keyless = store
+            .custom_save(sample_custom_provider("custom-keyless-check"))
+            .unwrap();
+        let calls_before = backend.keyring_calls();
+        assert!(store.custom_delete(&keyless.id).await.unwrap());
+        assert_eq!(backend.keyring_calls(), calls_before);
+        assert!(store.custom_get(&keyless.id).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
