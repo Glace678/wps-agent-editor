@@ -125,6 +125,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-wheel-zoom-and-toolbar-popup.mjs',
   'test-pdf-worker-lifecycle.ts',
   'test-pointer-drag-raf.mjs',
+  'test-presentation-animation.ts',
   'test-presentation-inline-field.mjs',
   'test-presentation-prepare-race.ts',
   'test-presentation-print-controller.ts',
