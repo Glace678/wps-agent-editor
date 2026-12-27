@@ -370,40 +370,108 @@ function readExistingFormula(workbook: WorkbookInstance, sheetObj: any, sheetId:
   return null
 }
 
+export type CellRollbackSnapshot =
+  | { kind: 'cellObject'; cell: Record<string, unknown> }
+  | { kind: 'scalar'; value: unknown }
+  | { kind: 'absent' }
+
+function cloneCellObject(rawCell: Record<string, unknown>): Record<string, unknown> | null {
+  try {
+    return structuredClone(rawCell)
+  } catch {
+    try {
+      const parsed: unknown = JSON.parse(JSON.stringify(rawCell))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      // fall back to scalar extraction so snapshotting never aborts a valid batch write
+    }
+    return null
+  }
+}
+
+function extractPlainScalarIfUnstyled(
+  rawCell: Record<string, unknown>,
+): { ok: true; value: unknown } | { ok: false } {
+  const keys = Object.keys(rawCell)
+  if (keys.length === 0) return { ok: false }
+  for (const key of keys) {
+    if (key !== 'v' && key !== 'm' && key !== 'f') {
+      return { ok: false }
+    }
+  }
+  if (typeof rawCell.f === 'string' && rawCell.f.trim().length > 0) {
+    const trimmed = rawCell.f.trim()
+    return { ok: true, value: trimmed.startsWith('=') ? trimmed : `=${trimmed}` }
+  }
+  if ('f' in rawCell && rawCell.f !== undefined && rawCell.f !== null) {
+    return { ok: false }
+  }
+  if (rawCell.v !== undefined && rawCell.v !== null && typeof rawCell.v !== 'object') {
+    if (rawCell.m === undefined || rawCell.m === null || String(rawCell.m) === String(rawCell.v)) {
+      return { ok: true, value: rawCell.v }
+    }
+  }
+  return { ok: false }
+}
+
+function readRawCellFromSheet(sheetObj: any, row: number, col: number): unknown {
+  const fromData = sheetObj?.data?.[row]?.[col]
+  if (fromData != null) return fromData
+  if (Array.isArray(sheetObj?.celldata)) {
+    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
+    if (entry?.v != null) return entry.v
+  }
+  return null
+}
+
 function snapshotCellValue(
   workbook: WorkbookInstance,
   sheetObj: any,
   sheetId: string | undefined,
   row: number,
   col: number,
-): unknown {
+): CellRollbackSnapshot {
+  const rawCell = readRawCellFromSheet(sheetObj, row, col)
+  if (rawCell != null) {
+    if (typeof rawCell === 'object' && !Array.isArray(rawCell)) {
+      const record = rawCell as Record<string, unknown>
+      const plainScalar = extractPlainScalarIfUnstyled(record)
+      if (plainScalar.ok) {
+        return { kind: 'scalar', value: plainScalar.value }
+      }
+      const cloned = cloneCellObject(record)
+      if (cloned !== null) {
+        return { kind: 'cellObject', cell: cloned }
+      }
+    } else {
+      return { kind: 'scalar', value: rawCell }
+    }
+  }
+
   const existingFormula = readExistingFormula(workbook, sheetObj, sheetId, row, col)
   if (existingFormula) {
-    return existingFormula.startsWith('=') ? existingFormula : `=${existingFormula}`
+    return {
+      kind: 'scalar',
+      value: existingFormula.startsWith('=') ? existingFormula : `=${existingFormula}`,
+    }
   }
   if (typeof workbook.getCellValue === 'function') {
     try {
       const v = workbook.getCellValue(row, col, sheetId ? { id: sheetId, type: 'v' } : { type: 'v' })
-      if (v !== undefined && v !== null) return v
+      if (v !== undefined && v !== null) return { kind: 'scalar', value: v }
     } catch {
       // fall back to matrix inspection
     }
   }
-  const fromData = sheetObj?.data?.[row]?.[col]
-  if (fromData != null) {
-    const inlineStr = extractInlineStringText(fromData)
-    if (inlineStr !== null) return inlineStr
-    if (fromData.v !== undefined && fromData.v !== null) return fromData.v
+  if (rawCell != null && typeof rawCell === 'object') {
+    const inlineStr = extractInlineStringText(rawCell)
+    if (inlineStr !== null) return { kind: 'scalar', value: inlineStr }
+    const cellVal = (rawCell as Record<string, unknown>).v
+    if (cellVal !== undefined && cellVal !== null) return { kind: 'scalar', value: cellVal }
   }
-  if (Array.isArray(sheetObj?.celldata)) {
-    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
-    if (entry?.v != null) {
-      const inlineStr = extractInlineStringText(entry.v)
-      if (inlineStr !== null) return inlineStr
-      if (entry.v.v !== undefined && entry.v.v !== null) return entry.v.v
-    }
-  }
-  return null
+  return { kind: 'absent' }
 }
 
 function applyCellWrite(
@@ -421,6 +489,52 @@ function applyCellWrite(
     workbook.setCellValue(row, col, value, opts)
   } else {
     workbook.setCellValue(row, col, value)
+  }
+}
+
+function restoreCellSnapshot(
+  workbook: WorkbookInstance,
+  row: number,
+  col: number,
+  snapshot: CellRollbackSnapshot,
+  sheetId?: string,
+): void {
+  const opts = sheetId ? { id: sheetId } : undefined
+  if (snapshot.kind === 'absent') {
+    if (typeof workbook.clearCell === 'function') {
+      if (opts) workbook.clearCell(row, col, opts)
+      else workbook.clearCell(row, col)
+    } else if (opts) {
+      workbook.setCellValue(row, col, null, opts)
+    } else {
+      workbook.setCellValue(row, col, null)
+    }
+    return
+  }
+
+  const valueToRestore = snapshot.kind === 'cellObject'
+    ? (cloneCellObject(snapshot.cell) ?? snapshot.cell)
+    : snapshot.value
+
+  if (opts) {
+    workbook.setCellValue(row, col, valueToRestore, opts)
+  } else {
+    workbook.setCellValue(row, col, valueToRestore)
+  }
+}
+
+function recalculateSheets(
+  workbook: WorkbookInstance,
+  sheetIds: Iterable<string | undefined>,
+): void {
+  if (typeof workbook.calculateFormula !== 'function') return
+  const uniqueSheetIds = new Set(sheetIds)
+  for (const id of uniqueSheetIds) {
+    try {
+      workbook.calculateFormula(id)
+    } catch {
+      /* ignore recalculation errors on mock instances */
+    }
   }
 }
 
@@ -566,7 +680,7 @@ export interface ExcelCellRollbackEntry {
   row: number
   col: number
   sheetId?: string
-  previousValue: unknown
+  previousValue: CellRollbackSnapshot
 }
 
 export function validateExcelBatchCommand(
@@ -650,21 +764,12 @@ export function rollbackExcelCellWrites(
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i]
     try {
-      applyCellWrite(workbook, entry.row, entry.col, entry.previousValue, entry.sheetId)
+      restoreCellSnapshot(workbook, entry.row, entry.col, entry.previousValue, entry.sheetId)
     } catch {
       return false
     }
   }
-  if (typeof workbook.calculateFormula === 'function') {
-    const sheetIds = new Set(entries.map((e) => e.sheetId))
-    for (const id of sheetIds) {
-      try {
-        workbook.calculateFormula(id)
-      } catch {
-        /* ignore recalculation errors on mock instances */
-      }
-    }
-  }
+  recalculateSheets(workbook, entries.map((e) => e.sheetId))
   return true
 }
 
@@ -761,27 +866,30 @@ export function setExcelCellsBatch(
     }
     workbook.batchCallApis(apiCalls)
   } else {
-    const applied: Array<{ write: ResolvedCellWrite; previousValue: unknown }> = []
+    const applied: Array<{ write: ResolvedCellWrite; previousSnapshot: CellRollbackSnapshot }> = []
     for (let i = 0; i < resolvedWrites.length; i++) {
       const w = resolvedWrites[i]
-      const previousValue = snapshotCellValue(workbook, w.sheetObj, w.sheetId, w.row, w.col)
+      const previousSnapshot = snapshotCellValue(workbook, w.sheetObj, w.sheetId, w.row, w.col)
       try {
         applyCellWrite(workbook, w.row, w.col, w.value, w.sheetId)
-        applied.push({ write: w, previousValue })
+        applied.push({ write: w, previousSnapshot })
       } catch (err) {
         for (let j = applied.length - 1; j >= 0; j--) {
           const entry = applied[j]
           try {
-            applyCellWrite(
+            restoreCellSnapshot(
               workbook,
               entry.write.row,
               entry.write.col,
-              entry.previousValue,
+              entry.previousSnapshot,
               entry.write.sheetId,
             )
           } catch {
             // best-effort rollback for remaining cells
           }
+        }
+        if (applied.length > 0) {
+          recalculateSheets(workbook, applied.map((entry) => entry.write.sheetId))
         }
         const reason = err instanceof Error ? err.message : String(err)
         return {
@@ -793,16 +901,7 @@ export function setExcelCellsBatch(
       }
     }
 
-    if (typeof workbook.calculateFormula === 'function') {
-      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
-      for (const id of sheetIds) {
-        try {
-          workbook.calculateFormula(id)
-        } catch {
-          /* ignore recalculation errors on mock instances */
-        }
-      }
-    }
+    recalculateSheets(workbook, resolvedWrites.map((w) => w.sheetId))
   }
 
   const updated = resolvedWrites.map((w) => readCellReceipt(workbook, w))
