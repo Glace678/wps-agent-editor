@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import type { Cell, Sheet } from '@fortune-sheet/core'
+import { defaultContext, execfunction, setCellValue, validateCellData } from '@fortune-sheet/core'
+import type { Cell, Context, Sheet } from '@fortune-sheet/core'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
   csvBufferToSheets,
@@ -9,6 +10,11 @@ import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import {
+  excelSheetsShareContentReferences,
+  fingerprintExcelSheets,
+} from '../src/lightweight-office/utils/excel-dirty'
+import { utcDateToExcelSerial } from '../src/lightweight-office/utils/xlsx-values'
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
   clearWorkbookSheetsCache,
@@ -37,7 +43,10 @@ import {
   parseCellAddress,
   uniqueSheetName,
 } from '../src/lightweight-office/utils/xlsx-coordinates'
-import { extractFallbackXlsxComments } from '../src/lightweight-office/utils/xlsx-comments'
+import {
+  extractFallbackXlsxComments,
+  extractXlsxCommentMetadata,
+} from '../src/lightweight-office/utils/xlsx-comments'
 import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
@@ -673,7 +682,10 @@ async function assertStrictFormatAndCellValues() {
     const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
     const sheets = await xlsxBufferToSheets(sourceBuffer)
     const firstCell = sheets[0].celldata?.find(({ r, c }) => r === 0 && c === 0)?.v
-    assert.equal(firstCell?.v, '2025-03-09T02:30:45.001')
+    assert.equal(firstCell?.v, utcDateToExcelSerial(stamp))
+    assert.equal(firstCell?.m, '2025-03-09 02:30:45.001')
+    assert.equal(firstCell?.ct?.t, 'd')
+    assert.equal(firstCell?.ct?.fa, 'yyyy-mm-dd hh:mm:ss.000')
     const dateFormula = sheets[0].celldata?.find(({ r, c }) => r === 1 && c === 0)?.v
     assert.equal(dateFormula?.f, '=A1')
     assert.equal(dateFormula?.ct?.t, 'd')
@@ -1346,6 +1358,148 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
   assert.equal((await extractFallbackXlsxComments(asArrayBuffer(new TextEncoder().encode('not-a-zip-comments')))).size, 0)
 }
 
+async function assertCommentVisibilityRoundtripAndDirtyTracking(): Promise<void> {
+  // 1. Export + reopen preserves pinned visibility (`isShow: true`) while keeping hidden comments (`isShow: false`) hidden,
+  //    including blank-only comment cells and multi-sheet workbooks where earlier sheets have no comments.
+  const sheets: Sheet[] = [
+    {
+      name: 'NoComments',
+      id: 'no-comments',
+      order: 0,
+      status: 1,
+      row: 84,
+      column: 60,
+      celldata: [{ r: 0, c: 0, v: { v: 'Plain', m: 'Plain' } }],
+    },
+    {
+      name: 'CommentVis',
+      id: 'comment-vis',
+      order: 1,
+      status: 0,
+      row: 84,
+      column: 60,
+      celldata: [
+        {
+          r: 0,
+          c: 0,
+          v: {
+            v: 'Pinned',
+            m: 'Pinned',
+            ps: { left: null, top: null, width: null, height: null, value: 'Visible note', isShow: true },
+          },
+        },
+        {
+          r: 1,
+          c: 0,
+          v: {
+            v: 'Hidden',
+            m: 'Hidden',
+            ps: { left: null, top: null, width: null, height: null, value: 'Hidden note', isShow: false },
+          },
+        },
+        {
+          r: 2,
+          c: 2,
+          v: {
+            ps: { left: null, top: null, width: null, height: null, value: 'Blank pinned note', isShow: true },
+          },
+        },
+      ],
+    },
+  ]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sheets)
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const vmlXml = await exportedZip.file('xl/drawings/vmlDrawing2.vml')!.async('string')
+  assert.match(vmlXml, /visibility:visible/i)
+  assert.match(vmlXml, /<x:Visible\/>/i)
+
+  const reopened = await xlsxBufferToSheets(exportedBuf)
+  const visSheet = reopened[1]
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.ps?.value, 'Visible note')
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v?.ps?.isShow, true)
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v?.ps?.value, 'Hidden note')
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v?.ps?.isShow, false)
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 2 && cell.c === 2)?.v?.ps?.value, 'Blank pinned note')
+  assert.equal(visSheet.celldata?.find((cell) => cell.r === 2 && cell.c === 2)?.v?.ps?.isShow, true)
+
+  // 2. Import VML edge cases: <x:Visible/> only, CSS visibility:visible only, <x:Visible>False</x:Visible>, and missing VML.
+  const vmlWb = new ExcelJS.Workbook()
+  const vmlWs = vmlWb.addWorksheet('VmlEdge')
+  vmlWs.getCell('A1').value = 'TagOnly'
+  vmlWs.getCell('A1').note = 'visible via x:Visible'
+  vmlWs.getCell('A2').value = 'StyleOnly'
+  vmlWs.getCell('A2').note = 'visible via style'
+  vmlWs.getCell('A3').value = 'ExplicitFalse'
+  vmlWs.getCell('A3').note = 'explicitly hidden'
+  const vmlBuf = asArrayBuffer((await vmlWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+
+  const customVmlZip = await JSZip.loadAsync(vmlBuf)
+  const origVml = await customVmlZip.file('xl/drawings/vmlDrawing1.vml')!.async('string')
+  const patchedVml = origVml
+    // A1 (row 0, col 0): keep visibility:hidden in style, add <x:Visible/>
+    .replace(
+      /(<x:Row>0<\/x:Row><x:Column>0<\/x:Column>)(<\/x:ClientData>)/,
+      '$1<x:Visible/>$2',
+    )
+    // A2 (row 1, col 0): change style to visibility:visible without <x:Visible/>
+    .replace(
+      /(<v:shape\b[^>]*?visibility:)hidden([^>]*>(?:(?!<\/v:shape>)[\s\S])*?<x:Row>1<\/x:Row><x:Column>0<\/x:Column>)/,
+      '$1visible$2',
+    )
+    // A3 (row 2, col 0): explicit <x:Visible>False</x:Visible>
+    .replace(
+      /(<x:Row>2<\/x:Row><x:Column>0<\/x:Column>)(<\/x:ClientData>)/,
+      '$1<x:Visible>False</x:Visible>$2',
+    )
+  customVmlZip.file('xl/drawings/vmlDrawing1.vml', patchedVml)
+  const [vmlImported] = await xlsxBufferToSheets(
+    Uint8Array.from(await customVmlZip.generateAsync({ type: 'uint8array' })).buffer,
+  )
+  assert.equal(vmlImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps?.isShow, true)
+  assert.equal(vmlImported.celldata?.find((c) => c.r === 1 && c.c === 0)?.v?.ps?.isShow, true)
+  assert.equal(vmlImported.celldata?.find((c) => c.r === 2 && c.c === 0)?.v?.ps?.isShow, false)
+
+  // Missing VML drawing defaults gracefully to isShow: false (both valid no-VML XLSX and dangling VML rel).
+  const danglingVmlZip = await JSZip.loadAsync(vmlBuf)
+  danglingVmlZip.remove('xl/drawings/vmlDrawing1.vml')
+  const danglingVmlBuf = Uint8Array.from(await danglingVmlZip.generateAsync({ type: 'uint8array' })).buffer
+  const danglingMeta = await extractXlsxCommentMetadata(danglingVmlBuf)
+  assert.equal(danglingMeta.visibleCommentsBySheet.size, 0)
+  assert.equal(danglingMeta.fallbackCommentsBySheet.get(0)?.[0]?.isShow, false)
+
+  const noVmlZip = await JSZip.loadAsync(vmlBuf)
+  noVmlZip.remove('xl/drawings/vmlDrawing1.vml')
+  const sheet1Rels = await noVmlZip.file('xl/worksheets/_rels/sheet1.xml.rels')!.async('string')
+  noVmlZip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    sheet1Rels.replace(/<Relationship\b[^>]*vmlDrawing[^>]*\/>/i, ''),
+  )
+  const sheet1Xml = await noVmlZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  noVmlZip.file(
+    'xl/worksheets/sheet1.xml',
+    sheet1Xml.replace(/<legacyDrawing\b[^>]*\/>/i, ''),
+  )
+  const [noVmlImported] = await xlsxBufferToSheets(
+    Uint8Array.from(await noVmlZip.generateAsync({ type: 'uint8array' })).buffer,
+  )
+  assert.equal(noVmlImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps?.value, 'visible via x:Visible')
+  assert.equal(noVmlImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps?.isShow, false)
+
+  // 3. Toggling ps.isShow must change fingerprintExcelSheets.
+  const fpPinned = fingerprintExcelSheets(reopened)
+  const toggled = reopened.map((s, idx) => (idx !== 1
+    ? s
+    : {
+        ...s,
+        celldata: s.celldata?.map((cell) => (cell.r === 0 && cell.c === 0 && cell.v?.ps
+          ? { ...cell, v: { ...cell.v, ps: { ...cell.v.ps, isShow: false } } }
+          : cell)),
+      }))
+  const fpUnpinned = fingerprintExcelSheets(toggled)
+  assert.notEqual(fpPinned, fpUnpinned)
+}
+
 async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
   const workbook = new ExcelJS.Workbook()
   const ws = workbook.addWorksheet('CfEdgeCases')
@@ -1493,6 +1647,160 @@ async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
   }).conditionalFormattings
   assert.equal(exportedCf[0].rules[0].formulae?.[0], 'NOT(ISERROR(SEARCH("hello",A1)))')
   assert.equal(exportedCf[1].rules[0].formulae?.[0], 'NOT(ISERROR(SEARCH("say ""hi""",B1)))')
+}
+
+async function assertTop10AverageAndUniqueCfRoundtrip(): Promise<void> {
+  type CfRuleShape = {
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    cellrange?: Array<{ row: number[]; column: number[] }>
+    format?: { textColor: string | null; cellColor: string | null }
+  }
+
+  const expectedRules: CfRuleShape[] = [
+    {
+      type: 'default',
+      conditionName: 'top10',
+      conditionValue: ['5'],
+      cellrange: [{ row: [0, 9], column: [0, 0] }],
+      format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+    },
+    {
+      type: 'default',
+      conditionName: 'top10_percent',
+      conditionValue: ['15'],
+      cellrange: [{ row: [0, 9], column: [1, 1] }],
+      format: { textColor: '#006100', cellColor: '#C6EFCE' },
+    },
+    {
+      type: 'default',
+      conditionName: 'last10',
+      conditionValue: ['8'],
+      cellrange: [{ row: [0, 9], column: [2, 2] }],
+      format: { textColor: '#9C6500', cellColor: '#FFEB9C' },
+    },
+    {
+      type: 'default',
+      conditionName: 'last10_percent',
+      conditionValue: ['20'],
+      cellrange: [{ row: [0, 9], column: [3, 3] }],
+      format: { textColor: '#1F497D', cellColor: '#D9E1F2' },
+    },
+    {
+      type: 'default',
+      conditionName: 'aboveAverage',
+      conditionValue: ['aboveAverage'],
+      cellrange: [{ row: [0, 9], column: [4, 4] }],
+      format: { textColor: '#006100', cellColor: '#E2EFDA' },
+    },
+    {
+      type: 'default',
+      conditionName: 'belowAverage',
+      conditionValue: ['belowAverage'],
+      cellrange: [{ row: [0, 9], column: [5, 5] }],
+      format: { textColor: '#9C0006', cellColor: '#FCE4D6' },
+    },
+    {
+      type: 'default',
+      conditionName: 'duplicateValue',
+      conditionValue: ['0'],
+      cellrange: [{ row: [0, 9], column: [6, 6] }],
+      format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+    },
+    {
+      type: 'default',
+      conditionName: 'duplicateValue',
+      conditionValue: ['1'],
+      cellrange: [{ row: [0, 9], column: [6, 6] }],
+      format: { textColor: '#006100', cellColor: '#C6EFCE' },
+    },
+  ]
+
+  const sourceSheets: Sheet[] = [{
+    name: 'ItemSelectionCF',
+    id: 'cf-item-selection',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: Array.from({ length: 10 }, (_, r) => ({ r, c: 0, v: { v: (r + 1) * 10, m: String((r + 1) * 10) } })),
+    luckysheet_conditionformat_save: expectedRules,
+  }]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sourceSheets)
+  const sheetXml = await (await JSZip.loadAsync(exportedBuf)).file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.ok(sheetXml.includes('type="top10"'))
+  assert.ok(sheetXml.includes('rank="5"'))
+  assert.ok(sheetXml.includes('percent="1"'))
+  assert.ok(sheetXml.includes('bottom="1"'))
+  assert.ok(sheetXml.includes('type="aboveAverage"'))
+  assert.ok(sheetXml.includes('aboveAverage="0"'))
+  assert.ok(sheetXml.includes('type="duplicateValues"'))
+  assert.ok(sheetXml.includes('type="uniqueValues"'))
+
+  const reimportedSheets = await xlsxBufferToSheets(exportedBuf)
+  const actualRules = (reimportedSheets[0].luckysheet_conditionformat_save ?? []) as CfRuleShape[]
+  assert.equal(actualRules.length, expectedRules.length)
+  assert.deepEqual(actualRules, expectedRules)
+
+  // Edge cases: invalid/missing rank clamps to 10; omitted aboveAverage defaults to true; synthetic above:false maps to belowAverage.
+  const edgeRules = collectFortuneConditionalFormats({
+    conditionalFormattings: [
+      {
+        ref: 'A1:A5',
+        rules: [
+          { type: 'top10', rank: undefined, style: { font: { color: { argb: 'FF112233' } } } },
+          { type: 'top10', rank: 0, bottom: true, style: {} },
+          { type: 'top10', rank: -5, percent: true, style: {} },
+          { type: 'top10', rank: Number.NaN, bottom: true, percent: true, style: {} },
+          { type: 'aboveAverage', style: {} },
+          { type: 'aboveAverage', above: false, style: {} },
+          { type: 'uniqueValues', style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC6EFCE' } } } },
+        ],
+      },
+    ],
+  } as unknown as ExcelJS.Worksheet, []) as CfRuleShape[] | undefined
+  assert.equal(edgeRules?.length, 7)
+  assert.equal(edgeRules?.[0].conditionName, 'top10')
+  assert.deepEqual(edgeRules?.[0].conditionValue, ['10'])
+  assert.equal(edgeRules?.[0].format?.textColor, '#112233')
+  assert.equal(edgeRules?.[1].conditionName, 'last10')
+  assert.deepEqual(edgeRules?.[1].conditionValue, ['10'])
+  assert.equal(edgeRules?.[2].conditionName, 'top10_percent')
+  assert.deepEqual(edgeRules?.[2].conditionValue, ['10'])
+  assert.equal(edgeRules?.[3].conditionName, 'last10_percent')
+  assert.deepEqual(edgeRules?.[3].conditionValue, ['10'])
+  assert.equal(edgeRules?.[4].conditionName, 'aboveAverage')
+  assert.deepEqual(edgeRules?.[4].conditionValue, ['aboveAverage'])
+  assert.equal(edgeRules?.[5].conditionName, 'belowAverage')
+  assert.deepEqual(edgeRules?.[5].conditionValue, ['belowAverage'])
+  assert.equal(edgeRules?.[6].conditionName, 'duplicateValue')
+  assert.deepEqual(edgeRules?.[6].conditionValue, ['1'])
+  assert.equal(edgeRules?.[6].format?.cellColor, '#C6EFCE')
+
+  // Export with invalid rank clamps to 10.
+  const invalidRankBuf = await sheetsToXlsxBuffer([{
+    name: 'InvalidRank',
+    id: 'cf-invalid-rank',
+    order: 0,
+    status: 1,
+    row: 10,
+    column: 5,
+    celldata: [{ r: 0, c: 0, v: { v: 1, m: '1' } }],
+    luckysheet_conditionformat_save: [{
+      type: 'default',
+      conditionName: 'top10',
+      conditionValue: ['not-a-number'],
+      cellrange: [{ row: [0, 4], column: [0, 0] }],
+      format: { textColor: '#AA0000', cellColor: null },
+    }],
+  }])
+  const [invalidRankReimported] = await xlsxBufferToSheets(invalidRankBuf)
+  const invalidRankRules = (invalidRankReimported.luckysheet_conditionformat_save ?? []) as CfRuleShape[]
+  assert.equal(invalidRankRules.length, 1)
+  assert.equal(invalidRankRules[0].conditionName, 'top10')
+  assert.deepEqual(invalidRankRules[0].conditionValue, ['10'])
 }
 
 async function assertMergedCellEdgeBordersAndBorderNone(): Promise<void> {
@@ -1792,6 +2100,563 @@ function assertAgentExcelMergedCellsAndBatchRollback(): void {
   ])
 }
 
+async function assertDateValidationOperatorsAndErrorMessages(): Promise<void> {
+  const previousTimeZone = process.env.TZ
+  try {
+    // Exercise non-UTC timezone to verify UTC calendar date normalization never shifts by a day.
+    process.env.TZ = 'America/Los_Angeles'
+
+    const workbook = new ExcelJS.Workbook()
+    const ws = workbook.addWorksheet('DateValidation')
+    const dvApi = (ws as unknown as {
+      dataValidations: { add(address: string, validation: unknown): void }
+    }).dataValidations
+
+    const bound1 = new Date(Date.UTC(2025, 5, 1)) // 2025-06-01
+    const bound2 = new Date(Date.UTC(2025, 5, 30)) // 2025-06-30
+
+    dvApi.add('A1', {
+      type: 'date',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorStyle: 'stop',
+      errorTitle: 'Date Too Late',
+      error: 'Must be earlier than 2025-06-01',
+      showInputMessage: true,
+      promptTitle: 'Deadline',
+      prompt: 'Enter a date before June 1',
+    })
+    dvApi.add('A2', {
+      type: 'date',
+      operator: 'lessThanOrEqual',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Cutoff',
+      error: 'Must be on or before 2025-06-01',
+    })
+    dvApi.add('A3', {
+      type: 'date',
+      operator: 'greaterThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Date Too Early',
+      error: 'Must be later than 2025-06-01',
+    })
+    dvApi.add('A4', {
+      type: 'date',
+      operator: 'greaterThanOrEqual',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Start Date',
+      error: 'Must be on or after 2025-06-01',
+    })
+    dvApi.add('A5', {
+      type: 'date',
+      operator: 'between',
+      allowBlank: true,
+      formulae: [bound1, bound2],
+    })
+    dvApi.add('A6', {
+      type: 'date',
+      operator: 'notBetween',
+      allowBlank: true,
+      formulae: [bound1, bound2],
+    })
+    dvApi.add('A7', {
+      type: 'date',
+      operator: 'equal',
+      allowBlank: true,
+      formulae: [bound1],
+    })
+    dvApi.add('A8', {
+      type: 'date',
+      operator: 'notEqual',
+      allowBlank: true,
+      formulae: [bound1],
+    })
+    dvApi.add('B1', {
+      type: 'date',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Error B1',
+      error: 'Message B1',
+    })
+    dvApi.add('B2', {
+      type: 'date',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [bound1],
+      showErrorMessage: true,
+      errorTitle: 'Error B2',
+      error: 'Message B2',
+    })
+    dvApi.add('C1', {
+      type: 'whole',
+      operator: 'lessThan',
+      allowBlank: true,
+      formulae: [10],
+    })
+    dvApi.add('C2', {
+      type: 'textLength',
+      operator: 'greaterThanOrEqual',
+      allowBlank: true,
+      formulae: [3],
+    })
+
+    const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
+    const [imported] = await xlsxBufferToSheets(sourceBuffer)
+    const dv = imported.dataVerification as Record<string, Record<string, unknown>> | undefined
+    assert.ok(dv)
+
+    assert.equal(dv['0_0']?.type, 'date')
+    assert.equal(dv['0_0']?.type2, 'earlierThan')
+    assert.equal(dv['0_0']?.value1, '2025-06-01')
+    assert.equal(dv['0_0']?.errorTitle, 'Date Too Late')
+    assert.equal(dv['0_0']?.error, 'Must be earlier than 2025-06-01')
+    assert.equal(dv['0_0']?.errorStyle, 'stop')
+    assert.equal(dv['0_0']?.promptTitle, 'Deadline')
+    assert.equal(dv['0_0']?.hintText, 'Enter a date before June 1')
+
+    assert.equal(dv['1_0']?.type2, 'noLaterThan')
+    assert.equal(dv['1_0']?.value1, '2025-06-01')
+    assert.equal(dv['2_0']?.type2, 'laterThan')
+    assert.equal(dv['2_0']?.value1, '2025-06-01')
+    assert.equal(dv['3_0']?.type2, 'noEarlierThan')
+    assert.equal(dv['3_0']?.value1, '2025-06-01')
+
+    assert.equal(dv['4_0']?.type2, 'between')
+    assert.equal(dv['4_0']?.value1, '2025-06-01')
+    assert.equal(dv['4_0']?.value2, '2025-06-30')
+    assert.equal(dv['5_0']?.type2, 'notBetween')
+    assert.equal(dv['6_0']?.type2, 'equal')
+    assert.equal(dv['7_0']?.type2, 'notEqualTo')
+
+    assert.equal(dv['0_2']?.type, 'number_integer')
+    assert.equal(dv['0_2']?.type2, 'lessThan')
+    assert.equal(dv['1_2']?.type, 'text_length')
+    assert.equal(dv['1_2']?.type2, 'greaterOrEqualTo')
+
+    const ctx = { lang: 'en' } as unknown as Context
+    assert.equal(validateCellData(ctx, dv['0_0'], '2025-05-31'), true)
+    assert.equal(validateCellData(ctx, dv['0_0'], '2025-06-01'), false)
+    assert.equal(validateCellData(ctx, dv['0_0'], '2025-06-15'), false)
+    assert.equal(validateCellData(ctx, dv['1_0'], '2025-06-01'), true)
+    assert.equal(validateCellData(ctx, dv['1_0'], '2025-06-02'), false)
+    assert.equal(validateCellData(ctx, dv['2_0'], '2025-06-02'), true)
+    assert.equal(validateCellData(ctx, dv['2_0'], '2025-06-01'), false)
+    assert.equal(validateCellData(ctx, dv['3_0'], '2025-06-01'), true)
+    assert.equal(validateCellData(ctx, dv['3_0'], '2025-05-31'), false)
+    assert.equal(validateCellData(ctx, dv['4_0'], '2025-06-15'), true)
+    assert.equal(validateCellData(ctx, dv['4_0'], '2025-07-01'), false)
+
+    const exportedBuffer = await sheetsToXlsxBuffer([imported])
+    const reloaded = new ExcelJS.Workbook()
+    await reloaded.xlsx.load(exportedBuffer as never)
+    const reloadedWs = reloaded.getWorksheet('DateValidation')
+    assert.ok(reloadedWs)
+    const model = (reloadedWs as unknown as {
+      dataValidations: {
+        model: Record<string, {
+          type: string
+          operator?: string
+          formulae: unknown[]
+          errorTitle?: string
+          error?: string
+          errorStyle?: string
+          promptTitle?: string
+          prompt?: string
+        }>
+      }
+    }).dataValidations.model
+
+    assert.equal(model.A1?.type, 'date')
+    assert.equal(model.A1?.operator, 'lessThan')
+    assert.equal(model.A1?.errorTitle, 'Date Too Late')
+    assert.equal(model.A1?.error, 'Must be earlier than 2025-06-01')
+    assert.equal(model.A1?.errorStyle, 'stop')
+    assert.equal(model.A1?.promptTitle, 'Deadline')
+    assert.equal(model.A1?.prompt, 'Enter a date before June 1')
+    assert.ok(model.A1?.formulae[0] instanceof Date)
+    assert.equal((model.A1?.formulae[0] as Date).toISOString().slice(0, 10), '2025-06-01')
+
+    assert.equal(model.A2?.operator, 'lessThanOrEqual')
+    assert.equal(model.A2?.errorTitle, 'Cutoff')
+    assert.equal(model.A2?.error, 'Must be on or before 2025-06-01')
+    assert.equal(model.A3?.operator, 'greaterThan')
+    assert.equal(model.A3?.errorTitle, 'Date Too Early')
+    assert.equal(model.A3?.error, 'Must be later than 2025-06-01')
+    assert.equal(model.A4?.operator, 'greaterThanOrEqual')
+    assert.equal(model.A4?.errorTitle, 'Start Date')
+    assert.equal(model.A4?.error, 'Must be on or after 2025-06-01')
+    assert.equal(model.A5?.operator, 'between')
+    assert.equal(model.A6?.operator, 'notBetween')
+    assert.equal(model.A7?.operator, 'equal')
+    assert.equal(model.A8?.operator, 'notEqual')
+
+    assert.equal(model.B1?.errorTitle, 'Error B1')
+    assert.equal(model.B1?.error, 'Message B1')
+    assert.equal(model.B2?.errorTitle, 'Error B2')
+    assert.equal(model.B2?.error, 'Message B2')
+
+    const directDv = collectFortuneDataVerification({
+      rowCount: 10,
+      columnCount: 5,
+      dataValidations: {
+        model: {
+          A1: { type: 'date', operator: 'lessThan', formulae: [45672] },
+          A2: { type: 'date', operator: 'greaterThanOrEqual', formulae: ['45672'] },
+          A3: { type: 'date', operator: 'greaterThan', formulae: ['=TODAY()'] },
+          A4: { type: 'date', operator: 'lessThanOrEqual', formulae: ['TODAY()'] },
+        },
+      },
+    } as unknown as ExcelJS.Worksheet) as Record<string, Record<string, unknown>> | undefined
+    assert.ok(directDv)
+    assert.equal(directDv['0_0']?.type2, 'earlierThan')
+    assert.equal(directDv['0_0']?.value1, '2025-01-15')
+    assert.equal(directDv['1_0']?.type2, 'noEarlierThan')
+    assert.equal(directDv['1_0']?.value1, '2025-01-15')
+    assert.equal(directDv['2_0']?.type2, 'laterThan')
+    assert.equal(directDv['2_0']?.value1, '=TODAY()')
+    assert.equal(directDv['3_0']?.type2, 'noLaterThan')
+    assert.equal(directDv['3_0']?.value1, 'TODAY()')
+  } finally {
+    if (previousTimeZone === undefined) delete process.env.TZ
+    else process.env.TZ = previousTimeZone
+  }
+}
+
+async function assertWorksheetMetadataRoundtrip(): Promise<void> {
+  const sourceSheets: Sheet[] = [
+    {
+      name: 'ThirdByOrder',
+      id: 's_third',
+      order: 2,
+      status: 0,
+      color: '#FF3366',
+      showGridLines: 0,
+      frozen: { type: 'both', range: { row_focus: 1, column_focus: 0 } },
+      celldata: [{ r: 0, c: 0, v: { v: 'third', m: 'third' } }],
+    },
+    {
+      name: 'FirstByOrder',
+      id: 's_first',
+      order: 0,
+      status: 0,
+      color: 'not-a-color',
+      celldata: [{ r: 0, c: 0, v: { v: 'first', m: 'first' } }],
+    },
+    {
+      name: 'SecondActive',
+      id: 's_second',
+      order: 1,
+      status: 1,
+      color: 'rgb(16, 128, 255)',
+      showGridLines: false,
+      celldata: [{ r: 0, c: 0, v: { v: 'second', m: 'second' } }],
+    },
+  ]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sourceSheets)
+  assert.deepEqual(sourceSheets.map((s) => s.name), ['ThirdByOrder', 'FirstByOrder', 'SecondActive'])
+
+  const inspectedWb = new ExcelJS.Workbook()
+  await inspectedWb.xlsx.load(exportedBuf as never)
+  assert.deepEqual(inspectedWb.worksheets.map((ws) => ws.name), ['FirstByOrder', 'SecondActive', 'ThirdByOrder'])
+  assert.equal(inspectedWb.views?.[0]?.activeTab, 1)
+  assert.equal(inspectedWb.getWorksheet('FirstByOrder')?.properties?.tabColor, undefined)
+  assert.equal(inspectedWb.getWorksheet('SecondActive')?.properties?.tabColor?.argb, 'FF1080FF')
+  assert.equal(inspectedWb.getWorksheet('ThirdByOrder')?.properties?.tabColor?.argb, 'FFFF3366')
+  assert.notEqual(inspectedWb.getWorksheet('FirstByOrder')?.views?.[0]?.showGridLines, false)
+  assert.equal(inspectedWb.getWorksheet('SecondActive')?.views?.[0]?.showGridLines, false)
+  const thirdView = inspectedWb.getWorksheet('ThirdByOrder')?.views?.[0]
+  assert.equal(thirdView?.showGridLines, false)
+  assert.equal(thirdView?.state, 'frozen')
+  assert.equal((thirdView as ExcelJS.WorksheetViewFrozen).xSplit, 1)
+  assert.equal((thirdView as ExcelJS.WorksheetViewFrozen).ySplit, 2)
+
+  const reopened = await xlsxBufferToSheets(exportedBuf)
+  assert.deepEqual(reopened.map((s) => s.name), ['FirstByOrder', 'SecondActive', 'ThirdByOrder'])
+  assert.deepEqual(reopened.map((s) => s.order), [0, 1, 2])
+  assert.deepEqual(reopened.map((s) => s.status), [0, 1, 0])
+  assert.equal(reopened[0].color, undefined)
+  assert.equal(reopened[1].color, '#1080FF')
+  assert.equal(reopened[2].color, '#FF3366')
+  assert.equal(reopened[0].showGridLines, undefined)
+  assert.equal(reopened[1].showGridLines, 0)
+  assert.equal(reopened[2].showGridLines, 0)
+  assert.deepEqual(reopened[2].frozen, { type: 'both', range: { row_focus: 1, column_focus: 0 } })
+
+  const hiddenFirstWb = new ExcelJS.Workbook()
+  const hiddenWs = hiddenFirstWb.addWorksheet('HiddenFirst')
+  hiddenWs.state = 'hidden'
+  hiddenWs.getCell('A1').value = 'secret'
+  const visibleWs = hiddenFirstWb.addWorksheet('VisibleSecond', {
+    properties: { tabColor: { theme: 4 } },
+    views: [{ showGridLines: false }],
+  })
+  visibleWs.getCell('A1').value = 'shown'
+  hiddenFirstWb.views = [{
+    x: 0,
+    y: 0,
+    width: 12000,
+    height: 24000,
+    firstSheet: 0,
+    activeTab: 0,
+    visibility: 'visible',
+  }]
+  const hiddenFirstBuf = asArrayBuffer(await hiddenFirstWb.xlsx.writeBuffer() as ArrayBuffer | Uint8Array)
+  const hiddenFirstSheets = await xlsxBufferToSheets(hiddenFirstBuf)
+  assert.deepEqual(hiddenFirstSheets.map((s) => s.hide), [1, 0])
+  assert.deepEqual(hiddenFirstSheets.map((s) => s.status), [0, 1])
+  assert.equal(hiddenFirstSheets[1].color, '#4F81BD')
+  assert.equal(hiddenFirstSheets[1].showGridLines, 0)
+
+  const exportedHiddenActiveBuf = await sheetsToXlsxBuffer([
+    { name: 'Hidden', id: 'h1', order: 0, hide: 1, status: 1, celldata: [] },
+    { name: 'Visible', id: 'v1', order: 1, hide: 0, status: 0, celldata: [] },
+  ])
+  const reloadedHiddenActive = new ExcelJS.Workbook()
+  await reloadedHiddenActive.xlsx.load(exportedHiddenActiveBuf as never)
+  assert.equal(reloadedHiddenActive.views?.[0]?.activeTab, 1)
+
+  const allHiddenBuf = await sheetsToXlsxBuffer([
+    { name: 'H1', id: 'all_h1', order: 0, hide: 1, status: 0, celldata: [] },
+    { name: 'H2', id: 'all_h2', order: 1, hide: 1, status: 0, celldata: [] },
+  ])
+  const allHiddenSheets = await xlsxBufferToSheets(allHiddenBuf)
+  assert.deepEqual(allHiddenSheets.map((s) => s.hide), [1, 1])
+  assert.deepEqual(allHiddenSheets.map((s) => s.status), [1, 0])
+
+  const base = [{ ...reopened[0] }]
+  const colored = [{ ...reopened[0], color: '#22AA44' }]
+  const gridHidden = [{ ...reopened[0], showGridLines: 0 }]
+  assert.equal(excelSheetsShareContentReferences(base, colored), false)
+  assert.notEqual(fingerprintExcelSheets(base), fingerprintExcelSheets(colored))
+  assert.equal(excelSheetsShareContentReferences(base, gridHidden), false)
+  assert.notEqual(fingerprintExcelSheets(base), fingerprintExcelSheets(gridHidden))
+}
+
+async function assertAutoFilterHardeningAndUnsupportedFilters(): Promise<void> {
+  // Verify XML control-char stripping, attribute escaping, filter-only hidden rows export,
+  // and graceful skipping of unsupported <customFilters>/<dynamicFilter>/<colorFilter>.
+  const sourceSheets: Sheet[] = [{
+    name: 'Staff',
+    id: 'staff-sheet',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 8,
+    filter_select: { row: [0, 5], column: [0, 2] },
+    filter: {
+      '1': {
+        caljs: {},
+        rowhidden: { '2': 0, '4': 0 },
+        optionstate: true,
+        str: 0,
+        edr: 5,
+        cindex: 1,
+        stc: 0,
+        edc: 2,
+      },
+      '2': {
+        caljs: {},
+        rowhidden: { '3': 0 },
+        optionstate: true,
+        str: 0,
+        edr: 5,
+        cindex: 2,
+        stc: 0,
+        edc: 2,
+      },
+    },
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Name', m: 'Name' } },
+      { r: 0, c: 1, v: { v: 'Department', m: 'Department' } },
+      { r: 0, c: 2, v: { v: 'Team', m: 'Team' } },
+      { r: 1, c: 0, v: { v: 'Alice', m: 'Alice' } },
+      { r: 1, c: 1, v: { v: 'Eng', m: 'Eng' } },
+      { r: 1, c: 2, v: { v: 'R&D <"Core"> & \'Ops\'\u0007', m: 'R&D <"Core"> & \'Ops\'\u0007' } },
+      { r: 2, c: 0, v: { v: 'Bob', m: 'Bob' } },
+      { r: 2, c: 1, v: { v: 'Sales', m: 'Sales' } },
+      { r: 2, c: 2, v: { v: 'EMEA', m: 'EMEA' } },
+      { r: 3, c: 0, v: { v: 'Carol', m: 'Carol' } },
+      { r: 3, c: 1, v: { v: 'Eng', m: 'Eng' } },
+      { r: 3, c: 2, v: { v: 'Legacy', m: 'Legacy' } },
+      { r: 4, c: 0, v: { v: 'Dave', m: 'Dave' } },
+      { r: 4, c: 1, v: { v: 'HR', m: 'HR' } },
+      { r: 4, c: 2, v: { v: 'People', m: 'People' } },
+      { r: 5, c: 0, v: { v: 'Eve', m: 'Eve' } },
+      { r: 5, c: 1, v: { v: 'Eng', m: 'Eng' } },
+    ],
+  }]
+
+  const exportedBuffer = await sheetsToXlsxBuffer(sourceSheets)
+  const zip = await JSZip.loadAsync(exportedBuffer)
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml)
+  assert.ok(sheetXml.includes('<autoFilter ref="A1:C6">'))
+  assert.ok(sheetXml.includes('<filterColumn colId="1"><filters><filter val="Eng"/></filters></filterColumn>'))
+  assert.ok(sheetXml.includes('val="R&amp;D &lt;&quot;Core&quot;&gt; &amp; &apos;Ops&apos;"'))
+  assert.equal(sheetXml.includes('\u0007'), false, 'illegal XML 1.0 control chars must be stripped')
+
+  // Even without config.rowhidden on sourceSheet, exportSheetLayout must mark filtered rows hidden.
+  const reloadedWb = new ExcelJS.Workbook()
+  await reloadedWb.xlsx.load(exportedBuffer as never)
+  const reloadedWs = reloadedWb.getWorksheet('Staff')!
+  assert.equal(reloadedWs.getRow(2).hidden, false)
+  assert.equal(reloadedWs.getRow(3).hidden, true)
+  assert.equal(reloadedWs.getRow(4).hidden, true)
+  assert.equal(reloadedWs.getRow(5).hidden, true)
+  assert.equal(reloadedWs.getRow(6).hidden, false)
+
+  // Unsupported custom/dynamic/color filter XML elements must be skipped without fabricating bogus entries.
+  const mixedXml = sheetXml.replace(
+    '</autoFilter>',
+    '<filterColumn colId="0">'
+      + '<customFilters><customFilter operator="greaterThan" val="A"/></customFilters>'
+      + '<dynamicFilter type="aboveAverage"/>'
+      + '<colorFilter dxfId="0"/>'
+      + '</filterColumn></autoFilter>',
+  )
+  zip.file('xl/worksheets/sheet1.xml', mixedXml)
+  const mixedBuffer = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+  const [reopenedMixed] = await xlsxBufferToSheets(mixedBuffer)
+  assert.deepEqual(reopenedMixed.filter_select, { row: [0, 5], column: [0, 2] })
+  assert.equal(reopenedMixed.filter?.['0'], undefined)
+  assert.equal(reopenedMixed.filter?.['1']?.optionstate, true)
+  assert.deepEqual(reopenedMixed.filter?.['1']?.rowhidden, { '2': 0, '4': 0 })
+}
+
+async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
+  const ctx = defaultContext(null as never)
+  ctx.currentSheetId = 'date-sheet'
+  const grid: Array<Array<Cell | null>> = Array.from({ length: 6 }, () => Array.from({ length: 6 }, () => null))
+  ctx.luckysheetfile = [{
+    id: 'date-sheet',
+    name: 'Dates',
+    data: grid,
+  }]
+
+  const evalOnly = (formula: string) =>
+    execfunction(ctx, formula, undefined as unknown as number, undefined as unknown as number)
+
+  const evalToCell = (formula: string, r: number, c: number): Cell => {
+    const [, value, normalizedFormula] = execfunction(ctx, formula, r, c, 'date-sheet')
+    setCellValue(ctx, r, c, grid, { v: value, f: normalizedFormula })
+    const cell = grid[r][c]
+    assert.ok(cell, `expected cell at (${r},${c}) after evaluating ${formula}`)
+    return cell
+  }
+
+  const a1 = evalToCell('=DATE(2025,1,15)', 0, 0)
+  assert.equal(a1.v, 45672)
+  assert.deepEqual(a1.ct, { fa: 'yyyy-mm-dd', t: 'd' })
+  assert.equal(a1.m, '2025-01-15')
+
+  assert.equal(evalOnly('=DATE(2025,1,15)+1')[1], 45673)
+  const a2 = evalToCell('=DATE(2025,1,15)+7', 1, 0)
+  assert.equal(a2.v, 45679)
+
+  const c1 = evalToCell('=EDATE("2020-01-31", 1)', 0, 2)
+  assert.equal(c1.v, 43890)
+  assert.deepEqual(c1.ct, { fa: 'yyyy-mm-dd', t: 'd' })
+  assert.equal(c1.m, '2020-02-29')
+  assert.equal(evalOnly('=EDATE("2021-01-31", 1)')[1], 44255)
+  assert.equal(evalOnly('=EDATE("2020-03-31", -1)')[1], 43890)
+
+  const b1 = evalToCell('=EDATE(A1, 1)', 0, 1)
+  assert.equal(b1.v, 45703)
+  assert.equal(b1.m, '2025-02-15')
+
+  const d1 = evalToCell('=B1-A1', 0, 3)
+  assert.equal(d1.v, 31)
+  assert.equal(d1.ct?.t, 'n')
+  assert.equal(d1.m, '31')
+
+  grid[2][0] = { ct: { fa: 'yyyy/mm/dd', t: 'd' } }
+  const a3 = evalToCell('=DATE(2025,1,15)', 2, 0)
+  assert.equal(a3.v, 45672)
+  assert.deepEqual(a3.ct, { fa: 'yyyy/mm/dd', t: 'd' })
+  assert.equal(a3.m, '2025/01/15')
+
+  assert.equal(evalOnly('=DATE(1900,1,1)')[1], 1)
+  assert.equal(evalOnly('=DATE(1900,2,28)')[1], 59)
+  assert.equal(evalOnly('=DATE(1900,3,1)')[1], 61)
+
+  const previousTz = process.env.TZ
+  try {
+    for (const tz of ['America/Los_Angeles', 'Asia/Shanghai']) {
+      process.env.TZ = tz
+      const wb = new ExcelJS.Workbook()
+      const ws = wb.addWorksheet('Report')
+      const jan15 = new Date(Date.UTC(2025, 0, 15))
+      const feb15 = new Date(Date.UTC(2025, 1, 15))
+      ws.getCell('A1').value = jan15
+      ws.getCell('A1').numFmt = 'yyyy-mm-dd'
+      ws.getCell('B1').value = feb15
+      ws.getCell('B1').numFmt = 'yyyy/mm/dd'
+      ws.getCell('C1').value = jan15
+      ws.getCell('C1').numFmt = 'm/d/yyyy'
+      ws.getCell('D1').value = { formula: 'B1-A1', result: 31 }
+      ws.getCell('E1').value = { formula: 'DATE(2025,1,15)+7', result: new Date(Date.UTC(2025, 0, 22)) }
+      ws.getCell('E1').numFmt = 'yyyy-mm-dd'
+
+      const buf = Uint8Array.from(new Uint8Array(await wb.xlsx.writeBuffer())).buffer
+      const imported = await xlsxBufferToSheets(buf)
+      const find = (r: number, c: number) => imported[0].celldata?.find((cell) => cell.r === r && cell.c === c)?.v
+
+      const impA1 = find(0, 0)
+      assert.equal(impA1?.v, 45672, `expected serial 45672 in ${tz}`)
+      assert.equal(impA1?.m, '2025-01-15', `expected yyyy-mm-dd display text in ${tz}`)
+      assert.deepEqual(impA1?.ct, { fa: 'yyyy-mm-dd', t: 'd' })
+
+      const impB1 = find(0, 1)
+      assert.equal(impB1?.v, 45703)
+      assert.equal(impB1?.m, '2025/02/15')
+      assert.deepEqual(impB1?.ct, { fa: 'yyyy/mm/dd', t: 'd' })
+
+      const impC1 = find(0, 2)
+      assert.equal(impC1?.v, 45672)
+      assert.equal(impC1?.m, '1/15/2025')
+      assert.deepEqual(impC1?.ct, { fa: 'm/d/yyyy', t: 'd' })
+
+      const impD1 = find(0, 3)
+      assert.equal(impD1?.v, 31)
+      assert.equal(impD1?.f, '=B1-A1')
+
+      const impE1 = find(0, 4)
+      assert.equal(impE1?.v, 45679)
+      assert.equal(impE1?.m, '2025-01-22')
+      assert.equal(impE1?.f, '=DATE(2025,1,15)+7')
+
+      const exportedBuf = await sheetsToXlsxBuffer(imported)
+      const reopenedWb = new ExcelJS.Workbook()
+      await reopenedWb.xlsx.load(exportedBuf)
+      const reopenedWs = reopenedWb.getWorksheet('Report')
+      assert.ok(reopenedWs)
+      assert.deepEqual(reopenedWs.getCell('A1').value, jan15)
+      assert.equal(reopenedWs.getCell('A1').numFmt, 'yyyy-mm-dd')
+      assert.deepEqual(reopenedWs.getCell('B1').value, feb15)
+      assert.equal(reopenedWs.getCell('B1').numFmt, 'yyyy/mm/dd')
+      assert.deepEqual(reopenedWs.getCell('D1').value, { formula: 'B1-A1', result: 31 })
+      assert.deepEqual(reopenedWs.getCell('E1').value, {
+        formula: 'DATE(2025,1,15)+7',
+        result: new Date(Date.UTC(2025, 0, 22)),
+      })
+    }
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ
+    else process.env.TZ = previousTz
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -1803,11 +2668,17 @@ async function main() {
   await assertMailtoAndUnsafeHyperlinks()
   await assertRenderBudgetAndSheetNameApostrophes()
   await assertBoundedValidationAndRangeCoalescing()
+  await assertDateValidationOperatorsAndErrorMessages()
   await assertBlankCellCommentsFallback()
+  await assertCommentVisibilityRoundtripAndDirtyTracking()
   await assertConditionalFormatDxfAndRulesRoundtrip()
+  await assertTop10AverageAndUniqueCfRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
+  await assertWorksheetMetadataRoundtrip()
+  await assertAutoFilterHardeningAndUnsupportedFilters()
+  await assertDateFormulaSerialsEdateAndXlsxRoundtrip()
   console.log('Excel features round-trip passed')
 }
 

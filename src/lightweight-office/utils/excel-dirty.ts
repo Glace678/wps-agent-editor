@@ -20,7 +20,6 @@ const VOLATILE_SHEET_KEYS = new Set([
   'ch_width',
   'rh_height',
   'zoomRatio',
-  'showGridLines',
   // Active sheet highlight — switching sheets is not an edit.
   'status',
   'luckysheet_alternateformat_save',
@@ -52,12 +51,15 @@ const CONTENT_SCALAR_KEYS = [
   'column',
   'hide',
   'isPivotTable',
+  'color',
+  'showGridLines',
 ] as const
 
 /** Extra sheet properties hashed in sorted key order for deterministic output. */
 const EXTRA_CONTENT_KEYS = [
   'calcChain',
   'chart',
+  'color',
   'config',
   'dataVerification',
   'filter',
@@ -68,6 +70,7 @@ const EXTRA_CONTENT_KEYS = [
   'isPivotTable',
   'luckysheet_conditionformat_save',
   'pivotTable',
+  'showGridLines',
 ] as const
 
 const STYLE_CELL_KEYS = [
@@ -373,8 +376,10 @@ function hashCellContent(state: HashState, cell: Cell | null | undefined): void 
   hashJsonValue(state, c.it ?? null)
   hashJsonValue(state, c.m ?? null)
   hashJsonValue(state, c.mc ?? null)
-  // The exporter persists note text, not popover position or visibility.
-  hashJsonValue(state, (c.ps as Cell['ps'])?.value ?? null)
+  // The exporter persists note text and pinned visibility (`isShow`), not popover position.
+  const ps = c.ps as Cell['ps']
+  hashJsonValue(state, ps?.value ?? null)
+  if (Boolean(ps?.isShow)) mixU32(state, 0x82)
   hashJsonValue(state, c.qp ?? null)
   hashJsonValue(state, c.rt ?? null)
   hashJsonValue(state, c.tb ?? null)
@@ -506,7 +511,13 @@ export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefin
     for (let k = 0; k < EXTRA_CONTENT_KEYS.length; k += 1) {
       const key = EXTRA_CONTENT_KEYS[k]
       if (VOLATILE_SHEET_KEYS.has(key)) continue
-      const extra = record[key]
+      let extra = record[key]
+      if (key === 'color') {
+        if (typeof extra !== 'string' || extra.trim() === '') continue
+      } else if (key === 'showGridLines') {
+        if (extra === 0 || extra === false) extra = 0
+        else continue
+      }
       if (extra === undefined) continue
       mixU32(state, 0xc2)
       mixString(state, key)
