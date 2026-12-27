@@ -19,7 +19,7 @@ use std::{
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
-    State, WebviewWindow,
+    Manager, State, WebviewWindow,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
@@ -108,6 +108,47 @@ pub async fn documents_prepare_word(
     )?))
 }
 
+async fn read_bounded_from_handle(
+    file: &mut tokio::fs::File,
+    observed_len: Option<u64>,
+    max_bytes: u64,
+) -> AppResult<Vec<u8>> {
+    if let Some(len) = observed_len {
+        if len > max_bytes {
+            return Err(AppError::new(
+                crate::error::codes::FILE_TOO_LARGE,
+                "File exceeds the 100 MiB IPC read limit",
+            ));
+        }
+    }
+    let max_plus_one = max_bytes.saturating_add(1);
+    // Reserve `observed_len + 1` (capped at `max_bytes + 1`) so `read_to_end`'s
+    // final EOF probe—or a single overflow byte if the file grew concurrently—
+    // does not trigger `Vec` capacity doubling (e.g. 100 MiB -> 200 MiB).
+    let initial_capacity = observed_len
+        .map(|len| usize::try_from(len.saturating_add(1).min(max_plus_one)).unwrap_or(usize::MAX))
+        .unwrap_or(0);
+    let mut reader = file.take(max_plus_one);
+    let mut buffered = Vec::with_capacity(initial_capacity);
+    reader.read_to_end(&mut buffered).await?;
+    if buffered.len() as u64 > max_bytes {
+        return Err(AppError::new(
+            crate::error::codes::FILE_TOO_LARGE,
+            "File exceeds the 100 MiB IPC read limit",
+        ));
+    }
+    Ok(buffered)
+}
+
+async fn read_file_bounded(path: &Path, max_bytes: u64) -> AppResult<Vec<u8>> {
+    // Open once, fast-reject oversized files via handle metadata, and still
+    // bound reads on the same open handle with `take(max_bytes + 1)` to close
+    // the metadata/read TOCTOU window if the file grows concurrently.
+    let mut file = tokio::fs::File::open(path).await?;
+    let observed_len = file.metadata().await.ok().map(|metadata| metadata.len());
+    read_bounded_from_handle(&mut file, observed_len, max_bytes).await
+}
+
 #[tauri::command]
 pub async fn documents_read_file(
     path: String,
@@ -121,26 +162,7 @@ pub async fn documents_read_file(
         .access
         .resolve(window.label(), &path, &grant_id, false, Some(false))?;
     ensure_file_can_be_opened(&path)?;
-    // Open once and read from the same handle with a hard bound. We deliberately
-    // do not trust a separate metadata size: reading at most limit+1 bytes from
-    // the open handle closes the metadata/read TOCTOU window, and the actual
-    // number of bytes read is what is enforced.
-    let mut file = tokio::fs::File::open(&path).await?;
-    let initial_capacity = file
-        .metadata()
-        .await
-        .ok()
-        .map(|metadata| metadata.len().min(MAX_READ_FILE_BYTES) as usize)
-        .unwrap_or(0);
-    let mut reader = (&mut file).take(MAX_READ_FILE_BYTES.saturating_add(1));
-    let mut buffered = Vec::with_capacity(initial_capacity);
-    reader.read_to_end(&mut buffered).await?;
-    if buffered.len() as u64 > MAX_READ_FILE_BYTES {
-        return Err(AppError::new(
-            crate::error::codes::FILE_TOO_LARGE,
-            "File exceeds the 100 MiB IPC read limit",
-        ));
-    }
+    let buffered = read_file_bounded(&path, MAX_READ_FILE_BYTES).await?;
     Ok(Response::new(buffered))
 }
 
@@ -333,6 +355,16 @@ fn raw_binary_body(body: &InvokeBody) -> AppResult<&[u8]> {
     }
 }
 
+async fn encode_text_bounded_async(
+    text: String,
+    encoding: String,
+    max_bytes: u64,
+) -> AppResult<Vec<u8>> {
+    tokio::task::spawn_blocking(move || encode_text_bounded(text, &encoding, max_bytes))
+        .await
+        .map_err(|error| AppError::internal(format!("Text encoding task failed: {error}")))?
+}
+
 #[tauri::command]
 pub async fn documents_save_text(
     path: String,
@@ -346,13 +378,48 @@ pub async fn documents_save_text(
         .files
         .access
         .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let data = encode_text_bounded(&text, &encoding, MAX_BINARY_IPC_BYTES)?;
+    let data = encode_text_bounded_async(text, encoding, MAX_BINARY_IPC_BYTES).await?;
     let history_warning = state
         .files
         .history
         .write_with_snapshot(&path, &data)
         .await?;
     Ok(save_document_response(history_warning))
+}
+
+fn resolve_current_file_grant(
+    access: &crate::files::access::AccessRegistry,
+    owner: &str,
+    path: &str,
+    grant_id: String,
+) -> AppResult<crate::files::models::GrantedPath> {
+    let resolved = access.resolve(owner, path, &grant_id, false, Some(false))?;
+    ensure_file_can_be_opened(&resolved)?;
+    Ok(crate::files::models::GrantedPath {
+        path: crate::files::path_string(&resolved)?,
+        grant_id,
+    })
+}
+
+async fn set_current_file_with_resolver<F, Fut>(
+    current_files: &parking_lot::Mutex<HashMap<String, crate::files::models::GrantedPath>>,
+    owner: &str,
+    path: Option<String>,
+    grant_id: Option<String>,
+    resolve: F,
+) -> AppResult<()>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<crate::files::models::GrantedPath>>,
+{
+    if let Some(path) = path {
+        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
+        let granted = resolve(path, grant_id).await?;
+        current_files.lock().insert(owner.to_owned(), granted);
+    } else {
+        current_files.lock().remove(owner);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -362,25 +429,22 @@ pub async fn documents_set_current_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let mut current = state.current_files.lock();
-    if let Some(path) = path {
-        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
-        let resolved =
-            state
-                .files
-                .access
-                .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-        ensure_file_can_be_opened(&resolved)?;
-        current.insert(
-            window.label().to_owned(),
-            crate::files::models::GrantedPath {
-                path: crate::files::path_string(&resolved)?,
-                grant_id,
-            },
-        );
-    } else {
-        current.remove(window.label());
-    }
+    let owner = window.label().to_owned();
+    let app = window.app_handle().clone();
+    set_current_file_with_resolver(&state.current_files, &owner, path, grant_id, {
+        let owner = owner.clone();
+        move |path, grant_id| async move {
+            tokio::task::spawn_blocking(move || {
+                let state = app.state::<AppState>();
+                resolve_current_file_grant(&state.files.access, &owner, &path, grant_id)
+            })
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Current file validation task failed: {error}"))
+            })?
+        }
+    })
+    .await?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -640,26 +704,34 @@ fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
     Ok(())
 }
 
-fn encode_text_bounded(text: &str, encoding: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
+fn encode_text_bounded(text: String, encoding: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
     validate_text_save_size(text.len() as u64, max_bytes)?;
-    let data = encode_text(text, encoding)?;
-    validate_text_save_size(data.len() as u64, max_bytes)?;
-    Ok(data)
-}
-
-fn encode_text(text: &str, encoding: &str) -> AppResult<Vec<u8>> {
     match encoding.to_ascii_lowercase().as_str() {
-        "utf-8" | "utf8" => Ok(text.as_bytes().to_vec()),
-        "utf-8-bom" => Ok([&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat()),
-        "utf-16le" => Ok([&[0xff, 0xfe][..], &utf16_bytes(text, true)].concat()),
-        "utf-16be" => Ok([&[0xfe, 0xff][..], &utf16_bytes(text, false)].concat()),
+        "utf-8" | "utf8" => Ok(text.into_bytes()),
+        "utf-8-bom" => {
+            let encoded_len = (text.len() as u64).saturating_add(3);
+            validate_text_save_size(encoded_len, max_bytes)?;
+            let capacity = usize::try_from(encoded_len).map_err(|_| {
+                AppError::new(
+                    crate::error::codes::FILE_TOO_LARGE,
+                    "Text save payload exceeds the 100 MiB limit",
+                )
+            })?;
+            let mut out = Vec::with_capacity(capacity);
+            out.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+            out.extend_from_slice(text.as_bytes());
+            Ok(out)
+        }
+        "utf-16le" => encode_utf16_bounded(&text, true, max_bytes),
+        "utf-16be" => encode_utf16_bounded(&text, false, max_bytes),
         "gbk" => {
-            let (encoded, _, had_errors) = encoding_rs::GBK.encode(text);
+            let (encoded, _, had_errors) = encoding_rs::GBK.encode(&text);
             if had_errors {
                 return Err(AppError::invalid(
                     "Document contains characters that cannot be represented in GBK; save as UTF-8 instead",
                 ));
             }
+            validate_text_save_size(encoded.len() as u64, max_bytes)?;
             Ok(encoded.into_owned())
         }
         other => Err(AppError::invalid(format!(
@@ -668,16 +740,38 @@ fn encode_text(text: &str, encoding: &str) -> AppResult<Vec<u8>> {
     }
 }
 
-fn utf16_bytes(text: &str, little_endian: bool) -> Vec<u8> {
-    text.encode_utf16()
-        .flat_map(|unit| {
-            if little_endian {
-                unit.to_le_bytes()
-            } else {
-                unit.to_be_bytes()
-            }
-        })
-        .collect()
+#[cfg(test)]
+fn encode_text(text: String, encoding: &str) -> AppResult<Vec<u8>> {
+    encode_text_bounded(text, encoding, u64::MAX)
+}
+
+fn utf16_encoded_byte_len(text: &str) -> u64 {
+    let code_unit_bytes: u64 = text.chars().map(|ch| (ch.len_utf16() as u64) * 2).sum();
+    2u64.saturating_add(code_unit_bytes)
+}
+
+fn encode_utf16_bounded(text: &str, little_endian: bool, max_bytes: u64) -> AppResult<Vec<u8>> {
+    let encoded_len = utf16_encoded_byte_len(text);
+    validate_text_save_size(encoded_len, max_bytes)?;
+    let capacity = usize::try_from(encoded_len).map_err(|_| {
+        AppError::new(
+            crate::error::codes::FILE_TOO_LARGE,
+            "Text save payload exceeds the 100 MiB limit",
+        )
+    })?;
+    let mut out = Vec::with_capacity(capacity);
+    if little_endian {
+        out.extend_from_slice(&[0xff, 0xfe]);
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    } else {
+        out.extend_from_slice(&[0xfe, 0xff]);
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -850,7 +944,7 @@ mod tests {
     #[test]
     fn encode_text_gbk_encodes_valid_ascii_and_chinese_text() {
         for text in ["", "hello world 123", "你好，世界", "Hello 你好 2026"] {
-            let bytes = encode_text(text, "gbk").expect("valid GBK text should encode");
+            let bytes = encode_text(text.to_owned(), "gbk").expect("valid GBK text should encode");
             let (expected, _, had_errors) = encoding_rs::GBK.encode(text);
             assert!(!had_errors);
             assert_eq!(bytes, expected.as_ref());
@@ -861,7 +955,7 @@ mod tests {
         }
 
         let upper_bytes =
-            encode_text("中文测试", "GBK").expect("encoding name is case-insensitive");
+            encode_text("中文测试".to_owned(), "GBK").expect("encoding name is case-insensitive");
         let (expected, _, _) = encoding_rs::GBK.encode("中文测试");
         assert_eq!(upper_bytes, expected.as_ref());
     }
@@ -869,7 +963,7 @@ mod tests {
     #[test]
     fn encode_text_gbk_rejects_unmappable_characters() {
         for text in ["hello 😀✅", "你好 🚀", "한국어", "扩展汉字 𠀀"] {
-            let error = encode_text(text, "gbk")
+            let error = encode_text(text.to_owned(), "gbk")
                 .expect_err("unmappable GBK text must return an error instead of HTML entities");
             assert_eq!(error.code, crate::error::codes::INVALID_ARGUMENT);
             assert!(
@@ -879,7 +973,8 @@ mod tests {
             );
 
             // The same content still encodes cleanly as UTF-8.
-            let utf8 = encode_text(text, "utf-8").expect("UTF-8 should encode all Unicode text");
+            let utf8 = encode_text(text.to_owned(), "utf-8")
+                .expect("UTF-8 should encode all Unicode text");
             assert_eq!(utf8, text.as_bytes());
         }
     }
@@ -888,7 +983,7 @@ mod tests {
     fn encode_text_unicode_encodings_accept_characters_unmappable_in_gbk() {
         let text = "你好 🚀 😀";
         for encoding in ["utf-8", "utf-8-bom", "utf-16le", "utf-16be"] {
-            let encoded = encode_text(text, encoding)
+            let encoded = encode_text(text.to_owned(), encoding)
                 .unwrap_or_else(|err| panic!("{encoding} must not reject Unicode text: {err}"));
             assert!(!encoded.is_empty());
         }
@@ -909,20 +1004,201 @@ mod tests {
 
     #[test]
     fn encode_text_bounded_enforces_pre_and_post_encode_limits() {
-        let error = encode_text_bounded("你好世界", "gbk", 8).unwrap_err();
+        let error = encode_text_bounded("你好世界".to_owned(), "gbk", 8).unwrap_err();
         assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
         assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 12);
 
-        let error = encode_text_bounded("abcde", "utf-16le", 10).unwrap_err();
+        let error = encode_text_bounded("abcde".to_owned(), "utf-16le", 10).unwrap_err();
         assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
         assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 12);
 
-        let error = encode_text_bounded("12345678", "utf-8-bom", 10).unwrap_err();
+        let error = encode_text_bounded("12345678".to_owned(), "utf-8-bom", 10).unwrap_err();
         assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
         assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 11);
 
-        let ok = encode_text_bounded("1234567", "utf-8-bom", 10).unwrap();
+        let ok = encode_text_bounded("1234567".to_owned(), "utf-8-bom", 10).unwrap();
         assert_eq!(ok.len(), 10);
+    }
+
+    #[test]
+    fn encode_text_utf8_reuses_owned_string_buffer_without_copying() {
+        for encoding in ["utf-8", "utf8", "UTF-8"] {
+            let text = "zero-copy-payload-".repeat(64);
+            let original_ptr = text.as_ptr();
+            let encoded = encode_text_bounded(text, encoding, MAX_BINARY_IPC_BYTES).unwrap();
+            assert_eq!(
+                encoded.as_ptr(),
+                original_ptr,
+                "{encoding} must transfer owned String buffer via into_bytes() without copying"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_text_bounded_utf16_and_bom_preallocate_exact_capacity_and_handle_surrogate_pairs() {
+        // "A😀" => 'A' (1 UTF-16 unit = 2 bytes) + '😀' (2 UTF-16 units = 4 bytes) + 2-byte BOM = 8 bytes.
+        let sample = "A😀";
+        assert_eq!(utf16_encoded_byte_len(sample), 8);
+
+        for (encoding, expected_bom, little_endian) in [
+            ("utf-16le", [0xffu8, 0xfeu8], true),
+            ("utf-16be", [0xfeu8, 0xffu8], false),
+        ] {
+            let err = encode_text_bounded(sample.to_owned(), encoding, 7).unwrap_err();
+            assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+            assert_eq!(err.details.as_ref().unwrap()["actualBytes"], 8);
+            assert_eq!(err.details.as_ref().unwrap()["limitBytes"], 7);
+
+            let ok = encode_text_bounded(sample.to_owned(), encoding, 8).unwrap();
+            assert_eq!(ok.len(), 8);
+            assert_eq!(ok.capacity(), 8);
+            assert_eq!(&ok[..2], &expected_bom);
+            let units: Vec<u16> = ok[2..]
+                .chunks_exact(2)
+                .map(|pair| {
+                    if little_endian {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                })
+                .collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), sample);
+        }
+
+        let bom_ok = encode_text_bounded(sample.to_owned(), "utf-8-bom", 8).unwrap();
+        assert_eq!(bom_ok.len(), 3 + sample.len());
+        assert_eq!(bom_ok.capacity(), 3 + sample.len());
+        assert_eq!(&bom_ok[..3], &[0xef, 0xbb, 0xbf]);
+        assert_eq!(&bom_ok[3..], sample.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn encode_text_bounded_async_offloads_and_preserves_zero_copy_utf8() {
+        let text = "async-encoded-text-".repeat(32);
+        let original_ptr = text.as_ptr();
+        let encoded = encode_text_bounded_async(text, "utf-8".to_owned(), MAX_BINARY_IPC_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(encoded.as_ptr(), original_ptr);
+
+        let err = encode_text_bounded_async("abcde".to_owned(), "utf-16le".to_owned(), 10)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+        assert_eq!(err.details.as_ref().unwrap()["actualBytes"], 12);
+    }
+
+    #[tokio::test]
+    async fn read_file_bounded_fast_rejects_oversized_metadata_and_guards_toctou_growth() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Exact-limit read succeeds without doubling capacity.
+        let exact_path = temp.path().join("exact.bin");
+        let exact_payload = vec![0x42u8; 4096];
+        tokio::fs::write(&exact_path, &exact_payload).await.unwrap();
+        let read_exact = read_file_bounded(&exact_path, 4096).await.unwrap();
+        assert_eq!(read_exact, exact_payload);
+        assert_eq!(read_exact.capacity(), 4097);
+
+        // 2. Metadata fast-path rejects oversized files before reading.
+        let oversized_path = temp.path().join("oversized.bin");
+        tokio::fs::write(&oversized_path, vec![0x11u8; 4097])
+            .await
+            .unwrap();
+        let err = read_file_bounded(&oversized_path, 4096).await.unwrap_err();
+        assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+
+        // 3. TOCTOU fallback: file metadata initially <= limit, then grows concurrently.
+        let growing_path = temp.path().join("growing.bin");
+        tokio::fs::write(&growing_path, vec![0x22u8; 1024])
+            .await
+            .unwrap();
+        let mut handle = tokio::fs::File::open(&growing_path).await.unwrap();
+        let observed_len = handle.metadata().await.ok().map(|m| m.len());
+        assert_eq!(observed_len, Some(1024));
+
+        // Append past the limit after metadata was inspected.
+        let mut appender = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&growing_path)
+            .await
+            .unwrap();
+        appender.write_all(&vec![0x33u8; 4096]).await.unwrap();
+        appender.flush().await.unwrap();
+
+        let err = read_bounded_from_handle(&mut handle, observed_len, 4096)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn set_current_file_validates_outside_lock_and_clears_on_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let doc_path = temp.path().join("note.txt");
+        tokio::fs::write(&doc_path, b"hello").await.unwrap();
+        let granted = state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &doc_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        let lock_was_free_during_resolve =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lock_was_free_during_resolve.clone();
+        let current_files = &state.current_files;
+        let access = &state.files.access;
+
+        set_current_file_with_resolver(
+            current_files,
+            "main",
+            Some(granted.path.clone()),
+            Some(granted.grant_id.clone()),
+            |path, grant_id| async move {
+                // Prove `current_files` is NOT locked while resolving/validating the file.
+                let unlocked = current_files.try_lock().is_some();
+                flag.store(unlocked, std::sync::atomic::Ordering::SeqCst);
+                resolve_current_file_grant(access, "main", &path, grant_id)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            lock_was_free_during_resolve.load(std::sync::atomic::Ordering::SeqCst),
+            "current_files lock must not be held during path resolution and validation"
+        );
+        assert_eq!(
+            state
+                .current_files
+                .lock()
+                .get("main")
+                .map(|entry| entry.grant_id.as_str()),
+            Some(granted.grant_id.as_str())
+        );
+
+        // Passing `path: None` must clear the window entry without invoking the resolver.
+        let resolver_invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let invoked_flag = resolver_invoked.clone();
+        set_current_file_with_resolver(current_files, "main", None, None, |_, _| async move {
+            invoked_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            unreachable!("resolver must not run when clearing current file")
+        })
+        .await
+        .unwrap();
+
+        assert!(!resolver_invoked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.current_files.lock().contains_key("main"));
     }
 
     #[test]
