@@ -161,6 +161,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-agent-ops.ts',
   'test-word-dirty-state.ts',
   'test-word-dom-observers.mjs',
+  'test-word-font-search.ts',
   'test-word-font-size-input.ts',
   'test-word-memory-cleanup.ts',
   'test-word-page-stitch-settle.mjs',
