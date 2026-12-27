@@ -45,6 +45,9 @@ function createHarness() {
 
   const ReactMock = {
     Fragment: Symbol.for('react.fragment'),
+    memo(component) {
+      return { $$typeof: Symbol.for('react.memo'), type: component }
+    },
     useState(initial) {
       const idx = hookIndex++
       if (!(idx in hooks)) {
@@ -178,7 +181,8 @@ function createHarness() {
   function render(props) {
     assert.ok(mounted, 'Cannot render after unmount')
     hookIndex = 0
-    const tree = DocumentTabBar(props)
+    const renderComponent = typeof DocumentTabBar === 'function' ? DocumentTabBar : DocumentTabBar.type
+    const tree = renderComponent(props)
     const tabNodes = collectTabNodes(tree)
     const nextIds = new Set()
 

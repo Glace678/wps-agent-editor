@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -120,7 +121,7 @@ function KindIcon({ tab }: { tab: DocumentTabBarItem }) {
  * - Discrete block/pill cards with right-side close button, keyboard close, and middle-click close.
  * - Dynamic push/pull displacement animation on drag reorder.
  */
-export function DocumentTabBar({
+export const DocumentTabBar = memo(function DocumentTabBar({
   tabs,
   activeTabId,
   onSelect,
@@ -136,8 +137,30 @@ export function DocumentTabBar({
   const [tabWidths, setTabWidths] = useState<Record<string, number>>({})
   const dragIdRef = useRef<string | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const tabRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map())
   const focusFrameRef = useRef<number | null>(null)
   const pendingCloseFocusRef = useRef<{ closedId: string; fallbackId: string | null } | null>(null)
+
+  const getTabRefCallback = useCallback((tabId: string) => {
+    let callback = tabRefCallbacksRef.current.get(tabId)
+    if (!callback) {
+      callback = (el: HTMLDivElement | null) => {
+        if (el) tabElementsRef.current.set(tabId, el)
+        else tabElementsRef.current.delete(tabId)
+      }
+      tabRefCallbacksRef.current.set(tabId, callback)
+    }
+    return callback
+  }, [])
+
+  useEffect(() => {
+    const liveIds = new Set(tabs.map((tab) => tab.id))
+    for (const id of tabRefCallbacksRef.current.keys()) {
+      if (!liveIds.has(id)) {
+        tabRefCallbacksRef.current.delete(id)
+      }
+    }
+  }, [tabs])
 
   const scheduleTabFocus = useCallback((tabId: string) => {
     if (focusFrameRef.current !== null) {
@@ -316,6 +339,10 @@ export function DocumentTabBar({
 
   if (tabs.length === 0) return null
 
+  const hasActiveDrag = Boolean(draggingId && dropTargetId && draggingId !== dropTargetId)
+  const draggingFromIndex = hasActiveDrag ? tabs.findIndex((tab) => tab.id === draggingId) : -1
+  const dropTargetIndex = hasActiveDrag ? tabs.findIndex((tab) => tab.id === dropTargetId) : -1
+
   return (
     <TooltipProvider delayDuration={200}>
       <div
@@ -341,16 +368,15 @@ export function DocumentTabBar({
               tabs,
               tabWidths,
               4,
+              draggingFromIndex,
+              dropTargetIndex,
             )
 
             return (
               <Tooltip key={tab.id} open={draggingId ? false : undefined}>
                 <TooltipTrigger asChild>
                   <div
-                    ref={(el) => {
-                      if (el) tabElementsRef.current.set(tab.id, el)
-                      else tabElementsRef.current.delete(tab.id)
-                    }}
+                    ref={getTabRefCallback(tab.id)}
                     role="tab"
                     aria-selected={active}
                     tabIndex={active ? 0 : -1}
@@ -486,4 +512,4 @@ export function DocumentTabBar({
       </div>
     </TooltipProvider>
   )
-}
+})

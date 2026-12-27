@@ -245,7 +245,6 @@ export function LightweightDocumentEditor() {
   const setIsDirty = useEditorStore((s) => s.setIsDirty)
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
-  const workspaceDirectory = useFileSessionStore((state) => state.currentDirectory ?? state.mainDirectory)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
   const savePathRef = useRef<string | null>(null)
@@ -298,6 +297,14 @@ export function LightweightDocumentEditor() {
     },
     [switchTab],
   )
+
+  const handleShellNextTab = useCallback(() => {
+    switchTabByOffset(1)
+  }, [switchTabByOffset])
+
+  const handleShellPreviousTab = useCallback(() => {
+    switchTabByOffset(-1)
+  }, [switchTabByOffset])
 
   const reorderTabs = useCallback((orderedIds: string[]) => {
     const byId = new Map(tabsRef.current.map((tab) => [tab.id, tab]))
@@ -870,15 +877,25 @@ export function LightweightDocumentEditor() {
   }, [hasPdfTabs])
 
   useEffect(() => {
-    const previous = previousWorkspaceRef.current
-    previousWorkspaceRef.current = workspaceDirectory
-    if (previous !== null && workspaceDirectory !== previous && kind !== 'pdf' && hadPdfTabsRef.current) {
-      clearMuPdfWarmPool(() => {
-        const active = useEditorStore.getState().currentFile
-        return !active || getDocKind(active) !== 'pdf'
-      })
-    }
-  }, [kind, workspaceDirectory])
+    const readWorkspaceDirectory = (state: ReturnType<typeof useFileSessionStore.getState>) =>
+      state.currentDirectory ?? state.mainDirectory
+
+    previousWorkspaceRef.current = readWorkspaceDirectory(useFileSessionStore.getState())
+
+    return useFileSessionStore.subscribe((state) => {
+      const nextWorkspace = readWorkspaceDirectory(state)
+      const previous = previousWorkspaceRef.current
+      previousWorkspaceRef.current = nextWorkspace
+      const active = useEditorStore.getState().currentFile
+      const activeKind = active ? getDocKind(active) : null
+      if (previous !== null && nextWorkspace !== previous && activeKind !== 'pdf' && hadPdfTabsRef.current) {
+        clearMuPdfWarmPool(() => {
+          const latest = useEditorStore.getState().currentFile
+          return !latest || getDocKind(latest) !== 'pdf'
+        })
+      }
+    })
+  }, [])
 
   useEffect(() => () => {
     if (hadPdfTabsRef.current) {
@@ -1069,8 +1086,8 @@ export function LightweightDocumentEditor() {
             onDirty={handleDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
-            onShellNextTab={() => switchTabByOffset(1)}
-            onShellPreviousTab={() => switchTabByOffset(-1)}
+            onShellNextTab={handleShellNextTab}
+            onShellPreviousTab={handleShellPreviousTab}
             onShellCloseTab={closeActiveTab}
           />
         </Suspense>
@@ -1088,8 +1105,8 @@ export function LightweightDocumentEditor() {
           onSaveSuccess={handleSaveSuccess}
           onRegisterSave={handleRegisterSave}
           showTabBar={false}
-          onShellNextTab={() => switchTabByOffset(1)}
-          onShellPreviousTab={() => switchTabByOffset(-1)}
+          onShellNextTab={handleShellNextTab}
+          onShellPreviousTab={handleShellPreviousTab}
           onShellCloseTab={closeActiveTab}
         />
       </Suspense>
