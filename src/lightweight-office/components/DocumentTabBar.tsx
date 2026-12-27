@@ -47,6 +47,21 @@ interface FileTypeBadgeProps {
 
 const DOCUMENT_TAB_ICON_SIZE = 16
 
+function isNodeInsideElement(container: HTMLElement | null, node: EventTarget | null): boolean {
+  if (!container || !node) return false
+  if (node === container) return true
+  return typeof container.contains === 'function' && container.contains(node as Node)
+}
+
+function isDialogElement(node: EventTarget | null): boolean {
+  if (!node || typeof node !== 'object') return false
+  const el = node as Partial<Element>
+  if (typeof el.closest === 'function') {
+    return Boolean(el.closest('[role="dialog"], [role="alertdialog"], dialog'))
+  }
+  return false
+}
+
 function FileTypeBadge({
   label,
   title,
@@ -135,18 +150,29 @@ export function DocumentTabBar({
   const [dropTargetId, setDropTargetId] = useState<string | null>(null)
   const [tabWidths, setTabWidths] = useState<Record<string, number>>({})
   const dragIdRef = useRef<string | null>(null)
+  const tabListRef = useRef<HTMLDivElement | null>(null)
+  const stripRef = useRef<HTMLDivElement | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const focusFrameRef = useRef<number | null>(null)
   const pendingCloseFocusRef = useRef<{ closedId: string; fallbackId: string | null } | null>(null)
+  const hasTabs = tabs.length > 0
 
-  const scheduleTabFocus = useCallback((tabId: string) => {
+  const scheduleTabFocus = useCallback((tabId: string, options?: { scrollIntoView?: boolean }) => {
     if (focusFrameRef.current !== null) {
       cancelAnimationFrame(focusFrameRef.current)
       focusFrameRef.current = null
     }
     focusFrameRef.current = requestAnimationFrame(() => {
       focusFrameRef.current = null
-      tabElementsRef.current.get(tabId)?.focus({ preventScroll: true })
+      const el = tabElementsRef.current.get(tabId)
+      if (!el) return
+      el.focus({ preventScroll: true })
+      if (options?.scrollIntoView) {
+        el.scrollIntoView?.({
+          block: 'nearest',
+          inline: 'nearest',
+        })
+      }
     })
   }, [])
 
@@ -154,6 +180,42 @@ export function DocumentTabBar({
     if (focusFrameRef.current !== null) {
       cancelAnimationFrame(focusFrameRef.current)
       focusFrameRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const strip = stripRef.current
+    if (!strip) return
+
+    const onWheel = (event: WheelEvent) => {
+      if (strip.scrollWidth <= strip.clientWidth) return
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+      event.preventDefault()
+      const maxScrollLeft = strip.scrollWidth - strip.clientWidth
+      strip.scrollLeft = Math.max(0, Math.min(maxScrollLeft, strip.scrollLeft + event.deltaY))
+    }
+
+    strip.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      strip.removeEventListener('wheel', onWheel)
+    }
+  }, [hasTabs])
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+
+    const onFocusIn = (event: FocusEvent) => {
+      if (!pendingCloseFocusRef.current) return
+      const target = event.target
+      if (!target || target === document.body || target === document.documentElement) return
+      if (isNodeInsideElement(tabListRef.current, target)) return
+      if (isDialogElement(target)) return
+      pendingCloseFocusRef.current = null
+    }
+
+    document.addEventListener('focusin', onFocusIn, true)
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true)
     }
   }, [])
 
@@ -171,6 +233,13 @@ export function DocumentTabBar({
     if (tabs.some((tab) => tab.id === pending.closedId)) return
     pendingCloseFocusRef.current = null
     if (tabs.length === 0) return
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+    const canHandoffFocus =
+      activeEl == null
+      || activeEl === document.body
+      || activeEl === document.documentElement
+      || isNodeInsideElement(tabListRef.current, activeEl)
+    if (!canHandoffFocus) return
     const targetId = pending.fallbackId && tabs.some((tab) => tab.id === pending.fallbackId)
       ? pending.fallbackId
       : tabs[0].id
@@ -289,7 +358,7 @@ export function DocumentTabBar({
       const targetIndex = event.key === 'ArrowLeft' ? index - 1 : index + 1
       if (targetIndex < 0 || targetIndex >= tabs.length) return
       commitReorder(tabId, tabs[targetIndex].id)
-      scheduleTabFocus(tabId)
+      scheduleTabFocus(tabId, { scrollIntoView: true })
       return
     }
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
@@ -319,14 +388,16 @@ export function DocumentTabBar({
   return (
     <TooltipProvider delayDuration={200}>
       <div
-        className="flex h-[38px] shrink-0 items-center gap-1.5 border-b border-border bg-muted/40 px-2 select-none overflow-hidden"
+        ref={tabListRef}
+        className="flex min-h-[38px] shrink-0 items-center gap-1.5 border-b border-border bg-muted/40 px-2 select-none"
         role="tablist"
         aria-label={t('notepad.documentTabs')}
         data-testid={testId}
         dir="ltr"
       >
         <div
-          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden py-1"
+          ref={stripRef}
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden py-1 [scrollbar-width:thin] [&::-webkit-scrollbar]:h-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/30 hover:[&::-webkit-scrollbar-thumb]:bg-muted-foreground/50"
           data-testid={`${testId}-strip`}
         >
           {tabs.map((tab, index) => {
