@@ -599,7 +599,56 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [eyeCare, setEyeCare] = useState(false)
   const [viewSnapshot, setViewSnapshot] = useState<WordViewSnapshot>({ html: '', outline: [] })
   const [insertTableDialogOpen, setInsertTableDialogOpen] = useState(false)
+  const insertTableFocusRafRef = useRef<number | null>(null)
+  const insertTableFocusDisposedRef = useRef(false)
   const outlineNavTokenRef = useRef(0)
+
+  useEffect(() => {
+    insertTableFocusDisposedRef.current = false
+    return () => {
+      insertTableFocusDisposedRef.current = true
+      if (insertTableFocusRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(insertTableFocusRafRef.current)
+        insertTableFocusRafRef.current = null
+      }
+    }
+  }, [])
+
+  const restoreInsertTableEditorFocus = useCallback((targetEditor: Editor) => {
+    if (insertTableFocusDisposedRef.current) return
+    const editorRecord = targetEditor as unknown as {
+      isDestroyed?: boolean
+      commands?: { focus?: () => unknown }
+      view?: { focus?: () => void; isDestroyed?: boolean; dom?: HTMLElement | null }
+    }
+    if (editorRecord.isDestroyed) return
+    if (editorRecord.view?.isDestroyed) return
+    if (editorRecord.view?.dom && !editorRecord.view.dom.isConnected) return
+    try {
+      if (typeof editorRecord.commands?.focus === 'function') {
+        editorRecord.commands.focus()
+      } else {
+        editorRecord.view?.focus?.()
+      }
+    } catch (err) {
+      console.warn('[WordEditor] restore focus after insertTable failed:', err)
+    }
+  }, [])
+
+  const scheduleInsertTableEditorFocus = useCallback((targetEditor: Editor) => {
+    if (insertTableFocusDisposedRef.current) return
+    if (typeof requestAnimationFrame === 'function') {
+      if (insertTableFocusRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(insertTableFocusRafRef.current)
+      }
+      insertTableFocusRafRef.current = requestAnimationFrame(() => {
+        insertTableFocusRafRef.current = null
+        restoreInsertTableEditorFocus(targetEditor)
+      })
+    } else {
+      queueMicrotask(() => restoreInsertTableEditorFocus(targetEditor))
+    }
+  }, [restoreInsertTableEditorFocus])
 
   const armDirtyTracking = useCallback(() => {
     if (!isReadyRef.current || isInitializedRef.current) return
@@ -2384,21 +2433,26 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         onClose={() => setInsertTableDialogOpen(false)}
         onInsert={(rows, cols, fixedWidthCm) => {
           const editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
-          if (editor) {
-            try {
-              // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
-              const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
-                ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
-                : undefined
-              const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
-              if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
-                ;(editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload)
-              } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
-                ;(editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run()
-              }
-            } catch (err) {
-              console.warn('[WordEditor] insertTable failed:', err)
+          if (!editor) return false
+          try {
+            // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
+            const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
+              ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
+              : undefined
+            const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
+            let inserted = false
+            if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
+              inserted = Boolean((editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload))
+            } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
+              inserted = Boolean((editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run())
             }
+            if (inserted) {
+              scheduleInsertTableEditorFocus(editor)
+            }
+            return inserted
+          } catch (err) {
+            console.warn('[WordEditor] insertTable failed:', err)
+            return false
           }
         }}
       />

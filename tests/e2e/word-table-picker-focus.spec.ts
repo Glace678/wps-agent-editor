@@ -8,7 +8,9 @@ const docxBytesPromise = createMinimalPagedDocx(2)
 async function installWordSaveMock(page: Page): Promise<void> {
   const bytes = Array.from(await docxBytesPromise)
   await page.addInitScript((rawBytes: number[]) => {
-    let currentDocx = Uint8Array.from(rawBytes)
+    const STORAGE_KEY = '__wae_table_focus_mock_docx__'
+    const persisted = sessionStorage.getItem(STORAGE_KEY)
+    let currentDocx = persisted ? Uint8Array.from(JSON.parse(persisted) as number[]) : Uint8Array.from(rawBytes)
     let modifiedAt = 1_788_825_600_000
     let saveCount = 0
 
@@ -75,6 +77,7 @@ async function installWordSaveMock(page: Page): Promise<void> {
         if (!saved) throw new Error('Word save did not use the binary desktop channel')
         currentDocx = new Uint8Array(saved.byteLength)
         currentDocx.set(saved)
+        sessionStorage.setItem(STORAGE_KEY, JSON.stringify(Array.from(currentDocx)))
         modifiedAt += 1_000
         saveCount += 1
         const testWindow = window as unknown as {
@@ -168,4 +171,92 @@ test('restores ProseMirror focus after WordTablePickerMenu inserts a table so im
   expect(documentXml).toContain('<w:tbl>')
   expect(documentXml).toContain('GridCellVal')
   expect(documentXml).toMatch(/<w:tbl>[\s\S]*?<w:tc>[\s\S]*?GridCellVal[\s\S]*?<\/w:tc>[\s\S]*?<\/w:tbl>/)
+})
+
+test('restores ProseMirror focus after WordInsertTableDialog inserts a 3x4 table so immediate typing saves and persists across reload', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installWordSaveMock(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(400)
+
+  // Place caret inside the first line of the document
+  const firstLine = await page.evaluate(() => {
+    const line = document.querySelector<HTMLElement>('.superdoc-line')
+    if (!line) return null
+    const rect = line.getBoundingClientRect()
+    return { x: rect.left + Math.min(80, rect.width / 2), y: rect.top + rect.height / 2 }
+  })
+  expect(firstLine).not.toBeNull()
+  if (!firstLine) return
+
+  await page.mouse.click(firstLine.x, firstLine.y)
+  await page.waitForTimeout(200)
+
+  // Open the Table toolbar dropdown and click "更多行列" / custom dimensions button
+  const tableTrigger = page.locator(".word-editor-panel [data-item='btn-table']").first()
+  await expect(tableTrigger).toBeVisible({ timeout: 10_000 })
+  await tableTrigger.click()
+
+  const picker = page.locator('.word-table-picker').first()
+  await expect(picker).toBeVisible({ timeout: 10_000 })
+  const moreRowsBtn = picker.locator('button').last()
+  await expect(moreRowsBtn).toBeVisible()
+  await moreRowsBtn.click()
+
+  // Wait for WordInsertTableDialog to open, fill 3 rows and 4 columns, and confirm
+  const dialog = page.locator('[role="dialog"][aria-modal="true"][aria-labelledby="word-insert-table-title"]')
+  await expect(dialog).toBeVisible({ timeout: 10_000 })
+
+  const colsInput = dialog.locator('#word-insert-table-cols')
+  const rowsInput = dialog.locator('#word-insert-table-rows')
+  await colsInput.fill('4')
+  await rowsInput.fill('3')
+
+  const okBtn = dialog.locator('button').nth(-2)
+  await okBtn.click()
+
+  await expect(dialog).toBeHidden({ timeout: 5_000 })
+
+  // Wait for ProseMirror focus to be restored on the next animation frame
+  await page.waitForFunction(
+    () => Boolean(document.activeElement?.closest('.ProseMirror')),
+    { timeout: 5_000 },
+  )
+
+  const focusInsideProseMirror = await page.evaluate(() => Boolean(document.activeElement?.closest('.ProseMirror')))
+  expect(focusInsideProseMirror).toBe(true)
+
+  // Type immediately without clicking into the table cell
+  await page.keyboard.type('DIALOG_CELL_1')
+  await page.waitForTimeout(200)
+
+  if (process.env.WAE_TABLE_DIALOG_FOCUS_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_TABLE_DIALOG_FOCUS_SCREENSHOT })
+  }
+
+  // Save with Ctrl+S and wait for documents_save_binary to fire
+  await page.keyboard.press('Control+s')
+  await page.waitForFunction(
+    () => ((window as unknown as { __WAE_WORD_SAVE_COUNT__?: number }).__WAE_WORD_SAVE_COUNT__ ?? 0) >= 1,
+    { timeout: 15_000 },
+  )
+
+  const savedBytes = await page.evaluate(() => (
+    (window as unknown as { __WAE_SAVED_DOCX__?: number[] }).__WAE_SAVED_DOCX__ ?? []
+  ))
+  expect(savedBytes.length).toBeGreaterThan(0)
+
+  const zip = await JSZip.loadAsync(Uint8Array.from(savedBytes))
+  const documentXml = await zip.file('word/document.xml')?.async('string')
+  expect(documentXml).toBeDefined()
+  expect(documentXml).toContain('<w:tbl>')
+  expect(documentXml).toContain('DIALOG_CELL_1')
+  expect(documentXml).toMatch(/<w:tbl>[\s\S]*?<w:tc>[\s\S]*?DIALOG_CELL_1[\s\S]*?<\/w:tc>[\s\S]*?<\/w:tbl>/)
+
+  // Reload the page and confirm the saved table cell content persists after reopening
+  await page.reload()
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await expect(page.locator('.superdoc-page', { hasText: 'DIALOG_CELL_1' }).first()).toBeVisible({ timeout: 15_000 })
 })
