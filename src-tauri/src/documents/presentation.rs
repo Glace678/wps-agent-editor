@@ -48,6 +48,14 @@ const SLIDE_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
 const STRICT_SLIDE_RELATIONSHIP_TYPE: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/slide";
+const SLIDE_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
+const STRICT_SLIDE_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/slideMaster";
+const NOTES_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster";
+const STRICT_NOTES_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/notesMaster";
 const PACKAGE_RELATIONSHIPS_NS: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships";
 const PACKAGE_CONTENT_TYPES_NS: &str =
@@ -60,6 +68,56 @@ const OFFICE_RELATIONSHIPS_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const STRICT_OFFICE_RELATIONSHIPS_NS: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OoxmlConformance {
+    Transitional,
+    Strict,
+}
+
+impl OoxmlConformance {
+    fn presentation_ns(self) -> &'static str {
+        match self {
+            Self::Transitional => PRESENTATION_NS,
+            Self::Strict => STRICT_PRESENTATION_NS,
+        }
+    }
+
+    fn drawing_ns(self) -> &'static str {
+        match self {
+            Self::Transitional => DRAWING_NS,
+            Self::Strict => STRICT_DRAWING_NS,
+        }
+    }
+
+    fn office_relationships_ns(self) -> &'static str {
+        match self {
+            Self::Transitional => OFFICE_RELATIONSHIPS_NS,
+            Self::Strict => STRICT_OFFICE_RELATIONSHIPS_NS,
+        }
+    }
+
+    fn slide_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => SLIDE_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_SLIDE_RELATIONSHIP_TYPE,
+        }
+    }
+
+    fn slide_master_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => SLIDE_MASTER_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_SLIDE_MASTER_RELATIONSHIP_TYPE,
+        }
+    }
+
+    fn notes_master_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => NOTES_MASTER_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_NOTES_MASTER_RELATIONSHIP_TYPE,
+        }
+    }
+}
 /// 100 MiB input/archive cap. Local `usize` alias over the shared value so existing call
 /// sites (`source.len() > MAX_ARCHIVE_BYTES`) keep their name and type.
 const MAX_ARCHIVE_BYTES: usize = super::limits::MAX_DOCUMENT_INPUT_BYTES as usize;
@@ -338,13 +396,29 @@ pub fn edit_bytes(
             let after = require_after_anchor(after_slide_index, initial_order.len())?;
             let template_index = after.min(initial_order.len() - 1);
             let template = initial_order[template_index].clone();
-            let new_index = insert_cloned_slide(&mut package, Some(after), &template, true, None)?;
+            let conformance = detect_presentation_conformance(&package)?;
+            let new_index = insert_cloned_slide(
+                &mut package,
+                Some(after),
+                &template,
+                true,
+                None,
+                conformance,
+            )?;
             finish_result(package, initial_order.len() + 1, new_index)
         }
         PresentationEditOperation::Duplicate { slide_index } => {
             let index = require_slide_index(slide_index, initial_order.len())?;
             let template = initial_order[index].clone();
-            let new_index = insert_cloned_slide(&mut package, Some(index), &template, false, None)?;
+            let conformance = detect_presentation_conformance(&package)?;
+            let new_index = insert_cloned_slide(
+                &mut package,
+                Some(index),
+                &template,
+                false,
+                None,
+                conformance,
+            )?;
             finish_result(package, initial_order.len() + 1, new_index)
         }
         PresentationEditOperation::Delete { slide_index } => {
@@ -378,10 +452,17 @@ pub fn edit_bytes(
             )?);
             let template_index = after.unwrap_or(0).min(initial_order.len() - 1);
             let template = initial_order[template_index].clone();
+            let conformance = detect_presentation_conformance(&package)?;
             let mut first_inserted = after.map_or(0, |value| value + 1);
             for (offset, slide) in slides.iter().enumerate() {
-                let new_index =
-                    insert_cloned_slide(&mut package, after, &template, true, Some(slide))?;
+                let new_index = insert_cloned_slide(
+                    &mut package,
+                    after,
+                    &template,
+                    true,
+                    Some(slide),
+                    conformance,
+                )?;
                 if offset == 0 {
                     first_inserted = new_index;
                 }
@@ -441,9 +522,16 @@ pub fn edit_bytes(
                 reserved.insert(destination_slide.clone());
                 mapping.insert(source_slide.clone(), destination_slide);
             }
+            let conformance = detect_presentation_conformance(&package)?;
             for source_slide in &source_order {
-                let new_index =
-                    import_slide(&source, &mut package, source_slide, after, &mut mapping)?;
+                let new_index = import_slide(
+                    &source,
+                    &mut package,
+                    source_slide,
+                    after,
+                    &mut mapping,
+                    conformance,
+                )?;
                 after = Some(new_index);
             }
             finish_result(
@@ -801,6 +889,46 @@ impl ContentTypes {
                     .map(String::as_str)
             })
     }
+}
+
+fn detect_presentation_conformance(package: &Package<'_>) -> AppResult<OoxmlConformance> {
+    let xml = package.part(package.presentation_part())?;
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let ns = reader.resolver().resolve_element(tag.name()).0;
+                if bound_namespace(ns, STRICT_PRESENTATION_NS) {
+                    return Ok(OoxmlConformance::Strict);
+                }
+                if optional_attribute_exact(tag, b"conformance", reader.decoder())?
+                    .is_some_and(|value| value.eq_ignore_ascii_case("strict"))
+                {
+                    return Ok(OoxmlConformance::Strict);
+                }
+                break;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if let Some(rels_xml) = package.optional_part(PACKAGE_RELS_PART)? {
+        for relationship in parse_relationships(rels_xml)? {
+            if relationship.relationship_type == STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE {
+                return Ok(OoxmlConformance::Strict);
+            }
+        }
+    }
+
+    Ok(OoxmlConformance::Transitional)
 }
 
 fn is_presentation_namespace(value: &str) -> bool {

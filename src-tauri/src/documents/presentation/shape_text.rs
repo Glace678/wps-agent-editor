@@ -69,20 +69,20 @@ fn record_captured_paragraph_event(count: &mut usize) -> AppResult<()> {
 enum NamespaceBinding {
     Prefixed(String),
     Default,
-    Local(String),
+    Local(String, &'static str),
 }
 
 impl NamespaceBinding {
     fn tag(&self, local: &str) -> String {
         match self {
-            Self::Prefixed(prefix) | Self::Local(prefix) => format!("{prefix}:{local}"),
+            Self::Prefixed(prefix) | Self::Local(prefix, _) => format!("{prefix}:{local}"),
             Self::Default => local.to_owned(),
         }
     }
 
-    fn local_xmlns_attr(&self, namespace_uri: &str) -> String {
+    fn local_xmlns_attr(&self) -> String {
         match self {
-            Self::Local(prefix) => format!(" xmlns:{prefix}=\"{namespace_uri}\""),
+            Self::Local(prefix, namespace_uri) => format!(" xmlns:{prefix}=\"{namespace_uri}\""),
             Self::Prefixed(_) | Self::Default => String::new(),
         }
     }
@@ -92,6 +92,7 @@ impl NamespaceBinding {
 struct SlideNamespaces {
     presentation: NamespaceBinding,
     drawing: NamespaceBinding,
+    conformance: OoxmlConformance,
 }
 
 impl SlideNamespaces {
@@ -99,6 +100,7 @@ impl SlideNamespaces {
         Self {
             presentation: NamespaceBinding::Prefixed("p".to_owned()),
             drawing: NamespaceBinding::Prefixed("a".to_owned()),
+            conformance: OoxmlConformance::Transitional,
         }
     }
 }
@@ -155,6 +157,7 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
     let mut presentation_default = false;
     let mut drawing_prefixed = None::<String>;
     let mut drawing_default = false;
+    let mut conformance = OoxmlConformance::Transitional;
     let mut guard = XmlLoopGuard::new();
 
     loop {
@@ -172,6 +175,14 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
                                 reader.decoder(),
                             )
                             .map_err(xml_error)?;
+                        if matches!(
+                            value.as_ref(),
+                            STRICT_PRESENTATION_NS
+                                | STRICT_DRAWING_NS
+                                | STRICT_OFFICE_RELATIONSHIPS_NS
+                        ) {
+                            conformance = OoxmlConformance::Strict;
+                        }
                         if is_presentation_namespace(value.as_ref()) {
                             presentation_default = true;
                         } else if is_drawing_namespace(value.as_ref()) {
@@ -189,6 +200,14 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
                                 reader.decoder(),
                             )
                             .map_err(xml_error)?;
+                        if matches!(
+                            value.as_ref(),
+                            STRICT_PRESENTATION_NS
+                                | STRICT_DRAWING_NS
+                                | STRICT_OFFICE_RELATIONSHIPS_NS
+                        ) {
+                            conformance = OoxmlConformance::Strict;
+                        }
                         bound_prefixes.insert(prefix.clone());
                         if is_presentation_namespace(value.as_ref())
                             && (presentation_prefixed.is_none() || prefix == "p")
@@ -215,7 +234,7 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
     } else {
         let prefix = choose_unused_prefix("p", "pml", &bound_prefixes);
         bound_prefixes.insert(prefix.clone());
-        NamespaceBinding::Local(prefix)
+        NamespaceBinding::Local(prefix, conformance.presentation_ns())
     };
 
     let drawing = if let Some(prefix) = drawing_prefixed {
@@ -224,12 +243,13 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
         NamespaceBinding::Default
     } else {
         let prefix = choose_unused_prefix("a", "dml", &bound_prefixes);
-        NamespaceBinding::Local(prefix)
+        NamespaceBinding::Local(prefix, conformance.drawing_ns())
     };
 
     Ok(SlideNamespaces {
         presentation,
         drawing,
+        conformance,
     })
 }
 
@@ -699,7 +719,7 @@ fn write_inline_text_run(
     let escaped = quick_xml::escape::escape(sanitized.as_ref());
     let r = drawing.tag("r");
     let t = drawing.tag("t");
-    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
+    let xmlns = drawing.local_xmlns_attr();
     writer
         .get_mut()
         .write_all(
@@ -937,7 +957,7 @@ fn write_generated_text_body_children(
 ) -> AppResult<()> {
     let body_pr = drawing.tag("bodyPr");
     let lst_style = drawing.tag("lstStyle");
-    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
+    let xmlns = drawing.local_xmlns_attr();
     writer
         .get_mut()
         .write_all(format!("<{body_pr}{xmlns}/><{lst_style}{xmlns}/>").as_bytes())
@@ -959,7 +979,7 @@ fn write_generated_text_paragraph(
     let p = drawing.tag("p");
     let r = drawing.tag("r");
     let t = drawing.tag("t");
-    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
+    let xmlns = drawing.local_xmlns_attr();
     writer
         .get_mut()
         .write_all(
@@ -975,7 +995,7 @@ fn write_minimal_group_shape_properties(
     presentation: &NamespaceBinding,
 ) -> AppResult<()> {
     let group_id = if shape_id == 1 { 0 } else { 1 };
-    let xmlns = presentation.local_xmlns_attr(PRESENTATION_NS);
+    let xmlns = presentation.local_xmlns_attr();
     let nv_grp_sp_pr = presentation.tag("nvGrpSpPr");
     let c_nv_pr = presentation.tag("cNvPr");
     let c_nv_grp_sp_pr = presentation.tag("cNvGrpSpPr");
@@ -1093,11 +1113,7 @@ fn write_generated_text_shape_with_prefixes(
 ) -> AppResult<()> {
     let p = &namespaces.presentation;
     let a = &namespaces.drawing;
-    let sp_xmlns = format!(
-        "{}{}",
-        p.local_xmlns_attr(PRESENTATION_NS),
-        a.local_xmlns_attr(DRAWING_NS)
-    );
+    let sp_xmlns = format!("{}{}", p.local_xmlns_attr(), a.local_xmlns_attr());
     let sanitized_placeholder = sanitize_xml_text(placeholder_type);
     let escaped_placeholder = quick_xml::escape::escape(sanitized_placeholder.as_ref());
 
@@ -1636,5 +1652,81 @@ mod tests {
         assert_eq!(custom_shapes.len(), 2);
         assert_eq!(custom_shapes[0].text, "Custom Title");
         assert_eq!(custom_shapes[1].text, "Custom Body");
+    }
+
+    #[test]
+    fn strict_slide_text_edits_emit_strict_local_xmlns_bindings() {
+        // Strict slide with default presentation namespace and unbound drawing prefix:
+        // update_slide_text appends shapes and group shape properties.
+        let strict_default_empty =
+            format!(r#"<sld xmlns="{STRICT_PRESENTATION_NS}"><cSld><spTree/></cSld></sld>"#);
+        let updated = update_slide_text(
+            strict_default_empty.as_bytes(),
+            "Strict Title",
+            "Strict Body",
+        )
+        .unwrap();
+        assert_valid_ns_xml(&updated);
+        let updated_str = std::str::from_utf8(&updated).unwrap();
+        assert!(updated_str.contains(STRICT_DRAWING_NS));
+        assert!(!updated_str.contains(DRAWING_NS));
+        assert!(!updated_str.contains(PRESENTATION_NS));
+        let shapes = parse_shapes(&updated).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].text, "Strict Title");
+        assert_eq!(shapes[1].text, "Strict Body");
+
+        // Strict slide with unbound drawing prefix: rewrite_shape_text on empty txBody,
+        // empty paragraph, and paragraph with endParaRPr.
+        let strict_unbound_drawing = format!(
+            r#"<sld xmlns="{STRICT_PRESENTATION_NS}"><cSld><spTree><sp><nvSpPr><cNvPr id="2" name="EmptyBody"/><cNvSpPr/><nvPr/></nvSpPr><spPr/><txBody/></sp><sp><nvSpPr><cNvPr id="3" name="EmptyPara"/><cNvSpPr/><nvPr/></nvSpPr><spPr/><txBody><a:bodyPr xmlns:a="{STRICT_DRAWING_NS}"/><a:lstStyle xmlns:a="{STRICT_DRAWING_NS}"/><a:p xmlns:a="{STRICT_DRAWING_NS}"/></txBody></sp><sp><nvSpPr><cNvPr id="4" name="EndPara"/><cNvSpPr/><nvPr/></nvSpPr><spPr/><txBody><a:bodyPr xmlns:a="{STRICT_DRAWING_NS}"/><a:lstStyle xmlns:a="{STRICT_DRAWING_NS}"/><a:p xmlns:a="{STRICT_DRAWING_NS}"><a:endParaRPr lang="en-US"/></a:p></txBody></sp></spTree></cSld></sld>"#
+        );
+        let rewritten = rewrite_shape_text(
+            strict_unbound_drawing.as_bytes(),
+            &[
+                ("2".to_owned(), "Generated Body".to_owned()),
+                ("3".to_owned(), "Inline Empty".to_owned()),
+                ("4".to_owned(), "Inline EndPara".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&rewritten);
+        let rewritten_str = std::str::from_utf8(&rewritten).unwrap();
+        assert!(rewritten_str.contains(STRICT_DRAWING_NS));
+        assert!(!rewritten_str.contains(DRAWING_NS));
+        assert!(!rewritten_str.contains(PRESENTATION_NS));
+        let rewritten_shapes = parse_shapes(&rewritten).unwrap();
+        assert_eq!(rewritten_shapes[0].text, "Generated Body");
+        assert_eq!(rewritten_shapes[1].text, "Inline Empty");
+        assert_eq!(rewritten_shapes[2].text, "Inline EndPara");
+
+        // Strict slide with bound drawing prefix and unbound presentation prefix:
+        // append_text_shape emits STRICT_PRESENTATION_NS on generated group/shape elements.
+        let strict_unbound_pres =
+            format!(r#"<sld xmlns:a="{STRICT_DRAWING_NS}"><cSld><spTree/></cSld></sld>"#);
+        let appended = append_text_shape(
+            strict_unbound_pres.as_bytes(),
+            2,
+            "title",
+            "Strict Append",
+            300_000,
+        )
+        .unwrap();
+        assert_valid_ns_xml(&appended);
+        let appended_str = std::str::from_utf8(&appended).unwrap();
+        assert!(appended_str.contains(STRICT_PRESENTATION_NS));
+        assert!(!appended_str.contains(PRESENTATION_NS));
+        assert!(!appended_str.contains(DRAWING_NS));
+
+        // Transitional regression check: default presentation namespace still emits DRAWING_NS.
+        let trans_default =
+            format!(r#"<sld xmlns="{PRESENTATION_NS}"><cSld><spTree/></cSld></sld>"#);
+        let trans_updated =
+            update_slide_text(trans_default.as_bytes(), "Trans Title", "Trans Body").unwrap();
+        assert_valid_ns_xml(&trans_updated);
+        let trans_str = std::str::from_utf8(&trans_updated).unwrap();
+        assert!(trans_str.contains(DRAWING_NS));
+        assert!(!trans_str.contains(STRICT_DRAWING_NS));
+        assert!(!trans_str.contains(STRICT_PRESENTATION_NS));
     }
 }
