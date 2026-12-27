@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const TRANSIENT_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [500, 1_500, 3_500];
 
 pub(super) fn is_transient_status(status: reqwest::StatusCode) -> bool {
@@ -322,7 +323,7 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
                 .starts_with("text/event-stream")
         });
     if !is_sse {
-        let body = read_limited_body(response, cancellation).await?;
+        let body = read_limited_body(response, cancellation, sse_idle_timeout).await?;
         let value = serde_json::from_slice(&body).map_err(|error| {
             AppError::new(
                 crate::error::codes::INVALID_PROVIDER_RESPONSE,
@@ -340,7 +341,9 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
         if event.data.trim() == "[DONE]" {
             return Ok(SseEventOutcome::Done);
         }
-        total_bytes = total_bytes.saturating_add(event.data.len());
+        total_bytes = total_bytes
+            .saturating_add(event.event.len())
+            .saturating_add(event.data.len());
         if total_bytes > MAX_PROVIDER_BODY_BYTES || events.len() >= MAX_SSE_EVENTS {
             return Err(AppError::new(
                 codes::RESPONSE_TOO_LARGE,
@@ -440,20 +443,35 @@ async fn read_error_body_prefix(
     response: Response,
     cancellation: &CancellationToken,
 ) -> AppResult<Vec<u8>> {
-    let mut stream = response.bytes_stream();
+    read_error_stream_prefix(response.bytes_stream(), cancellation, ERROR_BODY_TIMEOUT).await
+}
+
+async fn read_error_stream_prefix<S, B, E>(
+    stream: S,
+    cancellation: &CancellationToken,
+    timeout: Duration,
+) -> AppResult<Vec<u8>>
+where
+    S: futures_util::Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    tokio::pin!(stream);
     let mut body = Vec::new();
+    let deadline_sleep = tokio::time::sleep(timeout);
+    tokio::pin!(deadline_sleep);
     while body.len() < MAX_ERROR_BODY_BYTES {
         let next = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(cancelled_error()),
             next = stream.next() => next,
-            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => break,
+            _ = &mut deadline_sleep => break,
         };
         let Some(chunk) = next else { break };
         let Ok(chunk) = chunk else { break };
+        let bytes = chunk.as_ref();
         let remaining = MAX_ERROR_BODY_BYTES - body.len();
-        let take = chunk.len().min(remaining);
-        body.extend_from_slice(&chunk[..take]);
+        let take = bytes.len().min(remaining);
+        body.extend_from_slice(&bytes[..take]);
     }
     Ok(body)
 }
@@ -461,15 +479,31 @@ async fn read_error_body_prefix(
 async fn read_limited_body(
     response: Response,
     cancellation: &CancellationToken,
+    idle_timeout: Duration,
 ) -> AppResult<Vec<u8>> {
-    let mut stream = response.bytes_stream();
+    read_limited_stream(response.bytes_stream(), cancellation, idle_timeout).await
+}
+
+async fn read_limited_stream<S, B, E>(
+    stream: S,
+    cancellation: &CancellationToken,
+    idle_timeout: Duration,
+) -> AppResult<Vec<u8>>
+where
+    S: futures_util::Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: Into<AppError>,
+{
+    tokio::pin!(stream);
     let mut body = Vec::new();
+    let idle_sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_sleep);
     loop {
         let next = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(cancelled_error()),
             next = stream.next() => next,
-            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => {
+            _ = &mut idle_sleep => {
                 return Err(AppError::new(
                     codes::PROVIDER_TIMEOUT,
                     "The provider connection timed out while sending the response body",
@@ -477,14 +511,223 @@ async fn read_limited_body(
             }
         };
         let Some(chunk) = next else { break };
-        let chunk = chunk?;
-        if body.len().saturating_add(chunk.len()) > MAX_PROVIDER_BODY_BYTES {
+        let chunk = chunk.map_err(Into::into)?;
+        let bytes = chunk.as_ref();
+        if body.len().saturating_add(bytes.len()) > MAX_PROVIDER_BODY_BYTES {
             return Err(AppError::new(
                 crate::error::codes::RESPONSE_TOO_LARGE,
                 "Provider response exceeded the 2 MiB limit",
             ));
         }
-        body.extend_from_slice(&chunk);
+        if !bytes.is_empty() {
+            body.extend_from_slice(bytes);
+            idle_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + idle_timeout);
+        }
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_raw_http_server(
+        payload: Vec<u8>,
+        hold_open_after_write: Option<Duration>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket.write_all(&payload).await;
+            let _ = socket.flush().await;
+            if let Some(hold) = hold_open_after_write {
+                tokio::time::sleep(hold).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn sse_oversized_event_names_exceed_body_limit() {
+        let event_name = "e".repeat(256 * 1024);
+        let mut response = Vec::from(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                .as_slice(),
+        );
+        for _ in 0..16 {
+            response.extend_from_slice(b"event: ");
+            response.extend_from_slice(event_name.as_bytes());
+            response.extend_from_slice(b"\ndata: {}\n\n");
+        }
+        let addr = spawn_raw_http_server(response, None).await;
+        let client = reqwest::Client::new();
+        let request = client.get(format!("http://{addr}/sse"));
+
+        let err = send_provider_payload_with_sse_idle_timeout(
+            request,
+            &CancellationToken::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("oversized SSE event names must be rejected");
+        assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn sse_done_event_terminates_cleanly_at_body_limit() {
+        let half_limit = MAX_PROVIDER_BODY_BYTES / 2;
+        let data = "{}";
+        let event_name = "n".repeat(half_limit - data.len());
+        let mut response = Vec::from(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                .as_slice(),
+        );
+        for _ in 0..2 {
+            response.extend_from_slice(b"event: ");
+            response.extend_from_slice(event_name.as_bytes());
+            response.extend_from_slice(b"\ndata: {}\n\n");
+        }
+        response.extend_from_slice(b"event: done\ndata: [DONE]\n\n");
+
+        let addr = spawn_raw_http_server(response, None).await;
+        let client = reqwest::Client::new();
+        let request = client.get(format!("http://{addr}/sse"));
+
+        let payload = send_provider_payload_with_sse_idle_timeout(
+            request,
+            &CancellationToken::new(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("[DONE] must terminate cleanly before byte accounting");
+        match payload {
+            ProviderPayload::Events(events) => assert_eq!(events.len(), 2),
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_limited_stream_times_out_on_zero_byte_chunks_at_pinned_deadline() {
+        let stream = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Some((Ok::<Vec<u8>, AppError>(Vec::new()), ()))
+        });
+        let started = tokio::time::Instant::now();
+        let err = read_limited_stream(stream, &CancellationToken::new(), Duration::from_millis(80))
+            .await
+            .expect_err("zero-byte chunks must not extend the pinned idle deadline");
+        assert_eq!(err.code, codes::PROVIDER_TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected timeout near 80ms, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_limited_body_resets_pinned_timer_on_non_empty_chunks_and_times_out_when_stalled()
+    {
+        let chunks: Vec<&'static [u8]> = vec![b"{\"o", b"k\":", b"tr", b"ue}"];
+        let stream = futures_util::stream::unfold(chunks.into_iter(), |mut iter| async move {
+            let chunk = iter.next()?;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            Some((Ok::<&'static [u8], AppError>(chunk), iter))
+        });
+        let body =
+            read_limited_stream(stream, &CancellationToken::new(), Duration::from_millis(80))
+                .await
+                .expect("non-empty chunks arriving before idle timeout must succeed");
+        assert_eq!(body, br#"{"ok":true}"#);
+
+        let stalled = Vec::from(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .as_slice(),
+        );
+        let addr = spawn_raw_http_server(stalled, Some(Duration::from_secs(2))).await;
+        let client = reqwest::Client::new();
+        let request = client.get(format!("http://{addr}/json"));
+        let started = tokio::time::Instant::now();
+        let err = send_provider_payload_with_sse_idle_timeout(
+            request,
+            &CancellationToken::new(),
+            None,
+            Duration::from_millis(80),
+        )
+        .await
+        .err()
+        .expect("stalled non-SSE body must time out at sse_idle_timeout");
+        assert_eq!(err.code, codes::PROVIDER_TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected stalled non-SSE timeout near 80ms, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_error_stream_prefix_stops_at_pinned_total_deadline_and_keeps_partial_prefix() {
+        let initial_prefix = br#"{"error":"rate limited"#.to_vec();
+        let trickling = futures_util::stream::unfold(Some(initial_prefix.clone()), |state| async {
+            if let Some(first) = state {
+                Some((Ok::<Vec<u8>, ()>(first), None))
+            } else {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Some((Ok::<Vec<u8>, ()>(vec![b'.']), None))
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let collected = read_error_stream_prefix(
+            trickling,
+            &CancellationToken::new(),
+            Duration::from_millis(80),
+        )
+        .await
+        .expect("error prefix read should return collected bytes on deadline");
+        assert!(
+            collected.starts_with(&initial_prefix),
+            "collected prefix should retain initial bytes"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected trickling error stream to stop near 80ms, took {:?}",
+            started.elapsed()
+        );
+
+        let partial_http = Vec::from(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n{\"error\":{\"message\":\"partial"
+                .as_slice(),
+        );
+        let addr = spawn_raw_http_server(partial_http, Some(Duration::from_secs(2))).await;
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/err"))
+            .send()
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let body = read_error_stream_prefix(
+            response.bytes_stream(),
+            &CancellationToken::new(),
+            Duration::from_millis(80),
+        )
+        .await
+        .expect("stalled error response should return partial prefix bytes");
+        assert_eq!(body, br#"{"error":{"message":"partial"#);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected stalled error response to stop near 80ms, took {:?}",
+            started.elapsed()
+        );
+    }
 }
