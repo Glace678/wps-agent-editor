@@ -79,6 +79,83 @@ export async function runNativeCloseFlow(options: {
   }
 }
 
+export type NativeCloseFlowKind = 'close' | 'quit' | 'reload'
+
+export interface ActiveNativeCloseFlow {
+  kind: NativeCloseFlowKind
+  controller: AbortController
+}
+
+export interface NativeCloseFlowCoordinatorOptions {
+  flowRef?: { current: ActiveNativeCloseFlow | null }
+  isDisposed?: () => boolean
+  cancelQuit: () => Promise<unknown>
+  flushTimeoutMs?: number
+}
+
+export interface NativeCloseFlowCoordinator {
+  beginFlow: (
+    kind: NativeCloseFlowKind,
+    onProceed: () => void | Promise<void>,
+    onCancel?: () => void,
+  ) => Promise<void>
+  cancelActiveFlow: () => void
+  getActiveFlow: () => ActiveNativeCloseFlow | null
+}
+
+/**
+ * Coordinates native close / quit / reload flows for a single window.
+ * When an active `quit` flow (whose backend 30s fallback timer was already
+ * disarmed by `ackQuit`) is superseded by a `close` or `reload` request,
+ * notifies the native shell via `cancelQuit` so `WindowGuard` does not stay
+ * permanently armed.
+ */
+export function createNativeCloseFlowCoordinator(
+  options: NativeCloseFlowCoordinatorOptions,
+): NativeCloseFlowCoordinator {
+  const flowRef = options.flowRef ?? { current: null }
+
+  const beginFlow = (
+    kind: NativeCloseFlowKind,
+    onProceed: () => void | Promise<void>,
+    onCancel?: () => void,
+  ): Promise<void> => {
+    const prev = flowRef.current
+    if (prev) {
+      prev.controller.abort()
+      if (prev.kind === 'quit' && kind !== 'quit') {
+        void options.cancelQuit().catch((error: unknown) => {
+          console.error('[close-guard] Failed to cancel superseded quit flow', error)
+        })
+      }
+    }
+    const controller = new AbortController()
+    flowRef.current = { kind, controller }
+    return runNativeCloseFlow({
+      signal: controller.signal,
+      isDisposed: options.isDisposed,
+      onProceed,
+      onCancel,
+      flushTimeoutMs: options.flushTimeoutMs,
+    }).finally(() => {
+      if (flowRef.current?.controller === controller) {
+        flowRef.current = null
+      }
+    })
+  }
+
+  const cancelActiveFlow = (): void => {
+    flowRef.current?.controller.abort()
+    flowRef.current = null
+  }
+
+  return {
+    beginFlow,
+    cancelActiveFlow,
+    getActiveFlow: () => flowRef.current,
+  }
+}
+
 /**
  * Subscribes to native close / quit / reload requests and runs the registered
  * dirty-document handler before letting the native shell proceed. A new request
@@ -88,49 +165,43 @@ export async function runNativeCloseFlow(options: {
  * editor is rendered (no handler → proceed immediately).
  */
 export function useNativeCloseGuard(): void {
-  const flowRef = useRef<AbortController | null>(null)
+  const flowRef = useRef<ActiveNativeCloseFlow | null>(null)
 
   useEffect(() => {
     if (!isTauriAvailable()) return
     let disposed = false
     const unlistenList: Array<() => void> = []
-
-    const beginFlow = (onProceed: () => void | Promise<void>, onCancel?: () => void): void => {
-      flowRef.current?.abort()
-      const controller = new AbortController()
-      flowRef.current = controller
-      void runNativeCloseFlow({
-        signal: controller.signal,
-        isDisposed: () => disposed,
-        onProceed,
-        onCancel,
-      })
-    }
+    const coordinator = createNativeCloseFlowCoordinator({
+      flowRef,
+      isDisposed: () => disposed,
+      cancelQuit: () => desktopApi.app.cancelQuit(),
+    })
 
     const subscriptions: Array<[string, (payload?: unknown) => void]> = [
       [CLOSE_REQUESTED_EVENT, () => {
-        beginFlow(() => desktopApi.app.confirmClose())
+        void coordinator.beginFlow('close', () => desktopApi.app.confirmClose())
       }],
       [QUIT_REQUESTED_EVENT, () => {
         void desktopApi.app.ackQuit().catch((error: unknown) => {
           console.error('[close-guard] Failed to acknowledge quit request', error)
         })
-        beginFlow(
+        void coordinator.beginFlow(
+          'quit',
           () => desktopApi.app.confirmQuit(),
           () => desktopApi.app.cancelQuit(),
         )
       }],
       [RELOAD_REQUEST_EVENT, (payload) => {
         const force = Boolean((payload as ReloadPayload)?.force)
-        beginFlow(async () => {
+        void coordinator.beginFlow('reload', async () => {
           await cancelActiveAgentRunBeforeReload()
           await desktopApi.app.confirmReload(force)
         })
       }],
       [QUIT_CANCEL_EVENT, () => {
-        // Another window cancelled the quit: close this window's prompt.
-        flowRef.current?.abort()
-        flowRef.current = null
+        // Another window cancelled the quit: close this window's prompt
+        // without echoing cancelQuit back to the native shell.
+        coordinator.cancelActiveFlow()
       }],
     ]
 
@@ -151,7 +222,7 @@ export function useNativeCloseGuard(): void {
 
     return () => {
       disposed = true
-      flowRef.current?.abort()
+      coordinator.cancelActiveFlow()
       for (const unlisten of unlistenList) unlisten()
     }
   }, [])

@@ -4,7 +4,10 @@ import {
   flushFileSession,
   installFileSessionPersistence,
 } from '../src/lib/file-session-persistence'
-import { runNativeCloseFlow } from '../src/lib/use-native-close-guard'
+import {
+  createNativeCloseFlowCoordinator,
+  runNativeCloseFlow,
+} from '../src/lib/use-native-close-guard'
 import {
   hasUnreportedDraft,
   registerDocumentDirtyProbe,
@@ -353,7 +356,211 @@ async function runCloseFlushTests(): Promise<void> {
 // 7. flushFileSession resolves cleanly when no persistence subscriber is installed.
 await flushFileSession()
 
-console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, deferred navigation, and draft-probe identity')
+// 8. Active quit flow superseded by reload must emit cancelQuit once so backend WindowGuard unlocks.
+{
+  let quitArmed = false
+  let cancelQuitCalls = 0
+  let confirmQuitCalls = 0
+  let confirmReloadCalls = 0
+  const promptDeferreds: Array<{ deferred: Deferred<boolean>; signal: AbortSignal }> = []
+
+  const unregisterGuard = registerCloseGuardHandler((signal) => {
+    const deferred = createDeferred<boolean>()
+    promptDeferreds.push({ deferred, signal })
+    signal.addEventListener('abort', () => deferred.resolve(false), { once: true })
+    return deferred.promise
+  })
+
+  try {
+    const coordinator = createNativeCloseFlowCoordinator({
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+      flushTimeoutMs: 50,
+    })
+
+    // Simulate QUIT_REQUESTED_EVENT after backend armed quit and renderer ackQuit() disarmed fallback.
+    quitArmed = true
+    const quitFlow = coordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+        quitArmed = false
+      },
+      () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+    )
+
+    assert.equal(promptDeferreds.length, 1, 'Quit flow must open dirty-document prompt')
+    assert.equal(coordinator.getActiveFlow()?.kind, 'quit')
+
+    // RELOAD_REQUEST_EVENT arrives while quit prompt is still open.
+    const reloadFlow = coordinator.beginFlow('reload', () => {
+      confirmReloadCalls += 1
+    })
+
+    assert.equal(promptDeferreds[0].signal.aborted, true, 'Superseded quit prompt must be aborted')
+    assert.equal(cancelQuitCalls, 1, 'Superseding active quit with reload must invoke cancelQuit once')
+    assert.equal(quitArmed, false, 'Backend quit guard must unlock after reload supersedes quit')
+    assert.equal(coordinator.getActiveFlow()?.kind, 'reload')
+
+    // Resolve the reload prompt and verify both flows settle cleanly.
+    promptDeferreds[1].deferred.resolve(true)
+    await Promise.all([quitFlow, reloadFlow])
+    assert.equal(confirmQuitCalls, 0, 'Aborted quit flow must not confirmQuit')
+    assert.equal(confirmReloadCalls, 1, 'Reload flow must proceed after prompt resolves')
+    assert.equal(cancelQuitCalls, 1, 'cancelQuit must not be invoked a second time')
+    assert.equal(coordinator.getActiveFlow(), null, 'Completed reload flow must clear flowRef')
+  } finally {
+    unregisterGuard()
+  }
+}
+
+// 9. Active quit flow superseded by close must also emit cancelQuit once and unlock WindowGuard.
+{
+  let quitArmed = false
+  let cancelQuitCalls = 0
+  let confirmQuitCalls = 0
+  let confirmCloseCalls = 0
+  const promptDeferreds: Array<{ deferred: Deferred<boolean>; signal: AbortSignal }> = []
+
+  const unregisterGuard = registerCloseGuardHandler((signal) => {
+    const deferred = createDeferred<boolean>()
+    promptDeferreds.push({ deferred, signal })
+    signal.addEventListener('abort', () => deferred.resolve(false), { once: true })
+    return deferred.promise
+  })
+
+  try {
+    const coordinator = createNativeCloseFlowCoordinator({
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+      flushTimeoutMs: 50,
+    })
+
+    quitArmed = true
+    const quitFlow = coordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+        quitArmed = false
+      },
+      () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+    )
+
+    const closeFlow = coordinator.beginFlow('close', () => {
+      confirmCloseCalls += 1
+    })
+
+    assert.equal(promptDeferreds[0].signal.aborted, true, 'Superseded quit prompt must be aborted')
+    assert.equal(cancelQuitCalls, 1, 'Superseding active quit with close must invoke cancelQuit once')
+    assert.equal(quitArmed, false, 'Backend quit guard must unlock after close supersedes quit')
+
+    promptDeferreds[1].deferred.resolve(true)
+    await Promise.all([quitFlow, closeFlow])
+    assert.equal(confirmQuitCalls, 0, 'Aborted quit flow must not confirmQuit')
+    assert.equal(confirmCloseCalls, 1, 'Close flow must proceed after prompt resolves')
+    assert.equal(cancelQuitCalls, 1, 'cancelQuit must not be invoked a second time')
+    assert.equal(coordinator.getActiveFlow(), null)
+  } finally {
+    unregisterGuard()
+  }
+}
+
+// 10. Duplicate quit, QUIT_CANCEL_EVENT, and completed quit must not spuriously invoke cancelQuit.
+{
+  let quitArmed = false
+  let cancelQuitCalls = 0
+  let confirmQuitCalls = 0
+  let confirmCloseCalls = 0
+  const promptDeferreds: Array<{ deferred: Deferred<boolean>; signal: AbortSignal }> = []
+
+  const unregisterGuard = registerCloseGuardHandler((signal) => {
+    const deferred = createDeferred<boolean>()
+    promptDeferreds.push({ deferred, signal })
+    signal.addEventListener('abort', () => deferred.resolve(false), { once: true })
+    return deferred.promise
+  })
+
+  try {
+    const coordinator = createNativeCloseFlowCoordinator({
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+      flushTimeoutMs: 50,
+    })
+
+    // 10a. Second QUIT_REQUESTED_EVENT while quit is active must not cancel the new quit.
+    quitArmed = true
+    const firstQuit = coordinator.beginFlow(
+      'quit',
+      () => { confirmQuitCalls += 1 },
+      () => { cancelQuitCalls += 1 },
+    )
+    const secondQuit = coordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+        quitArmed = false
+      },
+      () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+    )
+    assert.equal(promptDeferreds[0].signal.aborted, true)
+    assert.equal(cancelQuitCalls, 0, 'Repeated quit request must not echo cancelQuit')
+    assert.equal(quitArmed, true)
+
+    // 10b. QUIT_CANCEL_EVENT cancels locally without echoing cancelQuit back to native shell.
+    coordinator.cancelActiveFlow()
+    assert.equal(promptDeferreds[1].signal.aborted, true)
+    assert.equal(coordinator.getActiveFlow(), null)
+    await Promise.all([firstQuit, secondQuit])
+    assert.equal(cancelQuitCalls, 0, 'QUIT_CANCEL_EVENT must not invoke cancelQuit')
+    assert.equal(confirmQuitCalls, 0)
+
+    // 10c. Normally completed quit clears flowRef so a later close does not call cancelQuit.
+    quitArmed = true
+    const completedQuit = coordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+        quitArmed = false
+      },
+      () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+    )
+    promptDeferreds[2].deferred.resolve(true)
+    await completedQuit
+    assert.equal(confirmQuitCalls, 1)
+    assert.equal(quitArmed, false)
+    assert.equal(coordinator.getActiveFlow(), null)
+
+    const laterClose = coordinator.beginFlow('close', () => {
+      confirmCloseCalls += 1
+    })
+    promptDeferreds[3].deferred.resolve(true)
+    await laterClose
+    assert.equal(confirmCloseCalls, 1)
+    assert.equal(cancelQuitCalls, 0, 'Close after a completed quit must not spuriously invoke cancelQuit')
+  } finally {
+    unregisterGuard()
+  }
+}
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, and draft-probe identity')
 }
 
 runCloseFlushTests().catch((error: unknown) => {
