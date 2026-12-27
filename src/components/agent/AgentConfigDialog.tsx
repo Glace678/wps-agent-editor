@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { AgentConfig } from '@/types/agent'
 import type { AuthStatus, ProviderDefinition } from '@/types/provider'
@@ -22,6 +22,7 @@ const THEMED_SELECT_CLASS =
   'flex h-8 w-full rounded-[4px] border border-input bg-card px-2.5 text-xs text-card-foreground outline-none transition-colors focus:ring-1 focus:ring-ring'
 
 const THEMED_OPTION_CLASS = 'bg-card text-card-foreground'
+const EMPTY_MODELS: ProviderDefinition['models'] = []
 
 export function AgentConfigDialog({
   agent,
@@ -35,6 +36,7 @@ export function AgentConfigDialog({
   const [loadingProviders, setLoadingProviders] = useState(true)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const detectedOllamaEndpointRef = useRef<string | null>(null)
   const dialogRef = useModalDialog<HTMLDivElement>({
     open: Boolean(agent && form),
     onClose,
@@ -51,8 +53,12 @@ export function AgentConfigDialog({
   }, [language])
 
   useEffect(() => {
-    if (!agent) return
+    if (!agent) {
+      detectedOllamaEndpointRef.current = null
+      return
+    }
     let cancelled = false
+    detectedOllamaEndpointRef.current = null
     setLoadingProviders(true)
 
     void Promise.all([
@@ -95,14 +101,28 @@ export function AgentConfigDialog({
     return () => {
       cancelled = true
     }
-  }, [agent, language])
+  }, [agent])
+
+  const ollamaProvider = useMemo(
+    () => providers.find((provider) => provider.id === 'ollama'),
+    [providers],
+  )
+  const hasOllamaProvider = Boolean(ollamaProvider)
+  const ollamaApi = ollamaProvider?.api
+  const ollamaHasModels = (ollamaProvider?.models.length ?? 0) > 0
 
   useEffect(() => {
-    if (form?.providerId !== 'ollama') return
-    const ollama = providers.find((provider) => provider.id === 'ollama')
-    if (!ollama || ollama.models.length > 0) return
+    if (!agent || form?.providerId !== 'ollama') {
+      detectedOllamaEndpointRef.current = null
+      return
+    }
+    if (!hasOllamaProvider || ollamaHasModels) return
+    const endpointKey = ollamaApi ?? ''
+    if (detectedOllamaEndpointRef.current === endpointKey) return
+    detectedOllamaEndpointRef.current = endpointKey
+
     let cancelled = false
-    void desktopApi.providers.detectOllama(ollama.api).then((detected) => {
+    void desktopApi.providers.detectOllama(ollamaApi).then((detected) => {
       if (cancelled || !detected.available) return
       const models = detected.models.map((id) => ({ id, name: id }))
       setProviders((current) => current.map((provider) => (
@@ -113,23 +133,35 @@ export function AgentConfigDialog({
         : current)
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [form?.providerId, form?.model, providers])
+  }, [agent, form?.providerId, hasOllamaProvider, ollamaApi, ollamaHasModels])
+
+  const selectedProvider = useMemo(
+    () => (form ? providers.find((provider) => provider.id === form.providerId) : undefined),
+    [form?.providerId, providers],
+  )
+  const modelOptions = selectedProvider?.models ?? EMPTY_MODELS
+  const modelOptionElements = useMemo(
+    () => modelOptions.map((model) => (
+      <option className={THEMED_OPTION_CLASS} key={model.id} value={model.id}>
+        {model.name || model.id}
+      </option>
+    )),
+    [modelOptions],
+  )
+
+  const handleProviderChange = useCallback((providerId: string) => {
+    const provider = providers.find((item) => item.id === providerId)
+    setForm((current) => current ? {
+      ...current,
+      providerId,
+      model: provider?.defaultModel || provider?.models[0]?.id || 'default',
+    } : current)
+  }, [providers])
 
   if (!agent || !form) return null
 
-  const hasConfiguredProvider = providers.some((provider) => provider.id === form.providerId)
-  const selectedProvider = providers.find((provider) => provider.id === form.providerId)
-  const modelOptions = selectedProvider?.models ?? []
-  const hasModelOptions = modelOptions.length > 0 || Boolean(form.model)
-
-  const handleProviderChange = (providerId: string) => {
-    const provider = providers.find((item) => item.id === providerId)
-    setForm({
-      ...form,
-      providerId,
-      model: provider?.defaultModel || provider?.models[0]?.id || 'default',
-    })
-  }
+  const hasConfiguredProvider = Boolean(selectedProvider)
+  const hasModelOptions = modelOptions.length > 0
 
   const handleSave = async () => {
     if (saving) return
@@ -166,11 +198,11 @@ export function AgentConfigDialog({
           <div className="space-y-3 pb-4">
             <div>
               <label htmlFor="agent-config-name" className="text-xs font-medium text-muted-foreground">{t('agentConfig.name')}</label>
-              <Input id="agent-config-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+              <Input id="agent-config-name" value={form.name} onChange={(e) => setForm((current) => current ? { ...current, name: e.target.value } : current)} />
             </div>
             <div>
               <label htmlFor="agent-config-role" className="text-xs font-medium text-muted-foreground">{t('agentConfig.role')}</label>
-              <Input id="agent-config-role" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
+              <Input id="agent-config-role" value={form.role} onChange={(e) => setForm((current) => current ? { ...current, role: e.target.value } : current)} />
             </div>
             <div>
               <label htmlFor="agent-config-system-prompt" className="text-xs font-medium text-muted-foreground">{t('agentConfig.systemPrompt')}</label>
@@ -178,7 +210,7 @@ export function AgentConfigDialog({
                 id="agent-config-system-prompt"
                 className="flex min-h-[80px] w-full rounded-lg border border-input bg-transparent px-3 py-2 text-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
                 value={form.systemPrompt}
-                onChange={(e) => setForm({ ...form, systemPrompt: e.target.value })}
+                onChange={(e) => setForm((current) => current ? { ...current, systemPrompt: e.target.value } : current)}
               />
             </div>
 
@@ -224,17 +256,13 @@ export function AgentConfigDialog({
                   data-testid="agent-model-select"
                   value={form.model}
                   disabled={!hasConfiguredProvider}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                  onChange={(e) => setForm((current) => current ? { ...current, model: e.target.value } : current)}
                 >
                   {!form.model && <option className={THEMED_OPTION_CLASS} value="">{t('providerSettings.defaultModel')}</option>}
                   {form.model && !modelOptions.some((model) => model.id === form.model) && (
                     <option className={THEMED_OPTION_CLASS} value={form.model}>{form.model}</option>
                   )}
-                  {modelOptions.map((model) => (
-                    <option className={THEMED_OPTION_CLASS} key={model.id} value={model.id}>
-                      {model.name || model.id}
-                    </option>
-                  ))}
+                  {modelOptionElements}
                 </select>
               ) : (
                 <Input
@@ -243,7 +271,7 @@ export function AgentConfigDialog({
                   placeholder={t('providerSettings.defaultModel')}
                   value={form.model}
                   disabled={!hasConfiguredProvider}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                  onChange={(e) => setForm((current) => current ? { ...current, model: e.target.value } : current)}
                 />
               )}
               <p className="mt-1 text-xs text-muted-foreground">

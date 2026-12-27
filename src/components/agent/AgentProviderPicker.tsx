@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
@@ -18,7 +18,7 @@ interface AgentProviderPickerProps {
   onChange: (providerId: string) => void
 }
 
-export function AgentProviderPicker({
+export const AgentProviderPicker = memo(function AgentProviderPicker({
   id,
   ariaLabelledBy,
   providers,
@@ -38,7 +38,10 @@ export function AgentProviderPicker({
     () => searchProviderIndex(searchIndex, query).map(({ provider }) => provider),
     [query, searchIndex],
   )
-  const selectedProvider = providers.find((provider) => provider.id === value)
+  const selectedProvider = useMemo(
+    () => providers.find((provider) => provider.id === value),
+    [providers, value],
+  )
   const selectedLabel = selectedProvider
     ? `${selectedProvider.name}${selectedProvider.isCustom ? '' : ` (${selectedProvider.id})`}`
     : loading
@@ -181,4 +184,4 @@ export function AgentProviderPicker({
       {popup}
     </>
   )
-}
+})

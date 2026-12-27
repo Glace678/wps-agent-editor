@@ -108,6 +108,9 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
       }
       return hookStates[idx] as { current: T }
     },
+    memo<T>(component: T): T {
+      return component
+    },
   }
 
   const jsxRuntime = {
@@ -173,7 +176,7 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
     name: 'agent-provider-picker-mocks',
     setup(build) {
       const shims: Record<string, string> = {
-        react: `const m = globalThis.${globalKey}.react; export const { useState, useMemo, useCallback, useRef } = m; export default m;`,
+        react: `const m = globalThis.${globalKey}.react; export const { memo, useState, useMemo, useCallback, useRef } = m; export default m;`,
         'react/jsx-runtime': `const m = globalThis.${globalKey}.jsxRuntime; export const { jsx, jsxs, Fragment } = m;`,
         'react-dom': `export const createPortal = (node) => node;`,
         'lucide-react': `
