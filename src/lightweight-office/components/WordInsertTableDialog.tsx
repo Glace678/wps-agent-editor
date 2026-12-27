@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { X, ChevronUp, ChevronDown } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 
 export interface WordInsertTableDialogProps {
   open: boolean
@@ -23,6 +24,8 @@ interface InsertTableTexts {
   remember: string
   ok: string
   cancel: string
+  increase: string
+  decrease: string
 }
 
 const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
@@ -38,6 +41,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: '为新表格记忆此尺寸(S)',
     ok: '确定',
     cancel: '取消',
+    increase: '增加',
+    decrease: '减少',
   },
   en: {
     title: 'Insert Table',
@@ -51,6 +56,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'Remember dimensions for new tables (S)',
     ok: 'OK',
     cancel: 'Cancel',
+    increase: 'Increase',
+    decrease: 'Decrease',
   },
   ja: {
     title: '表の挿入',
@@ -64,6 +71,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: '新しい表の既定値として記憶(S)',
     ok: 'OK',
     cancel: 'キャンセル',
+    increase: '増やす',
+    decrease: '減らす',
   },
   es: {
     title: 'Insertar tabla',
@@ -77,6 +86,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'Recordar dimensiones para tablas nuevas (S)',
     ok: 'Aceptar',
     cancel: 'Cancelar',
+    increase: 'Aumentar',
+    decrease: 'Disminuir',
   },
   pt: {
     title: 'Inserir Tabela',
@@ -90,6 +101,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'Lembrar dimensões para novas tabelas (S)',
     ok: 'OK',
     cancel: 'Cancelar',
+    increase: 'Aumentar',
+    decrease: 'Diminuir',
   },
   de: {
     title: 'Tabelle einfügen',
@@ -103,6 +116,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'Abmessungen für neue Tabellen speichern (S)',
     ok: 'OK',
     cancel: 'Abbrechen',
+    increase: 'Erhöhen',
+    decrease: 'Verringern',
   },
   fr: {
     title: 'Insérer un tableau',
@@ -116,6 +131,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'Mémoriser les dimensions pour les nouveaux tableaux (S)',
     ok: 'OK',
     cancel: 'Annuler',
+    increase: 'Augmenter',
+    decrease: 'Diminuer',
   },
   ru: {
     title: 'Вставка таблицы',
@@ -129,6 +146,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'Сохранить размеры для новых таблиц (S)',
     ok: 'ОК',
     cancel: 'Отмена',
+    increase: 'Увеличить',
+    decrease: 'Уменьшить',
   },
   ar: {
     title: 'إدراج جدول',
@@ -142,6 +161,8 @@ const INSERT_TABLE_TEXTS: Record<LanguageCode, InsertTableTexts> = {
     remember: 'تذكر الأبعاد للجداول الجديدة (S)',
     ok: 'موافق',
     cancel: 'إلغاء',
+    increase: 'زيادة',
+    decrease: 'تقليل',
   },
 }
 
@@ -189,8 +210,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   const [fixedWidth, setFixedWidth] = useState('2.50')
   const [remember, setRemember] = useState(initial.remember)
   const colsInputRef = useRef<HTMLInputElement>(null)
-  const onCloseRef = useRef(onClose)
-  onCloseRef.current = onClose
+  const dialogRef = useModalDialog<HTMLDivElement>({ open, onClose })
 
   useEffect(() => {
     if (!open) return
@@ -208,17 +228,8 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
     const focusFrame = requestAnimationFrame(() => {
       colsInputRef.current?.focus()
     })
-    const onGlobalKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        onCloseRef.current()
-      }
-    }
-    document.addEventListener('keydown', onGlobalKeyDown, true)
     return () => {
       cancelAnimationFrame(focusFrame)
-      document.removeEventListener('keydown', onGlobalKeyDown, true)
     }
   }, [open])
 
@@ -262,12 +273,11 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (e.key === 'Enter') {
+      if (e.target instanceof Element && e.target.closest('button')) return
       e.preventDefault()
       handleConfirm()
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
     }
   }
 
@@ -280,7 +290,9 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
       onKeyDown={handleKeyDown}
     >
       <div
-        className="w-[360px] rounded-xl border border-black/15 bg-white text-[#1f1f1f] shadow-2xl dark:border-white/15 dark:bg-[#1f1f1f] dark:text-[#f0f0f0]"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="w-[360px] rounded-xl border border-black/15 bg-white text-[#1f1f1f] shadow-2xl outline-none dark:border-white/15 dark:bg-[#1f1f1f] dark:text-[#f0f0f0]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="word-insert-table-title"
@@ -330,6 +342,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                     <button
                       type="button"
                       className="hover:text-black dark:hover:text-white"
+                      aria-label={`${texts.increase} ${texts.columns}`}
                       onClick={() => stepCols(1)}
                     >
                       <ChevronUp className="h-3 w-3" />
@@ -337,6 +350,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                     <button
                       type="button"
                       className="hover:text-black dark:hover:text-white"
+                      aria-label={`${texts.decrease} ${texts.columns}`}
                       onClick={() => stepCols(-1)}
                     >
                       <ChevronDown className="h-3 w-3" />
@@ -365,6 +379,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                     <button
                       type="button"
                       className="hover:text-black dark:hover:text-white"
+                      aria-label={`${texts.increase} ${texts.rows}`}
                       onClick={() => stepRows(1)}
                     >
                       <ChevronUp className="h-3 w-3" />
@@ -372,6 +387,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                     <button
                       type="button"
                       className="hover:text-black dark:hover:text-white"
+                      aria-label={`${texts.decrease} ${texts.rows}`}
                       onClick={() => stepRows(-1)}
                     >
                       <ChevronDown className="h-3 w-3" />
@@ -407,6 +423,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                       type="text"
                       disabled={widthMode !== 'fixed'}
                       value={fixedWidth}
+                      aria-label={texts.fixedWidth}
                       onChange={(e) => setFixedWidth(e.target.value)}
                       className="w-full bg-transparent text-left text-[12px] text-[#1f1f1f] outline-none disabled:opacity-40 dark:text-white"
                     />
@@ -415,6 +432,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                         type="button"
                         disabled={widthMode !== 'fixed'}
                         className="hover:text-black disabled:opacity-30 dark:hover:text-white"
+                        aria-label={`${texts.increase} ${texts.fixedWidth}`}
                         onClick={() => {
                           const v = parseFloat(fixedWidth) || 0
                           setFixedWidth((v + 0.1).toFixed(2))
@@ -426,6 +444,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
                         type="button"
                         disabled={widthMode !== 'fixed'}
                         className="hover:text-black disabled:opacity-30 dark:hover:text-white"
+                        aria-label={`${texts.decrease} ${texts.fixedWidth}`}
                         onClick={() => {
                           const v = parseFloat(fixedWidth) || 0
                           setFixedWidth(Math.max(0.1, v - 0.1).toFixed(2))

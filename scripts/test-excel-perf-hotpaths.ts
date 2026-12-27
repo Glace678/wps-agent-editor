@@ -33,7 +33,7 @@ test('ExcelEditor keeps onOp stable via watchInitialEditsRef instead of state to
   assert.match(src, /const watchInitialEditsRef = useRef\(true\)/)
   assert.doesNotMatch(src, /setWatchInitialEdits/)
   assert.match(src, /watchInitialEditsRef\.current = false/)
-  assert.match(src, /if \(!watchInitialEditsRef\.current \|\| !suppressDirtyRef\.current \|\| dirtyReportedRef\.current\) return/)
+  assert.match(src, /if \(!watchInitialEditsRef\.current \|\| !suppressDirtyRef\.current\) return/)
   assert.match(src, /onOp=\{handleInitialOperations\}/)
 })
 
