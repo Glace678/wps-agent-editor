@@ -32,6 +32,8 @@ export interface WordPrintController {
 
 const PRINT_PAGE_STYLE_ATTR = 'data-word-print-page-rules'
 const NAMED_PAGE_PREFIX = 'wae-word-page-'
+/** Safety timeout to restore virtualization if afterprint/focus/visibility never fire. */
+export const POST_DIALOG_RECOVERY_TIMEOUT_MS = 60_000
 
 function isPrintMediaActive(): boolean {
   try {
@@ -199,11 +201,19 @@ function cleanupDynamicPageRules(
 export function createWordPrintController(options: {
   getSuperdoc: () => SuperDocInstance | null
   getRoot: () => HTMLElement | null
+  postDialogRecoveryTimeoutMs?: number
 }): WordPrintController {
   let savedState: SavedPrintState | null = null
   let pendingRaf: number | null = null
   let recoveryAttached = false
+  let recoveryTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
+  const recoveryTimeoutMs =
+    typeof options.postDialogRecoveryTimeoutMs === 'number' &&
+    Number.isFinite(options.postDialogRecoveryTimeoutMs) &&
+    options.postDialogRecoveryTimeoutMs > 0
+      ? options.postDialogRecoveryTimeoutMs
+      : POST_DIALOG_RECOVERY_TIMEOUT_MS
 
   const clearPendingRaf = () => {
     if (pendingRaf !== null) {
@@ -212,20 +222,55 @@ export function createWordPrintController(options: {
     }
   }
 
+  const clearRecoveryTimer = () => {
+    if (recoveryTimer !== null) {
+      clearTimeout(recoveryTimer)
+      recoveryTimer = null
+    }
+  }
+
+  const scheduleRecoveryTimer = () => {
+    clearRecoveryTimer()
+    if (!recoveryAttached || disposed || savedState === null) return
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null
+      if (disposed || savedState === null) return
+      if (isPrintMediaActive()) {
+        scheduleRecoveryTimer()
+        return
+      }
+      restoreAfterPrint()
+    }, recoveryTimeoutMs)
+  }
+
   const onPostDialogRecovery = () => {
-    if (disposed || savedState === null || isPrintMediaActive()) return
+    if (disposed || savedState === null) return
+    if (isPrintMediaActive()) {
+      scheduleRecoveryTimer()
+      return
+    }
     restoreAfterPrint()
   }
 
+  const onRecoveryActivity = () => {
+    if (!recoveryAttached || disposed || savedState === null) return
+    scheduleRecoveryTimer()
+  }
+
   const onVisibilityRecovery = () => {
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      onRecoveryActivity()
+      return
+    }
     onPostDialogRecovery()
   }
 
   const detachPostDialogRecovery = () => {
+    clearRecoveryTimer()
     if (!recoveryAttached) return
     recoveryAttached = false
     window.removeEventListener('focus', onPostDialogRecovery)
+    window.removeEventListener('blur', onRecoveryActivity)
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onVisibilityRecovery)
     }
@@ -235,9 +280,11 @@ export function createWordPrintController(options: {
     if (recoveryAttached || disposed || savedState === null) return
     recoveryAttached = true
     window.addEventListener('focus', onPostDialogRecovery)
+    window.addEventListener('blur', onRecoveryActivity)
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityRecovery)
     }
+    scheduleRecoveryTimer()
   }
 
   const prepareForPrint = (): boolean => {
@@ -262,14 +309,18 @@ export function createWordPrintController(options: {
     const savedVirtualization = hasVirtualizationObject ? { ...virtualization } : null
 
     let changed = false
+    let mutatedVirtualization = false
+    let mutatedLayoutMode = false
     try {
       if (layoutMode === 'vertical' && isVirtualized) {
         // SuperDoc's setLayoutMode early-returns on same mode; bouncing through
         // horizontal resets the painter and sets virtualization.enabled = false.
         presentation.setLayoutMode('horizontal')
+        mutatedLayoutMode = true
         const live = presentation.getLayoutOptions()?.virtualization
         if (live && typeof live === 'object') {
           live.enabled = false
+          mutatedVirtualization = true
         }
         presentation.setLayoutMode('vertical')
         changed = true
@@ -277,12 +328,27 @@ export function createWordPrintController(options: {
         const live = presentation.getLayoutOptions()?.virtualization
         if (live && typeof live === 'object') {
           live.enabled = false
+          mutatedVirtualization = true
         }
         presentation.setLayoutMode('vertical')
+        mutatedLayoutMode = true
         changed = true
       }
     } catch (err) {
       console.warn('[WordPrint] Failed to expand virtualized pages before print:', err)
+      try {
+        if (mutatedVirtualization && savedVirtualization) {
+          const live = presentation.getLayoutOptions()?.virtualization
+          if (live && typeof live === 'object') {
+            Object.assign(live, savedVirtualization)
+          }
+        }
+        if (mutatedLayoutMode || presentation.getLayoutOptions()?.layoutMode !== layoutMode) {
+          presentation.setLayoutMode(layoutMode)
+        }
+      } catch (rollbackErr) {
+        console.warn('[WordPrint] Failed to roll back print layout state:', rollbackErr)
+      }
       return false
     }
 

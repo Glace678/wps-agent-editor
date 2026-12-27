@@ -9,6 +9,7 @@ async function main() {
     createWordPrintController: (options: {
       getSuperdoc: () => unknown
       getRoot: () => HTMLElement | null
+      postDialogRecoveryTimeoutMs?: number
     }) => {
       prepareForPrint: () => boolean
       restoreAfterPrint: () => void
@@ -214,6 +215,212 @@ async function main() {
       dom.window.requestAnimationFrame = origRaf
       dom.window.cancelAnimationFrame = origCancelRaf
       dom.window.print = origPrint
+    }
+  }
+
+  // 5. prepareForPrint partial-failure rollback: if setLayoutMode throws after
+  //    mutating live.enabled = false, virtualization and layoutMode are rolled back.
+  {
+    let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
+    const virtualization: { enabled?: boolean; gap?: number } = { enabled: true, gap: 20 }
+    let verticalThrowOnce = true
+
+    const fakeSuperdoc = {
+      activeEditor: {
+        presentationEditor: {
+          getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+          setLayoutMode: (next: 'vertical' | 'horizontal' | 'book') => {
+            if (next === 'vertical' && verticalThrowOnce) {
+              verticalThrowOnce = false
+              throw new Error('simulated mid-flight setLayoutMode failure')
+            }
+            mode = next
+          },
+        },
+      },
+    }
+
+    const controller = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+    })
+
+    try {
+      assert.equal(controller.prepareForPrint(), false, 'prepareForPrint must return false on failure')
+      assert.equal(
+        virtualization.enabled,
+        true,
+        'prepareForPrint failure must roll back virtualization.enabled to true',
+      )
+      assert.equal(virtualization.gap, 20)
+      assert.equal(mode, 'vertical', 'prepareForPrint failure must roll back layoutMode to vertical')
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 5b. prepareForPrint partial-failure rollback from book mode
+  {
+    let mode: 'vertical' | 'horizontal' | 'book' = 'book'
+    const virtualization: { enabled?: boolean; gap?: number } = { enabled: true, gap: 16 }
+
+    const fakeSuperdoc = {
+      activeEditor: {
+        presentationEditor: {
+          getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+          setLayoutMode: (next: 'vertical' | 'horizontal' | 'book') => {
+            if (next === 'vertical') {
+              throw new Error('simulated book->vertical failure')
+            }
+            mode = next
+          },
+        },
+      },
+    }
+
+    const controller = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+    })
+
+    try {
+      assert.equal(controller.prepareForPrint(), false)
+      assert.equal(
+        virtualization.enabled,
+        true,
+        'book-mode prepareForPrint failure must restore virtualization.enabled=true',
+      )
+      assert.equal(mode, 'book', 'book-mode prepareForPrint failure must preserve layoutMode=book')
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 6. Bounded post-dialog safety timeout restores virtualization if afterprint,
+  //    focus, and visibilitychange never fire.
+  {
+    let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
+    const virtualization: { enabled?: boolean } = { enabled: true }
+
+    const fakeSuperdoc = {
+      activeEditor: {
+        presentationEditor: {
+          getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+          setLayoutMode: (next: 'vertical' | 'horizontal' | 'book') => {
+            mode = next
+          },
+        },
+      },
+    }
+
+    const origRaf = dom.window.requestAnimationFrame
+    const origCancelRaf = dom.window.cancelAnimationFrame
+    const origPrint = dom.window.print
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    }
+    dom.window.cancelAnimationFrame = () => {}
+    dom.window.print = () => {}
+
+    const controller = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+      postDialogRecoveryTimeoutMs: 60,
+    })
+
+    try {
+      controller.triggerPrint()
+      assert.equal(virtualization.enabled, false)
+
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      assert.equal(
+        virtualization.enabled,
+        true,
+        'safety timeout must restore virtualization when afterprint/focus/visibility never fire',
+      )
+    } finally {
+      controller.dispose()
+      dom.window.requestAnimationFrame = origRaf
+      dom.window.cancelAnimationFrame = origCancelRaf
+      dom.window.print = origPrint
+    }
+  }
+
+  // 7. Print dialog held open longer than fallback timer while print media is active
+  //    must NOT restore prematurely; once print media exits, timeout recovers cleanly.
+  {
+    let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
+    const virtualization: { enabled?: boolean } = { enabled: true }
+    let printMediaMatches = false
+
+    const fakeSuperdoc = {
+      activeEditor: {
+        presentationEditor: {
+          getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+          setLayoutMode: (next: 'vertical' | 'horizontal' | 'book') => {
+            mode = next
+          },
+        },
+      },
+    }
+
+    const origRaf = dom.window.requestAnimationFrame
+    const origCancelRaf = dom.window.cancelAnimationFrame
+    const origPrint = dom.window.print
+    const origMatchMedia = dom.window.matchMedia
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    }
+    dom.window.cancelAnimationFrame = () => {}
+    dom.window.print = () => {
+      printMediaMatches = true
+    }
+    dom.window.matchMedia = ((query: string) => ({
+      matches: query === 'print' ? printMediaMatches : false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof dom.window.matchMedia
+
+    const controller = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+      postDialogRecoveryTimeoutMs: 60,
+    })
+
+    try {
+      controller.triggerPrint()
+      assert.equal(virtualization.enabled, false)
+
+      // Focus event while print media is still active must reset timer, not restore.
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      assert.equal(
+        virtualization.enabled,
+        false,
+        'must not restore prematurely while print media is active',
+      )
+
+      // Exit print media without firing afterprint/focus: rescheduled timer must restore.
+      printMediaMatches = false
+      await new Promise((resolve) => setTimeout(resolve, 110))
+      assert.equal(
+        virtualization.enabled,
+        true,
+        'rescheduled safety timer must restore virtualization after print media exits',
+      )
+    } finally {
+      controller.dispose()
+      dom.window.requestAnimationFrame = origRaf
+      dom.window.cancelAnimationFrame = origCancelRaf
+      dom.window.print = origPrint
+      dom.window.matchMedia = origMatchMedia
     }
   }
 

@@ -85,6 +85,46 @@ const CONVERTER_ERROR_CODES = new Set([
   'conversion-failed',
 ])
 
+export interface PopoverPollRafStore {
+  findReplace: number | null
+  linkPopover: number | null
+}
+
+export function cancelPopoverRafSlot(
+  store: PopoverPollRafStore,
+  slot: keyof PopoverPollRafStore,
+): void {
+  const pendingId = store[slot]
+  if (pendingId !== null) {
+    cancelAnimationFrame(pendingId)
+    store[slot] = null
+  }
+}
+
+export function cancelAllPopoverRafPolls(store: PopoverPollRafStore): void {
+  cancelPopoverRafSlot(store, 'findReplace')
+  cancelPopoverRafSlot(store, 'linkPopover')
+}
+
+export function startPopoverRafPoll(
+  store: PopoverPollRafStore,
+  slot: keyof PopoverPollRafStore,
+  maxAttempts: number,
+  tryResolve: () => boolean,
+): void {
+  cancelPopoverRafSlot(store, slot)
+  let attempts = 0
+  const poll = () => {
+    store[slot] = null
+    if (tryResolve()) return
+    attempts += 1
+    if (attempts < maxAttempts) {
+      store[slot] = requestAnimationFrame(poll)
+    }
+  }
+  store[slot] = requestAnimationFrame(poll)
+}
+
 function isLegacyWordFile(filePath: string): boolean {
   return LEGACY_WORD_EXTENSIONS.has(getExtension(filePath))
 }
@@ -588,6 +628,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const isReadyRef = useRef(false)
   const activeLoadKeyRef = useRef<string | null>(null)
   const initGateTimerRef = useRef<number | null>(null)
+  const popoverPollRafIdsRef = useRef<PopoverPollRafStore>({
+    findReplace: null,
+    linkPopover: null,
+  })
   const editorRootRef = useRef<HTMLDivElement | null>(null)
   const [agentPointer, setAgentPointer] = useState<{ label: string; left: number; top: number } | null>(null)
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
@@ -1794,6 +1838,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (hasOpenModalDialog()) return false
       const existing = globalThis.document.querySelector('.sd-find-replace')
       if (existing) {
+        cancelPopoverRafSlot(popoverPollRafIdsRef.current, 'findReplace')
         focusFindReplaceInputs(existing, expandReplace)
         return true
       }
@@ -1823,19 +1868,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         }))
       })
 
-      let attempts = 0
-      const pollForSurface = () => {
+      startPopoverRafPoll(popoverPollRafIdsRef.current, 'findReplace', 30, () => {
         const surface = globalThis.document.querySelector('.sd-find-replace')
-        if (surface) {
-          focusFindReplaceInputs(surface, expandReplace)
-          return
-        }
-        attempts += 1
-        if (attempts < 30) {
-          requestAnimationFrame(pollForSurface)
-        }
-      }
-      requestAnimationFrame(pollForSurface)
+        if (!surface) return false
+        focusFindReplaceInputs(surface, expandReplace)
+        return true
+      })
       return true
     }
 
@@ -1876,24 +1914,17 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       }
       if (!opened) return false
 
-      let attempts = 0
-      const focusLinkInput = () => {
+      startPopoverRafPoll(popoverPollRafIdsRef.current, 'linkPopover', 20, () => {
         const popover = globalThis.document.querySelector('.link-input-ctn')
-        if (popover) {
-          const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
-            ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
-          if (urlInput) {
-            urlInput.focus({ preventScroll: true })
-            urlInput.select()
-          }
-          return
+        if (!popover) return false
+        const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
+          ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
+        if (urlInput) {
+          urlInput.focus({ preventScroll: true })
+          urlInput.select()
         }
-        attempts += 1
-        if (attempts < 20) {
-          requestAnimationFrame(focusLinkInput)
-        }
-      }
-      requestAnimationFrame(focusLinkInput)
+        return true
+      })
       return true
     }
 
@@ -2045,7 +2076,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     onRegisterShortcuts(handlers)
-    return () => onRegisterShortcuts(null)
+    return () => {
+      cancelAllPopoverRafPolls(popoverPollRafIdsRef.current)
+      onRegisterShortcuts(null)
+    }
   }, [
     applyZoomWithAnchor,
     armDirtyTracking,

@@ -212,32 +212,76 @@ export function restoreScrollAnchor(
   }
 }
 
+/** 无可测视口尺寸（如测试或首帧未布局）时，覆盖层最多克隆的兜底页数 */
+const COVER_CLONE_FALLBACK_PAGE_LIMIT = 2
+
 /**
- * 模式切换时挂载页面宿主深克隆覆盖层（不随滚动移动、不接收指针事件），
- * 配合引擎同步 setLayoutMode 重绘与同步滚动锚定，保证双页↔单页切换全程无闪跳。
- * 返回撤收函数。
+ * 模式切换时挂载可见视口页的深克隆覆盖层（不随滚动移动、不接收指针事件），
+ * 配合引擎同步 setLayoutMode 重绘与同步滚动锚定，保证双页↔单页切换全程无闪跳，
+ * 同时避免对整篇长文档执行全量深克隆。返回撤收函数。
  */
-function coverWithPagesClone(container: HTMLElement, pagesHost: HTMLElement): () => void {
-  const clone = pagesHost.cloneNode(true) as HTMLElement
+export function coverWithPagesClone(
+  container: HTMLElement,
+  pagesHost: HTMLElement,
+  viewport?: HTMLElement | null,
+): () => void {
+  const containerRect = container.getBoundingClientRect()
+  const viewportRect = (viewport ?? container).getBoundingClientRect()
+  const hasViewportBounds = viewportRect.width > 0 && viewportRect.height > 0
+  const allPages = getOrderedPages(pagesHost)
+  const visiblePages: Array<{ page: HTMLElement; rect: DOMRect }> = []
+
+  for (const page of allPages) {
+    const rect = page.getBoundingClientRect()
+    if (hasViewportBounds) {
+      const intersects =
+        rect.bottom > viewportRect.top &&
+        rect.top < viewportRect.bottom &&
+        rect.right > viewportRect.left &&
+        rect.left < viewportRect.right
+      if (!intersects) continue
+      visiblePages.push({ page, rect })
+    } else {
+      visiblePages.push({ page, rect })
+      if (visiblePages.length >= COVER_CLONE_FALLBACK_PAGE_LIMIT) break
+    }
+  }
+
+  if (visiblePages.length === 0) {
+    return () => {}
+  }
+
+  const clone = pagesHost.cloneNode(false) as HTMLElement
   clone.removeAttribute('id')
   clone.classList.remove('presentation-editor__pages')
-  for (const el of Array.from(
-    clone.querySelectorAll<HTMLElement>('.superdoc-page, .superdoc-spread, [data-page-index]'),
-  )) {
-    el.classList.remove('superdoc-page', 'superdoc-spread')
-    el.removeAttribute('data-page-index')
-  }
   clone.setAttribute('aria-hidden', 'true')
   clone.dataset.wordModeSwapCover = 'true'
-  const containerRect = container.getBoundingClientRect()
-  const hostRect = pagesHost.getBoundingClientRect()
   clone.style.position = 'absolute'
   clone.style.margin = '0'
   clone.style.pointerEvents = 'none'
   clone.style.opacity = '0'
   clone.style.zIndex = '30'
-  clone.style.left = `${hostRect.left - containerRect.left}px`
-  clone.style.top = `${hostRect.top - containerRect.top}px`
+  clone.style.left = '0px'
+  clone.style.top = '0px'
+
+  for (const { page, rect } of visiblePages) {
+    const pageClone = page.cloneNode(true) as HTMLElement
+    pageClone.removeAttribute('id')
+    pageClone.classList.remove('superdoc-page', 'superdoc-spread')
+    pageClone.removeAttribute('data-page-index')
+    for (const el of Array.from(
+      pageClone.querySelectorAll<HTMLElement>('.superdoc-page, .superdoc-spread, [data-page-index]'),
+    )) {
+      el.classList.remove('superdoc-page', 'superdoc-spread')
+      el.removeAttribute('data-page-index')
+    }
+    pageClone.style.position = 'absolute'
+    pageClone.style.margin = '0'
+    pageClone.style.left = `${rect.left - containerRect.left}px`
+    pageClone.style.top = `${rect.top - containerRect.top}px`
+    clone.appendChild(pageClone)
+  }
+
   container.appendChild(clone)
   return () => clone.remove()
 }
@@ -294,6 +338,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   const modeRef = useRef<WordPageLayoutMode>('vertical')
   const twoPageBaseWidthRef = useRef(DEFAULT_TWO_PAGE_BASE_WIDTH)
   const coverCleanupRef = useRef<(() => void) | null>(null)
+  const paginationListenerCleanupRef = useRef<(() => void) | null>(null)
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   zoomFactorRef.current = zoom
   totalPagesRef.current = totalPages
@@ -404,8 +449,11 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
           ? captureScrollAnchor(viewport, pagesHost, options?.anchorCoords, prevZoom)
           : null
 
+      paginationListenerCleanupRef.current?.()
+      paginationListenerCleanupRef.current = null
       coverCleanupRef.current?.()
-      const removeCover = container && pagesHost ? coverWithPagesClone(container, pagesHost) : null
+      const removeCover =
+        container && pagesHost ? coverWithPagesClone(container, pagesHost, viewport) : null
       coverCleanupRef.current = removeCover
 
       try {
@@ -429,12 +477,13 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       modeRef.current = next
       showHint(next === 'book' ? t('wordLayout.twoPages') : t('wordLayout.singlePage'))
 
-      const later = (fn: () => void, ms: number) => {
+      const later = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
         const id = setTimeout(() => {
           timersRef.current.delete(id)
           fn()
         }, ms)
         timersRef.current.add(id)
+        return id
       }
 
       const correct = (): boolean => {
@@ -455,11 +504,32 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
 
       let settled = false
       let paginationHandler: (() => void) | null = null
+      let fallbackTimerId: ReturnType<typeof setTimeout> | null = null
+
+      const unbindPagination = () => {
+        if (paginationHandler) {
+          presentation.off?.('paginationUpdate', paginationHandler)
+          paginationHandler = null
+        }
+        if (fallbackTimerId !== null) {
+          clearTimeout(fallbackTimerId)
+          timersRef.current.delete(fallbackTimerId)
+          fallbackTimerId = null
+        }
+        if (paginationListenerCleanupRef.current === cancelPendingSwap) {
+          paginationListenerCleanupRef.current = null
+        }
+      }
+
+      const cancelPendingSwap = () => {
+        settled = true
+        unbindPagination()
+      }
+
       const finish = () => {
         if (settled) return
         settled = true
-        if (paginationHandler) presentation.off?.('paginationUpdate', paginationHandler)
-        paginationHandler = null
+        unbindPagination()
         if (!anchoredImmediately) {
           correct()
         }
@@ -473,8 +543,9 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         finish()
       } else {
         paginationHandler = () => finish()
+        paginationListenerCleanupRef.current = cancelPendingSwap
         presentation.on?.('paginationUpdate', paginationHandler)
-        later(finish, MODE_SWAP_FALLBACK_MS)
+        fallbackTimerId = later(finish, MODE_SWAP_FALLBACK_MS)
       }
 
       return true
@@ -572,7 +643,19 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
 
   useEffect(
     () => () => {
+      paginationListenerCleanupRef.current?.()
+      paginationListenerCleanupRef.current = null
+      coverCleanupRef.current?.()
+      coverCleanupRef.current = null
+    },
+    [superdoc],
+  )
+
+  useEffect(
+    () => () => {
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current)
+      paginationListenerCleanupRef.current?.()
+      paginationListenerCleanupRef.current = null
       for (const id of timersRef.current) clearTimeout(id)
       timersRef.current.clear()
       coverCleanupRef.current?.()

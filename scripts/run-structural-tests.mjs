@@ -162,6 +162,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-dirty-state.ts',
   'test-word-dom-observers.mjs',
   'test-word-font-size-input.ts',
+  'test-word-lifecycle-leaks.ts',
   'test-word-memory-cleanup.ts',
   'test-word-page-stitch-settle.mjs',
   'test-word-print-controller.ts',
