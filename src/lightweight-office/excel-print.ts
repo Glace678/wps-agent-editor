@@ -286,19 +286,105 @@ function collectMerges(sheet: Sheet, cells: Map<string, Cell>): MergeRect[] {
   return merges
 }
 
-function collectBorders(sheet: Sheet): Map<string, ExcelPrintCellBorders> {
+interface PrintBorderBounds {
+  sliceRows: number[]
+  sliceCols: number[]
+  rowPosMap: Map<number, number>
+  colPosMap: Map<number, number>
+  maxCells: number
+}
+
+function sliceSortedRange(
+  sorted: number[],
+  minVal: number,
+  maxVal: number,
+): [number, number] {
+  const len = sorted.length
+  if (len === 0 || maxVal < sorted[0] || minVal > sorted[len - 1]) {
+    return [1, 0]
+  }
+  let lo = 0
+  let hi = len - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (sorted[mid] < minVal) lo = mid + 1
+    else hi = mid
+  }
+  const start = lo
+  lo = start
+  hi = len - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1
+    if (sorted[mid] > maxVal) hi = mid - 1
+    else lo = mid
+  }
+  return start <= hi ? [start, hi] : [1, 0]
+}
+
+function countHiddenInRange(
+  hiddenMap: Record<string, number> | undefined,
+  minIdx: number,
+  maxIdx: number,
+): number {
+  if (!hiddenMap) return 0
+  let count = 0
+  for (const key of Object.keys(hiddenMap)) {
+    if (hiddenMap[key] == null) continue
+    const idx = toOptionalInt(key)
+    if (idx === undefined || String(idx) !== key) continue
+    if (idx >= minIdx && idx <= maxIdx) count += 1
+  }
+  return count
+}
+
+function collectVisibleSlice(
+  hiddenMap: Record<string, number> | undefined,
+  minIdx: number,
+  maxIdx: number,
+  limit: number,
+): number[] {
+  const result: number[] = []
+  if (limit <= 0 || minIdx > maxIdx) return result
+  for (let idx = minIdx; idx <= maxIdx && result.length < limit; idx += 1) {
+    if (!isRowOrColHidden(hiddenMap, idx)) result.push(idx)
+  }
+  return result
+}
+
+function collectBorders(
+  sheet: Sheet,
+  bounds: PrintBorderBounds,
+): Map<string, ExcelPrintCellBorders> {
   const borderMap = new Map<string, ExcelPrintCellBorders>()
   const rawList = sheet.config?.borderInfo as RawBorderInfoEntry[] | undefined
   if (!Array.isArray(rawList) || rawList.length === 0) return borderMap
 
-  const ensureSides = (r: number, c: number): ExcelPrintCellBorders => {
+  const { sliceRows, sliceCols, rowPosMap, colPosMap, maxCells } = bounds
+  if (sliceRows.length === 0 || sliceCols.length === 0 || maxCells <= 0) {
+    return borderMap
+  }
+
+  const ensureSides = (r: number, c: number): ExcelPrintCellBorders | undefined => {
+    if (!rowPosMap.has(r) || !colPosMap.has(c)) return undefined
     const key = `${r}_${c}`
     let entry = borderMap.get(key)
     if (!entry) {
+      if (borderMap.size >= maxCells) return undefined
       entry = {}
       borderMap.set(key, entry)
     }
     return entry
+  }
+
+  const clearSide = (r: number, c: number, sideName: keyof ExcelPrintCellBorders) => {
+    if (!rowPosMap.has(r) || !colPosMap.has(c)) return
+    const key = `${r}_${c}`
+    const entry = borderMap.get(key)
+    if (!entry || !entry[sideName]) return
+    delete entry[sideName]
+    if (!entry.top && !entry.right && !entry.bottom && !entry.left) {
+      borderMap.delete(key)
+    }
   }
 
   for (const item of rawList) {
@@ -307,12 +393,14 @@ function collectBorders(sheet: Sheet): Map<string, ExcelPrintCellBorders> {
       const r = Number(item.value.row_index)
       const c = Number(item.value.col_index)
       if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) continue
+      if (!rowPosMap.has(r) || !colPosMap.has(c)) continue
       const top = mapBorderCodeToCss(item.value.t)
       const right = mapBorderCodeToCss(item.value.r)
       const bottom = mapBorderCodeToCss(item.value.b)
       const left = mapBorderCodeToCss(item.value.l)
       if (!top && !right && !bottom && !left) continue
       const target = ensureSides(r, c)
+      if (!target) continue
       if (top) target.top = top
       if (right) target.right = right
       if (bottom) target.bottom = bottom
@@ -330,9 +418,40 @@ function collectBorders(sheet: Sheet): Map<string, ExcelPrintCellBorders> {
           const r2 = Math.max(sel.row[0], sel.row[1])
           const c1 = Math.max(0, Math.min(sel.column[0], sel.column[1]))
           const c2 = Math.max(sel.column[0], sel.column[1])
-          for (let r = r1; r <= r2; r += 1) {
-            for (let c = c1; c <= c2; c += 1) {
-              borderMap.delete(`${r}_${c}`)
+          if (!Number.isInteger(r1) || !Number.isInteger(r2) || !Number.isInteger(c1) || !Number.isInteger(c2)) {
+            continue
+          }
+          const [rStart, rEnd] = sliceSortedRange(sliceRows, r1, r2)
+          const [cStart, cEnd] = sliceSortedRange(sliceCols, c1, c2)
+          for (let ri = rStart; ri <= rEnd; ri += 1) {
+            const r = sliceRows[ri]
+            for (let ci = cStart; ci <= cEnd; ci += 1) {
+              borderMap.delete(`${r}_${sliceCols[ci]}`)
+            }
+          }
+          // Strip touching outer edges from immediate neighbor cells inside the active print window.
+          if (cStart <= cEnd) {
+            if (r1 > 0 && rowPosMap.has(r1 - 1)) {
+              for (let ci = cStart; ci <= cEnd; ci += 1) {
+                clearSide(r1 - 1, sliceCols[ci], 'bottom')
+              }
+            }
+            if (rowPosMap.has(r2 + 1)) {
+              for (let ci = cStart; ci <= cEnd; ci += 1) {
+                clearSide(r2 + 1, sliceCols[ci], 'top')
+              }
+            }
+          }
+          if (rStart <= rEnd) {
+            if (c1 > 0 && colPosMap.has(c1 - 1)) {
+              for (let ri = rStart; ri <= rEnd; ri += 1) {
+                clearSide(sliceRows[ri], c1 - 1, 'right')
+              }
+            }
+            if (colPosMap.has(c2 + 1)) {
+              for (let ri = rStart; ri <= rEnd; ri += 1) {
+                clearSide(sliceRows[ri], c2 + 1, 'left')
+              }
             }
           }
         }
@@ -349,39 +468,83 @@ function collectBorders(sheet: Sheet): Map<string, ExcelPrintCellBorders> {
         const r2 = Math.max(sel.row[0], sel.row[1])
         const c1 = Math.max(0, Math.min(sel.column[0], sel.column[1]))
         const c2 = Math.max(sel.column[0], sel.column[1])
+        if (!Number.isInteger(r1) || !Number.isInteger(r2) || !Number.isInteger(c1) || !Number.isInteger(c2)) {
+          continue
+        }
+
+        const [rStart, rEnd] = sliceSortedRange(sliceRows, r1, r2)
+        const [cStart, cEnd] = sliceSortedRange(sliceCols, c1, c2)
+        if (rStart > rEnd || cStart > cEnd) continue
 
         const applyOuter = () => {
-          for (let c = c1; c <= c2; c += 1) {
-            ensureSides(r1, c).top = side
-            ensureSides(r2, c).bottom = side
+          if (rowPosMap.has(r1)) {
+            for (let ci = cStart; ci <= cEnd; ci += 1) {
+              const target = ensureSides(r1, sliceCols[ci])
+              if (target) target.top = side
+            }
           }
-          for (let r = r1; r <= r2; r += 1) {
-            ensureSides(r, c1).left = side
-            ensureSides(r, c2).right = side
+          if (rowPosMap.has(r2)) {
+            for (let ci = cStart; ci <= cEnd; ci += 1) {
+              const target = ensureSides(r2, sliceCols[ci])
+              if (target) target.bottom = side
+            }
+          }
+          if (colPosMap.has(c1)) {
+            for (let ri = rStart; ri <= rEnd; ri += 1) {
+              const target = ensureSides(sliceRows[ri], c1)
+              if (target) target.left = side
+            }
+          }
+          if (colPosMap.has(c2)) {
+            for (let ri = rStart; ri <= rEnd; ri += 1) {
+              const target = ensureSides(sliceRows[ri], c2)
+              if (target) target.right = side
+            }
           }
         }
         const applyInnerHorizontal = () => {
-          for (let r = r1; r < r2; r += 1) {
-            for (let c = c1; c <= c2; c += 1) {
-              ensureSides(r, c).bottom = side
-              ensureSides(r + 1, c).top = side
+          for (let ri = rStart; ri <= rEnd; ri += 1) {
+            const r = sliceRows[ri]
+            const hasTop = r > r1
+            const hasBottom = r < r2
+            if (!hasTop && !hasBottom) continue
+            for (let ci = cStart; ci <= cEnd; ci += 1) {
+              const target = ensureSides(r, sliceCols[ci])
+              if (!target) continue
+              if (hasTop) target.top = side
+              if (hasBottom) target.bottom = side
             }
           }
         }
         const applyInnerVertical = () => {
-          for (let r = r1; r <= r2; r += 1) {
-            for (let c = c1; c < c2; c += 1) {
-              ensureSides(r, c).right = side
-              ensureSides(r, c + 1).left = side
+          for (let ri = rStart; ri <= rEnd; ri += 1) {
+            const r = sliceRows[ri]
+            for (let ci = cStart; ci <= cEnd; ci += 1) {
+              const c = sliceCols[ci]
+              const hasLeft = c > c1
+              const hasRight = c < c2
+              if (!hasLeft && !hasRight) continue
+              const target = ensureSides(r, c)
+              if (!target) continue
+              if (hasLeft) target.left = side
+              if (hasRight) target.right = side
             }
           }
         }
 
         switch (borderType) {
           case 'border-all':
-            applyOuter()
-            applyInnerHorizontal()
-            applyInnerVertical()
+            for (let ri = rStart; ri <= rEnd; ri += 1) {
+              const r = sliceRows[ri]
+              for (let ci = cStart; ci <= cEnd; ci += 1) {
+                const target = ensureSides(r, sliceCols[ci])
+                if (!target) continue
+                target.top = side
+                target.bottom = side
+                target.left = side
+                target.right = side
+              }
+            }
             break
           case 'border-outside':
             applyOuter()
@@ -397,16 +560,36 @@ function collectBorders(sheet: Sheet): Map<string, ExcelPrintCellBorders> {
             applyInnerVertical()
             break
           case 'border-top':
-            for (let c = c1; c <= c2; c += 1) ensureSides(r1, c).top = side
+            if (rowPosMap.has(r1)) {
+              for (let ci = cStart; ci <= cEnd; ci += 1) {
+                const target = ensureSides(r1, sliceCols[ci])
+                if (target) target.top = side
+              }
+            }
             break
           case 'border-bottom':
-            for (let c = c1; c <= c2; c += 1) ensureSides(r2, c).bottom = side
+            if (rowPosMap.has(r2)) {
+              for (let ci = cStart; ci <= cEnd; ci += 1) {
+                const target = ensureSides(r2, sliceCols[ci])
+                if (target) target.bottom = side
+              }
+            }
             break
           case 'border-left':
-            for (let r = r1; r <= r2; r += 1) ensureSides(r, c1).left = side
+            if (colPosMap.has(c1)) {
+              for (let ri = rStart; ri <= rEnd; ri += 1) {
+                const target = ensureSides(sliceRows[ri], c1)
+                if (target) target.left = side
+              }
+            }
             break
           case 'border-right':
-            for (let r = r1; r <= r2; r += 1) ensureSides(r, c2).right = side
+            if (colPosMap.has(c2)) {
+              for (let ri = rStart; ri <= rEnd; ri += 1) {
+                const target = ensureSides(sliceRows[ri], c2)
+                if (target) target.right = side
+              }
+            }
             break
           default:
             break
@@ -509,7 +692,6 @@ export function buildExcelPrintModel(
 
   const cells = buildCellMap(sheet)
   const merges = collectMerges(sheet, cells)
-  const borders = collectBorders(sheet)
 
   let minRow = Number.POSITIVE_INFINITY
   let maxRow = -1
@@ -536,11 +718,49 @@ export function buildExcelPrintModel(
     includePoint(merge.r + merge.rs - 1, merge.c + merge.cs - 1)
   }
 
-  for (const key of borders.keys()) {
-    const sep = key.indexOf('_')
-    const r = Number(key.slice(0, sep))
-    const c = Number(key.slice(sep + 1))
-    includePoint(r, c)
+  // Include explicit per-cell borders in the initial used range without expanding range borders.
+  const rawBorderList = sheet.config?.borderInfo as RawBorderInfoEntry[] | undefined
+  if (Array.isArray(rawBorderList)) {
+    for (const item of rawBorderList) {
+      if (!item || typeof item !== 'object') continue
+      if (item.rangeType === 'cell' && item.value) {
+        const r = Number(item.value.row_index)
+        const c = Number(item.value.col_index)
+        if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) continue
+        if (
+          mapBorderCodeToCss(item.value.t)
+          || mapBorderCodeToCss(item.value.r)
+          || mapBorderCodeToCss(item.value.b)
+          || mapBorderCodeToCss(item.value.l)
+        ) {
+          includePoint(r, c)
+        }
+      }
+    }
+
+    // For border-only sheets (no populated cells, merges, or explicit cell borders),
+    // derive the bounding box from non-clearing range corners in O(1) per range.
+    if (maxRow < 0 || maxCol < 0) {
+      for (const item of rawBorderList) {
+        if (!item || typeof item !== 'object') continue
+        if (item.rangeType !== 'range' || !Array.isArray(item.range)) continue
+        if ((item.borderType ?? 'border-all') === 'border-none') continue
+        if (!mapBorderCodeToCss({ style: item.style, color: item.color })) continue
+        for (const sel of item.range) {
+          if (!Array.isArray(sel?.row) || !Array.isArray(sel?.column)) continue
+          if (sel.row.length < 2 || sel.column.length < 2) continue
+          const r1 = Math.max(0, Math.min(sel.row[0], sel.row[1]))
+          const r2 = Math.max(sel.row[0], sel.row[1])
+          const c1 = Math.max(0, Math.min(sel.column[0], sel.column[1]))
+          const c2 = Math.max(sel.column[0], sel.column[1])
+          if (!Number.isInteger(r1) || !Number.isInteger(r2) || !Number.isInteger(c1) || !Number.isInteger(c2)) {
+            continue
+          }
+          includePoint(r1, c1)
+          includePoint(r2, c2)
+        }
+      }
+    }
   }
 
   if (maxRow < 0 || maxCol < 0) {
@@ -564,18 +784,8 @@ export function buildExcelPrintModel(
   const rowHidden = sheet.config?.rowhidden
   const colHidden = sheet.config?.colhidden
 
-  const visibleRows: number[] = []
-  for (let r = minRow; r <= maxRow; r += 1) {
-    if (!isRowOrColHidden(rowHidden, r)) visibleRows.push(r)
-  }
-
-  const visibleCols: number[] = []
-  for (let c = minCol; c <= maxCol; c += 1) {
-    if (!isRowOrColHidden(colHidden, c)) visibleCols.push(c)
-  }
-
-  const totalVisibleRows = visibleRows.length
-  const totalVisibleCols = visibleCols.length
+  const totalVisibleRows = Math.max(0, (maxRow - minRow + 1) - countHiddenInRange(rowHidden, minRow, maxRow))
+  const totalVisibleCols = Math.max(0, (maxCol - minCol + 1) - countHiddenInRange(colHidden, minCol, maxCol))
   const totalCells = totalVisibleRows * totalVisibleCols
 
   if (totalCells === 0) {
@@ -610,13 +820,21 @@ export function buildExcelPrintModel(
     }
   }
 
-  const sliceRows = visibleRows.slice(0, renderedRows)
-  const sliceCols = visibleCols.slice(0, renderedCols)
+  const sliceRows = collectVisibleSlice(rowHidden, minRow, maxRow, renderedRows)
+  const sliceCols = collectVisibleSlice(colHidden, minCol, maxCol, renderedCols)
 
   const rowPosMap = new Map<number, number>()
   sliceRows.forEach((r, idx) => rowPosMap.set(r, idx))
   const colPosMap = new Map<number, number>()
   sliceCols.forEach((c, idx) => colPosMap.set(c, idx))
+
+  const borders = collectBorders(sheet, {
+    sliceRows,
+    sliceCols,
+    rowPosMap,
+    colPosMap,
+    maxCells,
+  })
 
   // Resolve merges onto visible row/col positions so hidden rows/cols inside a
   // merge shrink its span accurately and never break HTML table geometry.

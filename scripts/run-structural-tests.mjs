@@ -61,6 +61,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-paste-and-ctrl-r.mjs',
   'test-excel-perf-hotpaths.ts',
   'test-excel-print-controller.ts',
+  'test-excel-range-border-bounds.ts',
   'test-excel-save-conflict.ts',
   'test-excel-shortcuts-f4-zoom-reset.mjs',
   'test-excel-sort-regressions.mjs',
