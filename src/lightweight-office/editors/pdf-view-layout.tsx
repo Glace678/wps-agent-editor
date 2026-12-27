@@ -10,6 +10,24 @@ export const CONTAINER_H_PADDING = 32
 
 export const PAGE_GAP = 16
 
+/**
+ * Compute the target page when stepping backward (`-1`) or forward (`1`).
+ * In two-page spread layout, align to the current spread's odd start page
+ * and step by ±2 so navigation advances to the adjacent spread row instead
+ * of landing on the paired page in the same row.
+ */
+export function stepPdfPage(
+  currentPage: number,
+  direction: -1 | 1,
+  layout: PdfPageLayout,
+): number {
+  if (layout === 'two') {
+    const spreadStart = currentPage % 2 === 0 ? currentPage - 1 : currentPage
+    return spreadStart + direction * 2
+  }
+  return currentPage + direction
+}
+
 export function basePageWidth(clientWidth: number): number {
   return Math.max(64, Math.min(MAX_PAGE_CSS_WIDTH, clientWidth - CONTAINER_H_PADDING))
 }

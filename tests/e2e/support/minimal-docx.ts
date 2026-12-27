@@ -286,6 +286,144 @@ export async function createOutlineNavigationDocx(pageCount = 20): Promise<Uint8
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
 
+export async function createRtlAlignmentAndTabsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:pPr><w:bidi/><w:jc w:val="right"/></w:pPr>
+          <w:r><w:rPr><w:rtl/></w:rPr><w:t>ARABIC_EXPLICIT_RIGHT: مرحبا بالعالم هذا نص عربي بمحاذاة لليمين</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:bidi/><w:jc w:val="left"/></w:pPr>
+          <w:r><w:rPr><w:rtl/></w:rPr><w:t>ARABIC_EXPLICIT_LEFT: نص عربي بمحاذاة لليسار</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:bidi/></w:pPr>
+          <w:r><w:rPr><w:rtl/></w:rPr><w:t>HEBREW_DEFAULT_RTL: שלום עולם פסקה בעברית ללא יישור מפורש</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:jc w:val="left"/></w:pPr>
+          <w:r><w:t>LTR_EXPLICIT_LEFT: Standard English left-aligned paragraph.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:jc w:val="right"/></w:pPr>
+          <w:r><w:t>LTR_EXPLICIT_RIGHT: Standard English right-aligned paragraph.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr>
+            <w:bidi/>
+            <w:jc w:val="right"/>
+            <w:tabs>
+              <w:tab w:val="left" w:leader="dot" w:pos="5760"/>
+            </w:tabs>
+          </w:pPr>
+          <w:r><w:rPr><w:rtl/></w:rPr><w:t>RTL_TAB_COL1: البند الأول</w:t></w:r>
+          <w:r><w:tab/></w:r>
+          <w:r><w:t>123.45</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr>
+            <w:bidi/>
+            <w:jc w:val="right"/>
+            <w:ind w:left="720" w:hanging="360"/>
+            <w:tabs>
+              <w:tab w:val="left" w:leader="dot" w:pos="4320"/>
+            </w:tabs>
+          </w:pPr>
+          <w:r><w:rPr><w:rtl/></w:rPr><w:t>RTL_INDENT_TAB: الإجمالي</w:t></w:r>
+          <w:r><w:tab/></w:r>
+          <w:r><w:t>9876.50</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+export async function createCjkWrappingDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  // Narrow page (width = 5040 twips = 3.5in = 336px, margins = 720 twips = 0.5in = 48px each => content width = 240px)
+  // so wrapping boundaries are predictable and clearly visible.
+  const mixedParagraph =
+    'Mixed Latin prefix words before 一段用于验证中英文混排按字符边界折行而不是整体掉到下一行留下大段空白的长中文短语，并且包含英文单词superdoc和后续中文内容。'
+  const kinsokuParagraph =
+    '禁则测试段落一二三四五六七八九十，继续测试句号和引号组合。”接着测试左括号（括号内的中文说明文字）以及书名号《文档排版规范》的换行效果。'
+  const noKinsokuParagraph =
+    '关闭禁则测试一二三四五六七八九十，继续测试句号和引号组合。”接着测试左括号（括号内的中文说明文字）以及书名号《文档排版规范》的换行效果。'
+  const surrogateParagraph =
+    '代理对完整性测试😀🎉🚀𠀀𠀁𠀂测试Emoji与扩展B汉字𠀃𠀄😀🎉🚀在窄栏折行时绝不能被拆分成孤立代理项。'
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>${mixedParagraph}</w:t></w:r></w:p>
+        <w:p><w:pPr><w:kinsoku w:val="1"/></w:pPr><w:r><w:t>${kinsokuParagraph}</w:t></w:r></w:p>
+        <w:p><w:pPr><w:kinsoku w:val="0"/></w:pPr><w:r><w:t>${noKinsokuParagraph}</w:t></w:r></w:p>
+        <w:p><w:r><w:t>${surrogateParagraph}</w:t></w:r></w:p>
+        <w:sectPr>
+          <w:pgSz w:w="5040" w:h="10080"/>
+          <w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
 export async function createMixedSectionFootnoteDocx(): Promise<Uint8Array> {
   const zip = new JSZip()
 
@@ -419,6 +557,395 @@ export async function createOverflowFootnoteDocx(paragraphCount = 75): Promise<U
           <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
         </w:sectPr>
       </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+export async function createMultiSectionBreakAndParityDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+      <Override PartName="/word/header2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+      <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+      <Override PartName="/word/footer2.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rIdHFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+      <Relationship Id="rIdHDefault" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>
+      <Relationship Id="rIdFFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+      <Relationship Id="rIdFDefault" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/>
+    </Relationships>`)
+
+  zip.folder('word')?.file('header1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p><w:r><w:t>CHAPTER-FIRST-HEADER</w:t></w:r></w:p>
+    </w:hdr>`)
+  zip.folder('word')?.file('header2.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p><w:r><w:t>CHAPTER-DEFAULT-HEADER</w:t></w:r></w:p>
+    </w:hdr>`)
+  zip.folder('word')?.file('footer1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p>
+        <w:r><w:t>FIRST-PAGE-NUM:</w:t></w:r>
+        <w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>
+      </w:p>
+    </w:ftr>`)
+  zip.folder('word')?.file('footer2.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p>
+        <w:r><w:t>DEFAULT-PAGE-NUM:</w:t></w:r>
+        <w:fldSimple w:instr=" PAGE "><w:r><w:t>2</w:t></w:r></w:fldSimple>
+      </w:p>
+    </w:ftr>`)
+
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document
+      xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body>
+        <w:p>
+          <w:r><w:t>SECTION-0-COVER: Single-column cover intro on page 1.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr>
+            <w:sectPr>
+              <w:pgSz w:w="12240" w:h="15840"/>
+              <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+            </w:sectPr>
+          </w:pPr>
+        </w:p>
+        <w:p>
+          <w:r><w:t>SECTION-1-CONTINUOUS: First column paragraph staying on page 1 without an extra page break.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:t>SECTION-1-CONTINUOUS: Second column paragraph demonstrating continuous mid-page section flow.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr>
+            <w:sectPr>
+              <w:type w:val="continuous"/>
+              <w:pgSz w:w="12240" w:h="15840"/>
+              <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+              <w:cols w:num="2" w:space="720"/>
+            </w:sectPr>
+          </w:pPr>
+        </w:p>
+        <w:p>
+          <w:r><w:t>SECTION-2-LANDSCAPE-ODD: Chapter 1 Page 1 content.</w:t></w:r>
+          <w:r><w:br w:type="page"/></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:t>SECTION-2-LANDSCAPE-ODD: Chapter 1 Page 2 content.</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:type w:val="oddPage"/>
+          <w:headerReference w:type="first" r:id="rIdHFirst"/>
+          <w:headerReference w:type="default" r:id="rIdHDefault"/>
+          <w:footerReference w:type="first" r:id="rIdFFirst"/>
+          <w:footerReference w:type="default" r:id="rIdFDefault"/>
+          <w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/>
+          <w:pgNumType w:start="1"/>
+          <w:titlePg/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+export async function createDisplayNumberParityDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>DISPLAY-PARITY-S0: Starts on display page 2 (even).</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr>
+            <w:sectPr>
+              <w:pgSz w:w="12240" w:h="15840"/>
+              <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+              <w:pgNumType w:start="2"/>
+            </w:sectPr>
+          </w:pPr>
+        </w:p>
+        <w:p>
+          <w:r><w:t>DISPLAY-PARITY-S1: Landscape oddPage starts immediately on display page 3.</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:type w:val="oddPage"/>
+          <w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+export async function createMultilingualScriptFontsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('theme')?.file('theme1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">
+      <a:themeElements>
+        <a:fontScheme name="Office">
+          <a:majorFont>
+            <a:latin typeface="Calibri Light"/>
+            <a:ea typeface=""/>
+            <a:cs typeface=""/>
+            <a:font script="Hans" typeface="FangSong"/>
+            <a:font script="Arab" typeface="Tahoma"/>
+          </a:majorFont>
+          <a:minorFont>
+            <a:latin typeface="Calibri"/>
+            <a:ea typeface=""/>
+            <a:cs typeface=""/>
+            <a:font script="Hans" typeface="KaiTi"/>
+            <a:font script="Hant" typeface="PMingLiU"/>
+            <a:font script="Jpan" typeface="Yu Mincho"/>
+            <a:font script="Hang" typeface="Malgun Gothic"/>
+            <a:font script="Arab" typeface="Tahoma"/>
+            <a:font script="Hebr" typeface="David"/>
+          </a:minorFont>
+        </a:fontScheme>
+      </a:themeElements>
+    </a:theme>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr>
+          <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Arial"/>
+          <w:sz w:val="24"/>
+          <w:szCs w:val="24"/>
+        </w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Arial"/>
+            </w:rPr>
+            <w:t>Bilingual Latin and 中文，标点测试。</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"/>
+            </w:rPr>
+            <w:t>纯中文段落，包含全角标点《测试》。</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/>
+            </w:rPr>
+            <w:t>Theme CJK 主题字体测试。</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:bidi/></w:pPr>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Arial"/>
+              <w:rtl/>
+            </w:rPr>
+            <w:t>مرحبا بالعالم</w:t>
+          </w:r>
+        </w:p>
+        <w:p>
+          <w:pPr><w:bidi/></w:pPr>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:asciiTheme="minorHAnsi" w:cstheme="minorBidi"/>
+              <w:rtl/>
+            </w:rPr>
+            <w:t>שלום עולם</w:t>
+          </w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+/**
+ * Creates a 22-page multi-section A4 DOCX fixture:
+ * - Section 1: 8 portrait A4 pages (pages 1-8, 210mm x 297mm)
+ * - Section 2: 6 landscape A4 pages (pages 9-14, 297mm x 210mm) with full-width
+ *   tables spanning near the right edge to verify zero horizontal clipping
+ * - Section 3: 8 portrait A4 pages (pages 15-22, 210mm x 297mm)
+ */
+export async function createMultiSectionA4Docx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  const portraitSectPr = `
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>`
+
+  const landscapeSectPr = `
+    <w:sectPr>
+      <w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>`
+
+  const makePortraitPages = (startPage: number, count: number, endWithSectionBreak: boolean) => {
+    return Array.from({ length: count }, (_, idx) => {
+      const pageNum = startPage + idx
+      const isLast = idx === count - 1
+      const pPr = isLast && endWithSectionBreak ? `<w:pPr>${portraitSectPr}</w:pPr>` : ''
+      const pageBreak = !isLast ? '<w:r><w:br w:type="page"/></w:r>' : ''
+      return `
+        <w:p>
+          ${pPr}
+          <w:r><w:t>Portrait A4 page ${pageNum} marker</w:t></w:r>
+          ${pageBreak}
+        </w:p>`
+    }).join('')
+  }
+
+  // Landscape A4 content width = 16838 - 2*1134 = 14570 twips (~971px).
+  // A 3-column table spanning 14000 twips puts the right cell past portrait A4 width (11906 twips).
+  const makeLandscapePages = (startPage: number, count: number) => {
+    return Array.from({ length: count }, (_, idx) => {
+      const pageNum = startPage + idx
+      const isLast = idx === count - 1
+      const pPr = isLast ? `<w:pPr>${landscapeSectPr}</w:pPr>` : ''
+      const pageBreak = !isLast ? '<w:r><w:br w:type="page"/></w:r>' : ''
+      const wideTable = `
+        <w:tbl>
+          <w:tblPr>
+            <w:tblW w:w="14000" w:type="dxa"/>
+            <w:tblBorders>
+              <w:top w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:left w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:bottom w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:right w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:insideH w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+              <w:insideV w:val="single" w:sz="4" w:space="0" w:color="334155"/>
+            </w:tblBorders>
+          </w:tblPr>
+          <w:tblGrid>
+            <w:gridCol w:w="4500"/>
+            <w:gridCol w:w="5000"/>
+            <w:gridCol w:w="4500"/>
+          </w:tblGrid>
+          <w:tr>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Landscape A4 page ${pageNum} left</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="5000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Landscape center column ${pageNum}</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>RIGHT-EDGE-${pageNum}</w:t></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl>`
+      return `${wideTable}<w:p>${pPr}${pageBreak}</w:p>`
+    }).join('')
+  }
+
+  const bodyXml = makePortraitPages(1, 8, true)
+    + makeLandscapePages(9, 6)
+    + makePortraitPages(15, 8, false)
+    + portraitSectPr
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${bodyXml}</w:body>
     </w:document>`)
   zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">

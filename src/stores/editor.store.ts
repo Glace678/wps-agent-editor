@@ -1,15 +1,18 @@
 import { create } from 'zustand'
 import { baseName, isSamePath, pathKey } from '@/lib/path'
+import { subscribeSaveHistoryWarning } from '@/platform/desktop'
 
 interface EditorState {
   currentFile: string | null
   fileName: string | null
   editorReady: boolean
   isDirty: boolean
+  saveWarning: string | null
 
   setCurrentFile: (path: string | null, name?: string | null) => void
   setEditorReady: (v: boolean) => void
   setIsDirty: (v: boolean) => void
+  setSaveWarning: (warning: string | null) => void
 }
 
 type NavigationGuard = (path: string | null, open: () => void) => boolean
@@ -51,6 +54,7 @@ export const useEditorStore = create<EditorState>((set) => ({
   fileName: null,
   editorReady: false,
   isDirty: false,
+  saveWarning: null,
 
   // wps_09 C-3: reuse the shared baseName (handles trailing separators and
   // mixed slash styles consistently with the rest of the frontend).
@@ -63,4 +67,9 @@ export const useEditorStore = create<EditorState>((set) => ({
   },
   setEditorReady: (v) => set({ editorReady: v }),
   setIsDirty: (v) => set({ isDirty: v }),
+  setSaveWarning: (saveWarning) => set({ saveWarning }),
 }))
+
+subscribeSaveHistoryWarning((warning) => {
+  useEditorStore.getState().setSaveWarning(warning)
+})
