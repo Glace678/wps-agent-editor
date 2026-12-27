@@ -47,6 +47,7 @@ export const STRUCTURAL_TESTS = [
   'test-editor-zoom-standardization.ts',
   'test-engine-cache.mjs',
   'test-excel-array-match.mjs',
+  'test-excel-autofilter-dollar-replacers.ts',
   'test-excel-autofilter-roundtrip.ts',
   'test-excel-canvas-transform-cache.ts',
   'test-excel-dark-color-preservation.mjs',

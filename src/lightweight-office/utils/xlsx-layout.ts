@@ -821,11 +821,11 @@ export async function patchAutoFilterCriteriaInXlsxBuffer(
     const exactLeaf = `<autoFilter ref="${escapedRef}"/>`
     let nextXml: string
     if (xml.includes(exactLeaf)) {
-      nextXml = xml.replace(exactLeaf, `<autoFilter ref="${escapedRef}">${innerXml}</autoFilter>`)
+      nextXml = xml.replace(exactLeaf, () => `<autoFilter ref="${escapedRef}">${innerXml}</autoFilter>`)
     } else if (/<(?:[A-Za-z_][\w.-]*:)?autoFilter\b[^>]*\/>/i.test(xml)) {
       nextXml = xml.replace(
         /<((?:[A-Za-z_][\w.-]*:)?autoFilter)\b([^>]*)\/>/i,
-        `<$1$2>${innerXml}</$1>`,
+        (_m, tag: string, attrs: string) => `<${tag}${attrs}>${innerXml}</${tag}>`,
       )
     } else {
       continue
