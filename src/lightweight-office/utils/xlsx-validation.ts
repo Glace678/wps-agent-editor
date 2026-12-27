@@ -196,8 +196,25 @@ function sqrefHasUnboundedToken(sqref: string): boolean {
   return false
 }
 
-/** Parse raw `<dataValidations>` XML for a worksheet only when it contains
- *  unbounded column-only or row-only `sqref` targets that ExcelJS collapses. */
+const STRICT_INTEGER_RE = /^[+-]?\d+$/
+const STRICT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+
+function isNonNumericFormulaBound(type: string, formula: string): boolean {
+  const trimmed = formula.trim()
+  if (!trimmed) return false
+  if (type === 'whole' || type === 'textLength') {
+    return !STRICT_INTEGER_RE.test(trimmed)
+  }
+  if (type === 'decimal' || type === 'date') {
+    return !STRICT_NUMBER_RE.test(trimmed)
+  }
+  return false
+}
+
+/** Parse raw `<dataValidations>` XML for a worksheet when it contains
+ *  unbounded column-only/row-only `sqref` targets that ExcelJS collapses
+ *  or non-numeric formula bounds in `whole`/`decimal`/`textLength`/`date`
+ *  rules that ExcelJS coerces into `NaN` or `Invalid Date`. */
 function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknown> | null {
   const blockMatch = /<dataValidations\b[^>]*>([\s\S]*?)<\/dataValidations>/.exec(xml)
   if (!blockMatch) return null
@@ -205,21 +222,29 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
 
   const dvTagRe = /<dataValidation\b([^>]*?)(?:\/>|>([\s\S]*?)<\/dataValidation>)/g
   const parsed: Array<{ sqref: string; dv: Record<string, unknown> }> = []
-  let hasUnbounded = false
+  let needsRawOverride = false
   let match: RegExpExecArray | null
   while ((match = dvTagRe.exec(block)) !== null) {
     const attrs = parseXmlAttributes(match[1])
     const sqref = attrs.sqref?.trim()
     if (!sqref) continue
-    if (sqrefHasUnboundedToken(sqref)) hasUnbounded = true
+    if (sqrefHasUnboundedToken(sqref)) needsRawOverride = true
 
     const body = match[2] ?? ''
     const type = attrs.type || 'any'
     const formulae: unknown[] = []
     const f1Match = /<formula1\b[^>]*>([\s\S]*?)<\/formula1>/.exec(body)
-    if (f1Match) formulae.push(unescapeXmlText(f1Match[1]))
+    if (f1Match) {
+      const f1 = unescapeXmlText(f1Match[1])
+      formulae.push(f1)
+      if (isNonNumericFormulaBound(type, f1)) needsRawOverride = true
+    }
     const f2Match = /<formula2\b[^>]*>([\s\S]*?)<\/formula2>/.exec(body)
-    if (f2Match) formulae.push(unescapeXmlText(f2Match[1]))
+    if (f2Match) {
+      const f2 = unescapeXmlText(f2Match[1])
+      formulae.push(f2)
+      if (isNonNumericFormulaBound(type, f2)) needsRawOverride = true
+    }
 
     const dv: Record<string, unknown> = { type, formulae }
     const allowBlank = parseXmlBool(attrs.allowBlank)
@@ -240,7 +265,7 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
     parsed.push({ sqref, dv })
   }
 
-  if (!hasUnbounded || parsed.length === 0) return null
+  if (!needsRawOverride || parsed.length === 0) return null
   const model: Record<string, unknown> = {}
   for (const item of parsed) {
     model[item.sqref] = item.dv
@@ -253,11 +278,311 @@ function normalizeWorkbookRelTarget(target: string): string {
   return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
 }
 
-/** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
- *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
- *  collapses to `A1` during `workbook.xlsx.load`. */
-export async function extractRawWorksheetDataValidations(
+const ZIP_EOCD_SIGNATURE = 0x06054b50
+const ZIP_CD_HEADER_SIGNATURE = 0x02014b50
+const ZIP_LOCAL_HEADER_SIGNATURE = 0x04034b50
+const ZIP_EOCD_MIN_SIZE = 22
+const ZIP_MAX_COMMENT_LENGTH = 65_535
+const UTF8_DECODER = new TextDecoder('utf-8')
+const DV_OPEN_BYTES = new TextEncoder().encode('<dataValidations')
+const DV_CLOSE_BYTES = new TextEncoder().encode('</dataValidations>')
+
+interface ZipCentralDirEntry {
+  compressionMethod: number
+  compressedSize: number
+  localHeaderOffset: number
+}
+
+function parseZipCentralDirectory(bytes: Uint8Array): Map<string, ZipCentralDirEntry> | null {
+  const byteLength = bytes.byteLength
+  if (byteLength < ZIP_EOCD_MIN_SIZE) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, byteLength)
+
+  const minEocdOffset = Math.max(0, byteLength - ZIP_EOCD_MIN_SIZE - ZIP_MAX_COMMENT_LENGTH)
+  let eocdOffset = -1
+  for (let pos = byteLength - ZIP_EOCD_MIN_SIZE; pos >= minEocdOffset; pos -= 1) {
+    if (view.getUint32(pos, true) !== ZIP_EOCD_SIGNATURE) continue
+    const commentLength = view.getUint16(pos + 20, true)
+    if (pos + ZIP_EOCD_MIN_SIZE + commentLength === byteLength) {
+      eocdOffset = pos
+      break
+    }
+  }
+  if (eocdOffset < 0) return null
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true)
+  const cdSize = view.getUint32(eocdOffset + 12, true)
+  const cdOffset = view.getUint32(eocdOffset + 16, true)
+  // Fall back to JSZip for ZIP64 archives.
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    return null
+  }
+  if (cdOffset + cdSize > eocdOffset) return null
+
+  const entries = new Map<string, ZipCentralDirEntry>()
+  let cursor = cdOffset
+  const cdEnd = cdOffset + cdSize
+  while (cursor < cdEnd) {
+    if (cursor + 46 > cdEnd) return null
+    if (view.getUint32(cursor, true) !== ZIP_CD_HEADER_SIGNATURE) return null
+    const compressionMethod = view.getUint16(cursor + 10, true)
+    const compressedSize = view.getUint32(cursor + 20, true)
+    const uncompressedSize = view.getUint32(cursor + 24, true)
+    const fileNameLength = view.getUint16(cursor + 28, true)
+    const extraFieldLength = view.getUint16(cursor + 30, true)
+    const fileCommentLength = view.getUint16(cursor + 32, true)
+    const localHeaderOffset = view.getUint32(cursor + 42, true)
+    if (
+      compressedSize === 0xffffffff
+      || uncompressedSize === 0xffffffff
+      || localHeaderOffset === 0xffffffff
+    ) {
+      return null
+    }
+    const nameStart = cursor + 46
+    const nextCursor = nameStart + fileNameLength + extraFieldLength + fileCommentLength
+    if (nextCursor > cdEnd) return null
+
+    const rawName = UTF8_DECODER.decode(bytes.subarray(nameStart, nameStart + fileNameLength))
+    const normalizedName = rawName.replace(/\\/g, '/').replace(/^\/+/, '')
+    entries.set(normalizedName, {
+      compressionMethod,
+      compressedSize,
+      localHeaderOffset,
+    })
+    cursor = nextCursor
+  }
+  return entries
+}
+
+function getZipEntryPayload(bytes: Uint8Array, entry: ZipCentralDirEntry): Uint8Array | null {
+  const offset = entry.localHeaderOffset
+  if (offset + 30 > bytes.byteLength) return null
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (view.getUint32(offset, true) !== ZIP_LOCAL_HEADER_SIGNATURE) return null
+  const fileNameLength = view.getUint16(offset + 26, true)
+  const extraFieldLength = view.getUint16(offset + 28, true)
+  const dataStart = offset + 30 + fileNameLength + extraFieldLength
+  const dataEnd = dataStart + entry.compressedSize
+  if (dataEnd > bytes.byteLength) return null
+  return bytes.subarray(dataStart, dataEnd)
+}
+
+function findBytePattern(
+  haystack: Uint8Array,
+  needle: Uint8Array,
+  anchorOffset: number,
+  fromIndex = 0,
+): number {
+  const needleLen = needle.byteLength
+  const maxStart = haystack.byteLength - needleLen
+  if (fromIndex > maxStart) return -1
+  const anchorByte = needle[anchorOffset]
+  let searchPos = Math.max(0, fromIndex) + anchorOffset
+  while (searchPos <= maxStart + anchorOffset) {
+    const hit = haystack.indexOf(anchorByte, searchPos)
+    if (hit < 0) return -1
+    const start = hit - anchorOffset
+    if (start > maxStart) return -1
+    let matched = true
+    for (let i = 0; i < needleLen; i += 1) {
+      if (haystack[start + i] !== needle[i]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return start
+    searchPos = hit + 1
+  }
+  return -1
+}
+
+type InflateRawFn = (data: Uint8Array) => Uint8Array
+let cachedNodeInflateRaw: InflateRawFn | null | undefined
+
+async function getNodeInflateRaw(): Promise<InflateRawFn | null> {
+  if (cachedNodeInflateRaw !== undefined) return cachedNodeInflateRaw
+  if (typeof process === 'undefined' || !process.versions?.node) {
+    cachedNodeInflateRaw = null
+    return null
+  }
+  try {
+    const modName = ['node', 'zlib'].join(':')
+    const mod = await import(/* @vite-ignore */ modName) as {
+      inflateRawSync?: (buf: Uint8Array) => Uint8Array
+    }
+    cachedNodeInflateRaw = typeof mod.inflateRawSync === 'function' ? mod.inflateRawSync : null
+  } catch {
+    cachedNodeInflateRaw = null
+  }
+  return cachedNodeInflateRaw
+}
+
+async function inflateRawBytes(
+  compressed: Uint8Array,
+  nodeInflateRaw: InflateRawFn | null,
+): Promise<Uint8Array> {
+  if (nodeInflateRaw) {
+    return nodeInflateRaw(compressed)
+  }
+  const ds = new DecompressionStream('deflate-raw')
+  const writer = ds.writable.getWriter()
+  const writePromise = writer.write(compressed as BufferSource).then(
+    () => writer.close(),
+    () => {},
+  )
+  const inflated = new Uint8Array(await new Response(ds.readable).arrayBuffer())
+  await writePromise.catch(() => {})
+  return inflated
+}
+
+async function readZipEntryText(
+  bytes: Uint8Array,
+  entry: ZipCentralDirEntry,
+  nodeInflateRaw: InflateRawFn | null,
+): Promise<string> {
+  const payload = getZipEntryPayload(bytes, entry)
+  if (!payload) throw new Error('Invalid ZIP local file header')
+  if (entry.compressionMethod === 0) {
+    return UTF8_DECODER.decode(payload)
+  }
+  if (entry.compressionMethod !== 8) {
+    throw new Error(`Unsupported ZIP compression method: ${entry.compressionMethod}`)
+  }
+  const inflated = await inflateRawBytes(payload, nodeInflateRaw)
+  return UTF8_DECODER.decode(inflated)
+}
+
+function extractDataValidationsSliceFromRawBytes(rawBytes: Uint8Array): string | null {
+  const openIdx = findBytePattern(rawBytes, DV_OPEN_BYTES, 5, 0)
+  if (openIdx < 0) return null
+  const closeIdx = findBytePattern(rawBytes, DV_CLOSE_BYTES, 6, openIdx + DV_OPEN_BYTES.byteLength)
+  const sliceEnd = closeIdx >= 0 ? closeIdx + DV_CLOSE_BYTES.byteLength : rawBytes.byteLength
+  return UTF8_DECODER.decode(rawBytes.subarray(openIdx, sliceEnd))
+}
+
+async function extractDataValidationsSliceFromZipEntry(
+  bytes: Uint8Array,
+  entry: ZipCentralDirEntry,
+  nodeInflateRaw: InflateRawFn | null,
+): Promise<string | null> {
+  const payload = getZipEntryPayload(bytes, entry)
+  if (!payload) throw new Error('Invalid ZIP local file header')
+  if (entry.compressionMethod === 0) {
+    return extractDataValidationsSliceFromRawBytes(payload)
+  }
+  if (entry.compressionMethod !== 8) {
+    throw new Error(`Unsupported ZIP compression method: ${entry.compressionMethod}`)
+  }
+  const inflated = await inflateRawBytes(payload, nodeInflateRaw)
+  return extractDataValidationsSliceFromRawBytes(inflated)
+}
+
+function resolveWorkbookSheetPaths(workbookXml: string, relsXml: string): string[] {
+  const sheetPaths: string[] = []
+  const relTargets = new Map<string, string>()
+  const relRe = /<Relationship\b([^>]*?)\/?>/g
+  let relMatch: RegExpExecArray | null
+  while ((relMatch = relRe.exec(relsXml)) !== null) {
+    const attrs = parseXmlAttributes(relMatch[1])
+    if (attrs.Id && attrs.Target) {
+      relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
+    }
+  }
+  const sheetRe = /<sheet\b([^>]*?)\/?>/g
+  let sheetMatch: RegExpExecArray | null
+  while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
+    const attrs = parseXmlAttributes(sheetMatch[1])
+    const relId = attrs['r:id'] ?? attrs.id
+    const target = relId ? relTargets.get(relId) : undefined
+    if (target) sheetPaths.push(target)
+  }
+  return sheetPaths
+}
+
+function dvHasInvalidFormulaBound(dv: unknown): boolean {
+  if (!dv || typeof dv !== 'object') return false
+  const formulae = (dv as { formulae?: unknown }).formulae
+  if (!Array.isArray(formulae)) return false
+  for (let i = 0; i < formulae.length; i += 1) {
+    const f = formulae[i]
+    if (typeof f === 'number' && !Number.isFinite(f)) return true
+    if (f instanceof Date && !Number.isFinite(f.getTime())) return true
+  }
+  return false
+}
+
+/** Check whether an ExcelJS-loaded worksheet may have collapsed unbounded
+ *  `sqref` keys (`A:A`, `1:1` → `A1`) or `NaN` / `Invalid Date` formula bounds
+ *  that require raw OOXML `<dataValidations>` recovery. */
+function worksheetNeedsRawValidationRecovery(worksheet: ExcelJS.Worksheet): boolean {
+  const model = (worksheet as unknown as {
+    dataValidations?: { model?: Record<string, unknown> }
+  }).dataValidations?.model
+  if (!model) return false
+  if (Object.prototype.hasOwnProperty.call(model, 'A1')) return true
+
+  const keys = Object.keys(model)
+  const keyCount = keys.length
+  if (keyCount === 0) return false
+  if (keyCount === 1) return true
+
+  let lastDv: object | null = null
+  let lastDvCount = 0
+  let dvCounts: Map<object, number> | null = null
+
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i]
+    if (key.indexOf(':') !== -1 || key.indexOf(' ') !== -1) return true
+    const dv = model[key]
+    if (!dv || typeof dv !== 'object') continue
+    if (dv === lastDv) {
+      lastDvCount = 2
+      continue
+    }
+    if (lastDv !== null) {
+      if (!dvCounts) dvCounts = new Map<object, number>()
+      const prevLast = dvCounts.get(lastDv)
+      if (prevLast === undefined) {
+        dvCounts.set(lastDv, lastDvCount)
+      } else if (prevLast === 1) {
+        dvCounts.set(lastDv, 2)
+      }
+    }
+    lastDv = dv
+    const existing = dvCounts?.get(dv)
+    if (existing === undefined) {
+      if (dvHasInvalidFormulaBound(dv)) return true
+      lastDvCount = 1
+    } else {
+      lastDvCount = 2
+    }
+  }
+
+  if (lastDv !== null) {
+    if (!dvCounts) {
+      return lastDvCount === 1
+    }
+    const prevLast = dvCounts.get(lastDv)
+    if (prevLast === undefined) {
+      if (lastDvCount === 1) return true
+    } else if (prevLast === 1 && lastDvCount === 0) {
+      return true
+    } else if (prevLast === 1) {
+      dvCounts.set(lastDv, 2)
+    }
+  }
+  if (dvCounts) {
+    for (const count of dvCounts.values()) {
+      if (count === 1) return true
+    }
+  }
+  return false
+}
+
+async function extractRawWorksheetDataValidationsWithJsZip(
   buffer: ArrayBuffer,
+  candidateIndices: Set<number> | null,
 ): Promise<Map<number, Record<string, unknown>> | undefined> {
   let zip: JSZip
   try {
@@ -266,31 +591,15 @@ export async function extractRawWorksheetDataValidations(
     return undefined
   }
 
-  const sheetPaths: string[] = []
   const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
   const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  if (workbookXml && relsXml) {
-    const relTargets = new Map<string, string>()
-    const relRe = /<Relationship\b([^>]*?)\/?>/g
-    let relMatch: RegExpExecArray | null
-    while ((relMatch = relRe.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(relMatch[1])
-      if (attrs.Id && attrs.Target) {
-        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
-      }
-    }
-    const sheetRe = /<sheet\b([^>]*?)\/?>/g
-    let sheetMatch: RegExpExecArray | null
-    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
-      const attrs = parseXmlAttributes(sheetMatch[1])
-      const relId = attrs['r:id'] ?? attrs.id
-      const target = relId ? relTargets.get(relId) : undefined
-      if (target) sheetPaths.push(target)
-    }
-  }
+  const sheetPaths = workbookXml && relsXml
+    ? resolveWorkbookSheetPaths(workbookXml, relsXml)
+    : []
 
   const overrides = new Map<number, Record<string, unknown>>()
   for (let index = 0; index < sheetPaths.length; index += 1) {
+    if (candidateIndices && !candidateIndices.has(index)) continue
     const file = zip.file(sheetPaths[index]) ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
     if (!file) continue
     const xml = await file.async('string')
@@ -301,14 +610,87 @@ export async function extractRawWorksheetDataValidations(
   return overrides.size > 0 ? overrides : undefined
 }
 
+/** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
+ *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
+ *  collapses during `workbook.xlsx.load`, or non-numeric formula bounds in
+ *  `whole`/`decimal`/`textLength`/`date` rules that ExcelJS turns into
+ *  `NaN` or `Invalid Date`. */
+export async function extractRawWorksheetDataValidations(
+  buffer: ArrayBuffer,
+  worksheets?: readonly ExcelJS.Worksheet[],
+): Promise<Map<number, Record<string, unknown>> | undefined> {
+  let candidateIndices: Set<number> | null = null
+  if (worksheets) {
+    candidateIndices = new Set<number>()
+    for (let i = 0; i < worksheets.length; i += 1) {
+      if (worksheetNeedsRawValidationRecovery(worksheets[i])) {
+        candidateIndices.add(i)
+      }
+    }
+    if (candidateIndices.size === 0) return undefined
+  }
+
+  const nodeInflateRaw = await getNodeInflateRaw()
+  if (nodeInflateRaw || typeof DecompressionStream !== 'undefined') {
+    try {
+      const bytes = new Uint8Array(buffer)
+      const entries = parseZipCentralDirectory(bytes)
+      if (entries) {
+        const workbookEntry = entries.get('xl/workbook.xml')
+        const relsEntry = entries.get('xl/_rels/workbook.xml.rels')
+        const sheetPaths = workbookEntry && relsEntry
+          ? resolveWorkbookSheetPaths(
+            await readZipEntryText(bytes, workbookEntry, nodeInflateRaw),
+            await readZipEntryText(bytes, relsEntry, nodeInflateRaw),
+          )
+          : []
+
+        const overrides = new Map<number, Record<string, unknown>>()
+        for (let index = 0; index < sheetPaths.length; index += 1) {
+          if (candidateIndices && !candidateIndices.has(index)) continue
+          const sheetEntry = entries.get(sheetPaths[index])
+            ?? entries.get(`xl/worksheets/sheet${index + 1}.xml`)
+          if (!sheetEntry) continue
+          const dvSliceXml = await extractDataValidationsSliceFromZipEntry(
+            bytes,
+            sheetEntry,
+            nodeInflateRaw,
+          )
+          if (!dvSliceXml) continue
+          const rawModel = parseRawDataValidationsFromSheetXml(dvSliceXml)
+          if (rawModel) overrides.set(index, rawModel)
+        }
+        return overrides.size > 0 ? overrides : undefined
+      }
+    } catch {
+      // Fall back to JSZip for archives with unsupported compression or layout quirks.
+    }
+  }
+
+  return extractRawWorksheetDataValidationsWithJsZip(buffer, candidateIndices)
+}
+
 /** Strip the leading '=' and surrounding quotes from a DV formula. */
 function dvFormulaText(value: unknown): string {
+  if (typeof value === 'number' && !Number.isFinite(value)) return ''
   let text = String(value ?? '')
   if (text.startsWith('=')) text = text.slice(1)
   if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
     text = text.slice(1, -1).replace(/""/g, '"')
   }
   return text
+}
+
+/** Unquote literal list strings (`"Yes,No"`) while preserving a leading `=`
+ *  marker on formula dropdown sources (`=$B:$B`, `=StatusList`, `=INDIRECT(...)`). */
+function dvListFormulaText(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  const raw = String(value).trim()
+  if (!raw) return ''
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replace(/""/g, '"')
+  }
+  return raw.startsWith('=') ? raw : `=${raw}`
 }
 
 /** Format a Date using UTC calendar fields so Excel dates never shift across time zones. */
@@ -371,6 +753,7 @@ function toFortuneDataVerificationEntry(
     type?: string
     operator?: string
     formulae?: unknown[]
+    allowBlank?: boolean
     showErrorMessage?: boolean
     showInputMessage?: boolean
     promptTitle?: string
@@ -381,10 +764,13 @@ function toFortuneDataVerificationEntry(
   }
   if (!validation || !validation.type || !Array.isArray(validation.formulae)) return null
   const isDate = validation.type === 'date'
+  const isList = validation.type === 'list'
   const operator = isDate
     ? DATE_DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
     : DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
-  const formatBound = isDate ? dvDateFormulaText : dvFormulaText
+  const formatBound = isDate
+    ? dvDateFormulaText
+    : (isList ? dvListFormulaText : dvFormulaText)
   const value1 = formatBound(validation.formulae[0])
   const value2 = validation.formulae[1] !== undefined
     ? formatBound(validation.formulae[1])
@@ -423,7 +809,8 @@ function toFortuneDataVerificationEntry(
     type2,
     value1,
     value2,
-    prohibitInput: validation.showErrorMessage !== false,
+    allowBlank: validation.allowBlank === true,
+    prohibitInput: validation.showErrorMessage === true,
     hintShow: Boolean(validation.showInputMessage && validation.prompt),
   }
   if (entry.hintShow) entry.hintText = validation.prompt
@@ -562,19 +949,40 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   noEarlierThan: 'greaterThanOrEqual',
 }
 
-const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
+const DROPDOWN_SHEET_PREFIX = "(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\\u0080-\\uFFFF]+)!)?"
+const DROPDOWN_RANGE_REF_RE = new RegExp(
+  `^${DROPDOWN_SHEET_PREFIX}(?:\\$?[A-Za-z]{1,3}\\$?[1-9]\\d{0,6}(?::\\$?[A-Za-z]{1,3}\\$?[1-9]\\d{0,6})?|\\$?[A-Za-z]{1,3}:\\$?[A-Za-z]{1,3}|\\$?[1-9]\\d{0,6}:\\$?[1-9]\\d{0,6})$`,
+)
+const DROPDOWN_FUNCTION_EXPR_RE = /^[A-Za-z_][A-Za-z0-9_.]*\s*\([\s\S]*\)$/
 
 function dropdownListFormula(value1: string): string {
   const trimmed = value1.trim()
-  // Pass through explicit Excel cell/range references (ranges with `:`,
-  // cross-sheet references with `!`, or `$`-anchored cell refs) while quoting
-  // literal list items like `"Item1"` or `"Q1"` instead of mistaking them for refs.
-  const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
-  if ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
-    && DROPDOWN_RANGE_REF_RE.test(stripped)) {
+  const hasLeadingEq = trimmed.startsWith('=')
+  const stripped = hasLeadingEq ? trimmed.slice(1).trim() : trimmed
+  // Explicit `=`-prefixed list sources (whole-column refs, whole-row refs,
+  // defined names like `=StatusList`, and function expressions like
+  // `=INDIRECT("B1:B2")`) pass through unquoted.
+  if (hasLeadingEq && stripped.length > 0) {
+    return stripped
+  }
+  // Pass through explicit Excel cell/range/column/row references (ranges with `:`,
+  // cross-sheet references with `!`, or `$`-anchored refs) and function expressions
+  // while quoting literal list items like `"Item1"`, `"Q1"`, or `"Yes,No"`.
+  if (
+    (stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
+    && DROPDOWN_RANGE_REF_RE.test(stripped)
+  ) {
+    return stripped
+  }
+  if (DROPDOWN_FUNCTION_EXPR_RE.test(stripped)) {
     return stripped
   }
   return `"${value1.replace(/"/g, '""')}"`
+}
+
+function normalizeBoundFormula(value: string): string {
+  const trimmed = value.trim()
+  return trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
 }
 
 function buildNumericDvFormulae(
@@ -582,10 +990,95 @@ function buildNumericDvFormulae(
   value1: string,
   value2: string,
 ): string[] {
+  const f1 = normalizeBoundFormula(value1)
+  const f2 = normalizeBoundFormula(value2)
   if (operator === 'between' || operator === 'notBetween') {
-    return [value1, value2]
+    return [f1, f2]
   }
-  return value2 ? [value1, value2] : [value1]
+  return f2 ? [f1, f2] : [f1]
+}
+
+function isLiteralDateBound(bound: string): boolean {
+  const trimmed = bound.trim()
+  if (!trimmed || trimmed.startsWith('=')) return false
+  if (!ISO_DATE_PREFIX_RE.test(trimmed)) return false
+  const date = new Date(trimmed)
+  return Number.isFinite(date.getTime())
+}
+
+function formatDateFormulaOperand(bound: string): string {
+  const trimmed = bound.trim()
+  const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
+  const isoMatch = ISO_DATE_PREFIX_RE.exec(stripped)
+  if (isoMatch) {
+    const [year, month, day] = isoMatch[1].split('-').map((part) => Number.parseInt(part, 10))
+    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+      return `DATE(${year},${month},${day})`
+    }
+  }
+  return stripped
+}
+
+function buildCustomDateFormula(
+  cellRef: string,
+  operator: DataValidation['operator'] | undefined,
+  value1: string,
+  value2: string,
+): string | null {
+  const f1 = formatDateFormulaOperand(value1)
+  const f2 = formatDateFormulaOperand(value2)
+  if (!f1) return null
+  switch (operator ?? 'between') {
+    case 'greaterThan':
+      return `${cellRef}>${f1}`
+    case 'greaterThanOrEqual':
+      return `${cellRef}>=${f1}`
+    case 'lessThan':
+      return `${cellRef}<${f1}`
+    case 'lessThanOrEqual':
+      return `${cellRef}<=${f1}`
+    case 'equal':
+      return `${cellRef}=${f1}`
+    case 'notEqual':
+      return `${cellRef}<>${f1}`
+    case 'between':
+      return f2 ? `AND(${cellRef}>=${f1},${cellRef}<=${f2})` : null
+    case 'notBetween':
+      return f2 ? `OR(${cellRef}<${f1},${cellRef}>${f2})` : null
+    default:
+      return `${cellRef}=${f1}`
+  }
+}
+
+function materializeExcelDataValidation(
+  validation: DataValidation,
+  startAddr: string,
+): DataValidation | null {
+  if (validation.type === 'date') {
+    const formulae = validation.formulae ?? []
+    const hasFormulaBound = formulae.some(
+      (item) => typeof item !== 'string' || !isLiteralDateBound(item),
+    )
+    if (hasFormulaBound) {
+      const customFormula = buildCustomDateFormula(
+        startAddr,
+        validation.operator,
+        String(formulae[0] ?? ''),
+        String(formulae[1] ?? ''),
+      )
+      if (!customFormula) return null
+      const { operator: _omittedOperator, ...rest } = validation
+      return {
+        ...rest,
+        type: 'custom',
+        formulae: [customFormula],
+      }
+    }
+  }
+  return {
+    ...validation,
+    formulae: [...validation.formulae],
+  }
 }
 
 /** One Fortune dataVerification entry → an ExcelJS DataValidation. */
@@ -596,8 +1089,8 @@ function toExcelDataValidation(
   const value1 = String(entry.value1 ?? '')
   const value2 = String(entry.value2 ?? '')
   const base = {
-    allowBlank: true,
-    showErrorMessage: entry.prohibitInput !== false,
+    allowBlank: typeof entry.allowBlank === 'boolean' ? entry.allowBlank : true,
+    showErrorMessage: entry.prohibitInput === true,
     showInputMessage: entry.hintShow === true,
     promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
       ? entry.promptTitle
@@ -780,10 +1273,10 @@ export function applyFortuneDataValidations(
       const address = rect.r1 === rect.r2 && rect.c1 === rect.c2
         ? startAddr
         : `${startAddr}:${indexToColumnLetters(rect.c2)}${rect.r2 + 1}`
-      validations.add(address, {
-        ...validation,
-        formulae: [...validation.formulae],
-      })
+      const materialized = materializeExcelDataValidation(validation, startAddr)
+      if (materialized) {
+        validations.add(address, materialized)
+      }
     }
   }
 }
