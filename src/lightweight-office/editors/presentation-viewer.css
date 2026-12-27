@@ -787,7 +787,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .presentation-slide-host--changing > div,
-  .presentation-slide-host--changing[data-slide-direction] > div {
+  .presentation-slide-host--changing[data-slide-direction] > div,
+  .presentation-slide-host--changing[data-slide-transition] > div,
+  .presentation-slide-host--changing[data-slide-transition][data-slide-direction] > div {
     animation: none;
   }
 
@@ -795,6 +797,12 @@
   .presentation-animation-target--emphasis {
     animation: none;
     filter: none;
+  }
+
+  .presentation-animation-target--exit {
+    animation: none;
+    visibility: hidden !important;
+    opacity: 0 !important;
   }
 
   .presentation-viewer--presenting .presentation-toolbar {

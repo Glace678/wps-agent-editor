@@ -14,7 +14,7 @@ import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import './presentation-viewer.css'
-import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
+import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import {
@@ -51,6 +51,35 @@ interface WheelNavigationGesture {
   direction: -1 | 0 | 1
   armed: boolean
   idleTimer: number | null
+}
+
+const INTERACTIVE_CONTROL_SELECTOR = 'button, a, [role="tab"], [role="button"], [role="menuitem"], [role="separator"]'
+const TAB_OR_WIDGET_CONTROL_SELECTOR = '[role="tab"], [role="menuitem"], [role="separator"]'
+const TAB_OR_WIDGET_NAVIGATION_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End'])
+
+export function isInlineEditWheelTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('[data-presentation-inline-edit]'))
+}
+
+export function shouldDeferPresentationKeyToControl(target: EventTarget | null, key: string): boolean {
+  if (!(target instanceof Element)) return false
+  if ((key === ' ' || key === 'Enter') && target.closest(INTERACTIVE_CONTROL_SELECTOR)) return true
+  if (TAB_OR_WIDGET_NAVIGATION_KEYS.has(key) && target.closest(TAB_OR_WIDGET_CONTROL_SELECTOR)) return true
+  return false
+}
+
+export function measureThumbnailPaneScale(pane: HTMLElement, fallbackPaneWidth: number): number {
+  const frame = pane.querySelector<HTMLElement>('.presentation-thumbnail-frame')
+  const measuredFrameWidth = frame?.clientWidth ?? 0
+  const measuredPaneWidth = pane.clientWidth > 0 ? pane.clientWidth : fallbackPaneWidth
+  const previewWidth = measuredFrameWidth > 0
+    ? measuredFrameWidth
+    : Math.max(1, measuredPaneWidth - THUMBNAIL_ROW_CHROME_WIDTH)
+  return previewWidth / THUMBNAIL_RENDER_WIDTH
+}
+
+export function buildThumbnailPaneStyle(thumbnailPaneWidth: number): CSSProperties {
+  return { width: thumbnailPaneWidth }
 }
 
 export function PresentationViewer({
@@ -211,19 +240,16 @@ export function PresentationViewer({
     if (!pane) return
 
     const updateScale = () => {
-      const frame = pane.querySelector<HTMLElement>('.presentation-thumbnail-frame')
-      const previewWidth = frame?.clientWidth
-        ?? Math.max(1, pane.clientWidth - THUMBNAIL_ROW_CHROME_WIDTH)
       pane.style.setProperty(
         '--presentation-thumbnail-scale',
-        String(previewWidth / THUMBNAIL_RENDER_WIDTH),
+        String(measureThumbnailPaneScale(pane, thumbnailPaneWidth)),
       )
     }
     updateScale()
     const observer = new ResizeObserver(updateScale)
     observer.observe(pane)
     return () => observer.disconnect()
-  }, [aspectRatio, isPresenting, showThumbnails, sidebarView, viewer])
+  }, [aspectRatio, isPresenting, showThumbnails, sidebarView, thumbnailPaneWidth, viewer])
 
   useEffect(() => {
     if (!viewer) {
@@ -470,6 +496,7 @@ export function PresentationViewer({
     if (!stage || editDialogMode !== null) return
 
     const onStageNavigateWheel = (event: WheelEvent) => {
+      if (isInlineEditWheelTarget(event.target)) return
       if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
       if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || Math.abs(event.deltaY) < 0.01) return
 
@@ -565,12 +592,17 @@ export function PresentationViewer({
         void stopPresentation()
         return
       }
+      if (isEditableTarget(event.target)) return
       if (event.key === 'F5') {
         event.preventDefault()
-        void startPresentation(!event.shiftKey)
+        const fromBeginning = !event.shiftKey
+        void (async () => {
+          const committed = await inline.commit()
+          if (!committed) return
+          await startPresentation(fromBeginning)
+        })()
         return
       }
-      if (isEditableTarget(event.target)) return
 
       const hasZoomModifier = (event.ctrlKey || event.metaKey) && !event.altKey
       if (hasZoomModifier && !isPresenting) {
@@ -594,6 +626,8 @@ export function PresentationViewer({
       }
       if (event.altKey || event.ctrlKey || event.metaKey) return
 
+      if (shouldDeferPresentationKeyToControl(target, event.key)) return
+
       if (['ArrowRight', 'ArrowDown', 'PageDown'].includes(event.key) || (isPresenting && (event.key === ' ' || event.key === 'Enter'))) {
         event.preventDefault()
         if (isPresenting) advancePresentation()
@@ -612,7 +646,7 @@ export function PresentationViewer({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [adjustZoom, advancePresentation, currentSlide, editDialogMode, goToSlide, isPresenting, slideCount, startPresentation, stopPresentation])
+  }, [adjustZoom, advancePresentation, currentSlide, editDialogMode, goToSlide, inline.commit, isPresenting, slideCount, startPresentation, stopPresentation])
 
   useEffect(() => {
     return () => {
@@ -656,10 +690,7 @@ export function PresentationViewer({
   }
 
   const thumbnailPaneMaxWidth = getThumbnailPaneMaxWidth()
-  const thumbnailPaneStyle = {
-    width: thumbnailPaneWidth,
-    '--presentation-thumbnail-scale': String(estimatedThumbnailScale(thumbnailPaneWidth)),
-  } as CSSProperties
+  const thumbnailPaneStyle = buildThumbnailPaneStyle(thumbnailPaneWidth)
 
   return (
     <TooltipProvider delayDuration={450}>
