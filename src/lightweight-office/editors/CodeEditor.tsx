@@ -97,6 +97,7 @@ export function CodeEditor({
   const nonUtf8Ref = useRef(false)
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const suppressDirtyRef = useRef(false)
+  const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [fontSize, setFontSize] = useState(CODE_FONT_SIZE_DEFAULT)
@@ -184,87 +185,100 @@ export function CodeEditor({
     }
   }, [])
 
-  const saveCurrent = useCallback(async () => {
-    const model = modelRef.current
-    if (!model) return
-    const targetPath = filePathRef.current
-    // Fail closed: never re-encode and overwrite a file that is not valid UTF-8.
-    if (nonUtf8Ref.current) {
-      console.warn('[CodeEditor] Refusing to overwrite non-UTF-8 file:', targetPath)
-      setStatus(t('recentFiles.errorOperationFailed'))
-      throw new Error('Cannot save non-UTF-8 file without risking corruption')
-    }
-    const isStillCurrent = () => !unmountedRef.current
-      && isSamePath(filePathRef.current, targetPath)
-      && modelRef.current === model
+  const saveCurrent = useCallback((): Promise<void> => {
+    const requestedPath = filePathRef.current
+    const save = saveChainRef.current.then(async () => {
+      if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
+      const model = modelRef.current
+      if (!model) return
+      const targetPath = requestedPath
+      // Fail closed: never re-encode and overwrite a file that is not valid UTF-8.
+      if (nonUtf8Ref.current) {
+        console.warn('[CodeEditor] Refusing to overwrite non-UTF-8 file:', targetPath)
+        setStatus(t('recentFiles.errorOperationFailed'))
+        throw new Error('Cannot save non-UTF-8 file without risking corruption')
+      }
+      const isStillCurrent = () => !unmountedRef.current
+        && isSamePath(filePathRef.current, targetPath)
+        && modelRef.current === model
 
-    let writePath = targetPath
-    try {
-      if (targetPath) {
-        const decision = await checkSaveConflict({
-          filePath: targetPath,
-          baseline: baselineStatRef.current,
-          stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
-          conflictMessage: t('appShell.externalSaveConflict'),
-        })
-        if (!isStillCurrent()) return
-        if (decision === 'reload') {
-          invalidatePreparedFileCache(targetPath)
-          evictCachedCodeModel(targetPath)
-          const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
-          const bytes = await readFileBytes(targetPath)
-          const nextStat = await statPromise
+      let writePath = targetPath
+      let cancelledSaveAs = false
+      try {
+        if (targetPath) {
+          const decision = await checkSaveConflict({
+            filePath: targetPath,
+            baseline: baselineStatRef.current,
+            stat: (path) => desktopApi.files.stat(path),
+            confirm: (message) => window.confirm(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
           if (!isStillCurrent()) return
-          const nextNonUtf8 = !isValidUtf8Bytes(bytes)
-          const nextText = decodeSource(bytes)
-          nonUtf8Ref.current = nextNonUtf8
-          baselineStatRef.current = nextStat
-          suppressDirtyRef.current = true
-          try {
-            model.setValue(nextText)
-          } finally {
-            suppressDirtyRef.current = false
+          if (decision === 'reload') {
+            invalidatePreparedFileCache(targetPath)
+            evictCachedCodeModel(targetPath)
+            const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
+            const bytes = await readFileBytes(targetPath)
+            const nextStat = await statPromise
+            if (!isStillCurrent()) return
+            const nextNonUtf8 = !isValidUtf8Bytes(bytes)
+            const nextText = decodeSource(bytes)
+            nonUtf8Ref.current = nextNonUtf8
+            baselineStatRef.current = nextStat
+            suppressDirtyRef.current = true
+            try {
+              model.setValue(nextText)
+            } finally {
+              suppressDirtyRef.current = false
+            }
+            documentBridge.setPlainText(nextText, targetPath, 'system')
+            onSaveSuccess()
+            return
           }
-          documentBridge.setPlainText(nextText, targetPath, 'system')
-          onSaveSuccess()
+          if (decision === 'save-as') {
+            const defaultName = baseName(targetPath) || 'file.txt'
+            const selected = await desktopApi.files.selectSaveFile(defaultName)
+            if (!selected || !isStillCurrent()) {
+              cancelledSaveAs = true
+              throw new Error(t('errors.cancelled'))
+            }
+            writePath = selected.path
+          }
+        }
+
+        const savedValue = model.getValue()
+        await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+        invalidatePreparedFileCache(writePath)
+        const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+
+        // Only report success if we are still mounted on the same file and no
+        // newer edits arrived while the disk write was in flight.
+        if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
+        const isSaveAs = !isSamePath(writePath, targetPath)
+        if (modelRef.current !== model || model.getValue() !== savedValue) {
+          if (!isSaveAs) {
+            baselineStatRef.current = nextBaseline
+          }
+          onDirtyRef.current()
           return
         }
-        if (decision === 'save-as') {
-          const defaultName = baseName(targetPath) || 'file.txt'
-          const selected = await desktopApi.files.selectSaveFile(defaultName)
-          if (!selected || !isStillCurrent()) {
-            throw new Error(t('errors.cancelled'))
-          }
-          writePath = selected.path
+        baselineStatRef.current = nextBaseline
+        if (isSaveAs) {
+          onSaveSuccess(writePath)
+          setCurrentFile(writePath, baseName(writePath))
+          return
         }
+        onSaveSuccess()
+      } catch (error) {
+        if (!cancelledSaveAs && !unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
+          setStatus(t('recentFiles.errorOperationFailed'))
+        }
+        throw error
       }
-
-      const savedValue = model.getValue()
-      await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
-      invalidatePreparedFileCache(writePath)
-      const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
-
-      // Only report success if we are still mounted on the same file and no
-      // newer edits arrived while the disk write was in flight.
-      if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
-      baselineStatRef.current = nextBaseline
-      if (!isSamePath(writePath, targetPath)) {
-        onSaveSuccess(writePath)
-        setCurrentFile(writePath, baseName(writePath))
-        return
-      }
-      if (modelRef.current !== model || model.getValue() !== savedValue) {
-        onDirtyRef.current()
-        return
-      }
-      onSaveSuccess()
-    } catch (error) {
-      if (!unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
-        setStatus(t('recentFiles.errorOperationFailed'))
-      }
-      throw error
-    }
+    })
+    // Failure belongs to the individual caller and must not block the next save.
+    saveChainRef.current = save.catch(() => undefined)
+    return save
   }, [onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {
