@@ -237,10 +237,14 @@ async function run(): Promise<void> {
     const modalBtn = dom.window.document.createElement('button')
     modal.appendChild(modalBtn)
     dom.window.document.body.appendChild(modal)
-    const modalPageDown = new dom.window.KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true })
-    modalBtn.dispatchEvent(modalPageDown)
-    assert.equal(modalPageDown.defaultPrevented, false, 'PageDown in modal dialog must not be intercepted')
-    assert.equal(scroller.scrollTop, 500, 'PageDown in modal dialog must not scroll PDF')
+    try {
+      const modalPageDown = new dom.window.KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true })
+      modalBtn.dispatchEvent(modalPageDown)
+      assert.equal(modalPageDown.defaultPrevented, false, 'PageDown in modal dialog must not be intercepted')
+      assert.equal(scroller.scrollTop, 500, 'PageDown in modal dialog must not scroll PDF')
+    } finally {
+      modal.remove()
+    }
 
     const terminal = dom.window.document.createElement('div')
     terminal.className = 'xterm'

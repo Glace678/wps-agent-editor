@@ -253,7 +253,7 @@ async function flushUi(act: (fn: () => Promise<void> | void) => Promise<void>, t
 }
 
 async function testPdfViewerFindFlow(): Promise<void> {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div data-testid="terminal-view"><input id="term-input" /></div><div role="dialog" aria-modal="true"><input id="modal-input" /></div><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></body></html>', {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div data-testid="terminal-view"><input id="term-input" /></div><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   })
@@ -430,13 +430,32 @@ async function testPdfViewerFindFlow(): Promise<void> {
     await flushUi(act, 8)
     assert.equal(ready, true, 'PdfViewer should open')
 
-    // 1. Blocked targets (terminal, modal dialog, Monaco) must NOT open PDF find bar on Ctrl+F.
-    for (const id of ['term-input', 'modal-input', 'monaco-input']) {
+    // 1. Blocked targets (terminal, Monaco, modal dialog) must NOT open PDF find bar on Ctrl+F.
+    for (const id of ['term-input', 'monaco-input']) {
       const target = dom.window.document.getElementById(id)!
       await act(async () => {
         target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
       })
       assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, `Ctrl+F must be blocked in #${id}`)
+    }
+    const modalDialog = dom.window.document.createElement('div')
+    modalDialog.setAttribute('role', 'dialog')
+    modalDialog.setAttribute('aria-modal', 'true')
+    const modalInput = dom.window.document.createElement('input')
+    modalInput.id = 'modal-input'
+    modalDialog.appendChild(modalInput)
+    dom.window.document.body.appendChild(modalDialog)
+    try {
+      await act(async () => {
+        modalInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      })
+      assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'Ctrl+F must be blocked in #modal-input')
+      await act(async () => {
+        dom.window.document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      })
+      assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'Ctrl+F on body must be blocked while modal dialog is open')
+    } finally {
+      modalDialog.remove()
     }
 
     // 2. Ctrl+F on body opens and focuses the PDF find bar and calls preventDefault.
