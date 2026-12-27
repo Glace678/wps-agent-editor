@@ -1729,15 +1729,15 @@ mod tests {
         // in `name`. Because remaining budget is 0, `attachment_context` is skipped
         // and only sanitized, XML-escaped display names may appear.
         let sensitive_unix = crate::agents::models::AgentAttachment {
-            path: "/Users/alice_secret/private/confidential.pdf".to_owned(),
+            path: "/srv/alice_secret/private/confidential.pdf".to_owned(),
             grant_id: "revoked-grant-1".to_owned(),
-            name: "/Users/alice_secret/dir/Q1<2026>&\"draft\"'1'.pdf".to_owned(),
+            name: "/srv/alice_secret/dir/Q1<2026>&\"draft\"'1'.pdf".to_owned(),
             source: crate::agents::models::AttachmentSource::Picker,
         };
         let sensitive_windows = crate::agents::models::AgentAttachment {
-            path: r"C:\Users\bob_secret\AppData\Local\Temp\budget.xlsx".to_owned(),
+            path: r"D:\corp\bob_secret\AppData\Local\Temp\budget.xlsx".to_owned(),
             grant_id: "revoked-grant-2".to_owned(),
-            name: r"C:\Users\bob_secret\Docs\a&b<c>.xlsx".to_owned(),
+            name: r"D:\corp\bob_secret\Docs\a&b<c>.xlsx".to_owned(),
             source: crate::agents::models::AttachmentSource::Browse,
         };
 
@@ -1778,8 +1778,8 @@ mod tests {
             "private",
             "AppData",
             "confidential.pdf",
-            "C:\\",
-            "/Users/",
+            "D:\\",
+            "/srv/",
         ] {
             assert!(
                 !omitted_turn.contains(forbidden),
