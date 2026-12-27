@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
@@ -356,6 +359,32 @@ async function testPdfViewerFindFlow(): Promise<void> {
           case 'searchText':
             result = { ...mockSearchResponse, query: req.query }
             break
+          case 'rotatePages':
+            result = {
+              annotations: [],
+              canUndo: true,
+              canRedo: false,
+              dirty: true,
+              pages: [
+                { index: 0, width: 400, height: 300 },
+                { index: 1, width: 300, height: 400 },
+                { index: 2, width: 300, height: 400 },
+              ],
+            }
+            break
+          case 'reorderPages':
+            result = {
+              annotations: [],
+              canUndo: true,
+              canRedo: false,
+              dirty: true,
+              pages: [
+                { index: 0, width: 300, height: 400 },
+                { index: 1, width: 300, height: 400 },
+                { index: 2, width: 300, height: 400 },
+              ],
+            }
+            break
           case 'close':
             result = { closed: true }
             break
@@ -528,6 +557,110 @@ async function testPdfViewerFindFlow(): Promise<void> {
     })
     await flushUi(act, 2)
     assert.ok(host.querySelector('[data-testid="pdf-find-bar"]'), 'toolbar find button should open find bar')
+
+    // 9. Equal-page-count structural mutations (persistent rotate & reorder) must reload visible
+    //    text layers and re-run active search without scrolling or looping on textLayerVersion.
+    const worker = MockPdfWorker.latest
+    assert.ok(worker, 'MockPdfWorker instance should be captured')
+
+    // Restore query 'needle' while find bar is open.
+    const activeFindInput = host.querySelector('[data-testid="pdf-find-input"]') as HTMLInputElement | null
+    assert.ok(activeFindInput, 'find input should be mounted when find bar is open')
+    mockSearchResponse = {
+      query: 'needle',
+      matches: [
+        { pageIndex: 0, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }] },
+      ],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    await act(async () => {
+      nativeSetter.call(activeFindInput, 'needle')
+      activeFindInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    await flushUi(act, 8)
+    assert.equal(host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(), '1 / 1')
+
+    // Open Page Organizer so we can trigger equal-page-count rotatePagesPersistent & handleReorderPages.
+    const organizerBtn = host.querySelector('[data-testid="pdf-toggle-organizer"]') as HTMLButtonElement | null
+    assert.ok(organizerBtn, 'organizer toggle button should exist')
+    await act(async () => {
+      organizerBtn.click()
+    })
+    await flushUi(act, 4)
+
+    // Capture baseline request counts; wait a few ticks to verify normal loadTextLayer completion
+    // does not self-loop loadTextLayer or searchText.
+    const baselineLoadTextLayerCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
+    const baselineSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
+    await flushUi(act, 6)
+    assert.equal(
+      worker.requests.filter((r) => r.type === 'loadTextLayer').length,
+      baselineLoadTextLayerCount,
+      'idle text layer completion must not trigger a self-loop of loadTextLayer requests',
+    )
+    assert.equal(
+      worker.requests.filter((r) => r.type === 'searchText').length,
+      baselineSearchCount,
+      'idle text layer completion must not trigger extra searchText requests',
+    )
+
+    // Update mock search response to simulate coordinates/page changing after persistent rotation.
+    mockSearchResponse = {
+      query: 'needle',
+      matches: [
+        { pageIndex: 1, rects: [{ x: 0.3, y: 0.4, width: 0.2, height: 0.05 }] },
+        { pageIndex: 2, rects: [{ x: 0.2, y: 0.3, width: 0.25, height: 0.05 }] },
+      ],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    const organizerRotate1 = host.querySelector('[data-testid="pdf-organizer-rotate-1"]') as HTMLButtonElement | null
+    assert.ok(organizerRotate1, 'organizer page 1 rotate button should exist')
+    await act(async () => {
+      organizerRotate1.click()
+    })
+    await flushUi(act, 10)
+    const afterRotateLoadCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
+    const afterRotateSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
+    assert.ok(
+      afterRotateLoadCount > baselineLoadTextLayerCount,
+      'equal-page-count persistent rotate must re-trigger loadTextLayer for visible pages',
+    )
+    assert.ok(
+      afterRotateSearchCount > baselineSearchCount,
+      'equal-page-count persistent rotate must re-trigger searchText when find bar is open',
+    )
+    assert.equal(
+      host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(),
+      '1 / 2',
+      'find match count must refresh after equal-page-count persistent rotate',
+    )
+
+    // Close find bar, then trigger equal-page-count reorderPages: must reload text layers
+    // but must NOT issue any searchText worker request while find bar is closed.
+    await act(async () => {
+      activeFindInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    await flushUi(act, 4)
+    assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'find bar should be closed')
+    const closedLoadCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
+    const closedSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
+    const moveDown1 = host.querySelector('[data-testid="pdf-organizer-move-down-1"]') as HTMLButtonElement | null
+    assert.ok(moveDown1, 'organizer page 1 move-down button should exist')
+    await act(async () => {
+      moveDown1.click()
+    })
+    await flushUi(act, 10)
+    assert.ok(
+      worker.requests.filter((r) => r.type === 'loadTextLayer').length > closedLoadCount,
+      'equal-page-count reorderPages must re-trigger loadTextLayer for visible pages',
+    )
+    assert.equal(
+      worker.requests.filter((r) => r.type === 'searchText').length,
+      closedSearchCount,
+      'equal-page-count reorderPages must NOT trigger searchText when find bar is closed',
+    )
   } finally {
     await act(async () => {
       root.unmount()
@@ -544,8 +677,84 @@ async function testPdfViewerFindFlow(): Promise<void> {
   }
 }
 
+function testPdfViewerRevisionDepsContract(): void {
+  const viewerPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../src/lightweight-office/editors/PdfViewer.tsx',
+  )
+  const source = fs.readFileSync(viewerPath, 'utf8')
+
+  // 1. Dedicated revision states separated from repaint-only textLayerVersion.
+  assert.match(
+    source,
+    /const \[textLayerInvalidationVersion, setTextLayerInvalidationVersion\] = useState\(0\)/,
+    'PdfViewer must declare textLayerInvalidationVersion state',
+  )
+  assert.match(
+    source,
+    /const \[searchRevision, setSearchRevision\] = useState\(0\)/,
+    'PdfViewer must declare searchRevision state',
+  )
+
+  // 2. Text-layer lazy-loading useEffect must depend on textLayerInvalidationVersion, NOT textLayerVersion.
+  const textLayerEffectMatch = source.match(
+    /client\.loadTextLayer\(pageIndex, priority\)[\s\S]*?\}, \[([^\]]+)\]\)/,
+  )
+  assert.ok(textLayerEffectMatch, 'text layer lazy-load useEffect should be found in PdfViewer.tsx')
+  const textLayerDeps = textLayerEffectMatch[1]
+  assert.ok(
+    textLayerDeps.includes('textLayerInvalidationVersion'),
+    `text layer lazy-load useEffect deps must include textLayerInvalidationVersion (got: [${textLayerDeps}])`,
+  )
+  assert.ok(
+    !textLayerDeps.includes('textLayerVersion'),
+    `text layer lazy-load useEffect deps must NOT include textLayerVersion to prevent self-loops (got: [${textLayerDeps}])`,
+  )
+
+  // 3. Full-text search useEffect must depend on searchRevision.
+  const searchEffectMatch = source.match(
+    /client\.searchText\(trimmed,[\s\S]*?\}, \[([^\]]+)\]\)/,
+  )
+  assert.ok(searchEffectMatch, 'full-text search useEffect should be found in PdfViewer.tsx')
+  const searchDeps = searchEffectMatch[1]
+  assert.ok(
+    searchDeps.includes('searchRevision'),
+    `full-text search useEffect deps must include searchRevision (got: [${searchDeps}])`,
+  )
+
+  // 4. invalidatePagesAfterStructureChange must bump both textLayerInvalidationVersion and searchRevision.
+  const invalidateFnMatch = source.match(
+    /const invalidatePagesAfterStructureChange = useCallback\([\s\S]*?\}, \[[^\]]*\]\)/,
+  )
+  assert.ok(invalidateFnMatch, 'invalidatePagesAfterStructureChange should be found')
+  assert.ok(
+    invalidateFnMatch[0].includes('setTextLayerInvalidationVersion'),
+    'invalidatePagesAfterStructureChange must increment textLayerInvalidationVersion',
+  )
+  assert.ok(
+    invalidateFnMatch[0].includes('setSearchRevision'),
+    'invalidatePagesAfterStructureChange must increment searchRevision',
+  )
+
+  // 5. refreshPagesAfterHistory and body/image edit paths must bump searchRevision.
+  const historyFnMatch = source.match(
+    /const refreshPagesAfterHistory = useCallback\([\s\S]*?\}, \[[^\]]*\]\)/,
+  )
+  assert.ok(historyFnMatch, 'refreshPagesAfterHistory should be found')
+  assert.ok(
+    historyFnMatch[0].includes('setSearchRevision'),
+    'refreshPagesAfterHistory must increment searchRevision for body-edited history refreshes',
+  )
+  const searchRevisionBumps = source.match(/setSearchRevision\(\(value\) => value \+ 1\)/g) ?? []
+  assert.ok(
+    searchRevisionBumps.length >= 5,
+    `expected at least 5 setSearchRevision increments (structure, history, body replace, image delete, image replace), got ${searchRevisionBumps.length}`,
+  )
+}
+
 async function main(): Promise<void> {
   testPureHelpers()
+  testPdfViewerRevisionDepsContract()
   await testMuPdfSearchIntegration()
   await testClientCancellation()
   await testPdfViewerFindFlow()
