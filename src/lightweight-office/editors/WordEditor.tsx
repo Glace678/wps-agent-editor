@@ -773,20 +773,22 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
       ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
     const scrollOptions = { block: 'center' as const, behavior: 'auto' as const }
+    let scrolled = false
     if (typeof presentation?.scrollToPositionAsync === 'function') {
       try {
-        await presentation.scrollToPositionAsync(clamped, scrollOptions)
+        scrolled = Boolean(await presentation.scrollToPositionAsync(clamped, scrollOptions))
       } catch {
         /* Fall back to direct coords lookup when async presentation scroll fails. */
       }
       if (isStale?.()) return null
     } else if (typeof presentation?.scrollToPosition === 'function') {
       try {
-        presentation.scrollToPosition(clamped, scrollOptions)
+        scrolled = Boolean(presentation.scrollToPosition(clamped, scrollOptions))
       } catch {
         /* Fall back to direct coords lookup when presentation scroll fails. */
       }
     }
+    if (scrolled) return null
     return locateAgentOffsetSync(clamped)
   }
 
@@ -2271,8 +2273,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             }
           }}
           onException={(event) => {
-            recordWordExportException(activeExportRef, event.error)
+            const handledByExport = recordWordExportException(activeExportRef, event.error)
             console.error('[WordEditor] editor exception:', event.error)
+            if (handledByExport) {
+              return
+            }
             if (pendingConflictReloadRef.current === filePath) {
               pendingConflictReloadRef.current = null
             }
