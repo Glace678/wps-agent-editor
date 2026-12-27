@@ -358,6 +358,36 @@ function runSuite(label, core) {
     )
     assert.equal(data[0][2].v, 10, `${label}: external dependent formula updated after sort`)
   }
+
+  // 12. Cached Intl.Collator("zh") sort order matches localeCompare("zh") for Chinese & mixed strings
+  {
+    const samples = [
+      '重庆', '北京', '上海', '广州', '深圳', '杭州', '成都', '武汉',
+      '西安', '南京', '张三', '李四', '王五', '赵六', '安庆', '白城',
+      'alpha', 'Beta', '北京', '上海1', '上海2', '财务部', '研发部', '运营部',
+    ]
+    const rows = samples.map((s, idx) => [{ v: s, m: s }, { v: idx }])
+
+    const expectedAsc = samples
+      .map((s, idx) => ({ s, idx }))
+      .sort((a, b) => a.s.localeCompare(b.s, 'zh') || a.idx - b.idx)
+    const asc = orderbydata(true, 0, rows)
+    assert.deepEqual(
+      asc.sortedData.map((r) => [r[0].v, r[1].v]),
+      expectedAsc.map((x) => [x.s, x.idx]),
+      `${label}: Chinese asc sort matches localeCompare("zh") with stability`,
+    )
+
+    const expectedDesc = samples
+      .map((s, idx) => ({ s, idx }))
+      .sort((a, b) => -a.s.localeCompare(b.s, 'zh') || a.idx - b.idx)
+    const desc = orderbydata(false, 0, rows)
+    assert.deepEqual(
+      desc.sortedData.map((r) => [r[0].v, r[1].v]),
+      expectedDesc.map((x) => [x.s, x.idx]),
+      `${label}: Chinese desc sort matches localeCompare("zh") with stability`,
+    )
+  }
 }
 
 runSuite('ESM', coreEsm)

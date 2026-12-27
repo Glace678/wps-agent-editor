@@ -241,7 +241,12 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('_dateResultSerials')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
-      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
+      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content)
+      && content.includes('function hasActiveWorkbookFormulas(ctx)')
+      && content.includes('if (!hasActiveWorkbookFormulas(ctx))')
+      && content.includes('function getZhCollator()')
+      && content.includes('new Intl.Collator("zh")')
+      && content.includes('zhCollator ? zhCollator.compare(ex.key, ey.key) : ex.key.localeCompare(ey.key, "zh")'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
