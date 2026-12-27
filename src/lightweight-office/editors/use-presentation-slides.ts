@@ -86,6 +86,10 @@ export function usePresentationSlides({
     navigationTokenRef.current += 1
   }, [filePath])
 
+  useEffect(() => () => {
+    documentBridge.clear()
+  }, [filePath])
+
   const ensureSlideXmlLoaded = useCallback((
     activeViewer: PptxViewer,
     slideIndex: number,
@@ -207,7 +211,6 @@ export function usePresentationSlides({
     host.classList.remove('presentation-slide-host--changing')
     openedBufferRef.current = null
     extractingSlidesRef.current.clear()
-    documentBridge.clear()
     viewerRef.current?.destroy()
     viewerRef.current = null
     setViewer(null)
@@ -347,7 +350,6 @@ export function usePresentationSlides({
       nextViewer.destroy()
       motion.clear()
       if (viewerRef.current === nextViewer) viewerRef.current = null
-      documentBridge.clear()
     }
   }, [contentRevision, ensureSlideXmlLoaded, file, filePath, isPresentingRef, motion, onReady, prepareSlideRuntime, retryToken])
 
