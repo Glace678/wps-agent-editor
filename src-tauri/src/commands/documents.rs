@@ -355,6 +355,40 @@ pub async fn documents_save_text(
     Ok(save_document_response(history_warning))
 }
 
+pub(crate) fn set_open_files_for_owner(
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    state: &AppState,
+) -> AppResult<()> {
+    let mut resolved_files = Vec::with_capacity(files.len());
+    for request in files {
+        let resolved = state.files.access.resolve(
+            owner,
+            &request.path,
+            &request.grant_id,
+            false,
+            Some(false),
+        )?;
+        ensure_file_can_be_opened(&resolved)?;
+        resolved_files.push(crate::files::models::GrantedPath {
+            path: crate::files::path_string(&resolved)?,
+            grant_id: request.grant_id,
+        });
+    }
+    state.set_window_open_files(owner, resolved_files);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn documents_set_open_files(
+    files: Vec<crate::files::models::PathAccessRequest>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<Value> {
+    set_open_files_for_owner(window.label(), files, &state)?;
+    Ok(serde_json::json!({ "success": true }))
+}
+
 #[tauri::command]
 pub async fn documents_set_current_file(
     path: Option<String>,
@@ -362,7 +396,6 @@ pub async fn documents_set_current_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let mut current = state.current_files.lock();
     if let Some(path) = path {
         let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
         let resolved =
@@ -371,15 +404,15 @@ pub async fn documents_set_current_file(
                 .access
                 .resolve(window.label(), &path, &grant_id, false, Some(false))?;
         ensure_file_can_be_opened(&resolved)?;
-        current.insert(
-            window.label().to_owned(),
-            crate::files::models::GrantedPath {
+        state.set_window_current_file(
+            window.label(),
+            Some(crate::files::models::GrantedPath {
                 path: crate::files::path_string(&resolved)?,
                 grant_id,
-            },
+            }),
         );
     } else {
-        current.remove(window.label());
+        state.set_window_current_file(window.label(), None);
     }
     Ok(serde_json::json!({ "success": true }))
 }
@@ -995,5 +1028,74 @@ mod tests {
             on_disk.as_slice(),
             "Word prepare cache must match the final committed bytes on disk"
         );
+    }
+
+    #[test]
+    fn set_open_files_requires_valid_grants_and_replaces_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let file_a = temp.path().join("a.txt");
+        let file_b = temp.path().join("b.txt");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&file_b).unwrap();
+
+        let grant_b_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_other_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-other",
+                &canonical_b,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        set_open_files_for_owner(
+            "win-b",
+            vec![crate::files::models::PathAccessRequest {
+                path: grant_b_a.path.clone(),
+                grant_id: grant_b_a.grant_id.clone(),
+            }],
+            &state,
+        )
+        .unwrap();
+        assert!(state.is_file_open_in_other_window("win-a", &file_a));
+
+        // Including an unauthorized grant from another window must fail without clobbering win-b's existing open set.
+        let err = set_open_files_for_owner(
+            "win-b",
+            vec![
+                crate::files::models::PathAccessRequest {
+                    path: grant_b_a.path.clone(),
+                    grant_id: grant_b_a.grant_id.clone(),
+                },
+                crate::files::models::PathAccessRequest {
+                    path: grant_other_b.path.clone(),
+                    grant_id: grant_other_b.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ACCESS_DENIED);
+        assert!(state.is_file_open_in_other_window("win-a", &file_a));
+        assert!(!state.is_file_open_in_other_window("win-a", &file_b));
+
+        // Passing an empty list clears the window's open set.
+        set_open_files_for_owner("win-b", Vec::new(), &state).unwrap();
+        assert!(!state.is_file_open_in_other_window("win-a", &file_a));
     }
 }

@@ -2051,10 +2051,7 @@ mod tests {
             .unwrap();
 
         // Active in window-b -> blocks rename, delete, and history restore from window-a.
-        state
-            .current_files
-            .lock()
-            .insert("window-b".to_owned(), grant_b);
+        state.set_window_current_file("window-b", Some(grant_b));
 
         let (rename_blocked, renamed) = rename_file_with_grant(
             "window-a",
@@ -2095,7 +2092,7 @@ mod tests {
 
         // Closing the active document in window-b (even while its historical CurrentDocument grant
         // remains in AccessRegistry) immediately unblocks window-a!
-        state.current_files.lock().remove("window-b");
+        state.set_window_current_file("window-b", None);
 
         let restored = restore_file_history_for_owner(
             "window-a",
@@ -2125,5 +2122,174 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_window_background_tab_blocks_and_unblocks_rename_delete_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target_file = workspace.join("background-target.txt");
+        let active_file = workspace.join("active-other.txt");
+        std::fs::write(&target_file, b"v1 content").unwrap();
+        std::fs::write(&active_file, b"other tab").unwrap();
+        let canonical_target = std::fs::canonicalize(&target_file).unwrap();
+        let canonical_active = std::fs::canonicalize(&active_file).unwrap();
+
+        let state =
+            AppState::for_test(dir.path().join("app-data"), dir.path().to_path_buf()).unwrap();
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical_target, b"v2 content")
+            .await
+            .unwrap();
+        let versions = state.files.history.list(&canonical_target).await.unwrap();
+        assert!(!versions.is_empty());
+        let v1_id = versions[0].id.clone();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing("window-a", &canonical_target, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b_target = state
+            .files
+            .access
+            .grant_existing(
+                "window-b",
+                &canonical_target,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b_active = state
+            .files
+            .access
+            .grant_existing(
+                "window-b",
+                &canonical_active,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        // window-b has [target, active] open and switches active tab to `active`.
+        crate::commands::documents::set_open_files_for_owner(
+            "window-b",
+            vec![
+                PathAccessRequest {
+                    path: grant_b_target.path.clone(),
+                    grant_id: grant_b_target.grant_id.clone(),
+                },
+                PathAccessRequest {
+                    path: grant_b_active.path.clone(),
+                    grant_id: grant_b_active.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+        state.set_window_current_file("window-b", Some(grant_b_active.clone()));
+
+        // All three destructive operations from window-a must be blocked.
+        let (rename_blocked, renamed) = rename_file_with_grant(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            "renamed-bg.txt",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!rename_blocked.success);
+        assert_eq!(rename_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert!(renamed.is_none());
+
+        let (_, delete_blocked) = delete_file_with_resolve(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!delete_blocked.success);
+        assert_eq!(delete_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let restore_blocked = restore_file_history_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &v1_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .await
+        .unwrap();
+        assert!(!restore_blocked.success);
+        assert_eq!(restore_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        // window-b closes the background tab and syncs only [active].
+        crate::commands::documents::set_open_files_for_owner(
+            "window-b",
+            vec![PathAccessRequest {
+                path: grant_b_active.path.clone(),
+                grant_id: grant_b_active.grant_id.clone(),
+            }],
+            &state,
+        )
+        .unwrap();
+
+        // History restore now succeeds.
+        let restored = restore_file_history_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &v1_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(
+            std::fs::read_to_string(&canonical_target).unwrap(),
+            "v1 content"
+        );
+
+        // Rename now succeeds.
+        let (rename_ok, renamed) = rename_file_with_grant(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            "renamed-bg.txt",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(rename_ok.success);
+        let renamed_path = renamed.expect("renamed grant").new_path;
+        assert_eq!(
+            std::fs::read_to_string(&renamed_path).unwrap(),
+            "v1 content"
+        );
+
+        // Delete now succeeds as well.
+        let grant_a_renamed = state
+            .files
+            .access
+            .grant_existing("window-a", &renamed_path, true, GrantSource::Dialog)
+            .unwrap();
+        let (_, delete_ok) = delete_file_with_resolve(
+            "window-a",
+            &grant_a_renamed.path,
+            &grant_a_renamed.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(delete_ok.success);
+        assert!(!renamed_path.exists());
     }
 }

@@ -220,6 +220,7 @@ export interface DocumentsApi {
     height: number
   }>
   setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
+  setOpenFiles: (filePaths: string[]) => Promise<{ success: boolean }>
 }
 
 export interface AgentsApi {

@@ -7,7 +7,7 @@ import { useFileSessionStore } from '@/stores/file-session.store'
 import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
@@ -841,12 +841,43 @@ export function LightweightDocumentEditor() {
     }
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
-    if (isTauriAvailable()) {
-      void desktopApi.documents.setCurrentFile(currentFile).catch((error: unknown) => {
-        console.error('[document] Failed to sync the active file with the desktop host', error)
-      })
-    }
   }, [currentFile, setEditorReady, setIsDirty])
+
+  const openFilePaths = useMemo(() => {
+    const seen = new Set<string>()
+    const paths: string[] = []
+    const requireGrant = isTauriAvailable()
+    for (const tab of tabs) {
+      const trimmed = tab.path.trim()
+      if (!trimmed) continue
+      if (requireGrant && !desktopApi.files.getGrantId(trimmed)) continue
+      const key = pathKey(trimmed)
+      if (seen.has(key)) continue
+      seen.add(key)
+      paths.push(trimmed)
+    }
+    return paths
+  }, [tabs])
+
+  const openFilesSignature = useMemo(
+    () => openFilePaths.map(pathKey).sort().join('\0'),
+    [openFilePaths],
+  )
+  const openFilePathsRef = useRef<string[]>(openFilePaths)
+  openFilePathsRef.current = openFilePaths
+  const lastSyncedOpenFilesSignatureRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!isTauriAvailable()) return
+    if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) return
+    lastSyncedOpenFilesSignatureRef.current = openFilesSignature
+    void desktopApi.documents.setOpenFiles(openFilePathsRef.current).catch((error: unknown) => {
+      if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
+        lastSyncedOpenFilesSignatureRef.current = null
+      }
+      console.error('[document] Failed to sync open files with the desktop host', error)
+    })
+  }, [openFilesSignature])
 
   // Shared Office shortcut dispatch for all document kinds
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
