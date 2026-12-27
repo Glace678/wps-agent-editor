@@ -9,6 +9,7 @@ use std::{fs::File, io::Read};
 use serde::Serialize;
 use tauri::{Manager, State, WebviewWindow};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::{AppError, AppResult},
@@ -213,11 +214,50 @@ fn search_files_in_dir(
     grant_id: &str,
     query: &str,
     files: &FileServices,
+    limits: operations::SearchLimits,
+    cancel_token: &CancellationToken,
 ) -> AppResult<Vec<FileEntry>> {
+    if cancel_token.is_cancelled() {
+        return Ok(Vec::new());
+    }
     let root = files
         .access
         .resolve(owner, path, grant_id, false, Some(true))?;
-    operations::search_files(owner, grant_id, &root, query, &files.access)
+    operations::search_files_cancellable(
+        owner,
+        grant_id,
+        &root,
+        query,
+        &files.access,
+        limits,
+        cancel_token,
+    )
+}
+
+async fn run_window_search_task<T, F>(owner: &str, files: &FileServices, task: F) -> AppResult<T>
+where
+    T: Default + Send + 'static,
+    F: FnOnce(CancellationToken) -> AppResult<T> + Send + 'static,
+{
+    let (cancel_token, search_guard) = files.begin_window_search(owner);
+    let permit = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Ok(T::default()),
+        acquired = files.acquire_search_permit() => acquired?,
+    };
+    if cancel_token.is_cancelled() {
+        return Ok(T::default());
+    }
+    let token_for_task = cancel_token.clone();
+    run_blocking_file_task("File search task", move || {
+        let _permit = permit;
+        let _search_guard = search_guard;
+        if token_for_task.is_cancelled() {
+            return Ok(T::default());
+        }
+        task(token_for_task)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -226,12 +266,22 @@ pub async fn files_search(
     grant_id: String,
     query: String,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<Vec<FileEntry>> {
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
-    run_blocking_file_task("File search task", move || {
+    let owner_for_task = owner.clone();
+    run_window_search_task(&owner, &state.files, move |cancel_token| {
         let state = app.state::<AppState>();
-        search_files_in_dir(&owner, &path, &grant_id, &query, &state.files)
+        search_files_in_dir(
+            &owner_for_task,
+            &path,
+            &grant_id,
+            &query,
+            &state.files,
+            operations::SearchLimits::default(),
+            &cancel_token,
+        )
     })
     .await
 }
@@ -2125,5 +2175,185 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[tokio::test]
+    async fn window_search_preempts_previous_request_for_same_window_without_leaking_tokens() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("target-doc.md"), "hello").unwrap();
+
+        let services =
+            Arc::new(FileServices::new(temp.path().join("data"), workspace.clone()).unwrap());
+        let dir_grant = services
+            .access
+            .grant_existing("main", &workspace, false, GrantSource::Home)
+            .unwrap();
+
+        let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
+        let first_saw_cancel = Arc::new(AtomicBool::new(false));
+        let first_saw_cancel_for_task = Arc::clone(&first_saw_cancel);
+        let services_first = Arc::clone(&services);
+
+        let first_handle = tokio::spawn(async move {
+            run_window_search_task("main", &services_first, move |token| {
+                let _ = first_started_tx.send(());
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !token.is_cancelled() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                first_saw_cancel_for_task.store(token.is_cancelled(), Ordering::SeqCst);
+                Ok(Vec::<FileEntry>::new())
+            })
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), first_started_rx)
+            .await
+            .expect("first search should start promptly")
+            .unwrap();
+
+        let services_second = Arc::clone(&services);
+        let path = dir_grant.path.clone();
+        let grant_id = dir_grant.grant_id.clone();
+        let second_results = run_window_search_task("main", &services, move |token| {
+            search_files_in_dir(
+                "main",
+                &path,
+                &grant_id,
+                "target-doc",
+                &services_second,
+                operations::SearchLimits::default(),
+                &token,
+            )
+        })
+        .await
+        .unwrap();
+
+        let first_results = tokio::time::timeout(Duration::from_secs(2), first_handle)
+            .await
+            .expect("preempted search should exit quickly")
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            first_saw_cancel.load(Ordering::SeqCst),
+            "second search in the same window must cancel the first search token"
+        );
+        assert!(first_results.is_empty());
+        assert_eq!(second_results.len(), 1);
+        assert_eq!(second_results[0].name, "target-doc.md");
+        assert_eq!(
+            services.active_search_count(),
+            0,
+            "completed and preempted searches must not leak active_searches entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn global_search_semaphore_caps_concurrent_searches_and_cancelled_waiter_exits_immediately(
+    ) {
+        use crate::files::MAX_CONCURRENT_FILE_SEARCHES;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let services = Arc::new(
+            FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap(),
+        );
+
+        let running = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handles = Vec::new();
+        for idx in 0..(MAX_CONCURRENT_FILE_SEARCHES + 2) {
+            let window_label = format!("win-{idx}");
+            let started_label = window_label.clone();
+            let services_clone = Arc::clone(&services);
+            let running_clone = Arc::clone(&running);
+            let max_clone = Arc::clone(&max_observed);
+            let release_rx_clone = release_rx.clone();
+            let started_tx_clone = started_tx.clone();
+
+            handles.push(tokio::spawn(async move {
+                run_window_search_task(&window_label, &services_clone, move |token| {
+                    let current = running_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_clone.fetch_max(current, Ordering::SeqCst);
+                    let _ = started_tx_clone.send(started_label);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !*release_rx_clone.borrow()
+                        && !token.is_cancelled()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    running_clone.fetch_sub(1, Ordering::SeqCst);
+                    Ok(1usize)
+                })
+                .await
+            }));
+        }
+
+        // Wait until MAX_CONCURRENT_FILE_SEARCHES tasks are actively inside the blocking closure.
+        for _ in 0..MAX_CONCURRENT_FILE_SEARCHES {
+            tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+                .await
+                .expect("expected active search task to start")
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            MAX_CONCURRENT_FILE_SEARCHES,
+            "active searches must not exceed global semaphore permits"
+        );
+        assert_eq!(
+            max_observed.load(Ordering::SeqCst),
+            MAX_CONCURRENT_FILE_SEARCHES
+        );
+
+        // Cancel a waiting window's search while all permits are occupied; it must return immediately.
+        let waiting_window = "win-waiter";
+        let services_waiter = Arc::clone(&services);
+        let waiter_handle = tokio::spawn(async move {
+            run_window_search_task(waiting_window, &services_waiter, move |_token| Ok(99usize))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        services.cancel_window_search(waiting_window);
+        let waiter_result = tokio::time::timeout(Duration::from_secs(1), waiter_handle)
+            .await
+            .expect("cancelled waiter must exit without waiting for a semaphore permit")
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiter_result, 0);
+
+        // Release active searches and verify all complete without ever exceeding the cap.
+        release_tx.send(true).unwrap();
+        for handle in handles {
+            let result = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("search task should finish after release")
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, 1);
+        }
+        assert_eq!(
+            max_observed.load(Ordering::SeqCst),
+            MAX_CONCURRENT_FILE_SEARCHES
+        );
+        assert_eq!(services.active_search_count(), 0);
     }
 }

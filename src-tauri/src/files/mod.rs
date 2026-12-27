@@ -8,10 +8,42 @@ pub mod recent;
 pub mod session;
 
 use crate::{
-    error::{codes, AppResult},
+    error::{codes, AppError, AppResult},
     state::{new_recovery_notices, RecoveryNotices},
 };
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Caps global concurrent directory searches so rapid searches across windows
+/// cannot saturate Tokio's blocking pool or starve `files_list`/`files_get_home`.
+pub const MAX_CONCURRENT_FILE_SEARCHES: usize = 2;
+
+pub struct SearchCancellationGuard {
+    active_searches: Arc<parking_lot::Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    window_label: String,
+    request_id: u64,
+}
+
+impl Drop for SearchCancellationGuard {
+    fn drop(&mut self) {
+        let mut active = self.active_searches.lock();
+        if active
+            .get(&self.window_label)
+            .is_some_and(|(id, _)| *id == self.request_id)
+        {
+            active.remove(&self.window_label);
+        }
+    }
+}
 
 pub struct FileServices {
     pub access: access::AccessRegistry,
@@ -19,6 +51,9 @@ pub struct FileServices {
     pub recent: recent::RecentStore,
     pub session: session::FileSessionStore,
     home_dir: PathBuf,
+    active_searches: Arc<parking_lot::Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    next_search_id: AtomicU64,
+    search_semaphore: Arc<Semaphore>,
 }
 
 impl FileServices {
@@ -58,11 +93,59 @@ impl FileServices {
                 notices,
             ),
             home_dir,
+            active_searches: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            next_search_id: AtomicU64::new(1),
+            search_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SEARCHES)),
         })
     }
 
     pub fn home_dir(&self) -> &std::path::Path {
         &self.home_dir
+    }
+
+    /// Registers a new search for `window_label`, immediately cancelling any
+    /// previous in-flight search belonging to the same window.
+    pub fn begin_window_search(
+        &self,
+        window_label: &str,
+    ) -> (CancellationToken, SearchCancellationGuard) {
+        let request_id = self.next_search_id.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        let previous = self
+            .active_searches
+            .lock()
+            .insert(window_label.to_owned(), (request_id, token.clone()));
+        if let Some((_, previous_token)) = previous {
+            previous_token.cancel();
+        }
+        let guard = SearchCancellationGuard {
+            active_searches: Arc::clone(&self.active_searches),
+            window_label: window_label.to_owned(),
+            request_id,
+        };
+        (token, guard)
+    }
+
+    /// Cancels and removes any active file search for `window_label`.
+    pub fn cancel_window_search(&self, window_label: &str) {
+        let removed = self.active_searches.lock().remove(window_label);
+        if let Some((_, token)) = removed {
+            token.cancel();
+        }
+    }
+
+    pub async fn acquire_search_permit(&self) -> AppResult<OwnedSemaphorePermit> {
+        Arc::clone(&self.search_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("File search concurrency semaphore closed: {error}"))
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_search_count(&self) -> usize {
+        self.active_searches.lock().len()
     }
 }
 

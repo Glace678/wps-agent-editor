@@ -132,6 +132,7 @@ impl AppState {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         self.agent_runtime.cancel_window(window_label);
+        self.files.cancel_window_search(window_label);
         let (unshared_paths, has_remaining_grants) = self
             .files
             .access

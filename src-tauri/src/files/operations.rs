@@ -3,8 +3,10 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{codes, AppResult};
 
@@ -182,6 +184,50 @@ pub fn list_directory(
     Ok(output)
 }
 
+pub const DEFAULT_SEARCH_MAX_RESULTS: usize = 100;
+pub const DEFAULT_SEARCH_MAX_DEPTH: u8 = 4;
+pub const DEFAULT_SEARCH_MAX_QUEUED_DIRS: usize = 2_000;
+pub const DEFAULT_SEARCH_MAX_VISITED_ENTRIES: usize = 20_000;
+pub const DEFAULT_SEARCH_MAX_DURATION: Duration = Duration::from_millis(1_500);
+
+const IGNORED_SEARCH_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "__pycache__",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    pub max_results: usize,
+    pub max_depth: u8,
+    pub max_queued_dirs: usize,
+    pub max_visited_entries: usize,
+    pub max_duration: Duration,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            max_results: DEFAULT_SEARCH_MAX_RESULTS,
+            max_depth: DEFAULT_SEARCH_MAX_DEPTH,
+            max_queued_dirs: DEFAULT_SEARCH_MAX_QUEUED_DIRS,
+            max_visited_entries: DEFAULT_SEARCH_MAX_VISITED_ENTRIES,
+            max_duration: DEFAULT_SEARCH_MAX_DURATION,
+        }
+    }
+}
+
+fn is_ignored_search_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || IGNORED_SEARCH_DIRS
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
 pub fn search_files(
     owner: &str,
     parent_grant_id: &str,
@@ -189,46 +235,98 @@ pub fn search_files(
     query: &str,
     access: &AccessRegistry,
 ) -> AppResult<Vec<FileEntry>> {
+    search_files_cancellable(
+        owner,
+        parent_grant_id,
+        root,
+        query,
+        access,
+        SearchLimits::default(),
+        &CancellationToken::new(),
+    )
+}
+
+pub fn search_files_cancellable(
+    owner: &str,
+    parent_grant_id: &str,
+    root: &Path,
+    query: &str,
+    access: &AccessRegistry,
+    limits: SearchLimits,
+    cancel_token: &CancellationToken,
+) -> AppResult<Vec<FileEntry>> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    if query.is_empty()
+        || cancel_token.is_cancelled()
+        || limits.max_results == 0
+        || limits.max_visited_entries == 0
+    {
         return Ok(Vec::new());
     }
 
+    let started_at = Instant::now();
     let mut output = Vec::new();
+    let mut visited_entries: usize = 0;
+    let mut enqueued_dirs: usize = 0;
     let mut queue = VecDeque::from([(root.to_path_buf(), 0_u8)]);
     while let Some((directory, depth)) = queue.pop_front() {
-        if output.len() >= 100 || depth > 4 {
+        if cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        if output.len() >= limits.max_results
+            || depth > limits.max_depth
+            || visited_entries >= limits.max_visited_entries
+            || started_at.elapsed() >= limits.max_duration
+        {
             break;
         }
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.flatten() {
-            if output.len() >= 100 {
-                break;
+            if cancel_token.is_cancelled() {
+                return Ok(Vec::new());
             }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry
-                .file_type()
-                .map(|kind| kind.is_symlink())
-                .unwrap_or(true)
+            if output.len() >= limits.max_results
+                || visited_entries >= limits.max_visited_entries
+                || started_at.elapsed() >= limits.max_duration
             {
-                continue;
+                return Ok(output);
             }
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            visited_entries += 1;
+
+            let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if metadata.is_dir() {
-                if depth < 4 && !name.starts_with('.') && name != "node_modules" {
-                    queue.push_back((path, depth + 1));
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if file_type.is_dir() {
+                if depth < limits.max_depth
+                    && !is_ignored_search_dir(&name)
+                    && enqueued_dirs < limits.max_queued_dirs
+                    && queue.len() < limits.max_queued_dirs
+                {
+                    enqueued_dirs += 1;
+                    queue.push_back((entry.path(), depth + 1));
                 }
-            } else if name.to_lowercase().contains(&query) && is_supported(&path) {
+            } else if file_type.is_file() && name.to_lowercase().contains(&query) {
+                let path = entry.path();
+                if !is_supported(&path) {
+                    continue;
+                }
+                let Ok(metadata) = std::fs::metadata(&path) else {
+                    continue;
+                };
                 if let Ok(granted) = access.grant_child(owner, parent_grant_id, root, &path) {
                     output.push(to_entry(path, metadata, granted.grant_id)?);
                 }
             }
         }
+    }
+    if cancel_token.is_cancelled() {
+        return Ok(Vec::new());
     }
     Ok(output)
 }
@@ -674,5 +772,184 @@ mod rename_tests {
         let unicode_258 = "文".repeat(86);
         assert_eq!(unicode_258.len(), 258);
         assert!(!valid_file_name(&unicode_258));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::access::GrantSource;
+
+    fn setup_root_grant(root: &Path) -> (AccessRegistry, String, PathBuf) {
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing("main", root, false, GrantSource::Home)
+            .unwrap();
+        let canonical = std::fs::canonicalize(root).unwrap();
+        (access, granted.grant_id, canonical)
+    }
+
+    #[test]
+    fn search_files_enforces_max_queued_dirs_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..8 {
+            let subdir = temp.path().join(format!("dir-{idx:02}"));
+            std::fs::create_dir(&subdir).unwrap();
+            std::fs::write(subdir.join(format!("report-{idx:02}.md")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let limits = SearchLimits {
+            max_queued_dirs: 3,
+            ..SearchLimits::default()
+        };
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "report",
+            &access,
+            limits,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            results.len(),
+            3,
+            "only 3 subdirectories should be queued and searched"
+        );
+    }
+
+    #[test]
+    fn search_files_enforces_max_visited_entries_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..20 {
+            std::fs::write(temp.path().join(format!("doc-{idx:02}.txt")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let limits = SearchLimits {
+            max_visited_entries: 5,
+            ..SearchLimits::default()
+        };
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "doc",
+            &access,
+            limits,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            results.len(),
+            5,
+            "search must stop after visiting max_visited_entries items"
+        );
+    }
+
+    #[test]
+    fn search_files_exits_early_when_duration_limit_is_reached() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..10 {
+            std::fs::write(temp.path().join(format!("memo-{idx:02}.txt")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let limits = SearchLimits {
+            max_duration: Duration::ZERO,
+            ..SearchLimits::default()
+        };
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "memo",
+            &access,
+            limits,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert!(
+            results.is_empty(),
+            "zero wall-clock duration budget must abort traversal immediately"
+        );
+    }
+
+    #[test]
+    fn search_files_aborts_immediately_when_cancellation_token_is_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..10 {
+            std::fs::write(temp.path().join(format!("plan-{idx:02}.md")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "plan",
+            &access,
+            SearchLimits::default(),
+            &token,
+        )
+        .unwrap();
+
+        assert!(
+            results.is_empty(),
+            "cancelled token must return an empty result immediately"
+        );
+    }
+
+    #[test]
+    fn search_files_skips_hidden_and_generated_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        for ignored_dir in [".git", ".hidden", "node_modules", "target", "dist", "build"] {
+            let dir = temp.path().join(ignored_dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("needle.md"), "ignored").unwrap();
+        }
+        let visible_dir = temp.path().join("docs");
+        std::fs::create_dir(&visible_dir).unwrap();
+        std::fs::write(visible_dir.join("needle.md"), "visible").unwrap();
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let results = search_files("main", &grant_id, &root, "needle", &access).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "needle.md");
+        assert!(
+            results[0].path.ends_with("docs/needle.md")
+                || results[0].path.ends_with(r"docs\needle.md"),
+            "unexpected matched path: {}",
+            results[0].path
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_files_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret-needle.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+        symlink(&outside_file, temp.path().join("linked-needle.txt")).unwrap();
+        symlink(outside.path(), temp.path().join("linked-dir")).unwrap();
+        std::fs::write(temp.path().join("real-needle.txt"), "real").unwrap();
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let results = search_files("main", &grant_id, &root, "needle", &access).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "real-needle.txt");
     }
 }
