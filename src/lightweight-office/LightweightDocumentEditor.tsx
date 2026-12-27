@@ -1,6 +1,6 @@
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { FileText, Keyboard } from 'lucide-react'
 import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
@@ -136,6 +136,36 @@ function sameDocumentPath(left: string, right: string): boolean {
   return isSamePath(left, right)
 }
 
+function registerDocumentHandler<T>(
+  handlerRef: MutableRefObject<T | null>,
+  pathRef: MutableRefObject<string | null>,
+  currentFile: string | null,
+  handler: T | null,
+): void {
+  const activePath = useEditorStore.getState().currentFile
+  if (handler && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+    handlerRef.current = handler
+    pathRef.current = currentFile
+  } else if (!handler && currentFile && pathRef.current && sameDocumentPath(pathRef.current, currentFile)) {
+    handlerRef.current = null
+    pathRef.current = null
+  }
+}
+
+function clearMismatchedDocumentHandler<T>(
+  handlerRef: MutableRefObject<T | null>,
+  pathRef: MutableRefObject<string | null>,
+  currentFile: string | null,
+): boolean {
+  const samePath = currentFile && pathRef.current
+    ? sameDocumentPath(pathRef.current, currentFile)
+    : pathRef.current === currentFile
+  if (samePath) return false
+  handlerRef.current = null
+  pathRef.current = null
+  return true
+}
+
 function createTab(path: string): TabItem {
   return {
     id: createTabId(),
@@ -152,11 +182,83 @@ function createTab(path: string): TabItem {
  * Word �?DocumentZoom 缩放正文，Excel / 记事�?/ PDF 自管缩放
  * （data-manages-document-zoom）�?
  */
+type DocumentSkeletonKind = 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
+
+function renderDocumentSkeletonBody(kind: DocumentSkeletonKind) {
+  switch (kind) {
+    case 'excel':
+      return (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2">
+          <div className="mb-1.5 grid grid-cols-6 gap-1">
+            {Array.from({ length: 6 }, (_, idx) => (
+              <div key={idx} className="h-6 animate-pulse rounded-sm bg-muted/70" />
+            ))}
+          </div>
+          <div className="grid flex-1 grid-cols-6 gap-1">
+            {Array.from({ length: 30 }, (_, idx) => (
+              <div key={idx} className="h-7 animate-pulse rounded-sm bg-muted/35" />
+            ))}
+          </div>
+        </div>
+      )
+    case 'slide':
+      return (
+        <div className="flex min-h-0 flex-1 gap-4 overflow-hidden p-4">
+          <div className="hidden w-36 shrink-0 flex-col gap-2.5 sm:flex">
+            <div className="aspect-video w-full animate-pulse rounded-md border border-border/60 bg-muted/60" />
+            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/40" />
+            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/30" />
+          </div>
+          <div className="flex min-w-0 flex-1 items-center justify-center">
+            <div className="aspect-video w-full max-w-3xl animate-pulse rounded-lg border border-border/50 bg-card shadow-sm" />
+          </div>
+        </div>
+      )
+    case 'code':
+      return (
+        <div className="flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono">
+          <div className="flex w-8 shrink-0 flex-col gap-2.5">
+            {Array.from({ length: 12 }, (_, idx) => (
+              <div key={idx} className="h-3.5 w-6 animate-pulse rounded bg-muted/50" />
+            ))}
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+            {['w-2/5', 'w-3/5', 'w-1/2', 'w-4/5', 'w-2/3', 'w-1/3', 'w-3/4', 'w-2/5', 'w-3/5', 'w-1/2', 'w-2/3', 'w-1/4'].map((width, idx) => (
+              <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/45`} />
+            ))}
+          </div>
+        </div>
+      )
+    case 'text':
+      return (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5">
+          {['w-1/3', 'w-5/6', 'w-4/5', 'w-11/12', 'w-2/3', 'w-3/4', 'w-5/6', 'w-1/2'].map((width, idx) => (
+            <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/50`} />
+          ))}
+        </div>
+      )
+    default:
+      return (
+        <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-muted/20 p-6">
+          <div className="flex h-full w-full max-w-[740px] flex-col gap-3.5 rounded-md border border-border/50 bg-card p-8 shadow-sm">
+            <div className="h-6 w-2/5 animate-pulse rounded bg-muted/70" />
+            <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-muted/45" />
+            <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted/45" />
+            <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted/45" />
+            <div className="mt-3 h-3.5 w-full animate-pulse rounded bg-muted/40" />
+            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted/40" />
+            <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/35" />
+          </div>
+        </div>
+      )
+  }
+}
+
 function DocumentLoadingSkeleton({
   kind,
   label,
 }: {
-  kind: 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
+  kind: DocumentSkeletonKind
   label: string
 }) {
   return (
@@ -170,62 +272,7 @@ function DocumentLoadingSkeleton({
         </div>
       </div>
 
-      {kind === 'excel' ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2">
-          <div className="mb-1.5 grid grid-cols-6 gap-1">
-            {Array.from({ length: 6 }, (_, idx) => (
-              <div key={idx} className="h-6 animate-pulse rounded-sm bg-muted/70" />
-            ))}
-          </div>
-          <div className="grid flex-1 grid-cols-6 gap-1">
-            {Array.from({ length: 30 }, (_, idx) => (
-              <div key={idx} className="h-7 animate-pulse rounded-sm bg-muted/35" />
-            ))}
-          </div>
-        </div>
-      ) : kind === 'slide' ? (
-        <div className="flex min-h-0 flex-1 gap-4 overflow-hidden p-4">
-          <div className="hidden w-36 shrink-0 flex-col gap-2.5 sm:flex">
-            <div className="aspect-video w-full animate-pulse rounded-md border border-border/60 bg-muted/60" />
-            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/40" />
-            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/30" />
-          </div>
-          <div className="flex min-w-0 flex-1 items-center justify-center">
-            <div className="aspect-video w-full max-w-3xl animate-pulse rounded-lg border border-border/50 bg-card shadow-sm" />
-          </div>
-        </div>
-      ) : kind === 'code' ? (
-        <div className="flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono">
-          <div className="flex w-8 shrink-0 flex-col gap-2.5">
-            {Array.from({ length: 12 }, (_, idx) => (
-              <div key={idx} className="h-3.5 w-6 animate-pulse rounded bg-muted/50" />
-            ))}
-          </div>
-          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-            {['w-2/5', 'w-3/5', 'w-1/2', 'w-4/5', 'w-2/3', 'w-1/3', 'w-3/4', 'w-2/5', 'w-3/5', 'w-1/2', 'w-2/3', 'w-1/4'].map((width, idx) => (
-              <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/45`} />
-            ))}
-          </div>
-        </div>
-      ) : kind === 'text' ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5">
-          {['w-1/3', 'w-5/6', 'w-4/5', 'w-11/12', 'w-2/3', 'w-3/4', 'w-5/6', 'w-1/2'].map((width, idx) => (
-            <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/50`} />
-          ))}
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-muted/20 p-6">
-          <div className="flex h-full w-full max-w-[740px] flex-col gap-3.5 rounded-md border border-border/50 bg-card p-8 shadow-sm">
-            <div className="h-6 w-2/5 animate-pulse rounded bg-muted/70" />
-            <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-muted/45" />
-            <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted/45" />
-            <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted/45" />
-            <div className="mt-3 h-3.5 w-full animate-pulse rounded bg-muted/40" />
-            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted/40" />
-            <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/35" />
-          </div>
-        </div>
-      )}
+      {renderDocumentSkeletonBody(kind)}
     </div>
   )
 }
@@ -742,58 +789,23 @@ export function LightweightDocumentEditor() {
   ])
 
   const handleRegisterSave = useCallback((fn: (() => Promise<void>) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      saveRef.current = fn
-      savePathRef.current = currentFile
-    } else if (!fn && currentFile && savePathRef.current && sameDocumentPath(savePathRef.current, currentFile)) {
-      saveRef.current = null
-      savePathRef.current = null
-    }
+    registerDocumentHandler(saveRef, savePathRef, currentFile, fn)
   }, [currentFile])
 
   const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      printRef.current = fn
-      printPathRef.current = currentFile
-    } else if (!fn && currentFile && printPathRef.current && sameDocumentPath(printPathRef.current, currentFile)) {
-      printRef.current = null
-      printPathRef.current = null
-    }
+    registerDocumentHandler(printRef, printPathRef, currentFile, fn)
   }, [currentFile])
 
   const handleRegisterUndo = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      undoRef.current = fn
-      undoPathRef.current = currentFile
-    } else if (!fn && currentFile && undoPathRef.current && sameDocumentPath(undoPathRef.current, currentFile)) {
-      undoRef.current = null
-      undoPathRef.current = null
-    }
+    registerDocumentHandler(undoRef, undoPathRef, currentFile, fn)
   }, [currentFile])
 
   const handleRegisterRedo = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      redoRef.current = fn
-      redoPathRef.current = currentFile
-    } else if (!fn && currentFile && redoPathRef.current && sameDocumentPath(redoPathRef.current, currentFile)) {
-      redoRef.current = null
-      redoPathRef.current = null
-    }
+    registerDocumentHandler(redoRef, redoPathRef, currentFile, fn)
   }, [currentFile])
 
   const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (handlers && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      wordShortcutsRef.current = handlers
-      wordShortcutsPathRef.current = currentFile
-    } else if (!handlers && currentFile && wordShortcutsPathRef.current && sameDocumentPath(wordShortcutsPathRef.current, currentFile)) {
-      wordShortcutsRef.current = null
-      wordShortcutsPathRef.current = null
-    }
+    registerDocumentHandler(wordShortcutsRef, wordShortcutsPathRef, currentFile, handlers)
   }, [currentFile])
 
   const handleReady = useCallback(() => {
@@ -803,42 +815,13 @@ export function LightweightDocumentEditor() {
 
   useEffect(() => {
     // Child effects may already have registered this file's handler.
-    const sameSavePath = currentFile && savePathRef.current
-      ? sameDocumentPath(savePathRef.current, currentFile)
-      : savePathRef.current === currentFile
-    if (!sameSavePath) {
-      saveRef.current = null
-      savePathRef.current = null
+    if (clearMismatchedDocumentHandler(saveRef, savePathRef, currentFile)) {
       setEditorReady(false)
     }
-    const samePrintPath = currentFile && printPathRef.current
-      ? sameDocumentPath(printPathRef.current, currentFile)
-      : printPathRef.current === currentFile
-    if (!samePrintPath) {
-      printRef.current = null
-      printPathRef.current = null
-    }
-    const sameUndoPath = currentFile && undoPathRef.current
-      ? sameDocumentPath(undoPathRef.current, currentFile)
-      : undoPathRef.current === currentFile
-    if (!sameUndoPath) {
-      undoRef.current = null
-      undoPathRef.current = null
-    }
-    const sameRedoPath = currentFile && redoPathRef.current
-      ? sameDocumentPath(redoPathRef.current, currentFile)
-      : redoPathRef.current === currentFile
-    if (!sameRedoPath) {
-      redoRef.current = null
-      redoPathRef.current = null
-    }
-    const sameWordShortcutsPath = currentFile && wordShortcutsPathRef.current
-      ? sameDocumentPath(wordShortcutsPathRef.current, currentFile)
-      : wordShortcutsPathRef.current === currentFile
-    if (!sameWordShortcutsPath) {
-      wordShortcutsRef.current = null
-      wordShortcutsPathRef.current = null
-    }
+    clearMismatchedDocumentHandler(printRef, printPathRef, currentFile)
+    clearMismatchedDocumentHandler(undoRef, undoPathRef, currentFile)
+    clearMismatchedDocumentHandler(redoRef, redoPathRef, currentFile)
+    clearMismatchedDocumentHandler(wordShortcutsRef, wordShortcutsPathRef, currentFile)
     const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
     setIsDirty(tab?.dirty ?? false)
     if (isTauriAvailable()) {
@@ -925,29 +908,12 @@ export function LightweightDocumentEditor() {
   // Empty-state still supports open / new window / shortcut settings
   const emptyHandlers = useMemo<ShortcutHandlerMap>(
     () => ({
-      open: () => {
-        void (async () => {
-          const selected = await desktopApi.files.selectFile('all')
-          if (!selected) return
-          const target = selected.path
-          // 图片等文件交给系统默认应用打开
-          if (isImageFile(target)) {
-            await desktopApi.files.openExternal(target)
-            return
-          }
-          // 立即切换文件渲染编辑器，最近文件记录后台完�?
-          preloadEditorForPath(target)
-          await desktopApi.files.open(target)
-          setCurrentFile(target)
-        })().catch((error: unknown) => {
-          console.error('Failed to open the selected document', error)
-        })
-      },
+      open: newDocument,
       newWindow: () => {
         void desktopApi.app.newWindow()
       },
     }),
-    [setCurrentFile],
+    [newDocument],
   )
   useOfficeShortcuts('text', emptyHandlers, !currentFile)
 
@@ -1121,7 +1087,7 @@ export function LightweightDocumentEditor() {
       {savePromptTab && (
         <SaveConfirmDialog
           key={savePromptTab.id}
-          isOpen={Boolean(savePromptTab)}
+          isOpen
           fileName={savePromptTab.name}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
@@ -1141,7 +1107,7 @@ export function LightweightDocumentEditor() {
       {guardPromptTab && (
         <SaveConfirmDialog
           key={guardPromptTab.id}
-          isOpen={Boolean(guardPromptTab)}
+          isOpen
           fileName={guardPromptTab.name}
           onSave={handleGuardSave}
           onDontSave={handleGuardDontSave}
