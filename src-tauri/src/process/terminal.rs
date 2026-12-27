@@ -574,6 +574,67 @@ pub fn kill_window(window_label: &str) -> usize {
     removed.len()
 }
 
+#[cfg(test)]
+pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("failed to open test PTY");
+    #[cfg(windows)]
+    let command = {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(["/D", "/C", "ping -n 6 127.0.0.1 >NUL"]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        cmd
+    };
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .expect("failed to spawn test PTY child");
+    drop(pair.slave);
+    let pid = child.process_id();
+    let (write_requests, _write_rx) = mpsc::sync_channel(1);
+    let session = Arc::new(TerminalSession {
+        id: session_id.to_owned(),
+        window_label: window_label.to_owned(),
+        cwd: std::env::temp_dir(),
+        master: Mutex::new(pair.master),
+        write_requests,
+        child: Mutex::new(child),
+        pid,
+        orphan_marker: None,
+        output_bytes: AtomicUsize::new(0),
+        stopping: AtomicBool::new(false),
+        #[cfg(unix)]
+        wake_pipe: WakePipe::new().expect("failed to create test wake pipe"),
+        #[cfg(not(unix))]
+        reader_wake: Mutex::new(None),
+        started: Instant::now(),
+        events: Channel::new(|_| Ok(())),
+    });
+    sessions()
+        .lock()
+        .insert(key(window_label, session_id), session);
+}
+
+#[cfg(test)]
+pub(crate) fn active_session_count_for_window(window_label: &str) -> usize {
+    sessions()
+        .lock()
+        .values()
+        .filter(|session| session.window_label == window_label)
+        .count()
+}
+
 fn get(window_label: &str, session_id: &str) -> AppResult<Arc<TerminalSession>> {
     sessions()
         .lock()

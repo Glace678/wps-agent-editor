@@ -305,6 +305,23 @@ pub fn stop_window(window_label: &str) -> usize {
     removed.len()
 }
 
+#[cfg(test)]
+pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
+    let session = tests::test_debug_session(window_label, session_id);
+    sessions()
+        .lock()
+        .insert(session_key(window_label, session_id), session);
+}
+
+#[cfg(test)]
+pub(crate) fn active_session_count_for_window(window_label: &str) -> usize {
+    sessions()
+        .lock()
+        .values()
+        .filter(|session| session.window_label == window_label)
+        .count()
+}
+
 /// Poll `try_wait` while holding `session.child`. Because termination also
 /// acquires `session.child` and checks `exited`, sibling threads can never
 /// signal a recycled PID and `session.stopping` stays strictly monotonic.

@@ -71,7 +71,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 if let Some(state) = webview.app_handle().try_state::<AppState>() {
-                    state.agent_runtime.cancel_window_runs(webview.label());
+                    state.cleanup_window_runtime(webview.label());
                 }
             }
         })

@@ -128,6 +128,16 @@ impl AppState {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
 
+    /// Tears down runtime processes (PTY and debugger sessions) and in-flight
+    /// agent runs bound to a window's current WebView document (used on reload
+    /// and page-load start), while preserving file access grants, startup/current
+    /// file state, and document locks needed after the page finishes reloading.
+    pub fn cleanup_window_runtime(&self, window_label: &str) {
+        crate::process::terminal::kill_window(window_label);
+        crate::process::debugger::stop_window(window_label);
+        self.agent_runtime.cancel_window_runs(window_label);
+    }
+
     pub fn revoke_window(&self, window_label: &str) {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
@@ -848,5 +858,170 @@ mod tests {
         // Closing the active document in win-b immediately unblocks win-a.
         state.current_files.lock().remove("win-b");
         assert!(!state.is_file_open_in_other_window("win-a", &file));
+    }
+
+    #[tokio::test]
+    async fn cleanup_window_runtime_clears_target_processes_and_runs_without_revoking_grants_or_other_windows(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let file = temp.path().join("reload-preserve.txt");
+        std::fs::write(&file, b"keep-me").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        let target = "cleanup-runtime-target";
+        let other = "cleanup-runtime-other";
+
+        // Seed file access grant, current_file, and startup_file for target window.
+        let grant = state
+            .files
+            .access
+            .grant_existing(
+                target,
+                &canonical,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .current_files
+            .lock()
+            .insert(target.to_owned(), grant.clone());
+        state.enqueue_startup_file(target, grant.clone());
+
+        // Seed terminal, debugger, and active agent run for both windows.
+        crate::process::terminal::insert_test_session(target, "term-target-1");
+        crate::process::terminal::insert_test_session(target, "term-target-2");
+        crate::process::terminal::insert_test_session(other, "term-other-1");
+
+        crate::process::debugger::insert_test_session(target, "dbg-target-1");
+        crate::process::debugger::insert_test_session(other, "dbg-other-1");
+
+        let (_target_run_id, target_cancel) = state
+            .agent_runtime
+            .begin_run(
+                "run-cleanup-target",
+                target,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+            .unwrap();
+        let (_other_run_id, other_cancel) = state
+            .agent_runtime
+            .begin_run(
+                "run-cleanup-other",
+                other,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+            .unwrap();
+
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(target),
+            2
+        );
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(target),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            1
+        );
+
+        // First cleanup tears down target's PTY, debugger, and agent run only.
+        state.cleanup_window_runtime(target);
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(target),
+            0
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(target),
+            0
+        );
+        assert!(target_cancel.is_cancelled());
+
+        // Other window's runtime sessions and agent run remain untouched.
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            1
+        );
+        assert!(!other_cancel.is_cancelled());
+
+        // File access grant, current_file, and startup_files are preserved for reload.
+        assert!(state.files.access.has_any_grant_for_path(&canonical));
+        assert!(state.current_files.lock().contains_key(target));
+        assert_eq!(state.take_startup_files(target).len(), 1);
+
+        // Second call (simulating app_reload_confirmed followed by PageLoadEvent::Started) is idempotent.
+        state.cleanup_window_runtime(target);
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(target),
+            0
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(target),
+            0
+        );
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            1
+        );
+        assert!(!other_cancel.is_cancelled());
+
+        // Clean up the other window's test sessions so no child processes linger.
+        state.cleanup_window_runtime(other);
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            0
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            0
+        );
+        assert!(other_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn cleanup_window_runtime_prevents_orphan_accumulation_across_repeated_reloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let window = "cleanup-runtime-reload-loop";
+
+        // Simulate 5 consecutive reload cycles (exceeding MAX_SESSIONS_PER_WINDOW = 4).
+        for cycle in 0..5 {
+            crate::process::terminal::insert_test_session(window, &format!("term-cycle-{cycle}"));
+            crate::process::debugger::insert_test_session(window, &format!("dbg-cycle-{cycle}"));
+            assert_eq!(
+                crate::process::terminal::active_session_count_for_window(window),
+                1
+            );
+            assert_eq!(
+                crate::process::debugger::active_session_count_for_window(window),
+                1
+            );
+
+            state.cleanup_window_runtime(window);
+            assert_eq!(
+                crate::process::terminal::active_session_count_for_window(window),
+                0
+            );
+            assert_eq!(
+                crate::process::debugger::active_session_count_for_window(window),
+                0
+            );
+        }
     }
 }

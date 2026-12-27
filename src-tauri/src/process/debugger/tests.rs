@@ -151,7 +151,7 @@ pub(super) fn spawn_test_child() -> Child {
     child
 }
 
-fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
+pub(super) fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
     let child = spawn_test_child();
     let pid = child.id();
     let (sender, _receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);

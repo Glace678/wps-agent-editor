@@ -612,7 +612,7 @@ pub fn app_reload_confirmed(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state.agent_runtime.cancel_window_runs(window.label());
+    state.cleanup_window_runtime(window.label());
     if force.unwrap_or(false) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
