@@ -21,6 +21,7 @@ import type {
   PreparedWordDocument,
   ProcessApi,
   ProvidersApi,
+  SaveDocumentResult,
   SystemFontFace,
   TerminalEvent,
 } from '@/types/desktop-api'
@@ -507,7 +508,33 @@ function preparedPresentation(
   }
 }
 
-async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]) {
+type SaveHistoryWarningListener = (warning: string | null) => void
+const saveHistoryWarningListeners = new Set<SaveHistoryWarningListener>()
+
+export function subscribeSaveHistoryWarning(listener: SaveHistoryWarningListener): () => void {
+  saveHistoryWarningListeners.add(listener)
+  return () => {
+    saveHistoryWarningListeners.delete(listener)
+  }
+}
+
+function reportSaveHistoryWarning(warning: string | null): void {
+  for (const listener of saveHistoryWarningListeners) {
+    try {
+      listener(warning)
+    } catch (error) {
+      console.warn('[documents] Save warning listener threw:', error)
+    }
+  }
+}
+
+function extractHistoryWarning(value: unknown): string | undefined {
+  if (!isRecord(value) || typeof value.historyWarning !== 'string') return undefined
+  const trimmed = value.historyWarning.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]): Promise<SaveDocumentResult> {
   const bytes = toUint8Array(data)
   const grantId = getFileGrantId(filePath)
   if (!grantId) {
@@ -518,8 +545,16 @@ async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveB
     })
   }
   const headers: Record<string, string> = { 'x-wae-grant-id': grantId }
-  await desktopTransport.invoke<void>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
-  return { success: true }
+  const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
+  if (value !== null && value !== undefined) {
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.saveBinary returned invalid data', details: value })
+    }
+  }
+  const success = isRecord(value) && typeof value.success === 'boolean' ? value.success : true
+  const historyWarning = extractHistoryWarning(value)
+  reportSaveHistoryWarning(historyWarning ?? null)
+  return historyWarning ? { success, historyWarning } : { success }
 }
 
 function pngDataUrlBytes(dataUrl: string): Uint8Array {
@@ -590,11 +625,13 @@ const documents: DocumentsApi = {
       DESKTOP_COMMANDS.documents.saveText,
       { ...accessArgs(filePath), text, encoding },
     )
-    // Backend resolves to `{ success: true }` (commands/documents.rs).
+    // Backend resolves to `{ success: true, historyWarning?: string }` (commands/documents.rs).
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.saveText returned invalid data', details: value })
     }
-    return { success: value.success }
+    const historyWarning = extractHistoryWarning(value)
+    reportSaveHistoryWarning(historyWarning ?? null)
+    return historyWarning ? { success: value.success, historyWarning } : { success: value.success }
   },
   async listFonts(language) {
     const value = await invokeDesktop<unknown>(
@@ -805,8 +842,29 @@ const providerCore: Omit<ProvidersApi, 'auth' | 'custom'> = {
       DESKTOP_COMMANDS.providers.setBaseURL,
       { input: { providerId, baseUrl: baseURL } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
+}
+
+const providerMutationListeners = new Set<() => void>()
+
+export function onProviderCatalogMutated(listener: () => void): () => void {
+  providerMutationListeners.add(listener)
+  return () => {
+    providerMutationListeners.delete(listener)
+  }
+}
+
+function notifyProviderCatalogMutated(): void {
+  for (const listener of providerMutationListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[desktop] provider catalog mutation listener failed:', error)
+    }
+  }
 }
 
 const auth: ProvidersApi['auth'] = {
@@ -819,14 +877,18 @@ const auth: ProvidersApi['auth'] = {
       DESKTOP_COMMANDS.providers.authSet,
       { input: { providerId, apiKey } },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
   async remove(providerId) {
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.providers.authRemove,
       { providerId },
     )
-    return successResult(value)
+    const result = successResult(value)
+    if (result.success) notifyProviderCatalogMutated()
+    return result
   },
 }
 
@@ -843,6 +905,7 @@ const custom: ProvidersApi['custom'] = {
       DESKTOP_COMMANDS.providers.customSave,
       toCustomProviderSaveArgs(provider),
     )
+    notifyProviderCatalogMutated()
     return custom.list()
   },
   testConnection(baseURL, apiKey, protocol) {
@@ -856,6 +919,7 @@ const custom: ProvidersApi['custom'] = {
   },
   async delete(id) {
     await desktopTransport.invoke<boolean>(DESKTOP_COMMANDS.providers.customDelete, { id })
+    notifyProviderCatalogMutated()
     return custom.list()
   },
 }
@@ -1066,9 +1130,10 @@ const app: AppApi = {
   close: () => appVoid(DESKTOP_COMMANDS.app.close),
   confirmClose: () => appVoid(DESKTOP_COMMANDS.app.closeConfirm),
   quit: () => appVoid(DESKTOP_COMMANDS.app.quit),
+  ackQuit: () => appVoid(DESKTOP_COMMANDS.app.quitAck),
   confirmQuit: () => appVoid(DESKTOP_COMMANDS.app.quitConfirm),
   cancelQuit: () => appVoid(DESKTOP_COMMANDS.app.quitCancel),
-  confirmReload: () => appVoid(DESKTOP_COMMANDS.app.reloadConfirm),
+  confirmReload: (force?: boolean) => appVoid(DESKTOP_COMMANDS.app.reloadConfirm, { force: Boolean(force) }),
   checkForUpdate: async () => {
     const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.app.checkForUpdate)
     if (!isRecord(value)

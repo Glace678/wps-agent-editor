@@ -1,4 +1,5 @@
 import { getCacheIdleTtlMs } from './memory-tier'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from './window-events'
 
 export const DEFAULT_HIDDEN_EVICT_DELAY_MS = 120_000
 
@@ -89,14 +90,15 @@ export interface CacheVisibilityLifecycleOptions {
   /** Interval between background idle sweeps in ms (default: 60s). */
   sweepIntervalMs?: number
   /**
-   * Delay after `document.visibilityState === 'hidden'` before clearing caches.
+   * Delay after the window becomes hidden or occluded before clearing caches.
    * Defaults to 120_000 ms (2 minutes) so quick Alt-Tab switches preserve warm caches.
    */
   hiddenEvictDelayMs?: number
 }
 
 /**
- * Installs `document.visibilitychange` and periodic idle TTL eviction hooks.
+ * Installs `document.visibilitychange`, native window occlusion, and periodic
+ * idle TTL eviction hooks (pausing background sweeps while hidden/occluded).
  * Safe to call in SSR/Node environments where `document` may be undefined.
  */
 export function installCacheVisibilityLifecycle(
@@ -105,6 +107,7 @@ export function installCacheVisibilityLifecycle(
   const sweepIntervalMs = Math.max(1_000, options.sweepIntervalMs ?? 60_000)
   const hiddenEvictDelayMs = Math.max(0, options.hiddenEvictDelayMs ?? DEFAULT_HIDDEN_EVICT_DELAY_MS)
   let hiddenTimer: ReturnType<typeof setTimeout> | null = null
+  let sweepTimer: ReturnType<typeof setInterval> | null = null
 
   const cancelHiddenTimer = () => {
     if (hiddenTimer !== null) {
@@ -113,16 +116,34 @@ export function installCacheVisibilityLifecycle(
     }
   }
 
-  const onVisibilityChange = () => {
-    if (typeof document === 'undefined') return
-    if (document.visibilityState === 'hidden') {
-      cancelHiddenTimer()
+  const stopSweepTimer = () => {
+    if (sweepTimer !== null) {
+      clearInterval(sweepTimer)
+      sweepTimer = null
+    }
+  }
+
+  const startSweepTimer = () => {
+    if (sweepTimer !== null) return
+    sweepTimer = setInterval(() => {
+      const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
+      evictIdleCaches(ttlMs, Date.now())
+    }, sweepIntervalMs)
+    if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
+      ;(sweepTimer as { unref?: () => void }).unref?.()
+    }
+  }
+
+  const onVisibilityOrOcclusionChange = () => {
+    if (isWindowEffectivelyHidden()) {
+      stopSweepTimer()
+      if (hiddenTimer !== null) return
       if (hiddenEvictDelayMs === 0) {
         clearAllRegisteredCaches()
       } else {
         hiddenTimer = setTimeout(() => {
           hiddenTimer = null
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          if (isWindowEffectivelyHidden()) {
             clearAllRegisteredCaches()
           }
         }, hiddenEvictDelayMs)
@@ -132,26 +153,27 @@ export function installCacheVisibilityLifecycle(
       }
     } else {
       cancelHiddenTimer()
+      startSweepTimer()
     }
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', onVisibilityChange)
+    document.addEventListener('visibilitychange', onVisibilityOrOcclusionChange)
   }
+  const unsubscribeOccluded = subscribeWindowOccluded(() => {
+    onVisibilityOrOcclusionChange()
+  })
 
-  const sweepTimer = setInterval(() => {
-    const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
-    evictIdleCaches(ttlMs, Date.now())
-  }, sweepIntervalMs)
-  if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
-    ;(sweepTimer as { unref?: () => void }).unref?.()
+  if (!isWindowEffectivelyHidden()) {
+    startSweepTimer()
   }
 
   return () => {
     cancelHiddenTimer()
-    clearInterval(sweepTimer)
+    stopSweepTimer()
+    unsubscribeOccluded()
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-      document.removeEventListener('visibilitychange', onVisibilityChange)
+      document.removeEventListener('visibilitychange', onVisibilityOrOcclusionChange)
     }
   }
 }
