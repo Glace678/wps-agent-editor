@@ -65,8 +65,6 @@ export function createFallbackSystemFontFaces(language: LanguageCode): SystemFon
   })
 }
 
-export const FALLBACK_SYSTEM_FONT_FACES: SystemFontFace[] = createFallbackSystemFontFaces('en')
-
 const systemFontFacesPromises = new Map<LanguageCode, Promise<SystemFontFace[]>>()
 const resolvedSystemFontFaces = new Map<LanguageCode, SystemFontFace[]>()
 
@@ -265,14 +263,4 @@ export function getOrderedFontFamilyEntries(
 
 export function getSystemFontFamilyNames(faces: SystemFontFace[]): string[] {
   return getOrderedFontFamilyEntries(faces).map((entry) => entry.familyName)
-}
-
-export function getSystemFontDisplayName(
-  faces: SystemFontFace[],
-  familyName: string,
-): string {
-  const familyKey = normalizeSystemFontFamilyName(familyName)
-  return faces.find(
-    (face) => normalizeSystemFontFamilyName(face.familyName) === familyKey,
-  )?.displayName || familyName
 }
