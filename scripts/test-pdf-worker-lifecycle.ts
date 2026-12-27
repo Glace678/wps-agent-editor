@@ -1,4 +1,4 @@
-import { PDF_MESSAGES, pdfMessage, type PdfMessageKey } from '../src/lightweight-office/pdf/pdf-messages'
+import { PDF_BASE_FONT, PDF_MESSAGES, pdfMessage, type PdfMessageKey } from '../src/lightweight-office/pdf/pdf-messages'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -7,6 +7,7 @@ import { mock } from 'node:test'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import type {
+  PdfBatchReplaceStep,
   PdfMutationResult,
   PdfOpenResult,
   PdfTextAnnotationRecord,
@@ -15,6 +16,11 @@ import type {
   PdfWorkerRequest,
   PdfWorkerResponse,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { batchReplaceText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
+import { enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { renderLineSpansHtml, rgbCssToHex } from '../src/lightweight-office/pdf/pdf-inline-edit-dom'
 import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header'
@@ -32,7 +38,7 @@ import type { SystemFontFace } from '../src/lightweight-office/utils/system-font
 
 class WorkerPort extends EventTarget {
   static latest: WorkerPort | undefined
-  static receive: ((request: PdfWorkerRequest) => void) | undefined
+  static receive: ((request: PdfWorkerRequest, port?: WorkerPort) => void) | undefined
   readonly requests: PdfWorkerRequest[] = []
   terminated = false
 
@@ -44,7 +50,7 @@ class WorkerPort extends EventTarget {
   postMessage(request: PdfWorkerRequest, transfer: Transferable[]): void {
     const peerRequest = structuredClone(request, { transfer })
     this.requests.push(peerRequest)
-    WorkerPort.receive?.(peerRequest)
+    WorkerPort.receive?.(peerRequest, this)
   }
 
   respond(data: unknown): void {
@@ -136,12 +142,12 @@ async function invalidWorkerSaveCannotReachPersistence(): Promise<void> {
     envelopeClient.dispose()
   }
 
-  const renderClient = new MuPdfWorkerClient('non-png-render')
+  const renderClient = new MuPdfWorkerClient('invalid-render')
   const renderWorker = workerFor(renderClient)
   try {
     const pending = assert.rejects(renderClient.render(0, 120, 0), matchesCode('message-error'))
-    renderWorker.reply(renderWorker.requestAt(0), { pageIndex: 0, width: 1, height: 1, png: pdfBytes() })
-    await deadline(pending, 'non-PNG render result')
+    renderWorker.reply(renderWorker.requestAt(0), { pageIndex: 0, width: 1, height: 1, rgba: new ArrayBuffer(3) })
+    await deadline(pending, 'truncated RGBA render result')
   } finally {
     renderClient.dispose()
   }
@@ -187,7 +193,7 @@ async function readTimeoutKeepsAllPostedEditResults(): Promise<void> {
     await rejected
     assert.equal(client.isDegraded, true)
     await assert.rejects(client.save(), matchesCode('worker-degraded'))
-    worker.reply(render, { pageIndex: 0, width: 1, height: 1, png: Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10).buffer })
+    worker.reply(render, { pageIndex: 0, width: 1, height: 1, rgba: new ArrayBuffer(4) })
     worker.reply(inserted, pendingResult(true, [annotation]))
     assert.deepEqual(eventOrder, ['degraded', inserted.requestId])
     assert.equal(latestDirty, true)
@@ -392,6 +398,59 @@ async function xssSanitizationGeometryAndHeaders(): Promise<void> {
   assert.ok(prepared)
   assert.equal(prepared.record.rect.height, 0.8)
   assert.ok(Math.abs(prepared.record.rect.width - 0.08) < 1e-6, `expected proportional width 0.08, got ${prepared.record.rect.width}`)
+
+  // WebP transcode resets temporary canvas dimensions to 0 and closes bitmap in finally (success & error).
+  const origCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+  const origDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  try {
+    let bitmapClosed = 0
+    const createdCanvases: Array<{ width: number; height: number }> = []
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async () => ({
+        width: 16,
+        height: 4,
+        close() { bitmapClosed += 1 },
+      }),
+    })
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        createElement(tag: string) {
+          assert.equal(tag, 'canvas')
+          const stub = {
+            width: 0,
+            height: 0,
+            getContext() {
+              return { drawImage() {} }
+            },
+            toBlob(cb: (blob: Blob | null) => void) {
+              cb(new Blob([tallPng], { type: 'image/png' }))
+            },
+          }
+          createdCanvases.push(stub)
+          return stub
+        },
+      },
+    })
+    const transcoded = await preparePdfImage(
+      new File([validVp8l], 'sample.webp', { type: 'image/webp' }),
+      'en',
+      { pageIndex: 0, width: 800, height: 800, rotation: 0 },
+      () => true,
+    )
+    assert.ok(transcoded)
+    assert.equal(transcoded.record.mimeType, 'image/png')
+    assert.equal(bitmapClosed, 1, 'WebP ImageBitmap must be closed in finally')
+    assert.equal(createdCanvases.length, 1)
+    assert.equal(createdCanvases[0]!.width, 0, 'WebP transcode canvas width must be reset to 0 in finally')
+    assert.equal(createdCanvases[0]!.height, 0, 'WebP transcode canvas height must be reset to 0 in finally')
+  } finally {
+    if (origCreateImageBitmap) Object.defineProperty(globalThis, 'createImageBitmap', origCreateImageBitmap)
+    else Reflect.deleteProperty(globalThis, 'createImageBitmap')
+    if (origDocument) Object.defineProperty(globalThis, 'document', origDocument)
+    else Reflect.deleteProperty(globalThis, 'document')
+  }
 }
 
 async function productionWorkerRoundTrip(): Promise<void> {
@@ -425,17 +484,26 @@ async function productionWorkerRoundTrip(): Promise<void> {
   const scope = new EventTarget()
   let acknowledgeClose: ((response: PdfWorkerResponse) => void) | undefined
   let lastTransferCount = 0
+  const replyPorts = new Map<string, WorkerPort>()
   Object.assign(scope, {
     postMessage(response: PdfWorkerResponse, options: { transfer: Transferable[] }) {
       lastTransferCount = options?.transfer?.length ?? 0
       const reply = structuredClone(response, options)
-      if (acknowledgeClose) acknowledgeClose(reply)
-      else WorkerPort.latest?.respond(reply)
+      if (acknowledgeClose) {
+        acknowledgeClose(reply)
+        return
+      }
+      const targetPort = replyPorts.get(reply.requestId) ?? WorkerPort.latest
+      replyPorts.delete(reply.requestId)
+      targetPort?.respond(reply)
     },
   })
   const originalSelf = Object.getOwnPropertyDescriptor(globalThis, 'self')
   Object.defineProperty(globalThis, 'self', { value: scope, configurable: true })
-  WorkerPort.receive = (request) => scope.dispatchEvent(new MessageEvent('message', { data: request }))
+  WorkerPort.receive = (request, port) => {
+    if (port) replyPorts.set(request.requestId, port)
+    scope.dispatchEvent(new MessageEvent('message', { data: request }))
+  }
   const client = new MuPdfWorkerClient('actual-pdf')
   let workerLoaded = false
   try {
@@ -455,10 +523,18 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(inserted.dirty, true)
     assert.equal(inserted.canUndo, true)
     assert.match(JSON.stringify(inserted.annotations), /"align":"right"/)
-    const rendered = await deadline(client.render(0, 150, 0), 'render PNG')
+    const rendered = await deadline(client.render(0, 150, 0), 'render RGBA')
     assert.equal(rendered.width, 150)
     assert.equal(rendered.height, 200)
-    assert.deepEqual([...new Uint8Array(rendered.png).slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
+    assert.ok(rendered.rgba instanceof ArrayBuffer, 'Node worker fallback must transfer raw RGBA ArrayBuffer')
+    assert.equal(rendered.png, undefined, 'default interactive render must not encode PNG')
+    assert.equal(rendered.rgba.byteLength, 150 * 200 * 4)
+
+    const renderedPng = await deadline(client.render(0, 150, 0, { format: 'png' }), 'render explicit PNG')
+    assert.equal(renderedPng.width, 150)
+    assert.equal(renderedPng.height, 200)
+    assert.ok(renderedPng.png instanceof ArrayBuffer, 'explicit format=png must return PNG ArrayBuffer for print/export/thumbs')
+    assert.deepEqual([...new Uint8Array(renderedPng.png).slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10])
 
     await assert.rejects(
       deadline(client.open(new ArrayBuffer(0)), 'reject replacing dirty PDF with empty input'),
@@ -502,6 +578,25 @@ async function productionWorkerRoundTrip(): Promise<void> {
     const unlockedPage = await deadline(client.render(0, 150, 0), 'render after authenticating')
     assert.equal(unlockedPage.width, 150)
     assert.equal(unlockedPage.height, 200)
+    const lockedEdited = await deadline(client.upsertText(annotation), 'edit unlocked encrypted PDF')
+    assert.equal(lockedEdited.annotations.length, 1)
+    assert.equal(lockedEdited.canUndo, true)
+    const lockedSaved = await deadline(client.save(), 'save unlocked encrypted PDF')
+    assert.equal(new TextDecoder().decode(lockedSaved.data.slice(0, 5)), '%PDF-')
+    const lockedUndone = await deadline(client.undo(), 'undo after saving encrypted PDF')
+    assert.equal(lockedUndone.annotations.length, 0)
+    assert.equal(lockedUndone.canRedo, true)
+    const lockedRedone = await deadline(client.redo(), 'redo after saving encrypted PDF')
+    assert.equal(lockedRedone.annotations.length, 1)
+    const lockedReopened = await deadline(client.open(lockedSaved.data), 'reopen saved encrypted PDF')
+    assert.equal(lockedReopened.needsPassword, true)
+    assert.equal(lockedReopened.encrypted, true)
+    const lockedBadRetry = await deadline(client.authenticate(crypto.randomUUID()), 'reject wrong password on saved encrypted PDF')
+    assert.deepEqual(lockedBadRetry, { authenticated: false })
+    const lockedReunlocked = await deadline(client.authenticate(fixturePassword), 'unlock saved encrypted PDF with original password')
+    assert.equal(lockedReunlocked.authenticated, true)
+    assert.equal(lockedReunlocked.document?.annotations.length, 1)
+    assert.equal(lockedReunlocked.document?.annotations[0]?.id, annotation.id)
 
     // P0-1: Malicious WAE payload with XSS color & malformed lineSpans is sanitized on open.
     const hostilePdf = withPdfHandles((own) => {
@@ -1088,10 +1183,11 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
     annotations?: PdfTextAnnotationRecord[]
     failBodyOnCall?: number
     cancelLayerOncePage?: number
-    swapClientAfterUpsert?: boolean
+    swapClientDuringBatch?: boolean
   }) => {
     const upsertCalls: PdfTextAnnotationRecord[] = []
     const bodyCalls: Array<{ pageIndex: number; text: string }> = []
+    const batchCalls: PdfBatchReplaceStep[][] = []
     let undoCalls = 0
     let cancelTriggered = false
     let annotations = [...(config.annotations ?? [])]
@@ -1111,11 +1207,35 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
         return config.layers[pageIndex] ?? makeLayer(pageIndex, [])
       },
       invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]) {
+        batchCalls.push(steps)
+        const nextAnnotations = [...annotations]
+        let seenBodySteps = 0
+        for (const step of steps) {
+          if (step.kind === 'annotation') {
+            const idx = nextAnnotations.findIndex((a) => a.id === step.annotation.id)
+            if (idx >= 0) nextAnnotations[idx] = step.annotation
+            else nextAnnotations.push(step.annotation)
+          } else if (step.kind === 'delete') {
+            const idx = nextAnnotations.findIndex((a) => a.id === step.annotationId)
+            if (idx >= 0) nextAnnotations.splice(idx, 1)
+          } else {
+            seenBodySteps += 1
+            if (config.failBodyOnCall === seenBodySteps) {
+              throw new Error('simulated worker batchReplaceText failure')
+            }
+            nextAnnotations.push(step.annotation)
+          }
+        }
+        annotations = nextAnnotations
+        if (config.swapClientDuringBatch) {
+          clientRef.current = replacementClient
+          editEpochRef.current = 100
+        }
+        return makeRes()
+      },
       async replaceBodyText(pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) {
         bodyCalls.push({ pageIndex, text: record.text })
-        if (config.failBodyOnCall === bodyCalls.length) {
-          throw new Error('simulated worker replaceBodyText failure')
-        }
         annotations.push(record)
         return makeRes()
       },
@@ -1153,19 +1273,17 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
       upsertText: async (_c, record) => {
         upsertCalls.push(record)
         annotations = annotations.map((a) => (a.id === record.id ? record : a))
-        if (config.swapClientAfterUpsert) {
-          clientRef.current = replacementClient
-          editEpochRef.current = 100
-        }
         return makeRes()
       },
       withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
     }
     return {
       adapter: createPdfBridgeAdapter(() => options),
+      batchCalls,
       upsertCalls,
       bodyCalls,
       getUndoCalls: () => undoCalls,
+      getAnnotations: () => [...annotations],
       editEpochRef,
     }
   }
@@ -1179,10 +1297,11 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   assert.equal(ambigRes.success, false)
   assert.equal(ambigRes.error, 'AMBIGUOUS_MATCH')
   assert.equal(ambigRes.matchCount, 2)
+  assert.equal(ambig.batchCalls.length, 0)
   assert.equal(ambig.upsertCalls.length, 0)
   assert.equal(ambig.bodyCalls.length, 0)
 
-  // 3. Mid-batch failure rolls back prior applied steps via client.undo().
+  // 3. Mid-batch failure aborts atomically in the worker without calling client.undo().
   const rollback = createHarness({
     annotations: [makeAnnotation('a1', 0, 'Target one')],
     layers: [
@@ -1194,18 +1313,23 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   const rbRes = await rollback.adapter.replaceText!('Target', 'Updated', true)
   assert.equal(rbRes.success, false)
   assert.equal(rbRes.changed, false)
-  assert.equal(rbRes.rolledBack, true)
-  assert.equal(rollback.getUndoCalls(), 2, 'must undo both previously applied mutations on failure')
+  assert.match(rbRes.error ?? '', /simulated worker batchReplaceText failure/)
+  assert.equal(rollback.batchCalls.length, 1, 'must dispatch a single atomic batchReplaceText call')
+  assert.equal(rollback.batchCalls[0]?.length, 3, 'batch must contain 1 annotation step + 2 body steps')
+  assert.equal(rollback.getUndoCalls(), 0, 'worker abandonOperation handles rollback; adapter must not call client.undo()')
+  assert.equal(rollback.getAnnotations()[0]?.text, 'Target one', 'failed batch must leave annotations unchanged')
 
   // 4. Mid-edit client swap must NOT mutate the replacement document's editEpochRef.
   const swap = createHarness({
     annotations: [makeAnnotation('a1', 0, 'Swap token')],
     layers: [makeLayer(0, [])],
-    swapClientAfterUpsert: true,
+    swapClientDuringBatch: true,
   })
   const swapRes = await swap.adapter.replaceText!('Swap token', 'Next', false)
   assert.equal(swapRes.success, false)
-  assert.equal(swap.editEpochRef.current, 100, 'rollback after client swap must not bump replacement document editEpochRef')
+  assert.equal(swapRes.changed, false)
+  assert.equal(swapRes.error, 'PDF changed during edit')
+  assert.equal(swap.editEpochRef.current, 100, 'client swap during batch must not bump replacement document editEpochRef')
 
   // 5. Concurrent scroll cancel (text-layer-cancelled) during Phase 1 retries cleanly.
   const retry = createHarness({
@@ -1217,6 +1341,506 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   assert.equal(retryRes.replaced, 1)
 }
 
+async function verifyPdfBatchReplaceAndSaveQueue(): Promise<void> {
+  // 1. Atomic batchReplaceText dispatch via createPdfBridgeAdapter (annotation + multi-page body + font deduplication).
+  const batchCalls: PdfBatchReplaceStep[][] = []
+  let singleStepCalls = 0
+  let undoCalls = 0
+  const appliedResults: PdfMutationResult[] = []
+  const invalidatedPages: number[] = []
+
+  const existingAnnot: PdfTextAnnotationRecord = {
+    id: 'annot-1',
+    type: 'text',
+    pageIndex: 0,
+    rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.08 },
+    text: 'Alpha note',
+    font: { fontId: 'sys:CustomSans', familyName: 'CustomSans', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  }
+
+  const pageLayers = new Map<number, PdfTextLayer>([
+    [0, {
+      pageIndex: 0,
+      lines: [],
+      images: [],
+      paragraphs: [{
+        text: 'Page 1 Alpha paragraph',
+        x: 0.1,
+        y: 0.3,
+        width: 0.5,
+        height: 0.06,
+        fontSize: 12,
+        lines: [{ text: 'Page 1 Alpha paragraph', x: 0.1, y: 0.3, width: 0.5, height: 0.06 }],
+      }],
+    }],
+    [1, {
+      pageIndex: 1,
+      lines: [],
+      images: [],
+      paragraphs: [{
+        text: 'Page 2 Alpha paragraph',
+        x: 0.1,
+        y: 0.4,
+        width: 0.5,
+        height: 0.06,
+        fontSize: 12,
+        lines: [{ text: 'Page 2 Alpha paragraph', x: 0.1, y: 0.4, width: 0.5, height: 0.06 }],
+      }],
+    }],
+  ])
+
+  let failNextBatch = false
+  const mockClient = {
+    async extractText() { return 'Alpha' },
+    async loadTextLayer(pageIndex: number) {
+      return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] }
+    },
+    invalidateTextLayer(pageIndex: number) { invalidatedPages.push(pageIndex) },
+    async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+      batchCalls.push(steps)
+      if (failNextBatch) {
+        failNextBatch = false
+        throw new Error('SIMULATED_MID_BATCH_FAILURE')
+      }
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    async replaceBodyText(): Promise<PdfMutationResult> {
+      singleStepCalls += 1
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    async upsertText(): Promise<PdfMutationResult> {
+      singleStepCalls += 1
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    async undo(): Promise<PdfMutationResult> {
+      undoCalls += 1
+      return { annotations: [], canUndo: false, canRedo: true, dirty: false }
+    },
+  }
+
+  const mutationQueueRef = { current: Promise.resolve() }
+  const clientRef = { current: mockClient as never }
+  const pages = [
+    { index: 0, width: 300, height: 400 },
+    { index: 1, width: 300, height: 400 },
+  ]
+  const customFace: SystemFontFace = {
+    ...PDF_BASE_FONT,
+    fontId: 'sys:CustomSans',
+    familyName: 'CustomSans',
+    displayName: 'CustomSans',
+    faceName: 'CustomSans',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+  }
+
+  const adapter = createPdfBridgeAdapter(() => ({
+    filePath: '/mock/atomic.pdf',
+    pages,
+    canAnnotate: true,
+    clientRef,
+    pagesRef: { current: pages },
+    currentPageRef: { current: 1 },
+    annotationsRef: { current: [existingAnnot] },
+    editEpochRef: { current: 0 },
+    queuedEditsRef: { current: 0 },
+    mutationQueueRef,
+    bodyEditedPagesRef: { current: new Set<number>() },
+    forcedRerenderRef: { current: new Set<number>() },
+    textLayersRef: { current: new Map<number, PdfTextLayer>() },
+    setTextLayerVersion: () => {},
+    setRenderDispatchTick: () => {},
+    applyMutationResult: (res) => { appliedResults.push(res) },
+    eligibleFontFaces: [customFace, PDF_BASE_FONT],
+    selectFontFace: () => customFace,
+    upsertText: async () => {
+      singleStepCalls += 1
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    withWorkerTextFonts: async (_owner, record, apply) => {
+      const bytes = record.font.fontId.startsWith('builtin:') ? undefined : new Uint8Array([1, 2, 3, 4]).buffer
+      return apply(bytes, undefined)
+    },
+  }))
+
+  assert.ok(adapter.replaceText, 'PDF bridge adapter must expose replaceText')
+  const batchResult = await adapter.replaceText('Alpha', 'Beta', true)
+  assert.equal(batchResult.success, true)
+  assert.equal(batchResult.changed, true)
+  assert.equal(batchResult.replaced, 3)
+  assert.deepEqual(batchResult.updatedPages, [1, 2])
+  assert.equal(batchCalls.length, 1, 'replaceText(all: true) must dispatch exactly one batchReplaceText request')
+  assert.equal(singleStepCalls, 0, 'replaceText(all: true) must not fall back to per-match upsertText/replaceBodyText')
+  assert.equal(batchCalls[0]!.length, 3)
+  assert.equal(batchCalls[0]![0]!.kind, 'annotation')
+  assert.equal(batchCalls[0]![1]!.kind, 'body')
+  assert.equal(batchCalls[0]![2]!.kind, 'body')
+  const attachedByteSteps = batchCalls[0]!.filter((step) => step.kind !== 'delete' && step.fontData !== undefined)
+  assert.equal(attachedByteSteps.length, 1, 'shared non-builtin font bytes should be attached once per batch')
+  assert.equal(appliedResults.length, 1)
+  assert.deepEqual(invalidatedPages.sort(), [0, 1])
+
+  // Mid-batch rejection must NOT call client.undo() (worker abandonOperation handles rollback cleanly).
+  failNextBatch = true
+  const failedBatch = await adapter.replaceText('Alpha', 'Gamma', true)
+  assert.equal(failedBatch.success, false)
+  assert.equal(failedBatch.changed, false)
+  assert.match(failedBatch.error ?? '', /SIMULATED_MID_BATCH_FAILURE/)
+  assert.equal(undoCalls, 0, 'failed batchReplaceText must rely on abandonOperation rather than client.undo()')
+
+  // 2. Real MuPDF verification: atomic multi-step batchReplaceText, savedJournalPosition checkpoint,
+  //    redo-truncation reset, and mid-batch abandonOperation leaving canRedo === false.
+  await initializeMuPdf()
+  const buildMinimalTwoPagePdf = (): Uint8Array => {
+    const doc = new mupdf.PDFDocument()
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        const page = doc.addPage([0, 0, 300, 400], 0, {}, `BT /F1 12 Tf 40 340 Td (Page ${i + 1} Alpha) Tj ET`)
+        doc.insertPage(-1, page)
+        page.destroy()
+      }
+      const buf = doc.saveToBuffer('compress=yes')
+      try {
+        return buf.asUint8Array().slice()
+      } finally {
+        buf.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+
+  const createOpenState = (bytes: Uint8Array): OpenDocumentState => {
+    const document = new mupdf.PDFDocument(bytes)
+    const state: OpenDocumentState = {
+      documentId: `batch-test-${crypto.randomUUID()}`,
+      document,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    openResult(state)
+    return state
+  }
+
+  const makeAnnot = (id: string, pageIndex: number, text: string): PdfTextAnnotationRecord => ({
+    id,
+    type: 'text',
+    pageIndex,
+    rect: { x: 0.1, y: 0.15, width: 0.5, height: 0.1 },
+    text,
+    font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  })
+
+  const twoPagePdfBytes = buildMinimalTwoPagePdf()
+  const state = createOpenState(twoPagePdfBytes)
+  const seedId = crypto.randomUUID()
+  const bodyId = crypto.randomUUID()
+  try {
+    withOperation(state, 'Seed annotation', () => {
+      upsertTextAnnotation(state, makeAnnot(seedId, 0, 'Alpha seed'))
+    })
+    assert.equal(state.document.getJournal().position, 1)
+
+    withOperation(state, 'Replace PDF text', () => {
+      batchReplaceText(state, [
+        { kind: 'annotation', annotation: makeAnnot(seedId, 0, 'Beta seed') },
+        {
+          kind: 'body',
+          pageIndex: 1,
+          redactionRect: { x: 0.1, y: 0.1, width: 0.6, height: 0.1 },
+          annotation: makeAnnot(bodyId, 1, 'Page 2 Beta'),
+        },
+      ])
+    })
+    assert.equal(state.document.getJournal().position, 2, 'multi-step batchReplaceText must create one journal entry')
+    const afterBatch = mutationResult(state)
+    assert.equal(afterBatch.annotations.length, 2)
+    assert.equal(afterBatch.dirty, true)
+
+    state.savedJournalPosition = state.document.getJournal().position
+    assert.equal(mutationResult(state).dirty, false)
+
+    state.document.undo()
+    const afterUndo = mutationResult(state)
+    assert.equal(afterUndo.annotations.length, 1)
+    assert.equal(afterUndo.annotations[0]?.type === 'text' ? afterUndo.annotations[0].text : '', 'Alpha seed')
+    assert.equal(afterUndo.dirty, true, 'undoing past savedJournalPosition must mark document dirty')
+    assert.equal(afterUndo.canRedo, true)
+
+    state.document.redo()
+    const afterRedo = mutationResult(state)
+    assert.equal(afterRedo.annotations.length, 2)
+    assert.equal(afterRedo.dirty, false, 'redoing back to savedJournalPosition must clear dirty')
+
+    state.document.undo()
+    withOperation(state, 'Divergent edit', () => {
+      upsertTextAnnotation(state, makeAnnot(seedId, 0, 'Divergent branch'))
+    })
+    assert.equal(state.savedJournalPosition, null, 'truncating redo history past saved position must reset savedJournalPosition')
+    assert.equal(mutationResult(state).dirty, true)
+  } finally {
+    for (const font of state.fonts.values()) font.destroy()
+    state.document.destroy()
+  }
+
+  // Mid-batch failure triggers abandonOperation() and leaves canRedo === false.
+  const rollbackState = createOpenState(twoPagePdfBytes)
+  try {
+    assert.throws(
+      () => {
+        withOperation(rollbackState, 'Replace PDF text', () => {
+          batchReplaceText(rollbackState, [
+            { kind: 'annotation', annotation: makeAnnot(crypto.randomUUID(), 0, 'Should be abandoned') },
+            {
+              kind: 'body',
+              pageIndex: 99,
+              redactionRect: { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+              annotation: makeAnnot(crypto.randomUUID(), 99, 'Invalid page'),
+            },
+          ])
+        })
+      },
+      /out of range/,
+    )
+    const afterFailure = mutationResult(rollbackState)
+    assert.equal(afterFailure.annotations.length, 0, 'abandoned batch must not leave partial edits')
+    assert.equal(afterFailure.canUndo, false)
+    assert.equal(afterFailure.canRedo, false, 'abandoned batch must leave zero entries on Redo stack')
+    assert.equal(afterFailure.dirty, false)
+  } finally {
+    for (const font of rollbackState.fonts.values()) font.destroy()
+    rollbackState.document.destroy()
+  }
+
+  // 3. Serialized save queuing: concurrent AI edit arriving during an in-place save waits behind mutationQueueRef.
+  const order: string[] = []
+  let releaseSaveWrite!: () => void
+  const saveWriteGate = new Promise<void>((resolve) => { releaseSaveWrite = resolve })
+  const sharedQueueRef = { current: Promise.resolve() }
+  const queuedAdapter = createPdfBridgeAdapter(() => ({
+    filePath: '/mock/queued.pdf',
+    pages,
+    canAnnotate: true,
+    clientRef,
+    pagesRef: { current: pages },
+    currentPageRef: { current: 1 },
+    annotationsRef: { current: [] },
+    editEpochRef: { current: 0 },
+    queuedEditsRef: { current: 0 },
+    mutationQueueRef: sharedQueueRef,
+    bodyEditedPagesRef: { current: new Set<number>() },
+    forcedRerenderRef: { current: new Set<number>() },
+    textLayersRef: { current: new Map<number, PdfTextLayer>() },
+    setTextLayerVersion: () => {},
+    setRenderDispatchTick: () => {},
+    applyMutationResult: () => {},
+    eligibleFontFaces: [PDF_BASE_FONT],
+    selectFontFace: () => PDF_BASE_FONT,
+    upsertText: async () => {
+      order.push('ai:insert')
+      return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+    },
+    withWorkerTextFonts: async (_owner, _record, apply) => apply(undefined, undefined),
+  }))
+
+  const savePromise = enqueuePdfSaveStep(sharedQueueRef, async () => {
+    order.push('save:start')
+    await saveWriteGate
+    order.push('save:end')
+    return { saved: true }
+  })
+  const concurrentAiPromise = queuedAdapter.insertText!('Concurrent AI note', 'end')
+
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(order, ['save:start'])
+
+  releaseSaveWrite()
+  const [saveOutcome, aiOutcome] = await Promise.all([savePromise, concurrentAiPromise])
+  assert.deepEqual(saveOutcome, { saved: true })
+  assert.equal(aiOutcome.success, true)
+  assert.deepEqual(order, ['save:start', 'save:end', 'ai:insert'])
+}
+
+async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+  MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+  const originalWorker = globalThis.Worker
+  try {
+    // 1. Happy path: live worker returns needsOptimization=true, client spawns ephemeral
+    //    worker, transfers optimizeSavedPdf, terminates ephemeral worker, and records telemetry.
+    const client = MuPdfWorkerClient.acquire('ephemeral-happy')
+    const liveWorker = WorkerPort.latest!
+    const rawData = new TextEncoder().encode('%PDF-1.7\nraw-unoptimized').buffer
+    const optData = new TextEncoder().encode('%PDF-1.7\nsubsetted-dedup').buffer
+    const savePromise = client.save()
+    const saveReq = liveWorker.requestAt(0)
+    assert.equal(saveReq.type, 'save')
+    assert.equal(saveReq.ephemeralThresholdBytes, 0)
+    liveWorker.respond({
+      requestId: saveReq.requestId,
+      documentId: saveReq.documentId,
+      ok: true,
+      result: { data: rawData, needsOptimization: true },
+      telemetry: { wasmMemoryBytes: 50 * 1024 * 1024, shrinkStoreCalls: 6 },
+    })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const ephemeralWorker = WorkerPort.latest!
+    assert.notEqual(ephemeralWorker, liveWorker, 'expected a fresh ephemeral worker to be spawned')
+    const optReq = ephemeralWorker.requestAt(0)
+    assert.equal(optReq.type, 'optimizeSavedPdf')
+    ephemeralWorker.reply(optReq, { data: optData })
+    const saved = await deadline(savePromise, 'ephemeral happy-path save')
+    assert.equal(new TextDecoder().decode(saved.data), '%PDF-1.7\nsubsetted-dedup')
+    assert.equal(saved.needsOptimization, undefined)
+    assert.equal(ephemeralWorker.terminated, true, 'ephemeral worker must terminate immediately on success')
+    assert.equal(liveWorker.terminated, false, 'live worker must stay alive after ephemeral save')
+    assert.equal(client.memoryStats.lastSaveWasmMemoryBytes, 50 * 1024 * 1024)
+    assert.equal(client.memoryStats.wasmMemoryBytes, 50 * 1024 * 1024)
+    assert.equal(client.exceedsWarmCap, false)
+    client.dispose()
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'sub-cap worker recycles into warm pool')
+    MuPdfWorkerClient.clearWarmPool()
+
+    // 2. Ephemeral worker crash -> terminates ephemeral worker and falls back to staged in-worker save.
+    const crashClient = new MuPdfWorkerClient('ephemeral-crash-fallback')
+    const crashLive = WorkerPort.latest!
+    try {
+      const crashSave = crashClient.save()
+      const firstReq = crashLive.requestAt(0)
+      assert.equal(firstReq.type, 'save')
+      crashLive.reply(firstReq, { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const doomedEphemeral = WorkerPort.latest!
+      assert.notEqual(doomedEphemeral, crashLive)
+      doomedEphemeral.dispatchEvent(new Event('error'))
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(doomedEphemeral.terminated, true, 'crashed ephemeral worker must terminate')
+      const fallbackReq = crashLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback save must run in-worker without threshold')
+      const fallbackData = new TextEncoder().encode('%PDF-1.7\nfallback-in-worker').buffer
+      crashLive.reply(fallbackReq, { data: fallbackData })
+      const res = await deadline(crashSave, 'ephemeral crash fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nfallback-in-worker')
+    } finally {
+      crashClient.dispose()
+    }
+
+    // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
+    for (const code of ['font-subset-failed', 'pdf-too-large'] as const) {
+      const errClient = new MuPdfWorkerClient(`ephemeral-err-${code}`)
+      const errLive = WorkerPort.latest!
+      try {
+        const errSave = assert.rejects(errClient.save(), matchesCode(code))
+        errLive.reply(errLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const errEphemeral = WorkerPort.latest!
+        const optReq = errEphemeral.requestAt(0)
+        errEphemeral.respond({
+          requestId: optReq.requestId,
+          documentId: optReq.documentId,
+          ok: false,
+          error: { code, message: `simulated ${code}` },
+        })
+        await deadline(errSave, `ephemeral ${code} propagation`)
+        assert.equal(errEphemeral.terminated, true, `ephemeral worker must terminate on ${code}`)
+        assert.equal(errLive.requests.length, 1, `${code} must not trigger fallback retry`)
+      } finally {
+        errClient.dispose()
+      }
+    }
+
+    // 4. Spawn failure (new Worker throws) falls back to staged in-worker save cleanly.
+    const spawnClient = new MuPdfWorkerClient('ephemeral-spawn-throw')
+    const spawnLive = WorkerPort.latest!
+    try {
+      Object.defineProperty(globalThis, 'Worker', {
+        value: class ThrowingWorker {
+          constructor() {
+            throw new Error('simulated worker spawn failure')
+          }
+        },
+        configurable: true,
+      })
+      const spawnSave = spawnClient.save()
+      spawnLive.reply(spawnLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const fallbackReq = spawnLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined)
+      const fallbackBytes = new TextEncoder().encode('%PDF-1.7\nspawn-fallback').buffer
+      spawnLive.reply(fallbackReq, { data: fallbackBytes })
+      const res = await deadline(spawnSave, 'spawn failure fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nspawn-fallback')
+    } finally {
+      Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+      spawnClient.dispose()
+    }
+
+    // 5. Disposing client mid-ephemeral-save immediately terminates ephemeral worker.
+    const disposeClient = new MuPdfWorkerClient('ephemeral-dispose-mid-save')
+    const disposeLive = WorkerPort.latest!
+    const disposeSave = assert.rejects(disposeClient.save(), matchesCode('pdf-worker-closed'))
+    disposeLive.reply(disposeLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const inFlightEphemeral = WorkerPort.latest!
+    assert.notEqual(inFlightEphemeral, disposeLive)
+    assert.equal(inFlightEphemeral.terminated, false)
+    disposeClient.dispose()
+    await deadline(disposeSave, 'dispose mid-ephemeral-save')
+    assert.equal(inFlightEphemeral.terminated, true, 'dispose() must terminate in-flight ephemeral save worker')
+
+    // 6. Post-save wasmMemoryBytes telemetry enforces exceedsWarmWorkerCap on dispose() even after save failure.
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits({ maxWasmBytes: 64 * 1024 * 1024 })
+    const capClient = MuPdfWorkerClient.acquire('post-save-cap')
+    const capLive = WorkerPort.latest!
+    const openReqPromise = capClient.open(pdfBytes())
+    capLive.respond({
+      requestId: capLive.requestAt(0).requestId,
+      documentId: capClient.documentId,
+      ok: true,
+      result: openedResult(),
+      telemetry: { wasmMemoryBytes: 44 * 1024 * 1024, shrinkStoreCalls: 1 },
+    })
+    await openReqPromise
+    assert.equal(capClient.exceedsWarmCap, false)
+    const failedSave = assert.rejects(capClient.save(), matchesCode('save-failed'))
+    const capSaveReq = capLive.requestAt(1)
+    capLive.respond({
+      requestId: capSaveReq.requestId,
+      documentId: capClient.documentId,
+      ok: false,
+      error: { code: 'save-failed', message: 'simulated post-ratchet failure' },
+      telemetry: { wasmMemoryBytes: 72 * 1024 * 1024, shrinkStoreCalls: 3 },
+    })
+    await failedSave
+    assert.equal(capClient.memoryStats.lastSaveWasmMemoryBytes, 72 * 1024 * 1024)
+    assert.equal(capClient.exceedsWarmCap, true)
+    capClient.dispose()
+    assert.equal(capLive.terminated, true, 'worker exceeding maxWasmBytes after save must terminate on dispose')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, false)
+  } finally {
+    Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.clearWarmPool()
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -1225,8 +1849,10 @@ async function main(): Promise<void> {
     await readTimeoutKeepsAllPostedEditResults()
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
+    await ephemeralSaveWorkerFallbackAndTelemetry()
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
+    await verifyPdfBatchReplaceAndSaveQueue()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()
