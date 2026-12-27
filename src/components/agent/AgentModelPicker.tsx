@@ -353,6 +353,63 @@ export function AgentModelPicker({
     }
   }
 
+  const renderModelListContent = () => {
+    if (loading) {
+      return (
+        <div className="flex h-20 items-center justify-center text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+        </div>
+      )
+    }
+
+    if (groups.length === 0) {
+      return (
+        <div className="flex h-20 items-center justify-center px-4 text-center text-xs text-muted-foreground">
+          {t('agentUi.noModelsAvailable')}
+        </div>
+      )
+    }
+
+    return visibleGroups.map((group) => (
+      <div key={group.provider.id} className="pb-1.5 last:pb-0">
+        <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <ProviderLogo
+            providerId={group.provider.id}
+            providerName={group.provider.name}
+            className="h-4 w-4 rounded-[3px]"
+            decorative
+          />
+          <span className="min-w-0 truncate">{group.provider.name}</span>
+        </div>
+        {group.models.map((item) => {
+          const selected = Boolean(normalizedModel)
+            && group.provider.id === providerId
+            && stripCustomPrefix(item.id) === normalizedModel
+          const selectionKey = `${group.provider.id}/${item.id}`
+          const optionLabel = stripCustomPrefix(item.name || item.id)
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              className="flex min-h-7 w-full items-center gap-2 rounded-[3px] px-2 py-1 text-left text-xs outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
+              onClick={() => void handleSelect(group.provider.id, item.id)}
+              disabled={Boolean(savingModel)}
+              title={item.id}
+              data-testid={`agent-model-option-${group.provider.id}-${item.id}`}
+            >
+              <span className="min-w-0 flex-1 truncate">{optionLabel}</span>
+              {savingModel === selectionKey
+                ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+                : selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
+            </button>
+          )
+        })}
+      </div>
+    ))
+  }
+
   return (
     <div ref={rootRef} className="min-w-0 flex-1">
       <button
@@ -445,52 +502,7 @@ export function AgentModelPicker({
             onScroll={handleListboxScroll}
             onKeyDown={handleListboxKeyDown}
           >
-            {loading ? (
-              <div className="flex h-20 items-center justify-center text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-              </div>
-            ) : groups.length === 0 ? (
-              <div className="flex h-20 items-center justify-center px-4 text-center text-xs text-muted-foreground">
-                {t('agentUi.noModelsAvailable')}
-              </div>
-            ) : visibleGroups.map((group) => (
-              <div key={group.provider.id} className="pb-1.5 last:pb-0">
-                <div className="flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  <ProviderLogo
-                    providerId={group.provider.id}
-                    providerName={group.provider.name}
-                    className="h-4 w-4 rounded-[3px]"
-                    decorative
-                  />
-                  <span className="min-w-0 truncate">{group.provider.name}</span>
-                </div>
-                {group.models.map((item) => {
-                  const selected = Boolean(normalizedModel)
-                    && group.provider.id === providerId
-                    && stripCustomPrefix(item.id) === normalizedModel
-                  const selectionKey = `${group.provider.id}/${item.id}`
-                  const optionLabel = stripCustomPrefix(item.name || item.id)
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className="flex min-h-7 w-full items-center gap-2 rounded-[3px] px-2 py-1 text-left text-xs outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
-                      onClick={() => void handleSelect(group.provider.id, item.id)}
-                      disabled={Boolean(savingModel)}
-                      title={item.id}
-                      data-testid={`agent-model-option-${group.provider.id}-${item.id}`}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{optionLabel}</span>
-                      {savingModel === selectionKey
-                        ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
-                        : selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
-                    </button>
-                  )
-                })}
-              </div>
-            ))}
+            {renderModelListContent()}
           </div>
           {error && <p className="border-t px-2.5 py-1.5 text-xs text-destructive" role="alert">{error}</p>}
         </div>

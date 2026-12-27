@@ -491,6 +491,66 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
 
   const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
 
+  const renderDetailContent = () => {
+    if (showCustomForm) {
+      return (
+        <CustomProviderWizard
+          title={t('providerSettings.newCompatibleProvider')}
+          labels={{
+            name: t('providerSettings.name'),
+            baseUrl: t('agentConfig.baseUrl'),
+            apiKey: t('providerSettings.customApiKey'),
+            testConnection: t('providerSettings.testConnection'),
+            testingConnection: t('providerSettings.testingConnection'),
+            modelsDetected: t('providerSettings.modelsDetected', { count: detectedModels.length }),
+            defaultModel: t('providerSettings.defaultModel'),
+            create: t('providerSettings.create'),
+            cancel: t('providerSettings.cancel'),
+          }}
+          form={customForm}
+          apiKey={customApiKey}
+          detectedModels={detectedModels}
+          testError={customTestError}
+          isTesting={isTestingCustomConnection}
+          isModelMenuOpen={isCustomModelMenuOpen}
+          isCreating={isCreatingCustom}
+          onFormChange={(next) => patchCustomForm(next)}
+          onApiKeyChange={(value) => {
+            setCustomApiKey(value)
+            resetCustomConnectionTest()
+          }}
+          onTest={() => void handleTestCustomConnection()}
+          onModelMenuOpenChange={setIsCustomModelMenuOpen}
+          onDefaultModelChange={(id) => patchCustomForm({ defaultModel: id })}
+          onCreate={() => void handleSaveCustom()}
+          onCancel={closeCustomForm}
+        />
+      )
+    }
+
+    if (selected) {
+      return (
+        <ProviderDetailPanel
+          selected={selected}
+          authStatus={authStatus}
+          selectedId={selectedId}
+          providerLink={providerLink}
+          apiKeyError={apiKeyError}
+          isSavingKey={isSavingKey}
+          isResettingBaseURL={isResettingBaseURL}
+          labels={detailLabels}
+          onSaveBaseURL={handleSaveBaseURL}
+          onResetBaseURL={handleResetBaseURL}
+          onSaveKey={handleSaveKey}
+          onDeleteKey={handleDeleteKey}
+          onOpenLink={handleOpenLink}
+        />
+      )
+    }
+
+    return null
+  }
+
   const modal = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
@@ -546,55 +606,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
           </div>
 
           <div className="min-w-0 flex-1 overflow-y-auto p-5">
-            {showCustomForm ? (
-              <CustomProviderWizard
-                title={t('providerSettings.newCompatibleProvider')}
-                labels={{
-                  name: t('providerSettings.name'),
-                  baseUrl: t('agentConfig.baseUrl'),
-                  apiKey: t('providerSettings.customApiKey'),
-                  testConnection: t('providerSettings.testConnection'),
-                  testingConnection: t('providerSettings.testingConnection'),
-                  modelsDetected: t('providerSettings.modelsDetected', { count: detectedModels.length }),
-                  defaultModel: t('providerSettings.defaultModel'),
-                  create: t('providerSettings.create'),
-                  cancel: t('providerSettings.cancel'),
-                }}
-                form={customForm}
-                apiKey={customApiKey}
-                detectedModels={detectedModels}
-                testError={customTestError}
-                isTesting={isTestingCustomConnection}
-                isModelMenuOpen={isCustomModelMenuOpen}
-                isCreating={isCreatingCustom}
-                onFormChange={(next) => patchCustomForm(next)}
-                onApiKeyChange={(value) => {
-                  setCustomApiKey(value)
-                  resetCustomConnectionTest()
-                }}
-                onTest={() => void handleTestCustomConnection()}
-                onModelMenuOpenChange={setIsCustomModelMenuOpen}
-                onDefaultModelChange={(id) => patchCustomForm({ defaultModel: id })}
-                onCreate={() => void handleSaveCustom()}
-                onCancel={closeCustomForm}
-              />
-            ) : selected ? (
-              <ProviderDetailPanel
-                selected={selected}
-                authStatus={authStatus}
-                selectedId={selectedId}
-                providerLink={providerLink}
-                apiKeyError={apiKeyError}
-                isSavingKey={isSavingKey}
-                isResettingBaseURL={isResettingBaseURL}
-                labels={detailLabels}
-                onSaveBaseURL={handleSaveBaseURL}
-                onResetBaseURL={handleResetBaseURL}
-                onSaveKey={handleSaveKey}
-                onDeleteKey={handleDeleteKey}
-                onOpenLink={handleOpenLink}
-              />
-            ) : null}
+            {renderDetailContent()}
           </div>
         </div>
       </div>

@@ -45,6 +45,20 @@ const AGENT_SEARCH_EMPTY: Record<LanguageCode, string> = {
   ar: 'لم يتم العثور على وكلاء',
 }
 
+function getRootAgentPlaceholder(
+  selectedCount: number,
+  mode: CollaborationMode,
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  if (selectedCount === 0) {
+    return t('agentUi.enableAtLeastTwo')
+  }
+  if (mode === 'directed') {
+    return t('agentUi.directorAgent')
+  }
+  return t('agentUi.rootAgent')
+}
+
 export function CollaborationConfigDialog({
   agents,
   isRunning,
@@ -380,9 +394,7 @@ export function CollaborationConfigDialog({
                 </div>
               ) : (
                 <span className="text-muted-foreground">
-                  {selectedAgents.length === 0
-                    ? t('agentUi.enableAtLeastTwo')
-                    : mode === 'directed' ? t('agentUi.directorAgent') : t('agentUi.rootAgent')}
+                  {getRootAgentPlaceholder(selectedAgents.length, mode, t)}
                 </span>
               )}
               <ChevronDown

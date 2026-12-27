@@ -18,6 +18,23 @@ interface AgentProviderPickerProps {
   onChange: (providerId: string) => void
 }
 
+function formatSelectedProviderLabel(
+  selectedProvider: ProviderDefinition | undefined,
+  loading: boolean,
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  if (selectedProvider) {
+    if (selectedProvider.isCustom) {
+      return selectedProvider.name
+    }
+    return `${selectedProvider.name} (${selectedProvider.id})`
+  }
+  if (loading) {
+    return t('agentConfig.loading')
+  }
+  return t('providerSettings.enterApiKey')
+}
+
 export function AgentProviderPicker({
   id,
   ariaLabelledBy,
@@ -39,11 +56,7 @@ export function AgentProviderPicker({
     [query, searchIndex],
   )
   const selectedProvider = providers.find((provider) => provider.id === value)
-  const selectedLabel = selectedProvider
-    ? `${selectedProvider.name}${selectedProvider.isCustom ? '' : ` (${selectedProvider.id})`}`
-    : loading
-      ? t('agentConfig.loading')
-      : t('providerSettings.enterApiKey')
+  const selectedLabel = formatSelectedProviderLabel(selectedProvider, loading, t)
 
   const {
     open,
