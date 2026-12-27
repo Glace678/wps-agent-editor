@@ -234,6 +234,7 @@ export const de = {
     loadFailed: 'Das Word-Dokument konnte nicht geladen werden: {error}',
     cannotLoad: 'Das Word-Dokument konnte nicht geladen werden.',
     legacyDocCorrupt: 'Diese .doc-Datei konnte nicht konvertiert oder gelesen werden. Installieren Sie WPS Office, LibreOffice oder Microsoft Word und prüfen Sie das Dokument.',
+    retry: 'Erneut versuchen',
     user: 'Benutzer',
   },
   agentOrchestrator: {

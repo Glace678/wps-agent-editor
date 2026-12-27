@@ -725,6 +725,57 @@ async function testPresentationSaveConflict(tmpDir) {
     assert.equal(reloadSession.baselineStat, null, 'Post-save stat failure must clear baselineStat to null')
     assert.deepEqual(new Uint8Array(fs.readFileSync(deckFile)), Uint8Array.from([1, 3, 5]))
 
+    // Case 5: Legacy .ppt/.odp with an existing sibling .pptx skips false conflict prompt and routes through Save As.
+    desktopApi.files.stat = async (p) => statRealFile(p)
+    for (const legacyExt of ['ppt', 'odp']) {
+      const legacyFile = path.join(tmpDir, `legacy-deck-${legacyExt}.${legacyExt}`)
+      const siblingPptx = path.join(tmpDir, `legacy-deck-${legacyExt}.pptx`)
+      const promotedPptx = path.join(tmpDir, `legacy-deck-${legacyExt}-saved.pptx`)
+      fs.writeFileSync(legacyFile, Uint8Array.from([1, 2, 3]))
+      fs.writeFileSync(siblingPptx, Uint8Array.from([9, 9, 9, 9, 9, 9, 9, 9]))
+
+      const legacySession = new PresentationFileSession(legacyFile)
+      legacySession.open()
+      legacySession.bytes = Uint8Array.from([55, 66, 77]).buffer
+      const legacyStat = statRealFile(legacyFile)
+      legacySession.baselineStat = { size: legacyStat.size, modifiedAt: legacyStat.modifiedAt }
+
+      let legacySave = null
+      const savedPaths = []
+      function LegacyHarness() {
+        usePresentationFileActions({
+          file: legacySession,
+          adoptEditedSlide: () => {},
+          contentChanged: () => {},
+          onSaveSuccess: (savedPath) => { savedPaths.push(savedPath) },
+          onRegisterSave: (fn) => { legacySave = fn },
+        })
+        return null
+      }
+
+      await act(async () => {
+        root.render(createElement(LegacyHarness))
+        await flushTicks(2)
+      })
+
+      const confirmsBefore = confirmCalls.length
+      nextSaveAsPath = promotedPptx
+      await act(async () => { await legacySave() })
+      assert.equal(
+        confirmCalls.length,
+        confirmsBefore,
+        `Legacy .${legacyExt} with sibling .pptx must not trigger a false external conflict prompt`,
+      )
+      assert.deepEqual(
+        new Uint8Array(fs.readFileSync(siblingPptx)),
+        Uint8Array.from([9, 9, 9, 9, 9, 9, 9, 9]),
+        `Sibling .pptx must not be overwritten when saving legacy .${legacyExt}`,
+      )
+      assert.deepEqual(new Uint8Array(fs.readFileSync(promotedPptx)), Uint8Array.from([55, 66, 77]))
+      assert.deepEqual(savedPaths, [promotedPptx])
+      legacySession.close()
+    }
+
     session.close()
     reloadSession.close()
     await act(async () => { root.unmount() })

@@ -234,6 +234,7 @@ export const es = {
     loadFailed: 'No se pudo cargar el documento de Word: {error}',
     cannotLoad: 'No se pudo cargar el documento de Word.',
     legacyDocCorrupt: 'No se pudo convertir ni leer este archivo .doc. Instala WPS Office, LibreOffice o Microsoft Word y comprueba el documento.',
+    retry: 'Reintentar',
     user: 'Usuario',
   },
   agentOrchestrator: {

@@ -234,6 +234,7 @@ export const ru = {
     loadFailed: 'Не удалось загрузить документ Word: {error}',
     cannotLoad: 'Не удалось загрузить документ Word.',
     legacyDocCorrupt: 'Этот файл .doc не удалось преобразовать или прочитать. Установите WPS Office, LibreOffice или Microsoft Word и проверьте документ.',
+    retry: 'Повторить',
     user: 'Пользователь',
   },
   agentOrchestrator: {

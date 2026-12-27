@@ -234,6 +234,7 @@ export const zhCN = {
     loadFailed: '无法加载 Word 文档：{error}',
     cannotLoad: '无法加载 Word 文档。',
     legacyDocCorrupt: '无法转换或读取此 .doc 文件。请安装 WPS Office、LibreOffice 或 Microsoft Word，并确认文档有效。',
+    retry: '重试',
     user: '用户',
   },
   agentOrchestrator: {

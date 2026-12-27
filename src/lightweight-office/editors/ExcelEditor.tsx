@@ -48,9 +48,22 @@ interface ExcelEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
+}
+
+const LEGACY_SPREADSHEET_EXTENSIONS = new Set(['xls', 'ods'])
+
+function isLegacySpreadsheetFile(filePath: string): boolean {
+  return LEGACY_SPREADSHEET_EXTENSIONS.has(getExtension(filePath))
+}
+
+function resolveSavePathForSpreadsheet(filePath: string): string {
+  const ext = getExtension(filePath)
+  return ext === 'xlsx' || ext === 'csv'
+    ? filePath
+    : filePath.replace(/\.[^./\\]+$/i, '.xlsx')
 }
 
 const DIRTY_CHECK_SETTLE_MS = 120
@@ -243,9 +256,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     // F4: CSV files save back to their own .csv path (CSV serializer below);
     // only formats this app cannot write (xls/ods/…) are promoted to .xlsx.
     const sourceExtension = getExtension(filePath)
-    savePathRef.current = sourceExtension === 'xlsx' || sourceExtension === 'csv'
-      ? filePath
-      : filePath.replace(/\.[^./\\]+$/i, '.xlsx')
+    savePathRef.current = resolveSavePathForSpreadsheet(filePath)
 
     async function load() {
       try {
@@ -366,7 +377,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         }
 
         let target = savePathRef.current
-        if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
+        const isLegacySource = isLegacySpreadsheetFile(filePath)
+        // Legacy .xls/.ods sources route through Save As on first promotion so a
+        // folder grant never silently overwrites an existing sibling .xlsx file.
+        if (
+          decision === 'save-as'
+          || !desktopApi.files.getGrantId(target)
+          || (isLegacySource && target === resolveSavePathForSpreadsheet(filePath))
+        ) {
           const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
           const selected = await desktopApi.files.selectSaveFile(defaultName)
           if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
@@ -430,7 +448,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         if (target !== filePath) {
           savePathRef.current = target
         }
-        onSaveSuccess()
+        onSaveSuccess(target)
         if (target !== filePath) setCurrentFile(target)
       })
       // Failure belongs to the individual caller and must not block the next save.
@@ -812,8 +830,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           className="inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
           data-testid="excel-load-retry"
           onClick={() => {
-            setLoadError(null)
-            setReloadToken((value) => value + 1)
+            void (async () => {
+              setLoadError(null)
+              try {
+                await desktopApi.process.probeDependencies()
+              } catch (probeError) {
+                console.warn('[ExcelEditor] Failed to refresh converter dependencies:', probeError)
+              }
+              setReloadToken((value) => value + 1)
+            })()
           }}
         >
           {t('excelEditor.retry')}

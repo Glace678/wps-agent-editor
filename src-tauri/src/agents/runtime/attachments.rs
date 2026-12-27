@@ -88,12 +88,12 @@ async fn render_attachment_at_path(
         });
     }
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
-        let (converted, target_extension) = match extension.as_str() {
+        let converted_result = match extension.as_str() {
             "doc" | "odt" => (
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_word(path) => result?,
+                    result = crate::documents::converter::prepare_word(path) => result,
                 },
                 "docx",
             ),
@@ -101,7 +101,7 @@ async fn render_attachment_at_path(
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_presentation(path) => result?,
+                    result = crate::documents::converter::prepare_presentation(path) => result,
                 },
                 "pptx",
             ),
@@ -109,29 +109,31 @@ async fn render_attachment_at_path(
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_spreadsheet(path) => result?,
+                    result = crate::documents::converter::prepare_spreadsheet(path) => result,
                 },
                 "xlsx",
             ),
             _ => unreachable!("legacy extension checked"),
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_task = Arc::clone(&cancel);
-        let task = tokio::task::spawn_blocking(move || {
-            extract_zipped_document_text_bytes_with_cancel(
-                &converted,
-                target_extension,
-                MAX_ATTACHMENT_CHARS_PER_FILE,
-                &cancel_for_task,
-            )
-        });
-        let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
-        return Ok(format_extracted_attachment(
-            &escaped_name,
-            metadata.len(),
-            &extracted,
-            maximum_chars,
-        ));
+        if let (Ok(converted), target_extension) = converted_result {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_for_task = Arc::clone(&cancel);
+            let task = tokio::task::spawn_blocking(move || {
+                extract_zipped_document_text_bytes_with_cancel(
+                    &converted,
+                    target_extension,
+                    MAX_ATTACHMENT_CHARS_PER_FILE,
+                    &cancel_for_task,
+                )
+            });
+            let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
+            return Ok(format_extracted_attachment(
+                &escaped_name,
+                metadata.len(),
+                &extracted,
+                maximum_chars,
+            ));
+        }
     }
     if is_known_binary_extension(&extension) {
         return Ok(format!(
@@ -1592,6 +1594,7 @@ pub(super) fn is_known_binary_extension(extension: &str) -> bool {
             | "mp4"
             | "o"
             | "obj"
+            | "odp"
             | "ods"
             | "odt"
             | "ogg"
@@ -3384,5 +3387,44 @@ mod tests {
 
         let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
         assert_eq!(bounded.chars().count(), 41);
+    }
+
+    #[test]
+    fn known_binary_extensions_include_odp() {
+        assert!(is_known_binary_extension("odp"));
+        assert!(is_known_binary_extension("odt"));
+        assert!(is_known_binary_extension("ods"));
+    }
+
+    #[tokio::test]
+    async fn legacy_odp_attachment_falls_back_to_metadata_only_on_conversion_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let odp_path = temp.path().join("broken-deck.odp");
+        std::fs::write(&odp_path, b"not a valid odp archive").unwrap();
+
+        let attachment = crate::agents::models::AgentAttachment {
+            path: odp_path.to_string_lossy().into_owned(),
+            grant_id: "test-grant".to_owned(),
+            name: "broken-deck.odp".to_owned(),
+            source: crate::agents::models::AttachmentSource::Picker,
+        };
+        let cancellation = CancellationToken::new();
+        let output = render_attachment_at_path(
+            &odp_path,
+            &attachment,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &cancellation,
+        )
+        .await
+        .expect("legacy conversion failure should fall back to metadata-only");
+
+        assert!(
+            output.contains("status=\"metadata-only\""),
+            "expected metadata-only fallback, got: {output}"
+        );
+        assert!(
+            output.contains("broken-deck.odp"),
+            "expected file name in fallback, got: {output}"
+        );
     }
 }

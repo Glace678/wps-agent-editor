@@ -234,6 +234,7 @@ export const ar = {
     loadFailed: 'تعذر تحميل مستند Word: {error}',
     cannotLoad: 'تعذر تحميل مستند Word.',
     legacyDocCorrupt: 'تعذر تحويل ملف .doc هذا أو قراءته. ثبّت WPS Office أو LibreOffice أو Microsoft Word وتحقق من صحة المستند.',
+    retry: 'إعادة المحاولة',
     user: 'المستخدم',
   },
   agentOrchestrator: {

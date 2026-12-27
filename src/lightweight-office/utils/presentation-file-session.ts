@@ -106,7 +106,14 @@ export class PresentationFileSession {
       if (!buffer) return null
 
       let forceSaveAs = false
-      if (options?.stat && options.confirm && options.conflictMessage && this.baselineStat) {
+      const isUnpromotedLegacy = !this.savedToTarget && this.target !== this.path
+      if (
+        options?.stat
+        && options.confirm
+        && options.conflictMessage
+        && this.baselineStat
+        && !isUnpromotedLegacy
+      ) {
         const decision = await checkSaveConflict({
           filePath: this.target,
           baseline: this.baselineStat,

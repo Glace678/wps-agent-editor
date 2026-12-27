@@ -232,6 +232,7 @@ export const en = {
     loadFailed: 'Could not load the Word document: {error}',
     cannotLoad: 'Could not load the Word document.',
     legacyDocCorrupt: 'This .doc file could not be converted or read. Install WPS Office, LibreOffice, or Microsoft Word and verify that the document is valid.',
+    retry: 'Retry',
     user: 'User',
   },
   agentOrchestrator: {

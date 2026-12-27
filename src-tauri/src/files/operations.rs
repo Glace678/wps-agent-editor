@@ -29,6 +29,7 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     "csv",
     "odt",
     "ods",
+    "odp",
     "log",
     "c",
     "h",
@@ -674,5 +675,42 @@ mod rename_tests {
         let unicode_258 = "文".repeat(86);
         assert_eq!(unicode_258.len(), 258);
         assert!(!valid_file_name(&unicode_258));
+    }
+
+    #[test]
+    fn list_directory_and_search_files_include_odp() {
+        let dir = tempfile::tempdir().unwrap();
+        let odp = dir.path().join("slides.odp");
+        std::fs::write(&odp, b"synthetic odp").unwrap();
+
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing(
+                "main",
+                dir.path(),
+                false,
+                super::super::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        let listed =
+            list_directory("main", &granted.grant_id, Path::new(&granted.path), &access).unwrap();
+        assert!(
+            listed.iter().any(|entry| entry.name == "slides.odp"),
+            "expected slides.odp in list_directory, got: {listed:?}"
+        );
+
+        let found = search_files(
+            "main",
+            &granted.grant_id,
+            Path::new(&granted.path),
+            "slides",
+            &access,
+        )
+        .unwrap();
+        assert!(
+            found.iter().any(|entry| entry.name == "slides.odp"),
+            "expected slides.odp in search_files, got: {found:?}"
+        );
     }
 }

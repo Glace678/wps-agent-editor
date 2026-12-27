@@ -234,6 +234,7 @@ export const ja = {
     loadFailed: 'Word 文書を読み込めませんでした：{error}',
     cannotLoad: 'Word 文書を読み込めませんでした。',
     legacyDocCorrupt: 'この .doc ファイルを変換または読み込めませんでした。WPS Office、LibreOffice、または Microsoft Word をインストールし、文書を確認してください。',
+    retry: '再試行',
     user: 'ユーザー',
   },
   agentOrchestrator: {

@@ -85,8 +85,24 @@ const CONVERTER_ERROR_CODES = new Set([
   'conversion-failed',
 ])
 
+type WordLoadError =
+  | 'dependency-missing'
+  | 'timeout'
+  | 'file-too-large'
+  | 'conversion-failed'
+  | 'document'
+  | null
+
 function isLegacyWordFile(filePath: string): boolean {
   return LEGACY_WORD_EXTENSIONS.has(getExtension(filePath))
+}
+
+function classifyWordLoadError(filePath: string, error: unknown): Exclude<WordLoadError, null> {
+  const appError = AppError.from(error)
+  if (isLegacyWordFile(filePath) && CONVERTER_ERROR_CODES.has(appError.code)) {
+    return appError.code as Exclude<WordLoadError, 'document' | null>
+  }
+  return 'document'
 }
 
 function formatWordConverterErrorDetail(error: unknown): string {
@@ -553,7 +569,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const documentRef = useRef<File | null>(null)
   documentRef.current = document
   const activeExportRef = useRef<ActiveWordExport | null>(null)
-  const [error, setError] = useState<'document' | 'legacy' | null>(null)
+  const [error, setError] = useState<WordLoadError>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
   const [documentMode, setDocumentMode] = useState<DocumentMode>('editing')
@@ -1058,7 +1074,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             pendingConflictReloadRef.current = null
           }
           setErrorDetail(formatWordConverterErrorDetail(err))
-          setError(isLegacy ? 'legacy' : 'document')
+          setError(classifyWordLoadError(filePath, err))
         }
       }
     }
@@ -2056,19 +2072,51 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   ])
 
   if (error) {
+    const errorDescription = error === 'dependency-missing'
+      ? t('wordEditor.legacyDocCorrupt')
+      : error === 'timeout'
+        ? t('errors.timeout')
+        : error === 'file-too-large'
+          ? t('errors.file-too-large')
+          : error === 'conversion-failed'
+            ? t('errors.conversion-failed')
+            : null
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive">
+      <div
+        className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive"
+        data-testid="word-load-error"
+        data-error-code={error}
+      >
         <p className="font-medium">{t('wordEditor.cannotLoad')}</p>
-        {error === 'legacy' && (
+        {errorDescription && (
           <p className="max-w-md text-center text-muted-foreground">
-            {t('wordEditor.legacyDocCorrupt')}
+            {errorDescription}
           </p>
         )}
-        {errorDetail && (
+        {errorDetail && errorDetail !== errorDescription && (
           <p className="max-w-md break-words text-center text-xs text-muted-foreground">
             {errorDetail}
           </p>
         )}
+        <button
+          type="button"
+          className="mt-1 inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+          data-testid="word-load-retry"
+          onClick={() => {
+            void (async () => {
+              setError(null)
+              setErrorDetail('')
+              try {
+                await desktopApi.process.probeDependencies()
+              } catch (probeError) {
+                console.warn('[WordEditor] Failed to refresh converter dependencies:', probeError)
+              }
+              setReloadToken((value) => value + 1)
+            })()
+          }}
+        >
+          {t('wordEditor.retry')}
+        </button>
       </div>
     )
   }
@@ -2276,7 +2324,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             if (pendingConflictReloadRef.current === filePath) {
               pendingConflictReloadRef.current = null
             }
-            setError(isLegacyWordFile(filePath) ? 'legacy' : 'document')
+            setError(classifyWordLoadError(filePath, event.error))
           }}
         />
         {viewMode !== 'page' && (

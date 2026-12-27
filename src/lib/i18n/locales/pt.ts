@@ -234,6 +234,7 @@ export const pt = {
     loadFailed: 'Não foi possível carregar o documento do Word: {error}',
     cannotLoad: 'Não foi possível carregar o documento do Word.',
     legacyDocCorrupt: 'Não foi possível converter nem ler este arquivo .doc. Instale WPS Office, LibreOffice ou Microsoft Word e verifique o documento.',
+    retry: 'Tentar novamente',
     user: 'Usuário',
   },
   agentOrchestrator: {
