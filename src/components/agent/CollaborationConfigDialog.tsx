@@ -1,4 +1,3 @@
-import { desktopApi } from '@/platform'
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Bot, Check, ChevronDown, Layers, Network, Play, Search, X } from 'lucide-react'
@@ -8,6 +7,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { modelDisplayName } from '@/lib/agent-model'
+import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { usePopover } from '@/hooks/use-popover'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import type { AgentConfig, CollaborationMode } from '@/types/agent'
@@ -72,7 +72,7 @@ export function CollaborationConfigDialog({
       return
     }
     let cancelled = false
-    void desktopApi.providers.list().then((list) => {
+    void loadProviderCatalog().then((list) => {
       if (!cancelled && Array.isArray(list)) setProviders(list)
     }).catch(() => {})
     return () => { cancelled = true }

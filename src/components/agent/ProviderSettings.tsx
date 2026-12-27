@@ -567,7 +567,12 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
                 isTesting={isTestingCustomConnection}
                 isModelMenuOpen={isCustomModelMenuOpen}
                 isCreating={isCreatingCustom}
-                onFormChange={(next) => patchCustomForm(next)}
+                onFormChange={(next) => {
+                  patchCustomForm(next)
+                  if (next.baseURL !== undefined || next.protocol !== undefined) {
+                    resetCustomConnectionTest()
+                  }
+                }}
                 onApiKeyChange={(value) => {
                   setCustomApiKey(value)
                   resetCustomConnectionTest()
