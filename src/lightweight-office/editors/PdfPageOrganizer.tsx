@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -14,7 +14,14 @@ import { cn } from '@/lib/utils'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { pdfViewSize } from '../pdf/pdf-coordinates'
-import { scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
+import {
+  MAX_ORGANIZER_THUMBNAILS,
+  clearOrganizerThumbnailLru,
+  evictOrganizerThumbnailLru,
+  setOrganizerThumbnailLru,
+  touchOrganizerThumbnailLru,
+  type RenderedOrganizerThumbnail,
+} from './pdf-organizer-thumbnails'
 import type { PdfExportFormat } from './use-pdf-save'
 
 interface PdfPageOrganizerProps {
@@ -39,6 +46,65 @@ interface PdfPageOrganizerProps {
 const THUMBNAIL_WIDTH = 160
 const EAGER_THUMBNAIL_CAP = 24
 
+type PendingThumbnailFlush =
+  | { kind: 'raf'; id: number }
+  | { kind: 'microtask'; cancelled: boolean }
+
+function PdfOrganizerThumbnailCanvas({
+  rendered,
+  pageNumber,
+  ariaLabel,
+}: {
+  rendered: RenderedOrganizerThumbnail
+  pageNumber: number
+  ariaLabel: string
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const width = Math.max(1, Math.round(rendered.width))
+    const height = Math.max(1, Math.round(rendered.height))
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    if (rendered.bitmap && rendered.bitmap.width > 0 && rendered.bitmap.height > 0) {
+      ctx.clearRect(0, 0, width, height)
+      ctx.drawImage(rendered.bitmap, 0, 0, width, height)
+    } else if (rendered.rgba && typeof ImageData === 'function') {
+      const expectedBytes = width * height * 4
+      if (rendered.rgba.byteLength === expectedBytes) {
+        const imageData = new ImageData(new Uint8ClampedArray(rendered.rgba), width, height)
+        ctx.putImageData(imageData, 0, 0)
+      }
+    }
+  }, [rendered])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    return () => {
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    }
+  }, [])
+
+  return (
+    <canvas
+      ref={canvasRef}
+      role="img"
+      aria-label={ariaLabel}
+      data-pdf-organizer-canvas={pageNumber}
+      data-render-id={rendered.renderId}
+      className="block h-full w-full select-none object-contain"
+      draggable={false}
+    />
+  )
+}
+
 export function PdfPageOrganizer({
   pages,
   currentPage,
@@ -58,21 +124,59 @@ export function PdfPageOrganizer({
   onExportPages,
 }: PdfPageOrganizerProps) {
   const { t } = useTranslation()
-  const [thumbnails, setThumbnails] = useState<Map<number, string>>(() => new Map())
-  const thumbnailsRef = useRef<Map<number, string>>(new Map())
+  const [, setThumbnailRevision] = useState(0)
+  const thumbnailsRef = useRef<Map<number, RenderedOrganizerThumbnail>>(new Map())
+  const organizerEpochRef = useRef(0)
+  const nextThumbnailRenderIdRef = useRef(1)
+  const flushPendingRef = useRef<PendingThumbnailFlush | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const [visibleIndices, setVisibleIndices] = useState<number[]>([])
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
 
-  const clearThumbnails = useCallback(() => {
-    for (const url of thumbnailsRef.current.values()) {
-      scheduleBlobUrlRevoke(url)
+  const cancelScheduledFlush = useCallback(() => {
+    const pending = flushPendingRef.current
+    if (!pending) return
+    flushPendingRef.current = null
+    if (pending.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pending.id)
+    } else if (pending.kind === 'microtask') {
+      pending.cancelled = true
     }
-    thumbnailsRef.current = new Map()
-    setThumbnails(new Map())
   }, [])
+
+  const scheduleThumbnailFlush = useCallback(() => {
+    if (flushPendingRef.current) return
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => {
+        flushPendingRef.current = null
+        setThumbnailRevision((value) => value + 1)
+      })
+      flushPendingRef.current = { kind: 'raf', id }
+    } else {
+      const token = { kind: 'microtask' as const, cancelled: false }
+      flushPendingRef.current = token
+      queueMicrotask(() => {
+        if (token.cancelled) return
+        flushPendingRef.current = null
+        setThumbnailRevision((value) => value + 1)
+      })
+    }
+  }, [])
+
+  const clearThumbnails = useCallback(() => {
+    organizerEpochRef.current += 1
+    clientRef.current?.cancelRenders({
+      keepPages: [],
+      minEpoch: organizerEpochRef.current,
+      scope: 'thumbnail',
+    })
+    cancelScheduledFlush()
+    if (clearOrganizerThumbnailLru(thumbnailsRef.current)) {
+      setThumbnailRevision((value) => value + 1)
+    }
+  }, [cancelScheduledFlush, clientRef])
 
   // Clear thumbnails whenever the document page structure, rotation, or version changes.
   useEffect(() => {
@@ -124,52 +228,68 @@ export function PdfPageOrganizer({
     return () => observer.disconnect()
   }, [pages])
 
-  // Sequentially rasterize visible thumbnails not yet in cache using PNG format + baked WAE annotations.
+  // Sequentially rasterize visible thumbnails not yet in cache using ImageBitmap + baked WAE annotations.
   useEffect(() => {
     const client = clientRef.current
     if (!client || pages.length === 0 || visibleIndices.length === 0) return
     let cancelled = false
+    const epoch = organizerEpochRef.current
+    const visibleSet = new Set(visibleIndices)
+
+    for (const pageIndex of visibleIndices) {
+      touchOrganizerThumbnailLru(thumbnailsRef.current, pageIndex)
+    }
+    if (evictOrganizerThumbnailLru(thumbnailsRef.current, visibleSet, MAX_ORGANIZER_THUMBNAILS)) {
+      scheduleThumbnailFlush()
+    }
+
+    client.cancelRenders({
+      keepPages: visibleIndices,
+      minEpoch: epoch,
+      scope: 'thumbnail',
+    })
 
     const renderVisible = async () => {
       for (const pageIndex of visibleIndices) {
         if (cancelled || clientRef.current !== client) return
         if (pageIndex < 0 || pageIndex >= pages.length) continue
         if (thumbnailsRef.current.has(pageIndex)) continue
-        let attempts = 0
-        while (attempts < 4) {
-          if (cancelled || clientRef.current !== client) return
-          attempts += 1
-          try {
-            const result = await client.render(pageIndex, THUMBNAIL_WIDTH, rotation, {
-              priority: 'low',
-              includeWaeAnnotations: true,
-              format: 'png',
-            })
-            if (cancelled || clientRef.current !== client) {
-              result.bitmap?.close()
-              return
-            }
-            if (!result.png) {
-              result.bitmap?.close()
-              break
-            }
-            const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-            const prev = thumbnailsRef.current.get(pageIndex)
-            if (prev) scheduleBlobUrlRevoke(prev)
-            const next = new Map(thumbnailsRef.current)
-            next.set(pageIndex, url)
-            thumbnailsRef.current = next
-            setThumbnails(next)
-            break
-          } catch (cause) {
-            if (cause instanceof MuPdfClientError && cause.code === 'render-superseded') {
-              await new Promise((resolve) => window.setTimeout(resolve, 60))
-              continue
-            }
-            if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) {
-              return
-            }
-            break
+        try {
+          const result = await client.render(pageIndex, THUMBNAIL_WIDTH, rotation, {
+            priority: 'low',
+            epoch,
+            includeWaeAnnotations: true,
+            format: 'bitmap',
+            scope: 'thumbnail',
+          })
+          if (cancelled || clientRef.current !== client) {
+            result.bitmap?.close()
+            return
+          }
+          if (!result.bitmap && !result.rgba) {
+            continue
+          }
+          const entry: RenderedOrganizerThumbnail = {
+            bitmap: result.bitmap,
+            rgba: result.rgba,
+            width: result.width,
+            height: result.height,
+            renderId: nextThumbnailRenderIdRef.current++,
+          }
+          setOrganizerThumbnailLru(
+            thumbnailsRef.current,
+            pageIndex,
+            entry,
+            visibleSet,
+            MAX_ORGANIZER_THUMBNAILS,
+          )
+          scheduleThumbnailFlush()
+        } catch (cause) {
+          if (
+            cause instanceof MuPdfClientError
+            && ['render-superseded', 'pdf-worker-closed', 'stale-document'].includes(cause.code)
+          ) {
+            return
           }
         }
       }
@@ -179,14 +299,18 @@ export function PdfPageOrganizer({
     return () => {
       cancelled = true
     }
-  }, [clientRef, pages, rotation, thumbnailVersion, visibleIndices])
+  }, [clientRef, pages, rotation, scheduleThumbnailFlush, thumbnailVersion, visibleIndices])
 
   useEffect(() => () => {
-    for (const url of thumbnailsRef.current.values()) {
-      scheduleBlobUrlRevoke(url)
-    }
-    thumbnailsRef.current.clear()
-  }, [])
+    organizerEpochRef.current += 1
+    clientRef.current?.cancelRenders({
+      keepPages: [],
+      minEpoch: organizerEpochRef.current,
+      scope: 'thumbnail',
+    })
+    cancelScheduledFlush()
+    clearOrganizerThumbnailLru(thumbnailsRef.current)
+  }, [cancelScheduledFlush, clientRef])
 
   const selectedSet = new Set(selectedPages)
   const activeTargets = selectedPages.length > 0
@@ -305,9 +429,10 @@ export function PdfPageOrganizer({
         {pages.map((page, index) => {
           const isCurrent = currentPage === index + 1
           const isSelected = selectedSet.has(index)
-          const thumbUrl = thumbnails.get(index)
+          const thumb = thumbnailsRef.current.get(index)
           const view = pdfViewSize(page, rotation)
           const aspectRatio = view.width > 0 && view.height > 0 ? view.width / view.height : 0.75
+          const intrinsicHeight = Math.max(96, Math.min(360, Math.round(144 / aspectRatio + 44)))
           return (
             <div
               key={`thumb-${index}-${pages.length}`}
@@ -318,6 +443,10 @@ export function PdfPageOrganizer({
               data-organizer-page-index={index}
               data-testid={`pdf-organizer-page-${index + 1}`}
               data-selected={isSelected ? 'true' : 'false'}
+              style={{
+                contentVisibility: 'auto',
+                containIntrinsicSize: `184px ${intrinsicHeight}px`,
+              }}
               draggable={canEdit && !busy}
               onDragStart={(event) => {
                 if (!canEdit || busy) return
@@ -362,12 +491,11 @@ export function PdfPageOrganizer({
                 className="mx-auto flex w-full max-w-[144px] items-center justify-center overflow-hidden rounded-[2px] bg-white shadow-xs"
                 style={{ aspectRatio: String(aspectRatio) }}
               >
-                {thumbUrl ? (
-                  <img
-                    src={thumbUrl}
-                    alt={t('pdfViewer.pageNumber', { number: index + 1 })}
-                    className="h-full w-full select-none object-contain"
-                    draggable={false}
+                {thumb ? (
+                  <PdfOrganizerThumbnailCanvas
+                    rendered={thumb}
+                    pageNumber={index + 1}
+                    ariaLabel={t('pdfViewer.pageNumber', { number: index + 1 })}
                   />
                 ) : (
                   <span className="text-[11px] text-muted-foreground">{index + 1}</span>

@@ -1,4 +1,4 @@
-import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
+import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
@@ -10,7 +10,10 @@ let current: OpenDocumentState | null = null
 
 const pendingQueue: PdfWorkerRequest[] = []
 let draining = false
-let latestRenderEpochByDoc: { documentId: string; epoch: number } | null = null
+const latestRenderEpochByScope: Record<PdfRenderScope, { documentId: string; epoch: number } | null> = {
+  viewport: null,
+  thumbnail: null,
+}
 let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
 
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
@@ -189,10 +192,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       renderedPixelsSinceTrim = 0
       renderCountSinceTrim = 0
     }
-    const supersededWhileRendering = !request.includeWaeAnnotations
+    const renderScope = resolvePdfRenderScope(request)
+    const latestForScope = renderScope === 'exempt' ? null : latestRenderEpochByScope[renderScope]
+    const supersededWhileRendering = latestForScope !== null
       && request.epoch !== undefined
-      && latestRenderEpochByDoc?.documentId === request.documentId
-      && request.epoch < latestRenderEpochByDoc.epoch
+      && latestForScope.documentId === request.documentId
+      && request.epoch < latestForScope.epoch
     if (supersededWhileRendering) {
       result.bitmap?.close()
       throw new PdfWorkerError('render-superseded', 'Superseded by a newer render request')
@@ -441,12 +446,25 @@ function postError(
   })
 }
 
-function recordLatestRenderEpoch(documentId: string, epoch: number | undefined): void {
+function recordLatestRenderEpoch(
+  scope: PdfRenderScope,
+  documentId: string,
+  epoch: number | undefined,
+): void {
   if (epoch === undefined) return
-  if (!latestRenderEpochByDoc || latestRenderEpochByDoc.documentId !== documentId) {
-    latestRenderEpochByDoc = { documentId, epoch }
-  } else if (epoch > latestRenderEpochByDoc.epoch) {
-    latestRenderEpochByDoc.epoch = epoch
+  const currentScopeEpoch = latestRenderEpochByScope[scope]
+  if (!currentScopeEpoch || currentScopeEpoch.documentId !== documentId) {
+    latestRenderEpochByScope[scope] = { documentId, epoch }
+  } else if (epoch > currentScopeEpoch.epoch) {
+    currentScopeEpoch.epoch = epoch
+  }
+}
+
+function clearRenderEpochs(documentId?: string): void {
+  for (const scope of ['viewport', 'thumbnail'] as const) {
+    if (documentId === undefined || latestRenderEpochByScope[scope]?.documentId === documentId) {
+      latestRenderEpochByScope[scope] = null
+    }
   }
 }
 
@@ -476,12 +494,13 @@ function cancelQueuedRenders(
   documentId: string,
   keepPages?: readonly number[],
   minEpoch?: number,
+  scope: PdfRenderScope = 'viewport',
 ): void {
   const keepSet = keepPages !== undefined ? new Set(keepPages) : null
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
     if (existing.type !== 'render' || existing.documentId !== documentId) continue
-    if (existing.includeWaeAnnotations) continue
+    if (resolvePdfRenderScope(existing) !== scope) continue
     const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
     const staleEpoch = minEpoch !== undefined
       && existing.epoch !== undefined
@@ -537,22 +556,26 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
     if (firstBarrier === 0) return pendingQueue.shift()
     const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
     // Evict any stale-epoch renders or searches before running.
-    if (latestRenderEpochByDoc || latestSearchEpochByDoc) {
+    if (latestRenderEpochByScope.viewport || latestRenderEpochByScope.thumbnail || latestSearchEpochByDoc) {
       let evicted = false
       for (let i = readWindowEnd - 1; i >= 0; i -= 1) {
         const item = pendingQueue[i]
+        if (item.type === 'render') {
+          const itemScope = resolvePdfRenderScope(item)
+          const latestForScope = itemScope === 'exempt' ? null : latestRenderEpochByScope[itemScope]
+          if (
+            latestForScope
+            && item.documentId === latestForScope.documentId
+            && item.epoch !== undefined
+            && item.epoch < latestForScope.epoch
+          ) {
+            pendingQueue.splice(i, 1)
+            postError(item, 'render-superseded', 'Superseded by a newer render request')
+            evicted = true
+            continue
+          }
+        }
         if (
-          latestRenderEpochByDoc
-          && item.type === 'render'
-          && !item.includeWaeAnnotations
-          && item.documentId === latestRenderEpochByDoc.documentId
-          && item.epoch !== undefined
-          && item.epoch < latestRenderEpochByDoc.epoch
-        ) {
-          pendingQueue.splice(i, 1)
-          postError(item, 'render-superseded', 'Superseded by a newer render request')
-          evicted = true
-        } else if (
           latestSearchEpochByDoc
           && item.type === 'searchText'
           && item.documentId === latestSearchEpochByDoc.documentId
@@ -614,8 +637,9 @@ async function runNextStep(): Promise<void> {
 self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   const request = event.data
   if (request.type === 'cancelRenders') {
-    recordLatestRenderEpoch(request.documentId, request.minEpoch)
-    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch)
+    const scope: PdfRenderScope = request.scope ?? 'viewport'
+    recordLatestRenderEpoch(scope, request.documentId, request.minEpoch)
+    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch, scope)
     return
   }
   if (request.type === 'cancelTextLayers') {
@@ -628,12 +652,13 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     return
   }
   if (request.type === 'render') {
-    if (!request.includeWaeAnnotations) {
-      recordLatestRenderEpoch(request.documentId, request.epoch)
+    const renderScope = resolvePdfRenderScope(request)
+    if (renderScope !== 'exempt') {
+      recordLatestRenderEpoch(renderScope, request.documentId, request.epoch)
       for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
         const existing = pendingQueue[i]
         if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
-        if (existing.includeWaeAnnotations) continue
+        if (resolvePdfRenderScope(existing) !== renderScope) continue
         const staleEpoch = request.epoch !== undefined
           && existing.epoch !== undefined
           && existing.epoch < request.epoch
@@ -660,12 +685,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       }
     }
   } else if (request.type === 'open') {
-    latestRenderEpochByDoc = null
+    clearRenderEpochs()
     latestSearchEpochByDoc = null
   } else if (request.type === 'close') {
-    if (latestRenderEpochByDoc?.documentId === request.documentId) {
-      latestRenderEpochByDoc = null
-    }
+    clearRenderEpochs(request.documentId)
     if (latestSearchEpochByDoc?.documentId === request.documentId) {
       latestSearchEpochByDoc = null
     }

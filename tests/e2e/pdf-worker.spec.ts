@@ -3410,8 +3410,8 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
   // 1. Open collapsible page organizer sidebar and verify thumbnails render
   await page.getByTestId('pdf-toggle-organizer').click()
   await expect(page.getByTestId('pdf-page-organizer')).toBeVisible()
-  await expect(page.getByTestId('pdf-organizer-page-1').locator('img')).toBeVisible({ timeout: 20_000 })
-  await expect(page.getByTestId('pdf-organizer-page-2').locator('img')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-organizer-page-1').locator('canvas[role="img"]')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByTestId('pdf-organizer-page-2').locator('canvas[role="img"]')).toBeVisible({ timeout: 20_000 })
 
   // 2. Save As on a clean (non-dirty) PDF must bypass !dirtyRef.current and write a valid PDF
   await page.getByTestId('pdf-save-as').click()
@@ -3455,9 +3455,9 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
   await expect(page.getByTestId('pdf-organizer-page-3')).toBeVisible({ timeout: 15_000 })
   await page.getByTestId('pdf-organizer-rotate').click()
   await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 15_000 })
-  await expect(page.getByTestId('pdf-organizer-page-1').locator('img')).toBeVisible({ timeout: 15_000 })
-  await expect(page.getByTestId('pdf-organizer-page-2').locator('img')).toBeVisible({ timeout: 15_000 })
-  await expect(page.getByTestId('pdf-organizer-page-3').locator('img')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('pdf-organizer-page-1').locator('canvas[role="img"]')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('pdf-organizer-page-2').locator('canvas[role="img"]')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByTestId('pdf-organizer-page-3').locator('canvas[role="img"]')).toBeVisible({ timeout: 15_000 })
 
   await page.getByTestId('pdf-organizer-delete').click()
   await expect(page.getByTestId('pdf-organizer-page-3')).not.toBeVisible({ timeout: 15_000 })
