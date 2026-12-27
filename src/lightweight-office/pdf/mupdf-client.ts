@@ -1,18 +1,24 @@
 import type {
   PdfAnnotationRecord,
   PdfAuxFontPayload,
+  PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfOpenResult,
+  PdfRenderFormat,
   PdfRenderResult,
   PdfRotation,
   PdfSaveResult,
+  PdfSearchTextOptions,
+  PdfSearchTextResult,
+  PdfStampPreviewResult,
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfWorkerRequest,
 } from './mupdf-protocol'
 import { isPdfMutationResult, isPdfWorkerResponse, validPdfResult } from './mupdf-protocol'
+import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
 
 interface PendingRequest {
   type: PdfWorkerRequest['type']
@@ -20,6 +26,7 @@ interface PendingRequest {
   documentId: string
   pageIndex?: number
   epoch?: number
+  includeWaeAnnotations?: boolean
   promise?: Promise<unknown>
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
@@ -36,6 +43,97 @@ export interface LateMutation {
 // 取宽裕值，只兜“worker 无响应”，不误杀大文档渲染。
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const WARM_WORKER_IDLE_TTL_MS = 60_000
+export const EXTRACT_TEXT_CHUNK_PAGES = 10
+
+function parseExtractTextChunk(
+  chunk: string,
+  searchQuery: string,
+): { body: string; matchCount: number; flagSuffix: string } {
+  let header: string
+  let body: string
+  if (searchQuery) {
+    const searchPrefix = `[PDF Search "${searchQuery}": `
+    const sep = chunk.indexOf(']\n\n', searchPrefix.length)
+    if (sep >= 0) {
+      header = chunk.slice(0, sep + 1)
+      body = chunk.slice(sep + 3)
+    } else {
+      header = chunk
+      body = ''
+    }
+    const afterPrefix = header.slice(searchPrefix.length)
+    const countMatch = /^(\d+)\s+matching page\(s\)/.exec(afterPrefix)
+    const flagMatch = /( \| [^\]]+)?\]$/.exec(afterPrefix)
+    return {
+      body,
+      matchCount: countMatch ? Number(countMatch[1]) : 0,
+      flagSuffix: flagMatch?.[1] ?? '',
+    }
+  }
+  const sep = chunk.indexOf('\n\n')
+  if (sep >= 0) {
+    header = chunk.slice(0, sep)
+    body = chunk.slice(sep + 2)
+  } else {
+    header = chunk
+    body = ''
+  }
+  const flagMatch = /( \| [^\]]+)?\]$/.exec(header)
+  return {
+    body,
+    matchCount: 0,
+    flagSuffix: flagMatch?.[1] ?? '',
+  }
+}
+
+function stitchExtractTextChunks(
+  chunks: readonly string[],
+  startPage: number,
+  endPage: number,
+  totalPages: number,
+  searchQuery: string,
+): string {
+  let totalMatches = 0
+  let flagSuffix = ''
+  const bodies: string[] = []
+  for (let i = 0; i < chunks.length; i += 1) {
+    const parsed = parseExtractTextChunk(chunks[i], searchQuery)
+    if (i === 0) flagSuffix = parsed.flagSuffix
+    totalMatches += parsed.matchCount
+    if (parsed.body.length > 0) bodies.push(parsed.body)
+  }
+  if (searchQuery) {
+    const header = `[PDF Search "${searchQuery}": ${totalMatches} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
+    return bodies.length > 0 ? `${header}\n\n${bodies.join('\n\n')}` : header
+  }
+  const rangeLabel = startPage === 1 && endPage === totalPages
+    ? `${totalPages} page${totalPages === 1 ? '' : 's'}`
+    : `pages ${startPage}-${endPage} of ${totalPages}`
+  return `[PDF Document: ${rangeLabel}${flagSuffix}]\n\n${bodies.join('\n\n')}`
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
 
 export interface WarmWorkerLimits {
   maxWasmBytes: number
@@ -46,10 +144,14 @@ export interface WarmWorkerLimits {
 
 export interface WorkerMemoryStats {
   wasmMemoryBytes: number
+  lastSaveWasmMemoryBytes: number
   cumulativeDocumentBytes: number
   cumulativePageCount: number
   recycleCount: number
   shrinkStoreCalls: number
+  cachedCustomFonts: number
+  cachedCustomFontBytes: number
+  journalSteps: number
 }
 
 const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
@@ -60,6 +162,7 @@ const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
 }
 
 let warmWorkerLimits: WarmWorkerLimits = { ...DEFAULT_WARM_WORKER_LIMITS }
+let ephemeralSaveThresholdBytes = DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES
 
 const workerStatsMap = new WeakMap<Worker, WorkerMemoryStats>()
 
@@ -68,10 +171,14 @@ function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
   if (!stats) {
     stats = {
       wasmMemoryBytes: 0,
+      lastSaveWasmMemoryBytes: 0,
       cumulativeDocumentBytes: 0,
       cumulativePageCount: 0,
       recycleCount: 0,
       shrinkStoreCalls: 0,
+      cachedCustomFonts: 0,
+      cachedCustomFontBytes: 0,
+      journalSteps: 0,
     }
     workerStatsMap.set(worker, stats)
   }
@@ -80,6 +187,7 @@ function getOrCreateWorkerStats(worker: Worker): WorkerMemoryStats {
 
 function exceedsWarmWorkerCap(stats: WorkerMemoryStats): boolean {
   return (stats.wasmMemoryBytes > 0 && stats.wasmMemoryBytes > warmWorkerLimits.maxWasmBytes)
+    || (stats.lastSaveWasmMemoryBytes > 0 && stats.lastSaveWasmMemoryBytes > warmWorkerLimits.maxWasmBytes)
     || stats.cumulativeDocumentBytes > warmWorkerLimits.maxCumulativeDocumentBytes
     || stats.cumulativePageCount > warmWorkerLimits.maxCumulativePages
     || stats.recycleCount >= warmWorkerLimits.maxRecycles
@@ -155,6 +263,8 @@ export class MuPdfWorkerClient {
   private readonly workerStats: WorkerMemoryStats
   private readonly pooled: boolean
   private opened = false
+  private documentPageCount: number | null = null
+  private documentEpoch = 0
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -180,6 +290,7 @@ export class MuPdfWorkerClient {
   private static readonly MAX_TEXT_LAYER_PAGES = 24
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
   private readonly degradedListeners = new Set<(fatal: boolean) => void>()
+  private readonly activeEphemeralSaves = new Set<() => void>()
 
   constructor(readonly documentId: string, options?: { worker?: Worker; pooled?: boolean }) {
     this.pooled = options?.pooled === true
@@ -231,8 +342,38 @@ export class MuPdfWorkerClient {
       : { ...DEFAULT_WARM_WORKER_LIMITS }
   }
 
+  static get ephemeralSaveThresholdBytes(): number {
+    return ephemeralSaveThresholdBytes
+  }
+
+  static configureEphemeralSaveThreshold(bytes: number | null): void {
+    if (bytes === null) {
+      ephemeralSaveThresholdBytes = DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES
+      return
+    }
+    ephemeralSaveThresholdBytes = Number.isFinite(bytes)
+      ? Math.max(0, bytes)
+      : Number.POSITIVE_INFINITY
+  }
+
   get memoryStats(): Readonly<WorkerMemoryStats> {
     return { ...this.workerStats }
+  }
+
+  get exceedsWarmCap(): boolean {
+    return exceedsWarmWorkerCap(this.workerStats)
+  }
+
+  private static releaseUnusedRenderResult(result: unknown): void {
+    if (!result || typeof result !== 'object') return
+    const bitmap = (result as { bitmap?: unknown }).bitmap
+    if (bitmap && typeof (bitmap as ImageBitmap).close === 'function') {
+      try {
+        ;(bitmap as ImageBitmap).close()
+      } catch {
+        // Ignore already-closed ImageBitmap instances.
+      }
+    }
   }
 
   private readonly handleMessage = (event: MessageEvent<unknown>) => {
@@ -241,32 +382,64 @@ export class MuPdfWorkerClient {
       this.handleMessageError()
       return
     }
-    if (response.documentId !== this.documentId) return
+    if (response.documentId !== this.documentId) {
+      if (response.ok) MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
+      return
+    }
     const pending = this.pending.get(response.requestId)
     const late = this.lateRequests.get(response.requestId)
-    if (!pending && !late) return
+    if (!pending && !late) {
+      if (response.ok) MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
+      return
+    }
     const type = pending?.type ?? late?.type
     if (response.ok && (!type || !validPdfResult(type, response.result))) {
+      MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
       this.handleMessageError()
       return
     }
-    if (response.ok && response.telemetry) {
-      const { wasmMemoryBytes, shrinkStoreCalls } = response.telemetry
+    if (response.telemetry) {
+      const {
+        wasmMemoryBytes,
+        shrinkStoreCalls,
+        cachedCustomFonts,
+        cachedCustomFontBytes,
+        journalSteps,
+      } = response.telemetry
       if (typeof wasmMemoryBytes === 'number' && Number.isFinite(wasmMemoryBytes) && wasmMemoryBytes > 0) {
         this.workerStats.wasmMemoryBytes = Math.max(this.workerStats.wasmMemoryBytes, wasmMemoryBytes)
+        if (type === 'save') {
+          this.workerStats.lastSaveWasmMemoryBytes = wasmMemoryBytes
+        }
       }
       if (typeof shrinkStoreCalls === 'number' && Number.isFinite(shrinkStoreCalls) && shrinkStoreCalls >= 0) {
         this.workerStats.shrinkStoreCalls = Math.max(this.workerStats.shrinkStoreCalls, shrinkStoreCalls)
       }
+      if (typeof cachedCustomFonts === 'number' && Number.isFinite(cachedCustomFonts) && cachedCustomFonts >= 0) {
+        this.workerStats.cachedCustomFonts = cachedCustomFonts
+      }
+      if (typeof cachedCustomFontBytes === 'number' && Number.isFinite(cachedCustomFontBytes) && cachedCustomFontBytes >= 0) {
+        this.workerStats.cachedCustomFontBytes = cachedCustomFontBytes
+      }
+      if (typeof journalSteps === 'number' && Number.isFinite(journalSteps) && journalSteps >= 0) {
+        this.workerStats.journalSteps = journalSteps
+      }
     }
     if (response.ok && type === 'open') {
-      const pages = (response.result as PdfOpenResult).pages
+      const open = response.result as PdfOpenResult
+      const pages = open.pages
       this.workerStats.cumulativePageCount += pages.length
+      if (!open.needsPassword) {
+        this.documentPageCount = pages.length
+      }
     } else if (response.ok && type === 'authenticate') {
       const auth = response.result as { authenticated: boolean; document?: PdfOpenResult }
       if (auth.authenticated && auth.document) {
         this.workerStats.cumulativePageCount += auth.document.pages.length
+        this.documentPageCount = auth.document.pages.length
       }
+    } else if (response.ok && isPdfMutationResult(response.result) && response.result.pages) {
+      this.documentPageCount = response.result.pages.length
     }
     if (late) {
       this.lateRequests.delete(response.requestId)
@@ -279,6 +452,8 @@ export class MuPdfWorkerClient {
         for (const listener of this.lateMutationListeners) {
           listener({ requestId: response.requestId, type: late.type, result: response.result })
         }
+      } else if (response.ok) {
+        MuPdfWorkerClient.releaseUnusedRenderResult(response.result)
       }
       if (recovered) for (const listener of this.recoveredListeners) listener()
       return
@@ -320,10 +495,6 @@ export class MuPdfWorkerClient {
   }
 
   private readonly handleMessageError = () => {
-    // structured-clone 失败（worker→client 的响应无法反序列化）走 messageerror 而非 error。
-    // wps_09 B-5: treated as fatally degraded — pending requests are rejected and later
-    // requests fail-fast so the viewer can recreate the client, instead of waiting
-    // forever for a recovery that cannot happen.
     this.uncertainEdits ||= this.hasUnsettledEdits
     this.recoverableTimeout = false
     const escalatedToFatal = this.degraded && !this.fatal
@@ -357,11 +528,6 @@ export class MuPdfWorkerClient {
     return this.fatal || this.workerFailed
   }
 
-  /**
-   * Flip to degraded and fail-fast every request still queued behind the
-   * wedged one. Timed-out mutations stay tracked so an edit that still lands
-   * can reconcile via the late-mutation channel.
-   */
   private markDegraded(
     error: MuPdfClientError = new MuPdfClientError(
       'worker-degraded',
@@ -423,6 +589,7 @@ export class MuPdfWorkerClient {
     const epoch = 'epoch' in request && typeof request.epoch === 'number'
       ? request.epoch
       : undefined
+    const includeWaeAnnotations = 'includeWaeAnnotations' in request && request.includeWaeAnnotations === true
     let pendingEntry: PendingRequest | undefined
     const promise = new Promise<TResult>((resolve, reject) => {
       pendingEntry = {
@@ -431,6 +598,7 @@ export class MuPdfWorkerClient {
         documentId: this.documentId,
         pageIndex,
         epoch,
+        includeWaeAnnotations,
         resolve: resolve as (value: unknown) => void,
         reject,
       }
@@ -441,8 +609,6 @@ export class MuPdfWorkerClient {
         this.timers.delete(requestId)
         this.recoverableTimeout = true
         this.lateRequests.set(requestId, { documentId: this.documentId, type: request.type, mutation })
-        // Track *every* posted request until the worker's serial queue drains.
-        // Late edits are reconciled; the same worker can then save its journal.
         this.markDegraded()
         const suffix = mutation
           ? ' The operation may still have been applied; the view reconciles automatically when the worker finishes it.'
@@ -466,9 +632,9 @@ export class MuPdfWorkerClient {
   }
 
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
-    // A read posted after open belongs to that new operation, even while the
-    // previous document's page promise has not settled. Worker requests are FIFO.
     this.opened = true
+    this.documentPageCount = null
+    this.documentEpoch += 1
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
@@ -485,7 +651,12 @@ export class MuPdfWorkerClient {
     pageIndex: number,
     targetWidth: number,
     rotation: PdfRotation,
-    options?: { priority?: 'high' | 'low'; epoch?: number },
+    options?: {
+      priority?: 'high' | 'low'
+      epoch?: number
+      includeWaeAnnotations?: boolean
+      format?: PdfRenderFormat
+    },
   ): Promise<PdfRenderResult> {
     return this.request({
       type: 'render',
@@ -494,15 +665,127 @@ export class MuPdfWorkerClient {
       rotation,
       priority: options?.priority,
       epoch: options?.epoch,
+      includeWaeAnnotations: options?.includeWaeAnnotations,
+      format: options?.format,
     })
   }
 
-  extractText(options?: PdfExtractTextOptions): Promise<string> {
-    return this.request({
-      type: 'extractText',
-      startPage: options?.startPage,
-      endPage: options?.endPage,
-      search: options?.search,
+  async extractText(options?: PdfExtractTextOptions): Promise<string> {
+    const signal = options?.signal
+    if (signal?.aborted) {
+      throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
+    }
+    const startEpoch = this.documentEpoch
+    const totalPages = this.documentPageCount
+    if (totalPages === null || totalPages <= 0) {
+      return awaitWithAbort(
+        this.request<string>({
+          type: 'extractText',
+          startPage: options?.startPage,
+          endPage: options?.endPage,
+          search: options?.search,
+        }),
+        signal,
+      )
+    }
+    const startPage = Math.min(
+      Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
+      totalPages,
+    )
+    const endPage = Math.min(
+      Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+      totalPages,
+    )
+    if (endPage - startPage + 1 <= EXTRACT_TEXT_CHUNK_PAGES) {
+      return awaitWithAbort(
+        this.request<string>({
+          type: 'extractText',
+          startPage: options?.startPage,
+          endPage: options?.endPage,
+          search: options?.search,
+        }),
+        signal,
+      )
+    }
+    const searchQuery = options?.search?.trim() ?? ''
+    const chunks: string[] = []
+    for (let chunkStart = startPage; chunkStart <= endPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
+      if (signal?.aborted) {
+        throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
+      }
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (this.documentEpoch !== startEpoch) {
+        throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
+      }
+      const chunkEnd = Math.min(endPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
+      const chunk = await awaitWithAbort(
+        this.request<string>({
+          type: 'extractText',
+          startPage: chunkStart,
+          endPage: chunkEnd,
+          search: options?.search,
+        }),
+        signal,
+      )
+      if (signal?.aborted) {
+        throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
+      }
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (this.documentEpoch !== startEpoch) {
+        throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
+      }
+      chunks.push(chunk)
+    }
+    return stitchExtractTextChunks(chunks, startPage, endPage, totalPages, searchQuery)
+  }
+
+  searchText(query: string, options?: PdfSearchTextOptions): Promise<PdfSearchTextResult> {
+    return this.request<PdfSearchTextResult>({
+      type: 'searchText',
+      query,
+      maxHits: options?.maxHits,
+      epoch: options?.epoch,
+    })
+  }
+
+  /**
+   * Cancel queued/in-flight searchText requests on both client and worker
+   * without degrading the worker.
+   */
+  cancelSearch(options?: { minEpoch?: number }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const minEpoch = options?.minEpoch
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'searchText') continue
+      const staleEpoch = minEpoch === undefined
+        || (pending.epoch !== undefined && pending.epoch < minEpoch)
+      if (staleEpoch) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        pending.reject(new MuPdfClientError('search-cancelled', 'Superseded by a newer search request'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelSearch',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        minEpoch,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
+  }
+
+  renderStampPreview(annotationId: string, pageIndex?: number): Promise<PdfStampPreviewResult> {
+    return this.request<PdfStampPreviewResult>({
+      type: 'renderStampPreview',
+      annotationId,
+      ...(pageIndex !== undefined ? { pageIndex } : {}),
     })
   }
 
@@ -528,7 +811,7 @@ export class MuPdfWorkerClient {
 
   /**
    * Cancel queued/in-flight render requests outside the active viewport or older
-   * than minEpoch. Clears watchdog timers immediately without degrading the worker.
+   * than minEpoch. Print/export renders (`includeWaeAnnotations: true`) are exempt.
    */
   cancelRenders(options?: { keepPages?: number[]; minEpoch?: number }): void {
     if (this.disposed || this.workerFailed || this.degraded) return
@@ -536,6 +819,7 @@ export class MuPdfWorkerClient {
     const minEpoch = options?.minEpoch
     for (const [requestId, pending] of [...this.pending.entries()]) {
       if (pending.type !== 'render' || pending.pageIndex === undefined) continue
+      if (pending.includeWaeAnnotations) continue
       const outsideViewport = keepSet !== null && !keepSet.has(pending.pageIndex)
       const staleEpoch = minEpoch !== undefined
         && pending.epoch !== undefined
@@ -559,11 +843,6 @@ export class MuPdfWorkerClient {
     }
   }
 
-  /**
-   * Cancel queued/in-flight loadTextLayer requests on both client and worker.
-   * Clears timers immediately and removes canceled entries from textLayerCache
-   * so revisiting a page retries cleanly without degrading the worker.
-   */
   cancelTextLayers(options?: { pages?: number[]; keepPages?: number[] }): void {
     if (this.disposed || this.workerFailed || this.degraded) return
     const cancelSet = options?.pages !== undefined ? new Set(options.pages) : null
@@ -600,6 +879,11 @@ export class MuPdfWorkerClient {
     this.textLayerCache.delete(pageIndex)
   }
 
+  /** 页面旋转、增删、重排或合并后，所有页码的文字层缓存均已失效。 */
+  invalidateAllTextLayers(): void {
+    this.textLayerCache.clear()
+  }
+
   replaceBodyText(
     pageIndex: number,
     redactionRect: PdfTextAnnotationRecord['rect'],
@@ -619,6 +903,25 @@ export class MuPdfWorkerClient {
       transfer,
       true,
     )
+  }
+
+  batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+    const seen = new Set<ArrayBuffer>()
+    const transfer: Transferable[] = []
+    const addBuffer = (buffer?: ArrayBuffer) => {
+      if (buffer && !seen.has(buffer)) {
+        seen.add(buffer)
+        transfer.push(buffer)
+      }
+    }
+    for (const step of steps) {
+      if (step.kind === 'delete') continue
+      addBuffer(step.fontData)
+      if (step.auxFonts) {
+        for (const aux of step.auxFonts) addBuffer(aux.data)
+      }
+    }
+    return this.request({ type: 'batchReplaceText', steps }, transfer, true)
   }
 
   upsertText(
@@ -658,21 +961,234 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'deletePageImage', pageIndex, rect }, [], true)
   }
 
-  undo(): Promise<PdfMutationResult> {
-    return this.request({ type: 'undo' }, [], true)
+  async replacePageImage(
+    pageIndex: number,
+    rect: PdfImageAnnotationRecord['rect'],
+    annotation: PdfImageAnnotationRecord,
+    imageData: ArrayBuffer,
+  ): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      { type: 'replacePageImage', pageIndex, rect, annotation, imageData },
+      [imageData],
+      true,
+    )
+    this.textLayerCache.delete(pageIndex)
+    return result
   }
 
-  redo(): Promise<PdfMutationResult> {
-    return this.request({ type: 'redo' }, [], true)
+  async rotatePages(pageIndices: number[], delta: 90 | 180 | 270): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'rotatePages', pageIndices, delta }, [], true)
+    this.textLayerCache.clear()
+    return result
   }
 
-  save(): Promise<PdfSaveResult> {
-    return this.request({ type: 'save' })
+  async insertBlankPage(
+    index: number,
+    dimensions?: { width?: number; height?: number },
+  ): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      { type: 'insertBlankPage', index, width: dimensions?.width, height: dimensions?.height },
+      [],
+      true,
+    )
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async deletePages(pageIndices: number[]): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'deletePages', pageIndices }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async reorderPages(order: number[]): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'reorderPages', order }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async mergePdf(data: ArrayBuffer, insertAt?: number): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'mergePdf', data, insertAt }, [data], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  extractPages(pageIndices: number[]): Promise<PdfSaveResult> {
+    return this.request({ type: 'extractPages', pageIndices })
+  }
+
+  async undo(): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'undo' }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  async redo(): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>({ type: 'redo' }, [], true)
+    this.textLayerCache.clear()
+    return result
+  }
+
+  private runEphemeralSaveOptimization(rawData: ArrayBuffer): Promise<PdfSaveResult> {
+    if (this.disposed) {
+      return Promise.reject(new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'))
+    }
+    const ephemeralWorker = createMuPdfWorker(`wae-pdf-save-${this.documentId}`)
+    const requestId = crypto.randomUUID()
+    return new Promise<PdfSaveResult>((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        ephemeralWorker.removeEventListener('message', onMessage)
+        ephemeralWorker.removeEventListener('error', onError)
+        ephemeralWorker.removeEventListener('messageerror', onMessageError)
+        this.activeEphemeralSaves.delete(abort)
+        try {
+          ephemeralWorker.terminate()
+        } catch {
+          // Ignore termination errors on already-closed workers.
+        }
+      }
+      const finish = (outcome: { ok: true; value: PdfSaveResult } | { ok: false; error: unknown }) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        if (outcome.ok) resolve(outcome.value)
+        else reject(outcome.error)
+      }
+      const abort = () => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'),
+        })
+      }
+      const onMessage = (event: MessageEvent<unknown>) => {
+        const response = event.data
+        if (!isPdfWorkerResponse(response)) {
+          finish({
+            ok: false,
+            error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
+          })
+          return
+        }
+        if (response.documentId !== this.documentId || response.requestId !== requestId) return
+        if (!response.ok) {
+          finish({
+            ok: false,
+            error: new MuPdfClientError(response.error.code, response.error.message),
+          })
+          return
+        }
+        if (!validPdfResult('optimizeSavedPdf', response.result)) {
+          finish({
+            ok: false,
+            error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
+          })
+          return
+        }
+        const { data } = response.result as PdfSaveResult
+        finish({ ok: true, value: { data } })
+      }
+      const onError = (event: ErrorEvent) => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError(
+            'pdf-worker-crashed',
+            event.message || 'The ephemeral PDF save worker stopped unexpectedly',
+          ),
+        })
+      }
+      const onMessageError = () => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
+        })
+      }
+
+      this.activeEphemeralSaves.add(abort)
+      ephemeralWorker.addEventListener('message', onMessage)
+      ephemeralWorker.addEventListener('error', onError)
+      ephemeralWorker.addEventListener('messageerror', onMessageError)
+      timer = setTimeout(() => {
+        finish({
+          ok: false,
+          error: new MuPdfClientError(
+            'request-timeout',
+            `The ephemeral PDF save timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s.`,
+          ),
+        })
+      }, DEFAULT_REQUEST_TIMEOUT_MS)
+
+      try {
+        ephemeralWorker.postMessage(
+          {
+            type: 'optimizeSavedPdf',
+            requestId,
+            documentId: this.documentId,
+            data: rawData,
+          } satisfies PdfWorkerRequest,
+          [rawData],
+        )
+      } catch (error) {
+        finish({ ok: false, error })
+      }
+    })
+  }
+
+  async save(): Promise<PdfSaveResult> {
+    const threshold = ephemeralSaveThresholdBytes
+    const first = await this.request<PdfSaveResult>(
+      Number.isFinite(threshold)
+        ? { type: 'save', ephemeralThresholdBytes: threshold }
+        : { type: 'save' },
+    )
+    const journalMeta = {
+      ...(typeof first.canUndo === 'boolean' ? { canUndo: first.canUndo } : {}),
+      ...(typeof first.canRedo === 'boolean' ? { canRedo: first.canRedo } : {}),
+      ...(typeof first.dirty === 'boolean' ? { dirty: first.dirty } : {}),
+      ...(typeof first.checkpointed === 'boolean' ? { checkpointed: first.checkpointed } : {}),
+    }
+    if (!first.needsOptimization) {
+      return { data: first.data, ...journalMeta }
+    }
+    try {
+      const optimized = await this.runEphemeralSaveOptimization(first.data)
+      return { data: optimized.data, ...journalMeta }
+    } catch (error) {
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (
+        error instanceof MuPdfClientError
+        && (error.code === 'font-subset-failed' || error.code === 'pdf-too-large' || error.code === 'save-failed')
+      ) {
+        throw error
+      }
+      // Fall back to staged in-worker save (which itself falls back to rawBuffer on subsetting failure).
+      const fallback = await this.request<PdfSaveResult>({ type: 'save' })
+      return {
+        data: fallback.data,
+        ...(typeof fallback.canUndo === 'boolean' ? { canUndo: fallback.canUndo } : journalMeta),
+        ...(typeof fallback.canRedo === 'boolean' ? { canRedo: fallback.canRedo } : {}),
+        ...(typeof fallback.dirty === 'boolean' ? { dirty: fallback.dirty } : {}),
+        ...(typeof fallback.checkpointed === 'boolean' ? { checkpointed: fallback.checkpointed } : {}),
+      }
+    }
+  }
+
+  markSaved(): Promise<PdfMutationResult> {
+    return this.request({ type: 'markSaved' })
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.documentPageCount = null
+    this.documentEpoch += 1
     const canRecycle = this.pooled
       && !this.workerFailed
       && !this.degraded
@@ -686,6 +1202,8 @@ export class MuPdfWorkerClient {
     this.worker.removeEventListener('messageerror', this.handleMessageError)
     const error = new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
     this.rejectAllPending(error)
+    for (const abortEphemeral of [...this.activeEphemeralSaves]) abortEphemeral()
+    this.activeEphemeralSaves.clear()
     this.textLayerCache.clear()
     this.degradedListeners.clear()
     this.recoveredListeners.clear()

@@ -74,7 +74,7 @@ export function AgentList({
           <button
             type="button"
             className={cn(
-              'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none disabled:cursor-not-allowed disabled:opacity-60',
+              'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60',
               isOpen && !disabled
                 ? 'border-primary/40 bg-accent/60 shadow-xs'
                 : 'border-border/60 bg-card/80 hover:border-border hover:bg-accent/40',
@@ -172,77 +172,77 @@ export function AgentList({
                 const readableProvider = providerLabel(agent)
 
                 return (
-                  <button
+                  <div
                     key={agent.id}
-                    type="button"
                     role="option"
                     aria-selected={isActive}
-                    disabled={disabled}
                     className={cn(
-                      'group flex w-full items-start gap-2 rounded-lg p-2 text-left transition-all outline-none',
+                      'group flex w-full items-start gap-1 rounded-lg p-1 transition-all',
                       isActive
                         ? 'bg-accent/80 text-foreground'
                         : 'text-muted-foreground hover:bg-accent/40 hover:text-foreground',
-                      !agent.enabled && 'opacity-50',
                     )}
-                    onClick={() => {
-                      if (disabled) return
-                      onSelect(agent.id)
-                      setIsOpen(false)
-                    }}
-                    title={`${agent.name} · ${readableModel} · ${readableProvider}`}
-                    data-testid={`agent-option-${agent.id}`}
                   >
-                    <span
-                      className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-border/40 shadow-2xs"
-                      style={{ backgroundColor: `${agent.color}22` }}
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      className={cn(
+                        'flex min-w-0 flex-1 items-start gap-2 rounded-md p-1 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
+                        !agent.enabled && 'opacity-50',
+                      )}
+                      onClick={() => {
+                        if (disabled) return
+                        onSelect(agent.id)
+                        setIsOpen(false)
+                      }}
+                      title={`${agent.name} · ${readableModel} · ${readableProvider}`}
+                      data-testid={`agent-option-${agent.id}`}
                     >
-                      <Bot className="h-3.5 w-3.5" style={{ color: agent.color }} />
-                    </span>
+                      <span
+                        className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-border/40 shadow-2xs"
+                        style={{ backgroundColor: `${agent.color}22` }}
+                      >
+                        <Bot className="h-3.5 w-3.5" style={{ color: agent.color }} />
+                      </span>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-xs font-semibold tracking-tight">
-                          {agent.name}
-                        </span>
-                        {isActive && (
-                          <span className="inline-flex h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
-                        )}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold tracking-tight">
+                            {agent.name}
+                          </span>
+                          {isActive && (
+                            <span className="inline-flex h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
+                          )}
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
+                          {agent.role || t('agents.customAssistant')}
+                        </div>
+                        <div className="mt-0.5 truncate text-[10px] text-muted-foreground/60">
+                          {readableModel} · {readableProvider}
+                        </div>
                       </div>
-                      <div className="mt-0.5 truncate text-[10px] text-muted-foreground">
-                        {agent.role || t('agents.customAssistant')}
-                      </div>
-                      <div className="mt-0.5 truncate text-[10px] text-muted-foreground/60">
-                        {readableModel} · {readableProvider}
-                      </div>
-                    </div>
+                    </button>
 
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100"
-                          onClick={(e) => {
-                            e.stopPropagation()
+                        <button
+                          type="button"
+                          className="mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          onClick={() => {
+                            setIsOpen(false)
                             onEdit(agent)
                           }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.stopPropagation()
-                              onEdit(agent)
-                            }
-                          }}
                           aria-label={t('agentUi.editAgent', { agent: agent.name })}
+                          data-testid={`agent-edit-${agent.id}`}
                         >
                           <Settings className="h-3 w-3" />
-                        </span>
+                        </button>
                       </TooltipTrigger>
                       <TooltipContent side="left" className="text-[11px]">
                         {t('agentUi.editAgent', { agent: agent.name })}
                       </TooltipContent>
                     </Tooltip>
-                  </button>
+                  </div>
                 )
               })}
             </div>
