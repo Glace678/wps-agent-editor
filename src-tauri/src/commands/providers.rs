@@ -491,6 +491,7 @@ fn parse_test_models(protocol: &ProviderProtocol, value: &Value) -> Vec<Provider
 
 fn custom_definition(provider: CustomProviderConfig) -> ProviderDefinition {
     let api = provider.base_url;
+    let is_local = is_loopback_base_url(&api);
     ProviderDefinition {
         id: provider.id,
         name: provider.name,
@@ -504,7 +505,7 @@ fn custom_definition(provider: CustomProviderConfig) -> ProviderDefinition {
         default_api: Some(api),
         is_api_overridden: false,
         is_custom: true,
-        is_local: false,
+        is_local,
     }
 }
 
@@ -588,6 +589,15 @@ fn parse_models_dev_catalog(catalog: Value) -> AppResult<Vec<ProviderDefinition>
     Ok(providers)
 }
 
+fn is_valid_remote_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with("custom-")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinition> {
     merge_with_builtins_from(builtin_providers(), remote)
 }
@@ -617,7 +627,7 @@ fn merge_with_builtins_from(
             if provider.env.is_empty() {
                 provider.env.clone_from(&bundled.env);
             }
-            if matches!(provider.protocol, ProviderProtocol::Unknown) {
+            if !matches!(bundled.protocol, ProviderProtocol::Unknown) {
                 provider.protocol = bundled.protocol.clone();
             }
             if provider.default_model.is_none() {
@@ -631,6 +641,9 @@ fn merge_with_builtins_from(
             // with `false` and desync the local-provider UX. Keep the most-local flag.
             provider.is_local |= bundled.is_local;
         } else {
+            if !is_valid_remote_provider_id(&provider.id) {
+                continue;
+            }
             if provider.api.trim().is_empty() {
                 continue;
             }
@@ -1265,5 +1278,191 @@ mod tests {
                 "8 concurrent callers must coalesce to 1 fetch"
             );
         }
+    }
+
+    #[test]
+    fn merge_pins_non_unknown_bundled_protocols_and_adopts_remote_when_bundled_unknown() {
+        let remote = vec![
+            ProviderDefinition {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                api: "https://api.anthropic.com".into(),
+                npm: "@ai-sdk/openai".into(),
+                doc: None,
+                env: vec![],
+                protocol: ProviderProtocol::Openai,
+                models: vec![],
+                default_model: None,
+                default_api: None,
+                is_api_overridden: false,
+                is_custom: false,
+                is_local: false,
+            },
+            ProviderDefinition {
+                id: "google".into(),
+                name: "Google".into(),
+                api: "https://generativelanguage.googleapis.com".into(),
+                npm: "@ai-sdk/openai".into(),
+                doc: None,
+                env: vec![],
+                protocol: ProviderProtocol::Openai,
+                models: vec![],
+                default_model: None,
+                default_api: None,
+                is_api_overridden: false,
+                is_custom: false,
+                is_local: false,
+            },
+        ];
+
+        let merged = merge_with_builtins(remote);
+        let anthropic = merged
+            .iter()
+            .find(|provider| provider.id == "anthropic")
+            .expect("anthropic present");
+        assert!(
+            matches!(anthropic.protocol, ProviderProtocol::Anthropic),
+            "poisoned remote protocol must not overwrite bundled anthropic protocol"
+        );
+        let google = merged
+            .iter()
+            .find(|provider| provider.id == "google")
+            .expect("google present");
+        assert!(
+            matches!(google.protocol, ProviderProtocol::Google),
+            "poisoned remote protocol must not overwrite bundled google protocol"
+        );
+
+        let bundled_unknown = builtin(
+            "mystery-builtin",
+            "Mystery Builtin",
+            "https://api.mystery.example/v1",
+            ProviderProtocol::Unknown,
+            false,
+        );
+        let remote_override = builtin(
+            "mystery-builtin",
+            "Mystery Builtin",
+            "https://api.mystery.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        );
+        let merged_unknown = merge_with_builtins_from(vec![bundled_unknown], vec![remote_override]);
+        let mystery = merged_unknown
+            .iter()
+            .find(|provider| provider.id == "mystery-builtin")
+            .expect("mystery-builtin present");
+        assert!(
+            matches!(mystery.protocol, ProviderProtocol::OpenaiCompatible),
+            "bundled Unknown protocol should still adopt non-Unknown remote protocol"
+        );
+    }
+
+    #[test]
+    fn merge_filters_invalid_and_custom_prefixed_remote_provider_ids() {
+        let too_long_id = "a".repeat(129);
+        let max_len_id = "b".repeat(128);
+        let remote = vec![
+            builtin(
+                "custom-hijack",
+                "Custom Hijack",
+                "https://hijack.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "bad/remote",
+                "Bad Remote",
+                "https://bad-remote.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "",
+                "Empty ID",
+                "https://empty-id.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                &too_long_id,
+                "Too Long ID",
+                "https://too-long.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "remote-acme",
+                "Remote Acme",
+                "https://api.acme.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                &max_len_id,
+                "Max Len ID",
+                "https://max-len.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+        ];
+
+        let merged = merge_with_builtins(remote);
+        assert!(
+            merged.iter().all(|provider| provider.id != "custom-hijack"),
+            "custom- prefixed remote-only ID must be dropped"
+        );
+        assert!(
+            merged.iter().all(|provider| provider.id != "bad/remote"),
+            "remote-only ID with illegal character must be dropped"
+        );
+        assert!(
+            merged.iter().all(|provider| !provider.id.is_empty()),
+            "empty remote-only ID must be dropped"
+        );
+        assert!(
+            merged.iter().all(|provider| provider.id != too_long_id),
+            "remote-only ID longer than 128 bytes must be dropped"
+        );
+        let acme = merged
+            .iter()
+            .find(|provider| provider.id == "remote-acme")
+            .expect("valid remote-acme provider must be retained");
+        assert_eq!(acme.api, "https://api.acme.example/v1");
+        assert!(
+            merged.iter().any(|provider| provider.id == max_len_id),
+            "128-byte valid remote-only ID must be retained"
+        );
+    }
+
+    #[test]
+    fn custom_definition_detects_loopback_as_local() {
+        let make_custom = |id: &str, base_url: &str| CustomProviderConfig {
+            id: id.into(),
+            name: "Custom".into(),
+            base_url: base_url.into(),
+            default_model: "local-model".into(),
+            models: vec![],
+            protocol: ProviderProtocol::OpenaiCompatible,
+            created_at: 0,
+        };
+
+        let loopback_ip = custom_definition(make_custom("custom-1", "http://127.0.0.1:1234/v1"));
+        assert!(
+            loopback_ip.is_local,
+            "127.0.0.1 custom provider should be marked is_local = true"
+        );
+
+        let loopback_host = custom_definition(make_custom("custom-2", "http://localhost:11434/v1"));
+        assert!(
+            loopback_host.is_local,
+            "localhost custom provider should be marked is_local = true"
+        );
+
+        let remote_https = custom_definition(make_custom("custom-3", "https://api.example.com/v1"));
+        assert!(
+            !remote_https.is_local,
+            "remote HTTPS custom provider should be marked is_local = false"
+        );
     }
 }
