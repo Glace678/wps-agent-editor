@@ -18,6 +18,7 @@ const assertRegister = pathToFileURL(
 
 export const STRUCTURAL_TESTS = [
   'test-agent-attachments.ts',
+  'test-agent-chat-history-perf.ts',
   'test-agent-chat-keystroke-isolation.ts',
   'test-agent-config-dialog-scroll.mjs',
   'test-agent-markdown-streaming.ts',
