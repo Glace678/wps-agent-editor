@@ -115,7 +115,13 @@ for (const chunk of layoutChunks) {
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
       && !source.includes('&& !isTocEntry')
-      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
+      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;')
+      && source.includes('function resolveVerticalCssStyles(')
+      && source.includes('function applyVerticalWritingModeStyles(')
+      && source.includes('function getCellVerticalDirectionInfo(')
+      && source.includes('function getParagraphVerticalDirectionInfo(')
+      && source.includes('const verticalInlineBudget = isExactSingleRow')
+      && source.includes('function applyVerticalPageLayout('),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -161,7 +167,10 @@ for (const chunk of converterChunks) {
       && source.includes('function resolveDocxFontFamilyStack(')
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
-      && source.includes('function injectTocFieldInstructionIntoContent('),
+      && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('converterContext.sectionDirectionContext = sectionDirectionContext;')
+      && source.includes('const cellDirectionContext = cellWritingMode ? {')
+      && source.includes('resolveParagraphDirection(resolvedParagraphProperties, sectionContext, converterContext?.cellDirectionContext)'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
