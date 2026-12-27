@@ -187,6 +187,7 @@ const NEEDS_TSX = new Set([
   'test-office-shortcuts-catalog.mjs',
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-listener.mjs',
+  'test-pdf-a11y.mjs',
   'test-pdf-memory-budgets.mjs',
   'test-pdf-view-state-lru.mjs',
   'test-pdf-wheel-zoom-and-toolbar-popup.mjs',
