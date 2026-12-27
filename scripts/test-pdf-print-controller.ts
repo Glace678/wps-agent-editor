@@ -9,6 +9,7 @@ import {
   DEFAULT_PRINT_DPI,
   MAX_PRINT_PAGE_PIXELS,
   MAX_PRINT_PAGE_SIDE,
+  MAX_TOTAL_PRINT_PIXELS,
   PDF_PRINT_PAGE_ATTR,
   PDF_PRINT_ROOT_ATTR,
   type PdfPrintProgress,
@@ -58,6 +59,18 @@ async function main() {
     const singlePageWidth = computePrintTargetWidth(letter, 0, { pageCount: 1 })
     assert.ok(longDocWidth < singlePageWidth, 'very long PDFs must scale down per-page raster width to stay bounded')
     assert.ok(longDocWidth >= 400, 'scaled-down width must remain legible')
+
+    // Case A: A4 (595x842) at 500 and 1000 pages must stay within MAX_TOTAL_PRINT_PIXELS (2% rounding tolerance)
+    const a4: PdfPageInfo = { index: 0, width: 595, height: 842 }
+    for (const pageCount of [500, 1000]) {
+      const a4Width = computePrintTargetWidth(a4, 0, { pageCount })
+      const a4Height = Math.round(a4Width * (a4.height / a4.width))
+      const totalPixels = a4Width * a4Height * pageCount
+      assert.ok(
+        totalPixels <= MAX_TOTAL_PRINT_PIXELS * 1.02,
+        `expected ${pageCount}-page A4 total pixels ${totalPixels} <= ${Math.round(MAX_TOTAL_PRINT_PIXELS * 1.02)}`,
+      )
+    }
   }
 
   // 2. Full print lifecycle: flush -> sequential render with rotation, PNG format & WAE annotations ->
@@ -453,6 +466,107 @@ async function main() {
     assert.match(viewerSource, /onRegisterPrint\?\.\(controller\.triggerPrint\)/, 'PdfViewer.tsx must register controller.triggerPrint')
     assert.match(viewerSource, /data-testid="pdf-print-progress"/, 'PdfViewer.tsx must render print progress overlay')
     assert.match(viewerSource, /cancelPrint\(\)/, 'PdfViewer.tsx must wire cancelPrint()')
+  }
+
+  // 8. Bounded concurrent image decoding (Case B: peak concurrent decodes <= 4 for 12-page PDF)
+  {
+    const pages: PdfPageInfo[] = Array.from({ length: 12 }, (_, index) => ({
+      index,
+      width: 595,
+      height: 842,
+    }))
+    let activeDecodes = 0
+    let maxConcurrentDecodes = 0
+    let totalDecodes = 0
+    let urlCounter = 0
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * (842 / 595)),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => `blob:decode-cap-${++urlCounter}`,
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => {
+        activeDecodes += 1
+        totalDecodes += 1
+        maxConcurrentDecodes = Math.max(maxConcurrentDecodes, activeDecodes)
+        await sleep(10)
+        activeDecodes -= 1
+      },
+      print: () => undefined,
+    })
+
+    try {
+      const ok = await controller.prepareAndPrint()
+      assert.equal(ok, true)
+      assert.equal(totalDecodes, 12)
+      assert.ok(
+        maxConcurrentDecodes <= 4,
+        `expected peak concurrent image decodes <= 4, got ${maxConcurrentDecodes}`,
+      )
+      controller.cleanupAfterPrint()
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 9. Event-driven deferred cleanup (Case C: survives >1000ms without afterprint, cleans up on window focus)
+  {
+    const pages: PdfPageInfo[] = [
+      { index: 0, width: 595, height: 842 },
+      { index: 1, width: 595, height: 842 },
+    ]
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * (842 / 595)),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => {
+        const url = `blob:deferred-cleanup-${createdUrls.length}`
+        createdUrls.push(url)
+        return url
+      },
+      revokeObjectURL: (url) => {
+        revokedUrls.push(url)
+      },
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      const ok = await controller.prepareAndPrint()
+      assert.equal(ok, true)
+      await sleep(1100)
+      assert.equal(controller.isPrinting(), true, 'print state must remain active after 1100ms without afterprint')
+      assert.ok(
+        dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`),
+        'print root container must remain mounted after 1100ms without afterprint',
+      )
+      assert.equal(revokedUrls.length, 0, 'blob URLs must not be revoked after 1100ms without afterprint')
+
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(controller.isPrinting(), false, 'window focus must trigger immediate cleanup')
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.deepEqual([...revokedUrls].sort(), [...createdUrls].sort())
+    } finally {
+      controller.dispose()
+    }
   }
 
   dom.window.close()

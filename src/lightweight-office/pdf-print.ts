@@ -12,10 +12,10 @@ export const MAX_PRINT_PAGE_SIDE = 2400
 export const MAX_PRINT_PAGE_PIXELS = 4_500_000
 /** Document-wide pixel budget (~720 MiB RGBA) so very long PDFs scale down safely. */
 export const MAX_TOTAL_PRINT_PIXELS = 180_000_000
-/** Floor for per-page pixel budget so even huge documents remain legible. */
-const MIN_PRINT_PAGE_PIXELS = 400_000
+/** Maximum number of print page images decoded concurrently to bound transient memory. */
+const PRINT_DECODE_CONCURRENCY = 4
 
-const FALLBACK_CLEANUP_MS = 1000
+const FALLBACK_CLEANUP_MS = 60_000
 
 export interface PdfPrintRenderClient {
   render: (
@@ -92,7 +92,7 @@ export function computePrintTargetWidth(
   const pageCount = Math.max(1, options?.pageCount ?? 1)
   const maxTotalPixels = options?.maxTotalPixels ?? MAX_TOTAL_PRINT_PIXELS
   const effectiveMaxPixels = Math.max(
-    MIN_PRINT_PAGE_PIXELS,
+    1,
     Math.min(maxPixels, Math.floor(maxTotalPixels / pageCount)),
   )
 
@@ -129,6 +129,18 @@ function defaultDecodeImage(img: HTMLImageElement): Promise<void> {
   })
 }
 
+async function decodeImagesBounded(
+  images: readonly HTMLImageElement[],
+  decodeImage: (img: HTMLImageElement) => Promise<void>,
+  isCancelled: () => boolean,
+): Promise<void> {
+  for (let index = 0; index < images.length; index += PRINT_DECODE_CONCURRENCY) {
+    if (isCancelled()) return
+    const batch = images.slice(index, index + PRINT_DECODE_CONCURRENCY)
+    await Promise.allSettled(batch.map((img) => decodeImage(img)))
+  }
+}
+
 /**
  * Coordinates dedicated print-DPI PDF rendering with browser printing.
  *
@@ -156,6 +168,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   let pendingRaf: number | null = null
   let restoreScrollRaf: number | null = null
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+  let removeReturnListeners: (() => void) | null = null
   const activeBlobUrls: string[] = []
 
   const clearPendingRaf = () => {
@@ -173,6 +186,13 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     if (fallbackTimer !== null) {
       clearTimeout(fallbackTimer)
       fallbackTimer = null
+    }
+  }
+
+  const clearReturnListeners = () => {
+    if (removeReturnListeners) {
+      removeReturnListeners()
+      removeReturnListeners = null
     }
   }
 
@@ -218,6 +238,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   const cleanupAfterPrint = () => {
     clearPendingRaf()
     clearFallbackTimer()
+    clearReturnListeners()
     activeJobId += 1
     removeContainer()
     revokeAllBlobUrls()
@@ -232,6 +253,19 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
   const scheduleFallbackCleanup = () => {
     clearFallbackTimer()
+    clearReturnListeners()
+    const onWindowReturn = () => {
+      if (disposed || isPrintMediaActive()) return
+      cleanupAfterPrint()
+    }
+    window.addEventListener('focus', onWindowReturn)
+    window.addEventListener('pointerdown', onWindowReturn)
+    window.addEventListener('keydown', onWindowReturn)
+    removeReturnListeners = () => {
+      window.removeEventListener('focus', onWindowReturn)
+      window.removeEventListener('pointerdown', onWindowReturn)
+      window.removeEventListener('keydown', onWindowReturn)
+    }
     fallbackTimer = setTimeout(() => {
       fallbackTimer = null
       if (disposed || isPrintMediaActive()) return
@@ -349,7 +383,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       mountedContainer = container
       options.onProgress?.(null)
 
-      await Promise.allSettled(images.map((img) => decodeImage(img)))
+      await decodeImagesBounded(images, decodeImage, isCancelled)
       if (isCancelled()) {
         cleanupAfterPrint()
         return false
