@@ -1060,3 +1060,372 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
         .unwrap();
     assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
 }
+
+#[test]
+fn startup_scan_recovers_corrupt_primary_from_valid_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    fs::create_dir_all(&root).unwrap();
+
+    let id = "conv-1";
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+
+    let valid_backup = ConversationFile {
+        version: DATA_SCHEMA_VERSION,
+        conversation: ConversationRecord {
+            summary: ConversationSummary {
+                id: id.into(),
+                title: "Recovered From Backup".into(),
+                source: ConversationSource::Native,
+                created_at: 100,
+                updated_at: 200,
+                message_count: 1,
+                imported_message_count: 0,
+                source_thread_id: None,
+                project_path: None,
+                original_provider: None,
+                original_model: None,
+                archived: false,
+                source_size: 0,
+                source_modified_at: 0,
+            },
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "important history".into(),
+                attachments: None,
+                timestamp: Some(150),
+            }],
+        },
+    };
+    atomic_write_json(&backup_path, &valid_backup).unwrap();
+    let backup_bytes = fs::read(&backup_path).unwrap();
+
+    // Corrupt primary record while omitting index.json so startup runs the full scan path.
+    fs::write(&record_path, b"{\"version\":1,\"conversation\":{").unwrap();
+
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    // Corrupt primary must be quarantined, not silently deleted.
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|entry_path| {
+            entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(
+        fs::read(&quarantined_files[0]).unwrap(),
+        b"{\"version\":1,\"conversation\":{"
+    );
+
+    // Primary file is restored from backup and both list() and get() return the session.
+    assert_eq!(fs::read(&record_path).unwrap(), backup_bytes);
+    let summaries = store.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, id);
+    assert_eq!(summaries[0].title, "Recovered From Backup");
+
+    let loaded = store.get(id).unwrap();
+    assert_eq!(loaded.summary.title, "Recovered From Backup");
+    assert_eq!(loaded.messages.len(), 1);
+    assert_eq!(loaded.messages[0].content, "important history");
+
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations.len(), 1);
+    assert_eq!(index.conversations[0].id, id);
+    assert_eq!(index.conversations[0].title, "Recovered From Backup");
+
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+}
+
+#[test]
+fn background_reconcile_recovers_corrupt_primary_from_valid_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let id = "conv-1";
+    {
+        let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some("V1 Backup Title".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "v1 message".into(),
+                    attachments: None,
+                    timestamp: Some(1_700_000_000_000),
+                }],
+            })
+            .unwrap();
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some("V2 Primary Title".into()),
+                messages: vec![
+                    ConversationMessage {
+                        role: ChatRole::User,
+                        content: "v1 message".into(),
+                        attachments: None,
+                        timestamp: Some(1_700_000_000_000),
+                    },
+                    ConversationMessage {
+                        role: ChatRole::Assistant,
+                        content: "v2 message".into(),
+                        attachments: None,
+                        timestamp: Some(1_700_000_000_100),
+                    },
+                ],
+            })
+            .unwrap();
+    }
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    let backup_bytes = fs::read(&backup_path).unwrap();
+
+    // Corrupt primary while keeping valid index.json so startup takes `can_fast_path`
+    // and runs background reconciliation.
+    fs::write(&record_path, b"{truncated-primary").unwrap();
+
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let primary_restored = fs::read(&record_path).ok().as_deref() == Some(&backup_bytes[..]);
+        let list_synced = store
+            .list()
+            .iter()
+            .any(|summary| summary.id == id && summary.title == "V1 Backup Title");
+        if primary_restored && list_synced {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background reconcile did not recover primary and sync index in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|entry_path| {
+            entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(
+        fs::read(&quarantined_files[0]).unwrap(),
+        b"{truncated-primary"
+    );
+
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations.len(), 1);
+    assert_eq!(index.conversations[0].id, id);
+    assert_eq!(index.conversations[0].title, "V1 Backup Title");
+    assert_eq!(index.conversations[0].message_count, 1);
+
+    let loaded = store.get(id).unwrap();
+    assert_eq!(loaded.summary.title, "V1 Backup Title");
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+}
+
+#[test]
+fn get_quarantines_corrupt_primary_and_syncs_index_from_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-runtime-sync";
+    let saved = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Stale Summary".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: Some(1_700_000_000_000),
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+
+    let mut updated_summary = saved.summary;
+    updated_summary.title = "Updated Backup Summary".into();
+    updated_summary.updated_at += 5_000;
+    updated_summary.message_count = 2;
+    atomic_write_json(
+        &backup_path,
+        &ConversationFile {
+            version: DATA_SCHEMA_VERSION,
+            conversation: ConversationRecord {
+                summary: updated_summary,
+                messages: vec![
+                    ConversationMessage {
+                        role: ChatRole::User,
+                        content: "v1".into(),
+                        attachments: None,
+                        timestamp: Some(1_700_000_000_000),
+                    },
+                    ConversationMessage {
+                        role: ChatRole::Assistant,
+                        content: "v2 from backup".into(),
+                        attachments: None,
+                        timestamp: Some(1_700_000_005_000),
+                    },
+                ],
+            },
+        },
+    )
+    .unwrap();
+    let backup_bytes = fs::read(&backup_path).unwrap();
+
+    // Corrupt primary at runtime.
+    fs::write(&record_path, b"{corrupt-runtime-primary").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary.title, "Updated Backup Summary");
+    assert_eq!(recovered.messages.len(), 2);
+
+    // Corrupt primary must be isolated to a `.corrupt.*` file.
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|entry_path| {
+            entry_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(
+        fs::read(&quarantined_files[0]).unwrap(),
+        b"{corrupt-runtime-primary"
+    );
+
+    // Primary file is restored from backup.
+    assert_eq!(fs::read(&record_path).unwrap(), backup_bytes);
+
+    // Both in-memory list() and on-disk index.json reflect the recovered summary.
+    let summaries = store.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, id);
+    assert_eq!(summaries[0].title, "Updated Backup Summary");
+    assert_eq!(summaries[0].message_count, 2);
+
+    let index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(index.conversations.len(), 1);
+    assert_eq!(index.conversations[0].id, id);
+    assert_eq!(index.conversations[0].title, "Updated Backup Summary");
+    assert_eq!(index.conversations[0].message_count, 2);
+}
+
+#[test]
+fn import_codex_preserves_in_memory_summaries_when_index_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let codex_home = temp.path().join("codex-home");
+    let sessions = codex_home.join("sessions/2026/08/30");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let imported_id = "01a0508c-c581-73f1-80e2-158bf3a087f9";
+    let rollout = sessions.join(format!("rollout-2026-08-30T01-00-00-{imported_id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{imported_id}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Imported hello\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let store =
+        ConversationStore::with_codex_home(root.clone(), codex_home, new_recovery_notices())
+            .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-existing".into(),
+            title: Some("Existing Conversation".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "keep me".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    // Block atomic replacement of `index.json` cross-platform by replacing it with a directory.
+    let index_path = root.join("index.json");
+    fs::remove_file(&index_path).unwrap();
+    fs::create_dir(&index_path).unwrap();
+
+    let err = store.import_codex().unwrap_err();
+    assert!(!err.message.is_empty());
+
+    // In-memory summaries must remain unchanged and not drift from disk index state.
+    let summaries = store.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, "conv-existing");
+    assert_eq!(summaries[0].title, "Existing Conversation");
+}
+
+#[test]
+fn startup_scan_propagates_unsupported_version_from_backup_without_quarantine() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    fs::create_dir_all(&root).unwrap();
+
+    let id = "conv-future-bak";
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    fs::write(&record_path, b"{truncated-primary").unwrap();
+    let future_backup = serde_json::json!({
+        "version": DATA_SCHEMA_VERSION + 1,
+        "conversation": {}
+    })
+    .to_string();
+    fs::write(&backup_path, &future_backup).unwrap();
+
+    let notices = new_recovery_notices();
+    let error = scan_conversation_records(&root, &notices).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::UNSUPPORTED_DATA_VERSION);
+    assert_eq!(fs::read(&record_path).unwrap(), b"{truncated-primary");
+    assert!(notices.lock().is_empty());
+}

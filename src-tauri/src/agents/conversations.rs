@@ -334,7 +334,7 @@ impl ConversationStore {
                 const MAX_RETRIES: usize = 2;
                 for _ in 0..=MAX_RETRIES {
                     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-                    let Ok(outcome) = scan_conversation_records_raw(&store.root) else {
+                    let Ok(mut outcome) = scan_conversation_records_raw(&store.root) else {
                         return;
                     };
                     if outcome.corrupt.is_empty()
@@ -348,8 +348,19 @@ impl ConversationStore {
                         continue;
                     }
                     record_oversized_notices(&outcome.oversized, &store.notices);
-                    quarantine_corrupt_records(&outcome.corrupt, &store.notices);
-                    if summaries_match(&store.summaries.read(), &outcome.summaries) {
+                    let Ok(recovered_any) = recover_or_quarantine_corrupt_records(
+                        &outcome.corrupt,
+                        &mut outcome.summaries,
+                        &store.notices,
+                    ) else {
+                        return;
+                    };
+                    if recovered_any {
+                        store.write_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if !recovered_any
+                        && summaries_match(&store.summaries.read(), &outcome.summaries)
+                    {
                         return;
                     }
                     if atomic_write_json(
@@ -415,34 +426,28 @@ impl ConversationStore {
             primary_error
         };
 
-        let backup = path.with_file_name(format!("{id}.json.bak"));
-        if let Ok(backup_bytes) = read_capped_file(&backup, max_bytes) {
-            match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
-                Ok(file) if file.conversation.summary.id == id => {
-                    if let Err(restore_error) =
-                        crate::files::atomic::write_atomic(&path, &backup_bytes)
-                    {
-                        log::warn!(
-                            "Could not restore conversation {id} from {}: {restore_error}",
-                            backup.display()
-                        );
-                    } else {
-                        self.write_epoch.fetch_add(1, Ordering::AcqRel);
-                    }
-                    push_recovery_notice(
-                        &self.notices,
-                        "conversation record",
-                        "restored-backup",
-                        &path,
-                        format!("Restored conversation {id} from a validated backup"),
+        if let Some(recovered) = try_recover_from_backup(id, &path, max_bytes, &self.notices)? {
+            if recovered.restored_primary {
+                self.write_epoch.fetch_add(1, Ordering::AcqRel);
+                let current = Arc::clone(&*self.summaries.read());
+                let mut candidate: Vec<Arc<ConversationSummary>> =
+                    current.iter().cloned().collect();
+                upsert_summary_into(&mut candidate, Arc::new(recovered.record.summary.clone()));
+                if let Err(index_error) = atomic_write_json(
+                    &self.index_path,
+                    &ConversationIndexRef {
+                        version: DATA_SCHEMA_VERSION,
+                        conversations: &candidate,
+                    },
+                ) {
+                    log::warn!(
+                        "Could not sync conversation index after restoring {id} from backup: {index_error}"
                     );
-                    return Ok(file.conversation);
+                } else {
+                    let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
                 }
-                Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
-                    return Err(error);
-                }
-                Ok(_) | Err(_) => {}
             }
+            return Ok(recovered.record);
         }
         drop(_gate);
 
@@ -697,6 +702,7 @@ impl ConversationStore {
             .map(|summary| (summary.id.clone(), Arc::clone(summary)))
             .collect::<HashMap<_, _>>();
         let mut any_changed = false;
+        let mut pending_summaries: Vec<ConversationSummary> = Vec::new();
 
         for source in sources {
             let metadata = match fs::metadata(&source.path) {
@@ -742,12 +748,28 @@ impl ConversationStore {
                         .iter()
                         .find(|summary| summary.id == record.summary.id)
                         .cloned();
-                    let existed = existing_summary.is_some();
+                    let pending_existing = pending_summaries
+                        .iter()
+                        .find(|summary| summary.id == record.summary.id)
+                        .cloned();
+                    let existed = existing_summary.is_some() || pending_existing.is_some();
                     if was_known && !existed {
                         result.skipped += 1;
                         continue;
                     }
-                    if !existed && current_summaries.len() >= self.max_conversations {
+                    let pending_new_count = pending_summaries
+                        .iter()
+                        .filter(|pending| {
+                            pending.id != record.summary.id
+                                && !current_summaries
+                                    .iter()
+                                    .any(|existing| existing.id == pending.id)
+                        })
+                        .count();
+                    if !existed
+                        && current_summaries.len().saturating_add(pending_new_count)
+                            >= self.max_conversations
+                    {
                         record_import_failure(
                             &mut result,
                             &source.path,
@@ -782,7 +804,9 @@ impl ConversationStore {
                     }
                     record.summary.imported_message_count = imported_message_count;
                     record.summary.message_count = record.messages.len();
-                    if let Some(existing) = existing_summary.as_ref() {
+                    if let Some(existing) =
+                        existing_summary.as_deref().or(pending_existing.as_ref())
+                    {
                         record.summary.updated_at =
                             record.summary.updated_at.max(existing.updated_at);
                     }
@@ -793,7 +817,14 @@ impl ConversationStore {
                     } else {
                         result.imported += 1;
                     }
-                    self.upsert_summary(record.summary);
+                    if let Some(slot) = pending_summaries
+                        .iter_mut()
+                        .find(|summary| summary.id == record.summary.id)
+                    {
+                        *slot = record.summary;
+                    } else {
+                        pending_summaries.push(record.summary);
+                    }
                     self.write_epoch.fetch_add(1, Ordering::AcqRel);
                     any_changed = true;
                 }
@@ -804,7 +835,23 @@ impl ConversationStore {
         }
         if any_changed {
             let _gate = self.write_gate.lock();
-            self.write_index()?;
+            let current = Arc::clone(&*self.summaries.read());
+            let mut next_summaries: Vec<Arc<ConversationSummary>> =
+                current.iter().cloned().collect();
+            for summary in pending_summaries {
+                if self.record_path(&summary.id).is_file() {
+                    upsert_summary_into(&mut next_summaries, Arc::new(summary));
+                }
+            }
+            atomic_write_json(
+                &self.index_path,
+                &ConversationIndexRef {
+                    version: DATA_SCHEMA_VERSION,
+                    conversations: &next_summaries,
+                },
+            )?;
+            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(next_summaries));
+            self.write_epoch.fetch_add(1, Ordering::AcqRel);
         }
         Ok(result)
     }
@@ -823,22 +870,12 @@ impl ConversationStore {
         self.root.join(format!("{id}.json"))
     }
 
+    #[cfg(test)]
     fn upsert_summary(&self, summary: ConversationSummary) {
         let mut summaries = self.summaries.write();
         let mut next: Vec<Arc<ConversationSummary>> = summaries.iter().cloned().collect();
         upsert_summary_into(&mut next, Arc::new(summary));
         *summaries = Arc::new(next);
-    }
-
-    fn write_index(&self) -> AppResult<()> {
-        let snapshot = Arc::clone(&*self.summaries.read());
-        atomic_write_json(
-            &self.index_path,
-            &ConversationIndexRef {
-                version: DATA_SCHEMA_VERSION,
-                conversations: &snapshot,
-            },
-        )
     }
 }
 

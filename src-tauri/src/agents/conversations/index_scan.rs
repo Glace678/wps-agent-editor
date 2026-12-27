@@ -191,41 +191,155 @@ pub(super) fn record_oversized_notices(
     }
 }
 
+pub(super) struct BackupRecoveryResult {
+    pub(super) record: ConversationRecord,
+    pub(super) restored_primary: bool,
+}
+
+/// Attempts to recover a damaged primary `{id}.json` record from `{id}.json.bak`.
+///
+/// - Propagates `UNSUPPORTED_DATA_VERSION` without quarantining or overwriting.
+/// - Returns `Ok(None)` when the backup is missing, unreadable, invalid, or has a
+///   mismatched conversation id, or when the primary file no longer exists.
+/// - Quarantines the damaged primary file before atomically writing the validated
+///   backup bytes back to `primary_path`.
+pub(super) fn try_recover_from_backup(
+    id: &str,
+    primary_path: &Path,
+    max_bytes: usize,
+    notices: &RecoveryNotices,
+) -> AppResult<Option<BackupRecoveryResult>> {
+    let backup = primary_path.with_file_name(format!("{id}.json.bak"));
+    let Ok(backup_bytes) = read_capped_file(&backup, max_bytes) else {
+        return Ok(None);
+    };
+    let file = match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
+        Ok(file) if file.conversation.summary.id == id => file,
+        Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+            return Err(error);
+        }
+        Ok(_) | Err(_) => return Ok(None),
+    };
+
+    let quarantined = match crate::state::quarantine(primary_path) {
+        Ok(quarantined) => quarantined,
+        Err(error) if error.code == crate::error::codes::NOT_FOUND => return Ok(None),
+        Err(error) => {
+            log::warn!(
+                "Could not quarantine damaged conversation {id} at {} before backup restore: {error}",
+                primary_path.display()
+            );
+            return Ok(Some(BackupRecoveryResult {
+                record: file.conversation,
+                restored_primary: false,
+            }));
+        }
+    };
+
+    match crate::files::atomic::write_atomic(primary_path, &backup_bytes) {
+        Ok(()) => {
+            push_recovery_notice(
+                notices,
+                "conversation record",
+                "restored-backup",
+                primary_path,
+                format!("Restored conversation {id} from a validated backup"),
+            );
+            Ok(Some(BackupRecoveryResult {
+                record: file.conversation,
+                restored_primary: true,
+            }))
+        }
+        Err(restore_error) => {
+            log::warn!(
+                "Could not restore conversation {id} from {}: {restore_error}",
+                backup.display()
+            );
+            push_recovery_notice(
+                notices,
+                "conversation record",
+                "quarantined",
+                &quarantined,
+                format!(
+                    "Isolated damaged conversation record but could not restore from backup: {restore_error}"
+                ),
+            );
+            Ok(Some(BackupRecoveryResult {
+                record: file.conversation,
+                restored_primary: false,
+            }))
+        }
+    }
+}
+
+fn quarantine_corrupt_record(record: &CorruptConversationRecord, notices: &RecoveryNotices) {
+    match crate::state::quarantine(&record.path) {
+        Ok(quarantined) => push_recovery_notice(
+            notices,
+            "conversation record",
+            "quarantined",
+            &quarantined,
+            format!("Isolated damaged conversation record: {}", record.reason),
+        ),
+        Err(error) if error.code == crate::error::codes::NOT_FOUND => {}
+        Err(error) => push_recovery_notice(
+            notices,
+            "conversation record",
+            "record-corrupt",
+            &record.path,
+            format!(
+                "Skipped a damaged conversation record ({}): {error}",
+                record.reason
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn quarantine_corrupt_records(
     corrupt: &[CorruptConversationRecord],
     notices: &RecoveryNotices,
 ) {
     for record in corrupt {
-        match crate::state::quarantine(&record.path) {
-            Ok(quarantined) => push_recovery_notice(
-                notices,
-                "conversation record",
-                "quarantined",
-                &quarantined,
-                format!("Isolated damaged conversation record: {}", record.reason),
-            ),
-            Err(error) if error.code == crate::error::codes::NOT_FOUND => {}
-            Err(error) => push_recovery_notice(
-                notices,
-                "conversation record",
-                "record-corrupt",
-                &record.path,
-                format!(
-                    "Skipped a damaged conversation record ({}): {error}",
-                    record.reason
-                ),
-            ),
-        }
+        quarantine_corrupt_record(record, notices);
     }
+}
+
+pub(super) fn recover_or_quarantine_corrupt_records(
+    corrupt: &[CorruptConversationRecord],
+    summaries: &mut Vec<Arc<ConversationSummary>>,
+    notices: &RecoveryNotices,
+) -> AppResult<bool> {
+    let mut recovered_any = false;
+    for record in corrupt {
+        let id = record
+            .path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|id| validate_conversation_id(id).is_ok());
+        if let Some(id) = id {
+            if let Some(recovered) =
+                try_recover_from_backup(id, &record.path, MAX_CONVERSATION_RECORD_BYTES, notices)?
+            {
+                if recovered.restored_primary {
+                    upsert_summary_into(summaries, Arc::new(recovered.record.summary));
+                    recovered_any = true;
+                    continue;
+                }
+            }
+        }
+        quarantine_corrupt_record(record, notices);
+    }
+    Ok(recovered_any)
 }
 
 pub(super) fn scan_conversation_records(
     root: &Path,
     notices: &RecoveryNotices,
 ) -> AppResult<Vec<Arc<ConversationSummary>>> {
-    let outcome = scan_conversation_records_raw(root)?;
+    let mut outcome = scan_conversation_records_raw(root)?;
     record_oversized_notices(&outcome.oversized, notices);
-    quarantine_corrupt_records(&outcome.corrupt, notices);
+    recover_or_quarantine_corrupt_records(&outcome.corrupt, &mut outcome.summaries, notices)?;
     Ok(outcome.summaries)
 }
 
@@ -241,11 +355,20 @@ pub(super) fn summaries_match(
         .map(|summary| {
             (
                 summary.id.as_str(),
-                (summary.updated_at, summary.message_count),
+                (
+                    summary.updated_at,
+                    summary.message_count,
+                    summary.title.as_str(),
+                ),
             )
         })
         .collect::<HashMap<_, _>>();
     right.iter().all(|summary| {
-        left.get(summary.id.as_str()) == Some(&(summary.updated_at, summary.message_count))
+        left.get(summary.id.as_str())
+            == Some(&(
+                summary.updated_at,
+                summary.message_count,
+                summary.title.as_str(),
+            ))
     })
 }
