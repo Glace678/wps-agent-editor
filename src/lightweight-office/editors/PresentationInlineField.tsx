@@ -135,30 +135,48 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
   const prevFileRef = useRef(file)
   const prevSlideRef = useRef(currentSlide)
   const prevPresentingRef = useRef(isPresenting)
+  const prevLoadingRef = useRef(loading)
+  const prevViewerRef = useRef(viewer)
 
   useEffect(() => {
     const fileChanged = prevFileRef.current !== file
     const slideChanged = prevSlideRef.current !== currentSlide
     const startedPresenting = !prevPresentingRef.current && isPresenting
+    const reloadStarted = (!prevLoadingRef.current && loading)
+      || (prevViewerRef.current !== null && viewer !== prevViewerRef.current)
 
     prevFileRef.current = file
     prevSlideRef.current = currentSlide
     prevPresentingRef.current = isPresenting
+    prevLoadingRef.current = loading
+    prevViewerRef.current = viewer
 
     if (fileChanged) {
       setSaving(false)
       close()
       return
     }
+    if (reloadStarted && inFlightCommitRef.current?.file !== file) {
+      if (selection.current) {
+        close()
+      }
+      return
+    }
     if (slideChanged || startedPresenting) {
       const item = selection.current
       if (item && draft.current !== item.entry.text) {
-        void commitRef.current()
+        if (loading || editBusy) {
+          if (inFlightCommitRef.current?.file !== file) {
+            close()
+          }
+        } else {
+          void commitRef.current()
+        }
       } else if (item) {
         close()
       }
     }
-  }, [close, currentSlide, file, isPresenting])
+  }, [close, currentSlide, editBusy, file, isPresenting, loading, viewer])
 
   const isOverlayActive = Boolean(edit && edit.slideIndex === currentSlide && !isPresenting)
 
@@ -262,7 +280,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
 
 export function isMenuFocusTransition(relatedTarget: EventTarget | null): boolean {
   return relatedTarget instanceof Element
-    && Boolean(relatedTarget.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+    && Boolean(relatedTarget.closest('[data-preserve-inline-focus="true"]'))
 }
 
 export function PresentationInlineField({ field }: { field: ReturnType<typeof usePresentationInlineField> }) {

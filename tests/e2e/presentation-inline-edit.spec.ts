@@ -247,4 +247,46 @@ test('inline edit selects topmost overlapping shape, tracks resize/zoom, preserv
     text: 'Draft surviving backend failure',
   })
   await expect(textarea).toHaveCount(0)
+  // After the background updateNodeText reload completes, the viewer must remain on slide 1 (page 2) without snapping back to slide 0.
+  await expect(id('presentation-viewer')).toHaveAttribute('data-presentation-state', 'ready')
+  await expect(id('presentation-page-input')).toHaveValue('2')
+  await expect(id('presentation-slide-host').locator('[data-presentation-node-id="5"]')).toBeVisible()
+
+  // 5. Toolbar dropdown item while editing inline: commits dirty draft before executing the dropdown command and leaves no stale overlay.
+  const slide2Node = id('presentation-slide-host').locator('[data-presentation-node-id="5"]')
+  const slide2Box = await slide2Node.boundingBox()
+  expect(slide2Box).not.toBeNull()
+  await page.mouse.click(
+    slide2Box!.x + slide2Box!.width / 2,
+    slide2Box!.y + slide2Box!.height / 2,
+  )
+  await expect(textarea).toBeVisible()
+  await textarea.fill('Edited before opening outline importer')
+
+  const opsCountBeforeDropdown = await page.evaluate(() => (
+    (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+      .__INLINE_EDIT_TEST__.getOps().length
+  ))
+  await id('presentation-new-slide-menu').click()
+  await expect(id('presentation-import-outline')).toBeVisible()
+  await id('presentation-import-outline').click()
+
+  await expect.poll(async () => (
+    await page.evaluate(() => (
+      (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+        .__INLINE_EDIT_TEST__.getOps().length
+    ))
+  )).toBeGreaterThan(opsCountBeforeDropdown)
+
+  const opsAfterDropdown = await page.evaluate(() => (
+    (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+      .__INLINE_EDIT_TEST__.getOps()
+  ))
+  expect(opsAfterDropdown[opsAfterDropdown.length - 1]).toMatchObject({
+    type: 'updateNodeText',
+    slideIndex: 1,
+    nodeId: '5',
+    text: 'Edited before opening outline importer',
+  })
+  await expect(textarea).toHaveCount(0)
 })

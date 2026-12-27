@@ -174,13 +174,16 @@ export function usePresentationSlides({
     const next = Math.max(0, Math.min(index, activeViewer.slideCount - 1))
     if (next === previous) {
       navigationTokenRef.current += 1
+      desiredSlideIndexRef.current = next
       return
     }
     const token = ++navigationTokenRef.current
+    desiredSlideIndexRef.current = next
     try {
       await activeViewer.goToSlide(next)
     } catch (error) {
       if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
+      desiredSlideIndexRef.current = previous
       throw error
     }
     if (token !== navigationTokenRef.current || viewerRef.current !== activeViewer) return
@@ -356,10 +359,22 @@ export function usePresentationSlides({
     if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current)
   }, [])
 
-  const adoptEditedSlide = useCallback((index: number, count: number) => {
+  const adoptEditedSlide = useCallback((
+    index: number,
+    count: number,
+    options?: { preserveCurrentSlide?: boolean },
+  ) => {
+    setSlideCount(count)
+    if (options?.preserveCurrentSlide) {
+      if (count > 0 && desiredSlideIndexRef.current >= count) {
+        const clamped = count - 1
+        desiredSlideIndexRef.current = clamped
+        setCurrentSlide(clamped)
+      }
+      return
+    }
     navigationTokenRef.current += 1
     desiredSlideIndexRef.current = index
-    setSlideCount(count)
     setCurrentSlide(index)
   }, [])
 

@@ -232,6 +232,7 @@ export function AppMenuBar({ className }: { className?: string }) {
               type='button'
               className={triggerClass}
               data-testid={'app-menu-' + menu.top}
+              data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
               onPointerDown={(event) => handleTriggerPointerDown(menu.top, event)}
               onClick={(event) => handleTriggerClick(menu.top, event)}
               onPointerEnter={() => handlePointerEnter(menu.top)}
@@ -246,6 +247,7 @@ export function AppMenuBar({ className }: { className?: string }) {
               align='start'
               className={contentClass}
               data-testid={'app-menu-content-' + menu.top}
+              data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
                 if (restoreFocusOnCloseRef.current) {

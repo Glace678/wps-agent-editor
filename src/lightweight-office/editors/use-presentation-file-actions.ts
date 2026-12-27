@@ -12,7 +12,11 @@ import { readFileBaselineStat } from '../utils/save-conflict'
 
 interface Actions {
   file: PresentationFileSession
-  adoptEditedSlide: (index: number, count: number) => void
+  adoptEditedSlide: (
+    index: number,
+    count: number,
+    options?: { preserveCurrentSlide?: boolean },
+  ) => void
   contentChanged: () => void
   beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
@@ -200,7 +204,11 @@ export function usePresentationFileActions({
     setEditError('')
     try {
       return await file.edit(operation, (request) => desktopApi.documents.editPresentation(request), (result) => {
-        adoptEditedSlide(result.currentSlideIndex, result.slideCount)
+        adoptEditedSlide(
+          result.currentSlideIndex,
+          result.slideCount,
+          operation.type === 'updateNodeText' ? { preserveCurrentSlide: true } : undefined,
+        )
         contentChanged()
         onDirty?.()
       }, setEditBusy)

@@ -350,12 +350,17 @@ export function PresentationViewer({
   )
 
   const addSlide = useCallback(() => {
-    void executeEditOperation({ type: 'add', afterSlideIndex: currentSlide })
-  }, [currentSlide, executeEditOperation])
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      await executeEditOperation({ type: 'add', afterSlideIndex: targetSlideIndex })
+    })()
+  }, [currentSlide, executeEditOperation, inline.commit])
 
   const openSlideTextEditor = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
+      if (!(await inline.commit())) return
       const result = await executeEditOperation({ type: 'inspect', slideIndex: targetSlideIndex })
       if (!result?.slide) return
       setEditSlideIndex(targetSlideIndex)
@@ -363,24 +368,46 @@ export function PresentationViewer({
       setEditBody(result.slide.body)
       setEditDialogMode('text')
     })()
-  }, [currentSlide, executeEditOperation])
+  }, [currentSlide, executeEditOperation, inline.commit])
 
   const openOutlineImporter = useCallback(() => {
-    setEditSlideIndex(currentSlide)
-    setEditTitle('')
-    setEditBody('')
-    setEditError('')
-    setEditDialogMode('outline')
-  }, [currentSlide, setEditError])
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      setEditSlideIndex(targetSlideIndex)
+      setEditTitle('')
+      setEditBody('')
+      setEditError('')
+      setEditDialogMode('outline')
+    })()
+  }, [currentSlide, inline.commit, setEditError])
 
   const reuseSlides = useCallback(() => {
+    const targetSlideIndex = currentSlide
     void (async () => {
+      if (!(await inline.commit())) return
       const selectedSource = await desktopApi.files.selectFile('presentation')
       if (!selectedSource) return
       const sourcePath = selectedSource.path
-      await executeEditOperation({ type: 'reuseSlides', afterSlideIndex: currentSlide, sourcePath })
+      await executeEditOperation({ type: 'reuseSlides', afterSlideIndex: targetSlideIndex, sourcePath })
     })()
-  }, [currentSlide, executeEditOperation])
+  }, [currentSlide, executeEditOperation, inline.commit])
+
+  const duplicateSlide = useCallback(() => {
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      await executeEditOperation({ type: 'duplicate', slideIndex: targetSlideIndex })
+    })()
+  }, [currentSlide, executeEditOperation, inline.commit])
+
+  const deleteSlide = useCallback(() => {
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      await executeEditOperation({ type: 'delete', slideIndex: targetSlideIndex })
+    })()
+  }, [currentSlide, executeEditOperation, inline.commit])
 
   const submitEditDialog = useCallback(() => {
     void (async () => {
@@ -705,6 +732,7 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount === 0}
                 aria-label={t('presentationViewer.newSlide')}
                 data-testid="presentation-new-slide"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={addSlide}
               >
                 {editBusy ? <LoaderCircle className="animate-spin" /> : <Plus />}
@@ -756,6 +784,7 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount === 0}
                 aria-label={t('presentationViewer.editSlideText')}
                 data-testid="presentation-edit-slide"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={openSlideTextEditor}
               >
                 <Pencil />
@@ -768,7 +797,8 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount === 0}
                 aria-label={t('presentationViewer.duplicateSlide')}
                 data-testid="presentation-duplicate-slide"
-                onClick={() => void executeEditOperation({ type: 'duplicate', slideIndex: currentSlide })}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={duplicateSlide}
               >
                 <Copy />
               </button>
@@ -780,7 +810,8 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount <= 1}
                 aria-label={t('presentationViewer.deleteSlide')}
                 data-testid="presentation-delete-slide"
-                onClick={() => void executeEditOperation({ type: 'delete', slideIndex: currentSlide })}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={deleteSlide}
               >
                 <Trash2 />
               </button>
@@ -796,6 +827,7 @@ export function PresentationViewer({
             disabled={loading || currentSlide <= 0}
             aria-label={t('presentationViewer.previousSlide')}
             data-testid="presentation-previous-slide"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => void goToSlide(currentSlide - 1)}
           >
             <ChevronLeft />
@@ -823,6 +855,7 @@ export function PresentationViewer({
             disabled={loading || currentSlide >= slideCount - 1}
             aria-label={t('presentationViewer.nextSlide')}
             data-testid="presentation-next-slide"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => void goToSlide(currentSlide + 1)}
           >
             <ChevronRight />
