@@ -976,3 +976,145 @@ fn rewrite_shape_text_splits_paragraphs_and_drops_trailing_empty_bullets() {
     let parsed_expanded = parse_shapes(&expanded).unwrap();
     assert_eq!(parsed_expanded[0].text, "Line A\nLine B\nLine C");
 }
+
+#[test]
+fn duplicate_slide_clones_chart_smartart_ole_and_preserves_shared_layout_and_media() {
+    let mut entries = read_test_zip(&make_pptx(&[("Chart Slide", "Body")], b"shared-media"));
+    let types = String::from_utf8(entries.remove(CONTENT_TYPES_PART).unwrap()).unwrap();
+    let extra_types = concat!(
+        "<Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/>",
+        "<Override PartName=\"/ppt/charts/chart1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>",
+        "<Override PartName=\"/ppt/diagrams/data1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml\"/>",
+        "<Override PartName=\"/ppt/diagrams/layout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml\"/>",
+        "<Override PartName=\"/ppt/embeddings/oleObject1.bin\" ContentType=\"application/vnd.openxmlformats-officedocument.oleObject\"/>",
+    );
+    entries.insert(
+        CONTENT_TYPES_PART.to_owned(),
+        types
+            .replace("</Types>", &format!("{extra_types}</Types>"))
+            .into_bytes(),
+    );
+
+    let slide1_rels =
+        String::from_utf8(entries.remove("ppt/slides/_rels/slide1.xml.rels").unwrap()).unwrap();
+    let extra_rels = format!(
+        "<Relationship Id=\"rId20\" Type=\"{R_NS}/chart\" Target=\"../charts/chart1.xml\"/>\
+<Relationship Id=\"rId21\" Type=\"{R_NS}/diagramData\" Target=\"../diagrams/data1.xml\"/>\
+<Relationship Id=\"rId22\" Type=\"{R_NS}/diagramLayout\" Target=\"../diagrams/layout1.xml\"/>\
+<Relationship Id=\"rId23\" Type=\"{R_NS}/oleObject\" Target=\"../embeddings/oleObject1.bin\"/>"
+    );
+    entries.insert(
+        "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+        slide1_rels
+            .replace("</Relationships>", &format!("{extra_rels}</Relationships>"))
+            .into_bytes(),
+    );
+    entries.insert(
+        "ppt/charts/chart1.xml".to_owned(),
+        b"<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>"
+            .to_vec(),
+    );
+    entries.insert(
+        "ppt/charts/_rels/chart1.xml.rels".to_owned(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId1\" Type=\"{R_NS}/package\" Target=\"../embeddings/workbook1.xlsx\"/><Relationship Id=\"rId2\" Type=\"{R_NS}/image\" Target=\"../media/image1.bin\"/></Relationships>"
+        )
+        .into_bytes(),
+    );
+    entries.insert(
+        "ppt/embeddings/workbook1.xlsx".to_owned(),
+        b"xlsx-payload".to_vec(),
+    );
+    entries.insert(
+        "ppt/diagrams/data1.xml".to_owned(),
+        b"<dgm:dataModel xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"/>"
+            .to_vec(),
+    );
+    entries.insert(
+        "ppt/diagrams/layout1.xml".to_owned(),
+        b"<dgm:layoutDef xmlns:dgm=\"http://schemas.openxmlformats.org/drawingml/2006/diagram\"/>"
+            .to_vec(),
+    );
+    entries.insert(
+        "ppt/embeddings/oleObject1.bin".to_owned(),
+        b"ole-payload".to_vec(),
+    );
+
+    let duplicated = edit(
+        request(
+            write_test_zip(entries),
+            PresentationEditOperation::Duplicate { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let out_entries = read_test_zip(&duplicated);
+    let slide2_rels =
+        String::from_utf8(out_entries["ppt/slides/_rels/slide2.xml.rels"].clone()).unwrap();
+    assert!(slide2_rels.contains("Target=\"../slideLayouts/slideLayout1.xml\""));
+    assert!(slide2_rels.contains("Target=\"../media/image1.bin\""));
+    assert!(slide2_rels.contains("Target=\"../charts/chart1_wae1.xml\""));
+    assert!(slide2_rels.contains("Target=\"../diagrams/data1_wae1.xml\""));
+    assert!(slide2_rels.contains("Target=\"../diagrams/layout1_wae1.xml\""));
+    assert!(slide2_rels.contains("Target=\"../embeddings/oleObject1_wae1.bin\""));
+
+    let cloned_chart_rels =
+        String::from_utf8(out_entries["ppt/charts/_rels/chart1_wae1.xml.rels"].clone()).unwrap();
+    assert!(cloned_chart_rels.contains("Target=\"../embeddings/workbook1_wae1.xlsx\""));
+    assert!(cloned_chart_rels.contains("Target=\"../media/image1.bin\""));
+    assert_eq!(
+        out_entries["ppt/embeddings/workbook1_wae1.xlsx"],
+        b"xlsx-payload"
+    );
+
+    let content_types = String::from_utf8(out_entries[CONTENT_TYPES_PART].clone()).unwrap();
+    assert!(content_types.contains("PartName=\"/ppt/charts/chart1_wae1.xml\""));
+    assert!(content_types.contains("PartName=\"/ppt/embeddings/workbook1_wae1.xlsx\""));
+    assert!(content_types.contains("PartName=\"/ppt/diagrams/data1_wae1.xml\""));
+    assert!(content_types.contains("PartName=\"/ppt/diagrams/layout1_wae1.xml\""));
+    assert!(content_types.contains("PartName=\"/ppt/embeddings/oleObject1_wae1.bin\""));
+}
+
+#[test]
+fn legacy_metafile_replacement_rewrites_uppercase_and_root_rels_without_dangling_refs() {
+    let mut entries = read_test_zip(&with_legacy_metafiles(make_pptx(
+        &[("Uppercase Rels", "Slide")],
+        b"media",
+    )));
+    let slide_rels = entries.remove("ppt/slides/_rels/slide1.xml.rels").unwrap();
+    entries.insert("ppt/slides/_RELS/slide1.xml.RELS".to_owned(), slide_rels);
+    entries.insert("root.xml".to_owned(), b"<root/>".to_vec());
+    entries.insert(
+        "_RELS/root.xml.RELS".to_owned(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{RELS_NS}\"><Relationship Id=\"rId1\" Type=\"{R_NS}/image\" Target=\"ppt/media/image1.wmf\"/></Relationships>"
+        )
+        .into_bytes(),
+    );
+
+    let input = write_test_zip(entries);
+    let converted = BTreeMap::from([
+        ("ppt/media/image1.wmf".to_owned(), test_png(b"wmf-png")),
+        ("ppt/media/image2.EMF".to_owned(), test_png(b"emf-png")),
+    ]);
+    let (output, count) = replace_legacy_presentation_metafiles(&input, &converted).unwrap();
+    assert_eq!(count, 2);
+
+    let out_entries = read_test_zip(&output);
+    assert!(!out_entries.contains_key("ppt/media/image1.wmf"));
+    assert!(!out_entries.contains_key("ppt/media/image2.EMF"));
+
+    let slide_rels =
+        String::from_utf8(out_entries["ppt/slides/_RELS/slide1.xml.RELS"].clone()).unwrap();
+    assert!(slide_rels.contains("Target=\"../media/image1_wae1.png\""));
+    assert!(slide_rels.contains("Target=\"/ppt/media/image2.png\""));
+    assert!(!slide_rels.contains("image1.wmf"));
+    assert!(!slide_rels.contains("image2.EMF"));
+
+    let root_rels = String::from_utf8(out_entries["_RELS/root.xml.RELS"].clone()).unwrap();
+    assert!(root_rels.contains("Target=\"ppt/media/image1_wae1.png\""));
+    assert!(!root_rels.contains("image1.wmf"));
+}
