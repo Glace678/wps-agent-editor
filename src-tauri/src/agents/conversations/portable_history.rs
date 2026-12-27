@@ -192,8 +192,8 @@ pub(super) fn parse_codex_rollout_with_limits(
             "session_meta" => {
                 if thread_id.is_none() {
                     if let Some(id) = payload.get("id").and_then(Value::as_str) {
-                        if Uuid::parse_str(id).is_ok() {
-                            thread_id = Some(id.to_owned());
+                        if let Ok(parsed) = Uuid::parse_str(id) {
+                            thread_id = Some(parsed.to_string());
                         }
                     }
                 }
@@ -320,16 +320,47 @@ pub(super) fn parse_codex_rollout_with_limits(
     Ok(ConversationRecord { summary, messages })
 }
 
+fn is_codex_image_attachment_placeholder_suffix(suffix: &str) -> bool {
+    if !suffix.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let Some(inner) = suffix
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((count_str, rest)) = inner.split_once(' ') else {
+        return false;
+    };
+    if count_str.is_empty()
+        || count_str.starts_with('0')
+        || !count_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(count) = count_str.parse::<usize>() else {
+        return false;
+    };
+    let expected = if count == 1 {
+        "image attachment from the original Codex conversation"
+    } else {
+        "image attachments from the original Codex conversation"
+    };
+    rest == expected
+}
+
 fn portable_content_matches(left: &str, right: &str) -> bool {
     let left = left.trim();
     let right = right.trim();
     left == right
         || left
             .strip_prefix(right)
-            .is_some_and(|suffix| suffix.trim_start().starts_with("[1 image attachment"))
+            .is_some_and(is_codex_image_attachment_placeholder_suffix)
         || right
             .strip_prefix(left)
-            .is_some_and(|suffix| suffix.trim_start().starts_with("[1 image attachment"))
+            .is_some_and(is_codex_image_attachment_placeholder_suffix)
 }
 
 fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
@@ -468,11 +499,13 @@ pub(super) fn read_codex_title_index_with_limits(
             continue;
         };
         let trimmed = title.trim();
-        if Uuid::parse_str(id).is_ok()
-            && !trimmed.is_empty()
-            && (titles.contains_key(id) || titles.len() < max_entries)
-        {
-            titles.insert(id.to_owned(), trimmed.to_owned());
+        if let Ok(parsed) = Uuid::parse_str(id) {
+            let normalized_id = parsed.to_string();
+            if !trimmed.is_empty()
+                && (titles.contains_key(&normalized_id) || titles.len() < max_entries)
+            {
+                titles.insert(normalized_id, trimmed.to_owned());
+            }
         }
     }
     titles
@@ -1144,5 +1177,230 @@ mod tests {
         let mut count_bounded = Vec::new();
         collect_jsonl_files_with_limits(&root, false, &mut count_bounded, 0, 10, 2).unwrap();
         assert_eq!(count_bounded.len(), 2);
+    }
+
+    fn response_multi_image_msg_line(role: &str, text: &str, image_count: usize) -> String {
+        let mut content = vec![serde_json::json!({ "type": "input_text", "text": text })];
+        for index in 0..image_count {
+            content.push(serde_json::json!({
+                "type": "input_image",
+                "image_url": format!("data:image/png;base64,img{index}")
+            }));
+        }
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": role,
+                "content": content
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn portable_content_matches_generalizes_image_placeholder_and_rejects_false_positives() {
+        assert!(portable_content_matches(
+            "Compare charts\n\n[1 image attachment from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(portable_content_matches(
+            "Compare charts",
+            "Compare charts\n\n[2 image attachments from the original Codex conversation]"
+        ));
+        assert!(portable_content_matches(
+            "Compare charts\n\n[3 image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(portable_content_matches(
+            "Compare charts\n\n[12 image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+
+        // Reject zero, leading zeros, non-digits, grammar mismatches, and extra text.
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[0 image attachment from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[0 image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[01 image attachment from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[two image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[1 image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[2 image attachment from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\n[2 image attachments from the original Codex conversation] trailing",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts\n\nmiddle [2 image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "Compare charts[2 image attachments from the original Codex conversation]",
+            "Compare charts"
+        ));
+        assert!(!portable_content_matches(
+            "[1 image attachment from the original Codex conversation]",
+            ""
+        ));
+    }
+
+    #[test]
+    fn dedup_handles_two_and_three_image_user_turns_without_duplication() {
+        let temp = tempfile::tempdir().unwrap();
+        let lines = vec![
+            event_msg_line("user_message", "Compare two screenshots"),
+            response_multi_image_msg_line("user", "Compare two screenshots", 2),
+            response_msg_line("assistant", "First comparison"),
+            response_multi_image_msg_line("user", "Review three diagrams", 3),
+            event_msg_line("user_message", "Review three diagrams"),
+            response_msg_line("assistant", "Second comparison"),
+        ];
+        let path = write_rollout(temp.path(), &lines);
+        let record = parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
+
+        let contents: Vec<(ChatRole, &str)> = record
+            .messages
+            .iter()
+            .map(|m| (m.role, m.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                (
+                    ChatRole::User,
+                    "Compare two screenshots\n\n[2 image attachments from the original Codex conversation]"
+                ),
+                (ChatRole::Assistant, "First comparison"),
+                (
+                    ChatRole::User,
+                    "Review three diagrams\n\n[3 image attachments from the original Codex conversation]"
+                ),
+                (ChatRole::Assistant, "Second comparison"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_codex_rollout_normalizes_braced_and_urn_session_meta_uuids() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = TEST_THREAD_ID;
+        let variants = [
+            ("braced.jsonl", format!("{{{canonical}}}")),
+            (
+                "urn.jsonl",
+                format!("urn:uuid:{}", canonical.to_uppercase()),
+            ),
+        ];
+
+        for (file_name, raw_id) in variants {
+            let path = temp.path().join(file_name);
+            let lines = vec![
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": { "id": raw_id }
+                })
+                .to_string(),
+                response_msg_line("user", "Hello"),
+            ];
+            let mut file = File::create(&path).unwrap();
+            for line in &lines {
+                writeln!(file, "{line}").unwrap();
+            }
+
+            let record = parse_codex_rollout(&path, false, &HashMap::new()).unwrap();
+            assert_eq!(record.summary.id, canonical);
+            assert_eq!(record.summary.source_thread_id.as_deref(), Some(canonical));
+            validate_conversation_id(&record.summary.id).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_codex_title_index_normalizes_non_canonical_uuids_for_title_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let index_path = temp.path().join("session_index.jsonl");
+        let id_upper = "019DD33C-0A04-7843-9B8E-26A7040AEB63";
+        let id_compact = "019dd33c0a0478439b8e26a7040aeb64";
+        let id_braced = "{019DD33C-0A04-7843-9B8E-26A7040AEB65}";
+        let id_urn = "urn:uuid:019dd33c-0a04-7843-9b8e-26a7040aeb66";
+
+        let mut file = File::create(&index_path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": id_upper, "thread_name": "Uppercase Title" })
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": id_compact, "thread_name": "Compact Title" })
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": id_braced, "thread_name": "Braced Title" })
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": id_urn, "thread_name": "Urn Title" })
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({ "id": "not-a-valid-uuid", "thread_name": "Ignored" })
+        )
+        .unwrap();
+        drop(file);
+
+        let titles = read_codex_title_index(&index_path);
+        assert_eq!(titles.len(), 4);
+        assert_eq!(
+            titles
+                .get("019dd33c-0a04-7843-9b8e-26a7040aeb63")
+                .map(String::as_str),
+            Some("Uppercase Title")
+        );
+        assert_eq!(
+            titles
+                .get("019dd33c-0a04-7843-9b8e-26a7040aeb64")
+                .map(String::as_str),
+            Some("Compact Title")
+        );
+        assert_eq!(
+            titles
+                .get("019dd33c-0a04-7843-9b8e-26a7040aeb65")
+                .map(String::as_str),
+            Some("Braced Title")
+        );
+        assert_eq!(
+            titles
+                .get("019dd33c-0a04-7843-9b8e-26a7040aeb66")
+                .map(String::as_str),
+            Some("Urn Title")
+        );
+
+        let rollout_path = write_rollout(temp.path(), &[response_msg_line("user", "Fallback")]);
+        let record = parse_codex_rollout(&rollout_path, false, &titles).unwrap();
+        assert_eq!(record.summary.title, "Uppercase Title");
     }
 }
