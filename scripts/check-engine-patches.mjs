@@ -239,6 +239,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function excelDateToSerial(v)')
       && content.includes('function evalExcelEDate(params)')
       && content.includes('_dateResultSerials')
+      && content.includes('var subtotalRangeMeta =')
+      && content.includes('function isSubtotalFormula(formula)')
+      && content.includes('function evalExcelSubtotal(')
+      && content.includes('function recalcSubtotalFormulas(ctx)')
+      && content.includes('var priorFilterHiddenRows =')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
       && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),

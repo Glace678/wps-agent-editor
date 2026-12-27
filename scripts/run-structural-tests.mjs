@@ -65,6 +65,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-shortcuts-f4-zoom-reset.mjs',
   'test-excel-sort-regressions.mjs',
   'test-excel-style-roundtrip.ts',
+  'test-excel-subtotal-hidden-rows.mjs',
   'test-excel-toolbar-selected-theme.mjs',
   'test-excel-toolbar-shortcuts.mjs',
   'test-excel-unicode-sheet-refs.ts',
