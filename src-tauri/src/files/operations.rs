@@ -259,28 +259,23 @@ pub fn stat_file(path: &Path) -> AppResult<FileStatInfo> {
 /// Renaming must not turn a writable document into a launcher. This check is
 /// independent of the native open policy (which allows editing existing scripts).
 fn ensure_rename_destination(source: &Path, target: &Path) -> AppResult<()> {
-    let extension = target
-        .extension()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
     let blocked = || {
         app_error(
             codes::EXECUTABLE_FILE_BLOCKED,
             "Cannot rename a document into an executable",
         )
     };
-    if source != target
-        && matches!(
-            extension.as_str(),
-            "exe" | "msi" | "scr" | "com" | "pif" | "cpl" | "bat" | "cmd"
-        )
-    {
+    if source != target && super::is_blocked_launcher_extension(target) {
         return Err(blocked());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let extension = target
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if !crate::process::runner::is_runner_supported_extension(&extension)
             && std::fs::metadata(source)?.permissions().mode() & 0o111 != 0
         {
@@ -363,20 +358,40 @@ pub fn trash_file(path: &Path) -> AppResult<FileOperationResult> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn build_windows_explorer_select_arg(path: &Path) -> AppResult<String> {
+    let simplified = path_string(path)?;
+    if simplified.chars().any(|ch| ch == '"' || ch.is_control()) {
+        return Err(app_error(
+            codes::INVALID_PATH,
+            "The path contains characters that cannot be passed to explorer.exe",
+        ));
+    }
+    Ok(format!("/select,\"{simplified}\""))
+}
+
 pub fn show_in_folder(path: &Path) -> AppResult<()> {
     if !path.exists() {
         return Err(app_error(codes::NOT_FOUND, "The file no longer exists"));
     }
-    let command = if cfg!(target_os = "windows") {
+    #[cfg(target_os = "windows")]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let select_arg = build_windows_explorer_select_arg(path)?;
         let mut command = Command::new("explorer.exe");
-        // explorer.exe /select fails to highlight files given as `\\?\` verbatim paths.
-        command.arg(format!("/select,{}", dunce::simplified(path).display()));
+        // explorer.exe /select fails to highlight files given as `\\?\` verbatim paths
+        // and splits unquoted paths on commas, so pass a pre-quoted raw argument.
+        command.raw_arg(select_arg);
         command
-    } else if cfg!(target_os = "macos") {
+    };
+    #[cfg(target_os = "macos")]
+    let command = {
         let mut command = Command::new("open");
         command.arg("-R").arg(path);
         command
-    } else {
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let command = {
         let mut command = Command::new("xdg-open");
         command.arg(path.parent().unwrap_or(path));
         command
@@ -674,5 +689,55 @@ mod rename_tests {
         let unicode_258 = "文".repeat(86);
         assert_eq!(unicode_258.len(), 258);
         assert!(!valid_file_name(&unicode_258));
+    }
+
+    #[test]
+    fn rename_policy_blocks_all_launcher_extensions_and_preserves_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, "notes").unwrap();
+
+        for blocked_name in [
+            "notes.vbs",
+            "notes.VbS",
+            "notes.hta",
+            "notes.lnk",
+            "notes.LnK",
+            "notes.ps1",
+            "notes.js",
+            "notes.wsf",
+            "notes.jar",
+            "notes.msc",
+            "notes.reg",
+        ] {
+            let error = rename_file(&original, blocked_name).unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::EXECUTABLE_FILE_BLOCKED,
+                "renaming to {blocked_name} must be blocked"
+            );
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "notes");
+            assert!(
+                !dir.path().join(blocked_name).exists(),
+                "blocked target {blocked_name} must not be created"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_explorer_select_arg_quotes_commas_and_rejects_unsafe_chars() {
+        let comma_path = Path::new(r"C:\dir\a,b.txt");
+        assert_eq!(
+            build_windows_explorer_select_arg(comma_path).unwrap(),
+            r#"/select,"C:\dir\a,b.txt""#
+        );
+
+        let quote_err =
+            build_windows_explorer_select_arg(Path::new(r#"C:\dir\a"b.txt"#)).unwrap_err();
+        assert_eq!(quote_err.code, codes::INVALID_PATH);
+
+        let control_err =
+            build_windows_explorer_select_arg(Path::new("C:\\dir\\a\nb.txt")).unwrap_err();
+        assert_eq!(control_err.code, codes::INVALID_PATH);
     }
 }

@@ -14,7 +14,7 @@ use crate::{
     error::{AppError, AppResult},
     files::{
         access::GrantSource,
-        dialogs, ensure_file_can_be_opened,
+        dialogs, ensure_file_can_be_launched_externally, ensure_file_can_be_opened,
         models::{
             FileDialogKind, FileEntry, FileOperationResult, FileSessionSaveRequest,
             FileSessionSnapshot, FileStatInfo, FileVersion, GrantedPath, OpenedFile,
@@ -151,7 +151,7 @@ pub async fn files_open_external(
         false,
         Some(false),
     )?;
-    ensure_file_can_be_opened(&file)?;
+    ensure_file_can_be_launched_externally(&file)?;
     let mut command = if cfg!(target_os = "windows") {
         let mut command = Command::new("explorer.exe");
         command.arg(dunce::simplified(&file));
@@ -889,22 +889,10 @@ pub async fn files_copy_to_clipboard(
             });
         }
     } else if cfg!(target_os = "macos") {
+        let clipboard_env = build_macos_clipboard_env(&display)?;
         let status = Command::new("osascript")
-            .args([
-                "-e",
-                "set rawPaths to paragraphs of (system attribute \"WAE_FILES\")",
-                "-e",
-                "set fileList to {}",
-                "-e",
-                "repeat with rawPath in rawPaths",
-                "-e",
-                "if (contents of rawPath) is not \"\" then set end of fileList to POSIX file (contents of rawPath)",
-                "-e",
-                "end repeat",
-                "-e",
-                "set the clipboard to fileList",
-            ])
-            .env("WAE_FILES", display.join("\n"))
+            .args(MACOS_CLIPBOARD_APPLESCRIPT)
+            .envs(clipboard_env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -933,6 +921,38 @@ pub async fn files_copy_to_clipboard(
         success: true,
         method: "path",
     })
+}
+
+const MACOS_CLIPBOARD_APPLESCRIPT: &[&str] = &[
+    "-e",
+    "set fileCount to (system attribute \"WAE_FILE_COUNT\") as integer",
+    "-e",
+    "set fileList to {}",
+    "-e",
+    "repeat with i from 0 to (fileCount - 1)",
+    "-e",
+    "set rawPath to system attribute (\"WAE_FILE_\" & i)",
+    "-e",
+    "if rawPath is not \"\" then set end of fileList to POSIX file rawPath",
+    "-e",
+    "end repeat",
+    "-e",
+    "set the clipboard to fileList",
+];
+
+fn build_macos_clipboard_env(paths: &[String]) -> AppResult<Vec<(String, String)>> {
+    let mut env = Vec::with_capacity(paths.len() + 1);
+    env.push(("WAE_FILE_COUNT".to_owned(), paths.len().to_string()));
+    for (index, path) in paths.iter().enumerate() {
+        if path.contains('\0') {
+            return Err(AppError::new(
+                crate::error::codes::INVALID_PATH,
+                "Clipboard file path contains a NUL byte",
+            ));
+        }
+        env.push((format!("WAE_FILE_{index}"), path.clone()));
+    }
+    Ok(env)
 }
 
 async fn list_history_for_granted_file(
@@ -2125,5 +2145,35 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[test]
+    fn macos_clipboard_env_preserves_newlines_in_single_slot_and_rejects_nul() {
+        let newline_path = "/tmp/a\n/etc/passwd".to_owned();
+        let env = build_macos_clipboard_env(std::slice::from_ref(&newline_path)).unwrap();
+        assert_eq!(
+            env,
+            vec![
+                ("WAE_FILE_COUNT".to_owned(), "1".to_owned()),
+                ("WAE_FILE_0".to_owned(), newline_path),
+            ]
+        );
+
+        let cr_paths = vec![
+            "/tmp/first\r/etc/hosts".to_owned(),
+            "/tmp/second.txt".to_owned(),
+        ];
+        let multi_env = build_macos_clipboard_env(&cr_paths).unwrap();
+        assert_eq!(
+            multi_env,
+            vec![
+                ("WAE_FILE_COUNT".to_owned(), "2".to_owned()),
+                ("WAE_FILE_0".to_owned(), "/tmp/first\r/etc/hosts".to_owned()),
+                ("WAE_FILE_1".to_owned(), "/tmp/second.txt".to_owned()),
+            ]
+        );
+
+        let nul_err = build_macos_clipboard_env(&["/tmp/bad\0path.txt".to_owned()]).unwrap_err();
+        assert_eq!(nul_err.code, crate::error::codes::INVALID_PATH);
     }
 }

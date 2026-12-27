@@ -76,6 +76,66 @@ pub(crate) fn app_error(code: &'static str, message: impl Into<String>) -> crate
 #[cfg(windows)]
 const BLOCKED_WINDOWS_EXTENSIONS: &[&str] = &["exe", "msi", "scr", "com", "pif", "cpl"];
 
+/// Extensions that Windows Explorer / ShellExecute can execute directly as
+/// binaries, scripts, shortcuts, or installers. Shared by Windows external
+/// launch and cross-platform rename validation so writable documents cannot be
+/// turned into launchers or executed externally.
+pub(crate) const BLOCKED_LAUNCHER_EXTENSIONS: &[&str] = &[
+    "exe",
+    "msi",
+    "scr",
+    "com",
+    "pif",
+    "cpl",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "lnk",
+    "url",
+    "jar",
+    "msc",
+    "reg",
+    "inf",
+    "msp",
+    "mst",
+    "appref-ms",
+    "gadget",
+    "scf",
+    "shb",
+    "shs",
+    "chm",
+];
+
+pub(crate) fn is_blocked_launcher_extension(path: &std::path::Path) -> bool {
+    let extension = match path.extension().and_then(OsStr::to_str) {
+        Some(extension) => extension,
+        None => return false,
+    };
+    BLOCKED_LAUNCHER_EXTENSIONS
+        .iter()
+        .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+}
+
+#[cfg(any(windows, test))]
+fn ensure_not_blocked_launcher_extension(path: &std::path::Path) -> AppResult<()> {
+    if is_blocked_launcher_extension(path) {
+        return Err(app_error(
+            codes::EXECUTABLE_FILE_BLOCKED,
+            "Executable files cannot be opened",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     let extension = match path.extension().and_then(OsStr::to_str) {
@@ -118,6 +178,13 @@ pub(crate) fn ensure_file_can_be_opened(path: &std::path::Path) -> AppResult<()>
             "Executable files cannot be opened",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn ensure_file_can_be_launched_externally(path: &std::path::Path) -> AppResult<()> {
+    ensure_file_can_be_opened(path)?;
+    #[cfg(windows)]
+    ensure_not_blocked_launcher_extension(path)?;
     Ok(())
 }
 
@@ -308,8 +375,89 @@ mod tests {
 #[cfg(test)]
 mod executable_policy_tests {
     use super::*;
-    #[cfg(windows)]
     use std::path::Path;
+
+    #[test]
+    fn launcher_blocklist_blocks_scripts_and_shortcuts_case_insensitively() {
+        for ext in BLOCKED_LAUNCHER_EXTENSIONS {
+            let lower = format!("payload.{ext}");
+            let upper = format!("payload.{}", ext.to_ascii_uppercase());
+            assert!(
+                is_blocked_launcher_extension(Path::new(&lower)),
+                "{lower} must be blocked by launcher policy"
+            );
+            assert!(
+                is_blocked_launcher_extension(Path::new(&upper)),
+                "{upper} must be blocked by launcher policy"
+            );
+        }
+
+        for name in [
+            "script.bat",
+            "script.ps1",
+            "script.vbs",
+            "script.VbS",
+            "app.hta",
+            "shortcut.lnk",
+            "shortcut.LnK",
+            "job.wsf",
+            "code.js",
+            "bundle.jar",
+            "console.msc",
+            "import.reg",
+        ] {
+            let path = Path::new(name);
+            assert!(is_blocked_launcher_extension(path), "{name} must match");
+            let error = ensure_not_blocked_launcher_extension(path).unwrap_err();
+            assert_eq!(error.code, codes::EXECUTABLE_FILE_BLOCKED);
+            assert_eq!(error.message_key, "errors.executable-file-blocked");
+            #[cfg(windows)]
+            {
+                let launch_err = ensure_file_can_be_launched_externally(path).unwrap_err();
+                assert_eq!(launch_err.code, codes::EXECUTABLE_FILE_BLOCKED);
+            }
+        }
+
+        for allowed in [
+            "report.docx",
+            "sheet.xlsx",
+            "slides.pptx",
+            "manual.pdf",
+            "notes.txt",
+            "installer.exe.txt",
+            "script.vbs.md",
+            "README",
+        ] {
+            let path = Path::new(allowed);
+            assert!(
+                !is_blocked_launcher_extension(path),
+                "{allowed} must not be blocked by launcher policy"
+            );
+            assert!(ensure_not_blocked_launcher_extension(path).is_ok());
+            #[cfg(windows)]
+            assert!(ensure_file_can_be_launched_externally(path).is_ok());
+        }
+    }
+
+    #[test]
+    fn editor_open_policy_keeps_allowing_scripts_and_documents() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in [
+            "build.bat",
+            "deploy.cmd",
+            "run.ps1",
+            "open.vbs",
+            "report.docx",
+            "installer.exe.txt",
+        ] {
+            let path = temp.path().join(name);
+            std::fs::write(&path, b"content").unwrap();
+            assert!(
+                ensure_file_can_be_opened(&path).is_ok(),
+                "{name} must remain openable in the editor"
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
