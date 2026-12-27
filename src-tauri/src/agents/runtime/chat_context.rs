@@ -3,8 +3,85 @@ use super::*;
 const PORTABLE_CONTINUATION_MARKER: &str = "This is a portable continuation of a longer saved conversation. The host retained the original request and the most recent context while omitting older messages to stay compatible with external model limits. Continue the current task from the retained context. Do not claim to remember omitted details; ask for a specific missing detail only when it is essential.";
 const PORTABLE_LOW_WATERMARK_NUM: usize = 65;
 const PORTABLE_LOW_WATERMARK_DEN: usize = 100;
+const MAX_ZERO_BUDGET_OMITTED_SUMMARY_CHARS: usize = 512;
+const MAX_OMITTED_ATTACHMENT_NAME_CHARS: usize = 128;
 pub(super) const MAX_BATCH_EDITS: usize = 64;
 pub(super) const MAX_SET_CELLS: usize = 500;
+
+fn sanitize_attachment_display_name(raw: &str) -> String {
+    // Keep only the final path segment so embedded directory separators or OS
+    // usernames in `attachment.name` can never leak into omitted summaries.
+    let leaf = raw
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = leaf
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_OMITTED_ATTACHMENT_NAME_CHARS)
+        .collect();
+    let display = if cleaned.is_empty() || matches!(cleaned.as_str(), "." | "..") {
+        "attachment"
+    } else {
+        cleaned.as_str()
+    };
+    attachments::escape_xml(display)
+}
+
+fn format_zero_budget_omitted_attachments(
+    attachments_list: &[crate::agents::models::AgentAttachment],
+) -> String {
+    if attachments_list.is_empty() {
+        return String::new();
+    }
+    let count = attachments_list.len();
+    let open = format!("<omitted_attachments count=\"{count}\">");
+    let close = "</omitted_attachments>";
+    let wrapper_chars = open.chars().count() + close.chars().count();
+    let body_budget = MAX_ZERO_BUDGET_OMITTED_SUMMARY_CHARS.saturating_sub(wrapper_chars);
+    let escaped_names: Vec<String> = attachments_list
+        .iter()
+        .map(|attachment| sanitize_attachment_display_name(&attachment.name))
+        .collect();
+    let full_list = escaped_names.join(", ");
+    if full_list.chars().count() <= body_budget {
+        return format!("{open}{full_list}{close}");
+    }
+
+    let mut body = String::new();
+    let mut included = 0usize;
+    for (index, escaped_name) in escaped_names.iter().enumerate() {
+        let remaining_after = count - index - 1;
+        let suffix = if remaining_after > 0 {
+            format!(", +{remaining_after} more")
+        } else {
+            String::new()
+        };
+        let sep = if included > 0 { ", " } else { "" };
+        let candidate_len = body.chars().count()
+            + sep.chars().count()
+            + escaped_name.chars().count()
+            + suffix.chars().count();
+        if candidate_len <= body_budget {
+            body.push_str(sep);
+            body.push_str(escaped_name);
+            included += 1;
+        } else {
+            break;
+        }
+    }
+    let omitted_from_list = count - included;
+    if omitted_from_list > 0 {
+        let suffix = if included > 0 {
+            format!(", +{omitted_from_list} more")
+        } else {
+            format!("+{omitted_from_list} more")
+        };
+        body.push_str(&suffix);
+    }
+    format!("{open}{body}{close}")
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_provider_messages(
@@ -17,6 +94,9 @@ pub(super) async fn build_provider_messages(
     delegation_protocol: Option<&str>,
     cancellation: &CancellationToken,
 ) -> AppResult<Vec<ProviderMessage>> {
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
     // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
     // very beginning of every turn (before any optional delegation roster or
     // synthesis directive) to maximize LLM prefix-cache reuse.
@@ -27,22 +107,39 @@ pub(super) async fn build_provider_messages(
     if let Some(protocol) = delegation_protocol {
         provider_messages.push(ProviderMessage::new("system", protocol));
     }
+    // Allocate the shared 64 KiB attachment budget from newest to oldest so
+    // the current user turn always gets priority over earlier history, while
+    // writing provider messages back in their original chronological order.
     let mut attachment_budget = MAX_ATTACHMENT_CONTEXT_CHARS;
-    for message in messages {
+    let mut rendered_reversed = Vec::with_capacity(messages.len());
+    for message in messages.into_iter().rev() {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
-        let context = runtime
-            .attachment_context(
-                owner,
-                conversation_id,
-                &message,
-                files,
-                attachment_budget,
-                cancellation,
-            )
-            .await?;
-        attachment_budget = attachment_budget.saturating_sub(context.chars().count());
+        let attachments_list = message.attachments.as_deref().unwrap_or(&[]);
+        let context = if attachments_list.is_empty() {
+            String::new()
+        } else if attachment_budget == 0 {
+            format_zero_budget_omitted_attachments(attachments_list)
+        } else {
+            let rendered = runtime
+                .attachment_context(
+                    owner,
+                    conversation_id,
+                    &message,
+                    files,
+                    attachment_budget,
+                    cancellation,
+                )
+                .await?;
+            attachment_budget = attachment_budget.saturating_sub(rendered.chars().count());
+            if rendered.is_empty() {
+                attachment_budget = 0;
+                format_zero_budget_omitted_attachments(attachments_list)
+            } else {
+                rendered
+            }
+        };
         let content = if context.is_empty() {
             message.content
         } else if message.content.trim().is_empty() {
@@ -50,8 +147,9 @@ pub(super) async fn build_provider_messages(
         } else {
             format!("{}\n\n{}", message.content, context)
         };
-        provider_messages.push(ProviderMessage::new(message.role.as_str(), content));
+        rendered_reversed.push(ProviderMessage::new(message.role.as_str(), content));
     }
+    provider_messages.extend(rendered_reversed.into_iter().rev());
     Ok(provider_messages)
 }
 
@@ -272,6 +370,35 @@ fn find_tool_fence(haystack: &str) -> Option<usize> {
     None
 }
 
+/// Locate a real closing tool fence: ```` ``` ```` must start a line (index 0
+/// or immediately preceded by `\n`), and the remainder of that line up to `\n`
+/// or EOF may contain only horizontal whitespace or `\r`. This prevents
+/// Markdown code fences embedded inside JSON string literals from prematurely
+/// truncating a tool block.
+fn find_closing_tool_fence(haystack: &str) -> Option<usize> {
+    let fence = "```";
+    let mut search_from = 0;
+    while let Some(relative) = haystack[search_from..].find(fence) {
+        let start = search_from + relative;
+        let at_line_start = start == 0 || haystack.as_bytes().get(start - 1) == Some(&b'\n');
+        if at_line_start {
+            let line_end = haystack[start..]
+                .find('\n')
+                .map(|offset| start + offset)
+                .unwrap_or(haystack.len());
+            let trailing = &haystack[start + fence.len()..line_end];
+            if trailing
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+            {
+                return Some(start);
+            }
+        }
+        search_from = start + fence.len();
+    }
+    None
+}
+
 pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> {
     use std::collections::HashSet;
     let mut calls = Vec::new();
@@ -282,7 +409,7 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
         remaining = &remaining[start + "```tool".len()..];
         let line_end = remaining.find('\n').unwrap_or(remaining.len());
         remaining = &remaining[line_end..];
-        let Some(end) = remaining.find("```") else {
+        let Some(end) = find_closing_tool_fence(remaining) else {
             // Unclosed fence — likely a forgotten closing line. Stop parsing
             // instead of failing the whole round (wps_06 C1).
             break;
@@ -332,20 +459,20 @@ pub(super) fn strip_tool_blocks(content: &str) -> String {
         let after_fence = &remaining[start + "```tool".len()..];
         let line_end = after_fence.find('\n').unwrap_or(after_fence.len());
         let body_region = &after_fence[line_end..];
-        if let Some(end) = body_region.find("```") {
+        if let Some(end) = find_closing_tool_fence(body_region) {
             let body = body_region[..end].trim();
             if body.starts_with('{')
                 && serde_json::from_str::<ParsedToolCall>(body)
                     .is_ok_and(|call| !call.tool.trim().is_empty())
             {
-                // Real tool block: drop it (plus a single trailing newline).
-                let mut rest = &body_region[end + 3..];
-                if let Some(stripped) = rest.strip_prefix("\r\n") {
-                    rest = stripped;
-                } else if let Some(stripped) = rest.strip_prefix('\n') {
-                    rest = stripped;
-                }
-                remaining = rest;
+                // Real tool block: drop it along with the rest of the closing
+                // fence line (any trailing horizontal whitespace / `\r` and a
+                // single `\n`).
+                let closing_line_end = body_region[end + 3..]
+                    .find('\n')
+                    .map(|offset| end + 3 + offset + 1)
+                    .unwrap_or(body_region.len());
+                remaining = &body_region[closing_line_end..];
                 continue;
             }
         }
@@ -1378,5 +1505,314 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_and_strips_tool_blocks_containing_embedded_markdown_code_fences() {
+        let code_markdown = "Example:\n```python\nprint(1)\n```\nNested:\n````sql\nSELECT 1;\n````";
+        let payload = serde_json::to_string(&json!({
+            "tool": "insert_text",
+            "args": {
+                "text": code_markdown,
+                "format": "markdown"
+            }
+        }))
+        .unwrap();
+        let content = format!("Before\n```tool\n{payload}\n```  \r\nAfter");
+
+        let calls = parse_tool_calls(&content).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "insert_text");
+        assert_eq!(calls[0].args["text"], code_markdown);
+
+        assert_eq!(strip_tool_blocks(&content), "Before\nAfter");
+
+        // Unclosed fence with embedded code fences must still degrade to plain text.
+        let unclosed = format!("Before\n```tool\n{payload}");
+        assert!(parse_tool_calls(&unclosed).unwrap().is_empty());
+        assert_eq!(strip_tool_blocks(&unclosed), unclosed);
+    }
+
+    fn granted_test_attachment(
+        files: &FileServices,
+        owner: &str,
+        dir: &std::path::Path,
+        name: &str,
+        content: &str,
+    ) -> crate::agents::models::AgentAttachment {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        let granted = files
+            .access
+            .grant_existing(
+                owner,
+                &path,
+                false,
+                crate::files::access::GrantSource::Attachment,
+            )
+            .unwrap();
+        crate::agents::models::AgentAttachment {
+            path: granted.path,
+            grant_id: granted.grant_id,
+            name: name.to_owned(),
+            source: crate::agents::models::AttachmentSource::Picker,
+        }
+    }
+
+    #[tokio::test]
+    async fn build_provider_messages_prioritizes_latest_attachments_and_avoids_empty_turns() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        // Three large files (each > 24 KiB, capped at 24 KiB per file) in earlier
+        // turns easily exceed the 64 KiB shared attachment budget.
+        let old_a = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "old_a.txt",
+            &"A".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 1024),
+        );
+        let old_b = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "old_b.txt",
+            &"B".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 1024),
+        );
+        let old_c = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "old_c.txt",
+            &"C".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 1024),
+        );
+        let old_d = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "old_d.txt",
+            &"D".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 1024),
+        );
+        let current_report = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "current_report.txt",
+            "Q4 revenue summary: 42M",
+        );
+
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                attachments: Some(vec![old_a]),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Reviewed old_a".to_owned(),
+                attachments: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Check old_b, old_c, and old_d".to_owned(),
+                attachments: Some(vec![old_b, old_c, old_d]),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Reviewed old_b, old_c, and old_d".to_owned(),
+                attachments: None,
+            },
+            // Current turn: attachment-only user message.
+            ChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                attachments: Some(vec![current_report]),
+            },
+        ];
+
+        let provider_messages = build_provider_messages(
+            &runtime,
+            &files,
+            owner,
+            &test_agent(),
+            messages,
+            "conv-reverse-budget",
+            None,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+
+        // System protocol + 5 chat messages, strictly in chronological order.
+        assert_eq!(provider_messages.len(), 6);
+        assert_eq!(provider_messages[0].role, "system");
+        assert_eq!(provider_messages[1].role, "user");
+        assert_eq!(provider_messages[2].role, "assistant");
+        assert_eq!(provider_messages[2].content, "Reviewed old_a");
+        assert_eq!(provider_messages[3].role, "user");
+        assert_eq!(provider_messages[4].role, "assistant");
+        assert_eq!(
+            provider_messages[4].content,
+            "Reviewed old_b, old_c, and old_d"
+        );
+        assert_eq!(provider_messages[5].role, "user");
+
+        // Current turn (latest) must receive full attachment body.
+        assert!(
+            provider_messages[5]
+                .content
+                .contains("<attachment name=\"current_report.txt\""),
+            "expected current turn to include full attachment header, got:\n{}",
+            provider_messages[5].content
+        );
+        assert!(
+            provider_messages[5]
+                .content
+                .contains("Q4 revenue summary: 42M"),
+            "expected current turn to include full attachment body, got:\n{}",
+            provider_messages[5].content
+        );
+
+        // Earliest attachment-only turn must never become empty and must emit
+        // a compact <omitted_attachments> summary.
+        assert!(
+            !provider_messages[1].content.trim().is_empty(),
+            "earliest attachment-only turn must not be empty"
+        );
+        assert!(
+            provider_messages[1]
+                .content
+                .contains("<omitted_attachments count=\"1\">old_a.txt</omitted_attachments>"),
+            "expected omitted summary on over-budget earliest turn, got:\n{}",
+            provider_messages[1].content
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_budget_omitted_attachments_escapes_special_chars_and_hides_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        // Exhaust the 64 KiB budget in the newest turn with 3 large files.
+        let latest_1 = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "latest_1.txt",
+            &"X".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 512),
+        );
+        let latest_2 = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "latest_2.txt",
+            &"Y".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 512),
+        );
+        let latest_3 = granted_test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "latest_3.txt",
+            &"Z".repeat(MAX_ATTACHMENT_CHARS_PER_FILE + 512),
+        );
+
+        // Earlier turn carries sensitive local paths and XML/path-separator chars
+        // in `name`. Because remaining budget is 0, `attachment_context` is skipped
+        // and only sanitized, XML-escaped display names may appear.
+        let sensitive_unix = crate::agents::models::AgentAttachment {
+            path: "/Users/alice_secret/private/confidential.pdf".to_owned(),
+            grant_id: "revoked-grant-1".to_owned(),
+            name: "/Users/alice_secret/dir/Q1<2026>&\"draft\"'1'.pdf".to_owned(),
+            source: crate::agents::models::AttachmentSource::Picker,
+        };
+        let sensitive_windows = crate::agents::models::AgentAttachment {
+            path: r"C:\Users\bob_secret\AppData\Local\Temp\budget.xlsx".to_owned(),
+            grant_id: "revoked-grant-2".to_owned(),
+            name: r"C:\Users\bob_secret\Docs\a&b<c>.xlsx".to_owned(),
+            source: crate::agents::models::AttachmentSource::Browse,
+        };
+
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                attachments: Some(vec![sensitive_unix, sensitive_windows]),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Analyze latest files".to_owned(),
+                attachments: Some(vec![latest_1, latest_2, latest_3]),
+            },
+        ];
+
+        let provider_messages = build_provider_messages(
+            &runtime,
+            &files,
+            owner,
+            &test_agent(),
+            messages,
+            "conv-privacy",
+            None,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+
+        let omitted_turn = &provider_messages[1].content;
+        assert_eq!(
+            omitted_turn,
+            "<omitted_attachments count=\"2\">Q1&lt;2026&gt;&amp;&quot;draft&quot;&apos;1&apos;.pdf, a&amp;b&lt;c&gt;.xlsx</omitted_attachments>"
+        );
+        for forbidden in [
+            "alice_secret",
+            "bob_secret",
+            "private",
+            "AppData",
+            "confidential.pdf",
+            "C:\\",
+            "/Users/",
+        ] {
+            assert!(
+                !omitted_turn.contains(forbidden),
+                "omitted summary leaked sensitive path fragment `{forbidden}`:\n{omitted_turn}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_provider_messages_respects_cancellation_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let err = build_provider_messages(
+            &runtime,
+            &files,
+            "main",
+            &test_agent(),
+            vec![ChatMessage {
+                role: ChatRole::User,
+                content: "hello".to_owned(),
+                attachments: None,
+            }],
+            "conv-cancelled",
+            None,
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, provider::cancelled_error().code);
     }
 }
