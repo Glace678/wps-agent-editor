@@ -208,14 +208,41 @@ export function alignPdfTextLines(root: ParentNode): void {
 
 export interface DragState {
   annotationId: string
+  pageIndex: number
   startX: number
   startY: number
+  originalCanonicalRect: PdfNormalizedRect
   originalViewRect: PdfNormalizedRect
   latestCanonicalRect?: PdfNormalizedRect
+  latestClientX?: number
+  latestClientY?: number
+  element?: HTMLElement | null
+  rafId?: number | null
   pageWidth: number
   pageHeight: number
   resizeCorner: string | null
   moved: boolean
+}
+
+const EMPTY_PAGE_ANNOTATIONS: PdfUiAnnotation[] = []
+
+/**
+ * Group document-wide UI annotations by `pageIndex` in a single O(A) pass so
+ * per-page rendering looks up annotations in O(1) instead of filtering O(P*A).
+ */
+export function groupPdfAnnotationsByPage<T extends { pageIndex: number }>(
+  annotations: readonly T[],
+): Map<number, T[]> {
+  const byPage = new Map<number, T[]>()
+  for (const record of annotations) {
+    let bucket = byPage.get(record.pageIndex)
+    if (!bucket) {
+      bucket = []
+      byPage.set(record.pageIndex, bucket)
+    }
+    bucket.push(record)
+  }
+  return byPage
 }
 
 interface BodyDraftStyle {
@@ -594,10 +621,13 @@ export function PdfViewer({
       }
     }
     const activeDrag = dragStateRef.current
-    const patchedRecords = (activeDrag?.latestCanonicalRect || pendingGeometryRef.current.size > 0)
+    const patchedRecords = (activeDrag || pendingGeometryRef.current.size > 0)
       ? nextRecords.map((record) => {
-        if (activeDrag?.latestCanonicalRect && record.id === activeDrag.annotationId) {
-          return { ...record, rect: activeDrag.latestCanonicalRect }
+        if (activeDrag && record.id === activeDrag.annotationId) {
+          if (activeDrag.resizeCorner && activeDrag.latestCanonicalRect) {
+            return { ...record, rect: activeDrag.latestCanonicalRect }
+          }
+          return { ...record, rect: activeDrag.originalCanonicalRect }
         }
         const pending = pendingGeometryRef.current.get(record.id)
         if (pending) return { ...record, rect: pending.rect }
@@ -1036,10 +1066,19 @@ export function PdfViewer({
 
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
   // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
-  const mountedPages = useMemo(
-    () => computeMountedPdfPages(visiblePages, renderTargets, pages.length),
-    [pages.length, renderTargets, visiblePages],
-  )
+  const mountedPages = useMemo(() => {
+    const mounted = computeMountedPdfPages(visiblePages, renderTargets, pages.length)
+    const activeDragPage = dragStateRef.current?.pageIndex
+    if (activeDragPage !== undefined && activeDragPage >= 0 && activeDragPage < pages.length) {
+      mounted.add(activeDragPage)
+    }
+    for (const draft of bodyDraftsRef.current.values()) {
+      if (draft.annotation.pageIndex >= 0 && draft.annotation.pageIndex < pages.length) {
+        mounted.add(draft.annotation.pageIndex)
+      }
+    }
+    return mounted
+  }, [pages.length, renderTargets, visiblePages])
   mountedPagesRef.current = mountedPages
 
   useEffect(() => {
@@ -2007,6 +2046,11 @@ export function PdfViewer({
     [findMatches],
   )
 
+  const annotationsByPage = useMemo(
+    () => groupPdfAnnotationsByPage(annotations),
+    [annotations],
+  )
+
   const scrollToSearchMatch = useCallback((match: PdfSearchMatch | undefined) => {
     const scroller = scrollRef.current
     if (!match || !scroller) return
@@ -2705,9 +2749,11 @@ export function PdfViewer({
                   // 离屏页（视口 + 1~2 页缓冲带之外）卸载画布，保留定高占位容器以维持精确滚动几何。
                   const isPageMounted = mountedPages.has(pageIndex)
                   const rendered = isPageMounted ? renderedPagesRef.current.get(pageIndex) : undefined
-                  const textLayer = textLayersRef.current.get(pageIndex)
+                  const textLayer = isPageMounted ? textLayersRef.current.get(pageIndex) : undefined
                   const pageMatches = isPageMounted ? findMatchesByPage.get(pageIndex) : undefined
-                  const pageAnnotations = annotations.filter((record) => record.pageIndex === pageIndex)
+                  const pageAnnotations = isPageMounted
+                    ? (annotationsByPage.get(pageIndex) ?? EMPTY_PAGE_ANNOTATIONS)
+                    : EMPTY_PAGE_ANNOTATIONS
                   // F10: virtualize the transparent text layer's line nodes — a
                   // dense page can carry up to MAX_TEXT_LINES_PER_PAGE records.
                   // Entries are positioned in the canonical (unrotated) layer; for
@@ -2758,137 +2804,139 @@ export function PdfViewer({
                         />
                       )}
 
-                      <div
-                        className="absolute inset-0"
-                        data-edit-page={pageIndex}
-                        style={{
-                          cursor: editMode && currentTool === 'text' ? 'text' : 'default',
-                          pointerEvents: editMode ? 'auto' : 'none',
-                        }}
-                        onPointerDown={(event) => {
-                          if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image]')) return
-                          if (currentTool !== 'text') {
-                            // 切回选择态：丢弃暂存的空文本框，并将已修改的非聚焦正文草稿落盘
-                            discardFreshAnnotations()
-                            flushBodyDrafts()
-                            setSelectedAnnotationId(null)
-                            selectPageImage(null)
-                            return
-                          }
-                          // preventDefault 会阻止原生失焦：新建前先结束正在编辑的文本框
-                          blurActiveTextEditor()
-                          event.preventDefault()
-                          const rect = event.currentTarget.getBoundingClientRect()
-                          addTextAnnotation(
-                            pageIndex,
-                            (event.clientX - rect.left) / rect.width,
-                            (event.clientY - rect.top) / rect.height,
-                            rect.width,
-                            rect.height,
-                          )
-                        }}
-                      >
+                      {isPageMounted && (
                         <div
-                          className="absolute left-0 top-0"
-                          style={canonicalLayerStyle(rotation, displayWidth, pageHeight)}
-                        >
-                          {/* 透明可选文字层：浏览模式可鼠标划选 PDF 原文 */}
-                          {textLayer && (
-                            <PdfSelectableTextLayer pageIndex={pageIndex} lines={textLayer.lines}
-                              editMode={editMode} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
-                            />
-                          )}
-                          {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}
-                          {editMode && textLayer && textLayer.images?.length > 0 && (
-                            <PdfPageImageLayer pageIndex={pageIndex} images={textLayer.images}
-                              selectedIndex={selectedPageImage?.pageIndex === pageIndex ? selectedPageImage.index : null}
-                              deleteLabel={t('notepad.delete')} replaceLabel={t('pdfViewer.toolbarReplaceImage')}
-                              onDelete={removeSelectedAnnotation} onReplace={handleTriggerReplaceImage}
-                              onSelect={(index, rect) => {
-                                blurActiveTextEditor()
-                                flushBodyDrafts()
-                                discardFreshAnnotations()
-                                selectPageImage({ pageIndex, index, rect })
-                              }}
-                            />
-                          )}
-                          {/* 编辑模式：每个正文段落只有一个编辑入口，可跨行修改。 */}
-                          {editMode && textLayer && (
-                            <PdfBodyEditLayer pageIndex={pageIndex} paragraphs={textLayer.paragraphs}
-                              textEntryVisible={textEntryVisible} hint={t('pdfViewer.bodyEditHint')} onStart={startBodyParagraphEdit}
-                            />
-                          )}
-                          {pageAnnotations.map((annotation) => {
-                            const selected = selectedAnnotId === annotation.id
-                            const previewUrl = annotation.type === 'image' && isPageMounted
-                              ? previewUrlsRef.current.get(annotation.id)
-                              : undefined
-                            const fontScale = canonicalWidth / page.width
-                            const bodyDraft = bodyDraftsRef.current.get(annotation.id)
-                            const isBodyDraft = Boolean(bodyDraft)
-                            return (
-                              <div
-                                key={annotation.id}
-                                data-annot-id={annotation.id}
-                                data-pdf-body-draft={isBodyDraft ? 'true' : undefined}
-                                className={cn(
-                                  'absolute',
-                                  isBodyDraft ? 'z-10 cursor-text' : 'cursor-move',
-                                  selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
-                                )}
-                                style={{
-                                  left: `${annotation.rect.x * 100}%`,
-                                  top: `${annotation.rect.y * 100}%`,
-                                  width: `${annotation.rect.width * 100}%`,
-                                  height: `${annotation.rect.height * 100}%`,
-                                  // 浏览模式让指针穿透到文字层，编辑模式才能拖动/缩放注释
-                                  pointerEvents: editMode ? 'auto' : 'none',
-                                }}
-                                onPointerDown={(event) => startAnnotationDrag(event, annotation)}
-                                onDoubleClick={() => {
-                                  if (editMode && annotation.type === 'text') {
-                                    enterTextAnnotationEdit(annotation.id, true)
-                                  }
-                                }}
-                              >
-                                {annotation.type === 'text' ? (
-                                  <PdfAnnotationText annotation={annotation} fontScale={fontScale} editMode={editMode}
-                                    draftBackground={bodyDraft ? (bodyDraft.backgroundColor ?? '#ffffff') : undefined}
-                                    boxPaddingPx={annotation.baseline === undefined
-                                      ? Math.min(4, (annotation.rect.width * page.width) / 8, (annotation.rect.height * page.height) / 8) * fontScale
-                                      : undefined}
-                                    onInput={(id) => {
-                                      freshTextAnnotationsRef.current.delete(id)
-                                      if (!documentBridge.isAgentMutating()) {
-                                        documentBridge.markUserEdit()
-                                      }
-                                    }}
-                                    onSave={saveInlineText} onFinish={finishTextAnnotationEdit}
-                                  />
-                                ) : previewUrl ? (
-                                  <img src={previewUrl} alt="" className="h-full w-full object-fill" draggable={false} />
-                                ) : (
-                                  <div className="h-full w-full bg-muted/40" />
-                                )}
-
-                                {selected && !isBodyDraft && (
-                                  <>
-                                    {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((corner) => (
-                                      <div
-                                        key={corner}
-                                        data-pdf-resize-handle
-                                        className="pdf-annot-resize-handle absolute z-10 h-2 w-2 rounded-sm border border-white bg-[#0f6cbd] shadow dark:bg-[#60a5fa]"
-                                        data-corner={corner}
-                                        style={RESIZE_HANDLE_STYLES[corner]}
-                                      />
-                                    ))}
-                                  </>
-                                )}
-                              </div>
+                          className="absolute inset-0"
+                          data-edit-page={pageIndex}
+                          style={{
+                            cursor: editMode && currentTool === 'text' ? 'text' : 'default',
+                            pointerEvents: editMode ? 'auto' : 'none',
+                          }}
+                          onPointerDown={(event) => {
+                            if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image]')) return
+                            if (currentTool !== 'text') {
+                              // 切回选择态：丢弃暂存的空文本框，并将已修改的非聚焦正文草稿落盘
+                              discardFreshAnnotations()
+                              flushBodyDrafts()
+                              setSelectedAnnotationId(null)
+                              selectPageImage(null)
+                              return
+                            }
+                            // preventDefault 会阻止原生失焦：新建前先结束正在编辑的文本框
+                            blurActiveTextEditor()
+                            event.preventDefault()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            addTextAnnotation(
+                              pageIndex,
+                              (event.clientX - rect.left) / rect.width,
+                              (event.clientY - rect.top) / rect.height,
+                              rect.width,
+                              rect.height,
                             )
-                          })}
+                          }}
+                        >
+                          <div
+                            className="absolute left-0 top-0"
+                            style={canonicalLayerStyle(rotation, displayWidth, pageHeight)}
+                          >
+                            {/* 透明可选文字层：浏览模式可鼠标划选 PDF 原文 */}
+                            {textLayer && (
+                              <PdfSelectableTextLayer pageIndex={pageIndex} lines={textLayer.lines}
+                                editMode={editMode} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
+                              />
+                            )}
+                            {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}
+                            {editMode && textLayer && textLayer.images?.length > 0 && (
+                              <PdfPageImageLayer pageIndex={pageIndex} images={textLayer.images}
+                                selectedIndex={selectedPageImage?.pageIndex === pageIndex ? selectedPageImage.index : null}
+                                deleteLabel={t('notepad.delete')} replaceLabel={t('pdfViewer.toolbarReplaceImage')}
+                                onDelete={removeSelectedAnnotation} onReplace={handleTriggerReplaceImage}
+                                onSelect={(index, rect) => {
+                                  blurActiveTextEditor()
+                                  flushBodyDrafts()
+                                  discardFreshAnnotations()
+                                  selectPageImage({ pageIndex, index, rect })
+                                }}
+                              />
+                            )}
+                            {/* 编辑模式：每个正文段落只有一个编辑入口，可跨行修改。 */}
+                            {editMode && textLayer && (
+                              <PdfBodyEditLayer pageIndex={pageIndex} paragraphs={textLayer.paragraphs}
+                                textEntryVisible={textEntryVisible} hint={t('pdfViewer.bodyEditHint')} onStart={startBodyParagraphEdit}
+                              />
+                            )}
+                            {pageAnnotations.map((annotation) => {
+                              const selected = selectedAnnotId === annotation.id
+                              const previewUrl = annotation.type === 'image' && isPageMounted
+                                ? previewUrlsRef.current.get(annotation.id)
+                                : undefined
+                              const fontScale = canonicalWidth / page.width
+                              const bodyDraft = bodyDraftsRef.current.get(annotation.id)
+                              const isBodyDraft = Boolean(bodyDraft)
+                              return (
+                                <div
+                                  key={annotation.id}
+                                  data-annot-id={annotation.id}
+                                  data-pdf-body-draft={isBodyDraft ? 'true' : undefined}
+                                  className={cn(
+                                    'absolute',
+                                    isBodyDraft ? 'z-10 cursor-text' : 'cursor-move',
+                                    selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
+                                  )}
+                                  style={{
+                                    left: `${annotation.rect.x * 100}%`,
+                                    top: `${annotation.rect.y * 100}%`,
+                                    width: `${annotation.rect.width * 100}%`,
+                                    height: `${annotation.rect.height * 100}%`,
+                                    // 浏览模式让指针穿透到文字层，编辑模式才能拖动/缩放注释
+                                    pointerEvents: editMode ? 'auto' : 'none',
+                                  }}
+                                  onPointerDown={(event) => startAnnotationDrag(event, annotation)}
+                                  onDoubleClick={() => {
+                                    if (editMode && annotation.type === 'text') {
+                                      enterTextAnnotationEdit(annotation.id, true)
+                                    }
+                                  }}
+                                >
+                                  {annotation.type === 'text' ? (
+                                    <PdfAnnotationText annotation={annotation} fontScale={fontScale} editMode={editMode}
+                                      draftBackground={bodyDraft ? (bodyDraft.backgroundColor ?? '#ffffff') : undefined}
+                                      boxPaddingPx={annotation.baseline === undefined
+                                        ? Math.min(4, (annotation.rect.width * page.width) / 8, (annotation.rect.height * page.height) / 8) * fontScale
+                                        : undefined}
+                                      onInput={(id) => {
+                                        freshTextAnnotationsRef.current.delete(id)
+                                        if (!documentBridge.isAgentMutating()) {
+                                          documentBridge.markUserEdit()
+                                        }
+                                      }}
+                                      onSave={saveInlineText} onFinish={finishTextAnnotationEdit}
+                                    />
+                                  ) : previewUrl ? (
+                                    <img src={previewUrl} alt="" className="h-full w-full object-fill" draggable={false} />
+                                  ) : (
+                                    <div className="h-full w-full bg-muted/40" />
+                                  )}
+
+                                  {selected && !isBodyDraft && (
+                                    <>
+                                      {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((corner) => (
+                                        <div
+                                          key={corner}
+                                          data-pdf-resize-handle
+                                          className="pdf-annot-resize-handle absolute z-10 h-2 w-2 rounded-sm border border-white bg-[#0f6cbd] shadow dark:bg-[#60a5fa]"
+                                          data-corner={corner}
+                                          style={RESIZE_HANDLE_STYLES[corner]}
+                                        />
+                                      ))}
+                                    </>
+                                  )}
+                                </div>
+                              )
+                            })}
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
                   )
                 })}
