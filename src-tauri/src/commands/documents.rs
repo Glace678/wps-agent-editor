@@ -346,7 +346,7 @@ pub async fn documents_save_text(
         .files
         .access
         .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let data = encode_text_bounded(&text, &encoding, MAX_BINARY_IPC_BYTES)?;
+    let data = encode_text_bounded(text, &encoding, MAX_BINARY_IPC_BYTES)?;
     let history_warning = state
         .files
         .history
@@ -640,27 +640,45 @@ fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
     Ok(())
 }
 
-fn encode_text_bounded(text: &str, encoding: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
+fn encode_text_bounded(text: String, encoding: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
     validate_text_save_size(text.len() as u64, max_bytes)?;
-    let data = encode_text(text, encoding)?;
-    validate_text_save_size(data.len() as u64, max_bytes)?;
-    Ok(data)
-}
-
-fn encode_text(text: &str, encoding: &str) -> AppResult<Vec<u8>> {
     match encoding.to_ascii_lowercase().as_str() {
-        "utf-8" | "utf8" => Ok(text.as_bytes().to_vec()),
-        "utf-8-bom" => Ok([&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat()),
-        "utf-16le" => Ok([&[0xff, 0xfe][..], &utf16_bytes(text, true)].concat()),
-        "utf-16be" => Ok([&[0xfe, 0xff][..], &utf16_bytes(text, false)].concat()),
+        "utf-8" | "utf8" => Ok(text.into_bytes()),
+        "utf-8-bom" => {
+            const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+            let total_bytes_u64 = (text.len() as u64).saturating_add(UTF8_BOM.len() as u64);
+            validate_text_save_size(total_bytes_u64, max_bytes)?;
+            let total_bytes = text
+                .len()
+                .checked_add(UTF8_BOM.len())
+                .ok_or_else(|| AppError::invalid("Text save payload size overflow"))?;
+            let mut out = Vec::with_capacity(total_bytes);
+            out.extend_from_slice(&UTF8_BOM);
+            out.extend_from_slice(text.as_bytes());
+            Ok(out)
+        }
+        "utf-16le" => encode_utf16_bounded(&text, true, max_bytes),
+        "utf-16be" => encode_utf16_bounded(&text, false, max_bytes),
         "gbk" => {
-            let (encoded, _, had_errors) = encoding_rs::GBK.encode(text);
-            if had_errors {
-                return Err(AppError::invalid(
-                    "Document contains characters that cannot be represented in GBK; save as UTF-8 instead",
-                ));
+            let owned = {
+                let (encoded, _, had_errors) = encoding_rs::GBK.encode(&text);
+                if had_errors {
+                    return Err(AppError::invalid(
+                        "Document contains characters that cannot be represented in GBK; save as UTF-8 instead",
+                    ));
+                }
+                match encoded {
+                    std::borrow::Cow::Borrowed(_) => None,
+                    std::borrow::Cow::Owned(bytes) => Some(bytes),
+                }
+            };
+            match owned {
+                None => Ok(text.into_bytes()),
+                Some(bytes) => {
+                    validate_text_save_size(bytes.len() as u64, max_bytes)?;
+                    Ok(bytes)
+                }
             }
-            Ok(encoded.into_owned())
         }
         other => Err(AppError::invalid(format!(
             "Unsupported text encoding: {other}"
@@ -668,16 +686,38 @@ fn encode_text(text: &str, encoding: &str) -> AppResult<Vec<u8>> {
     }
 }
 
-fn utf16_bytes(text: &str, little_endian: bool) -> Vec<u8> {
-    text.encode_utf16()
-        .flat_map(|unit| {
-            if little_endian {
-                unit.to_le_bytes()
-            } else {
-                unit.to_be_bytes()
-            }
-        })
-        .collect()
+#[cfg(test)]
+fn encode_text(text: String, encoding: &str) -> AppResult<Vec<u8>> {
+    encode_text_bounded(text, encoding, u64::MAX)
+}
+
+fn encode_utf16_bounded(text: &str, little_endian: bool, max_bytes: u64) -> AppResult<Vec<u8>> {
+    let bom: [u8; 2] = if little_endian {
+        [0xff, 0xfe]
+    } else {
+        [0xfe, 0xff]
+    };
+    let utf16_units: u64 = text.chars().map(|ch| ch.len_utf16() as u64).sum();
+    let total_bytes_u64 = utf16_units
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(bom.len() as u64))
+        .unwrap_or(u64::MAX);
+    validate_text_save_size(total_bytes_u64, max_bytes)?;
+
+    let total_bytes = usize::try_from(total_bytes_u64)
+        .map_err(|_| AppError::invalid("Text save payload size overflow"))?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&bom);
+    for unit in text.encode_utf16() {
+        let bytes = if little_endian {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        };
+        out.extend_from_slice(&bytes);
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -850,7 +890,7 @@ mod tests {
     #[test]
     fn encode_text_gbk_encodes_valid_ascii_and_chinese_text() {
         for text in ["", "hello world 123", "你好，世界", "Hello 你好 2026"] {
-            let bytes = encode_text(text, "gbk").expect("valid GBK text should encode");
+            let bytes = encode_text(text.to_owned(), "gbk").expect("valid GBK text should encode");
             let (expected, _, had_errors) = encoding_rs::GBK.encode(text);
             assert!(!had_errors);
             assert_eq!(bytes, expected.as_ref());
@@ -861,7 +901,7 @@ mod tests {
         }
 
         let upper_bytes =
-            encode_text("中文测试", "GBK").expect("encoding name is case-insensitive");
+            encode_text("中文测试".to_owned(), "GBK").expect("encoding name is case-insensitive");
         let (expected, _, _) = encoding_rs::GBK.encode("中文测试");
         assert_eq!(upper_bytes, expected.as_ref());
     }
@@ -869,7 +909,7 @@ mod tests {
     #[test]
     fn encode_text_gbk_rejects_unmappable_characters() {
         for text in ["hello 😀✅", "你好 🚀", "한국어", "扩展汉字 𠀀"] {
-            let error = encode_text(text, "gbk")
+            let error = encode_text(text.to_owned(), "gbk")
                 .expect_err("unmappable GBK text must return an error instead of HTML entities");
             assert_eq!(error.code, crate::error::codes::INVALID_ARGUMENT);
             assert!(
@@ -879,7 +919,8 @@ mod tests {
             );
 
             // The same content still encodes cleanly as UTF-8.
-            let utf8 = encode_text(text, "utf-8").expect("UTF-8 should encode all Unicode text");
+            let utf8 = encode_text(text.to_owned(), "utf-8")
+                .expect("UTF-8 should encode all Unicode text");
             assert_eq!(utf8, text.as_bytes());
         }
     }
@@ -888,10 +929,92 @@ mod tests {
     fn encode_text_unicode_encodings_accept_characters_unmappable_in_gbk() {
         let text = "你好 🚀 😀";
         for encoding in ["utf-8", "utf-8-bom", "utf-16le", "utf-16be"] {
-            let encoded = encode_text(text, encoding)
+            let encoded = encode_text(text.to_owned(), encoding)
                 .unwrap_or_else(|err| panic!("{encoding} must not reject Unicode text: {err}"));
             assert!(!encoded.is_empty());
         }
+    }
+
+    #[test]
+    fn encode_text_utf8_and_ascii_gbk_reuse_input_buffer_without_copy() {
+        for encoding in ["utf-8", "utf8", "UTF-8", "gbk"] {
+            let text = String::from("hello world 1234567890");
+            let expected_ptr = text.as_ptr();
+            let expected_cap = text.capacity();
+            let encoded = encode_text_bounded(text, encoding, 1024)
+                .unwrap_or_else(|err| panic!("{encoding} should succeed: {err}"));
+            assert_eq!(encoded.as_ptr(), expected_ptr);
+            assert_eq!(encoded.capacity(), expected_cap);
+            assert_eq!(encoded, b"hello world 1234567890");
+        }
+    }
+
+    #[test]
+    fn encode_text_bom_and_utf16_preallocate_exact_capacity_and_encode_surrogates() {
+        let sample = "A你🚀𠀀";
+
+        let utf8_bom = encode_text(sample.to_owned(), "utf-8-bom").unwrap();
+        assert_eq!(utf8_bom.len(), 3 + sample.len());
+        assert_eq!(utf8_bom.capacity(), utf8_bom.len());
+        assert_eq!(&utf8_bom[..3], &[0xef, 0xbb, 0xbf]);
+        assert_eq!(&utf8_bom[3..], sample.as_bytes());
+
+        // 'A' (1 unit), '你' (1 unit), '🚀' (2 units), '𠀀' (2 units) => 6 UTF-16 code units = 12 bytes + 2 BOM = 14 bytes.
+        let expected_units: Vec<u16> = sample.encode_utf16().collect();
+        assert_eq!(expected_units.len(), 6);
+
+        let utf16_le = encode_text(sample.to_owned(), "utf-16le").unwrap();
+        assert_eq!(utf16_le.len(), 14);
+        assert_eq!(utf16_le.capacity(), utf16_le.len());
+        assert_eq!(&utf16_le[..2], &[0xff, 0xfe]);
+        let decoded_le: Vec<u16> = utf16_le[2..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        assert_eq!(decoded_le, expected_units);
+
+        let utf16_be = encode_text(sample.to_owned(), "utf-16be").unwrap();
+        assert_eq!(utf16_be.len(), 14);
+        assert_eq!(utf16_be.capacity(), utf16_be.len());
+        assert_eq!(&utf16_be[..2], &[0xfe, 0xff]);
+        let decoded_be: Vec<u16> = utf16_be[2..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect();
+        assert_eq!(decoded_be, expected_units);
+    }
+
+    #[test]
+    fn encode_text_bounded_handles_empty_bom_and_preallocation_limits() {
+        let empty_utf8_bom = encode_text_bounded(String::new(), "utf-8-bom", 3).unwrap();
+        assert_eq!(empty_utf8_bom, &[0xef, 0xbb, 0xbf]);
+        assert_eq!(empty_utf8_bom.capacity(), 3);
+
+        let err = encode_text_bounded(String::new(), "utf-8-bom", 2).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+        assert_eq!(err.details.as_ref().unwrap()["actualBytes"], 3);
+        assert_eq!(err.details.as_ref().unwrap()["limitBytes"], 2);
+
+        for (encoding, expected_bom) in [("utf-16le", [0xff, 0xfe]), ("utf-16be", [0xfe, 0xff])] {
+            let empty_utf16 = encode_text_bounded(String::new(), encoding, 2).unwrap();
+            assert_eq!(empty_utf16, expected_bom);
+            assert_eq!(empty_utf16.capacity(), 2);
+
+            let err = encode_text_bounded(String::new(), encoding, 1).unwrap_err();
+            assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+            assert_eq!(err.details.as_ref().unwrap()["actualBytes"], 2);
+            assert_eq!(err.details.as_ref().unwrap()["limitBytes"], 1);
+        }
+
+        // 2 supplementary chars => 8 UTF-8 bytes, 4 UTF-16 code units => 10 UTF-16 bytes with BOM.
+        let err = encode_text_bounded("🚀𠀀".to_owned(), "utf-16be", 9).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+        assert_eq!(err.details.as_ref().unwrap()["actualBytes"], 10);
+        assert_eq!(err.details.as_ref().unwrap()["limitBytes"], 9);
+
+        let ok = encode_text_bounded("🚀𠀀".to_owned(), "utf-16be", 10).unwrap();
+        assert_eq!(ok.len(), 10);
+        assert_eq!(ok.capacity(), 10);
     }
 
     #[test]
@@ -909,19 +1032,19 @@ mod tests {
 
     #[test]
     fn encode_text_bounded_enforces_pre_and_post_encode_limits() {
-        let error = encode_text_bounded("你好世界", "gbk", 8).unwrap_err();
+        let error = encode_text_bounded("你好世界".to_owned(), "gbk", 8).unwrap_err();
         assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
         assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 12);
 
-        let error = encode_text_bounded("abcde", "utf-16le", 10).unwrap_err();
+        let error = encode_text_bounded("abcde".to_owned(), "utf-16le", 10).unwrap_err();
         assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
         assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 12);
 
-        let error = encode_text_bounded("12345678", "utf-8-bom", 10).unwrap_err();
+        let error = encode_text_bounded("12345678".to_owned(), "utf-8-bom", 10).unwrap_err();
         assert_eq!(error.code, crate::error::codes::FILE_TOO_LARGE);
         assert_eq!(error.details.as_ref().unwrap()["actualBytes"], 11);
 
-        let ok = encode_text_bounded("1234567", "utf-8-bom", 10).unwrap();
+        let ok = encode_text_bounded("1234567".to_owned(), "utf-8-bom", 10).unwrap();
         assert_eq!(ok.len(), 10);
     }
 
