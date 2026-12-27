@@ -46,6 +46,12 @@ import { PdfPageOrganizer } from './PdfPageOrganizer'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage, preparePdfImageBytes } from '../pdf/pdf-image-import'
 import { createPdfPrintController, type PdfPrintController, type PdfPrintProgress } from '../pdf-print'
+import {
+  cancelPendingConflictReload,
+  rejectPendingConflictReload,
+  resolvePendingConflictReload,
+  type PendingConflictReload,
+} from '../utils/save-conflict'
 
 interface PdfViewerProps {
   filePath: string
@@ -402,7 +408,7 @@ export function PdfViewer({
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
   const baselineRef = useRef<FileStatInfo | null>(null)
   const dirtyRef = useRef(false)
-  const pendingConflictReloadRef = useRef<string | null>(null)
+  const pendingConflictReloadRef = useRef<PendingConflictReload | null>(null)
   const queuedEditsRef = useRef(0)
   const editEpochRef = useRef(0)
 
@@ -822,7 +828,11 @@ export function PdfViewer({
     },
     retry: () => setReloadToken(value => value + 1),
     failed: (message, code) => {
-      if (pendingConflictReloadRef.current === filePath) pendingConflictReloadRef.current = null
+      rejectPendingConflictReload(
+        pendingConflictReloadRef,
+        filePath,
+        new MuPdfClientError(code ?? 'reload-failed', message),
+      )
       setLoading(false)
       setError(message)
       setErrorCode(code ?? null)
@@ -862,8 +872,11 @@ export function PdfViewer({
       setTextLayerVersion((value) => value + 1)
       mutationQueueRef.current = Promise.resolve()
       baselineRef.current = null
-      if (pendingConflictReloadRef.current !== filePath) {
-        pendingConflictReloadRef.current = null
+      if (pendingConflictReloadRef.current?.filePath !== filePath) {
+        cancelPendingConflictReload(pendingConflictReloadRef, {
+          preserveFilePath: filePath,
+          reason: 'Conflict reload cancelled due to file switch',
+        })
         dirtyRef.current = false
       }
       queuedEditsRef.current = 0
@@ -958,11 +971,10 @@ export function PdfViewer({
       }
       baselineRef.current = stat.exists ? stat : null
       setLoading(false)
-      if (pendingConflictReloadRef.current === filePath) {
-        pendingConflictReloadRef.current = null
+      resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
         dirtyRef.current = false
         onSaveSuccess()
-      }
+      })
       onReady()
     },
   })
@@ -972,6 +984,9 @@ export function PdfViewer({
   useEffect(() => () => {
     dragDetachRef.current?.()
     dragDetachRef.current = null
+    cancelPendingConflictReload(pendingConflictReloadRef, {
+      reason: 'Conflict reload cancelled because editor unmounted',
+    })
   }, [])
 
   usePdfPageVisibility({

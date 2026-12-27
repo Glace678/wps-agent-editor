@@ -9,6 +9,11 @@ import { pdfMessage } from '../pdf/pdf-messages'
 import { editedPdfName, errorMessage, exportedImageName, exportedPdfName, samePath } from '../pdf/pdf-viewer-utils'
 import { resolvePdfSaveTarget } from '../pdf/pdf-save-target'
 import { saveFileBuffer, toArrayBuffer } from '../utils/file-io'
+import {
+  beginPendingConflictReload,
+  cancelPendingConflictReload,
+  type PendingConflictReload,
+} from '../utils/save-conflict'
 
 export type PdfExportFormat = 'pdf' | 'png'
 
@@ -26,7 +31,7 @@ interface PdfSaveInputs {
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   dirtyRef: MutableRefObject<boolean>
   baselineRef: MutableRefObject<FileStatInfo | null>
-  pendingConflictReloadRef?: MutableRefObject<string | null>
+  pendingConflictReloadRef?: MutableRefObject<PendingConflictReload | null>
   editEpochRef: MutableRefObject<number>
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
@@ -83,6 +88,7 @@ export function usePdfSave({
       throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to save or a save is already in progress')
     }
     const current = () => clientRef.current === client
+    let awaitingConflictReload = false
     savingOwner.current = client
     setSavingClient(client)
     try {
@@ -103,9 +109,15 @@ export function usePdfSave({
       if (!current() || target.action === 'stale') throw staleDocument()
       if (target.action === 'cancelled') throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
       if (target.action === 'reload') {
-        if (pendingConflictReloadRef) pendingConflictReloadRef.current = filePath
+        const pendingReload = pendingConflictReloadRef
+          ? beginPendingConflictReload(pendingConflictReloadRef, filePath)
+          : null
         preserveViewForReload()
         requestReload()
+        if (pendingReload) {
+          awaitingConflictReload = true
+          await pendingReload.promise
+        }
         return
       }
       const sameTarget = samePath(target.path, filePath)
@@ -189,7 +201,7 @@ export function usePdfSave({
         setCurrentFile(target.path, target.path.split(/[/\\]/).pop() || target.path)
       }
     } catch (cause) {
-      if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
+      if (!awaitingConflictReload && current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
         window.alert(errorMessage(cause))
       }
       throw cause
@@ -207,6 +219,14 @@ export function usePdfSave({
     onRegisterSave(saveDocument)
     return () => onRegisterSave(null)
   }, [onRegisterSave, saveDocument])
+
+  useEffect(() => () => {
+    if (pendingConflictReloadRef) {
+      cancelPendingConflictReload(pendingConflictReloadRef, {
+        reason: 'Conflict reload cancelled because editor unmounted',
+      })
+    }
+  }, [pendingConflictReloadRef])
 
   const saveInlineText = useCallback(() => {
     void saveDocument().catch((cause: unknown) => {

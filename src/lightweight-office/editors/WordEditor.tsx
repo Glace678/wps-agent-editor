@@ -27,7 +27,16 @@ import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState } from './word-dirty-state'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
-import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../utils/save-conflict'
+import {
+  beginPendingConflictReload,
+  cancelPendingConflictReload,
+  checkSaveConflict,
+  rejectPendingConflictReload,
+  resolvePendingConflictReload,
+  type FileBaselineStat,
+  type PendingConflictReload,
+  type SaveConflictDecision,
+} from '../utils/save-conflict'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import {
@@ -538,7 +547,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   // Stat of the file as last loaded/saved; compared before overwriting to
   // detect an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
-  const pendingConflictReloadRef = useRef<string | null>(null)
+  const pendingConflictReloadRef = useRef<PendingConflictReload | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const [loadedDocument, setLoadedDocument] = useState<{
     path: string
@@ -1007,9 +1016,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
     isReadyRef.current = false
-    dirtyStateRef.current.reset()
-    if (pendingConflictReloadRef.current !== filePath) {
-      pendingConflictReloadRef.current = null
+    if (pendingConflictReloadRef.current?.filePath !== filePath) {
+      cancelPendingConflictReload(pendingConflictReloadRef, {
+        preserveFilePath: filePath,
+        reason: 'Conflict reload cancelled due to file switch',
+      })
+      dirtyStateRef.current.reset()
     }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
@@ -1054,9 +1066,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
         if (!cancelled) {
-          if (pendingConflictReloadRef.current === filePath) {
-            pendingConflictReloadRef.current = null
-          }
+          rejectPendingConflictReload(pendingConflictReloadRef, filePath, err)
           setErrorDetail(formatWordConverterErrorDetail(err))
           setError(isLegacy ? 'legacy' : 'document')
         }
@@ -1069,7 +1079,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
       isReadyRef.current = false
       isInitializedRef.current = false
-      dirtyStateRef.current.reset()
+      if (pendingConflictReloadRef.current?.filePath !== filePath) {
+        dirtyStateRef.current.reset()
+      }
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
         initGateTimerRef.current = null
@@ -1082,6 +1094,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       documentBridge.clear()
     }
   }, [clearViewSnapshotTimer, filePath, reloadToken])
+
+  useEffect(() => () => {
+    cancelPendingConflictReload(pendingConflictReloadRef, {
+      reason: 'Conflict reload cancelled because editor unmounted',
+    })
+  }, [])
 
   // 缩放走 SuperDoc 原生 API：外部 CSS zoom 会破坏它的指针坐标换算（无法编辑）
   const zoomRef = useRef(zoom)
@@ -1685,8 +1703,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         })
         if (instanceRef.current !== instance) return
         if (decision === 'reload') {
-          pendingConflictReloadRef.current = filePath
+          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           setReloadToken((value) => value + 1)
+          await pendingReload.promise
           return
         }
       }
@@ -2143,11 +2162,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             setSuperdocInstance(event.superdoc)
             documentBridge.setWord(event.superdoc, savePathRef.current)
             isReadyRef.current = true
-            if (pendingConflictReloadRef.current === filePath) {
-              pendingConflictReloadRef.current = null
+            resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
               dirtyStateRef.current.reset()
               onSaveSuccess()
-            }
+            })
             onReady()
             // 延迟启用 dirty 检测，避免初始化时的更新触发；真实用户编辑手势会立即解锁。
             if (initGateTimerRef.current != null) clearTimeout(initGateTimerRef.current)
@@ -2273,9 +2291,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           onException={(event) => {
             recordWordExportException(activeExportRef, event.error)
             console.error('[WordEditor] editor exception:', event.error)
-            if (pendingConflictReloadRef.current === filePath) {
-              pendingConflictReloadRef.current = null
-            }
+            rejectPendingConflictReload(
+              pendingConflictReloadRef,
+              filePath,
+              event.error ?? new Error('Word editor failed to reload document'),
+            )
             setError(isLegacyWordFile(filePath) ? 'legacy' : 'document')
           }}
         />

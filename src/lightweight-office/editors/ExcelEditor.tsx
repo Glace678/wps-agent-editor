@@ -13,7 +13,15 @@ import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
 import { parseA1Ref } from '../agent/excel-document-ops'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
-import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
+import {
+  beginPendingConflictReload,
+  cancelPendingConflictReload,
+  checkSaveConflict,
+  rejectPendingConflictReload,
+  resolvePendingConflictReload,
+  type FileBaselineStat,
+  type PendingConflictReload,
+} from '../utils/save-conflict'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
@@ -101,7 +109,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // File stat captured at open/save; compared before overwriting to detect
   // an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
-  const pendingConflictReloadRef = useRef<string | null>(null)
+  const pendingConflictReloadRef = useRef<PendingConflictReload | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const readyRef = useRef(false)
   const loadGenerationRef = useRef(0)
@@ -232,8 +240,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     suppressDirtyRef.current = true
     baselineFingerprintRef.current = ''
     lastContentSnapshotRef.current = null
-    if (pendingConflictReloadRef.current !== filePath) {
-      pendingConflictReloadRef.current = null
+    if (pendingConflictReloadRef.current?.filePath !== filePath) {
+      cancelPendingConflictReload(pendingConflictReloadRef, {
+        preserveFilePath: filePath,
+        reason: 'Conflict reload cancelled due to file switch',
+      })
       dirtyReportedRef.current = false
     }
     cancelPendingDirtyCheck()
@@ -319,9 +330,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       } catch (err) {
         console.error('[ExcelEditor] 加载错误:', err)
         if (!cancelled) {
-          if (pendingConflictReloadRef.current === filePath) {
-            pendingConflictReloadRef.current = null
-          }
+          rejectPendingConflictReload(pendingConflictReloadRef, filePath, err)
           setLoadError(AppError.from(err))
         }
       }
@@ -336,6 +345,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       documentBridge.clear()
     }
   }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
+
+  useEffect(() => () => {
+    cancelPendingConflictReload(pendingConflictReloadRef, {
+      reason: 'Conflict reload cancelled because editor unmounted',
+    })
+  }, [])
 
   useEffect(() => {
     onRegisterSave(() => {
@@ -359,9 +374,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           : 'proceed'
         if (!isCurrent()) throw new Error(t('errors.cancelled'))
         if (decision === 'reload') {
-          pendingConflictReloadRef.current = filePath
+          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           cancelPendingDirtyCheck()
           setReloadToken((value) => value + 1)
+          await pendingReload.promise
           return
         }
 
@@ -594,11 +610,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     documentBridge.setExcel(api, filePath)
     if (readyRef.current) return
     readyRef.current = true
-    if (pendingConflictReloadRef.current === filePath) {
-      pendingConflictReloadRef.current = null
+    resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
       dirtyReportedRef.current = false
       onSaveSuccessRef.current()
-    }
+    })
     // Wait for Fortune's post-mount normalization, then lock the clean baseline.
     // (Single rAF was too short �?click/selection still looked "dirty".)
     cancelBaselineSettle()
