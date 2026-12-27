@@ -1,4 +1,5 @@
 import { desktopApi } from '@/platform'
+import { onProviderCatalogMutated } from '@/platform/desktop'
 import {
   useCallback,
   useEffect,
@@ -19,6 +20,7 @@ import {
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { modelDisplayName, stripCustomPrefix } from '@/lib/agent-model'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -27,9 +29,11 @@ import type { AuthStatus, ProviderDefinition, ProviderModel } from '@/types/prov
 const INITIAL_VISIBLE_MODELS = 80
 const VISIBLE_MODELS_STEP = 80
 const LOAD_MORE_THRESHOLD_PX = 120
-const OLLAMA_DETECT_CACHE_TTL_MS = 30_000
+export const OLLAMA_DETECT_CACHE_TTL_MS = 30_000
+export const OLLAMA_DETECT_NEGATIVE_CACHE_TTL_MS = 2_000
+export const OLLAMA_DETECT_CACHE_MAX_ENTRIES = 32
 
-interface OllamaDetectResult {
+export interface OllamaDetectResult {
   available: boolean
   models: string[]
 }
@@ -37,27 +41,54 @@ interface OllamaDetectResult {
 interface OllamaDetectCacheEntry {
   value: OllamaDetectResult
   expiresAt: number
+  lastAccessedAt: number
 }
 
 const ollamaDetectCache = new Map<string, OllamaDetectCacheEntry>()
 const ollamaDetectInFlight = new Map<string, Promise<OllamaDetectResult>>()
+let ollamaDetectGeneration = 0
 
 function getOllamaCacheKey(api: string | undefined): string {
   return api ?? ''
 }
 
-function getCachedOllamaDetection(api: string | undefined): OllamaDetectResult | null {
+function setCachedOllamaDetection(key: string, value: OllamaDetectResult, now: number): void {
+  const ttlMs = value.available
+    ? OLLAMA_DETECT_CACHE_TTL_MS
+    : OLLAMA_DETECT_NEGATIVE_CACHE_TTL_MS
+  ollamaDetectCache.delete(key)
+  ollamaDetectCache.set(key, {
+    value,
+    expiresAt: now + ttlMs,
+    lastAccessedAt: now,
+  })
+  while (ollamaDetectCache.size > OLLAMA_DETECT_CACHE_MAX_ENTRIES) {
+    const oldestKey = ollamaDetectCache.keys().next().value
+    if (oldestKey === undefined) break
+    ollamaDetectCache.delete(oldestKey)
+  }
+}
+
+export function getOllamaDetectCacheSize(): number {
+  return ollamaDetectCache.size
+}
+
+export function getCachedOllamaDetection(api: string | undefined): OllamaDetectResult | null {
   const key = getOllamaCacheKey(api)
   const entry = ollamaDetectCache.get(key)
   if (!entry) return null
-  if (entry.expiresAt <= Date.now()) {
+  const now = Date.now()
+  if (entry.expiresAt <= now) {
     ollamaDetectCache.delete(key)
     return null
   }
+  entry.lastAccessedAt = now
+  ollamaDetectCache.delete(key)
+  ollamaDetectCache.set(key, entry)
   return entry.value
 }
 
-function detectOllamaWithCache(
+export function detectOllamaWithCache(
   api: string | undefined,
   probe: () => Promise<OllamaDetectResult>,
 ): Promise<OllamaDetectResult> {
@@ -68,16 +99,16 @@ function detectOllamaWithCache(
   const existing = ollamaDetectInFlight.get(key)
   if (existing) return existing
 
+  const generation = ollamaDetectGeneration
   const promise = probe()
     .then((result) => {
       const normalized: OllamaDetectResult = {
         available: Boolean(result?.available),
         models: Array.isArray(result?.models) ? result.models : [],
       }
-      ollamaDetectCache.set(key, {
-        value: normalized,
-        expiresAt: Date.now() + OLLAMA_DETECT_CACHE_TTL_MS,
-      })
+      if (generation === ollamaDetectGeneration) {
+        setCachedOllamaDetection(key, normalized, Date.now())
+      }
       return normalized
     })
     .finally(() => {
@@ -89,6 +120,34 @@ function detectOllamaWithCache(
   ollamaDetectInFlight.set(key, promise)
   return promise
 }
+
+export function evictIdleOllamaDetectCache(
+  maxAgeMs: number,
+  now: number = Date.now(),
+): number {
+  let evicted = 0
+  for (const [key, entry] of [...ollamaDetectCache.entries()]) {
+    if (entry.expiresAt <= now || now - entry.lastAccessedAt >= maxAgeMs) {
+      ollamaDetectCache.delete(key)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
+export function invalidateOllamaDetectCache(): void {
+  ollamaDetectGeneration += 1
+  ollamaDetectCache.clear()
+  ollamaDetectInFlight.clear()
+}
+
+onProviderCatalogMutated(invalidateOllamaDetectCache)
+
+registerCacheEvictionParticipant({
+  id: 'ollamaDetectCache',
+  evictIdle: evictIdleOllamaDetectCache,
+  clear: invalidateOllamaDetectCache,
+})
 
 interface ModelPickerGroup {
   provider: ProviderDefinition

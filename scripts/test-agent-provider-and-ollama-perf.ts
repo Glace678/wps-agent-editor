@@ -360,7 +360,9 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
           export const SlidersHorizontal = Icon;
         `,
         '@/platform': `export const { desktopApi } = globalThis.${globalKey}.platform;`,
+        '@/platform/desktop': `export const onProviderCatalogMutated = () => () => {};`,
         '@/lib/agent-model': `export const { modelDisplayName, stripCustomPrefix } = globalThis.${globalKey}.agentModel;`,
+        '@/lib/cache-lifecycle': `export const registerCacheEvictionParticipant = () => () => {};`,
         '@/lib/provider-catalog-cache': `export const { loadProviderCatalog } = globalThis.${globalKey}.catalogCache;`,
         '@/lib/provider-search': `export const { createProviderSearchIndex, searchProviderIndex, searchProviders } = globalThis.${globalKey}.providerSearch;`,
         '@/lib/i18n/runtime': `export const { useTranslation } = globalThis.${globalKey}.i18n;`,

@@ -98,6 +98,7 @@ export const STRUCTURAL_TESTS = [
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-catalog.mjs',
   'test-office-shortcuts-listener.mjs',
+  'test-ollama-cache-and-picker-catalog-sync.ts',
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
   'test-pdf-annotation-incremental-index.ts',
