@@ -8,8 +8,10 @@ import {
 } from '../src/lightweight-office/pdf/mupdf-engine'
 import {
   findEditableAnnotation,
+  invalidateAnnotationIndex,
   isAnnotationIndexReady,
   listAnnotations,
+  markDocumentSaved,
   mutationResult,
   mutationTransfer,
   openResult,
@@ -26,7 +28,10 @@ import {
 import type {
   PdfAnnotationRecord,
   PdfImageAnnotationRecord,
+  PdfMutationResult,
   PdfTextAnnotationRecord,
+  PdfWorkerRequest,
+  PdfWorkerResponse,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
@@ -339,6 +344,207 @@ function median(values: readonly number[]): number {
     : sorted[mid]!
 }
 
+function percentile(values: readonly number[], p: number): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))
+  return sorted[index]!
+}
+
+async function testMarkSavedWorkerReusesAnnotationIndex(): Promise<void> {
+  const pageCount = 20
+  const pdfBytes = createMultiPagePdf(pageCount)
+  const listeners: Array<(event: { data: PdfWorkerRequest }) => void> = []
+  const pendingResponses = new Map<string, (response: PdfWorkerResponse) => void>()
+
+  const workerSelf = {
+    addEventListener(type: string, listener: (event: { data: PdfWorkerRequest }) => void) {
+      if (type === 'message') listeners.push(listener)
+    },
+    postMessage(response: PdfWorkerResponse) {
+      const resolve = pendingResponses.get(response.requestId)
+      if (resolve) {
+        pendingResponses.delete(response.requestId)
+        resolve(response)
+      }
+    },
+  }
+
+  const hadSelf = Object.prototype.hasOwnProperty.call(globalThis, 'self')
+  const previousSelf = (globalThis as { self?: unknown }).self
+  Object.defineProperty(globalThis, 'self', {
+    value: workerSelf,
+    configurable: true,
+    writable: true,
+  })
+
+  const sendWorkerRequest = (request: PdfWorkerRequest): Promise<PdfWorkerResponse> => new Promise((resolve) => {
+    pendingResponses.set(request.requestId, resolve)
+    for (const listener of listeners) {
+      listener({ data: request })
+    }
+  })
+
+  const originalProtoLoadPage = mupdf.PDFDocument.prototype.loadPage
+  try {
+    await import('../src/lightweight-office/pdf/mupdf.worker')
+
+    const documentId = 'mark-saved-worker-20p'
+    const openResp = await sendWorkerRequest({
+      type: 'open',
+      requestId: 'req-open',
+      documentId,
+      data: Uint8Array.from(pdfBytes).buffer,
+    })
+    assert.equal(openResp.ok, true, 'worker open must succeed')
+
+    const noteOnPage7 = makeTextRecord(7, 'Note before markSaved')
+    const upsertResp = await sendWorkerRequest({
+      type: 'upsertText',
+      requestId: 'req-upsert',
+      documentId,
+      annotation: noteOnPage7,
+    })
+    assert.equal(upsertResp.ok, true, 'worker upsertText must succeed')
+    const afterUpsert = upsertResp.result as PdfMutationResult
+    assert.equal(afterUpsert.dirty, true, 'document must be dirty after upsertText')
+    assert.equal(afterUpsert.canUndo, true, 'canUndo must be true after upsertText')
+    assert.equal(afterUpsert.annotations.length, 1, 'expected 1 annotation after upsertText')
+
+    let markSavedLoadPageCalls = 0
+    mupdf.PDFDocument.prototype.loadPage = function patchedLoadPage(
+      this: InstanceType<typeof mupdf.PDFDocument>,
+      pageIndex: number,
+    ) {
+      markSavedLoadPageCalls += 1
+      return originalProtoLoadPage.call(this, pageIndex)
+    }
+
+    const markSavedResp = await sendWorkerRequest({
+      type: 'markSaved',
+      requestId: 'req-mark-saved',
+      documentId,
+    })
+    mupdf.PDFDocument.prototype.loadPage = originalProtoLoadPage
+
+    assert.equal(markSavedResp.ok, true, 'worker markSaved must succeed')
+    const afterMarkSaved = markSavedResp.result as PdfMutationResult
+    assert.equal(afterMarkSaved.dirty, false, 'markSaved must clear dirty flag')
+    assert.equal(afterMarkSaved.canUndo, true, 'markSaved must preserve canUndo')
+    assert.equal(afterMarkSaved.canRedo, false, 'markSaved must preserve canRedo')
+    assert.deepEqual(
+      afterMarkSaved.annotations,
+      afterUpsert.annotations,
+      'markSaved must return annotations identical to pre-save state',
+    )
+    assert.equal(
+      markSavedLoadPageCalls,
+      0,
+      `markSaved must reuse the incremental annotation index with 0 loadPage calls, got ${markSavedLoadPageCalls}`,
+    )
+
+    const closeResp = await sendWorkerRequest({
+      type: 'close',
+      requestId: 'req-close',
+      documentId,
+    })
+    assert.equal(closeResp.ok, true, 'worker close must succeed')
+  } finally {
+    mupdf.PDFDocument.prototype.loadPage = originalProtoLoadPage
+    if (hadSelf) {
+      Object.defineProperty(globalThis, 'self', {
+        value: previousSelf,
+        configurable: true,
+        writable: true,
+      })
+    } else {
+      delete (globalThis as { self?: unknown }).self
+    }
+  }
+
+  // Edge case: when the annotation index is invalidated (e.g. after journal checkpoint),
+  // mutationResult(state, { dirtyPages: [] }) must safely fall back to listAnnotations.
+  const fallbackState = createDocumentState(pdfBytes, 'mark-saved-fallback-20p')
+  try {
+    openResult(fallbackState)
+    const note = makeTextRecord(3, 'Note surviving invalidated index')
+    withOperation(fallbackState, 'Add note', () => {
+      upsertTextAnnotation(fallbackState, note)
+    })
+    mutationResult(fallbackState, { dirtyPages: [3] })
+    invalidateAnnotationIndex(fallbackState)
+    assert.equal(isAnnotationIndexReady(fallbackState), false)
+
+    markDocumentSaved(fallbackState)
+    const fallbackResult = mutationResult(fallbackState, { dirtyPages: [] })
+    assert.equal(fallbackResult.dirty, false)
+    assert.equal(isAnnotationIndexReady(fallbackState), true, 'fallback must rebuild annotation index')
+    assert.equal(fallbackResult.annotations.length, 1)
+    assert.equal(fallbackResult.annotations[0]?.id, note.id)
+    assertMatchesFreshScan('markSaved fallback after index invalidation', fallbackState, fallbackResult.annotations)
+  } finally {
+    destroyDocumentState(fallbackState)
+  }
+}
+
+interface MarkSavedBenchSummary {
+  pageCount: number
+  rounds: number
+  baselineMedianMs: number
+  baselineP95Ms: number
+  incrementalMedianMs: number
+  incrementalP95Ms: number
+  speedup: number
+}
+
+function runMarkSavedAbBenchmark(pageCount = 300, rounds = 7): MarkSavedBenchSummary {
+  const pdfBytes = createMultiPagePdf(pageCount)
+  const state = createDocumentState(pdfBytes, `bench-mark-saved-${pageCount}p`)
+  try {
+    openResult(state)
+    const note = makeTextRecord(Math.floor(pageCount / 2), 'MarkSaved benchmark note')
+    withOperation(state, 'Seed markSaved bench', () => {
+      upsertTextAnnotation(state, note)
+    })
+    mutationResult(state, { dirtyPages: [note.pageIndex] })
+    markDocumentSaved(state)
+
+    // Warmup both paths once before timing.
+    const warmupBaseline = mutationResult(state)
+    const warmupIncremental = mutationResult(state, { dirtyPages: [] })
+    assert.deepEqual(warmupIncremental.annotations, warmupBaseline.annotations)
+    assert.equal(warmupIncremental.dirty, false)
+
+    const baselineLatencies: number[] = []
+    const incrementalLatencies: number[] = []
+    for (let round = 0; round < rounds; round += 1) {
+      const tBase0 = performance.now()
+      const baseRes = mutationResult(state)
+      baselineLatencies.push(performance.now() - tBase0)
+
+      const tInc0 = performance.now()
+      const incRes = mutationResult(state, { dirtyPages: [] })
+      incrementalLatencies.push(performance.now() - tInc0)
+
+      assert.equal(incRes.dirty, false)
+      assert.deepEqual(incRes.annotations, baseRes.annotations)
+    }
+
+    const baselineMedianMs = median(baselineLatencies)
+    const incrementalMedianMs = median(incrementalLatencies)
+    return {
+      pageCount,
+      rounds,
+      baselineMedianMs,
+      baselineP95Ms: percentile(baselineLatencies, 0.95),
+      incrementalMedianMs,
+      incrementalP95Ms: percentile(incrementalLatencies, 0.95),
+      speedup: baselineMedianMs / Math.max(incrementalMedianMs, 0.001),
+    }
+  } finally {
+    destroyDocumentState(state)
+  }
+}
+
 interface BenchmarkSummary {
   pageCount: number
   baselineMedianMs: number
@@ -483,8 +689,22 @@ async function main(): Promise<void> {
   await initializeMuPdf()
 
   testTargetedLookupParityAndStoreTrimming()
+  await testMarkSavedWorkerReusesAnnotationIndex()
 
   const budgetFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR ?? '1') || 1)
+  const markSavedBench = runMarkSavedAbBenchmark(300, 7)
+  console.log(
+    `[bench markSaved ${markSavedBench.pageCount}p x${markSavedBench.rounds}] `
+    + `baseline median=${markSavedBench.baselineMedianMs.toFixed(2)}ms (p95=${markSavedBench.baselineP95Ms.toFixed(2)}ms) `
+    + `incremental median=${markSavedBench.incrementalMedianMs.toFixed(2)}ms (p95=${markSavedBench.incrementalP95Ms.toFixed(2)}ms) `
+    + `speedup=${markSavedBench.speedup.toFixed(1)}x`,
+  )
+  const minMarkSavedSpeedup = Math.max(2, 5 / budgetFactor)
+  assert.ok(
+    markSavedBench.speedup >= minMarkSavedSpeedup,
+    `markSaved 300p: expected median speedup >= ${minMarkSavedSpeedup.toFixed(1)}x, got ${markSavedBench.speedup.toFixed(1)}x`,
+  )
+
   for (const pageCount of [200, 500]) {
     const summary = runAbBenchmark(pageCount, 5)
     console.log(

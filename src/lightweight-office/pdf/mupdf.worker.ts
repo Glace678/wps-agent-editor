@@ -412,7 +412,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'markSaved') {
     markDocumentSaved(state)
-    const result = mutationResult(state)
+    const result = mutationResult(state, { dirtyPages: [] })
     return {
       result,
       transfer: mutationTransfer(result),
