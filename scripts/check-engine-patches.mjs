@@ -15,7 +15,9 @@ function check(condition, message) {
 }
 
 function readText(target) {
-  return readFileSync(target, 'utf8')
+  // Normalize CRLF -> LF because Git on Windows runners checks out patches/*.patch
+  // with CRLF and patch-package preserves those \r bytes in inserted lines.
+  return readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
 }
 function installedVersion(packageDir) {
   const manifest = JSON.parse(readText(path.join(root, 'node_modules', packageDir, 'package.json')))
