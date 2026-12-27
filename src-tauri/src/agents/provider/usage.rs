@@ -62,6 +62,10 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
     let incoming = openai_usage(Some(reported));
     let explicit_miss = uint(reported.get("prompt_cache_miss_tokens"));
     let explicit_total = uint(reported.get("total_tokens"));
+    let was_measured = usage.measured;
+    let prev_prompt_tokens = usage.prompt_tokens;
+    let prev_cache_read_tokens = usage.cache_read_tokens;
+    let prev_cache_write_tokens = usage.cache_write_tokens;
     usage.measured |= incoming.measured;
     if incoming.prompt_tokens > 0 {
         usage.prompt_tokens = incoming.prompt_tokens;
@@ -78,19 +82,24 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
     if incoming.reasoning_tokens > 0 {
         usage.reasoning_tokens = incoming.reasoning_tokens;
     }
+    let prompt_or_cache_changed = usage.prompt_tokens != prev_prompt_tokens
+        || usage.cache_read_tokens != prev_cache_read_tokens
+        || usage.cache_write_tokens != prev_cache_write_tokens;
     if usage.measured {
-        usage.cache_miss_tokens = explicit_miss.unwrap_or_else(|| {
-            usage
+        if let Some(miss) = explicit_miss {
+            usage.cache_miss_tokens = miss;
+        } else if !was_measured || prompt_or_cache_changed {
+            usage.cache_miss_tokens = usage
                 .prompt_tokens
                 .saturating_sub(usage.cache_read_tokens)
-                .saturating_sub(usage.cache_write_tokens)
-        });
+                .saturating_sub(usage.cache_write_tokens);
+        }
     }
     let computed_total = usage.prompt_tokens.saturating_add(usage.completion_tokens);
-    match explicit_total {
-        Some(total) if total > 0 => usage.total_tokens = total,
-        _ => usage.total_tokens = usage.total_tokens.max(computed_total),
-    }
+    usage.total_tokens = usage
+        .total_tokens
+        .max(computed_total)
+        .max(explicit_total.unwrap_or(0));
     usage.refresh_hit_rate();
 }
 
@@ -148,9 +157,88 @@ pub(super) fn google_usage(value: Option<&Value>) -> AgentCacheUsage {
         completion_tokens: completion,
         reasoning_tokens: reasoning,
         total_tokens: uint(value.get("totalTokenCount"))
+            .filter(|&total| total > 0)
             .unwrap_or_else(|| prompt.saturating_add(completion).saturating_add(reasoning)),
         hit_rate: 0.0,
     };
     usage.refresh_hit_rate();
     usage
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_openai_stream_usage_preserves_monotonic_total_and_explicit_cache_miss() {
+        let mut usage = AgentCacheUsage {
+            requests: 1,
+            ..AgentCacheUsage::default()
+        };
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 1000,
+                "prompt_cache_miss_tokens": 200,
+                "total_tokens": 1200
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.cache_read_tokens, 1000);
+        assert_eq!(usage.cache_miss_tokens, 200);
+        assert_eq!(usage.total_tokens, 1200);
+        assert!((usage.hit_rate - (1000.0 / 1200.0)).abs() < 1e-9);
+
+        // Chunk 2 sends completion delta and a smaller chunk-local total_tokens
+        // without repeating prompt_cache_miss_tokens.
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "completion_tokens": 50,
+                "total_tokens": 50
+            }),
+        );
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.total_tokens, 1200);
+        assert_eq!(usage.cache_miss_tokens, 200);
+        assert!((usage.hit_rate - (1000.0 / 1200.0)).abs() < 1e-9);
+
+        // Chunk 3 repeats identical prompt and cache counts without
+        // prompt_cache_miss_tokens; earlier explicit miss count must stay intact.
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 1000,
+                "completion_tokens": 50
+            }),
+        );
+        assert_eq!(usage.total_tokens, 1200);
+        assert_eq!(usage.cache_miss_tokens, 200);
+        assert!((usage.hit_rate - (1000.0 / 1200.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn google_usage_falls_back_to_component_sum_when_total_token_count_is_zero() {
+        let usage = google_usage(Some(&json!({
+            "promptTokenCount": 600,
+            "candidatesTokenCount": 300,
+            "thoughtsTokenCount": 100,
+            "totalTokenCount": 0
+        })));
+        assert_eq!(usage.prompt_tokens, 600);
+        assert_eq!(usage.completion_tokens, 300);
+        assert_eq!(usage.reasoning_tokens, 100);
+        assert_eq!(usage.total_tokens, 1000);
+
+        let all_zero = google_usage(Some(&json!({
+            "promptTokenCount": 0,
+            "candidatesTokenCount": 0,
+            "thoughtsTokenCount": 0,
+            "totalTokenCount": 0
+        })));
+        assert_eq!(all_zero.total_tokens, 0);
+    }
 }
