@@ -292,8 +292,17 @@ for (const dir of ['es', 'lib']) {
   const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
   check(
     gpSrc.includes('yy.toFormulaError')
-      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
+      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
+  )
+  const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
+  const parserSrc = existsSync(parserFile) ? readText(parserFile) : ''
+  check(
+    parserSrc.includes('upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL"')
+      && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
   const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
