@@ -7,7 +7,7 @@ use crate::{
 use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -55,6 +55,10 @@ impl AppState {
         let home_dir = dirs::home_dir().ok_or_else(|| {
             AppError::not_found("Cannot resolve the current user's home directory")
         })?;
+        Self::new_with_dirs(app_data_dir, home_dir)
+    }
+
+    fn new_with_dirs(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
         let recovery_notices = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
         Ok(Self {
@@ -83,6 +87,31 @@ impl AppState {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
+        std::fs::create_dir_all(&app_data_dir)?;
+        Self::new_with_dirs(app_data_dir, home_dir)
+    }
+
+    /// Returns `true` when another window currently has `path` open as its
+    /// active document (tracked via `documents_set_current_file`, so closing or
+    /// switching away from the tab in the other window immediately unblocks
+    /// mutations instead of leaving stale grant locks behind).
+    pub fn is_file_open_in_other_window(&self, owner: &str, path: &Path) -> bool {
+        let target_key = simplified_canonical_key(path);
+        let raw_key = crate::files::path_key(dunce::simplified(path));
+        let current = self.current_files.lock();
+        current.iter().any(|(other_owner, granted)| {
+            if other_owner == owner {
+                return false;
+            }
+            let open_path = Path::new(&granted.path);
+            let open_key = simplified_canonical_key(open_path);
+            let open_raw = crate::files::path_key(dunce::simplified(open_path));
+            open_key == target_key || open_raw == target_key || open_key == raw_key
+        })
+    }
+
     pub fn enqueue_startup_file(
         &self,
         window_label: impl Into<String>,
@@ -103,11 +132,57 @@ impl AppState {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         self.agent_runtime.cancel_window(window_label);
-        self.files.access.revoke_owner(window_label);
-        self.startup_files.lock().discard(window_label);
-        self.current_files.lock().remove(window_label);
+        let (unshared_paths, has_remaining_grants) = self
+            .files
+            .access
+            .revoke_owner_and_collect_unshared(window_label);
+        let has_remaining_startup_files = {
+            let mut startup = self.startup_files.lock();
+            startup.discard(window_label);
+            !startup.is_empty()
+        };
+        let (removed_current_file, remaining_current_file_keys, has_remaining_current_files) = {
+            let mut current = self.current_files.lock();
+            let removed = current.remove(window_label);
+            let remaining_keys: HashSet<String> = current
+                .values()
+                .map(|granted| simplified_canonical_key(Path::new(&granted.path)))
+                .collect();
+            let has_remaining = !current.is_empty();
+            (removed, remaining_keys, has_remaining)
+        };
         self.window_guard.lock().take_close_allowed(window_label);
+
+        let has_remaining_windows =
+            has_remaining_grants || has_remaining_startup_files || has_remaining_current_files;
+        if !has_remaining_windows {
+            crate::documents::converter::clear_prepare_cache();
+            crate::documents::fonts::clear_font_bytes_cache();
+            self.agent_runtime.clear_attachment_cache();
+            return;
+        }
+
+        for path in unshared_paths {
+            let key = simplified_canonical_key(&path);
+            if !remaining_current_file_keys.contains(&key) {
+                crate::documents::converter::evict_prepare_cache_path(&path);
+            }
+        }
+        if let Some(current) = removed_current_file {
+            let current_path = PathBuf::from(&current.path);
+            let current_key = simplified_canonical_key(&current_path);
+            if !remaining_current_file_keys.contains(&current_key)
+                && !self.files.access.has_any_grant_for_path(&current_path)
+            {
+                crate::documents::converter::evict_prepare_cache_path(&current_path);
+            }
+        }
     }
+}
+
+fn simplified_canonical_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    crate::files::path_key(dunce::simplified(&canonical))
 }
 
 #[derive(Default)]
@@ -132,6 +207,10 @@ impl StartupFileQueue {
 
     fn discard(&mut self, window_label: &str) {
         self.by_window.remove(window_label);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_window.is_empty()
     }
 }
 
@@ -305,20 +384,49 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.bak"))
 }
 
+const MAX_QUARANTINE_ATTEMPTS: u32 = 1024;
+
+fn quarantine_destination_occupied(path: &Path) -> AppResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn quarantine(path: &Path) -> AppResult<PathBuf> {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state.json".to_owned());
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let mut destination = path.with_file_name(format!("{name}.corrupt.{timestamp}"));
-    let mut suffix = 0_u32;
-    while destination.exists() {
-        suffix = suffix.saturating_add(1);
-        destination = path.with_file_name(format!("{name}.corrupt.{timestamp}.{suffix}"));
+    quarantine_with_token(path, timestamp, || {
+        uuid::Uuid::new_v4().simple().to_string()
+    })
+}
+
+fn quarantine_with_token(
+    path: &Path,
+    timestamp: u128,
+    mut next_token: impl FnMut() -> String,
+) -> AppResult<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.json".to_owned());
+    let mut destination =
+        path.with_file_name(format!("{name}.corrupt.{timestamp}.{}", next_token()));
+    let mut attempts = 0_u32;
+    while quarantine_destination_occupied(&destination)? {
+        attempts += 1;
+        if attempts >= MAX_QUARANTINE_ATTEMPTS {
+            return Err(AppError::internal(format!(
+                "Could not allocate an unused quarantine path for {name}"
+            )));
+        }
+        destination = path.with_file_name(format!(
+            "{name}.corrupt.{timestamp}.{}.{attempts}",
+            next_token()
+        ));
     }
     std::fs::rename(path, &destination)?;
     Ok(destination)
@@ -503,6 +611,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_primary_quarantines_versionless_backup_to_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(backup_path(&path), br#"{"value":"missing-version"}"#).unwrap();
+        let notices = new_recovery_notices();
+        let value: TestFile = read_versioned_json(&path, "test state", &notices).unwrap();
+        assert_eq!(value.version, DATA_SCHEMA_VERSION);
+        assert!(value.value.is_empty());
+        assert!(!path.exists());
+        assert!(!backup_path(&path).exists());
+        let recorded = notices.lock();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, "quarantined");
+        assert_eq!(recorded[0].resource, "test state");
+    }
+
+    #[test]
+    fn quarantine_generates_unique_paths_for_repeated_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(&path, b"first-corrupt").unwrap();
+        let first = quarantine(&path).unwrap();
+        std::fs::write(&path, b"second-corrupt").unwrap();
+        let second = quarantine(&path).unwrap();
+
+        assert_ne!(first, second);
+        assert!(first.to_string_lossy().contains(".corrupt."));
+        assert!(second.to_string_lossy().contains(".corrupt."));
+        assert_eq!(std::fs::read(&first).unwrap(), b"first-corrupt");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second-corrupt");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_skips_dangling_symlink_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(&path, b"corrupt-payload").unwrap();
+
+        let dangling = temp.path().join("state.json.corrupt.12345.tok1");
+        std::os::unix::fs::symlink(temp.path().join("nonexistent-target"), &dangling).unwrap();
+        assert!(!dangling.exists());
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let mut tokens = ["tok1", "tok2"].into_iter();
+        let quarantined =
+            quarantine_with_token(&path, 12345, || tokens.next().unwrap().to_owned()).unwrap();
+
+        assert_ne!(quarantined, dangling);
+        assert_eq!(
+            quarantined,
+            temp.path().join("state.json.corrupt.12345.tok2.1")
+        );
+        assert!(std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&quarantined).unwrap(), b"corrupt-payload");
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn atomic_write_json_skips_disk_writes_when_bytes_unchanged() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state.json");
@@ -533,5 +707,146 @@ mod tests {
         let primary: TestFile =
             decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
         assert_eq!(primary.value, "updated");
+    }
+
+    #[tokio::test]
+    async fn revoke_window_preserves_shared_paths_and_clears_all_caches_on_last_window() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let build_docx = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+
+        let shared_path = temp.path().join("shared.docx");
+        let only_a_path = temp.path().join("only-a.docx");
+        let only_b_path = temp.path().join("only-b.docx");
+        let shared_bytes = build_docx("shared");
+        let only_a_bytes = build_docx("only-a");
+        let only_b_bytes = build_docx("only-b");
+        tokio::fs::write(&shared_path, &shared_bytes).await.unwrap();
+        tokio::fs::write(&only_a_path, &only_a_bytes).await.unwrap();
+        tokio::fs::write(&only_b_path, &only_b_bytes).await.unwrap();
+
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &only_a_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &only_b_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        crate::documents::converter::seed_word_cache(&shared_path, &shared_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_a_path, &only_a_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_b_path, &only_b_bytes).await;
+        crate::documents::fonts::insert_font_bytes_for_test("font-1", vec![5u8; 16 * 1024]);
+
+        assert_eq!(crate::documents::converter::prepare_cache_stats().0, 3);
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+
+        state.revoke_window("win-a");
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &only_a_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &only_b_path
+        ));
+        assert_eq!(crate::documents::converter::prepare_cache_stats().0, 2);
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+
+        state.revoke_window("win-b");
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn is_file_open_in_other_window_tracks_active_current_files_and_unblocks_on_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let file = temp.path().join("shared.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        assert!(!state.is_file_open_in_other_window("win-a", &file));
+
+        let grant_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &canonical,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        // Merely holding a historical CurrentDocument grant (e.g. after closing a tab)
+        // must not lock another window.
+        assert!(!state.is_file_open_in_other_window("win-a", &file));
+
+        // Setting the file as active in win-b blocks win-a (but not win-b itself).
+        state
+            .current_files
+            .lock()
+            .insert("win-b".to_owned(), grant_b);
+        assert!(state.is_file_open_in_other_window("win-a", &file));
+        assert!(!state.is_file_open_in_other_window("win-b", &file));
+
+        // Closing the active document in win-b immediately unblocks win-a.
+        state.current_files.lock().remove("win-b");
+        assert!(!state.is_file_open_in_other_window("win-a", &file));
     }
 }

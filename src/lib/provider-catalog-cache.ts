@@ -106,7 +106,9 @@ export function loadProviderCatalog(options?: { force?: boolean }): Promise<Prov
       return list
     })
     .finally(() => {
-      if (inFlightCatalog === request) inFlightCatalog = null
+      if (inFlightCatalog === request) {
+        inFlightCatalog = null
+      }
     })
 
   inFlightCatalog = request

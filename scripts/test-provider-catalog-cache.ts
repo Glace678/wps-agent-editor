@@ -421,7 +421,7 @@ async function testDesktopProviderMutationsInvalidateCache() {
     }
 
     await warmAndVerify('setBaseURL', () => desktopApi.providers.setBaseURL('openai', 'https://proxy.example.com/v1'))
-    await warmAndVerify('auth.set', () => desktopApi.providers.auth.set('openai', 'sk-test'))
+    await warmAndVerify('auth.set', () => desktopApi.providers.auth.set('openai', 'test-api-key'))
     await warmAndVerify('auth.remove', () => desktopApi.providers.auth.remove('openai'))
     await warmAndVerify('custom.save', () => desktopApi.providers.custom.save(customConfig))
     await warmAndVerify('custom.delete', () => desktopApi.providers.custom.delete(customConfig.id))
