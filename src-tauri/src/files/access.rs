@@ -76,6 +76,7 @@ struct Grant {
     is_directory: bool,
     source: GrantSource,
     expires_at: Option<Instant>,
+    last_touched: u64,
 }
 
 impl Grant {
@@ -92,7 +93,7 @@ impl Grant {
 
 #[derive(Default)]
 struct OwnerSourceBucket {
-    queue: VecDeque<String>,
+    queue: VecDeque<(String, u64)>,
     live: usize,
 }
 
@@ -102,16 +103,38 @@ struct AccessRegistryState {
     /// O(1) lookup index for reusing existing grants by
     /// `(owner, source, writable, is_directory, canonical_path_key)`.
     by_key: HashMap<GrantLookupKey, String>,
-    /// Per-(owner, source) FIFO eviction queues so high-churn sources cannot
-    /// starve or evict long-lived grants such as `Home` or `Dialog`.
+    /// Per-(owner, source) generational LRU eviction queues so high-churn
+    /// sources cannot starve or evict long-lived grants such as `Home` or
+    /// `Dialog`, and frequently reused grants stay ahead of stale entries.
     owner_buckets: HashMap<(String, GrantSource), OwnerSourceBucket>,
     /// Min-heap of expiring grant deadlines for O(1) amortized expiry sweeps.
     expiring: BinaryHeap<Reverse<(Instant, String)>>,
     /// Number of currently live grants with `expires_at.is_some()`.
     live_expiring: usize,
+    /// Monotonically increasing sequence number for lazy generational LRU.
+    touch_seq: u64,
 }
 
 impl AccessRegistryState {
+    fn next_touch_seq(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        self.touch_seq
+    }
+
+    fn maybe_compact_bucket_queue(&mut self, owner: &str, source: GrantSource) {
+        let cap = source.max_per_owner();
+        let bucket_key = (owner.to_owned(), source);
+        if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
+            if bucket.queue.len() > cap.saturating_mul(2) {
+                let grants = &self.grants;
+                bucket.queue.retain(|(id, seq)| {
+                    grants
+                        .get(id)
+                        .is_some_and(|grant| grant.last_touched == *seq)
+                });
+            }
+        }
+    }
     fn compact_expiring(&mut self) {
         let grants = &self.grants;
         self.expiring.retain(|Reverse((deadline, grant_id))| {
@@ -205,17 +228,19 @@ impl AccessRegistryState {
                 .owner_buckets
                 .get_mut(&bucket_key)
                 .and_then(|bucket| bucket.queue.pop_front());
-            let Some(oldest_id) = oldest else {
+            let Some((oldest_id, oldest_seq)) = oldest else {
                 break;
             };
-            self.remove_by_id(&oldest_id);
-        }
-        // Compact stale tombstones if many explicit revokes left dead IDs in the queue.
-        if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
-            if bucket.queue.len() > cap.saturating_mul(2) {
-                bucket.queue.retain(|id| self.grants.contains_key(id));
+            let is_current = self
+                .grants
+                .get(&oldest_id)
+                .is_some_and(|grant| grant.last_touched == oldest_seq);
+            if is_current {
+                self.remove_by_id(&oldest_id);
             }
         }
+        // Compact stale tombstones and superseded generations when queue grows beyond 2x cap.
+        self.maybe_compact_bucket_queue(owner, source);
     }
 }
 
@@ -574,6 +599,21 @@ impl AccessRegistry {
         }
     }
 
+    pub fn revoke_path_all_owners(&self, path: &Path) {
+        let key = path_key(path);
+        if let Ok(mut state) = self.state.write() {
+            let ids: Vec<String> = state
+                .grants
+                .iter()
+                .filter(|(_, grant)| grant.path_key == key)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                state.remove_by_id(&id);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn owner_grant_count(&self, owner: &str) -> usize {
         self.state
@@ -597,6 +637,20 @@ impl AccessRegistry {
                     .owner_buckets
                     .get(&(owner.to_owned(), source))
                     .map(|bucket| bucket.live)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_source_queue_len(&self, owner: &str, source: GrantSource) -> usize {
+        self.state
+            .read()
+            .map(|state| {
+                state
+                    .owner_buckets
+                    .get(&(owner.to_owned(), source))
+                    .map(|bucket| bucket.queue.len())
                     .unwrap_or(0)
             })
             .unwrap_or(0)
@@ -717,10 +771,14 @@ impl AccessRegistry {
         };
 
         if let Some(existing_id) = state.by_key.get(&lookup_key).cloned() {
-            if let Some(existing) = state.grants.get_mut(&existing_id) {
-                let expired = existing.expires_at.is_some_and(|deadline| now >= deadline);
-                if !expired {
-                    let mut renewed = false;
+            let is_live = state.grants.get(&existing_id).is_some_and(|existing| {
+                !existing.expires_at.is_some_and(|deadline| now >= deadline)
+            });
+            if is_live {
+                let seq = state.next_touch_seq();
+                let mut renewed = false;
+                if let Some(existing) = state.grants.get_mut(&existing_id) {
+                    existing.last_touched = seq;
                     if let Some(new_deadline) = expires_at {
                         if existing
                             .expires_at
@@ -733,14 +791,20 @@ impl AccessRegistry {
                             renewed = true;
                         }
                     }
-                    if renewed {
-                        state.maybe_compact_expiring();
-                    }
-                    return Ok(GrantedPath {
-                        path: path_string(&path)?,
-                        grant_id: existing_id,
-                    });
                 }
+                let bucket = state
+                    .owner_buckets
+                    .entry((owner.to_owned(), source))
+                    .or_default();
+                bucket.queue.push_back((existing_id.clone(), seq));
+                state.maybe_compact_bucket_queue(owner, source);
+                if renewed {
+                    state.maybe_compact_expiring();
+                }
+                return Ok(GrantedPath {
+                    path: path_string(&path)?,
+                    grant_id: existing_id,
+                });
             }
             state.remove_by_id(&existing_id);
         }
@@ -749,6 +813,7 @@ impl AccessRegistry {
 
         let id = Uuid::new_v4().to_string();
         let path_out = path_string(&path)?;
+        let seq = state.next_touch_seq();
         state.grants.insert(
             id.clone(),
             Grant {
@@ -759,6 +824,7 @@ impl AccessRegistry {
                 is_directory,
                 source,
                 expires_at,
+                last_touched: seq,
             },
         );
         state.by_key.insert(lookup_key, id.clone());
@@ -766,7 +832,7 @@ impl AccessRegistry {
             .owner_buckets
             .entry((owner.to_owned(), source))
             .or_default();
-        bucket.queue.push_back(id.clone());
+        bucket.queue.push_back((id.clone(), seq));
         bucket.live += 1;
         if let Some(deadline) = expires_at {
             state.expiring.push(Reverse((deadline, id.clone())));
@@ -1723,6 +1789,246 @@ mod tests {
                 .unwrap_err()
                 .code,
             codes::IO_ERROR
+        );
+    }
+
+    #[test]
+    fn revoke_path_all_owners_clears_matching_grants_across_all_windows() {
+        let temp = temp_dir();
+        let target = temp.path().join("shared.txt");
+        let other = temp.path().join("other.txt");
+        std::fs::write(&target, b"shared").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let canonical_target = std::fs::canonicalize(&target).unwrap();
+
+        let access = AccessRegistry::default();
+        let win_a_write = access
+            .grant_existing("window-a", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let win_b_write = access
+            .grant_existing("window-b", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let win_b_recent = access
+            .grant_existing("window-b", &target, false, GrantSource::Recent)
+            .unwrap();
+        let win_b_other = access
+            .grant_existing("window-b", &other, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        assert_eq!(
+            access.owner_source_grant_count("window-a", GrantSource::CurrentDocument),
+            1
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::CurrentDocument),
+            2
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::Recent),
+            1
+        );
+
+        access.revoke_path_all_owners(&canonical_target);
+
+        assert_eq!(
+            access.owner_source_grant_count("window-a", GrantSource::CurrentDocument),
+            0
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::CurrentDocument),
+            1
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::Recent),
+            0
+        );
+
+        for (owner, grant) in [
+            ("window-a", &win_a_write),
+            ("window-b", &win_b_write),
+            ("window-b", &win_b_recent),
+        ] {
+            assert_eq!(
+                access
+                    .resolve(owner, &grant.path, &grant.grant_id, false, Some(false))
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+        }
+
+        // Unrelated path grant in window-b remains intact.
+        assert!(access
+            .resolve(
+                "window-b",
+                &win_b_other.path,
+                &win_b_other.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+
+        // Re-granting after global revoke mints a fresh grant id (by_key was cleared).
+        let regranted = access
+            .grant_existing("window-b", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert_ne!(regranted.grant_id, win_b_write.grant_id);
+    }
+
+    #[test]
+    fn generational_lru_preserves_reused_grants_and_bounds_queue_len() {
+        let temp = temp_dir();
+        let access = AccessRegistry::default();
+
+        // 1. CurrentDocument bucket (cap = 128): fill to capacity, reuse oldest, insert one more.
+        let mut doc_grants = Vec::with_capacity(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER);
+        let mut doc_paths = Vec::with_capacity(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER);
+        for i in 0..MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER {
+            let file = temp.path().join(format!("lru-doc-{i}.txt"));
+            std::fs::write(&file, b"doc").unwrap();
+            let granted = access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap();
+            doc_paths.push(file);
+            doc_grants.push(granted);
+        }
+
+        // Reuse the very first grant repeatedly to verify both LRU promotion and queue compaction.
+        for _ in 0..(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 3) {
+            let reused = access
+                .grant_existing("main", &doc_paths[0], true, GrantSource::CurrentDocument)
+                .unwrap();
+            assert_eq!(reused.grant_id, doc_grants[0].grant_id);
+        }
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::CurrentDocument)
+                <= MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 2,
+            "CurrentDocument queue should stay bounded after repeated reuse"
+        );
+
+        let extra_doc = temp.path().join("lru-doc-extra.txt");
+        std::fs::write(&extra_doc, b"extra").unwrap();
+        let extra_grant = access
+            .grant_existing("main", &extra_doc, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // Oldest reused grant (index 0) must stay alive; next oldest untouched grant (index 1) must be evicted.
+        assert!(access
+            .resolve(
+                "main",
+                &doc_grants[0].path,
+                &doc_grants[0].grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &doc_grants[1].path,
+                    &doc_grants[1].grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert!(access
+            .resolve(
+                "main",
+                &extra_grant.path,
+                &extra_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::CurrentDocument),
+            MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER
+        );
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::CurrentDocument)
+                <= MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 2
+        );
+
+        // 2. Child bucket (cap = 2048): fill to capacity, reuse oldest child, insert one more.
+        let child_root = temp.path().join("children");
+        std::fs::create_dir_all(&child_root).unwrap();
+        let root_grant = access
+            .grant_existing("main", &child_root, true, GrantSource::Dialog)
+            .unwrap();
+
+        let mut first_child_path = None;
+        let mut first_child_grant = None;
+        let mut second_child_grant = None;
+        for i in 0..MAX_CHILD_GRANTS_PER_OWNER {
+            let child = child_root.join(format!("c-{i}.txt"));
+            std::fs::write(&child, b"c").unwrap();
+            let granted = access
+                .grant_child("main", &root_grant.grant_id, &child_root, &child)
+                .unwrap();
+            if i == 0 {
+                first_child_path = Some(child);
+                first_child_grant = Some(granted);
+            } else if i == 1 {
+                second_child_grant = Some(granted);
+            }
+        }
+        let first_child_path = first_child_path.unwrap();
+        let first_child_grant = first_child_grant.unwrap();
+        let second_child_grant = second_child_grant.unwrap();
+
+        let reused_child = access
+            .grant_child("main", &root_grant.grant_id, &child_root, &first_child_path)
+            .unwrap();
+        assert_eq!(reused_child.grant_id, first_child_grant.grant_id);
+
+        let extra_child = child_root.join("c-extra.txt");
+        std::fs::write(&extra_child, b"extra").unwrap();
+        let extra_child_grant = access
+            .grant_child("main", &root_grant.grant_id, &child_root, &extra_child)
+            .unwrap();
+
+        assert!(access
+            .resolve(
+                "main",
+                &first_child_grant.path,
+                &first_child_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &second_child_grant.path,
+                    &second_child_grant.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert!(access
+            .resolve(
+                "main",
+                &extra_child_grant.path,
+                &extra_child_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Child),
+            MAX_CHILD_GRANTS_PER_OWNER
+        );
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::Child)
+                <= MAX_CHILD_GRANTS_PER_OWNER * 2
         );
     }
 

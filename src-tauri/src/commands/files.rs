@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 #[cfg(test)]
 use std::{fs::File, io::Read};
@@ -13,7 +14,7 @@ use tokio::process::Command;
 use crate::{
     error::{AppError, AppResult},
     files::{
-        access::GrantSource,
+        access::{AccessRegistry, GrantSource},
         dialogs, ensure_file_can_be_opened,
         models::{
             FileDialogKind, FileEntry, FileOperationResult, FileSessionSaveRequest,
@@ -588,7 +589,7 @@ fn rename_file_with_grant(
             .access
             .grant_existing(owner, &new_path, true, GrantSource::CurrentDocument)?;
     if path_key(&old_path) != path_key(&new_path) {
-        files.access.revoke_owner_path(owner, &old_path);
+        files.access.revoke_path_all_owners(&old_path);
     }
     Ok((
         result,
@@ -723,7 +724,7 @@ fn delete_file_with_resolve(
 }
 
 async fn finalize_delete_result<F, Fut>(
-    owner: &str,
+    _owner: &str,
     files: &FileServices,
     file: &Path,
     mut result: FileOperationResult,
@@ -734,7 +735,7 @@ where
     Fut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
 {
     if result.success {
-        files.access.revoke_owner_path(owner, file);
+        files.access.revoke_path_all_owners(file);
         crate::documents::converter::evict_prepare_cache_path(file);
         let recent = match files.recent.remove(file).await {
             Ok(entries) => Some(entries),
@@ -841,29 +842,79 @@ pub async fn files_remove_recent(
     grant_recent_async(&window, recent).await
 }
 
+const MAX_CLIPBOARD_FILES: usize = 256;
+const CLIPBOARD_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn validate_clipboard_file_count(files: &[PathAccessRequest]) -> AppResult<()> {
+    if files.is_empty() {
+        return Err(AppError::invalid("At least one file is required"));
+    }
+    if files.len() > MAX_CLIPBOARD_FILES {
+        return Err(AppError::invalid(format!(
+            "At most {MAX_CLIPBOARD_FILES} files can be copied to the clipboard at once"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_clipboard_paths(
+    owner: &str,
+    files: Vec<PathAccessRequest>,
+    access: &AccessRegistry,
+) -> AppResult<Vec<String>> {
+    validate_clipboard_file_count(&files)?;
+    let mut display = Vec::with_capacity(files.len());
+    for request in files {
+        let resolved =
+            access.resolve(owner, &request.path, &request.grant_id, false, Some(false))?;
+        display.push(dunce::simplified(&resolved).to_string_lossy().into_owned());
+    }
+    Ok(display)
+}
+
+async fn run_clipboard_command_with_timeout(mut command: Command, timeout: Duration) -> bool {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            log::warn!("Clipboard subprocess failed to spawn: {error}");
+            return false;
+        }
+    };
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(error)) => {
+            log::warn!("Clipboard subprocess failed to wait: {error}");
+            false
+        }
+        Err(_) => {
+            log::warn!(
+                "Clipboard subprocess timed out after {:?}; terminating child and falling back to text clipboard",
+                timeout
+            );
+            let _ = child.kill().await;
+            false
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn files_copy_to_clipboard(
     files: Vec<PathAccessRequest>,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> AppResult<ClipboardResult> {
-    if files.is_empty() {
-        return Err(AppError::invalid("At least one file is required"));
-    }
-    let mut paths = Vec::with_capacity(files.len());
-    for request in files {
-        paths.push(state.files.access.resolve(
-            window.label(),
-            &request.path,
-            &request.grant_id,
-            false,
-            Some(false),
-        )?);
-    }
-    let display = paths
-        .iter()
-        .map(|path| dunce::simplified(path).to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
+    validate_clipboard_file_count(&files)?;
+    let app = window.app_handle().clone();
+    let owner = window.label().to_owned();
+    let display = run_blocking_file_task("Clipboard resolve task", move || {
+        let state = app.state::<AppState>();
+        resolve_clipboard_paths(&owner, files, &state.files.access)
+    })
+    .await?;
 
     if cfg!(target_os = "windows") {
         let json = serde_json::to_string(&display)?;
@@ -875,21 +926,18 @@ pub async fn files_copy_to_clipboard(
                 "-Command",
                 "$paths=@(ConvertFrom-Json -InputObject $env:WAE_FILES_JSON); Set-Clipboard -LiteralPath $paths",
             ])
-            .env("WAE_FILES_JSON", json)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .env("WAE_FILES_JSON", json);
         #[cfg(windows)]
         powershell.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        let status = powershell.status().await;
-        if status.is_ok_and(|status| status.success()) {
+        if run_clipboard_command_with_timeout(powershell, CLIPBOARD_SUBPROCESS_TIMEOUT).await {
             return Ok(ClipboardResult {
                 success: true,
                 method: "file",
             });
         }
     } else if cfg!(target_os = "macos") {
-        let status = Command::new("osascript")
+        let mut osascript = Command::new("osascript");
+        osascript
             .args([
                 "-e",
                 "set rawPaths to paragraphs of (system attribute \"WAE_FILES\")",
@@ -904,13 +952,8 @@ pub async fn files_copy_to_clipboard(
                 "-e",
                 "set the clipboard to fileList",
             ])
-            .env("WAE_FILES", display.join("\n"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if status.is_ok_and(|status| status.success()) {
+            .env("WAE_FILES", display.join("\n"));
+        if run_clipboard_command_with_timeout(osascript, CLIPBOARD_SUBPROCESS_TIMEOUT).await {
             return Ok(ClipboardResult {
                 success: true,
                 method: "file",
@@ -2125,5 +2168,190 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[tokio::test]
+    async fn cross_window_delete_and_rename_revoke_other_window_write_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        // 1. Delete in window-a must revoke window-b's writable grant so window-b cannot
+        //    resurrect the deleted file via write resolve.
+        let delete_target = workspace.join("shared-delete.txt");
+        std::fs::write(&delete_target, "initial").unwrap();
+        let win_a_delete = services
+            .access
+            .grant_existing(
+                "window-a",
+                &delete_target,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let win_b_delete = services
+            .access
+            .grant_existing(
+                "window-b",
+                &delete_target,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let (file, result) = delete_file_with_resolve(
+            "window-a",
+            &win_a_delete.path,
+            &win_a_delete.grant_id,
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let final_delete =
+            finalize_delete_result("window-a", &services, &file, result, |entries| async {
+                Ok(grant_recent("window-a", &services, entries))
+            })
+            .await;
+        assert!(final_delete.success);
+        assert!(!delete_target.exists());
+        assert_eq!(
+            services
+                .access
+                .resolve(
+                    "window-b",
+                    &win_b_delete.path,
+                    &win_b_delete.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+
+        // 2. Rename in window-a must revoke window-b's writable grant for the old path.
+        let rename_target = workspace.join("shared-rename.txt");
+        std::fs::write(&rename_target, "before").unwrap();
+        let win_a_rename = services
+            .access
+            .grant_existing(
+                "window-a",
+                &rename_target,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let win_b_rename = services
+            .access
+            .grant_existing(
+                "window-b",
+                &rename_target,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let (rename_result, renamed) = rename_file_with_grant(
+            "window-a",
+            &win_a_rename.path,
+            &win_a_rename.grant_id,
+            "shared-renamed.txt",
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        assert!(rename_result.success);
+        assert!(renamed.is_some());
+        assert_eq!(
+            services
+                .access
+                .resolve(
+                    "window-b",
+                    &win_b_rename.path,
+                    &win_b_rename.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+    }
+
+    #[test]
+    fn clipboard_paths_enforce_batch_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        let empty_err = resolve_clipboard_paths("main", Vec::new(), &services.access).unwrap_err();
+        assert_eq!(empty_err.code, "invalid-argument");
+
+        let file = workspace.join("clip.txt");
+        std::fs::write(&file, "clip").unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &file, false, GrantSource::Dialog)
+            .unwrap();
+
+        let too_many: Vec<PathAccessRequest> = (0..=MAX_CLIPBOARD_FILES)
+            .map(|_| PathAccessRequest {
+                path: grant.path.clone(),
+                grant_id: grant.grant_id.clone(),
+            })
+            .collect();
+        let cap_err = resolve_clipboard_paths("main", too_many, &services.access).unwrap_err();
+        assert_eq!(cap_err.code, "invalid-argument");
+
+        let valid = resolve_clipboard_paths(
+            "main",
+            vec![PathAccessRequest {
+                path: grant.path.clone(),
+                grant_id: grant.grant_id.clone(),
+            }],
+            &services.access,
+        )
+        .unwrap();
+        assert_eq!(valid.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_subprocess_timeout_terminates_hanging_child_and_falls_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("child.pid");
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("echo $$ > '{}' && exec sleep 30", pid_file.display()),
+        ]);
+
+        let started = std::time::Instant::now();
+        let succeeded =
+            run_clipboard_command_with_timeout(command, Duration::from_millis(200)).await;
+        assert!(!succeeded, "hanging subprocess must time out and fall back");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout should return promptly instead of waiting for sleep 30"
+        );
+
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_text.trim().parse::<u32>() {
+                // `kill -0 <pid>` returns non-zero once the child has been terminated and reaped.
+                let still_alive = std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                assert!(
+                    !still_alive,
+                    "timed-out clipboard child process {pid} must be terminated"
+                );
+            }
+        }
     }
 }
