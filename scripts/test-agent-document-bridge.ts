@@ -2668,12 +2668,17 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
         if (failOnWriteCall !== null && setCalls === failOnWriteCall) {
           throw new Error('SIMULATED_WRITE_ERROR')
         }
-        if (failOnRollbackWrite && v === 'orig-A1') {
+        if (
+          failOnRollbackWrite
+          && (v === 'orig-A1' || (typeof v === 'object' && v !== null && (v as { v?: unknown }).v === 'orig-A1'))
+        ) {
           throw new Error('SIMULATED_ROLLBACK_ERROR')
         }
         while (sheetData.length <= r) sheetData.push([])
         if (v === null) {
           sheetData[r][c] = null
+        } else if (typeof v === 'object') {
+          sheetData[r][c] = { ...(v as Record<string, unknown>) }
         } else if (typeof v === 'string' && v.startsWith('=')) {
           sheetData[r][c] = { f: v, v: 42, m: '42' }
         } else {
@@ -3500,6 +3505,390 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
+  // 1. Mid-batch handle refresh (same filePath) preserves documentGeneration,
+  // rolls back Edit 1 through the new handle, and absorbs the post-rollback async echo.
+  {
+    const sheetData: any[][] = [
+      [{ v: 'orig-A1', m: 'orig-A1' }, { v: 10, m: '10' }],
+    ]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const v1Writes: Array<{ r: number; c: number; v: unknown }> = []
+    const v2Writes: Array<{ r: number; c: number; v: unknown }> = []
+
+    const makeHandle = (log: Array<{ r: number; c: number; v: unknown }>, onWrite?: (r: number, c: number, v: unknown) => void) => ({
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        log.push({ r, c, v })
+        onWrite?.(r, c, v)
+        while (sheetData.length <= r) sheetData.push([])
+        if (v === null) {
+          sheetData[r][c] = null
+        } else if (typeof v === 'object') {
+          sheetData[r][c] = structuredClone(v)
+        } else if (typeof v === 'string' && v.startsWith('=')) {
+          sheetData[r][c] = { f: v, v: 99, m: '99' }
+        } else {
+          sheetData[r][c] = { v, m: String(v) }
+        }
+      },
+      calculateFormula: () => {},
+    })
+
+    const handleV2 = makeHandle(v2Writes)
+    const handleV1 = makeHandle(v1Writes, (r, c, v) => {
+      // Simulate FortuneSheet refreshing its imperative handle on React commit right after Edit 1.
+      if (r === 0 && c === 0 && v === '=1+1') {
+        documentBridge.setExcel(handleV2 as never, 'refresh-rollback.xlsx')
+      }
+    })
+
+    documentBridge.setExcel(handleV1 as never, 'refresh-rollback.xlsx')
+    documentBridge.beginRun('excel-refresh-rollback-run', 'refresh-rollback.xlsx')
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'excel-refresh-rollback-run',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked-overwrite' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; error?: string }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true, 'handle refresh on same file must still roll back via new handle')
+    assert.equal(res.appliedCount, 0)
+    assert.match(res.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(v1Writes.length, 1, 'old handle must only see Edit 1, not rollback')
+    assert.equal(v2Writes.length, 1, 'new handle must receive the rollback write')
+    assert.equal(sheetData[0][0].v, 'orig-A1')
+    assert.equal(sheetData[0][0].f, undefined)
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // Simulated async FortuneSheet onChange echo after rollback is absorbed (revision stays 0).
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 0, 'post-rollback async echo must be absorbed')
+
+    // Next write in the same run succeeds without a false revision conflict.
+    const followUp = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'excel-refresh-rollback-run',
+      ref: 'B1',
+      value: 20,
+    }) as { success: boolean; revision?: number }
+    assert.equal(followUp.success, true)
+    assert.equal(followUp.revision, 1)
+    assert.equal(sheetData[0][1].v, 20)
+
+    documentBridge.endRun('excel-refresh-rollback-run')
+    documentBridge.clear()
+  }
+
+  // 2. Second genuine markUserEdit() after the single absorbed post-rollback echo
+  // increments state.revision and triggers a revision conflict on stale writes.
+  {
+    const sheetData: any[][] = [[{ v: 'init', m: 'init' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        if (v === null) sheetData[r][c] = null
+        else if (typeof v === 'object') sheetData[r][c] = structuredClone(v)
+        else if (typeof v === 'string' && v.startsWith('=')) sheetData[r][c] = { f: v, v: 2, m: '2' }
+        else sheetData[r][c] = { v, m: String(v) }
+      },
+    }
+
+    documentBridge.setExcel(workbook as never, 'echo-then-user.xlsx')
+    documentBridge.beginRun('echo-then-user-run', 'echo-then-user.xlsx')
+
+    const rb = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'echo-then-user-run',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean }
+    assert.equal(rb.success, false)
+    assert.equal(rb.rolledBack, true)
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // 1st markUserEdit: absorbed echo
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // 2nd markUserEdit: genuine user edit -> bumps revision to 1
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    const staleWrite = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'echo-then-user-run',
+      ref: 'A1',
+      value: 'stale',
+    }) as { success: boolean; error?: string }
+    assert.equal(staleWrite.success, false)
+    assert.match(staleWrite.error ?? '', /Document revision conflict: expected 0, current 1/)
+
+    documentBridge.endRun('echo-then-user-run')
+    documentBridge.clear()
+  }
+
+  // 3. Tab switch to another file before rollback increments documentGeneration,
+  // aborts rollback (never writes to the new workbook), and rejects stale execution.
+  {
+    const sheetAData: any[][] = [[{ v: 'orig-A', m: 'orig-A' }]]
+    const sheetsA = [{ id: 'sA', name: 'SheetA', status: 1, data: sheetAData }]
+    const sheetBData: any[][] = [[{ v: 'orig-B', m: 'orig-B' }]]
+    const sheetsB = [{ id: 'sB', name: 'SheetB', status: 1, data: sheetBData }]
+    let workbookBWrites = 0
+
+    const workbookB = {
+      getAllSheets: () => sheetsB,
+      getSheet: () => sheetsB[0],
+      getCellValue: (r: number, c: number) => sheetBData[r]?.[c]?.v ?? null,
+      setCellValue: () => { workbookBWrites += 1 },
+    }
+    const workbookA = {
+      getAllSheets: () => sheetsA,
+      getSheet: () => sheetsA[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetAData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        sheetAData[r][c] = typeof v === 'string' && v.startsWith('=')
+          ? { f: v, v: 2, m: '2' }
+          : { v, m: String(v) }
+        // Switch tabs to another file mid-batch right after Edit 1!
+        documentBridge.setExcel(workbookB as never, 'other-tab.xlsx')
+      },
+    }
+
+    documentBridge.setExcel(workbookA as never, 'tab-a.xlsx')
+    const switchedRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked' } },
+      ],
+    }) as { success: boolean; stale?: boolean; rolledBack?: boolean }
+
+    assert.equal(switchedRes.success, false)
+    assert.equal(switchedRes.stale, true)
+    assert.notEqual(switchedRes.rolledBack, true)
+    assert.equal(workbookBWrites, 0, 'rollback must never write to the newly switched workbook')
+    assert.equal(sheetBData[0][0].v, 'orig-B')
+    assert.equal(sheetAData[0][0].f, '=1+1', 'aborted rollback must not touch old workbook either')
+
+    // Same-file handle replaced with one lacking setCellValue returns rolledBack: false directly.
+    const brokenHandle = {
+      getAllSheets: () => sheetsA,
+      getSheet: () => sheetsA[0],
+    }
+    const sheetCData: any[][] = [[{ v: 'orig-C', m: 'orig-C' }]]
+    const sheetsC = [{ id: 'sC', name: 'SheetC', status: 1, data: sheetCData }]
+    const workbookC = {
+      getAllSheets: () => sheetsC,
+      getSheet: () => sheetsC[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetCData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        sheetCData[r][c] = { v, m: String(v) }
+        documentBridge.setExcel(brokenHandle as never, 'tab-c.xlsx')
+      },
+    }
+    documentBridge.setExcel(workbookC as never, 'tab-c.xlsx')
+    const noSetterRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'mutated' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'step2-fails-on-missing-setter' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(noSetterRes.success, false)
+    assert.equal(noSetterRes.rolledBack, false)
+    assert.equal(noSetterRes.changed, true)
+
+    documentBridge.clear()
+  }
+
+  // 4. Single batchCallApis rollback invocation with reverse-order clearCell/setCellValue,
+  // per-sheet calculateFormula, and Immer-frozen inline rich-text (ct.s) preservation.
+  {
+    const frozenRichCell = Object.freeze({
+      ct: Object.freeze({
+        fa: 'General',
+        t: 'inlineStr',
+        s: Object.freeze([
+          Object.freeze({ v: 'Bold', bl: 1, fc: '#d93025' }),
+          Object.freeze({ v: ' plain', it: 1 }),
+        ]),
+      }),
+      bg: '#fff3cd',
+    })
+    const sheet1Data: any[][] = [
+      [frozenRichCell, { v: 120, m: '120' }],
+    ]
+    const sheet2Data: any[][] = [
+      [null],
+    ]
+    const sheets = [
+      { id: 's1', name: 'Sales', status: 1, data: sheet1Data },
+      { id: 's2', name: 'Summary', status: 0, data: sheet2Data },
+    ]
+    const batchCallsLog: Array<Array<{ name: string; args: unknown[] }>> = []
+    let separateRecalcCalls = 0
+    let throwOnNextBatch = false
+
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+        const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+        const cell = target[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+        const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+        while (target.length <= r) target.push([])
+        if (v === null) target[r][c] = null
+        else if (typeof v === 'object') target[r][c] = structuredClone(v)
+        else if (typeof v === 'string' && v.startsWith('=')) target[r][c] = { f: v, v: 99, m: '99' }
+        else target[r][c] = { v, m: String(v) }
+      },
+      clearCell: (r: number, c: number, opts?: { id?: string }) => {
+        const target = opts?.id === 's2' ? sheet2Data : sheet1Data
+        if (target[r]) target[r][c] = null
+      },
+      calculateFormula: () => { separateRecalcCalls += 1 },
+      batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
+        if (throwOnNextBatch) {
+          throwOnNextBatch = false
+          throw new Error('SIMULATED_BATCH_API_ERROR')
+        }
+        batchCallsLog.push(calls)
+        for (const call of calls) {
+          if (call.name === 'setCellValue') {
+            workbook.setCellValue(call.args[0], call.args[1], call.args[2], call.args[3])
+          } else if (call.name === 'clearCell') {
+            workbook.clearCell(call.args[0], call.args[1], call.args[2])
+          }
+        }
+      },
+    }
+
+    documentBridge.setExcel(workbook as never, 'rich-batch-rollback.xlsx')
+    const rbRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        // Step 1 overwrites rich-text Sales!A1 with a formula
+        { tool: 'set_cell_value', args: { ref: 'Sales!A1', value: '=1+1' } },
+        // Step 2 writes Summary!A1 (was null) and Sales!B1 (was 120)
+        {
+          tool: 'set_cells',
+          args: {
+            cells: [
+              { ref: 'Summary!A1', value: 'temp-summary' },
+              { ref: 'Sales!B1', value: 999 },
+            ],
+          },
+        },
+        // Step 3 fails FORMULA_OVERWRITE_BLOCKED on Sales!A1
+        { tool: 'set_cell_value', args: { ref: 'Sales!A1', value: 'blocked-plain' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+
+    assert.equal(rbRes.success, false)
+    assert.equal(rbRes.changed, false)
+    assert.equal(rbRes.rolledBack, true)
+    assert.equal(rbRes.appliedCount, 0)
+    assert.equal(separateRecalcCalls, 0, 'batched rollback must fold calculateFormula into batchCallApis')
+
+    // 2 forward batchCallApis (Step 1 + Step 2) + 1 single rollback batchCallApis = 3 total
+    assert.equal(batchCallsLog.length, 3, 'rollback must execute in exactly one batchCallApis call')
+    const rollbackBatch = batchCallsLog[2]
+    assert.deepEqual(
+      rollbackBatch.map((c) => c.name),
+      ['setCellValue', 'clearCell', 'setCellValue', 'calculateFormula', 'calculateFormula'],
+      'rollback batch must contain reverse-order restores followed by per-sheet calculateFormula calls',
+    )
+    // Verify reverse order targets: Sales!B1 (0,1), Summary!A1 (0,0), Sales!A1 (0,0)
+    assert.deepEqual(rollbackBatch[0].args.slice(0, 2), [0, 1])
+    assert.deepEqual(rollbackBatch[1].args, [0, 0, { id: 's2' }])
+    assert.deepEqual(rollbackBatch[2].args.slice(0, 2), [0, 0])
+    assert.deepEqual(rollbackBatch[3].args, ['s1'])
+    assert.deepEqual(rollbackBatch[4].args, ['s2'])
+
+    // Rich-text cell object restored intact (not flattened to plain string) and unfrozen clone
+    assert.deepEqual(sheet1Data[0][0], frozenRichCell)
+    assert.notEqual(sheet1Data[0][0], frozenRichCell, 'restored cell must be a deep clone, not the frozen reference')
+    assert.deepEqual(sheet1Data[0][0].ct.s, [
+      { v: 'Bold', bl: 1, fc: '#d93025' },
+      { v: ' plain', it: 1 },
+    ])
+    assert.equal(sheet1Data[0][1].v, 120)
+    assert.equal(sheet2Data[0][0], null)
+
+    // 5. Thrown write error on a single Excel command also arms pendingAgentEcho.
+    documentBridge.beginRun('throw-echo-run', 'rich-batch-rollback.xlsx')
+    // Clear any pending echo from the prior batch first
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 0)
+    throwOnNextBatch = true
+    const thrownRes = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'throw-echo-run',
+      ref: 'Sales!B1',
+      value: 555,
+    }) as { success: boolean; error?: string }
+    assert.equal(thrownRes.success, false)
+    assert.match(thrownRes.error ?? '', /SIMULATED_BATCH_API_ERROR/)
+    // Async echo after thrown write is absorbed
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 0)
+    const afterThrowWrite = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'throw-echo-run',
+      ref: 'Sales!B1',
+      value: 321,
+    }) as { success: boolean }
+    assert.equal(afterThrowWrite.success, true)
+    assert.equal(sheet1Data[0][1].v, 321)
+
+    documentBridge.endRun('throw-echo-run')
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3517,6 +3906,7 @@ async function main(): Promise<void> {
   await verifyByteBoundedCachesCloseEvictionAndCrossKindClears()
   await verifyPdfBridgeReplaceParityAndDraftSafety()
   await verifyBatchPrevalidationAndPerFormatRollback()
+  await verifyExcelRollbackGenerationEchoAndRichText()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')

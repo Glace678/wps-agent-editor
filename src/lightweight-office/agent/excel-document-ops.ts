@@ -370,6 +370,27 @@ function readExistingFormula(workbook: WorkbookInstance, sheetObj: any, sheetId:
   return null
 }
 
+function cloneCellSnapshot(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(value)
+    } catch {
+      // Fall back to recursive plain-object clone when non-cloneable fields exist.
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneCellSnapshot(item))
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v !== 'function' && typeof v !== 'symbol') {
+      out[k] = cloneCellSnapshot(v)
+    }
+  }
+  return out
+}
+
 function snapshotCellValue(
   workbook: WorkbookInstance,
   sheetObj: any,
@@ -377,6 +398,18 @@ function snapshotCellValue(
   row: number,
   col: number,
 ): unknown {
+  const hasMatrixData = Array.isArray(sheetObj?.data) && sheetObj.data.length > 0
+  if (hasMatrixData) {
+    const fromData = sheetObj.data[row]?.[col]
+    if (fromData != null) {
+      return cloneCellSnapshot(fromData)
+    }
+  } else if (Array.isArray(sheetObj?.celldata)) {
+    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
+    if (entry?.v != null) {
+      return cloneCellSnapshot(entry.v)
+    }
+  }
   const existingFormula = readExistingFormula(workbook, sheetObj, sheetId, row, col)
   if (existingFormula) {
     return existingFormula.startsWith('=') ? existingFormula : `=${existingFormula}`
@@ -386,21 +419,7 @@ function snapshotCellValue(
       const v = workbook.getCellValue(row, col, sheetId ? { id: sheetId, type: 'v' } : { type: 'v' })
       if (v !== undefined && v !== null) return v
     } catch {
-      // fall back to matrix inspection
-    }
-  }
-  const fromData = sheetObj?.data?.[row]?.[col]
-  if (fromData != null) {
-    const inlineStr = extractInlineStringText(fromData)
-    if (inlineStr !== null) return inlineStr
-    if (fromData.v !== undefined && fromData.v !== null) return fromData.v
-  }
-  if (Array.isArray(sheetObj?.celldata)) {
-    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
-    if (entry?.v != null) {
-      const inlineStr = extractInlineStringText(entry.v)
-      if (inlineStr !== null) return inlineStr
-      if (entry.v.v !== undefined && entry.v.v !== null) return entry.v.v
+      // fall back to null when cell cannot be read
     }
   }
   return null
@@ -512,7 +531,7 @@ function normalizeFormulaString(formula: string): string {
 
 function buildCellWriteApiCall(
   workbook: WorkbookInstance,
-  write: ResolvedCellWrite,
+  write: Pick<ResolvedCellWrite, 'row' | 'col' | 'value' | 'sheetId'>,
 ): { name: string; args: unknown[] } {
   return write.value === null && typeof workbook.clearCell === 'function'
     ? { name: 'clearCell', args: write.sheetId ? [write.row, write.col, { id: write.sheetId }] : [write.row, write.col] }
@@ -647,6 +666,34 @@ export function rollbackExcelCellWrites(
 ): boolean {
   if (entries.length === 0) return true
   if (typeof workbook.setCellValue !== 'function') return false
+
+  if (typeof workbook.batchCallApis === 'function') {
+    const apiCalls: Array<{ name: string; args: unknown[] }> = []
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]
+      apiCalls.push(
+        buildCellWriteApiCall(workbook, {
+          row: entry.row,
+          col: entry.col,
+          value: entry.previousValue,
+          sheetId: entry.sheetId,
+        }),
+      )
+    }
+    if (typeof workbook.calculateFormula === 'function') {
+      const sheetIds = new Set(entries.map((e) => e.sheetId))
+      for (const id of sheetIds) {
+        apiCalls.push({ name: 'calculateFormula', args: id ? [id] : [] })
+      }
+    }
+    try {
+      workbook.batchCallApis(apiCalls)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i]
     try {

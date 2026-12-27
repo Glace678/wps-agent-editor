@@ -592,6 +592,7 @@ export const documentBridge = {
           position: positionForCommand(operation),
         })
         let appliedMutation = false
+        let excelMutatedOrRolledBack = false
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
@@ -613,11 +614,20 @@ export const documentBridge = {
                 runRevisions.set(operation.runId, state.revision)
               }
             }
+            if (
+              operation.action !== 'readDocument'
+              && (normalized.changed === true || normalized.rolledBack === true)
+            ) {
+              excelMutatedOrRolledBack = true
+            }
             emitDocumentEvent('operation-rejected', operation, { message: normalized.error })
             return { ...normalized, operationId, revision: state.revision }
           }
           appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
-          if (appliedMutation) state.revision += 1
+          if (appliedMutation) {
+            excelMutatedOrRolledBack = true
+            state.revision += 1
+          }
           const appliedPosition = appliedMutation
             ? (positionFromResult(normalized) ?? positionForCommand(operation))
             : undefined
@@ -633,6 +643,9 @@ export const documentBridge = {
           }
           return { ...normalized, operationId, revision: state.revision }
         } catch (error) {
+          if (operation.action !== 'readDocument' && state.kind === 'excel') {
+            excelMutatedOrRolledBack = true
+          }
           if (!stillCurrent()) return stale()
           const message = errorMessage(error)
           emitDocumentEvent('operation-rejected', operation, { message })
@@ -640,8 +653,12 @@ export const documentBridge = {
         } finally {
           const expectedGen = boundTarget ? boundTarget.generation : generation
           if (expectedGen === documentGeneration) suppressUserRevision = false
-          if (appliedMutation && stillCurrent() && state.kind === 'excel') {
-            // Arm one-shot absorption for FortuneSheet's async echo update after an Excel mutation.
+          if (
+            (appliedMutation || excelMutatedOrRolledBack)
+            && stillCurrent()
+            && state.kind === 'excel'
+          ) {
+            // Arm one-shot absorption for FortuneSheet's async echo update after an Excel mutation or rollback.
             pendingAgentEcho = true
             if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
             pendingEchoTimer = setTimeout(() => {
@@ -874,16 +891,16 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   }
 
   const batchKind = state.kind
+  const batchGeneration = documentGeneration
   const codeEditorSnapshot = batchKind === 'text' ? state.codeEditor : null
   const plainTextSnapshot = batchKind === 'text' ? state.plainText : null
   const codeValueSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getValue() : null
   const codePositionSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getPosition() : null
   const bufferPlainTextNotifications = batchKind === 'text'
 
-  const excelWorkbookSnapshot = batchKind === 'excel' ? state.workbook : null
   const excelRollbackEntries: ExcelCellRollbackEntry[] = []
   let excelRollbackSupported = Boolean(
-    excelWorkbookSnapshot && typeof excelWorkbookSnapshot.setCellValue === 'function',
+    batchKind === 'excel' && state.workbook && typeof state.workbook.setCellValue === 'function',
   )
 
   const wordEditorSnapshot = batchKind === 'word' ? (state.superdoc?.activeEditor ?? null) : null
@@ -931,10 +948,17 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
     }
 
     if (batchKind === 'excel') {
-      if (!excelWorkbookSnapshot || !excelRollbackSupported || state.workbook !== excelWorkbookSnapshot) {
+      const liveWorkbook = state.workbook
+      if (
+        !excelRollbackSupported
+        || documentGeneration !== batchGeneration
+        || state.kind !== 'excel'
+        || !liveWorkbook
+        || typeof liveWorkbook.setCellValue !== 'function'
+      ) {
         return false
       }
-      return rollbackExcelCellWrites(excelWorkbookSnapshot, excelRollbackEntries)
+      return rollbackExcelCellWrites(liveWorkbook, excelRollbackEntries)
     }
 
     if (batchKind === 'word') {
@@ -975,13 +999,19 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
       let stepExcelEntries: ExcelCellRollbackEntry[] | null = null
       if (
         batchKind === 'excel'
-        && excelWorkbookSnapshot
         && excelRollbackSupported
         && (sub.action === 'setCellValue' || sub.action === 'setCells')
       ) {
-        stepExcelEntries = captureExcelCommandRollbackEntries(excelWorkbookSnapshot, sub)
-        if (stepExcelEntries === null) {
+        const liveWorkbook = documentGeneration === batchGeneration && state.kind === 'excel'
+          ? state.workbook
+          : null
+        if (!liveWorkbook || typeof liveWorkbook.setCellValue !== 'function') {
           excelRollbackSupported = false
+        } else {
+          stepExcelEntries = captureExcelCommandRollbackEntries(liveWorkbook, sub)
+          if (stepExcelEntries === null) {
+            excelRollbackSupported = false
+          }
         }
       }
 
