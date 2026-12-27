@@ -1028,7 +1028,24 @@ export function createPdfBridgeAdapter(
         }
         ctx.editEpochRef.current += 1
         const result = await ctx.upsertText(client, record)
-        if (ctx.clientRef.current !== client) return { success: false, changed: false, error: 'PDF changed during edit' }
+        if (ctx.clientRef.current !== client) {
+          cachedExtractRef.current = null
+          let rolledBack = false
+          try {
+            if (typeof client.undo === 'function') {
+              await client.undo()
+              rolledBack = true
+            }
+          } catch {
+            rolledBack = false
+          }
+          return {
+            success: false,
+            changed: !rolledBack,
+            rolledBack,
+            error: 'PDF changed during edit',
+          }
+        }
         ctx.applyMutationResult(result)
         cachedExtractRef.current = null
         return { success: true, changed: true, page: pageIndex + 1, appliedSteps: 1 }
@@ -1041,9 +1058,10 @@ export function usePdfBridgeAdapter(options: UsePdfBridgeAdapterOptions): void {
   const latestRef = useRef(options)
   latestRef.current = options
   const cachedExtractRef = useRef<{ client: MuPdfWorkerClient; epoch: number; text: string } | null>(null)
+  const hasPages = options.pages.length > 0
 
   useEffect(() => {
-    if (options.pages.length === 0) return
+    if (!hasPages) return
     const currentPath = options.filePath
     const adapter = createPdfBridgeAdapter(() => latestRef.current, cachedExtractRef)
 
@@ -1053,5 +1071,5 @@ export function usePdfBridgeAdapter(options: UsePdfBridgeAdapterOptions): void {
       cachedExtractRef.current = null
       documentBridge.setPdfAdapter(null, currentPath)
     }
-  }, [options.canAnnotate, options.filePath, options.pages.length])
+  }, [options.filePath, hasPages])
 }
