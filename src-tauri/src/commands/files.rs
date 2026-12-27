@@ -458,7 +458,7 @@ fn restore_session_path(
     (Some(grant), Some(restored))
 }
 
-fn resolve_session_path(
+pub(super) fn resolve_session_path(
     owner: &str,
     files: &FileServices,
     request: PathAccessRequest,

@@ -208,12 +208,22 @@ impl AccessRegistryState {
             let Some(oldest_id) = oldest else {
                 break;
             };
-            self.remove_by_id(&oldest_id);
+            if self
+                .grants
+                .get(&oldest_id)
+                .is_some_and(|grant| grant.owner == owner && grant.source == source)
+            {
+                self.remove_by_id(&oldest_id);
+            }
         }
         // Compact stale tombstones if many explicit revokes left dead IDs in the queue.
         if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
             if bucket.queue.len() > cap.saturating_mul(2) {
-                bucket.queue.retain(|id| self.grants.contains_key(id));
+                bucket.queue.retain(|id| {
+                    self.grants
+                        .get(id)
+                        .is_some_and(|grant| grant.owner == owner && grant.source == source)
+                });
             }
         }
     }
@@ -402,6 +412,186 @@ impl AccessRegistry {
             GrantSource::SaveDialog,
             source_expiry(GrantSource::SaveDialog),
         )
+    }
+
+    /// Promote a live, writable, non-directory `GrantSource::SaveDialog` grant
+    /// to `GrantSource::CurrentDocument` in-place after its target exists on
+    /// disk as a regular file. Returns `Ok(true)` when promoted, or `Ok(false)`
+    /// when the grant is already another source (such as `CurrentDocument` or
+    /// `Dialog`).
+    pub fn promote_save_dialog_to_current_document(
+        &self,
+        owner: &str,
+        grant_id: &str,
+    ) -> AppResult<bool> {
+        validate_owner(owner)?;
+        if grant_id.trim().is_empty() {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "An opaque path grant is required",
+            ));
+        }
+
+        let snapshot = {
+            let state = self.state.read().map_err(lock_error)?;
+            state.grants.get(grant_id).cloned().ok_or_else(|| {
+                app_error(codes::ACCESS_DENIED, "The path grant is invalid or expired")
+            })?
+        };
+        if snapshot.owner != owner {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The path grant belongs to another window",
+            ));
+        }
+        if snapshot
+            .expires_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.revoke(owner, grant_id);
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The path grant has expired",
+            ));
+        }
+        if snapshot.source != GrantSource::SaveDialog {
+            return Ok(false);
+        }
+        if !snapshot.writable {
+            return Err(app_error(codes::ACCESS_DENIED, "The grant is read-only"));
+        }
+        if snapshot.is_directory {
+            return Err(app_error(
+                codes::INVALID_PATH,
+                "The grant has the wrong path type",
+            ));
+        }
+
+        let link_metadata = std::fs::symlink_metadata(&snapshot.path)
+            .map_err(|error| io_error("promote-save-grant", &snapshot.path, error))?;
+        let canonical = if link_metadata.file_type().is_symlink() {
+            std::fs::canonicalize(&snapshot.path)
+                .map_err(|_| app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed"))?
+        } else {
+            std::fs::canonicalize(&snapshot.path)
+                .map_err(|error| io_error("promote-save-grant", &snapshot.path, error))?
+        };
+        if !std::fs::metadata(&canonical)
+            .map_err(|error| io_error("promote-save-grant", &canonical, error))?
+            .is_file()
+        {
+            return Err(app_error(
+                codes::INVALID_PATH,
+                "The save target is not a file",
+            ));
+        }
+        let new_path_key = path_key(&canonical);
+        if new_path_key != snapshot.path_key {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The granted path changed after access was authorized",
+            ));
+        }
+
+        let mut state = self.state.write().map_err(lock_error)?;
+        let now = Instant::now();
+        let (old_lookup_key, had_expiry, writable, is_directory) = {
+            let grant = state.grants.get(grant_id).ok_or_else(|| {
+                app_error(codes::ACCESS_DENIED, "The path grant is invalid or expired")
+            })?;
+            if grant.owner != owner {
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "The path grant belongs to another window",
+                ));
+            }
+            if grant.expires_at.is_some_and(|deadline| now >= deadline) {
+                state.remove_by_id(grant_id);
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "The path grant has expired",
+                ));
+            }
+            if grant.source != GrantSource::SaveDialog {
+                return Ok(false);
+            }
+            if !grant.writable {
+                return Err(app_error(codes::ACCESS_DENIED, "The grant is read-only"));
+            }
+            if grant.is_directory {
+                return Err(app_error(
+                    codes::INVALID_PATH,
+                    "The grant has the wrong path type",
+                ));
+            }
+            if grant.path_key != new_path_key {
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "The granted path changed after access was authorized",
+                ));
+            }
+            (
+                grant.lookup_key(),
+                grant.expires_at.is_some(),
+                grant.writable,
+                grant.is_directory,
+            )
+        };
+
+        state.sweep_expired(now);
+        // Re-check existence after sweep (our grant is guaranteed non-expired above).
+        if !state.grants.contains_key(grant_id) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The path grant is invalid or expired",
+            ));
+        }
+
+        state.enforce_budget(owner, GrantSource::CurrentDocument);
+
+        if state
+            .by_key
+            .get(&old_lookup_key)
+            .is_some_and(|existing| existing == grant_id)
+        {
+            state.by_key.remove(&old_lookup_key);
+        }
+        let new_lookup_key = GrantLookupKey {
+            owner: owner.to_owned(),
+            source: GrantSource::CurrentDocument,
+            writable,
+            is_directory,
+            path_key: new_path_key.clone(),
+        };
+        state.by_key.insert(new_lookup_key, grant_id.to_owned());
+
+        let old_bucket_key = (owner.to_owned(), GrantSource::SaveDialog);
+        if let Some(bucket) = state.owner_buckets.get_mut(&old_bucket_key) {
+            bucket.live = bucket.live.saturating_sub(1);
+            if bucket.live == 0 {
+                state.owner_buckets.remove(&old_bucket_key);
+            } else {
+                bucket.queue.retain(|id| id != grant_id);
+            }
+        }
+        let new_bucket = state
+            .owner_buckets
+            .entry((owner.to_owned(), GrantSource::CurrentDocument))
+            .or_default();
+        new_bucket.queue.push_back(grant_id.to_owned());
+        new_bucket.live += 1;
+
+        if let Some(grant) = state.grants.get_mut(grant_id) {
+            grant.path = canonical;
+            grant.path_key = new_path_key;
+            grant.source = GrantSource::CurrentDocument;
+            grant.expires_at = None;
+        }
+        if had_expiry {
+            state.live_expiring = state.live_expiring.saturating_sub(1);
+            state.maybe_compact_expiring();
+        }
+        Ok(true)
     }
 
     /// Resolve only when the renderer supplies an opaque grant owned by the
@@ -607,6 +797,14 @@ impl AccessRegistry {
         self.state
             .read()
             .map(|state| state.expiring.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_expiring_count(&self) -> usize {
+        self.state
+            .read()
+            .map(|state| state.live_expiring)
             .unwrap_or(0)
     }
 
@@ -1724,6 +1922,275 @@ mod tests {
                 .code,
             codes::IO_ERROR
         );
+    }
+
+    #[test]
+    fn promote_save_dialog_to_current_document_updates_state_in_place_and_compacts_tombstones() {
+        let temp = temp_dir();
+        let file = temp.path().join("saved.docx");
+        let access = AccessRegistry::default();
+
+        let save_grant = access.grant_save_target("main", &file).unwrap();
+        std::fs::write(&file, b"docx-bytes").unwrap();
+
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::SaveDialog),
+            1
+        );
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::CurrentDocument),
+            0
+        );
+        assert_eq!(access.live_expiring_count(), 1);
+        assert!(access
+            .state
+            .read()
+            .unwrap()
+            .grants
+            .get(&save_grant.grant_id)
+            .unwrap()
+            .expires_at
+            .is_some());
+
+        let promoted = access
+            .promote_save_dialog_to_current_document("main", &save_grant.grant_id)
+            .unwrap();
+        assert!(promoted);
+
+        // Same grant_id is now CurrentDocument with expires_at == None.
+        {
+            let state = access.state.read().unwrap();
+            let grant = state.grants.get(&save_grant.grant_id).unwrap();
+            assert_eq!(grant.source, GrantSource::CurrentDocument);
+            assert!(grant.expires_at.is_none());
+            assert_eq!(grant.path, std::fs::canonicalize(&file).unwrap());
+        }
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::SaveDialog),
+            0
+        );
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::CurrentDocument),
+            1
+        );
+        assert_eq!(access.live_expiring_count(), 0);
+
+        let (_, writable, source) = access
+            .resolve_with_source(
+                "main",
+                &save_grant.path,
+                &save_grant.grant_id,
+                true,
+                Some(false),
+            )
+            .unwrap();
+        assert!(writable);
+        assert_eq!(source, GrantSource::CurrentDocument);
+
+        // Repeated SaveDialog -> CurrentDocument promotion churn must compact
+        // expiring tombstones safely.
+        for i in 0..400 {
+            let f = temp.path().join(format!("compact-{i}.txt"));
+            let g = access.grant_save_target("main", &f).unwrap();
+            std::fs::write(&f, b"x").unwrap();
+            assert!(access
+                .promote_save_dialog_to_current_document("main", &g.grant_id)
+                .unwrap());
+        }
+        assert_eq!(access.live_expiring_count(), 0);
+        assert!(
+            access.expiring_len() <= EXPIRING_COMPACT_MIN_LEN,
+            "expected expiring tombstones to compact, got {}",
+            access.expiring_len()
+        );
+    }
+
+    #[test]
+    fn promoted_save_dialog_grant_survives_64_plus_save_dialogs_and_short_ttl() {
+        let temp = temp_dir();
+        let file = temp.path().join("long-session.docx");
+        std::fs::write(&file, b"v1").unwrap();
+        let access = AccessRegistry::default();
+
+        // Keep an extra unpromoted SaveDialog grant so the SaveDialog bucket
+        // remains non-empty when `promoted_grant` is promoted.
+        let bystander = temp.path().join("bystander.docx");
+        let _bystander_grant = access.grant_save_target("main", &bystander).unwrap();
+
+        let promoted_grant = access
+            .grant_existing_with_expiry(
+                "main",
+                &file,
+                true,
+                GrantSource::SaveDialog,
+                Some(Duration::from_millis(20)),
+            )
+            .unwrap();
+
+        assert!(access
+            .promote_save_dialog_to_current_document("main", &promoted_grant.grant_id)
+            .unwrap());
+
+        // Wait past the original synthetic SaveDialog TTL.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Mint 70 (> MAX_SAVE_DIALOG_GRANTS_PER_OWNER = 64) additional SaveDialog
+        // grants to trigger both sweep_expired and SaveDialog FIFO eviction.
+        let mut unpromoted_first = None;
+        for i in 0..70 {
+            let other = temp.path().join(format!("export-{i}.pdf"));
+            let g = access.grant_save_target("main", &other).unwrap();
+            if unpromoted_first.is_none() {
+                unpromoted_first = Some(g);
+            }
+        }
+
+        // Unpromoted SaveDialog grants remain capped at 64.
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::SaveDialog),
+            MAX_SAVE_DIALOG_GRANTS_PER_OWNER
+        );
+        let evicted = unpromoted_first.unwrap();
+        assert_eq!(
+            access
+                .resolve("main", &evicted.path, &evicted.grant_id, true, Some(false))
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Promoted grant survives both the elapsed TTL and the 64+ SaveDialog churn.
+        let (resolved, writable, source) = access
+            .resolve_with_source(
+                "main",
+                &promoted_grant.path,
+                &promoted_grant.grant_id,
+                true,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
+        assert!(writable);
+        assert_eq!(source, GrantSource::CurrentDocument);
+    }
+
+    #[test]
+    fn promote_save_dialog_rejects_invalid_cases_and_is_noop_for_other_sources() {
+        let temp = temp_dir();
+        let access = AccessRegistry::default();
+
+        // 1. Non-existent file cannot be promoted and stays SaveDialog.
+        let missing = temp.path().join("never-written.txt");
+        let missing_grant = access.grant_save_target("main", &missing).unwrap();
+        let err = access
+            .promote_save_dialog_to_current_document("main", &missing_grant.grant_id)
+            .unwrap_err();
+        assert_eq!(err.code, codes::IO_ERROR);
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::SaveDialog),
+            1
+        );
+
+        // 2. Expired SaveDialog grant is rejected and revoked.
+        let expired_file = temp.path().join("expired.txt");
+        std::fs::write(&expired_file, b"old").unwrap();
+        let expired_grant = access
+            .grant_existing_with_expiry(
+                "main",
+                &expired_file,
+                true,
+                GrantSource::SaveDialog,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        let err = access
+            .promote_save_dialog_to_current_document("main", &expired_grant.grant_id)
+            .unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 3. Wrong owner is rejected without revoking the real owner's grant.
+        let owned_file = temp.path().join("owned.txt");
+        std::fs::write(&owned_file, b"owned").unwrap();
+        let owned_grant = access.grant_save_target("main", &owned_file).unwrap();
+        let err = access
+            .promote_save_dialog_to_current_document("other-window", &owned_grant.grant_id)
+            .unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+        assert!(access
+            .resolve(
+                "main",
+                &owned_grant.path,
+                &owned_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+
+        // 4. Read-only SaveDialog and directory SaveDialog grants are rejected.
+        let ro_save = access
+            .grant_existing("main", &owned_file, false, GrantSource::SaveDialog)
+            .unwrap();
+        assert_eq!(
+            access
+                .promote_save_dialog_to_current_document("main", &ro_save.grant_id)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        let dir_save = access
+            .grant_existing("main", temp.path(), true, GrantSource::SaveDialog)
+            .unwrap();
+        assert_eq!(
+            access
+                .promote_save_dialog_to_current_document("main", &dir_save.grant_id)
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+
+        // 5. Non-SaveDialog grants (CurrentDocument, Dialog, read-only Recent) return Ok(false).
+        let current = access
+            .grant_existing("main", &owned_file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert!(!access
+            .promote_save_dialog_to_current_document("main", &current.grant_id)
+            .unwrap());
+
+        let dialog = access
+            .grant_existing("main", &owned_file, true, GrantSource::Dialog)
+            .unwrap();
+        assert!(!access
+            .promote_save_dialog_to_current_document("main", &dialog.grant_id)
+            .unwrap());
+
+        let readonly_recent = access
+            .grant_existing("main", &owned_file, false, GrantSource::Recent)
+            .unwrap();
+        assert!(!access
+            .promote_save_dialog_to_current_document("main", &readonly_recent.grant_id)
+            .unwrap());
+
+        // 6. Promoting a SaveDialog grant that overwrites an existing CurrentDocument
+        //    file updates by_key without revoking the earlier CurrentDocument token.
+        assert!(access
+            .promote_save_dialog_to_current_document("main", &owned_grant.grant_id)
+            .unwrap());
+        assert!(access
+            .resolve("main", &current.path, &current.grant_id, true, Some(false))
+            .is_ok());
+        assert!(access
+            .resolve(
+                "main",
+                &owned_grant.path,
+                &owned_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        let reused = access
+            .grant_existing("main", &owned_file, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert_eq!(reused.grant_id, owned_grant.grant_id);
     }
 
     #[cfg(unix)]

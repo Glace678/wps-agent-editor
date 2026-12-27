@@ -316,8 +316,19 @@ pub async fn documents_save_binary(
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
-    let path = raw_request_path(&request, &state, window.label(), true)?;
+    let (path, grant_id) = raw_request_path(&request, &state, window.label(), true)?;
     let history_warning = save_binary_and_seed_cache(&state.files.history, &path, data).await?;
+    if let Err(error) = state
+        .files
+        .access
+        .promote_save_dialog_to_current_document(window.label(), &grant_id)
+    {
+        log::warn!(
+            "Failed to promote SaveDialog grant after binary save for {}: {}",
+            path.display(),
+            error
+        );
+    }
     Ok(save_document_response(history_warning))
 }
 
@@ -333,6 +344,32 @@ fn raw_binary_body(body: &InvokeBody) -> AppResult<&[u8]> {
     }
 }
 
+async fn save_text_with_grant(
+    files: &crate::files::FileServices,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    text: &str,
+    encoding: &str,
+) -> AppResult<Option<String>> {
+    let resolved = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    let data = encode_text_bounded(text, encoding, MAX_BINARY_IPC_BYTES)?;
+    let history_warning = files.history.write_with_snapshot(&resolved, &data).await?;
+    if let Err(error) = files
+        .access
+        .promote_save_dialog_to_current_document(owner, grant_id)
+    {
+        log::warn!(
+            "Failed to promote SaveDialog grant after text save for {}: {}",
+            resolved.display(),
+            error
+        );
+    }
+    Ok(history_warning)
+}
+
 #[tauri::command]
 pub async fn documents_save_text(
     path: String,
@@ -342,16 +379,15 @@ pub async fn documents_save_text(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let path = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let data = encode_text_bounded(&text, &encoding, MAX_BINARY_IPC_BYTES)?;
-    let history_warning = state
-        .files
-        .history
-        .write_with_snapshot(&path, &data)
-        .await?;
+    let history_warning = save_text_with_grant(
+        &state.files,
+        window.label(),
+        &path,
+        &grant_id,
+        &text,
+        &encoding,
+    )
+    .await?;
     Ok(save_document_response(history_warning))
 }
 
@@ -362,7 +398,6 @@ pub async fn documents_set_current_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let mut current = state.current_files.lock();
     if let Some(path) = path {
         let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
         let resolved =
@@ -371,6 +406,18 @@ pub async fn documents_set_current_file(
                 .access
                 .resolve(window.label(), &path, &grant_id, false, Some(false))?;
         ensure_file_can_be_opened(&resolved)?;
+        if let Err(error) = state
+            .files
+            .access
+            .promote_save_dialog_to_current_document(window.label(), &grant_id)
+        {
+            log::warn!(
+                "Failed to promote SaveDialog grant for active file {}: {}",
+                resolved.display(),
+                error
+            );
+        }
+        let mut current = state.current_files.lock();
         current.insert(
             window.label().to_owned(),
             crate::files::models::GrantedPath {
@@ -379,7 +426,7 @@ pub async fn documents_set_current_file(
             },
         );
     } else {
-        current.remove(window.label());
+        state.current_files.lock().remove(window.label());
     }
     Ok(serde_json::json!({ "success": true }))
 }
@@ -614,16 +661,17 @@ fn raw_request_path(
     state: &AppState,
     owner: &str,
     write: bool,
-) -> AppResult<PathBuf> {
+) -> AppResult<(PathBuf, String)> {
     let grant_id = request
         .headers()
         .get("x-wae-grant-id")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AppError::denied("An opaque file grant is required for binary access"))?;
-    state
+    let path = state
         .files
         .access
-        .resolve_grant(owner, grant_id, write, Some(false))
+        .resolve_grant(owner, grant_id, write, Some(false))?;
+    Ok((path, grant_id.to_owned()))
 }
 
 fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
@@ -994,6 +1042,82 @@ mod tests {
             prepared.data.as_ref(),
             on_disk.as_slice(),
             "Word prepare cache must match the final committed bytes on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_dialog_target_and_session_save_succeed_after_64_plus_save_dialogs() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("app-data");
+        let work_dir = temp.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let files = crate::files::FileServices::new(data_dir, work_dir.clone()).unwrap();
+
+        let target = work_dir.join("notes.md");
+        let save_grant = files.access.grant_save_target("main", &target).unwrap();
+
+        // First save writes the file and promotes the SaveDialog grant to CurrentDocument.
+        save_text_with_grant(
+            &files,
+            "main",
+            &save_grant.path,
+            &save_grant.grant_id,
+            "# Initial Draft\n",
+            "utf-8",
+        )
+        .await
+        .unwrap();
+
+        let (_, writable, source) = files
+            .access
+            .resolve_with_source(
+                "main",
+                &save_grant.path,
+                &save_grant.grant_id,
+                true,
+                Some(false),
+            )
+            .unwrap();
+        assert!(writable);
+        assert_eq!(source, crate::files::access::GrantSource::CurrentDocument);
+
+        // Mint 70 (> 64) additional SaveDialog grants to exhaust the SaveDialog FIFO cap.
+        for i in 0..70 {
+            let other = work_dir.join(format!("export-{i}.pdf"));
+            let _ = files.access.grant_save_target("main", &other).unwrap();
+        }
+
+        // Subsequent Ctrl+S save with the same grant_id still succeeds.
+        save_text_with_grant(
+            &files,
+            "main",
+            &save_grant.path,
+            &save_grant.grant_id,
+            "# Updated Draft\n",
+            "utf-8",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "# Updated Draft\n"
+        );
+
+        // Session persistence (files_session_save -> resolve_session_path) also succeeds.
+        let stored = crate::commands::files::resolve_session_path(
+            "main",
+            &files,
+            crate::files::models::PathAccessRequest {
+                path: save_grant.path.clone(),
+                grant_id: save_grant.grant_id.clone(),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(stored.writable);
+        assert_eq!(
+            crate::files::path_key(Path::new(&stored.path)),
+            crate::files::path_key(&std::fs::canonicalize(&target).unwrap())
         );
     }
 }
