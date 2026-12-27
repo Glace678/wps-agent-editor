@@ -4,6 +4,7 @@ import {
   resolvePresentationEditor,
   type VirtualizationOptionsLike,
 } from './components/WordPageStitch'
+import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
 
 type WordLayoutMode = 'vertical' | 'horizontal' | 'book'
 
@@ -32,16 +33,6 @@ export interface WordPrintController {
 
 const PRINT_PAGE_STYLE_ATTR = 'data-word-print-page-rules'
 const NAMED_PAGE_PREFIX = 'wae-word-page-'
-
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
-}
 
 function parseCssPx(raw: string): number | null {
   const trimmed = raw.trim()
@@ -366,42 +357,17 @@ export function createWordPrintController(options: {
     })
   }
 
-  const onBeforePrint = () => {
-    prepareForPrint()
-  }
-
-  const onAfterPrint = () => {
-    restoreAfterPrint()
-  }
-
-  const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('print')
-    : null
-
-  const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (event.matches) {
-      prepareForPrint()
-    } else {
-      restoreAfterPrint()
-    }
-  }
-
-  window.addEventListener('beforeprint', onBeforePrint)
-  window.addEventListener('afterprint', onAfterPrint)
-  printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
-
-  if (printMediaQuery?.matches) {
-    prepareForPrint()
-  }
+  const unbindPrintMedia = bindPrintMediaLifecycle({
+    onEnterPrint: prepareForPrint,
+    onExitPrint: restoreAfterPrint,
+  })
 
   const dispose = () => {
     if (disposed) return
     disposed = true
     clearPendingRaf()
     detachPostDialogRecovery()
-    window.removeEventListener('beforeprint', onBeforePrint)
-    window.removeEventListener('afterprint', onAfterPrint)
-    printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+    unbindPrintMedia()
     restoreAfterPrint()
   }
 

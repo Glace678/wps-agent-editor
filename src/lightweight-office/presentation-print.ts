@@ -1,4 +1,5 @@
 import type { SlideHandle } from '@aiden0z/pptx-renderer'
+import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
 
 export interface PresentationPrintViewerLike {
   readonly slideCount: number
@@ -24,16 +25,6 @@ const MAX_PRINT_SLIDE_WIDTH = 960
 const MAX_PRINT_SLIDE_HEIGHT = 680
 const PRINT_READY_TIMEOUT_MS = 2000
 const FALLBACK_RESTORE_MS = 1000
-
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
-}
 
 function computePrintScale(slideWidth: number, slideHeight: number): number {
   const scaleX = MAX_PRINT_SLIDE_WIDTH / slideWidth
@@ -229,40 +220,15 @@ export function createPresentationPrintController(options: {
     })
   }
 
-  const onBeforePrint = () => {
-    prepareForPrint()
-  }
-
-  const onAfterPrint = () => {
-    restoreAfterPrint()
-  }
-
-  const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('print')
-    : null
-
-  const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (event.matches) {
-      prepareForPrint()
-    } else {
-      restoreAfterPrint()
-    }
-  }
-
-  window.addEventListener('beforeprint', onBeforePrint)
-  window.addEventListener('afterprint', onAfterPrint)
-  printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
-
-  if (printMediaQuery?.matches) {
-    prepareForPrint()
-  }
+  const unbindPrintMedia = bindPrintMediaLifecycle({
+    onEnterPrint: prepareForPrint,
+    onExitPrint: restoreAfterPrint,
+  })
 
   const dispose = () => {
     if (disposed) return
     disposed = true
-    window.removeEventListener('beforeprint', onBeforePrint)
-    window.removeEventListener('afterprint', onAfterPrint)
-    printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+    unbindPrintMedia()
     restoreAfterPrint()
   }
 

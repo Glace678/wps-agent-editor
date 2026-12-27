@@ -1,5 +1,6 @@
 import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from './pdf/mupdf-protocol'
 import { pdfViewSize } from './pdf/pdf-coordinates'
+import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
 
 export const PDF_PRINT_ROOT_ATTR = 'data-pdf-print-root'
 export const PDF_PRINT_PAGE_ATTR = 'data-pdf-print-page'
@@ -101,16 +102,6 @@ export function computePrintTargetWidth(
   const pixelScale = Math.sqrt(effectiveMaxPixels / (view.width * view.height))
   const scale = Math.min(dpiScale, sideScale, pixelScale)
   return Math.max(1, Math.round(view.width * scale))
-}
-
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
 }
 
 function defaultDecodeImage(img: HTMLImageElement): Promise<void> {
@@ -381,29 +372,19 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     void prepareAndPrint()
   }
 
-  const onAfterPrint = () => {
+  const onExitPrint = () => {
     if (!printing && !mountedContainer && activeBlobUrls.length === 0) return
     cleanupAfterPrint()
   }
 
-  const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('print')
-    : null
-
-  const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (!event.matches && (printing || mountedContainer || activeBlobUrls.length > 0)) {
-      cleanupAfterPrint()
-    }
-  }
-
-  window.addEventListener('afterprint', onAfterPrint)
-  printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
+  const unbindPrintMedia = bindPrintMediaLifecycle({
+    onExitPrint,
+  })
 
   const dispose = () => {
     if (disposed) return
     disposed = true
-    window.removeEventListener('afterprint', onAfterPrint)
-    printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+    unbindPrintMedia()
     cleanupAfterPrint()
   }
 
