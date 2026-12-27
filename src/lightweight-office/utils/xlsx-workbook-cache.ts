@@ -18,6 +18,7 @@ const ESTIMATED_BYTES_PER_DATA_VERIFICATION = 384
 const ESTIMATED_BYTES_PER_MERGE = 128
 const ESTIMATED_BYTES_PER_CONDITION_FORMAT = 384
 const ESTIMATED_BYTES_PER_FILTER = 256
+const ESTIMATED_BYTES_PER_CONFIG_ENTRY = 32
 const ESTIMATED_BYTES_PER_CALC_CHAIN = 128
 
 function currentWorkbookCacheBudget() {
@@ -137,6 +138,10 @@ export function estimateWorkbookSheetsBytes(sheets: readonly Sheet[]): number {
       bytes += sheet.config.borderInfo.length * ESTIMATED_BYTES_PER_BORDER
     }
     bytes += countRecordEntries(sheet.config?.merge) * ESTIMATED_BYTES_PER_MERGE
+    bytes += countRecordEntries(sheet.config?.rowlen) * ESTIMATED_BYTES_PER_CONFIG_ENTRY
+    bytes += countRecordEntries(sheet.config?.columnlen) * ESTIMATED_BYTES_PER_CONFIG_ENTRY
+    bytes += countRecordEntries(sheet.config?.rowhidden) * ESTIMATED_BYTES_PER_CONFIG_ENTRY
+    bytes += countRecordEntries(sheet.config?.colhidden) * ESTIMATED_BYTES_PER_CONFIG_ENTRY
     bytes += countRecordEntries(sheet.dataVerification) * ESTIMATED_BYTES_PER_DATA_VERIFICATION
     if (sheet.hyperlink && typeof sheet.hyperlink === 'object') {
       for (const [key, link] of Object.entries(sheet.hyperlink)) {
@@ -150,7 +155,15 @@ export function estimateWorkbookSheetsBytes(sheets: readonly Sheet[]): number {
     if (Array.isArray(sheet.luckysheet_conditionformat_save)) {
       bytes += sheet.luckysheet_conditionformat_save.length * ESTIMATED_BYTES_PER_CONDITION_FORMAT
     }
-    bytes += countRecordEntries(sheet.filter) * ESTIMATED_BYTES_PER_FILTER
+    if (sheet.filter && typeof sheet.filter === 'object' && !Array.isArray(sheet.filter)) {
+      for (const filterEntry of Object.values(sheet.filter)) {
+        bytes += ESTIMATED_BYTES_PER_FILTER
+        if (filterEntry && typeof filterEntry === 'object' && !Array.isArray(filterEntry)) {
+          bytes += countRecordEntries((filterEntry as { rowhidden?: unknown }).rowhidden)
+            * ESTIMATED_BYTES_PER_CONFIG_ENTRY
+        }
+      }
+    }
     if (Array.isArray(sheet.calcChain)) {
       bytes += sheet.calcChain.length * ESTIMATED_BYTES_PER_CALC_CHAIN
     }
@@ -164,11 +177,207 @@ export function estimateWorkbookSheetsBytes(sheets: readonly Sheet[]): number {
   return bytes
 }
 
-function cloneSheetsSnapshot(sheets: readonly Sheet[]): Sheet[] {
-  if (typeof structuredClone === 'function') {
-    return structuredClone(sheets) as Sheet[]
+const FLAT_CONFIG_RECORD_KEYS = new Set([
+  'rowlen',
+  'columnlen',
+  'rowhidden',
+  'colhidden',
+  'customHeight',
+  'customWidth',
+  'rowReadOnly',
+  'colReadOnly',
+])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object') return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function clonePlainValue<T>(value: T, seen: WeakMap<object, unknown>): T {
+  if (value === null || typeof value !== 'object') return value
+  const cached = seen.get(value as object)
+  if (cached !== undefined) return cached as T
+
+  if (Array.isArray(value)) {
+    const len = value.length
+    const out = new Array(len)
+    seen.set(value, out)
+    for (let i = 0; i < len; i += 1) {
+      if (i in value) {
+        const item = value[i]
+        out[i] = item !== null && typeof item === 'object'
+          ? clonePlainValue(item, seen)
+          : item
+      }
+    }
+    return out as unknown as T
   }
-  return JSON.parse(JSON.stringify(sheets)) as Sheet[]
+
+  if (!isPlainObject(value)) {
+    return value
+  }
+
+  const proto = Object.getPrototypeOf(value)
+  const out: Record<string, unknown> = proto === null ? Object.create(null) : {}
+  seen.set(value, out)
+  const keys = Object.keys(value)
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    const prop = value[key]
+    out[key] = prop !== null && typeof prop === 'object'
+      ? clonePlainValue(prop, seen)
+      : prop
+  }
+  return out as T
+}
+
+function cloneCell(cell: Cell, seen: WeakMap<object, unknown>): Cell {
+  const copy: Cell = { ...cell }
+  const ct = cell.ct
+  if (ct && isPlainObject(ct)) {
+    const ctCopy = { ...ct }
+    if (Array.isArray(ct.s)) {
+      const srcRuns = ct.s
+      const clonedRuns = new Array(srcRuns.length)
+      for (let i = 0; i < srcRuns.length; i += 1) {
+        const run = srcRuns[i]
+        clonedRuns[i] = isPlainObject(run) ? { ...run } : clonePlainValue(run, seen)
+      }
+      ctCopy.s = clonedRuns
+    }
+    copy.ct = ctCopy
+  }
+  const ps = cell.ps
+  if (ps && isPlainObject(ps)) {
+    copy.ps = { ...ps }
+  }
+  const mc = cell.mc
+  if (mc && isPlainObject(mc)) {
+    copy.mc = { ...mc }
+  }
+  const hl = cell.hl
+  if (hl && isPlainObject(hl)) {
+    copy.hl = { ...hl }
+  }
+  if (cell.spl !== undefined && cell.spl !== null && typeof cell.spl === 'object') {
+    copy.spl = clonePlainValue(cell.spl, seen)
+  }
+  return copy
+}
+
+function cloneCellMatrix(data: (Cell | null)[][], seen: WeakMap<object, unknown>): (Cell | null)[][] {
+  const rowCount = data.length
+  const clonedData = new Array<(Cell | null)[]>(rowCount)
+  seen.set(data, clonedData)
+  for (let r = 0; r < rowCount; r += 1) {
+    if (!(r in data)) continue
+    const row = data[r]
+    if (!Array.isArray(row)) {
+      clonedData[r] = row
+      continue
+    }
+    const colCount = row.length
+    const clonedRow = new Array<Cell | null>(colCount)
+    for (let c = 0; c < colCount; c += 1) {
+      const cell = row[c]
+      if (cell === null) {
+        clonedRow[c] = null
+      } else if (cell !== undefined) {
+        clonedRow[c] = isPlainObject(cell) ? cloneCell(cell, seen) : cell
+      } else if (c in row) {
+        clonedRow[c] = undefined as unknown as null
+      }
+    }
+    clonedData[r] = clonedRow
+  }
+  return clonedData
+}
+
+function cloneCellData(
+  celldata: NonNullable<Sheet['celldata']>,
+  seen: WeakMap<object, unknown>,
+): NonNullable<Sheet['celldata']> {
+  const len = celldata.length
+  const cloned = new Array(len)
+  seen.set(celldata, cloned)
+  for (let i = 0; i < len; i += 1) {
+    if (!(i in celldata)) continue
+    const entry = celldata[i]
+    if (!isPlainObject(entry)) {
+      cloned[i] = entry
+      continue
+    }
+    const val = entry.v
+    cloned[i] = {
+      ...entry,
+      v: val != null && isPlainObject(val) ? cloneCell(val, seen) : val,
+    }
+  }
+  return cloned
+}
+
+function cloneSheetConfig(
+  config: Record<string, unknown>,
+  seen: WeakMap<object, unknown>,
+): Record<string, unknown> {
+  const copy: Record<string, unknown> = {}
+  seen.set(config, copy)
+  const keys = Object.keys(config)
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    const val = config[key]
+    if (val === null || typeof val !== 'object') {
+      copy[key] = val
+    } else if (FLAT_CONFIG_RECORD_KEYS.has(key) && isPlainObject(val)) {
+      copy[key] = { ...val }
+    } else if (key === 'merge' && isPlainObject(val)) {
+      const mergeCopy: Record<string, unknown> = {}
+      const mergeKeys = Object.keys(val)
+      for (let j = 0; j < mergeKeys.length; j += 1) {
+        const mk = mergeKeys[j]
+        const mv = val[mk]
+        mergeCopy[mk] = isPlainObject(mv) ? { ...mv } : clonePlainValue(mv, seen)
+      }
+      copy[key] = mergeCopy
+    } else {
+      copy[key] = clonePlainValue(val, seen)
+    }
+  }
+  return copy
+}
+
+function cloneSheet(sheet: Sheet): Sheet {
+  if (!isPlainObject(sheet)) return sheet
+  const seen = new WeakMap<object, unknown>()
+  const copy: Record<string, unknown> = {}
+  seen.set(sheet, copy)
+  const keys = Object.keys(sheet)
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    const val = (sheet as Record<string, unknown>)[key]
+    if (val === null || typeof val !== 'object') {
+      copy[key] = val
+    } else if (key === 'data' && Array.isArray(val)) {
+      copy[key] = cloneCellMatrix(val as (Cell | null)[][], seen)
+    } else if (key === 'celldata' && Array.isArray(val)) {
+      copy[key] = cloneCellData(val as NonNullable<Sheet['celldata']>, seen)
+    } else if (key === 'config' && isPlainObject(val)) {
+      copy[key] = cloneSheetConfig(val, seen)
+    } else {
+      copy[key] = clonePlainValue(val, seen)
+    }
+  }
+  return copy as Sheet
+}
+
+function cloneSheetsSnapshot(sheets: readonly Sheet[]): Sheet[] {
+  const len = sheets.length
+  const cloned = new Array<Sheet>(len)
+  for (let i = 0; i < len; i += 1) {
+    cloned[i] = cloneSheet(sheets[i])
+  }
+  return cloned
 }
 
 function evictOldestIfNeeded(incomingBytes: number): void {
