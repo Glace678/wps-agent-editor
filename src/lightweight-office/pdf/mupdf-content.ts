@@ -1,4 +1,5 @@
-import type { PdfExtractTextOptions, PdfNormalizedRect, PdfPageImage, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import type { PdfExtractTextOptions, PdfNormalizedRect, PdfOutlineItem, PdfPageImage, PdfPageLink, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import { normalizeSafePdfExternalUrl } from './pdf-links'
 import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS, normalizeQuadToRect } from './pdf-search'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
@@ -637,5 +638,113 @@ export function extractPages(
     destroyObject(buffer)
     destroyObject(output)
     trimStore(0)
+  }
+}
+
+const MAX_OUTLINE_DEPTH = 32
+const MAX_OUTLINE_NODES = 10_000
+const MAX_PAGE_LINKS = 1_000
+const EXTERNAL_URI_SCHEME_RE = /^\w[\w+-.]*:/
+
+type RawMuPdfOutlineItem = {
+  title?: string
+  uri?: string
+  open?: boolean
+  page?: number
+  down?: RawMuPdfOutlineItem[]
+}
+
+export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
+  const raw = state.document.loadOutline() as RawMuPdfOutlineItem[] | null
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const pageCount = state.document.countPages()
+  let visitedNodes = 0
+
+  const convert = (items: RawMuPdfOutlineItem[], depth: number): PdfOutlineItem[] => {
+    if (depth > MAX_OUTLINE_DEPTH || visitedNodes >= MAX_OUTLINE_NODES) return []
+    const out: PdfOutlineItem[] = []
+    for (const item of items) {
+      if (visitedNodes >= MAX_OUTLINE_NODES) break
+      if (!item || typeof item !== 'object') continue
+      visitedNodes += 1
+      const title = typeof item.title === 'string' ? item.title.trim() : ''
+      let pageIndex: number | null = null
+      if (
+        typeof item.page === 'number'
+        && Number.isInteger(item.page)
+        && item.page >= 0
+        && item.page < pageCount
+      ) {
+        pageIndex = item.page
+      } else if (
+        typeof item.uri === 'string'
+        && item.uri.length > 0
+        && !EXTERNAL_URI_SCHEME_RE.test(item.uri)
+      ) {
+        try {
+          const resolved = state.document.resolveLink(item.uri)
+          if (Number.isInteger(resolved) && resolved >= 0 && resolved < pageCount) {
+            pageIndex = resolved
+          }
+        } catch {
+          // Ignore unresolvable outline destinations so sibling bookmarks still load.
+        }
+      }
+      const children = Array.isArray(item.down) && item.down.length > 0
+        ? convert(item.down, depth + 1)
+        : []
+      if (!title && children.length === 0) continue
+      out.push({
+        title,
+        pageIndex,
+        ...(typeof item.open === 'boolean' ? { open: item.open } : {}),
+        children,
+      })
+    }
+    return out
+  }
+
+  return convert(raw, 0)
+}
+
+export function loadPageLinks(state: OpenDocumentState, pageIndex: number): PdfPageLink[] {
+  const pageCount = state.document.countPages()
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
+  const page = state.document.loadPage(pageIndex)
+  try {
+    const links = page.getLinks()
+    try {
+      const results: PdfPageLink[] = []
+      for (const link of links) {
+        if (results.length >= MAX_PAGE_LINKS) break
+        const bounds = link.getBounds()
+        const rect = normalizeRect(page, bounds)
+        if (rect.width <= 0 || rect.height <= 0) continue
+        const uri = link.getURI()
+        if (!uri) continue
+        if (link.isExternal()) {
+          const safeUrl = normalizeSafePdfExternalUrl(uri)
+          if (safeUrl) {
+            results.push({ kind: 'external', rect, url: safeUrl })
+          }
+          continue
+        }
+        try {
+          const targetPage = state.document.resolveLink(link)
+          if (Number.isInteger(targetPage) && targetPage >= 0 && targetPage < pageCount) {
+            results.push({ kind: 'internal', rect, pageIndex: targetPage })
+          }
+        } catch {
+          // Ignore unresolvable internal link targets.
+        }
+      }
+      return results
+    } finally {
+      links.forEach(destroyObject)
+    }
+  } finally {
+    destroyObject(page)
   }
 }

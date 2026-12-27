@@ -17,6 +17,7 @@ import {
   Fullscreen,
   ImageIcon,
   Italic,
+  ListTree,
   MoveHorizontal,
   PanelLeft,
   Pencil,
@@ -48,6 +49,7 @@ import { formatPdfFontSizeLabel } from '../pdf/pdf-text-normalize'
 export type PdfFitMode = 'custom' | 'page' | 'width'
 export type PdfPageLayout = 'single' | 'two'
 export type PdfEditTool = 'select' | 'text' | 'image' | null
+export type PdfSidebarTab = 'thumbnails' | 'outline'
 
 interface PdfToolbarProps {
   currentPage: number
@@ -71,6 +73,7 @@ interface PdfToolbarProps {
   canDeleteSelection?: boolean
   canReplaceImage?: boolean
   organizerOpen?: boolean
+  sidebarTab?: PdfSidebarTab
   canExport?: boolean
   onPrevPage: () => void
   onNextPage: () => void
@@ -85,6 +88,7 @@ interface PdfToolbarProps {
   onLayoutSingle: () => void
   onLayoutTwo: () => void
   onToggleOrganizer?: () => void
+  onToggleOutline?: () => void
   onToggleEditMode: () => void
   onSetTool: (tool: PdfEditTool) => void
   onSetFontFamily: (family: string) => void
@@ -338,6 +342,7 @@ export function PdfToolbar({
   canDeleteSelection,
   canReplaceImage,
   organizerOpen,
+  sidebarTab = 'thumbnails',
   canExport = true,
   onPrevPage,
   onNextPage,
@@ -352,6 +357,7 @@ export function PdfToolbar({
   onLayoutSingle,
   onLayoutTwo,
   onToggleOrganizer,
+  onToggleOutline,
   onToggleEditMode,
   onSetTool,
   onSetFontFamily,
@@ -507,17 +513,29 @@ export function PdfToolbar({
         <div className="h-full overflow-x-auto overflow-y-hidden px-2">
           {/* 按钮轨道单独滚动；弹层通过 Portal 脱离此裁剪区域。 */}
           <div className="mx-auto flex h-full w-max items-center gap-0.5">
-          {/* 页面缩略图管理侧边栏 */}
+          {/* 页面缩略图 / 目录大纲侧边栏 */}
           {onToggleOrganizer && (
             <ToolButton
               name={t('pdfViewer.toolbarOrganizer')}
               description={t('pdfViewer.toolbarOrganizerDesc')}
-              pressed={organizerOpen}
+              pressed={organizerOpen && (!onToggleOutline || sidebarTab === 'thumbnails')}
               disabled={totalPages <= 0}
               testId="pdf-toggle-organizer"
               onClick={onToggleOrganizer}
             >
               <PanelLeft className={ICON} />
+            </ToolButton>
+          )}
+          {onToggleOutline && (
+            <ToolButton
+              name={t('pdfViewer.toolbarOutline')}
+              description={t('pdfViewer.toolbarOutlineDesc')}
+              pressed={organizerOpen && sidebarTab === 'outline'}
+              disabled={totalPages <= 0}
+              testId="pdf-toggle-outline"
+              onClick={onToggleOutline}
+            >
+              <ListTree className={ICON} />
             </ToolButton>
           )}
 

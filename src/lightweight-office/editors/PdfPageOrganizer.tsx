@@ -34,6 +34,7 @@ interface PdfPageOrganizerProps {
   onDeletePages: (pageIndices: number[]) => void
   onReorderPages: (order: number[]) => void
   onExportPages: (format: PdfExportFormat, pageIndices: number[]) => void
+  embedded?: boolean
 }
 
 const THUMBNAIL_WIDTH = 160
@@ -56,6 +57,7 @@ export function PdfPageOrganizer({
   onDeletePages,
   onReorderPages,
   onExportPages,
+  embedded = false,
 }: PdfPageOrganizerProps) {
   const { t } = useTranslation()
   const [thumbnails, setThumbnails] = useState<Map<number, string>>(() => new Map())
@@ -235,7 +237,12 @@ export function PdfPageOrganizer({
       data-testid="pdf-page-organizer"
       data-pdf-print-hide="true"
       aria-label={t('pdfViewer.toolbarOrganizer')}
-      className="flex w-56 shrink-0 flex-col border-r border-black/10 bg-background dark:border-white/10"
+      className={cn(
+        'flex flex-col bg-background',
+        embedded
+          ? 'min-h-0 flex-1'
+          : 'w-56 shrink-0 border-r border-black/10 dark:border-white/10',
+      )}
     >
       <div className="flex flex-wrap items-center gap-1 border-b border-black/10 px-2 py-1.5 dark:border-white/10">
         <button

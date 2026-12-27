@@ -3,7 +3,7 @@ import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
-import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
+import { extractPages, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
 import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
@@ -16,6 +16,8 @@ let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
     && request.type !== 'loadTextLayer'
+    && request.type !== 'loadOutline'
+    && request.type !== 'loadPageLinks'
     && request.type !== 'extractText'
     && request.type !== 'searchText'
     && request.type !== 'renderStampPreview'
@@ -28,6 +30,8 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
 function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'render') return request.priority === 'low' ? 2 : 0
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'loadPageLinks') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'loadOutline') return 2
   if (request.type === 'renderStampPreview') return 2
   if (request.type === 'searchText') return 4
   if (request.type === 'extractText') return 5
@@ -229,6 +233,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
     }
     return { result: textLayerForPage(state, request.pageIndex) }
+  }
+  if (request.type === 'loadOutline') {
+    return { result: loadOutline(state) }
+  }
+  if (request.type === 'loadPageLinks') {
+    return { result: loadPageLinks(state, request.pageIndex) }
   }
   if (request.type === 'renderStampPreview') {
     const result = renderStampPreview(state, request.annotationId, request.pageIndex)

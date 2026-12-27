@@ -353,6 +353,10 @@ async function testPdfViewerFindFlow(): Promise<void> {
           case 'loadTextLayer':
             result = { pageIndex: req.pageIndex, lines: [], paragraphs: [], images: [] }
             break
+          case 'loadOutline':
+          case 'loadPageLinks':
+            result = []
+            break
           case 'searchText':
             result = { ...mockSearchResponse, query: req.query }
             break

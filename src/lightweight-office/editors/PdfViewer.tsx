@@ -7,10 +7,11 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { cn } from '@/lib/utils'
 import { subscribeWindowScaleFactor } from '@/lib/window-events'
+import { desktopApi } from '@/platform/desktop'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { PdfFindBar } from '../components/PdfFindBar'
-import { PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
+import { PdfToolbar, type PdfEditTool, type PdfSidebarTab } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, getCachedSystemFontFaces, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
@@ -19,7 +20,8 @@ import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, errorMessage, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import { computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
-import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
+import { openSafePdfExternalUrl } from '../pdf/pdf-links'
+import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfOutlineItem, PdfPageImage, PdfPageInfo, PdfPageLink, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand, stepPdfPage } from './pdf-view-layout'
 import {
   MAX_STAMP_PREVIEW_URLS,
@@ -42,6 +44,8 @@ import { usePdfSave, type PdfExportFormat } from './use-pdf-save'
 import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
+import { PdfOutlinePanel } from './PdfOutlinePanel'
+import { PdfPageLinkLayer } from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage, preparePdfImageBytes } from '../pdf/pdf-image-import'
@@ -335,8 +339,13 @@ export function PdfViewer({
   const [canUndoEdit, setCanUndoEdit] = useState(false)
   const [canRedoEdit, setCanRedoEdit] = useState(false)
   const [organizerOpen, setOrganizerOpen] = useState(false)
+  const [sidebarTab, setSidebarTab] = useState<PdfSidebarTab>('thumbnails')
+  const [outlineItems, setOutlineItems] = useState<PdfOutlineItem[]>([])
+  const [outlineLoading, setOutlineLoading] = useState(false)
+  const [outlineVersion, setOutlineVersion] = useState(0)
   const [selectedOrganizerPages, setSelectedOrganizerPages] = useState<number[]>([])
   const [thumbnailVersion, setThumbnailVersion] = useState(0)
+  const [, setPageLinksVersion] = useState(0)
   const [printProgress, setPrintProgress] = useState<PdfPrintProgress | null>(null)
 
   const [findOpen, setFindOpen] = useState(false)
@@ -440,6 +449,8 @@ export function PdfViewer({
   const freshTextAnnotationsRef = useRef<Set<string>>(new Set())
   // 页面对应的 MuPDF 结构化文字层（懒加载，按可见页缓存）
   const textLayersRef = useRef(new Map<number, PdfTextLayer>())
+  const pageLinksRef = useRef(new Map<number, PdfPageLink[]>())
+  const outlineLoadedRef = useRef(false)
   const [textLayerVersion, setTextLayerVersion] = useState(0)
   // “点原文直接改”的本地草稿（未提交的 WAE FreeText 占位，失焦才落盘到 worker）
   const bodyDraftsRef = useRef(new Map<string, BodyDraft>())
@@ -699,8 +710,13 @@ export function PdfViewer({
   const invalidatePagesAfterStructureChange = useCallback((client: MuPdfWorkerClient) => {
     clearRenderedPages()
     textLayersRef.current.clear()
+    pageLinksRef.current.clear()
+    outlineLoadedRef.current = false
+    setOutlineItems([])
+    setOutlineVersion((value) => value + 1)
     client.invalidateAllTextLayers()
     setTextLayerVersion((value) => value + 1)
+    setPageLinksVersion((value) => value + 1)
     setThumbnailVersion((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
   }, [clearRenderedPages])
@@ -859,7 +875,13 @@ export function PdfViewer({
       forcedRerenderRef.current.clear()
       bodyEditedPagesRef.current.clear()
       textLayersRef.current.clear()
+      pageLinksRef.current.clear()
+      outlineLoadedRef.current = false
+      setOutlineItems([])
+      setOutlineLoading(false)
+      setOutlineVersion((value) => value + 1)
       setTextLayerVersion((value) => value + 1)
+      setPageLinksVersion((value) => value + 1)
       mutationQueueRef.current = Promise.resolve()
       baselineRef.current = null
       if (pendingConflictReloadRef.current !== filePath) {
@@ -1180,6 +1202,93 @@ export function PdfViewer({
       }
     }
   }, [pages.length, renderTargets, visiblePages])
+
+  // 书签大纲按需加载：打开大纲标签页时向 MuPDF worker 请求文档大纲树
+  useEffect(() => {
+    if (!organizerOpen || sidebarTab !== 'outline' || loading || error || pages.length === 0) return
+    if (outlineLoadedRef.current) return
+    const client = clientRef.current
+    if (!client) return
+    let cancelled = false
+    setOutlineLoading(true)
+    void client.loadOutline()
+      .then((items) => {
+        if (cancelled || clientRef.current !== client) return
+        outlineLoadedRef.current = true
+        setOutlineItems(items)
+      })
+      .catch((cause) => {
+        if (cancelled || clientRef.current !== client) return
+        if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) return
+        console.error('[PdfViewer] outline load failed:', cause)
+        setOutlineItems([])
+      })
+      .finally(() => {
+        if (!cancelled && clientRef.current === client) {
+          setOutlineLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [error, loading, organizerOpen, outlineVersion, pages.length, sidebarTab])
+
+  // 浏览模式下按挂载页懒加载页面链接热区（保留 24 页 LRU 缓存）
+  useEffect(() => {
+    if (editMode || loading || error || pages.length === 0) return
+    const client = clientRef.current
+    if (!client) return
+    let cancelled = false
+    const MAX_LINK_PAGES = 24
+    const cached = pageLinksRef.current
+    const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : [...mountedPages].slice(0, 2))
+    let changed = false
+    for (const pageIndex of mountedPages) {
+      const hit = cached.get(pageIndex)
+      if (hit) {
+        cached.delete(pageIndex)
+        cached.set(pageIndex, hit)
+      }
+    }
+    if (cached.size > MAX_LINK_PAGES) {
+      for (const pageIndex of [...cached.keys()]) {
+        if (cached.size <= MAX_LINK_PAGES) break
+        if (mountedPages.has(pageIndex)) continue
+        cached.delete(pageIndex)
+        changed = true
+      }
+    }
+    for (const pageIndex of mountedPages) {
+      if (cached.has(pageIndex)) continue
+      const priority: 'high' | 'low' = visibleSet.has(pageIndex) ? 'high' : 'low'
+      void client.loadPageLinks(pageIndex, priority)
+        .then((links) => {
+          if (cancelled || clientRef.current !== client) return
+          cached.delete(pageIndex)
+          cached.set(pageIndex, links)
+          if (cached.size > MAX_LINK_PAGES) {
+            for (const key of [...cached.keys()]) {
+              if (cached.size <= MAX_LINK_PAGES) break
+              if (!mountedPagesRef.current.has(key)) cached.delete(key)
+            }
+          }
+          setPageLinksVersion((value) => value + 1)
+        })
+        .catch((cause) => {
+          if (cancelled || clientRef.current !== client) return
+          if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) return
+          console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
+        })
+    }
+    if (changed) setPageLinksVersion((value) => value + 1)
+    return () => {
+      cancelled = true
+    }
+  }, [editMode, error, loading, mountedPages, pages.length, visiblePages])
+
+  const handleOpenExternalLink = useCallback((url: string) => {
+    void openSafePdfExternalUrl(url, (safeUrl) => desktopApi.app.openUrl(safeUrl))
+  }, [])
 
   const queueMutation = useCallback((
     client: MuPdfWorkerClient,
@@ -2510,6 +2619,7 @@ export function PdfViewer({
           canDeleteSelection={Boolean(selectedAnnotId || selectedPageImage)}
           canReplaceImage={Boolean(selectedPageImage)}
           organizerOpen={organizerOpen}
+          sidebarTab={sidebarTab}
           canExport={!loading && !saving && pages.length > 0}
           onPrevPage={() => goToPage(stepPdfPage(currentPageRef.current, -1, layout))}
           onNextPage={() => goToPage(stepPdfPage(currentPageRef.current, 1, layout))}
@@ -2523,7 +2633,22 @@ export function PdfViewer({
           onRotateRight={() => rotateBy(90)}
           onLayoutSingle={() => setLayoutMode('single')}
           onLayoutTwo={() => setLayoutMode('two')}
-          onToggleOrganizer={() => setOrganizerOpen((value) => !value)}
+          onToggleOrganizer={() => {
+            if (organizerOpen && sidebarTab === 'thumbnails') {
+              setOrganizerOpen(false)
+            } else {
+              setSidebarTab('thumbnails')
+              setOrganizerOpen(true)
+            }
+          }}
+          onToggleOutline={() => {
+            if (organizerOpen && sidebarTab === 'outline') {
+              setOrganizerOpen(false)
+            } else {
+              setSidebarTab('outline')
+              setOrganizerOpen(true)
+            }
+          }}
           onToggleEditMode={() => {
             if (!canAnnotate) {
               window.alert(pdfMessage(language, 'readOnly'))
@@ -2624,24 +2749,76 @@ export function PdfViewer({
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {organizerOpen && !loading && !error && pages.length > 0 && (
-          <PdfPageOrganizer
-            pages={pages}
-            currentPage={currentPage}
-            selectedPages={selectedOrganizerPages}
-            canEdit={canAnnotate}
-            busy={saving}
-            clientRef={clientRef}
-            thumbnailVersion={thumbnailVersion}
-            rotation={rotation}
-            onSelectPages={setSelectedOrganizerPages}
-            onGoToPage={goToPage}
-            onInsertBlankPage={handleInsertBlankPage}
-            onMergePdf={handleTriggerMergePdf}
-            onRotatePages={rotatePagesPersistent}
-            onDeletePages={handleDeletePages}
-            onReorderPages={handleReorderPages}
-            onExportPages={(format, indices) => runExport(format, indices)}
-          />
+          <div
+            data-testid="pdf-navigation-sidebar"
+            data-pdf-print-hide="true"
+            className="flex w-56 shrink-0 flex-col border-r border-black/10 bg-background dark:border-white/10"
+          >
+            <div
+              role="tablist"
+              aria-label={t('pdfViewer.toolbarOrganizer')}
+              className="grid shrink-0 grid-cols-2 border-b border-black/10 p-1 dark:border-white/10"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === 'thumbnails'}
+                data-testid="pdf-sidebar-tab-thumbnails"
+                className={cn(
+                  'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors',
+                  sidebarTab === 'thumbnails'
+                    ? 'bg-black/[0.08] text-foreground dark:bg-white/[0.12]'
+                    : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]',
+                )}
+                onClick={() => setSidebarTab('thumbnails')}
+              >
+                {t('pdfViewer.sidebarThumbnailsTab')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sidebarTab === 'outline'}
+                data-testid="pdf-sidebar-tab-outline"
+                className={cn(
+                  'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors',
+                  sidebarTab === 'outline'
+                    ? 'bg-black/[0.08] text-foreground dark:bg-white/[0.12]'
+                    : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]',
+                )}
+                onClick={() => setSidebarTab('outline')}
+              >
+                {t('pdfViewer.sidebarOutlineTab')}
+              </button>
+            </div>
+            {sidebarTab === 'thumbnails' ? (
+              <PdfPageOrganizer
+                embedded
+                pages={pages}
+                currentPage={currentPage}
+                selectedPages={selectedOrganizerPages}
+                canEdit={canAnnotate}
+                busy={saving}
+                clientRef={clientRef}
+                thumbnailVersion={thumbnailVersion}
+                rotation={rotation}
+                onSelectPages={setSelectedOrganizerPages}
+                onGoToPage={goToPage}
+                onInsertBlankPage={handleInsertBlankPage}
+                onMergePdf={handleTriggerMergePdf}
+                onRotatePages={rotatePagesPersistent}
+                onDeletePages={handleDeletePages}
+                onReorderPages={handleReorderPages}
+                onExportPages={(format, indices) => runExport(format, indices)}
+              />
+            ) : (
+              <PdfOutlinePanel
+                items={outlineItems}
+                loading={outlineLoading}
+                currentPage={currentPage}
+                onGoToPage={goToPage}
+              />
+            )}
+          </div>
         )}
         <div className="relative flex min-h-0 flex-1 flex-col">
           {findOpen && (
@@ -2706,6 +2883,7 @@ export function PdfViewer({
                   const isPageMounted = mountedPages.has(pageIndex)
                   const rendered = isPageMounted ? renderedPagesRef.current.get(pageIndex) : undefined
                   const textLayer = textLayersRef.current.get(pageIndex)
+                  const pageLinks = isPageMounted ? pageLinksRef.current.get(pageIndex) : undefined
                   const pageMatches = isPageMounted ? findMatchesByPage.get(pageIndex) : undefined
                   const pageAnnotations = annotations.filter((record) => record.pageIndex === pageIndex)
                   // F10: virtualize the transparent text layer's line nodes — a
@@ -2796,6 +2974,17 @@ export function PdfViewer({
                           {textLayer && (
                             <PdfSelectableTextLayer pageIndex={pageIndex} lines={textLayer.lines}
                               editMode={editMode} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
+                            />
+                          )}
+                          {/* 浏览模式：PDF 内部跳转与安全外部 URL 链接热区叠加层 */}
+                          {!editMode && pageLinks && pageLinks.length > 0 && (
+                            <PdfPageLinkLayer
+                              pageIndex={pageIndex}
+                              links={pageLinks}
+                              editMode={editMode}
+                              onNavigateInternal={goToPage}
+                              onOpenExternal={handleOpenExternalLink}
+                              formatInternalTitle={(pageNumber) => t('pdfViewer.linkGoToPage', { number: pageNumber })}
                             />
                           )}
                           {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}

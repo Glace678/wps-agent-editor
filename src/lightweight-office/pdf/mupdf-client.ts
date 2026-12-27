@@ -6,6 +6,8 @@ import type {
   PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfOpenResult,
+  PdfOutlineItem,
+  PdfPageLink,
   PdfRenderFormat,
   PdfRenderResult,
   PdfRotation,
@@ -270,6 +272,8 @@ export class MuPdfWorkerClient {
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
   // 避免「响应被某一任调用方丢弃后不再重试」的竞态
   private readonly textLayerCache = new Map<number, Promise<PdfTextLayer>>()
+  private outlineCache: Promise<PdfOutlineItem[]> | null = null
+  private readonly pageLinksCache = new Map<number, Promise<PdfPageLink[]>>()
   private disposed = false
   // Crash gate: once the worker errors it cannot service further requests, so any
   // later postMessage would hang forever. Fail closed instead of pending.
@@ -288,6 +292,7 @@ export class MuPdfWorkerClient {
   private uncertainEdits = false
   private readonly recoveredListeners = new Set<() => void>()
   private static readonly MAX_TEXT_LAYER_PAGES = 24
+  private static readonly MAX_PAGE_LINKS_PAGES = 32
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
   private readonly degradedListeners = new Set<(fatal: boolean) => void>()
   private readonly activeEphemeralSaves = new Set<() => void>()
@@ -637,6 +642,8 @@ export class MuPdfWorkerClient {
     this.documentEpoch += 1
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
+    this.outlineCache = null
+    this.pageLinksCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
 
@@ -644,6 +651,8 @@ export class MuPdfWorkerClient {
     authenticated: boolean
     document?: PdfOpenResult
   }> {
+    this.outlineCache = null
+    this.pageLinksCache.clear()
     return this.request({ type: 'authenticate', password })
   }
 
@@ -809,6 +818,35 @@ export class MuPdfWorkerClient {
     return promise
   }
 
+  loadOutline(): Promise<PdfOutlineItem[]> {
+    if (this.outlineCache) return this.outlineCache
+    const promise = this.request<PdfOutlineItem[]>({ type: 'loadOutline' })
+    this.outlineCache = promise
+    promise.catch(() => {
+      if (this.outlineCache === promise) this.outlineCache = null
+    })
+    return promise
+  }
+
+  loadPageLinks(pageIndex: number, priority?: 'high' | 'low'): Promise<PdfPageLink[]> {
+    const cached = this.pageLinksCache.get(pageIndex)
+    if (cached) {
+      this.pageLinksCache.delete(pageIndex)
+      this.pageLinksCache.set(pageIndex, cached)
+      return cached
+    }
+    const promise = this.request<PdfPageLink[]>({ type: 'loadPageLinks', pageIndex, priority })
+    this.pageLinksCache.set(pageIndex, promise)
+    if (this.pageLinksCache.size > MuPdfWorkerClient.MAX_PAGE_LINKS_PAGES) {
+      const oldest = this.pageLinksCache.keys().next()
+      if (!oldest.done) this.pageLinksCache.delete(oldest.value)
+    }
+    promise.catch(() => {
+      if (this.pageLinksCache.get(pageIndex) === promise) this.pageLinksCache.delete(pageIndex)
+    })
+    return promise
+  }
+
   /**
    * Cancel queued/in-flight render requests outside the active viewport or older
    * than minEpoch. Print/export renders (`includeWaeAnnotations: true`) are exempt.
@@ -879,9 +917,11 @@ export class MuPdfWorkerClient {
     this.textLayerCache.delete(pageIndex)
   }
 
-  /** 页面旋转、增删、重排或合并后，所有页码的文字层缓存均已失效。 */
+  /** 页面旋转、增删、重排或合并后，所有页码的文字层与导航缓存均已失效。 */
   invalidateAllTextLayers(): void {
     this.textLayerCache.clear()
+    this.outlineCache = null
+    this.pageLinksCache.clear()
   }
 
   replaceBodyText(
@@ -978,7 +1018,7 @@ export class MuPdfWorkerClient {
 
   async rotatePages(pageIndices: number[], delta: 90 | 180 | 270): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'rotatePages', pageIndices, delta }, [], true)
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
@@ -991,25 +1031,25 @@ export class MuPdfWorkerClient {
       [],
       true,
     )
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
   async deletePages(pageIndices: number[]): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'deletePages', pageIndices }, [], true)
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
   async reorderPages(order: number[]): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'reorderPages', order }, [], true)
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
   async mergePdf(data: ArrayBuffer, insertAt?: number): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'mergePdf', data, insertAt }, [data], true)
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
@@ -1019,13 +1059,13 @@ export class MuPdfWorkerClient {
 
   async undo(): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'undo' }, [], true)
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
   async redo(): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'redo' }, [], true)
-    this.textLayerCache.clear()
+    this.invalidateAllTextLayers()
     return result
   }
 
@@ -1205,6 +1245,8 @@ export class MuPdfWorkerClient {
     for (const abortEphemeral of [...this.activeEphemeralSaves]) abortEphemeral()
     this.activeEphemeralSaves.clear()
     this.textLayerCache.clear()
+    this.outlineCache = null
+    this.pageLinksCache.clear()
     this.degradedListeners.clear()
     this.recoveredListeners.clear()
     this.lateMutationListeners.clear()

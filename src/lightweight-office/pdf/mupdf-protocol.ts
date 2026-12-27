@@ -1,3 +1,5 @@
+import { isSafePdfExternalUrl } from './pdf-links'
+
 export type PdfRotation = 0 | 90 | 180 | 270
 
 export type PdfTextAlign = 'left' | 'center' | 'right'
@@ -146,6 +148,25 @@ export interface PdfSearchTextResult {
   hasSelectableText: boolean
 }
 
+export interface PdfOutlineItem {
+  title: string
+  pageIndex: number | null
+  open?: boolean
+  children: PdfOutlineItem[]
+}
+
+export type PdfPageLink =
+  | {
+      kind: 'internal'
+      rect: PdfNormalizedRect
+      pageIndex: number
+    }
+  | {
+      kind: 'external'
+      rect: PdfNormalizedRect
+      url: string
+    }
+
 export type PdfWorkerRequest =
   | {
       type: 'warmup'
@@ -200,6 +221,18 @@ export type PdfWorkerRequest =
     }
   | {
       type: 'loadTextLayer'
+      requestId: string
+      documentId: string
+      pageIndex: number
+      priority?: 'high' | 'low'
+    }
+  | {
+      type: 'loadOutline'
+      requestId: string
+      documentId: string
+    }
+  | {
+      type: 'loadPageLinks'
       requestId: string
       documentId: string
       pageIndex: number
@@ -529,6 +562,36 @@ function validRenderResult(value: unknown): boolean {
   return hasBitmap || hasRgba || hasPng
 }
 
+function validNormalizedRect(value: unknown): boolean {
+  return record(value)
+    && [value.x, value.y, value.width, value.height].every(Number.isFinite)
+    && (value.width as number) >= 0
+    && (value.height as number) >= 0
+}
+
+const MAX_OUTLINE_VALIDATION_DEPTH = 64
+
+function validOutlineItem(value: unknown, depth = 0): boolean {
+  if (depth > MAX_OUTLINE_VALIDATION_DEPTH || !record(value)) return false
+  if (typeof value.title !== 'string') return false
+  if (value.pageIndex !== null && (!Number.isInteger(value.pageIndex) || (value.pageIndex as number) < 0)) {
+    return false
+  }
+  if (value.open !== undefined && typeof value.open !== 'boolean') return false
+  return Array.isArray(value.children) && value.children.every((child) => validOutlineItem(child, depth + 1))
+}
+
+function validPageLink(value: unknown): boolean {
+  if (!record(value) || !validNormalizedRect(value.rect)) return false
+  if (value.kind === 'internal') {
+    return Number.isInteger(value.pageIndex) && (value.pageIndex as number) >= 0
+  }
+  if (value.kind === 'external') {
+    return typeof value.url === 'string' && isSafePdfExternalUrl(value.url)
+  }
+  return false
+}
+
 export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): boolean {
   switch (type) {
     case 'open': return openResult(value)
@@ -566,6 +629,8 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
         record(image) && [image.x, image.y, image.width, image.height].every(Number.isFinite))
       && value.lines.every(textLine) && Array.isArray(value.paragraphs) && value.paragraphs.every((paragraph: unknown) =>
         record(paragraph) && textLine(paragraph) && Array.isArray(paragraph.lines) && paragraph.lines.every(textLine))
+    case 'loadOutline': return Array.isArray(value) && value.every((item) => validOutlineItem(item, 0))
+    case 'loadPageLinks': return Array.isArray(value) && value.every(validPageLink)
     case 'warmup': return record(value) && value.ready === true
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
