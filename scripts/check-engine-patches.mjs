@@ -241,7 +241,13 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('_dateResultSerials')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
-      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
+      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content)
+      && content.includes('function unquoteSheetNameForFormula(rawName)')
+      && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet)')
+      && content.includes('function recalcAffectedFormulasAfterRowCol(ctx, affectedFormulas)')
+      && content.includes('var MAX_INSERT_ROWS = 1048576;')
+      && content.includes('var MAX_INSERT_COLS = 16384;')
+      && content.includes('ctx.luckysheet_filter_save = newFilterObj.filter_select;'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
