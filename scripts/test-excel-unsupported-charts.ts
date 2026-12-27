@@ -154,7 +154,7 @@ async function run() {
   )
   assert.match(
     editorSource,
-    /window\.confirm\(t\('excelEditor\.unsupportedChartsSaveConfirm'\)\)/,
+    /await confirmDialog\(t\('excelEditor\.unsupportedChartsSaveConfirm'\)\)/,
     'ExcelEditor should prompt confirmation before overwriting a workbook with unsupported charts',
   )
 }

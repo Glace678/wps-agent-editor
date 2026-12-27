@@ -61,9 +61,11 @@ async function installDesktopMock(
       if (command === 'app_i18n_set_language'
         || command === 'app_theme_set'
         || command === 'app_startup_healthy'
+        || command === 'app_dialog_alert'
         || command === 'documents_set_current_file') {
         return { success: true }
       }
+      if (command === 'app_dialog_confirm') return true
       if (command === 'agents_conversations_list') return []
       if (command === 'agents_conversations_import_codex') {
         return {
@@ -845,10 +847,10 @@ test('Control+S saves the actual XLSX after accepting an external reload', async
   await page.evaluate(() => window.__WAE_TOUCH_TEST_WORKBOOK__())
   const save = process.platform === 'darwin' ? 'Meta+s' : 'Control+s'
   await overlay.click({ position: { x: 65, y: 35 } })
-  await Promise.all([
-    page.waitForEvent('dialog').then((dialog) => dialog.accept()),
-    page.keyboard.press(save),
-  ])
+  await page.keyboard.press(save)
+  await expect.poll(() => page.evaluate(() => (
+    (window as unknown as { __WAE_TEST_COMMANDS__?: string[] }).__WAE_TEST_COMMANDS__ ?? []
+  ).includes('app_dialog_confirm'))).toBe(true)
   await expect.poll(() => page.evaluate(() => window.__WAE_WORKBOOK_READ_COUNT__())).toBeGreaterThan(reads)
   await expect(overlay).toBeVisible()
   await overlay.click({ position: { x: 65, y: 35 } })
