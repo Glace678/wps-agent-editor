@@ -3172,6 +3172,187 @@ test('PDF print includes unsaved WAE text annotation and current rotation withou
   expect(pageErrors).toEqual([])
 })
 
+function buildMixedOrientationPdfBase64(): string {
+  // 5-page mixed PDF: pages 1, 3, 5 are A4 portrait (595.2756 x 841.8898 pt),
+  // pages 2, 4 are A4 landscape (841.8898 x 595.2756 pt).
+  const pageSpecs = [
+    { width: 595.2756, height: 841.8898, label: 'Portrait Page 1' },
+    { width: 841.8898, height: 595.2756, label: 'Landscape Page 2' },
+    { width: 595.2756, height: 841.8898, label: 'Portrait Page 3' },
+    { width: 841.8898, height: 595.2756, label: 'Landscape Page 4' },
+    { width: 595.2756, height: 841.8898, label: 'Portrait Page 5' },
+  ]
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+  const kidRefs: string[] = []
+  for (let i = 0; i < pageSpecs.length; i += 1) {
+    const spec = pageSpecs[i]!
+    const pageObjNum = objects.length + 1
+    const contentObjNum = pageObjNum + 1
+    kidRefs.push(`${pageObjNum} 0 R`)
+    const margin = 24
+    const innerW = (spec.width - margin * 2).toFixed(2)
+    const innerH = (spec.height - margin * 2).toFixed(2)
+    const content = [
+      '0.15 0.35 0.65 RG 2 w',
+      `${margin} ${margin} ${innerW} ${innerH} re S`,
+      `0 0 0 rg BT /F1 24 Tf 48 ${(spec.height - 72).toFixed(2)} Td (${spec.label}) Tj ET`,
+      `BT /F1 14 Tf 48 48 Td (BOTTOM-LEFT-${i + 1}) Tj ET`,
+      `BT /F1 14 Tf ${(spec.width - 180).toFixed(2)} 48 Td (BOTTOM-RIGHT-${i + 1}) Tj ET`,
+    ].join('\n')
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${spec.width} ${spec.height}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObjNum} 0 R >>`,
+    )
+    objects.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`)
+  }
+  objects[1] = `<< /Type /Pages /Kids [${kidRefs.join(' ')}] /Count ${pageSpecs.length} >>`
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(pdf, 'utf8').toString('base64')
+}
+
+test('PDF print injects dynamic @page rules for mixed portrait/landscape pages and survives non-blocking print past 1000ms', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.setViewportSize({ width: 1280, height: 800 })
+
+  const mixedFixture = buildMixedOrientationPdfBase64()
+  await installPdfDesktopMock(page, mixedFixture)
+  await page.goto('/')
+
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+
+  await page.evaluate(() => {
+    const revoked: string[] = []
+    const origRevoke = URL.revokeObjectURL.bind(URL)
+    URL.revokeObjectURL = (url: string) => {
+      revoked.push(url)
+      origRevoke(url)
+    }
+    const record = { called: 0, printUrls: [] as string[] }
+    Object.assign(window, {
+      __WAE_PDF_MIXED_PRINT__: record,
+      __WAE_PDF_MIXED_REVOKED__: revoked,
+    })
+    window.print = () => {
+      record.called += 1
+      record.printUrls = Array.from(
+        document.querySelectorAll<HTMLImageElement>('.pdf-print-document .pdf-print-page-image'),
+      ).map((img) => img.src)
+    }
+  })
+
+  await page.keyboard.press('Control+p')
+  await expect.poll(async () => {
+    return page.evaluate(
+      () => (window as unknown as { __WAE_PDF_MIXED_PRINT__?: { called: number } }).__WAE_PDF_MIXED_PRINT__?.called ?? 0,
+    )
+  }, { timeout: 30_000 }).toBe(1)
+
+  // Non-blocking print must keep print root, dynamic <style>, and all 5 blob URLs intact past 1000ms.
+  await page.waitForTimeout(1_250)
+  const persistenceAudit = await page.evaluate(() => {
+    const styleEl = document.head.querySelector<HTMLStyleElement>('style[data-pdf-print-page-rules="true"]')
+    const pages = Array.from(document.querySelectorAll<HTMLElement>('[data-pdf-print-root] [data-pdf-print-page]'))
+    const revoked = (window as unknown as { __WAE_PDF_MIXED_REVOKED__?: string[] }).__WAE_PDF_MIXED_REVOKED__ ?? []
+    return {
+      styleCss: styleEl?.textContent ?? '',
+      pageCount: pages.length,
+      pageNames: pages.map((el) => el.style.getPropertyValue('page')),
+      revokedCount: revoked.length,
+    }
+  })
+
+  expect(persistenceAudit.pageCount).toBe(5)
+  expect(persistenceAudit.revokedCount).toBe(0)
+  expect(persistenceAudit.styleCss).toContain('@page { size: 595.28pt 841.89pt; margin: 0; }')
+  expect(persistenceAudit.styleCss).toContain('@page wae-pdf-page-1 { size: 841.89pt 595.28pt; margin: 0; }')
+  expect(persistenceAudit.pageNames).toEqual(['', 'wae-pdf-page-1', '', 'wae-pdf-page-1', ''])
+
+  // Generate a real PDF via Chromium print-to-PDF and verify exact page count and per-page dimensions.
+  await page.emulateMedia({ media: 'print' })
+  const pdfBuffer = await page.pdf({
+    preferCSSPageSize: true,
+    printBackground: true,
+  })
+  const mupdf = await import('mupdf')
+  const printedDoc = mupdf.Document.openDocument(pdfBuffer, 'application/pdf')
+  try {
+    expect(printedDoc.countPages()).toBe(5)
+    for (let i = 0; i < 5; i += 1) {
+      const [x0, y0, x1, y1] = printedDoc.loadPage(i).getBounds()
+      const w = x1 - x0
+      const h = y1 - y0
+      const isLandscape = i === 1 || i === 3
+      if (isLandscape) {
+        expect(w, `page ${i + 1} width`).toBeGreaterThan(835)
+        expect(w, `page ${i + 1} width`).toBeLessThan(850)
+        expect(h, `page ${i + 1} height`).toBeGreaterThan(590)
+        expect(h, `page ${i + 1} height`).toBeLessThan(602)
+      } else {
+        expect(w, `page ${i + 1} width`).toBeGreaterThan(590)
+        expect(w, `page ${i + 1} width`).toBeLessThan(602)
+        expect(h, `page ${i + 1} height`).toBeGreaterThan(835)
+        expect(h, `page ${i + 1} height`).toBeLessThan(850)
+      }
+    }
+
+    if (process.env.WAE_PDF_PRINT_RENDER_DIR) {
+      const fsMod = await import('node:fs')
+      const outDir = process.env.WAE_PDF_PRINT_RENDER_DIR
+      fsMod.mkdirSync(outDir, { recursive: true })
+      for (const pageIdx of [0, 1]) {
+        const pixmap = printedDoc.loadPage(pageIdx).toPixmap(
+          mupdf.Matrix.scale(1.25, 1.25),
+          mupdf.ColorSpace.DeviceRGB,
+          false,
+          true,
+        )
+        fsMod.writeFileSync(`${outDir}/pdf-mixed-print-page-${pageIdx + 1}.png`, pixmap.asPNG())
+      }
+    }
+  } finally {
+    printedDoc.destroy()
+  }
+
+  // Exit print media and verify post-dialog focus recovery cleans up DOM, <style>, and all 5 blob URLs once.
+  await page.emulateMedia({ media: 'screen' })
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(page.locator('[data-pdf-print-root]')).toHaveCount(0)
+  await expect(page.locator('style[data-pdf-print-page-rules="true"]')).toHaveCount(0)
+
+  const cleanupAudit = await page.evaluate(() => {
+    const record = (window as unknown as {
+      __WAE_PDF_MIXED_PRINT__?: { printUrls: string[] }
+      __WAE_PDF_MIXED_REVOKED__?: string[]
+    })
+    const printUrls = record.__WAE_PDF_MIXED_PRINT__?.printUrls ?? []
+    const revoked = record.__WAE_PDF_MIXED_REVOKED__ ?? []
+    return {
+      total: printUrls.length,
+      revokedCount: revoked.length,
+      allRevoked: printUrls.length === 5 && printUrls.every((url) => revoked.includes(url)),
+    }
+  })
+
+  expect(cleanupAudit.total).toBe(5)
+  expect(cleanupAudit.revokedCount).toBe(5)
+  expect(cleanupAudit.allRevoked).toBe(true)
+  expect(pageErrors).toEqual([])
+})
+
 /** Builds a 1-page PDF containing an embedded 2x2 RGB XObject image so MuPDF extracts it as a page image. */
 function buildImagePdfBase64(): string {
   const imageStream = '\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00'

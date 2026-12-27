@@ -1,8 +1,16 @@
 import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from './pdf/mupdf-protocol'
 import { pdfViewSize } from './pdf/pdf-coordinates'
+import {
+  injectDynamicPageRules,
+  isPrintMediaActive,
+  type DynamicPageRulesHandle,
+  type PrintPageSizeTarget,
+} from './print-page-rules'
 
 export const PDF_PRINT_ROOT_ATTR = 'data-pdf-print-root'
 export const PDF_PRINT_PAGE_ATTR = 'data-pdf-print-page'
+export const PDF_PRINT_PAGE_RULES_ATTR = 'data-pdf-print-page-rules'
+const PDF_PRINT_NAMED_PAGE_PREFIX = 'wae-pdf-page-'
 
 /** Default print target resolution in DPI (72 PDF points = 1 inch). */
 export const DEFAULT_PRINT_DPI = 150
@@ -15,7 +23,8 @@ export const MAX_TOTAL_PRINT_PIXELS = 180_000_000
 /** Floor for per-page pixel budget so even huge documents remain legible. */
 const MIN_PRINT_PAGE_PIXELS = 400_000
 
-const FALLBACK_CLEANUP_MS = 1000
+/** Long safety-net cleanup timeout when a WebView never fires lifecycle or focus events. */
+export const DEFAULT_FALLBACK_CLEANUP_MS = 60_000
 
 export interface PdfPrintRenderClient {
   render: (
@@ -103,16 +112,6 @@ export function computePrintTargetWidth(
   return Math.max(1, Math.round(view.width * scale))
 }
 
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
-}
-
 function defaultDecodeImage(img: HTMLImageElement): Promise<void> {
   if (typeof img.decode === 'function') {
     return img.decode().catch(() => undefined)
@@ -146,17 +145,26 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   const revokeUrl = options.revokeObjectURL ?? ((url: string) => URL.revokeObjectURL(url))
   const invokePrint = options.print ?? (() => window.print())
   const decodeImage = options.decodeImage ?? defaultDecodeImage
-  const fallbackMs = options.fallbackCleanupMs ?? FALLBACK_CLEANUP_MS
+  const fallbackMs = options.fallbackCleanupMs ?? DEFAULT_FALLBACK_CLEANUP_MS
 
   let printing = false
   let disposed = false
   let activeJobId = 0
   let mountedContainer: HTMLDivElement | null = null
+  let mountedPageRules: DynamicPageRulesHandle | null = null
   let savedScroll: SavedScrollOffset | null = null
   let pendingRaf: number | null = null
   let restoreScrollRaf: number | null = null
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+  let recoveryAttached = false
   const activeBlobUrls: string[] = []
+
+  const hasActivePrintState = () => (
+    printing
+    || mountedContainer !== null
+    || mountedPageRules !== null
+    || activeBlobUrls.length > 0
+  )
 
   const clearPendingRaf = () => {
     if (pendingRaf !== null) {
@@ -188,6 +196,13 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     }
   }
 
+  const removePageRules = () => {
+    if (mountedPageRules) {
+      mountedPageRules.cleanup()
+      mountedPageRules = null
+    }
+  }
+
   const removeContainer = () => {
     if (mountedContainer) {
       mountedContainer.remove()
@@ -215,10 +230,40 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     }
   }
 
+  const onPostDialogRecovery = () => {
+    if (disposed || !hasActivePrintState() || isPrintMediaActive()) return
+    cleanupAfterPrint()
+  }
+
+  const onVisibilityRecovery = () => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    onPostDialogRecovery()
+  }
+
+  const detachPostDialogRecovery = () => {
+    if (!recoveryAttached) return
+    recoveryAttached = false
+    window.removeEventListener('focus', onPostDialogRecovery)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityRecovery)
+    }
+  }
+
+  const attachPostDialogRecovery = () => {
+    if (recoveryAttached || disposed || !hasActivePrintState()) return
+    recoveryAttached = true
+    window.addEventListener('focus', onPostDialogRecovery)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityRecovery)
+    }
+  }
+
   const cleanupAfterPrint = () => {
     clearPendingRaf()
     clearFallbackTimer()
+    detachPostDialogRecovery()
     activeJobId += 1
+    removePageRules()
     removeContainer()
     revokeAllBlobUrls()
     restoreScroll()
@@ -232,6 +277,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
   const scheduleFallbackCleanup = () => {
     clearFallbackTimer()
+    if (disposed) return
     fallbackTimer = setTimeout(() => {
       fallbackTimer = null
       if (disposed || isPrintMediaActive()) return
@@ -256,6 +302,14 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     const initialClient = options.getClient()
     const initialPages = options.getPages()
     if (!initialClient || initialPages.length === 0) return false
+
+    // Clear any leftover print state before starting a fresh job.
+    clearPendingRaf()
+    clearFallbackTimer()
+    detachPostDialogRecovery()
+    removePageRules()
+    removeContainer()
+    revokeAllBlobUrls()
 
     printing = true
     const jobId = ++activeJobId
@@ -290,13 +344,15 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       container.setAttribute('aria-hidden', 'true')
 
       const images: HTMLImageElement[] = []
+      const pageTargets: PrintPageSizeTarget[] = []
 
       for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
         if (isCancelled()) {
           cleanupAfterPrint()
           return false
         }
-        const targetWidth = computePrintTargetWidth(pages[pageIndex], rotation, {
+        const pageInfo = pages[pageIndex]
+        const targetWidth = computePrintTargetWidth(pageInfo, rotation, {
           dpi: options.dpi,
           maxSide: options.maxSide,
           maxPixels: options.maxPixels,
@@ -324,6 +380,22 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         sheet.setAttribute(PDF_PRINT_PAGE_ATTR, String(pageIndex + 1))
         sheet.className = 'pdf-print-page'
 
+        const viewSize = pdfViewSize(pageInfo, rotation)
+        if (
+          Number.isFinite(viewSize.width)
+          && Number.isFinite(viewSize.height)
+          && viewSize.width > 0
+          && viewSize.height > 0
+        ) {
+          sheet.style.width = `${viewSize.width}pt`
+          sheet.style.height = `${viewSize.height}pt`
+          pageTargets.push({
+            element: sheet,
+            width: viewSize.width,
+            height: viewSize.height,
+          })
+        }
+
         const img = document.createElement('img')
         img.className = 'pdf-print-page-image'
         img.src = url
@@ -343,8 +415,15 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         return false
       }
 
-      // Remove any stray container before mounting the fresh print tree.
+      // Remove any stray container/rules before mounting the fresh print tree.
+      removePageRules()
       removeContainer()
+      mountedPageRules = injectDynamicPageRules({
+        items: pageTargets,
+        unit: 'pt',
+        styleAttr: PDF_PRINT_PAGE_RULES_ATTR,
+        namedPagePrefix: PDF_PRINT_NAMED_PAGE_PREFIX,
+      })
       document.body.appendChild(container)
       mountedContainer = container
       options.onProgress?.(null)
@@ -361,10 +440,15 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         return false
       }
 
+      let printThrew = false
       try {
         invokePrint()
+      } catch (err) {
+        printThrew = true
+        throw err
       } finally {
-        if (!disposed && jobId === activeJobId) {
+        if (!printThrew && !disposed && jobId === activeJobId && hasActivePrintState()) {
+          attachPostDialogRecovery()
           scheduleFallbackCleanup()
         }
       }
@@ -382,7 +466,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   }
 
   const onAfterPrint = () => {
-    if (!printing && !mountedContainer && activeBlobUrls.length === 0) return
+    if (!hasActivePrintState()) return
     cleanupAfterPrint()
   }
 
@@ -391,7 +475,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     : null
 
   const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (!event.matches && (printing || mountedContainer || activeBlobUrls.length > 0)) {
+    if (!event.matches && hasActivePrintState()) {
       cleanupAfterPrint()
     }
   }

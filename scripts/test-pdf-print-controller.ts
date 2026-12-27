@@ -6,10 +6,12 @@ import { JSDOM } from 'jsdom'
 import {
   computePrintTargetWidth,
   createPdfPrintController,
+  DEFAULT_FALLBACK_CLEANUP_MS,
   DEFAULT_PRINT_DPI,
   MAX_PRINT_PAGE_PIXELS,
   MAX_PRINT_PAGE_SIDE,
   PDF_PRINT_PAGE_ATTR,
+  PDF_PRINT_PAGE_RULES_ATTR,
   PDF_PRINT_ROOT_ATTR,
   type PdfPrintProgress,
 } from '../src/lightweight-office/pdf-print'
@@ -416,7 +418,237 @@ async function main() {
     }
   }
 
-  // 7. @media print CSS & source wiring guards
+  // 7. Dynamic @page rules for 5-page mixed portrait/landscape PDF (0.01pt rounding) & rotation (90°/270°)
+  {
+    assert.ok(
+      DEFAULT_FALLBACK_CLEANUP_MS >= 60_000,
+      `default safety-net timeout must be >= 60000 ms (got ${DEFAULT_FALLBACK_CLEANUP_MS})`,
+    )
+
+    const mixedPages: PdfPageInfo[] = [
+      { index: 0, width: 595.2756, height: 841.8898 },
+      { index: 1, width: 841.8898, height: 595.2756 },
+      { index: 2, width: 595.2756, height: 841.8898 },
+      { index: 3, width: 841.8898, height: 595.2756 },
+      { index: 4, width: 595.2756, height: 841.8898 },
+    ]
+    let currentPages: PdfPageInfo[] = mixedPages
+    let currentRotation: PdfRotation = 0
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    let styleMountedAtPrint = false
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth, rotation) => {
+          const p = currentPages[pageIndex]
+          const aspect = rotation === 90 || rotation === 270 ? p.width / p.height : p.height / p.width
+          return {
+            pageIndex,
+            width: targetWidth,
+            height: Math.round(targetWidth * aspect),
+            png: new Uint8Array([137, 80, 78, 71, pageIndex]).buffer,
+          }
+        },
+      }),
+      getPages: () => currentPages,
+      getRotation: () => currentRotation,
+      createObjectURL: () => {
+        const url = `blob:page-rules-${createdUrls.length}`
+        createdUrls.push(url)
+        return url
+      },
+      revokeObjectURL: (url) => revokedUrls.push(url),
+      decodeImage: async () => undefined,
+      print: () => {
+        const styleEl = dom.window.document.head.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}="true"]`)
+        styleMountedAtPrint = Boolean(styleEl)
+      },
+    })
+
+    try {
+      // 5-page mixed portrait (3) & landscape (2) at 0° rotation
+      assert.equal(await controller.prepareAndPrint(), true)
+      assert.equal(styleMountedAtPrint, true, '<style> must be mounted in document.head before window.print()')
+      const styleEl = dom.window.document.head.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}="true"]`)
+      assert.ok(styleEl, 'dynamic @page <style> must exist in document.head')
+      const css = styleEl?.textContent ?? ''
+      assert.match(css, /@page\s*\{\s*size:\s*595\.28pt\s+841\.89pt;\s*margin:\s*0;\s*\}/)
+      assert.match(css, /@page\s+wae-pdf-page-1\s*\{\s*size:\s*841\.89pt\s+595\.28pt;\s*margin:\s*0;\s*\}/)
+      assert.equal((css.match(/@page\b/g) ?? []).length, 2, 'must emit exactly 1 default and 1 named @page rule')
+
+      const sheets = Array.from(
+        dom.window.document.querySelectorAll(`[${PDF_PRINT_ROOT_ATTR}] [${PDF_PRINT_PAGE_ATTR}]`),
+      ) as HTMLElement[]
+      assert.equal(sheets.length, 5)
+      assert.equal(sheets[0].style.getPropertyValue('page'), '')
+      assert.equal(sheets[1].style.getPropertyValue('page'), 'wae-pdf-page-1')
+      assert.equal(sheets[2].style.getPropertyValue('page'), '')
+      assert.equal(sheets[3].style.getPropertyValue('page'), 'wae-pdf-page-1')
+      assert.equal(sheets[4].style.getPropertyValue('page'), '')
+
+      controller.cleanupAfterPrint()
+      assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}]`), null)
+      assert.equal(revokedUrls.length, 5)
+
+      // Portrait page rotated 90° and 270° swaps @page width and height to landscape
+      currentPages = [{ index: 0, width: 612, height: 792 }]
+      for (const rot of [90, 270] as const) {
+        currentRotation = rot
+        assert.equal(await controller.prepareAndPrint(), true)
+        const rotStyle = dom.window.document.head.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}="true"]`)
+        assert.ok(rotStyle)
+        assert.match(
+          rotStyle?.textContent ?? '',
+          /@page\s*\{\s*size:\s*792pt\s+612pt;\s*margin:\s*0;\s*\}/,
+          `rotation ${rot}° must swap portrait 612x792 to landscape 792x612`,
+        )
+        controller.cleanupAfterPrint()
+        assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}]`), null)
+      }
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 8. Non-blocking window.print() stays alive past 1000ms and cleans up via matchMedia('print'),
+  //    post-dialog focus, and visible visibilitychange (revoking every blob URL exactly once).
+  {
+    const origMatchMedia = dom.window.matchMedia
+    let printMediaMatches = false
+    const mediaListeners = new Set<(event: MediaQueryListEvent) => void>()
+    const fakeMediaQuery = {
+      get matches() {
+        return printMediaMatches
+      },
+      media: 'print',
+      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+        mediaListeners.add(listener)
+      },
+      removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+        mediaListeners.delete(listener)
+      },
+    }
+    dom.window.matchMedia = ((query: string) => {
+      if (query === 'print') return fakeMediaQuery as unknown as MediaQueryList
+      return {
+        matches: false,
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      } as unknown as MediaQueryList
+    }) as typeof window.matchMedia
+
+    const pages: PdfPageInfo[] = [
+      { index: 0, width: 612, height: 792 },
+      { index: 1, width: 792, height: 612 },
+    ]
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: targetWidth,
+          png: new Uint8Array([1, 2, pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => {
+        const url = `blob:multi-signal-${createdUrls.length}`
+        createdUrls.push(url)
+        return url
+      },
+      revokeObjectURL: (url) => revokedUrls.push(url),
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      // 8a. Non-blocking print stays intact past 1000ms, then cleans up on window focus.
+      assert.equal(await controller.prepareAndPrint(), true)
+      await sleep(1100)
+      assert.equal(controller.isPrinting(), true, 'must remain active past 1000ms')
+      assert.ok(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), 'print root must remain past 1000ms')
+      assert.ok(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}]`), '<style> must remain past 1000ms')
+      assert.equal(revokedUrls.length, 0, 'blob URLs must not be revoked past 1000ms')
+
+      // While print media is active, focus must NOT clean up prematurely.
+      printMediaMatches = true
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(controller.isPrinting(), true, 'focus while print media active must not clean up')
+      assert.equal(revokedUrls.length, 0)
+
+      // Once print media is inactive, focus cleans up and revokes each URL once.
+      printMediaMatches = false
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}]`), null)
+      assert.equal(revokedUrls.length, 2)
+
+      // Firing afterprint + focus again must not double-revoke any URL.
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(revokedUrls.length, 2)
+
+      // 8b. matchMedia('print') active -> inactive transition cleans up.
+      assert.equal(await controller.prepareAndPrint(), true)
+      printMediaMatches = true
+      for (const listener of mediaListeners) {
+        listener({ matches: true } as MediaQueryListEvent)
+      }
+      assert.equal(controller.isPrinting(), true)
+      printMediaMatches = false
+      for (const listener of mediaListeners) {
+        listener({ matches: false } as MediaQueryListEvent)
+      }
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}]`), null)
+      assert.equal(revokedUrls.length, 4)
+
+      // 8c. visibilitychange only cleans up when document.visibilityState === 'visible'.
+      const origVisDesc = Object.getOwnPropertyDescriptor(dom.window.document, 'visibilityState')
+      let visState: DocumentVisibilityState = 'hidden'
+      Object.defineProperty(dom.window.document, 'visibilityState', {
+        configurable: true,
+        get: () => visState,
+      })
+      try {
+        assert.equal(await controller.prepareAndPrint(), true)
+        visState = 'hidden'
+        dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+        assert.equal(controller.isPrinting(), true, 'hidden visibilitychange must not clean up')
+
+        visState = 'visible'
+        dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+        assert.equal(controller.isPrinting(), false)
+        assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+        assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}]`), null)
+        assert.equal(revokedUrls.length, 6)
+      } finally {
+        if (origVisDesc) {
+          Object.defineProperty(dom.window.document, 'visibilityState', origVisDesc)
+        } else {
+          delete (dom.window.document as unknown as Record<string, unknown>).visibilityState
+        }
+      }
+
+      // Verify every created URL was revoked exactly once.
+      assert.equal(revokedUrls.length, createdUrls.length)
+      assert.deepEqual([...revokedUrls].sort(), [...createdUrls].sort())
+    } finally {
+      controller.dispose()
+      assert.equal(mediaListeners.size, 0, 'dispose() must detach matchMedia listener')
+      dom.window.matchMedia = origMatchMedia
+    }
+  }
+
+  // 9. @media print CSS & source wiring guards
   {
     const pdfPrintCss = fs.readFileSync(
       path.join(root, 'src', 'lightweight-office', 'pdf-print.css'),
@@ -427,6 +659,7 @@ async function main() {
     assert.match(pdfPrintCss, /visibility:\s*visible\s*!important/, 'pdf-print.css must override global visibility: hidden !important')
     assert.match(pdfPrintCss, /break-after:\s*page/, 'pdf-print.css must enforce one page per sheet')
     assert.match(pdfPrintCss, /:last-child[\s\S]*?break-after:\s*auto/, 'pdf-print.css must avoid trailing blank page')
+    assert.doesNotMatch(pdfPrintCss, /max-height:\s*100vh/, 'pdf-print.css must not clamp page images with 100vh')
     assert.match(pdfPrintCss, /\.pdf-viewer-panel/, 'pdf-print.css must include fallback print visibility for .pdf-viewer-panel')
 
     const editorSource = fs.readFileSync(
