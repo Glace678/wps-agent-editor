@@ -171,7 +171,11 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     if (!host) return
 
     let observedSlide: HTMLElement | null = null
+    let rafId: number | null = null
+    let disposed = false
+
     const measure = () => {
+      if (disposed) return
       const slide = mainSlideElement(host)
       const rect = slide?.getBoundingClientRect()
       if (!rect || rect.width <= 0 || rect.height <= 0) return
@@ -182,22 +186,39 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
       ))
     }
 
+    const scheduleMeasure = () => {
+      if (disposed) return
+      if (typeof requestAnimationFrame !== 'function') {
+        measure()
+        return
+      }
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        measure()
+      })
+    }
+
     const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => measure())
+      ? new ResizeObserver(() => scheduleMeasure())
       : null
 
-    const syncObservedSlide = () => {
+    const syncObservedSlide = (immediate = false) => {
       const nextSlide = mainSlideElement(host)
       if (resizeObserver && nextSlide !== observedSlide) {
         if (observedSlide) resizeObserver.unobserve(observedSlide)
         if (nextSlide) resizeObserver.observe(nextSlide)
         observedSlide = nextSlide
       }
-      measure()
+      if (immediate) {
+        measure()
+      } else {
+        scheduleMeasure()
+      }
     }
 
     resizeObserver?.observe(host)
-    syncObservedSlide()
+    syncObservedSlide(true)
 
     const mutationObserver = typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => syncObservedSlide())
@@ -205,14 +226,21 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     mutationObserver?.observe(host, { childList: true, subtree: true })
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('resize', measure)
+      window.addEventListener('resize', scheduleMeasure)
     }
 
     return () => {
+      disposed = true
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+        }
+        rafId = null
+      }
       resizeObserver?.disconnect()
       mutationObserver?.disconnect()
       if (typeof window !== 'undefined') {
-        window.removeEventListener('resize', measure)
+        window.removeEventListener('resize', scheduleMeasure)
       }
     }
   }, [isOverlayActive, slideHostRef, viewer])
