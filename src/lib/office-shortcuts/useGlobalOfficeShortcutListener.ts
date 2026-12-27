@@ -1,12 +1,12 @@
 import { useEffect } from 'react'
 import { isImeComposing } from '../ime'
-import { resolveActionFromEvent } from './match'
 import {
   dispatchOfficeShortcut,
   getActiveShortcutContext,
-  getChordOverrides,
+  hasActiveBareKeyBindings,
   initChordOverridesFromStorage,
   invokeOfficeAction,
+  resolveActiveOfficeShortcut,
 } from './registry'
 import type { OfficeActionId } from './types'
 
@@ -104,6 +104,18 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         return
       }
 
+      // Fast-path guard: skip DOM walks and lookup when no modifier is held and
+      // the active compiled shortcut index has no bare-key bindings.
+      if (
+        !event.ctrlKey
+        && !event.metaKey
+        && !event.altKey
+        && !event.shiftKey
+        && !hasActiveBareKeyBindings()
+      ) {
+        return
+      }
+
       const target = event.target
       if (target instanceof Element && target.closest('[data-shortcut-recorder]')) {
         return
@@ -122,11 +134,11 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
       // Do not hijack native editing/formatting chords from non-editor inputs
       // (Agent Chat, FindBar, Search, Debug Console, dialogs, etc.).
       if (isEditableElement(target) && !isPrimaryEditorSurface) {
-        const resolved = resolveActionFromEvent(event, {
-          context: getActiveShortcutContext(),
-          chordOverrides: getChordOverrides(),
-          filterByContext: true,
-        })
+        const resolved = resolveActiveOfficeShortcut(
+          event,
+          getActiveShortcutContext(),
+          true,
+        )
         if (!resolved || NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
           return
         }

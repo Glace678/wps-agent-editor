@@ -1,10 +1,17 @@
-import { resolveActionFromEvent, parseChord } from './match'
+import {
+  compileShortcutIndex,
+  parseChord,
+  resolveActionFromEvent,
+  resolveActionFromIndex,
+  type CompiledShortcutIndex,
+} from './match'
 import { OFFICE_SHORTCUT_CATALOG } from './catalog'
 import type {
   DispatchResult,
   KeyEventLike,
   OfficeActionId,
   OfficeActionInvocation,
+  ShortcutBinding,
   ShortcutContext,
   ShortcutHandlerMap,
 } from './types'
@@ -37,6 +44,13 @@ function observeHandlerResult(result: unknown, actionId: OfficeActionId): void {
 
 /** Chord overrides: binding id → chord string. */
 let chordOverrides: Record<string, string> = {}
+/** Pre-compiled lookup index rebuilt only when chordOverrides changes. */
+let activeShortcutIndex: CompiledShortcutIndex = compileShortcutIndex(chordOverrides)
+
+function setChordOverrides(next: Record<string, string>): void {
+  chordOverrides = next
+  activeShortcutIndex = compileShortcutIndex(chordOverrides)
+}
 
 const OVERRIDES_KEY = 'office-shortcut-overrides'
 /** Same-window event fired when the settings panel persists new overrides. */
@@ -78,7 +92,7 @@ export function loadChordOverrides(): Record<string, string> {
 }
 
 export function saveChordOverrides(next: Record<string, string>): void {
-  chordOverrides = { ...next }
+  setChordOverrides({ ...next })
   try {
     localStorage.setItem(OVERRIDES_KEY, JSON.stringify(chordOverrides))
   } catch {
@@ -94,7 +108,24 @@ export function getChordOverrides(): Record<string, string> {
   return { ...chordOverrides }
 }
 
-let overrideSyncInitialized = false
+/** True when the active compiled shortcut index contains any modifier-free binding. */
+export function hasActiveBareKeyBindings(): boolean {
+  return activeShortcutIndex.hasBareKeyBindings
+}
+
+/**
+ * Resolve a key event against the active compiled shortcut index without
+ * shallow-copying chordOverrides on hot keydown paths.
+ */
+export function resolveActiveOfficeShortcut(
+  event: KeyEventLike,
+  context: ShortcutContext | null = getActiveShortcutContext(),
+  filterByContext = true,
+): { actionId: OfficeActionId; binding: ShortcutBinding } | null {
+  return resolveActionFromIndex(event, activeShortcutIndex, context, filterByContext)
+}
+
+let overrideSyncWindow: Window | null = null
 
 /**
  * Load overrides once and keep them in sync afterwards:
@@ -102,14 +133,16 @@ let overrideSyncInitialized = false
  * - CHORD_OVERRIDES_EVENT: this window's settings panel saved them
  */
 export function initChordOverridesFromStorage(): void {
-  chordOverrides = loadChordOverrides()
-  if (overrideSyncInitialized || typeof window === 'undefined') return
-  overrideSyncInitialized = true
+  setChordOverrides(loadChordOverrides())
+  if (typeof window === 'undefined' || overrideSyncWindow === window) return
+  overrideSyncWindow = window
   window.addEventListener('storage', (event) => {
-    if (event.key === OVERRIDES_KEY) chordOverrides = loadChordOverrides()
+    if (event.key === OVERRIDES_KEY || event.key === null) {
+      setChordOverrides(loadChordOverrides())
+    }
   })
   window.addEventListener(CHORD_OVERRIDES_EVENT, () => {
-    chordOverrides = loadChordOverrides()
+    setChordOverrides(loadChordOverrides())
   })
 }
 
@@ -141,11 +174,7 @@ export function getActiveShortcutContext(): ShortcutContext | null {
 export function dispatchOfficeShortcut(event: KeyEventLike): DispatchResult {
   const activeRegistration = getActiveRegistration()
   const context = activeRegistration?.context ?? null
-  const resolved = resolveActionFromEvent(event, {
-    context,
-    chordOverrides,
-    filterByContext: true,
-  })
+  const resolved = resolveActionFromIndex(event, activeShortcutIndex, context, true)
 
   if (!resolved) {
     return {
@@ -198,13 +227,16 @@ export function dispatchOfficeShortcut(event: KeyEventLike): DispatchResult {
 export function resolveOfficeShortcut(
   event: KeyEventLike,
   context: ShortcutContext | null,
-  overrides: Record<string, string> = chordOverrides,
+  overrides?: Record<string, string>,
 ): { actionId: OfficeActionId; bindingId: string } | null {
-  const resolved = resolveActionFromEvent(event, {
-    context,
-    chordOverrides: overrides,
-    filterByContext: Boolean(context),
-  })
+  const resolved =
+    overrides === undefined || overrides === chordOverrides
+      ? resolveActionFromIndex(event, activeShortcutIndex, context, Boolean(context))
+      : resolveActionFromEvent(event, {
+          context,
+          chordOverrides: overrides,
+          filterByContext: Boolean(context),
+        })
   if (!resolved) return null
   return { actionId: resolved.actionId, bindingId: resolved.binding.id }
 }
