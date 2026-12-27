@@ -89,6 +89,15 @@ function isLegacyWordFile(filePath: string): boolean {
   return LEGACY_WORD_EXTENSIONS.has(getExtension(filePath))
 }
 
+/**
+ * Bridge identity must stay bound to the active tab's original open path
+ * (e.g. .doc / .odt) so AgentSidebar's beginRun target matches, while
+ * savePathRef keeps the rewritten .docx Save As target.
+ */
+export function resolveWordBridgePath(filePath: string): string {
+  return filePath
+}
+
 function formatWordConverterErrorDetail(error: unknown): string {
   const appError = AppError.from(error)
   if (!CONVERTER_ERROR_CODES.has(appError.code)) return ''
@@ -2141,7 +2150,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               setEditorInstance(nextInst.activeEditor)
             }
             setSuperdocInstance(event.superdoc)
-            documentBridge.setWord(event.superdoc, savePathRef.current)
+            documentBridge.setWord(event.superdoc, resolveWordBridgePath(filePath))
             isReadyRef.current = true
             if (pendingConflictReloadRef.current === filePath) {
               pendingConflictReloadRef.current = null
