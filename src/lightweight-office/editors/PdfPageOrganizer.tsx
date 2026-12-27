@@ -38,6 +38,62 @@ interface PdfPageOrganizerProps {
 
 const THUMBNAIL_WIDTH = 160
 const EAGER_THUMBNAIL_CAP = 24
+export const MAX_ORGANIZER_THUMBNAIL_URLS = 48
+
+/**
+ * Touch currently visible thumbnail pages as most-recently-used and evict
+ * least-recently-used off-screen entries above `maxEntries`, revoking evicted
+ * Blob URLs via `revokeBlobUrl`.
+ */
+export function touchAndEvictOrganizerThumbnails(
+  cache: Map<number, string>,
+  visibleIndices: Iterable<number>,
+  maxEntries = MAX_ORGANIZER_THUMBNAIL_URLS,
+  revokeBlobUrl: (url: string) => void = scheduleBlobUrlRevoke,
+): boolean {
+  const protectedSet = new Set<number>(visibleIndices)
+  let changed = false
+  for (const pageIndex of protectedSet) {
+    const existing = cache.get(pageIndex)
+    if (existing !== undefined) {
+      cache.delete(pageIndex)
+      cache.set(pageIndex, existing)
+    }
+  }
+  const cap = Math.max(1, maxEntries)
+  if (cache.size > cap) {
+    for (const [pageIndex, url] of cache) {
+      if (cache.size <= cap) break
+      if (protectedSet.has(pageIndex)) continue
+      cache.delete(pageIndex)
+      revokeBlobUrl(url)
+      changed = true
+    }
+  }
+  return changed
+}
+
+/**
+ * Insert or replace a thumbnail Blob URL as most-recently-used, revoke any
+ * superseded URL for the same page, and evict off-screen entries above
+ * `maxEntries` while preserving `visibleIndices`.
+ */
+export function setOrganizerThumbnailLru(
+  cache: Map<number, string>,
+  pageIndex: number,
+  url: string,
+  visibleIndices: Iterable<number>,
+  maxEntries = MAX_ORGANIZER_THUMBNAIL_URLS,
+  revokeBlobUrl: (url: string) => void = scheduleBlobUrlRevoke,
+): void {
+  const existing = cache.get(pageIndex)
+  if (existing && existing !== url) {
+    revokeBlobUrl(existing)
+  }
+  cache.delete(pageIndex)
+  cache.set(pageIndex, url)
+  touchAndEvictOrganizerThumbnails(cache, visibleIndices, maxEntries, revokeBlobUrl)
+}
 
 export function PdfPageOrganizer({
   pages,
@@ -67,12 +123,13 @@ export function PdfPageOrganizer({
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
 
   const clearThumbnails = useCallback(() => {
+    clientRef.current?.cancelRenders?.({ renderScope: 'thumbnail' })
     for (const url of thumbnailsRef.current.values()) {
       scheduleBlobUrlRevoke(url)
     }
     thumbnailsRef.current = new Map()
     setThumbnails(new Map())
-  }, [])
+  }, [clientRef])
 
   // Clear thumbnails whenever the document page structure, rotation, or version changes.
   useEffect(() => {
@@ -130,6 +187,14 @@ export function PdfPageOrganizer({
     if (!client || pages.length === 0 || visibleIndices.length === 0) return
     let cancelled = false
 
+    client.cancelRenders?.({ keepPages: visibleIndices, renderScope: 'thumbnail' })
+    const refreshed = new Map(thumbnailsRef.current)
+    const evicted = touchAndEvictOrganizerThumbnails(refreshed, visibleIndices)
+    thumbnailsRef.current = refreshed
+    if (evicted) {
+      setThumbnails(refreshed)
+    }
+
     const renderVisible = async () => {
       for (const pageIndex of visibleIndices) {
         if (cancelled || clientRef.current !== client) return
@@ -144,6 +209,7 @@ export function PdfPageOrganizer({
               priority: 'low',
               includeWaeAnnotations: true,
               format: 'png',
+              renderScope: 'thumbnail',
             })
             if (cancelled || clientRef.current !== client) {
               result.bitmap?.close()
@@ -154,10 +220,8 @@ export function PdfPageOrganizer({
               break
             }
             const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-            const prev = thumbnailsRef.current.get(pageIndex)
-            if (prev) scheduleBlobUrlRevoke(prev)
             const next = new Map(thumbnailsRef.current)
-            next.set(pageIndex, url)
+            setOrganizerThumbnailLru(next, pageIndex, url, visibleIndices)
             thumbnailsRef.current = next
             setThumbnails(next)
             break
@@ -182,11 +246,12 @@ export function PdfPageOrganizer({
   }, [clientRef, pages, rotation, thumbnailVersion, visibleIndices])
 
   useEffect(() => () => {
+    clientRef.current?.cancelRenders?.({ renderScope: 'thumbnail' })
     for (const url of thumbnailsRef.current.values()) {
       scheduleBlobUrlRevoke(url)
     }
     thumbnailsRef.current.clear()
-  }, [])
+  }, [clientRef])
 
   const selectedSet = new Set(selectedPages)
   const activeTargets = selectedPages.length > 0

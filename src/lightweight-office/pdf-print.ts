@@ -1,4 +1,4 @@
-import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from './pdf/mupdf-protocol'
+import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRenderScope, PdfRotation } from './pdf/mupdf-protocol'
 import { pdfViewSize } from './pdf/pdf-coordinates'
 
 export const PDF_PRINT_ROOT_ATTR = 'data-pdf-print-root'
@@ -12,8 +12,10 @@ export const MAX_PRINT_PAGE_SIDE = 2400
 export const MAX_PRINT_PAGE_PIXELS = 4_500_000
 /** Document-wide pixel budget (~720 MiB RGBA) so very long PDFs scale down safely. */
 export const MAX_TOTAL_PRINT_PIXELS = 180_000_000
-/** Floor for per-page pixel budget so even huge documents remain legible. */
+/** Floor for per-page pixel budget when total document pixels stay within MAX_TOTAL_PRINT_PIXELS. */
 const MIN_PRINT_PAGE_PIXELS = 400_000
+/** Maximum number of print images decoded concurrently to avoid simultaneous RGBA spikes. */
+export const PRINT_IMAGE_DECODE_BATCH_SIZE = 8
 
 const FALLBACK_CLEANUP_MS = 1000
 
@@ -22,8 +24,15 @@ export interface PdfPrintRenderClient {
     pageIndex: number,
     targetWidth: number,
     rotation: PdfRotation,
-    options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean; format?: PdfRenderFormat },
+    options?: {
+      priority?: 'high' | 'low'
+      epoch?: number
+      includeWaeAnnotations?: boolean
+      format?: PdfRenderFormat
+      renderScope?: PdfRenderScope
+    },
   ) => Promise<PdfRenderResult>
+  cancelRenders?: (options?: { keepPages?: number[]; minEpoch?: number; renderScope?: PdfRenderScope }) => void
 }
 
 export interface PdfPrintProgress {
@@ -56,6 +65,7 @@ export interface PdfPrintControllerOptions {
   revokeObjectURL?: (url: string) => void
   print?: () => void
   decodeImage?: (img: HTMLImageElement) => Promise<void>
+  decodeBatchSize?: number
 }
 
 export interface PdfPrintController {
@@ -91,16 +101,21 @@ export function computePrintTargetWidth(
   const maxPixels = options?.maxPixels ?? MAX_PRINT_PAGE_PIXELS
   const pageCount = Math.max(1, options?.pageCount ?? 1)
   const maxTotalPixels = options?.maxTotalPixels ?? MAX_TOTAL_PRINT_PIXELS
-  const effectiveMaxPixels = Math.max(
-    MIN_PRINT_PAGE_PIXELS,
-    Math.min(maxPixels, Math.floor(maxTotalPixels / pageCount)),
-  )
+  const totalBudgetPerPage = Math.max(1, Math.floor(maxTotalPixels / pageCount))
+  const perPageCap = Math.min(maxPixels, totalBudgetPerPage)
+  const effectiveMaxPixels = pageCount * MIN_PRINT_PAGE_PIXELS <= maxTotalPixels
+    ? Math.min(totalBudgetPerPage, Math.max(MIN_PRINT_PAGE_PIXELS, perPageCap))
+    : Math.max(1, perPageCap)
 
   const dpiScale = dpi / 72
   const sideScale = maxSide / Math.max(view.width, view.height)
   const pixelScale = Math.sqrt(effectiveMaxPixels / (view.width * view.height))
   const scale = Math.min(dpiScale, sideScale, pixelScale)
-  return Math.max(1, Math.round(view.width * scale))
+  let width = Math.max(1, Math.round(view.width * scale))
+  while (width > 1 && width * Math.round(width * (view.height / view.width)) > totalBudgetPerPage) {
+    width -= 1
+  }
+  return width
 }
 
 function isPrintMediaActive(): boolean {
@@ -227,6 +242,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   }
 
   const cancelPrint = () => {
+    options.getClient()?.cancelRenders?.({ renderScope: 'print' })
     cleanupAfterPrint()
   }
 
@@ -270,7 +286,6 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     try {
       await options.flushBeforePrint?.()
       if (isCancelled()) {
-        cleanupAfterPrint()
         return false
       }
 
@@ -293,7 +308,6 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
       for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
         if (isCancelled()) {
-          cleanupAfterPrint()
           return false
         }
         const targetWidth = computePrintTargetWidth(pages[pageIndex], rotation, {
@@ -307,10 +321,10 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
           priority: 'high',
           includeWaeAnnotations: true,
           format: 'png',
+          renderScope: 'print',
         })
         if (isCancelled()) {
           rendered.bitmap?.close()
-          cleanupAfterPrint()
           return false
         }
         if (!rendered.png) {
@@ -330,7 +344,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         img.alt = ''
         img.width = rendered.width
         img.height = rendered.height
-        img.decoding = 'sync'
+        img.decoding = 'async'
         img.draggable = false
         sheet.appendChild(img)
         container.appendChild(sheet)
@@ -339,7 +353,6 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       }
 
       if (isCancelled()) {
-        cleanupAfterPrint()
         return false
       }
 
@@ -349,15 +362,20 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       mountedContainer = container
       options.onProgress?.(null)
 
-      await Promise.allSettled(images.map((img) => decodeImage(img)))
+      const decodeBatchSize = Math.max(1, options.decodeBatchSize ?? PRINT_IMAGE_DECODE_BATCH_SIZE)
+      for (let i = 0; i < images.length; i += decodeBatchSize) {
+        if (isCancelled()) {
+          return false
+        }
+        const batch = images.slice(i, i + decodeBatchSize)
+        await Promise.allSettled(batch.map((img) => decodeImage(img)))
+      }
       if (isCancelled()) {
-        cleanupAfterPrint()
         return false
       }
 
       await waitForNextFrame()
       if (isCancelled()) {
-        cleanupAfterPrint()
         return false
       }
 
@@ -370,6 +388,9 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
       }
       return true
     } catch (err) {
+      if (isCancelled()) {
+        return false
+      }
       console.warn('[PdfPrint] Failed to prepare PDF pages for print:', err)
       cleanupAfterPrint()
       options.onError?.(err)
@@ -401,9 +422,13 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
   const dispose = () => {
     if (disposed) return
+    const wasPrinting = printing
     disposed = true
     window.removeEventListener('afterprint', onAfterPrint)
     printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+    if (wasPrinting) {
+      options.getClient()?.cancelRenders?.({ renderScope: 'print' })
+    }
     cleanupAfterPrint()
   }
 

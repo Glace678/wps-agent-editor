@@ -1,4 +1,4 @@
-import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
+import { resolveRenderScope, type PdfOpenResult, type PdfRenderScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
@@ -189,7 +189,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       renderedPixelsSinceTrim = 0
       renderCountSinceTrim = 0
     }
-    const supersededWhileRendering = !request.includeWaeAnnotations
+    const supersededWhileRendering = resolveRenderScope(request) === 'viewport'
       && request.epoch !== undefined
       && latestRenderEpochByDoc?.documentId === request.documentId
       && request.epoch < latestRenderEpochByDoc.epoch
@@ -476,17 +476,19 @@ function cancelQueuedRenders(
   documentId: string,
   keepPages?: readonly number[],
   minEpoch?: number,
+  renderScope: PdfRenderScope = 'viewport',
 ): void {
   const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  const cancelAllInScope = keepSet === null && minEpoch === undefined
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
     if (existing.type !== 'render' || existing.documentId !== documentId) continue
-    if (existing.includeWaeAnnotations) continue
+    if (resolveRenderScope(existing) !== renderScope) continue
     const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
     const staleEpoch = minEpoch !== undefined
       && existing.epoch !== undefined
       && existing.epoch < minEpoch
-    if (outsideViewport || staleEpoch) {
+    if (cancelAllInScope || outsideViewport || staleEpoch) {
       pendingQueue.splice(i, 1)
       postError(existing, 'render-superseded', 'Superseded by a newer viewport')
     }
@@ -544,7 +546,7 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
         if (
           latestRenderEpochByDoc
           && item.type === 'render'
-          && !item.includeWaeAnnotations
+          && resolveRenderScope(item) === 'viewport'
           && item.documentId === latestRenderEpochByDoc.documentId
           && item.epoch !== undefined
           && item.epoch < latestRenderEpochByDoc.epoch
@@ -614,8 +616,11 @@ async function runNextStep(): Promise<void> {
 self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   const request = event.data
   if (request.type === 'cancelRenders') {
-    recordLatestRenderEpoch(request.documentId, request.minEpoch)
-    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch)
+    const scope: PdfRenderScope = request.renderScope ?? 'viewport'
+    if (scope === 'viewport') {
+      recordLatestRenderEpoch(request.documentId, request.minEpoch)
+    }
+    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch, scope)
     return
   }
   if (request.type === 'cancelTextLayers') {
@@ -628,12 +633,15 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     return
   }
   if (request.type === 'render') {
-    if (!request.includeWaeAnnotations) {
-      recordLatestRenderEpoch(request.documentId, request.epoch)
+    const scope = resolveRenderScope(request)
+    if (scope !== null) {
+      if (scope === 'viewport') {
+        recordLatestRenderEpoch(request.documentId, request.epoch)
+      }
       for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
         const existing = pendingQueue[i]
         if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
-        if (existing.includeWaeAnnotations) continue
+        if (resolveRenderScope(existing) !== scope) continue
         const staleEpoch = request.epoch !== undefined
           && existing.epoch !== undefined
           && existing.epoch < request.epoch

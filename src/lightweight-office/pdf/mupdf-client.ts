@@ -8,6 +8,7 @@ import type {
   PdfOpenResult,
   PdfRenderFormat,
   PdfRenderResult,
+  PdfRenderScope,
   PdfRotation,
   PdfSaveResult,
   PdfSearchTextOptions,
@@ -17,7 +18,7 @@ import type {
   PdfTextLayer,
   PdfWorkerRequest,
 } from './mupdf-protocol'
-import { isPdfMutationResult, isPdfWorkerResponse, validPdfResult } from './mupdf-protocol'
+import { isPdfMutationResult, isPdfWorkerResponse, resolveRenderScope, validPdfResult } from './mupdf-protocol'
 import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
 
 interface PendingRequest {
@@ -26,7 +27,7 @@ interface PendingRequest {
   documentId: string
   pageIndex?: number
   epoch?: number
-  includeWaeAnnotations?: boolean
+  renderScope?: PdfRenderScope | null
   promise?: Promise<unknown>
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
@@ -589,7 +590,7 @@ export class MuPdfWorkerClient {
     const epoch = 'epoch' in request && typeof request.epoch === 'number'
       ? request.epoch
       : undefined
-    const includeWaeAnnotations = 'includeWaeAnnotations' in request && request.includeWaeAnnotations === true
+    const renderScope = request.type === 'render' ? resolveRenderScope(request) : undefined
     let pendingEntry: PendingRequest | undefined
     const promise = new Promise<TResult>((resolve, reject) => {
       pendingEntry = {
@@ -598,7 +599,7 @@ export class MuPdfWorkerClient {
         documentId: this.documentId,
         pageIndex,
         epoch,
-        includeWaeAnnotations,
+        renderScope,
         resolve: resolve as (value: unknown) => void,
         reject,
       }
@@ -656,6 +657,7 @@ export class MuPdfWorkerClient {
       epoch?: number
       includeWaeAnnotations?: boolean
       format?: PdfRenderFormat
+      renderScope?: PdfRenderScope
     },
   ): Promise<PdfRenderResult> {
     return this.request({
@@ -667,6 +669,7 @@ export class MuPdfWorkerClient {
       epoch: options?.epoch,
       includeWaeAnnotations: options?.includeWaeAnnotations,
       format: options?.format,
+      renderScope: options?.renderScope,
     })
   }
 
@@ -810,21 +813,25 @@ export class MuPdfWorkerClient {
   }
 
   /**
-   * Cancel queued/in-flight render requests outside the active viewport or older
-   * than minEpoch. Print/export renders (`includeWaeAnnotations: true`) are exempt.
+   * Cancel queued/in-flight render requests within `renderScope` (defaulting
+   * to `'viewport'`) outside `keepPages` or older than `minEpoch`. When both
+   * `keepPages` and `minEpoch` are omitted, cancels all pending renders in
+   * `renderScope`. Untagged `includeWaeAnnotations` renders remain exempt.
    */
-  cancelRenders(options?: { keepPages?: number[]; minEpoch?: number }): void {
+  cancelRenders(options?: { keepPages?: number[]; minEpoch?: number; renderScope?: PdfRenderScope }): void {
     if (this.disposed || this.workerFailed || this.degraded) return
+    const targetScope: PdfRenderScope = options?.renderScope ?? 'viewport'
     const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
     const minEpoch = options?.minEpoch
+    const cancelAllInScope = keepSet === null && minEpoch === undefined
     for (const [requestId, pending] of [...this.pending.entries()]) {
       if (pending.type !== 'render' || pending.pageIndex === undefined) continue
-      if (pending.includeWaeAnnotations) continue
+      if (pending.renderScope !== targetScope) continue
       const outsideViewport = keepSet !== null && !keepSet.has(pending.pageIndex)
       const staleEpoch = minEpoch !== undefined
         && pending.epoch !== undefined
         && pending.epoch < minEpoch
-      if (outsideViewport || staleEpoch) {
+      if (cancelAllInScope || outsideViewport || staleEpoch) {
         this.pending.delete(requestId)
         this.clearTimer(requestId)
         pending.reject(new MuPdfClientError('render-superseded', 'Superseded by a newer viewport'))
@@ -837,6 +844,7 @@ export class MuPdfWorkerClient {
         documentId: this.documentId,
         keepPages: options?.keepPages,
         minEpoch,
+        renderScope: targetScope,
       } satisfies PdfWorkerRequest)
     } catch {
       // Ignore if the worker channel is already closing.

@@ -24,6 +24,11 @@ import {
 } from '../src/lightweight-office/editors/use-pdf-visible-renders.tsx'
 import { computeMountedPdfPages } from '../src/lightweight-office/editors/PdfViewer.tsx'
 import {
+  MAX_ORGANIZER_THUMBNAIL_URLS,
+  setOrganizerThumbnailLru,
+  touchAndEvictOrganizerThumbnails,
+} from '../src/lightweight-office/editors/PdfPageOrganizer.tsx'
+import {
   clearCachedSystemFonts,
   getCachedSystemFontStats,
   retainPdfFontCache,
@@ -611,6 +616,51 @@ async function testBoundedStampPreviewLru() {
   }
 }
 
+async function testBoundedOrganizerThumbnailLru() {
+  assert.equal(MAX_ORGANIZER_THUMBNAIL_URLS, 48)
+  const revoked = []
+  const originalRevoke = URL.revokeObjectURL
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  try {
+    const cache = new Map()
+    // Simulate scrolling through 120 pages with a 10-page visible window.
+    for (let start = 0; start <= 110; start += 5) {
+      const visible = Array.from({ length: 10 }, (_, offset) => start + offset)
+      touchAndEvictOrganizerThumbnails(cache, visible)
+      for (const pageIndex of visible) {
+        if (!cache.has(pageIndex)) {
+          setOrganizerThumbnailLru(cache, pageIndex, `blob:http://127.0.0.1/thumb-${pageIndex}`, visible)
+        }
+        assert.ok(
+          cache.size <= MAX_ORGANIZER_THUMBNAIL_URLS,
+          `organizer thumbnail cache size ${cache.size} must stay <= ${MAX_ORGANIZER_THUMBNAIL_URLS}`,
+        )
+      }
+      for (const pageIndex of visible) {
+        assert.ok(cache.has(pageIndex), `visible organizer page ${pageIndex} must never be evicted`)
+      }
+    }
+    assert.equal(cache.size, MAX_ORGANIZER_THUMBNAIL_URLS)
+    assert.ok(!cache.has(0), 'earliest off-screen thumbnail page 0 must be evicted')
+    assert.ok(cache.has(119), 'most recent visible thumbnail page 119 must remain cached')
+
+    // Touching an older retained page moves it to MRU so the next oldest off-screen page evicts first.
+    const oldestRetained = [...cache.keys()][0]
+    const secondOldest = [...cache.keys()][1]
+    assert.equal(touchAndEvictOrganizerThumbnails(cache, [oldestRetained, 119]), false)
+    setOrganizerThumbnailLru(cache, 120, 'blob:http://127.0.0.1/thumb-120', [120])
+    assert.ok(cache.has(oldestRetained), 'touched MRU thumbnail must stay cached')
+    assert.ok(!cache.has(secondOldest), 'next oldest off-screen thumbnail must be evicted')
+
+    assert.equal(revoked.length, 0, 'evicted organizer Blob URLs must revoke asynchronously via scheduleBlobUrlRevoke')
+    await new Promise((resolve) => realTimeout(resolve, 350))
+    assert.ok(revoked.includes('blob:http://127.0.0.1/thumb-0'), 'evicted page 0 thumbnail Blob URL was revoked')
+    assert.ok(revoked.includes(`blob:http://127.0.0.1/thumb-${secondOldest}`), 'evicted LRU thumbnail Blob URL was revoked')
+  } finally {
+    URL.revokeObjectURL = originalRevoke
+  }
+}
+
 async function main() {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -618,6 +668,7 @@ async function main() {
     await testRgbaByteBudgetedLruEviction()
     testOffscreenPageImageVirtualization()
     await testBoundedStampPreviewLru()
+    await testBoundedOrganizerThumbnailLru()
     await testIncrementalStampPreviewsAndPasswordRetry()
     await testFontCacheCleanupAndBufferSafety()
   } finally {

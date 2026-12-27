@@ -9,11 +9,13 @@ import {
   DEFAULT_PRINT_DPI,
   MAX_PRINT_PAGE_PIXELS,
   MAX_PRINT_PAGE_SIDE,
+  MAX_TOTAL_PRINT_PIXELS,
   PDF_PRINT_PAGE_ATTR,
   PDF_PRINT_ROOT_ATTR,
+  PRINT_IMAGE_DECODE_BATCH_SIZE,
   type PdfPrintProgress,
 } from '../src/lightweight-office/pdf-print'
-import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRenderScope, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -58,6 +60,19 @@ async function main() {
     const singlePageWidth = computePrintTargetWidth(letter, 0, { pageCount: 1 })
     assert.ok(longDocWidth < singlePageWidth, 'very long PDFs must scale down per-page raster width to stay bounded')
     assert.ok(longDocWidth >= 400, 'scaled-down width must remain legible')
+
+    for (const pageCount of [500, 1000, 2000]) {
+      for (const rotation of [0, 90] as const) {
+        const w = computePrintTargetWidth(letter, rotation, { pageCount })
+        const aspect = rotation === 90 ? letter.width / letter.height : letter.height / letter.width
+        const h = Math.round(w * aspect)
+        const totalPixels = pageCount * w * h
+        assert.ok(
+          totalPixels <= MAX_TOTAL_PRINT_PIXELS,
+          `expected ${pageCount} pages (rot=${rotation}) total pixels ${totalPixels} <= ${MAX_TOTAL_PRINT_PIXELS}`,
+        )
+      }
+    }
   }
 
   // 2. Full print lifecycle: flush -> sequential render with rotation, PNG format & WAE annotations ->
@@ -85,6 +100,7 @@ async function main() {
       rotation: PdfRotation
       includeWaeAnnotations?: boolean
       format?: PdfRenderFormat
+      renderScope?: PdfRenderScope
     }> = []
 
     const fakeClient = {
@@ -92,7 +108,13 @@ async function main() {
         pageIndex: number,
         targetWidth: number,
         rotation: PdfRotation,
-        options?: { priority?: 'high' | 'low'; epoch?: number; includeWaeAnnotations?: boolean; format?: PdfRenderFormat },
+        options?: {
+          priority?: 'high' | 'low'
+          epoch?: number
+          includeWaeAnnotations?: boolean
+          format?: PdfRenderFormat
+          renderScope?: PdfRenderScope
+        },
       ): Promise<PdfRenderResult> => {
         activeRenders += 1
         maxConcurrentRenders = Math.max(maxConcurrentRenders, activeRenders)
@@ -103,6 +125,7 @@ async function main() {
           rotation,
           includeWaeAnnotations: options?.includeWaeAnnotations,
           format: options?.format,
+          renderScope: options?.renderScope,
         })
         await sleep(5)
         events.push(`render-end:${pageIndex}`)
@@ -175,6 +198,7 @@ async function main() {
       assert.ok(renderedCalls.every((call) => call.rotation === 90))
       assert.ok(renderedCalls.every((call) => call.includeWaeAnnotations === true))
       assert.ok(renderedCalls.every((call) => call.format === 'png'))
+      assert.ok(renderedCalls.every((call) => call.renderScope === 'print'))
 
       const printRoot = dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`)
       assert.ok(printRoot, 'print root container must be mounted during print')
@@ -185,6 +209,7 @@ async function main() {
         const img = sheet.querySelector('img')
         assert.ok(img, `page ${idx + 1} must contain an <img>`)
         assert.equal(img.getAttribute('src'), `blob:pdf-print-${idx}`)
+        assert.equal(img.decoding, 'async', 'print images must decode asynchronously')
         assert.ok(img.width > 0 && img.height > 0)
       })
 
@@ -453,6 +478,140 @@ async function main() {
     assert.match(viewerSource, /onRegisterPrint\?\.\(controller\.triggerPrint\)/, 'PdfViewer.tsx must register controller.triggerPrint')
     assert.match(viewerSource, /data-testid="pdf-print-progress"/, 'PdfViewer.tsx must render print progress overlay')
     assert.match(viewerSource, /cancelPrint\(\)/, 'PdfViewer.tsx must wire cancelPrint()')
+  }
+
+  // 8. Bounded batch image decoding, mid-decode cancellation, and scoped worker cancelRenders
+  {
+    const pages: PdfPageInfo[] = Array.from({ length: 20 }, (_, index) => ({
+      index,
+      width: 612,
+      height: 792,
+    }))
+    let inFlightDecodes = 0
+    let maxConcurrentDecodes = 0
+    let totalDecoded = 0
+    let urlCounter = 0
+    const revokedUrls: string[] = []
+    const cancelRenderCalls: Array<{ keepPages?: number[]; minEpoch?: number; renderScope?: PdfRenderScope } | undefined> = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * (792 / 612)),
+          png: new Uint8Array([137, 80, 78, 71, pageIndex]).buffer,
+        }),
+        cancelRenders: (opts) => {
+          cancelRenderCalls.push(opts)
+        },
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => `blob:batch-${++urlCounter}`,
+      revokeObjectURL: (url) => revokedUrls.push(url),
+      decodeImage: async () => {
+        inFlightDecodes += 1
+        maxConcurrentDecodes = Math.max(maxConcurrentDecodes, inFlightDecodes)
+        totalDecoded += 1
+        await sleep(5)
+        inFlightDecodes -= 1
+      },
+      print: () => undefined,
+    })
+
+    try {
+      const ok = await controller.prepareAndPrint()
+      assert.equal(ok, true)
+      assert.equal(totalDecoded, 20)
+      assert.equal(
+        maxConcurrentDecodes,
+        PRINT_IMAGE_DECODE_BATCH_SIZE,
+        `expected bounded decode concurrency of ${PRINT_IMAGE_DECODE_BATCH_SIZE}, got ${maxConcurrentDecodes}`,
+      )
+      controller.cleanupAfterPrint()
+      assert.equal(revokedUrls.length, 20)
+    } finally {
+      controller.dispose()
+    }
+
+    // Cancel during worker render rejects with render-superseded, issues cancelRenders({ renderScope: 'print' }),
+    // and does NOT invoke onError.
+    let rejectInFlight!: (err: unknown) => void
+    const errors: unknown[] = []
+    let printCalls = 0
+    cancelRenderCalls.length = 0
+    const cancelController = createPdfPrintController({
+      getClient: () => ({
+        render: () => new Promise<PdfRenderResult>((_, reject) => {
+          rejectInFlight = reject
+        }),
+        cancelRenders: (opts) => {
+          cancelRenderCalls.push(opts)
+          rejectInFlight(Object.assign(new Error('Superseded by a newer viewport'), { code: 'render-superseded' }))
+        },
+      }),
+      getPages: () => pages.slice(0, 3),
+      getRotation: () => 0,
+      onError: (err) => errors.push(err),
+      createObjectURL: () => `blob:cancel-scope-${++urlCounter}`,
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => { printCalls += 1 },
+    })
+
+    try {
+      const promise = cancelController.prepareAndPrint()
+      await sleep(5)
+      cancelController.cancelPrint()
+      const ok = await promise
+      assert.equal(ok, false)
+      assert.equal(printCalls, 0)
+      assert.equal(errors.length, 0, 'cancelled print must not trigger onError')
+      assert.deepEqual(cancelRenderCalls, [{ renderScope: 'print' }])
+    } finally {
+      cancelController.dispose()
+    }
+
+    // Cancel mid-decode stops remaining decode batches without calling window.print().
+    let decodedBeforeCancel = 0
+    let printCallsMidDecode = 0
+    const midDecodeController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * (792 / 612)),
+          png: new Uint8Array([137, 80, 78, 71, pageIndex]).buffer,
+        }),
+        cancelRenders: () => undefined,
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => `blob:mid-decode-${++urlCounter}`,
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => {
+        decodedBeforeCancel += 1
+        await sleep(5)
+        if (decodedBeforeCancel === PRINT_IMAGE_DECODE_BATCH_SIZE) {
+          midDecodeController.cancelPrint()
+        }
+      },
+      print: () => { printCallsMidDecode += 1 },
+    })
+
+    try {
+      const ok = await midDecodeController.prepareAndPrint()
+      assert.equal(ok, false)
+      assert.equal(printCallsMidDecode, 0)
+      assert.equal(
+        decodedBeforeCancel,
+        PRINT_IMAGE_DECODE_BATCH_SIZE,
+        'remaining decode batches must be skipped after cancelPrint()',
+      )
+    } finally {
+      midDecodeController.dispose()
+    }
   }
 
   dom.window.close()

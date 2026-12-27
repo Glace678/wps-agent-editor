@@ -4,6 +4,15 @@ export type PdfTextAlign = 'left' | 'center' | 'right'
 
 export type PdfRenderFormat = 'bitmap' | 'png'
 
+export type PdfRenderScope = 'viewport' | 'print' | 'thumbnail'
+
+export function resolveRenderScope(
+  request: { renderScope?: PdfRenderScope; includeWaeAnnotations?: boolean },
+): PdfRenderScope | null {
+  if (request.renderScope) return request.renderScope
+  return request.includeWaeAnnotations ? null : 'viewport'
+}
+
 export interface PdfPageInfo {
   index: number
   width: number
@@ -175,6 +184,7 @@ export type PdfWorkerRequest =
       epoch?: number
       includeWaeAnnotations?: boolean
       format?: PdfRenderFormat
+      renderScope?: PdfRenderScope
     }
   | {
       type: 'extractText'
@@ -218,6 +228,7 @@ export type PdfWorkerRequest =
       documentId: string
       keepPages?: number[]
       minEpoch?: number
+      renderScope?: PdfRenderScope
     }
   | {
       type: 'cancelTextLayers'

@@ -961,6 +961,63 @@ async function productionWorkerRoundTrip(): Promise<void> {
       client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
     ]), 'same-epoch FIFO render order')
     assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
+
+    // 5. Scoped cancellation & deduplication for includeWaeAnnotations: true renders:
+    //    viewport cancel spares print/thumbnail/export, print cancel cancels only print,
+    //    thumbnail cancel/dedup applies only within thumbnail scope.
+    const scopeBlocker = client.render(0, 200, 0, { priority: 'high', epoch: 5 })
+    const printRender = client.render(1, 200, 0, {
+      priority: 'low',
+      includeWaeAnnotations: true,
+      format: 'png',
+      renderScope: 'print',
+    })
+    const dupThumbOld = client.render(2, 160, 0, {
+      priority: 'low',
+      includeWaeAnnotations: true,
+      format: 'png',
+      renderScope: 'thumbnail',
+    })
+    const dupThumbNew = client.render(2, 160, 0, {
+      priority: 'low',
+      includeWaeAnnotations: true,
+      format: 'png',
+      renderScope: 'thumbnail',
+    })
+    const offscreenThumb = client.render(1, 160, 0, {
+      priority: 'low',
+      includeWaeAnnotations: true,
+      format: 'png',
+      renderScope: 'thumbnail',
+    })
+    const exportRender = client.render(1, 200, 0, {
+      priority: 'low',
+      includeWaeAnnotations: true,
+      format: 'png',
+    })
+
+    // Viewport cancel (default renderScope: 'viewport') must NOT cancel print, thumbnail, or untagged export renders.
+    client.cancelRenders({ keepPages: [2], minEpoch: 6 })
+    // Print cancel cancels only renderScope: 'print'.
+    client.cancelRenders({ renderScope: 'print' })
+    // Thumbnail scroll cancel evicts off-screen page 1 thumbnail while keeping visible page 2 thumbnail.
+    client.cancelRenders({ keepPages: [2], renderScope: 'thumbnail' })
+
+    await assert.rejects(dupThumbOld, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(printRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await assert.rejects(offscreenThumb, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
+    await scopeBlocker.catch((err: unknown) => {
+      assert.equal((err as { code?: string })?.code, 'render-superseded')
+    })
+    const [keptThumbRes, keptExportRes] = await deadline(
+      Promise.all([dupThumbNew, exportRender]),
+      'surviving thumbnail and untagged export renders after cross-scope cancellations',
+    )
+    assert.equal(keptThumbRes.pageIndex, 2)
+    assert.ok(keptThumbRes.png instanceof ArrayBuffer, 'kept thumbnail must return PNG with WAE annotations')
+    assert.equal(keptExportRes.pageIndex, 1)
+    assert.ok(keptExportRes.png instanceof ArrayBuffer, 'untagged export render must survive viewport/print/thumbnail cancels')
+    assert.equal(client.isDegraded, false, 'scoped cancellations must never degrade the worker')
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
