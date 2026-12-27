@@ -778,18 +778,21 @@ async function assertSinglePassMemoizationAndCaches(): Promise<void> {
   const sheet = imported[0]
   assert.equal(sheet.config?.borderInfo?.length, 4)
 
-  // Verify non-aliasing of memoized style & border side objects.
+  // Verify non-aliasing of memoized cell styles and per-cell borderInfo containers,
+  // while identical FortuneBorderSide descriptors are shared as immutable references.
   const c0 = sheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)
   const c1 = sheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)
   assert.ok(c0?.v && c1?.v)
   assert.notEqual(c0.v, c1.v)
   c0.v.bg = '#000000'
   assert.equal(c1.v.bg, '#FFF2CC')
-  const b0 = sheet.config?.borderInfo?.[0] as { value?: { t?: { color?: string } } } | undefined
-  const b1 = sheet.config?.borderInfo?.[1] as { value?: { t?: { color?: string } } } | undefined
+  const b0 = sheet.config?.borderInfo?.[0] as { value?: { t?: { style?: number; color?: string } } } | undefined
+  const b1 = sheet.config?.borderInfo?.[1] as { value?: { t?: { style?: number; color?: string } } } | undefined
   assert.ok(b0?.value?.t && b1?.value?.t)
-  assert.notEqual(b0.value.t, b1.value.t)
-  b0.value.t.color = '#123456'
+  assert.notEqual(b0, b1)
+  assert.notEqual(b0.value, b1.value)
+  assert.equal(b0.value.t, b1.value.t)
+  b0.value.t = { style: 1, color: '#123456' }
   assert.equal(b1.value.t.color, '#336699')
 
   const noteOnly = sheet.celldata?.find((cell) => cell.r === 2 && cell.c === 2)
