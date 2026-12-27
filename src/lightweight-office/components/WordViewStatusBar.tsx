@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -158,6 +159,15 @@ function ControlTooltip({ label, children }: { label: string; children: ReactNod
   )
 }
 
+function getOutlineItemTabIndex(
+  interactive: boolean,
+  index: number,
+  activeIndex: number,
+): number | undefined {
+  if (!interactive) return undefined
+  return index === activeIndex ? 0 : -1
+}
+
 export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: WordAlternateViewProps) {
   const { t } = useTranslation()
   const style = { '--word-alternate-zoom': String(zoom) } as CSSProperties
@@ -189,6 +199,101 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
   )
 
   const clampedOutlineIndex = Math.min(activeOutlineIndex, Math.max(0, snapshot.outline.length - 1))
+  const interactive = Boolean(onOutlineSelect)
+
+  const handleOutlineItemKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    item: WordOutlineItem,
+    index: number,
+    selectOutline: (selected: WordOutlineItem) => void,
+  ) => {
+    if (isImeComposing(event)) return
+    const total = snapshot.outline.length
+    let nextIndex: number
+    switch (event.key) {
+      case 'Enter':
+      case ' ':
+        event.preventDefault()
+        selectOutline(item)
+        return
+      case 'ArrowDown':
+        nextIndex = Math.min(total - 1, index + 1)
+        break
+      case 'ArrowUp':
+        nextIndex = Math.max(0, index - 1)
+        break
+      case 'Home':
+        nextIndex = 0
+        break
+      case 'End':
+        nextIndex = total - 1
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    setActiveOutlineIndex(nextIndex)
+    const target = outlineTreeRef.current?.querySelector<HTMLElement>(
+      `[data-outline-index="${nextIndex}"]`,
+    )
+    target?.focus()
+    target?.scrollIntoView({ block: 'nearest' })
+  }
+
+  const renderBody = () => {
+    if (mode !== 'outline') {
+      return (
+        <div className="word-alternate-surface">
+          <div
+            className="word-alternate-content"
+            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+          />
+        </div>
+      )
+    }
+
+    let outlineContent: ReactNode
+    if (snapshot.outline.length === 0) {
+      outlineContent = <p className="word-outline-empty">{t('wordLayout.outlineEmpty')}</p>
+    } else {
+      outlineContent = snapshot.outline.map((item, index) => (
+        <div
+          key={`${item.nodeId}:${index}`}
+          className={interactive ? 'word-outline-item word-outline-item--interactive' : 'word-outline-item'}
+          data-outline-level={item.level}
+          data-outline-index={index}
+          role="treeitem"
+          tabIndex={getOutlineItemTabIndex(interactive, index, clampedOutlineIndex)}
+          aria-level={item.level}
+          style={{
+            paddingInlineStart: `${Math.max(0, item.level - 1) * 22}px`,
+            fontSize: `${Math.max(0.9, 1.2 - item.level * 0.06)}em`,
+          }}
+          onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
+          onFocus={onOutlineSelect ? () => setActiveOutlineIndex(index) : undefined}
+          onKeyDown={
+            onOutlineSelect
+              ? (event) => handleOutlineItemKeyDown(event, item, index, onOutlineSelect)
+              : undefined
+          }
+        >
+          <span className="word-outline-marker" aria-hidden="true" />
+          <span>{item.text}</span>
+        </div>
+      ))
+    }
+
+    return (
+      <div
+        ref={outlineTreeRef}
+        className="word-outline-surface"
+        role="tree"
+        aria-label={t('wordLayout.outlineView')}
+      >
+        {outlineContent}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -199,61 +304,7 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
       role="document"
       aria-label={t(`wordLayout.${mode}View`)}
     >
-      {mode === 'outline' ? (
-        <div ref={outlineTreeRef} className="word-outline-surface" role="tree" aria-label={t('wordLayout.outlineView')}>
-          {snapshot.outline.length > 0 ? (
-            snapshot.outline.map((item, index) => (
-              <div
-                key={`${item.nodeId}:${index}`}
-                className={`word-outline-item${onOutlineSelect ? ' word-outline-item--interactive' : ''}`}
-                data-outline-level={item.level}
-                data-outline-index={index}
-                role="treeitem"
-                tabIndex={onOutlineSelect ? (index === clampedOutlineIndex ? 0 : -1) : undefined}
-                aria-level={item.level}
-                style={{
-                  paddingInlineStart: `${Math.max(0, item.level - 1) * 22}px`,
-                  fontSize: `${Math.max(0.9, 1.2 - item.level * 0.06)}em`,
-                }}
-                onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
-                onFocus={onOutlineSelect ? () => setActiveOutlineIndex(index) : undefined}
-                onKeyDown={onOutlineSelect ? (event) => {
-                  if (isImeComposing(event)) return
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault()
-                    onOutlineSelect(item)
-                    return
-                  }
-                  const total = snapshot.outline.length
-                  let nextIndex: number | null = null
-                  if (event.key === 'ArrowDown') nextIndex = Math.min(total - 1, index + 1)
-                  else if (event.key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
-                  else if (event.key === 'Home') nextIndex = 0
-                  else if (event.key === 'End') nextIndex = total - 1
-                  if (nextIndex === null) return
-                  event.preventDefault()
-                  setActiveOutlineIndex(nextIndex)
-                  const target = outlineTreeRef.current?.querySelector<HTMLElement>(`[data-outline-index="${nextIndex}"]`)
-                  target?.focus()
-                  target?.scrollIntoView({ block: 'nearest' })
-                } : undefined}
-              >
-                <span className="word-outline-marker" aria-hidden="true" />
-                <span>{item.text}</span>
-              </div>
-            ))
-          ) : (
-            <p className="word-outline-empty">{t('wordLayout.outlineEmpty')}</p>
-          )}
-        </div>
-      ) : (
-        <div className="word-alternate-surface">
-          <div
-            className="word-alternate-content"
-            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-          />
-        </div>
-      )}
+      {renderBody()}
     </div>
   )
 }
