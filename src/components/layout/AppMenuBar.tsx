@@ -86,7 +86,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const triggerPointerDownRef = useRef<{ top: AppMenuTop; wasOpen: boolean } | null>(null)
   const closeTimerRef = useRef<number | null>(null)
   const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
-  const restoreFocusOnCloseRef = useRef(false)
+  const restoreFocusTopRef = useRef<AppMenuTop | null>(null)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
@@ -96,6 +96,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const setMenu = (top: AppMenuTop | null) => {
     clearCloseTimer()
     if (top === null) hoverOpenedMenuRef.current = null
+    else restoreFocusTopRef.current = null
     openMenuRef.current = top
     setOpenMenu(top)
   }
@@ -109,7 +110,10 @@ export function AppMenuBar({ className }: { className?: string }) {
     // A prior root closes as the pointer enters its sibling. Let the sibling win.
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null
-      if (openMenuRef.current === top) setMenu(null)
+      if (openMenuRef.current === top) {
+        restoreFocusTopRef.current = null
+        setMenu(null)
+      }
     }, 0)
   }
   const handlePointerEnter = (top: AppMenuTop) => {
@@ -146,9 +150,11 @@ export function AppMenuBar({ className }: { className?: string }) {
       ? pointerDown.wasOpen
       : openMenuRef.current === top
     hoverOpenedMenuRef.current = null
+    restoreFocusTopRef.current = null
     setMenu(wasOpen ? null : top)
   }
   const handleAction = (action: AppMenuEntryAction) => {
+    restoreFocusTopRef.current = null
     setMenu(null)
     if (action === 'save-as') {
       invokeOfficeAction('saveAs')
@@ -171,7 +177,7 @@ export function AppMenuBar({ className }: { className?: string }) {
     const nextIndex = (currentIndex + directionalDelta + menus.length) % menus.length
     const nextTop = menus[nextIndex].top
     if (openAdjacent) {
-      restoreFocusOnCloseRef.current = false
+      restoreFocusTopRef.current = null
       setMenu(nextTop)
     } else {
       triggerRefs.current[nextTop]?.focus()
@@ -248,14 +254,14 @@ export function AppMenuBar({ className }: { className?: string }) {
               data-testid={'app-menu-content-' + menu.top}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
-                if (restoreFocusOnCloseRef.current) {
-                  restoreFocusOnCloseRef.current = false
-                  return
-                }
                 event.preventDefault()
+                if (restoreFocusTopRef.current === menu.top) {
+                  restoreFocusTopRef.current = null
+                  triggerRefs.current[menu.top]?.focus()
+                }
               }}
               onEscapeKeyDown={() => {
-                restoreFocusOnCloseRef.current = true
+                restoreFocusTopRef.current = menu.top
                 setMenu(null)
               }}
             >

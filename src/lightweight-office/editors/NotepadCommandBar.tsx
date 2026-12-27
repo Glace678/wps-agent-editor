@@ -705,7 +705,7 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
   const openMenuRef = useRef<MenubarTop | null>(null)
   const menubarCloseTimerRef = useRef<number | null>(null)
   const menubarTriggerRefs = useRef<Partial<Record<MenubarTop, HTMLButtonElement | null>>>({})
-  const restoreMenubarFocusRef = useRef(false)
+  const restoreMenubarFocusTopRef = useRef<MenubarTop | null>(null)
   const [formatPanelOpen, setFormatPanelOpen] = useState(false)
 
   useEffect(() => {
@@ -720,6 +720,7 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
 
   const setMenubar = (top: MenubarTop | null) => {
     clearMenubarCloseTimer()
+    if (top !== null) restoreMenubarFocusTopRef.current = null
     openMenuRef.current = top
     setMenuState(top === null ? menubarDismiss() : { open: top, active: true })
   }
@@ -732,7 +733,10 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
     // A prior root closes as the pointer enters its sibling. Let the sibling win.
     menubarCloseTimerRef.current = window.setTimeout(() => {
       menubarCloseTimerRef.current = null
-      if (openMenuRef.current === top) setMenubar(null)
+      if (openMenuRef.current === top) {
+        restoreMenubarFocusTopRef.current = null
+        setMenubar(null)
+      }
     }, 0)
   }
 
@@ -741,8 +745,8 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
   }
 
   /** True full dismiss (item click / outside / Escape) — ends hot-track. */
-  const dismissMenubar = (restoreFocus = false) => {
-    restoreMenubarFocusRef.current = restoreFocus
+  const dismissMenubar = (restoreFocusTop: MenubarTop | null = null) => {
+    restoreMenubarFocusTopRef.current = restoreFocusTop
     clearMenubarCloseTimer()
     openMenuRef.current = null
     setMenuState(menubarDismiss())
@@ -753,7 +757,7 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
     if (currentIndex === -1) return
     const nextTop = MENUBAR_TOPS[(currentIndex + delta + MENUBAR_TOPS.length) % MENUBAR_TOPS.length]
     if (openAdjacent) {
-      restoreMenubarFocusRef.current = false
+      restoreMenubarFocusTopRef.current = null
       setMenubar(nextTop)
     } else {
       menubarTriggerRefs.current[nextTop]?.focus()
@@ -796,12 +800,12 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
     moveAdjacentMenubarTop(top, event.key === 'ArrowRight' ? 1 : -1, true)
   }
 
-  const handleMenubarCloseAutoFocus = (event: Event) => {
-    if (restoreMenubarFocusRef.current) {
-      restoreMenubarFocusRef.current = false
-      return
-    }
+  const handleMenubarCloseAutoFocus = (top: MenubarTop, event: Event) => {
     event.preventDefault()
+    if (restoreMenubarFocusTopRef.current === top) {
+      restoreMenubarFocusTopRef.current = null
+      menubarTriggerRefs.current[top]?.focus()
+    }
   }
 
   const onMenubarPointerDownOutside = (event: { target: EventTarget; preventDefault: () => void }) => {
@@ -859,8 +863,8 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-file"
                 onKeyDown={(event) => handleMenubarContentKeyDown('file', event)}
-                onCloseAutoFocus={handleMenubarCloseAutoFocus}
-                onEscapeKeyDown={() => dismissMenubar(true)}
+                onCloseAutoFocus={(event) => handleMenubarCloseAutoFocus('file', event)}
+                onEscapeKeyDown={() => dismissMenubar('file')}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <MenuItem shortcut="Ctrl+N" onSelect={props.onNew}>{t('notepad.newTab')}</MenuItem>
@@ -917,8 +921,8 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-edit"
                 onKeyDown={(event) => handleMenubarContentKeyDown('edit', event)}
-                onCloseAutoFocus={handleMenubarCloseAutoFocus}
-                onEscapeKeyDown={() => dismissMenubar(true)}
+                onCloseAutoFocus={(event) => handleMenubarCloseAutoFocus('edit', event)}
+                onEscapeKeyDown={() => dismissMenubar('edit')}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <MenuItem shortcut="Ctrl+Z" disabled={!props.canUndo} onSelect={props.onUndo}>{t('menu.undo')}</MenuItem>
@@ -965,8 +969,8 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-view"
                 onKeyDown={(event) => handleMenubarContentKeyDown('view', event)}
-                onCloseAutoFocus={handleMenubarCloseAutoFocus}
-                onEscapeKeyDown={() => dismissMenubar(true)}
+                onCloseAutoFocus={(event) => handleMenubarCloseAutoFocus('view', event)}
+                onEscapeKeyDown={() => dismissMenubar('view')}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <DropdownMenu.Sub>
