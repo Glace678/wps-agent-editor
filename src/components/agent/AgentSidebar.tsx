@@ -31,6 +31,8 @@ import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
 import {
+  canApplyConversationDeleteClear,
+  canApplyConversationLoad,
   createStopIntentLatch,
   formatInvocationStreamKey,
   parseStreamOperationKey,
@@ -331,7 +333,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
   const handleSend = useCallback(async (content: string, attachments: AgentAttachment[]) => {
-    if (!activeAgentId || useAgentStore.getState().isRunning || (!content.trim() && !attachments.length)) return
+    if (
+      !activeAgentId
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+      || (!content.trim() && !attachments.length)
+    ) return
+    loadRequestSeqRef.current += 1
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     const userMessage: ChatMessage = {
@@ -430,16 +438,23 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleLoadConversation = useCallback(async (conversationId: string) => {
-    if (!activeAgentId || isRunning || useAgentStore.getState().isRunning) return
+    if (
+      !activeAgentId
+      || isRunning
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+    ) return
     const requestSeq = ++loadRequestSeqRef.current
     const targetAgentId = activeAgentId
     const conversation = await desktopApi.agents.conversations.get(conversationId)
     const state = useAgentStore.getState()
-    if (
-      loadRequestSeqRef.current !== requestSeq
-      || state.activeAgentId !== targetAgentId
-      || state.isRunning
-    ) {
+    if (!canApplyConversationLoad({
+      currentSeq: loadRequestSeqRef.current,
+      expectedSeq: requestSeq,
+      activeAgentId: state.activeAgentId,
+      targetAgentId,
+      isRunning: state.isRunning,
+    })) {
       return
     }
     loadConversation(targetAgentId, conversation)
@@ -448,7 +463,12 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [activeAgentId, clearCollaborationEvents, isRunning, loadConversation, setTaskStatus, t])
 
   const handleNewConversation = useCallback(() => {
-    if (!activeAgentId || isRunning) return
+    if (
+      !activeAgentId
+      || isRunning
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+    ) return
     loadRequestSeqRef.current += 1
     clearMessages(activeAgentId)
     clearCollaborationEvents()
@@ -479,10 +499,16 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       } catch (error) {
         console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
       }
-      if (
-        loadRequestSeqRef.current === deleteSeq
-        && useAgentStore.getState().activeAgentId === targetAgentId
-      ) {
+      const state = useAgentStore.getState()
+      if (canApplyConversationDeleteClear({
+        currentSeq: loadRequestSeqRef.current,
+        expectedSeq: deleteSeq,
+        activeAgentId: state.activeAgentId,
+        targetAgentId,
+        isRunning: state.isRunning,
+        activeConversationId: state.conversationIds[targetAgentId],
+        targetConversationId,
+      })) {
         clearMessages(targetAgentId)
         clearCollaborationEvents()
         setTaskStatus('')
@@ -498,12 +524,18 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     rootAgentId: string,
     mode: CollaborationMode,
   ) => {
-    if (!AGENT_COLLABORATION_ENABLED || useAgentStore.getState().isRunning || !task.trim()) return
+    if (
+      !AGENT_COLLABORATION_ENABLED
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+      || !task.trim()
+    ) return
     if (agentIds.length < 2) {
       setTaskStatus(t('agentUi.enableAtLeastTwo'), 'error')
       return
     }
 
+    loadRequestSeqRef.current += 1
     setIsRunning(true)
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)

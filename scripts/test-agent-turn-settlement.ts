@@ -12,9 +12,13 @@ import {
   type TaskStatusTone,
 } from '../src/lib/agent-turn-settlement'
 import { t } from '../src/lib/i18n/translate'
-import { useAgentStore } from '../src/stores/agent.store'
+import {
+  MAX_MESSAGES_PER_AGENT,
+  resolveMessagesForConversationSave,
+  useAgentStore,
+} from '../src/stores/agent.store'
 import type { ChatMessage } from '../src/types/agent'
-import type { ConversationMessage } from '../src/types/generated'
+import type { ConversationMessage, ConversationRecord } from '../src/types/generated'
 
 const labels = {
   stopped: t('codeEditor.stopDebug'),
@@ -191,6 +195,204 @@ async function testPreTokenFailureLeavesNoEmptyAssistantBubble(): Promise<void> 
   assert.equal(persistedSnapshots.length, 0, 'no extra persist write needed when no assistant text arrived')
   assert.equal(useAgentStore.getState().taskStatusTone, 'error')
   assert.equal(useAgentStore.getState().taskStatusRetryable, false)
+}
+
+async function testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderHistory(): Promise<void> {
+  for (const initialCount of [MAX_MESSAGES_PER_AGENT - 1, MAX_MESSAGES_PER_AGENT]) {
+    resetStore()
+    const store = useAgentStore.getState()
+    const agentId = 'writer'
+    const conversationId = `conv-cap-${initialCount}`
+    const runId = `run-cap-fail-${initialCount}`
+
+    const initialMessages: ChatMessage[] = Array.from({ length: initialCount }, (_, i) => ({
+      id: `hist-${initialCount}-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `history-${i}`,
+      timestamp: 10_000 + i,
+    }))
+    let diskMessages: ConversationMessage[] = initialMessages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      timestamp: m.timestamp,
+    }))
+    const buildDiskRecord = (): ConversationRecord => ({
+      summary: {
+        id: conversationId,
+        title: `Cap ${initialCount}`,
+        source: 'native',
+        createdAt: 10_000,
+        updatedAt: 20_000,
+        messageCount: diskMessages.length,
+        importedMessageCount: 0,
+        archived: false,
+        sourceSize: 0,
+        sourceModifiedAt: 0,
+      },
+      messages: diskMessages.map((m) => ({ ...m })),
+    })
+
+    store.loadConversation(agentId, buildDiskRecord())
+    assert.equal((useAgentStore.getState().messages[agentId] || []).length, initialCount)
+
+    const userMessage: ChatMessage = {
+      id: `user-cap-${initialCount}`,
+      role: 'user',
+      content: `question-at-${initialCount}`,
+      timestamp: 30_000,
+    }
+    // Mirror AgentSidebar.handleSend: snapshot history before addMessage trims memory
+    const history = [...(useAgentStore.getState().messages[agentId] || []), userMessage]
+    store.addMessage(agentId, userMessage)
+    store.setIsRunning(true)
+    store.setActiveRunId(runId)
+
+    const persistConversation = async (cid: string, msgs: ChatMessage[]) => {
+      const merged = await resolveMessagesForConversationSave(
+        cid,
+        persistedMessages(msgs),
+        {
+          isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
+          getConversation: async () => buildDiskRecord(),
+        },
+      )
+      diskMessages = merged
+      return merged
+    }
+
+    const initialPersist = persistConversation(conversationId, history)
+    let failedPersistCalls = 0
+
+    const outcome = await settleSingleAgentTurn({
+      agentId,
+      conversationId,
+      runId,
+      history,
+      initialPersist,
+      executeChat: async () => {
+        useAgentStore.getState().appendAssistantStream(
+          agentId,
+          parseStreamOperationKey(`stream:${agentId}:tok-cap-${initialCount}:0`, runId),
+          runId,
+          `Partial reply at ${initialCount}`,
+        )
+        throw new Error(JSON.stringify({
+          code: 'provider-timeout',
+          messageKey: 'errors.provider-timeout',
+          message: 'timed out',
+          retryable: true,
+        }))
+      },
+      isStopLatched: () => false,
+      flushPendingStreamDeltas: () => {},
+      completeAssistantStream: store.completeAssistantStream,
+      settleStreamingMessages: store.settleStreamingMessages,
+      getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+      persistConversation: async (cid, msgs) => {
+        failedPersistCalls++
+        return persistConversation(cid, msgs)
+      },
+      setTaskStatus: store.setTaskStatus,
+      labels,
+    })
+
+    assert.equal(outcome.kind, 'failed')
+    assert.equal(
+      failedPersistCalls,
+      1,
+      `mid-stream failure at ${initialCount} messages must persist non-empty partial reply even when memory is capped at ${MAX_MESSAGES_PER_AGENT}`,
+    )
+
+    const memoryMessages = useAgentStore.getState().messages[agentId] || []
+    assert.equal(memoryMessages.length, MAX_MESSAGES_PER_AGENT, 'in-memory cap must remain unchanged')
+    assert.equal(memoryMessages[memoryMessages.length - 1]?.content, `Partial reply at ${initialCount}`)
+    assert.equal(memoryMessages[memoryMessages.length - 1]?.streamingRunId, undefined)
+
+    assert.equal(
+      diskMessages.length,
+      initialCount + 2,
+      `on-disk conversation at ${initialCount} must preserve all older messages plus new user turn and partial reply`,
+    )
+    assert.equal(diskMessages[0]?.content, 'history-0', 'earliest trimmed history message must remain preserved on disk')
+    assert.equal(diskMessages[diskMessages.length - 2]?.content, `question-at-${initialCount}`)
+    assert.equal(diskMessages[diskMessages.length - 1]?.role, 'assistant')
+    assert.equal(diskMessages[diskMessages.length - 1]?.content, `Partial reply at ${initialCount}`)
+  }
+
+  // Pre-token / whitespace-only failure at 200-message cap must NOT execute a redundant persist call
+  for (const delta of [null, '   '] as const) {
+    resetStore()
+    const store = useAgentStore.getState()
+    const agentId = 'writer'
+    const conversationId = `conv-cap-empty-${delta === null ? 'none' : 'ws'}`
+    const runId = `run-cap-empty-${delta === null ? 'none' : 'ws'}`
+    store.loadConversation(agentId, {
+      summary: {
+        id: conversationId,
+        title: 'Cap 200 Empty',
+        source: 'native',
+        createdAt: 10_000,
+        updatedAt: 20_000,
+        messageCount: MAX_MESSAGES_PER_AGENT,
+        importedMessageCount: 0,
+        archived: false,
+        sourceSize: 0,
+        sourceModifiedAt: 0,
+      },
+      messages: Array.from({ length: MAX_MESSAGES_PER_AGENT }, (_, i) => ({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `history-${i}`,
+        timestamp: 10_000 + i,
+      })),
+    })
+    const userMessage: ChatMessage = {
+      id: `user-empty-${runId}`,
+      role: 'user',
+      content: 'question without reply',
+      timestamp: 30_000,
+    }
+    const history = [...(useAgentStore.getState().messages[agentId] || []), userMessage]
+    store.addMessage(agentId, userMessage)
+    store.setIsRunning(true)
+    store.setActiveRunId(runId)
+
+    let failedPersistCalls = 0
+    const outcome = await settleSingleAgentTurn({
+      agentId,
+      conversationId,
+      runId,
+      history,
+      initialPersist: Promise.resolve(),
+      executeChat: async () => {
+        if (delta !== null) {
+          useAgentStore.getState().appendAssistantStream(
+            agentId,
+            parseStreamOperationKey(`stream:${agentId}:tok-ws:0`, runId),
+            runId,
+            delta,
+          )
+        }
+        throw new Error('network down before first token')
+      },
+      isStopLatched: () => false,
+      flushPendingStreamDeltas: () => {},
+      completeAssistantStream: store.completeAssistantStream,
+      settleStreamingMessages: store.settleStreamingMessages,
+      getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+      persistConversation: async () => {
+        failedPersistCalls++
+      },
+      setTaskStatus: store.setTaskStatus,
+      labels,
+    })
+
+    assert.equal(outcome.kind, 'failed')
+    assert.equal(
+      failedPersistCalls,
+      0,
+      `pre-token failure at 200-message cap (delta=${JSON.stringify(delta)}) must not issue redundant persistConversation`,
+    )
+  }
 }
 
 async function testStopVsFailureRacePersistsPartialOutput(): Promise<void> {
@@ -505,6 +707,7 @@ function testColonAgentIdStreamKeyParsingAndConcurrentBubbles(): void {
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
+  await testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderHistory()
   await testStopVsFailureRacePersistsPartialOutput()
   await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
   await testTaskStatusToneRendering()

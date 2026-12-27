@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  canApplyConversationDeleteClear,
+  canApplyConversationLoad,
+} from '../src/lib/agent-turn-settlement'
 import { useAgentStore } from '../src/stores/agent.store'
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function resetStore(): void {
   const state = useAgentStore.getState()
@@ -167,7 +176,209 @@ function testCollaborationEventDedupWithout2sWindow(): void {
   assert.equal(useAgentStore.getState().collaborationEvents.length, 2)
 }
 
-testStaleStreamDeltaGating()
-testCompleteAssistantStreamSettlesAllRunBubbles()
-testCollaborationEventDedupWithout2sWindow()
-console.log('Agent store state-machine tests passed')
+async function testDeleteAndLoadRaceWithSendPreservesActiveStream(): Promise<void> {
+  // 1. In-flight handleLoadConversation resolves after handleSend starts a new run:
+  //    loadRequestSeq increments on send and isRunning becomes true, so stale load must NOT overwrite or clear.
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'assistant'
+  store.setActiveAgentId(agentId)
+  const initialConvId = store.ensureConversationId(agentId)
+
+  let loadRequestSeq = 0
+  let isDeletingConversation = false
+
+  let resolveLoad!: () => void
+  const loadBarrier = new Promise<void>((resolve) => {
+    resolveLoad = resolve
+  })
+
+  const simulatedLoad = (async () => {
+    const requestSeq = ++loadRequestSeq
+    const targetAgentId = agentId
+    await loadBarrier
+    const state = useAgentStore.getState()
+    if (!canApplyConversationLoad({
+      currentSeq: loadRequestSeq,
+      expectedSeq: requestSeq,
+      activeAgentId: state.activeAgentId,
+      targetAgentId,
+      isRunning: state.isRunning,
+    })) {
+      return false
+    }
+    store.loadConversation(targetAgentId, {
+      summary: {
+        id: 'conv-stale-loaded',
+        title: 'Stale Loaded',
+        source: 'native',
+        createdAt: 1,
+        updatedAt: 2,
+        messageCount: 1,
+        importedMessageCount: 0,
+        archived: false,
+        sourceSize: 0,
+        sourceModifiedAt: 0,
+      },
+      messages: [{ role: 'user', content: 'stale history', timestamp: 1 }],
+    })
+    return true
+  })()
+
+  // User closes history drawer and sends a new message while load is still suspended at await
+  loadRequestSeq += 1
+  const activeRunId = 'run-after-load-race'
+  store.addMessage(agentId, { id: 'u-live', role: 'user', content: 'live question', timestamp: 100 })
+  store.setIsRunning(true)
+  store.setActiveRunId(activeRunId)
+  store.appendAssistantStream(agentId, 'inv:assistant:live', activeRunId, 'streaming part 1')
+
+  resolveLoad()
+  const loadApplied = await simulatedLoad
+  assert.equal(loadApplied, false, 'stale in-flight load must be ignored once handleSend starts')
+
+  // Subsequent stream deltas on activeRunId must keep flowing uninterrupted
+  store.appendAssistantStream(agentId, 'inv:assistant:live', activeRunId, ' + part 2')
+  const stateAfterLoadRace = useAgentStore.getState()
+  assert.equal(stateAfterLoadRace.isRunning, true)
+  assert.equal(stateAfterLoadRace.activeRunId, activeRunId)
+  assert.equal(stateAfterLoadRace.conversationIds[agentId], initialConvId)
+  assert.deepEqual(
+    (stateAfterLoadRace.messages[agentId] || []).map((m) => [m.role, m.content, m.streamingOwnerRunId]),
+    [
+      ['user', 'live question', undefined],
+      ['assistant', 'streaming part 1 + part 2', activeRunId],
+    ],
+  )
+
+  // 2. In-flight handleDeleteConversation blocks concurrent handleSend via delete lock,
+  //    AND even if a new run or conversationId change occurs before await resolves,
+  //    canApplyConversationDeleteClear prevents clearMessages / closing the active stream.
+  resetStore()
+  store.setActiveAgentId(agentId)
+  store.setIsRunning(false)
+  const targetConversationId = store.ensureConversationId(agentId)
+  store.addMessage(agentId, { id: 'u-old', role: 'user', content: 'to be deleted', timestamp: 200 })
+
+  let resolveDelete!: () => void
+  const deleteBarrier = new Promise<void>((resolve) => {
+    resolveDelete = resolve
+  })
+
+  const simulatedDelete = (async () => {
+    isDeletingConversation = true
+    try {
+      const targetAgentId = agentId
+      const deleteSeq = ++loadRequestSeq
+      await deleteBarrier
+      const state = useAgentStore.getState()
+      if (canApplyConversationDeleteClear({
+        currentSeq: loadRequestSeq,
+        expectedSeq: deleteSeq,
+        activeAgentId: state.activeAgentId,
+        targetAgentId,
+        isRunning: state.isRunning,
+        activeConversationId: state.conversationIds[targetAgentId],
+        targetConversationId,
+      })) {
+        store.clearMessages(targetAgentId)
+        store.clearCollaborationEvents()
+        return true
+      }
+      return false
+    } finally {
+      isDeletingConversation = false
+    }
+  })()
+
+  // While delete is in flight, handleSend is blocked by isDeletingConversationRef
+  assert.equal(isDeletingConversation, true)
+  const sendBlockedWhileDeleting = isDeletingConversation
+  assert.equal(sendBlockedWhileDeleting, true, 'handleSend must block while delete is in progress')
+
+  // Defense-in-depth: even if a run starts while delete is suspended at await (same seq or new seq),
+  // canApplyConversationDeleteClear rejects clearing when isRunning is true or conversationId changed.
+  const activeDeleteRaceRunId = 'run-during-delete-await'
+  store.setIsRunning(true)
+  store.setActiveRunId(activeDeleteRaceRunId)
+  store.addMessage(agentId, { id: 'u-active', role: 'user', content: 'new active message', timestamp: 300 })
+  store.appendAssistantStream(agentId, 'inv:assistant:del-race', activeDeleteRaceRunId, 'live chunk 1')
+
+  resolveDelete()
+  const deleteCleared = await simulatedDelete
+  assert.equal(deleteCleared, false, 'delete completion must never clear messages while isRunning is true')
+  assert.equal(isDeletingConversation, false, 'delete lock must be released in finally')
+
+  // Active stream must remain open and accept subsequent deltas
+  store.appendAssistantStream(agentId, 'inv:assistant:del-race', activeDeleteRaceRunId, ' + chunk 2')
+  const stateAfterDeleteRace = useAgentStore.getState()
+  assert.equal(stateAfterDeleteRace.isRunning, true)
+  assert.equal(stateAfterDeleteRace.activeRunId, activeDeleteRaceRunId)
+  assert.deepEqual(
+    (stateAfterDeleteRace.messages[agentId] || []).slice(-2).map((m) => [m.role, m.content, m.streamingOwnerRunId]),
+    [
+      ['user', 'new active message', undefined],
+      ['assistant', 'live chunk 1 + chunk 2', activeDeleteRaceRunId],
+    ],
+  )
+
+  // Verify conversationId mismatch alone also blocks delete clear
+  assert.equal(
+    canApplyConversationDeleteClear({
+      currentSeq: 5,
+      expectedSeq: 5,
+      activeAgentId: agentId,
+      targetAgentId: agentId,
+      isRunning: false,
+      activeConversationId: 'conv-newer',
+      targetConversationId: 'conv-deleted',
+    }),
+    false,
+    'delete clear must be skipped when active conversationId no longer matches deleted conversationId',
+  )
+  assert.equal(
+    canApplyConversationDeleteClear({
+      currentSeq: 5,
+      expectedSeq: 5,
+      activeAgentId: agentId,
+      targetAgentId: agentId,
+      isRunning: false,
+      activeConversationId: 'conv-deleted',
+      targetConversationId: 'conv-deleted',
+    }),
+    true,
+    'delete clear succeeds when seq, agent, idle state, and conversationId all match',
+  )
+
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+
+  // Structural guard: verify AgentSidebar wires the delete lock, sequence bump, and delete/load guards
+  const sidebarSource = fs.readFileSync(
+    path.join(repoRoot, 'src/components/agent/AgentSidebar.tsx'),
+    'utf8',
+  )
+  const handleSendMatch = /const handleSend = useCallback\([\s\S]*?const runId = crypto\.randomUUID\(\)/.exec(sidebarSource)
+  assert.ok(handleSendMatch, 'handleSend block must exist in AgentSidebar.tsx')
+  assert.match(handleSendMatch[0], /isDeletingConversationRef\.current/, 'handleSend must check isDeletingConversationRef.current')
+  assert.match(handleSendMatch[0], /loadRequestSeqRef\.current \+= 1/, 'handleSend must increment loadRequestSeqRef.current')
+
+  const handleDeleteMatch = /const handleDeleteConversation = useCallback\([\s\S]*?finally \{[\s\S]*?isDeletingConversationRef\.current = false/.exec(sidebarSource)
+  assert.ok(handleDeleteMatch, 'handleDeleteConversation block must exist in AgentSidebar.tsx')
+  assert.match(handleDeleteMatch[0], /canApplyConversationDeleteClear\(/, 'handleDeleteConversation must gate clearMessages with canApplyConversationDeleteClear')
+  assert.match(handleDeleteMatch[0], /isRunning:\s*state\.isRunning/, 'handleDeleteConversation must pass state.isRunning to delete guard')
+  assert.match(handleDeleteMatch[0], /activeConversationId:\s*state\.conversationIds\[targetAgentId\]/, 'handleDeleteConversation must check targetAgentId conversation ownership')
+}
+
+async function main(): Promise<void> {
+  testStaleStreamDeltaGating()
+  testCompleteAssistantStreamSettlesAllRunBubbles()
+  testCollaborationEventDedupWithout2sWindow()
+  await testDeleteAndLoadRaceWithSendPreservesActiveStream()
+  console.log('Agent store state-machine tests passed')
+}
+
+void main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

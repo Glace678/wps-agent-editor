@@ -127,6 +127,84 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
   })
 }
 
+function lastPersistableMessage(messages: readonly ChatMessage[]): ChatMessage | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (!message || message.streamingRunId) continue
+    const previews = message.attachments ?? message.attachmentPreviews
+    if (!message.content.trim() && !previews?.length) continue
+    return message
+  }
+  return undefined
+}
+
+export function hasSettledPartialReply(
+  beforeSettle: readonly ChatMessage[],
+  settled: readonly ChatMessage[],
+  history: readonly ChatMessage[],
+  runId: string,
+): boolean {
+  const persistedSettled = persistedMessages([...settled])
+  if (persistedSettled.length === 0) return false
+
+  const settledNonEmptyStream = beforeSettle.some(
+    (message) =>
+      message.streamingRunId !== undefined
+      && (message.streamingOwnerRunId === runId || message.streamingRunId === runId)
+      && message.content.trim().length > 0,
+  )
+  if (settledNonEmptyStream) return true
+
+  const persistedHistory = persistedMessages([...history])
+  if (persistedSettled.length > persistedHistory.length) return true
+
+  const lastSettled = lastPersistableMessage(settled)
+  const lastHistory = lastPersistableMessage(history)
+  if (!lastSettled) return false
+  if (!lastHistory) return true
+  if (lastSettled.id && lastHistory.id) {
+    return lastSettled.id !== lastHistory.id
+  }
+  return lastSettled.role !== lastHistory.role || lastSettled.content !== lastHistory.content
+}
+
+export interface ConversationLoadGuardParams {
+  currentSeq: number
+  expectedSeq: number
+  activeAgentId: string | null
+  targetAgentId: string
+  isRunning: boolean
+}
+
+export function canApplyConversationLoad(params: ConversationLoadGuardParams): boolean {
+  return (
+    params.currentSeq === params.expectedSeq
+    && params.activeAgentId === params.targetAgentId
+    && !params.isRunning
+  )
+}
+
+export interface ConversationDeleteClearGuardParams {
+  currentSeq: number
+  expectedSeq: number
+  activeAgentId: string | null
+  targetAgentId: string
+  isRunning: boolean
+  activeConversationId: string | undefined
+  targetConversationId: string
+}
+
+export function canApplyConversationDeleteClear(
+  params: ConversationDeleteClearGuardParams,
+): boolean {
+  return (
+    params.currentSeq === params.expectedSeq
+    && params.activeAgentId === params.targetAgentId
+    && !params.isRunning
+    && params.activeConversationId === params.targetConversationId
+  )
+}
+
 export interface SingleAgentTurnSettlementParams {
   agentId: string
   conversationId: string
@@ -222,10 +300,11 @@ export async function settleSingleAgentTurn(
   }
 
   if (outcome.kind === 'failed') {
+    const beforeSettle = params.getAgentMessages(params.agentId)
     params.settleStreamingMessages(params.runId, 'error')
     await params.initialPersist
     const settled = params.getAgentMessages(params.agentId)
-    if (persistedMessages(settled).length > persistedMessages(params.history).length) {
+    if (hasSettledPartialReply(beforeSettle, settled, params.history, params.runId)) {
       try {
         await params.persistConversation(params.conversationId, settled)
       } catch (persistError) {

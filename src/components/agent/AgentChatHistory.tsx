@@ -219,6 +219,7 @@ export function AgentChatHistory({
                   )}
                   onClick={() => void handleClear()}
                   disabled={isMutatingDisabled}
+                  aria-busy={isDeleting}
                   aria-label={t('agentUi.clearHistory')}
                   data-testid="agent-history-clear"
                 >
