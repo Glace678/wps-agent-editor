@@ -20,6 +20,7 @@ import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
   remapPdfLineSpans,
+  type PdfBodyDraftGuardEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
 import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
@@ -2290,6 +2291,7 @@ async function verifyPdfBridgeReplaceParityAndDraftSafety(): Promise<void> {
     layers: PdfTextLayer[]
     annotations?: PdfTextAnnotationRecord[]
     bodyDraftIds?: string[]
+    bodyDraftEntries?: Array<[string, PdfBodyDraftGuardEntry]>
     failBodyOnCall?: number
   }) => {
     const upsertCalls: PdfTextAnnotationRecord[] = []
@@ -2298,7 +2300,10 @@ async function verifyPdfBridgeReplaceParityAndDraftSafety(): Promise<void> {
     let undoCalls = 0
     let annotations = [...(config.annotations ?? [])]
     const bodyDraftsRef = {
-      current: new Map<string, unknown>((config.bodyDraftIds ?? []).map((id) => [id, { id }])),
+      current: new Map<string, PdfBodyDraftGuardEntry>([
+        ...(config.bodyDraftIds ?? []).map((id): [string, PdfBodyDraftGuardEntry] => [id, {}]),
+        ...(config.bodyDraftEntries ?? []),
+      ]),
     }
     const makeRes = (): PdfMutationResult => ({
       annotations: [...annotations],
@@ -2398,6 +2403,42 @@ async function verifyPdfBridgeReplaceParityAndDraftSafety(): Promise<void> {
   assert.equal(allDraftRes.replaced, 1)
   assert.equal(draftAllHarness.upsertCalls.length, 0)
   assert.equal(draftAllHarness.bodyCalls.length, 1)
+
+  // 3b. Active body draft overlap guard skips underlying paragraphs covered by bodyDraftsRef
+  const coveredParagraph = makeParagraph('Total due: $100', { y: 0.1 })
+  const untouchedParagraph = makeParagraph('Total due: $200', { y: 0.35 })
+  const activeDraftEntry: PdfBodyDraftGuardEntry = {
+    pageIndex: 0,
+    annotation: makeAnnot('active-body-draft-1', 0, 'User typing...', {
+      rect: { x: 0.1, y: 0.1, width: 0.5, height: 0.05 },
+    }),
+    redactionRect: { x: 0.1, y: 0.1, width: 0.5, height: 0.05 },
+    redactionRects: [{ x: 0.1, y: 0.1, width: 0.5, height: 0.05 }],
+  }
+  const allCoveredHarness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [coveredParagraph])],
+  })
+  const conflictRes = await allCoveredHarness.adapter.replaceText!('Total due', 'Amount due', false)
+  assert.equal(conflictRes.success, false)
+  assert.equal(conflictRes.changed, false)
+  assert.equal(conflictRes.error, 'ACTIVE_DRAFT_CONFLICT')
+  assert.equal(allCoveredHarness.bodyCalls.length, 0, 'must not create a FreeText annotation over an active user body draft')
+  assert.equal(allCoveredHarness.upsertCalls.length, 0)
+
+  // When another paragraph on the same page is NOT covered by a draft, only the uncovered paragraph is replaced
+  const partialCoveredHarness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [coveredParagraph, untouchedParagraph])],
+  })
+  const partialRes = await partialCoveredHarness.adapter.replaceText!('Total due', 'Amount due', true)
+  assert.equal(partialRes.success, true)
+  assert.equal(partialRes.replaced, 1)
+  assert.equal(partialCoveredHarness.bodyCalls.length, 1)
+  assert.equal(partialCoveredHarness.bodyCalls[0].record.text, 'Amount due: $200')
+  assert.equal(partialCoveredHarness.bodyCalls[0].record.rect.y, 0.35)
 
   // 4. Candidate-level disambiguation through documentBridge.execute
   const disambigHarness = createPdfHarness({
@@ -3210,6 +3251,85 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(pdfDegradedRes.rolledBack, false)
     assert.equal(pdfDegradedRes.appliedCount, 1)
     assert.equal(documentBridge.getState().revision, 1)
+
+    // (e) Batch lifecycle calls beginBatch/endBatch around steps and rollback, and empty-stack undo reports rolledBack: false & changed: true.
+    const lifecycleEvents: string[] = []
+    let remainingUndoable = 0
+    const lifecycleFace: SystemFontFace = {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      displayName: 'Helvetica',
+      faceName: 'Regular',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal',
+      stretch: 100,
+      embedding: 'installable',
+      subsetAllowed: true,
+      outlineEmbeddingAllowed: true,
+    }
+    const emptyUndoClient = {
+      async extractText() { return '' },
+      async loadTextLayer() { return { pageIndex: 0, lines: [], paragraphs: [], images: [] } },
+      invalidateTextLayer() {},
+      async beginBatch() {
+        lifecycleEvents.push('beginBatch')
+        return { active: true }
+      },
+      async endBatch() {
+        lifecycleEvents.push('endBatch')
+        return { annotations: [], canUndo: false, canRedo: false, dirty: true }
+      },
+      async undo() {
+        lifecycleEvents.push('undo')
+        if (remainingUndoable <= 0) {
+          const err = new Error('There are no edits to undo') as Error & { code: string }
+          err.code = 'nothing-to-undo'
+          throw err
+        }
+        remainingUndoable -= 1
+        return { annotations: [], canUndo: remainingUndoable > 0, canRedo: true, dirty: true }
+      },
+    } as unknown as MuPdfWorkerClient
+    const lifecycleAdapter = createPdfBridgeAdapter(() => ({
+      filePath: 'empty-undo.pdf',
+      pages: [{ index: 0, width: 612, height: 792 }],
+      canAnnotate: true,
+      clientRef: { current: emptyUndoClient },
+      pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef: { current: 1 },
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [lifecycleFace],
+      selectFontFace: () => lifecycleFace,
+      upsertText: async () => {
+        lifecycleEvents.push('upsertText')
+        return { annotations: [], canUndo: false, canRedo: false, dirty: true }
+      },
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }))
+    documentBridge.setPdfAdapter(lifecycleAdapter, 'empty-undo.pdf')
+    const emptyUndoRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'NOTE_A', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'MISSING_TEXT', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    assert.equal(emptyUndoRes.success, false)
+    assert.equal(emptyUndoRes.rolledBack, false)
+    assert.equal(emptyUndoRes.changed, true)
+    assert.equal(emptyUndoRes.appliedCount, 1)
+    assert.deepEqual(lifecycleEvents, ['beginBatch', 'upsertText', 'undo', 'endBatch'])
+    assert.equal(await lifecycleAdapter.undoSteps!(1), false, 'undoSteps must return false when worker rejects with nothing-to-undo')
 
     documentBridge.clear()
   }

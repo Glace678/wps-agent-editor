@@ -27,6 +27,13 @@ import { DEFAULT_OFFICE_FONT_FAMILY, type SystemFontFace } from '../utils/system
 
 type PdfAdapterAnnotation = PdfTextAnnotationRecord | Omit<PdfImageAnnotationRecord, 'previewPng'>
 
+export interface PdfBodyDraftGuardEntry {
+  pageIndex?: number
+  annotation?: { pageIndex: number; rect?: PdfNormalizedRect }
+  redactionRect?: PdfNormalizedRect
+  redactionRects?: readonly PdfNormalizedRect[]
+}
+
 export interface UsePdfBridgeAdapterOptions {
   filePath: string
   pages: PdfPageInfo[]
@@ -35,7 +42,7 @@ export interface UsePdfBridgeAdapterOptions {
   pagesRef: MutableRefObject<PdfPageInfo[]>
   currentPageRef: MutableRefObject<number>
   annotationsRef: MutableRefObject<PdfAdapterAnnotation[]>
-  bodyDraftsRef?: { readonly current: ReadonlyMap<string, unknown> }
+  bodyDraftsRef?: { readonly current: ReadonlyMap<string, PdfBodyDraftGuardEntry> }
   editEpochRef: MutableRefObject<number>
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
@@ -291,6 +298,42 @@ function rectsOverlap(a: PdfNormalizedRect, b: PdfNormalizedRect): boolean {
   )
 }
 
+function collectActiveDraftRectsForPage(
+  bodyDrafts: ReadonlyMap<string, PdfBodyDraftGuardEntry> | undefined,
+  pageIndex: number,
+): PdfNormalizedRect[] {
+  if (!bodyDrafts || bodyDrafts.size === 0) return []
+  const rects: PdfNormalizedRect[] = []
+  for (const draft of bodyDrafts.values()) {
+    if (!draft || typeof draft !== 'object') continue
+    const draftPageIndex = typeof draft.pageIndex === 'number'
+      ? draft.pageIndex
+      : draft.annotation?.pageIndex
+    if (draftPageIndex !== pageIndex) continue
+    if (Array.isArray(draft.redactionRects) && draft.redactionRects.length > 0) {
+      for (const rect of draft.redactionRects) {
+        if (rect) rects.push(rect)
+      }
+    } else if (draft.redactionRect) {
+      rects.push(draft.redactionRect)
+    } else if (draft.annotation?.rect) {
+      rects.push(draft.annotation.rect)
+    }
+  }
+  return rects
+}
+
+function paragraphOverlapsDrafts(
+  paragraph: PdfTextParagraph,
+  draftRects: readonly PdfNormalizedRect[],
+): boolean {
+  if (draftRects.length === 0) return false
+  const paraRects: readonly PdfNormalizedRect[] = paragraph.lines.length > 0
+    ? paragraph.lines
+    : [paragraph]
+  return paraRects.some((pRect) => draftRects.some((dRect) => rectsOverlap(pRect, dRect)))
+}
+
 export function computeNonOverlappingInsertRect(
   existingRects: readonly PdfNormalizedRect[],
   options: { position: 'cursor' | 'start' | 'end'; width: number; height: number },
@@ -494,6 +537,29 @@ export function createPdfBridgeAdapter(
       return Boolean(ctx.clientRef.current && ctx.canAnnotate)
     },
 
+    async beginBatch(): Promise<void> {
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client || typeof client.beginBatch !== 'function') return
+      await enqueueAgentMutation(ctx, client, async () => {
+        await client.beginBatch()
+        return { success: true, changed: false }
+      })
+    },
+
+    async endBatch(): Promise<void> {
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client || typeof client.endBatch !== 'function') return
+      await enqueueAgentMutation(ctx, client, async () => {
+        const result = await client.endBatch()
+        if (ctx.clientRef.current === client) {
+          ctx.applyMutationResult(result)
+        }
+        return { success: true, changed: false }
+      })
+    },
+
     async undoSteps(count: number, mutatedBodyPages: number[] = []): Promise<boolean> {
       if (!Number.isInteger(count) || count <= 0) return true
       const ctx = getOptions()
@@ -507,8 +573,11 @@ export function createPdfBridgeAdapter(
           if (ctx.clientRef.current !== client) break
           try {
             ctx.editEpochRef.current += 1
-            lastUndoResult = await client.undo()
+            const undoResult = await client.undo()
+            if (!undoResult) break
+            lastUndoResult = undoResult
             remaining -= 1
+            if (remaining > 0 && undoResult.canUndo === false) break
           } catch {
             break
           }
@@ -583,6 +652,7 @@ export function createPdfBridgeAdapter(
         }
 
         const pageCount = ctx.pagesRef.current.length
+        let skippedDraftMatches = 0
         for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
           const layer = await loadTextLayerForBridge(
             client,
@@ -592,10 +662,16 @@ export function createPdfBridgeAdapter(
           if (ctx.clientRef.current !== client) {
             return { success: false, changed: false, error: 'PDF changed during edit' }
           }
+          const pageDraftRects = collectActiveDraftRectsForPage(ctx.bodyDraftsRef?.current, pageIndex)
           for (const paragraph of layer.paragraphs) {
             blockIndex += 1
             if (blockFilter !== undefined && blockIndex !== blockFilter) continue
             const ranges = findPdfTextMatches(paragraph.text, search)
+            if (ranges.length === 0) continue
+            if (paragraphOverlapsDrafts(paragraph, pageDraftRects)) {
+              skippedDraftMatches += ranges.length
+              continue
+            }
             for (const range of ranges) {
               rawCandidates.push({
                 kind: 'body',
@@ -612,6 +688,15 @@ export function createPdfBridgeAdapter(
 
         const anchored = filterPdfCandidatesByAnchors(rawCandidates, options?.before, options?.after)
         if (anchored.length === 0) {
+          if (skippedDraftMatches > 0) {
+            return {
+              success: false,
+              changed: false,
+              replaced: 0,
+              error: 'ACTIVE_DRAFT_CONFLICT',
+              skippedDraftMatches,
+            }
+          }
           return { success: false, changed: false, replaced: 0, error: 'MATCH_NOT_FOUND' }
         }
 
@@ -893,8 +978,11 @@ export function createPdfBridgeAdapter(
               if (ctx.clientRef.current === client) {
                 ctx.editEpochRef.current += 1
               }
-              lastUndoResult = await client.undo()
+              const undoResult = await client.undo()
+              if (!undoResult) break
+              lastUndoResult = undoResult
               remaining -= 1
+              if (remaining > 0 && undoResult.canUndo === false) break
             } catch {
               break
             }

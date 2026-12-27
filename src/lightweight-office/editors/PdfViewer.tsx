@@ -1210,7 +1210,14 @@ export function PdfViewer({
           }
         }
       } catch (cause) {
-        if (clientRef.current === client) showOperationError(description, cause)
+        if (clientRef.current === client) {
+          if (cause instanceof MuPdfClientError && cause.code === 'nothing-to-undo') {
+            canUndoEditRef.current = false
+            setCanUndoEdit(false)
+          } else {
+            showOperationError(description, cause)
+          }
+        }
       } finally {
         if (clientRef.current === client) queuedEditsRef.current--
       }

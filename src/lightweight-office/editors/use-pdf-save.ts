@@ -67,6 +67,65 @@ export function enqueuePdfSaveStep<T>(
   return resultPromise
 }
 
+export interface SerializedPdfExportInputs {
+  format: PdfExportFormat
+  uniquePages: readonly number[]
+  targetPath: string
+  language: LanguageCode
+  client: Pick<MuPdfWorkerClient, 'isDegraded' | 'extractPages' | 'render'>
+  current: () => boolean
+  mutationQueueRef: MutableRefObject<Promise<void>>
+  writeOutput: (targetPath: string, data: ArrayBuffer) => Promise<void>
+}
+
+export function runSerializedPdfExport({
+  format,
+  uniquePages,
+  targetPath,
+  language,
+  client,
+  current,
+  mutationQueueRef,
+  writeOutput,
+}: SerializedPdfExportInputs): Promise<void> {
+  return enqueuePdfSaveStep(mutationQueueRef, async () => {
+    if (!current()) throw staleDocument()
+    if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+
+    let outputBytes: Uint8Array
+    if (format === 'pdf') {
+      const extracted = await client.extractPages([...uniquePages])
+      if (!current()) throw staleDocument()
+      outputBytes = new Uint8Array(extracted.data)
+    } else if (uniquePages.length === 1) {
+      const rendered = await client.render(uniquePages[0]!, EXPORT_PNG_TARGET_WIDTH, 0, {
+        priority: 'high',
+        includeWaeAnnotations: true,
+        format: 'png',
+      })
+      if (!current()) throw staleDocument()
+      if (!rendered.png) throw new Error('PNG render output missing')
+      outputBytes = new Uint8Array(rendered.png)
+    } else {
+      const { default: JSZip } = await import('jszip')
+      const zip = new JSZip()
+      for (const pageIndex of uniquePages) {
+        const rendered = await client.render(pageIndex, EXPORT_PNG_TARGET_WIDTH, 0, {
+          priority: 'high',
+          includeWaeAnnotations: true,
+          format: 'png',
+        })
+        if (!current()) throw staleDocument()
+        if (!rendered.png) throw new Error('PNG render output missing')
+        zip.file(`page-${pageIndex + 1}.png`, new Uint8Array(rendered.png))
+      }
+      outputBytes = await zip.generateAsync({ type: 'uint8array' })
+    }
+    if (!current()) throw staleDocument()
+    await writeOutput(targetPath, toArrayBuffer(outputBytes))
+  })
+}
+
 export function usePdfSave({
   filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
   editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, discardFreshAnnotations,
@@ -309,37 +368,16 @@ export function usePdfSave({
       const targetPath = chosen?.path ?? null
       if (!targetPath) throw new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled'))
 
-      let outputBytes: Uint8Array
-      if (format === 'pdf') {
-        const extracted = await client.extractPages(uniquePages)
-        if (!current()) throw staleDocument()
-        outputBytes = new Uint8Array(extracted.data)
-      } else if (uniquePages.length === 1) {
-        const rendered = await client.render(uniquePages[0]!, EXPORT_PNG_TARGET_WIDTH, 0, {
-          priority: 'high',
-          includeWaeAnnotations: true,
-          format: 'png',
-        })
-        if (!current()) throw staleDocument()
-        if (!rendered.png) throw new Error('PNG render output missing')
-        outputBytes = new Uint8Array(rendered.png)
-      } else {
-        const { default: JSZip } = await import('jszip')
-        const zip = new JSZip()
-        for (const pageIndex of uniquePages) {
-          const rendered = await client.render(pageIndex, EXPORT_PNG_TARGET_WIDTH, 0, {
-            priority: 'high',
-            includeWaeAnnotations: true,
-            format: 'png',
-          })
-          if (!current()) throw staleDocument()
-          if (!rendered.png) throw new Error('PNG render output missing')
-          zip.file(`page-${pageIndex + 1}.png`, new Uint8Array(rendered.png))
-        }
-        outputBytes = await zip.generateAsync({ type: 'uint8array' })
-      }
-      if (!current()) throw staleDocument()
-      await saveFileBuffer(targetPath, toArrayBuffer(outputBytes))
+      await runSerializedPdfExport({
+        format,
+        uniquePages,
+        targetPath,
+        language,
+        client,
+        current,
+        mutationQueueRef,
+        writeOutput: saveFileBuffer,
+      })
       if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
         releaseDocumentGrant(targetPath)
       }

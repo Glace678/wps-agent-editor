@@ -194,4 +194,6 @@ export interface PdfDocumentBridgeAdapter {
     count: number,
     mutatedBodyPages?: number[],
   ) => Promise<boolean> | boolean
+  beginBatch?: () => Promise<void> | void
+  endBatch?: () => Promise<void> | void
 }

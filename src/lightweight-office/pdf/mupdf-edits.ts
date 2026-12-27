@@ -70,6 +70,35 @@ function withStashedPageAnnotations(
   }
 }
 
+export function maybeCheckpointDocumentJournal(state: OpenDocumentState): boolean {
+  if ((state.journalCheckpointDeferDepth ?? 0) > 0) return false
+  const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
+  if (
+    !state.encrypted
+    && Number.isFinite(maxSteps)
+    && maxSteps > 0
+    && getJournalStepCount(state) >= maxSteps
+  ) {
+    return checkpointDocumentJournal(state, { markSaved: false })
+  }
+  return false
+}
+
+export function beginJournalBatch(state: OpenDocumentState): void {
+  state.journalCheckpointDeferDepth = (state.journalCheckpointDeferDepth ?? 0) + 1
+}
+
+export function endJournalBatch(state: OpenDocumentState): boolean {
+  const depth = state.journalCheckpointDeferDepth ?? 0
+  if (depth > 0) {
+    state.journalCheckpointDeferDepth = depth - 1
+  }
+  if ((state.journalCheckpointDeferDepth ?? 0) === 0) {
+    return maybeCheckpointDocumentJournal(state)
+  }
+  return false
+}
+
 export function withOperation(
   state: OpenDocumentState,
   name: string,
@@ -105,15 +134,7 @@ export function withOperation(
     invalidateAnnotationIndex(state)
     throw error
   }
-  const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
-  if (
-    !state.encrypted
-    && Number.isFinite(maxSteps)
-    && maxSteps > 0
-    && getJournalStepCount(state) >= maxSteps
-  ) {
-    checkpointDocumentJournal(state, { markSaved: false })
-  }
+  maybeCheckpointDocumentJournal(state)
 }
 
 export function createImageAnnotation(

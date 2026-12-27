@@ -20,7 +20,7 @@ import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-
 import { batchReplaceText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
-import { enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
+import { enqueuePdfSaveStep, runSerializedPdfExport } from '../src/lightweight-office/editors/use-pdf-save'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { renderLineSpansHtml, rgbCssToHex } from '../src/lightweight-office/pdf/pdf-inline-edit-dom'
 import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header'
@@ -543,6 +543,10 @@ async function productionWorkerRoundTrip(): Promise<void> {
     const undone = await deadline(client.undo(), 'undo edit after rejected open')
     assert.equal(undone.annotations.length, 0)
     assert.equal(undone.canRedo, true)
+    await assert.rejects(
+      deadline(client.undo(), 'undo when canUndo is false must fail with nothing-to-undo'),
+      matchesCode('nothing-to-undo'),
+    )
     const redone = await deadline(client.redo(), 'redo edit after rejected open')
     assert.equal(redone.annotations[0]?.id, annotation.id)
     const { data } = await deadline(client.save(), 'save current dirty PDF after rejected open')
@@ -553,6 +557,43 @@ async function productionWorkerRoundTrip(): Promise<void> {
     assert.equal(reopened.annotations[0]?.type === 'text' && reopened.annotations[0].text, annotation.text)
     assert.equal(reopened.dirty, false)
     assert.equal(reopened.encrypted, false)
+
+    // Verify beginBatch/endBatch defers checkpointing across DEFAULT_MAX_JOURNAL_STEPS (50) in the real worker.
+    for (let i = 1; i <= 48; i += 1) {
+      await deadline(client.upsertText({ ...annotation, text: `PreBatch ${i}` }), `pre-batch edit ${i}`)
+    }
+    const batchStarted = await deadline(client.beginBatch(), 'beginBatch')
+    assert.deepEqual(batchStarted, { active: true })
+    for (let i = 1; i <= 5; i += 1) {
+      await deadline(client.upsertText({ ...annotation, text: `InBatchRollback ${i}` }), `batch rollback edit ${i}`)
+    }
+    assert.equal(client.memoryStats.journalSteps, 53, 'worker must defer checkpointing past 50 steps during active batch')
+    for (let i = 0; i < 5; i += 1) {
+      await deadline(client.undo(), `rollback batch step ${i + 1}`)
+    }
+    const afterRollbackEnd = await deadline(client.endBatch(), 'endBatch after rollback')
+    assert.equal(afterRollbackEnd.annotations[0]?.type === 'text' && afterRollbackEnd.annotations[0].text, 'PreBatch 48')
+    assert.equal(afterRollbackEnd.dirty, true)
+    assert.equal(afterRollbackEnd.canUndo, false, 'endBatch checkpoints the >50-step journal after rollback finishes')
+    assert.equal(client.memoryStats.journalSteps, 0)
+
+    for (let i = 1; i <= 48; i += 1) {
+      await deadline(client.upsertText({ ...annotation, text: `PreCommit ${i}` }), `pre-commit edit ${i}`)
+    }
+    await deadline(client.beginBatch(), 'beginBatch commit')
+    for (let i = 1; i <= 5; i += 1) {
+      await deadline(client.upsertText({ ...annotation, text: `InBatchCommit ${i}` }), `batch commit edit ${i}`)
+    }
+    assert.equal(client.memoryStats.journalSteps, 53)
+    const afterCommitEnd = await deadline(client.endBatch(), 'endBatch after commit')
+    assert.equal(afterCommitEnd.canUndo, false, 'endBatch must run deferred checkpoint after successful batch above cap')
+    assert.equal(afterCommitEnd.dirty, true)
+    assert.equal(afterCommitEnd.annotations[0]?.type === 'text' && afterCommitEnd.annotations[0].text, 'InBatchCommit 5')
+    assert.equal(client.memoryStats.journalSteps, 0)
+    await assert.rejects(
+      deadline(client.undo(), 'undo after deferred checkpoint must reject with nothing-to-undo'),
+      matchesCode('nothing-to-undo'),
+    )
 
     await deadline(client.open(longLineBytes), 'open long-line PDF')
     const fullText = await deadline(client.extractText(), 'extract complete non-editable long line')
@@ -1671,6 +1712,136 @@ async function verifyPdfBatchReplaceAndSaveQueue(): Promise<void> {
   assert.deepEqual(saveOutcome, { saved: true })
   assert.equal(aiOutcome.success, true)
   assert.deepEqual(order, ['save:start', 'save:end', 'ai:insert'])
+
+  // 4. exportDocument post-dialog extractPages and multi-page PNG render serialize on mutationQueueRef
+  //    while selectSaveFile remains outside mutationQueueRef.
+  const exportOrder: string[] = []
+  let releaseInFlightAi!: () => void
+  const inFlightAiGate = new Promise<void>((resolve) => { releaseInFlightAi = resolve })
+  const exportQueueRef = { current: Promise.resolve() }
+  const pngHeader = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]).buffer
+  const pdfHeader = new TextEncoder().encode('%PDF-1.7\nexported').buffer
+
+  let exportClientDegraded = false
+  let exportCurrent = true
+  const mockExportClient = {
+    get isDegraded() { return exportClientDegraded },
+    async extractPages(pageIndices: number[]) {
+      exportOrder.push(`extract:${pageIndices.join(',')}`)
+      return { data: pdfHeader.slice(0) }
+    },
+    async render(pageIndex: number) {
+      exportOrder.push(`render:${pageIndex}`)
+      await Promise.resolve()
+      return { pageIndex, width: 100, height: 100, png: pngHeader.slice(0) }
+    },
+  }
+
+  // Enqueue an in-flight AI mutation on exportQueueRef, then trigger PDF export, then enqueue a second AI edit.
+  const firstAi = enqueuePdfSaveStep(exportQueueRef, async () => {
+    exportOrder.push('ai1:start')
+    await inFlightAiGate
+    exportOrder.push('ai1:end')
+  })
+  const pdfExportPromise = runSerializedPdfExport({
+    format: 'pdf',
+    uniquePages: [0, 1],
+    targetPath: '/tmp/out.pdf',
+    language: 'en',
+    client: mockExportClient,
+    current: () => exportCurrent,
+    mutationQueueRef: exportQueueRef,
+    writeOutput: async (_target, buf) => {
+      exportOrder.push(`write-pdf:${buf.byteLength > 0}`)
+    },
+  })
+  const pngExportPromise = runSerializedPdfExport({
+    format: 'png',
+    uniquePages: [0, 1],
+    targetPath: '/tmp/out.zip',
+    language: 'en',
+    client: mockExportClient,
+    current: () => exportCurrent,
+    mutationQueueRef: exportQueueRef,
+    writeOutput: async (_target, buf) => {
+      exportOrder.push(`write-png:${buf.byteLength > 0}`)
+    },
+  })
+  const secondAi = enqueuePdfSaveStep(exportQueueRef, async () => {
+    exportOrder.push('ai2:run')
+  })
+
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(exportOrder, ['ai1:start'], 'exports must wait behind in-flight mutationQueueRef edit')
+  releaseInFlightAi()
+  await Promise.all([firstAi, pdfExportPromise, pngExportPromise, secondAi])
+  assert.deepEqual(exportOrder, [
+    'ai1:start',
+    'ai1:end',
+    'extract:0,1',
+    'write-pdf:true',
+    'render:0',
+    'render:1',
+    'write-png:true',
+    'ai2:run',
+  ], 'multi-page renders and extractPages must not interleave with queued AI edits')
+
+  // Degraded client and stale document checks inside queued export step prevent writing output.
+  let wroteDegraded = false
+  exportClientDegraded = true
+  await assert.rejects(
+    runSerializedPdfExport({
+      format: 'pdf',
+      uniquePages: [0],
+      targetPath: '/tmp/degraded.pdf',
+      language: 'en',
+      client: mockExportClient,
+      current: () => true,
+      mutationQueueRef: exportQueueRef,
+      writeOutput: async () => { wroteDegraded = true },
+    }),
+    matchesCode('worker-degraded'),
+  )
+  assert.equal(wroteDegraded, false)
+
+  exportClientDegraded = false
+  exportCurrent = false
+  await assert.rejects(
+    runSerializedPdfExport({
+      format: 'pdf',
+      uniquePages: [0],
+      targetPath: '/tmp/stale.pdf',
+      language: 'en',
+      client: mockExportClient,
+      current: () => exportCurrent,
+      mutationQueueRef: exportQueueRef,
+      writeOutput: async () => { wroteDegraded = true },
+    }),
+    matchesCode('stale-document'),
+  )
+  assert.equal(wroteDegraded, false)
+
+  // Source guards: selectSaveFile stays outside enqueuePdfSaveStep, and PdfViewer silently handles nothing-to-undo.
+  const usePdfSaveSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/lightweight-office/editors/use-pdf-save.ts'),
+    'utf8',
+  )
+  const exportBlock = usePdfSaveSource.match(/const exportDocument = useCallback\([\s\S]*?\n  \}, \[/)
+  assert.ok(exportBlock, 'expected exportDocument in use-pdf-save.ts')
+  assert.ok(
+    exportBlock[0].indexOf('selectSaveFile') < exportBlock[0].indexOf('runSerializedPdfExport'),
+    'selectSaveFile must execute before entering the serialized export step on mutationQueueRef',
+  )
+  const pdfViewerSource = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/lightweight-office/editors/PdfViewer.tsx'),
+    'utf8',
+  )
+  assert.match(
+    pdfViewerSource,
+    /cause instanceof MuPdfClientError && cause\.code === 'nothing-to-undo'/,
+    'PdfViewer.tsx must ignore nothing-to-undo without showing a spurious alert dialog',
+  )
 }
 
 async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {

@@ -895,6 +895,7 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   let pdfAppliedSteps = 0
   const pdfMutatedBodyPages = new Set<number>()
   let pdfRollbackDegraded = false
+  let pdfBatchActive = false
 
   if (bufferPlainTextNotifications) {
     suppressPlainTextNotifications = true
@@ -970,6 +971,10 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   let lastOffset: number | undefined
 
   try {
+    if (batchKind === 'pdf' && pdfAdapterSnapshot && typeof pdfAdapterSnapshot.beginBatch === 'function') {
+      await pdfAdapterSnapshot.beginBatch()
+      pdfBatchActive = true
+    }
     for (let i = 0; i < subCommands.length; i++) {
       const sub = subCommands[i]
       let stepExcelEntries: ExcelCellRollbackEntry[] | null = null
@@ -1074,6 +1079,13 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
       results,
     }
   } finally {
+    if (pdfBatchActive && pdfAdapterSnapshot && typeof pdfAdapterSnapshot.endBatch === 'function') {
+      try {
+        await pdfAdapterSnapshot.endBatch()
+      } catch {
+        // Best-effort deferred checkpoint release; must not mask batch result or rollback outcome.
+      }
+    }
     if (wordTracker) {
       endWordBatchTracking(wordTracker)
     }

@@ -341,7 +341,7 @@ export type PdfWorkerRequest =
       data: ArrayBuffer
     }
   | {
-      type: 'undo' | 'redo' | 'markSaved' | 'close'
+      type: 'undo' | 'redo' | 'markSaved' | 'beginBatch' | 'endBatch' | 'close'
       requestId: string
       documentId: string
     }
@@ -567,6 +567,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
       && value.lines.every(textLine) && Array.isArray(value.paragraphs) && value.paragraphs.every((paragraph: unknown) =>
         record(paragraph) && textLine(paragraph) && Array.isArray(paragraph.lines) && paragraph.lines.every(textLine))
     case 'warmup': return record(value) && value.ready === true
+    case 'beginBatch': return record(value) && value.active === true
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':

@@ -17,7 +17,7 @@ import {
   openResult,
 } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
-import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { beginJournalBatch, endJournalBatch, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 import type { PdfFontDescriptor, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
@@ -446,6 +446,80 @@ function testJournalCheckpointingAndDirtyAccuracy(): void {
   } finally {
     encState.fonts.clear()
     destroyObject(encState.document)
+  }
+
+  // 7. Deferred batch checkpointing crosses DEFAULT_MAX_JOURNAL_STEPS (50) for full rollback and checkpoints on endBatch.
+  const batchDoc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf()))
+  const batchState: OpenDocumentState = {
+    documentId: 'journal-batch-defer',
+    document: batchDoc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    journalCheckpointDeferDepth: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+  try {
+    openResult(batchState)
+    const annotId = crypto.randomUUID()
+    for (let i = 1; i <= DEFAULT_MAX_JOURNAL_STEPS - 2; i += 1) {
+      withOperation(batchState, `Pre-batch edit ${i}`, () => {
+        upsertTextAnnotation(batchState, makeTextAnnotation(annotId, `Pre-${i}`))
+      })
+    }
+    assert.equal(getJournalStepCount(batchState), DEFAULT_MAX_JOURNAL_STEPS - 2)
+
+    // Failed batch crossing 50 steps: defer checkpoint, roll back all 5 batch steps, endBatch does not checkpoint.
+    beginJournalBatch(batchState)
+    beginJournalBatch(batchState)
+    for (let i = 1; i <= 5; i += 1) {
+      withOperation(batchState, `Batch rollback edit ${i}`, () => {
+        upsertTextAnnotation(batchState, makeTextAnnotation(annotId, `BatchFail-${i}`))
+      })
+    }
+    assert.equal(
+      getJournalStepCount(batchState),
+      DEFAULT_MAX_JOURNAL_STEPS + 3,
+      'deferred batch must not checkpoint mid-batch when crossing DEFAULT_MAX_JOURNAL_STEPS',
+    )
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(batchState.document.canUndo(), true, `batch step ${5 - i} must remain undoable`)
+      batchState.document.undo()
+    }
+    assert.equal(endJournalBatch(batchState), false, 'nested endJournalBatch must stay deferred until depth reaches 0')
+    assert.equal(endJournalBatch(batchState), true, 'endJournalBatch must checkpoint once depth returns to 0 with steps >= cap')
+    assert.equal(getJournalStepCount(batchState), 0, 'journal steps must reset to 0 after post-rollback checkpoint')
+    const afterRollback = mutationResult(batchState)
+    assert.equal(afterRollback.annotations.length, 1)
+    assert.equal(afterRollback.annotations[0]?.type === 'text' && afterRollback.annotations[0].text, `Pre-${DEFAULT_MAX_JOURNAL_STEPS - 2}`)
+    assert.equal(afterRollback.dirty, true)
+    assert.equal(afterRollback.canRedo, false)
+
+    // Successful batch crossing 50 steps: defer checkpoint mid-batch, then checkpoint in endBatch.
+    for (let i = 1; i <= DEFAULT_MAX_JOURNAL_STEPS - 2; i += 1) {
+      withOperation(batchState, `Pre-commit edit ${i}`, () => {
+        upsertTextAnnotation(batchState, makeTextAnnotation(annotId, `PreCommit-${i}`))
+      })
+    }
+    assert.equal(getJournalStepCount(batchState), DEFAULT_MAX_JOURNAL_STEPS - 2)
+    beginJournalBatch(batchState)
+    for (let i = 1; i <= 5; i += 1) {
+      withOperation(batchState, `Batch commit edit ${i}`, () => {
+        upsertTextAnnotation(batchState, makeTextAnnotation(annotId, `BatchCommit-${i}`))
+      })
+    }
+    assert.equal(getJournalStepCount(batchState), DEFAULT_MAX_JOURNAL_STEPS + 3)
+    assert.equal(endJournalBatch(batchState), true, 'endJournalBatch must checkpoint once depth returns to 0 above cap')
+    assert.equal(getJournalStepCount(batchState), 0, 'journal steps must reset to 0 after deferred checkpoint')
+    const afterCommit = mutationResult(batchState)
+    assert.equal(afterCommit.dirty, true)
+    assert.equal(afterCommit.canUndo, false)
+    assert.equal(afterCommit.annotations[0]?.type === 'text' && afterCommit.annotations[0].text, 'BatchCommit-5')
+  } finally {
+    batchState.fonts.clear()
+    destroyObject(batchState.document)
   }
 }
 

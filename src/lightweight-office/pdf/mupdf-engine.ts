@@ -21,6 +21,8 @@ export interface OpenDocumentState {
   savedJournalPosition?: number | null
   maxJournalSteps?: number
   saveCheckpointJournalSteps?: number
+  /** Active batch nesting depth; while > 0 automatic journal checkpoints are deferred until endBatch. */
+  journalCheckpointDeferDepth?: number
   fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>

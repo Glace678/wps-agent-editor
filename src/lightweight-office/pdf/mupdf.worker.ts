@@ -4,7 +4,7 @@ import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, beginJournalBatch, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -118,6 +118,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         authenticated: !needsPassword,
         journalEnabled: false,
         savedJournalPosition: 0,
+        journalCheckpointDeferDepth: 0,
         fonts: new PdfFontLruCache<CachedMuPdfFont>(),
         fontDescriptors: new Map(),
         annotationsByPage: new Map(),
@@ -396,9 +397,26 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
-    if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
+    if (request.type === 'undo') {
+      if (!state.document.canUndo()) {
+        throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
+      }
+      state.document.undo()
+    }
     if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
     const result = mutationResult(state, { fullRebuild: true, includePages: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'beginBatch') {
+    beginJournalBatch(state)
+    return { result: { active: true } }
+  }
+  if (request.type === 'endBatch') {
+    const checkpointed = endJournalBatch(state)
+    const result = mutationResult(state, checkpointed ? { fullRebuild: true } : { dirtyPages: [] })
     return {
       result,
       transfer: mutationTransfer(result),

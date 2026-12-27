@@ -1184,6 +1184,14 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'markSaved' })
   }
 
+  beginBatch(): Promise<{ active: boolean }> {
+    return this.request({ type: 'beginBatch' })
+  }
+
+  endBatch(): Promise<PdfMutationResult> {
+    return this.request({ type: 'endBatch' }, [], true)
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
