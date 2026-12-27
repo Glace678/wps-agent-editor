@@ -114,6 +114,14 @@ for (const chunk of layoutChunks) {
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('var countJustifyCodePoints = (text) => {')
+      && source.includes('var splitRunLastCodePoint = (run) => {')
+      && source.includes('var stripTrailingLetterSpacing = (elem, baseLetterSpacing, doc$1) => {')
+      && source.includes('tailSpan.dataset.superdocJustifyTail = "true";')
+      && source.includes('if (spacingPerChar !== 0) el.style.letterSpacing = `${spacingPerChar}px`;')
+      && source.includes('const skipJustify = block.attrs?.alignment !== "distribute" && index === lines.length - 1 && !fragment.continuesOnNext && !paragraphEndsWithLineBreak;')
+      && source.includes('const shouldSkipJustify = block.attrs?.alignment !== "distribute" && isLastLine && !paragraphEndsWithLineBreak;')
+      && source.includes('const isJustifyExpanded = (alignment$1 === "justify" || alignment$1 === "distribute") && (justify.extraPerSpace !== 0 || justify.extraPerChar !== 0);')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
@@ -161,7 +169,10 @@ for (const chunk of converterChunks) {
       && source.includes('function resolveDocxFontFamilyStack(')
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
-      && source.includes('function injectTocFieldInstructionIntoContent('),
+      && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('const isDistribute = alignment === "distribute" || alignment === "thaiDistribute";')
+      && source.includes('case "thaiDistribute": return "distribute";')
+      && source.includes('const totalSlots = charGaps + spaceCount;'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }

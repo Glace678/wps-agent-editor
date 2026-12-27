@@ -142,6 +142,7 @@ export const STRUCTURAL_TESTS = [
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-save-conflict-reload.ts',
   'test-session-cache-rate.ts',
+  'test-superdoc-cjk-justify-distribute.mjs',
   'test-superdoc-cjk-line-breaking.mjs',
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-footnote-layout.mjs',

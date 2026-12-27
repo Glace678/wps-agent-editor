@@ -957,3 +957,104 @@ export async function createMultiSectionA4Docx(): Promise<Uint8Array> {
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createCjkJustifyDistributeDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  const pureChineseJustify =
+    '中文公文与报告正文通常采用两端对齐排版方式，要求除段落末行之外的每一行汉字都能够均匀拉伸并紧贴左右页边距，避免右侧出现明显的空白参差，同时确保用户在任意两个汉字之间点击时能够精确放置输入光标。'
+  const mixedCjkEnglishJustify =
+    '在现代办公文档编辑场景中，SuperDoc layout engine 需要同时兼顾中文字符边界与英文单词空格的弹性分配，避免把全部剩余像素倾倒进少数几个 ASCII 空格而造成刺眼的大空洞，确保中英文混排段落自然美观且光标命中精准。'
+  const multiLineDistribute =
+    '分散对齐用于公文标题或特殊表单段落，要求段落中的每一行包括最后一行在内的全部字符都均匀分布并撑满可用行宽。'
+  const latinOnlyJustify =
+    'Standard Latin justified paragraphs must continue to distribute remaining line width exclusively across word spaces without introducing unexpected inter-character letter spacing on non-final lines.'
+
+  const bodyXml = `
+    <w:p>
+      <w:pPr><w:jc w:val="both"/><w:spacing w:after="160"/></w:pPr>
+      <w:r><w:t>${pureChineseJustify}</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="both"/><w:spacing w:after="160"/></w:pPr>
+      <w:r><w:t>${mixedCjkEnglishJustify}</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="distribute"/><w:spacing w:after="160"/></w:pPr>
+      <w:r><w:t>姓名</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:jc w:val="distribute"/><w:spacing w:after="160"/></w:pPr>
+      <w:r><w:t>${multiLineDistribute}</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="9000" w:type="dxa"/>
+        <w:tblBorders>
+          <w:top w:val="single" w:sz="4" w:space="0" w:color="475569"/>
+          <w:left w:val="single" w:sz="4" w:space="0" w:color="475569"/>
+          <w:bottom w:val="single" w:sz="4" w:space="0" w:color="475569"/>
+          <w:right w:val="single" w:sz="4" w:space="0" w:color="475569"/>
+          <w:insideH w:val="single" w:sz="4" w:space="0" w:color="475569"/>
+          <w:insideV w:val="single" w:sz="4" w:space="0" w:color="475569"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid>
+        <w:gridCol w:w="3000"/>
+        <w:gridCol w:w="6000"/>
+      </w:tblGrid>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="3000" w:type="dxa"/></w:tcPr>
+          <w:p>
+            <w:pPr><w:jc w:val="distribute"/></w:pPr>
+            <w:r><w:t>部门</w:t></w:r>
+          </w:p>
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="6000" w:type="dxa"/></w:tcPr>
+          <w:p>
+            <w:r><w:t>文档引擎研发中心</w:t></w:r>
+          </w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+    <w:p>
+      <w:pPr><w:jc w:val="both"/><w:spacing w:before="160"/></w:pPr>
+      <w:r><w:t>${latinOnlyJustify}</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  `
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${bodyXml}</w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
