@@ -114,6 +114,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-rotated-appearance.ts',
   'test-pdf-rotated-image-import.ts',
   'test-pdf-rotated-stamp.ts',
+  'test-pdf-rotated-text-layer.ts',
   'test-pdf-save-undo.ts',
   'test-pdf-text-alignment-batching.ts',
   'test-pdf-text-paragraphs.ts',

@@ -103,11 +103,22 @@ function colorToHex(color: number[] | null | undefined): string | undefined {
   return `#${channel(color[0])}${channel(color[1])}${channel(color[2])}`
 }
 
+function cardinalLineAngle(direction: [number, number], wmode: number): PdfRotation | undefined {
+  const [dx, dy] = direction
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return undefined
+  if (Math.abs(dy) <= 0.1 && dx >= 0.9) return 0
+  if (Math.abs(dy) <= 0.1 && dx <= -0.9) return 180
+  if (Math.abs(dx) <= 0.1 && dy >= 0.9) return 90
+  if (Math.abs(dx) <= 0.1 && dy <= -0.9) return 270
+  if (wmode === 1 && Math.hypot(dx, dy) < 0.1) return 90
+  return undefined
+}
+
 interface ActiveTextLine {
   truncated?: boolean
   bbox: [number, number, number, number]
   wmode: number
-  horizontal: boolean
+  angle?: PdfRotation
   text: string
   spans: PdfTextSpan[]
   hasBodyStyle: boolean
@@ -148,19 +159,22 @@ export function textLayerForPage(
       if (!active) return
       const line = active
       active = null
-      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.wmode === 1 || !line.horizontal || line.truncated) return
+      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.angle === undefined || line.truncated) return
       const text = line.text.trim()
       const [x0, y0, x1, y1] = line.bbox
       if (!text || x1 - x0 <= 0 || y1 - y0 <= 0) return
       const rect = normalizeRect(page, line.bbox)
       if (rect.width <= 0 || rect.height <= 0) return
       const spans = trimLineSpans(line.spans)
+      const isVertical = line.wmode === 1 || line.angle === 90 || line.angle === 270
       lines.push({
         text: text.length > MAX_TEXT_LINE_CHARS ? text.slice(0, MAX_TEXT_LINE_CHARS) : text,
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        ...(isVertical ? { vertical: true } : {}),
+        ...(line.angle !== 0 ? { angle: line.angle } : {}),
         fontFamily: line.fontFamily,
         fontSize: typeof line.fontSize === 'number' && Number.isFinite(line.fontSize)
           ? Math.min(Math.max(line.fontSize, 0.1), 288)
@@ -194,7 +208,7 @@ export function textLayerForPage(
           active = {
             bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
             wmode,
-            horizontal: Math.abs(direction[1]) <= 0.1 && Math.abs(direction[0]) >= 0.9,
+            angle: cardinalLineAngle(direction, wmode),
             text: '',
             spans: [],
             hasBodyStyle: false,
@@ -227,7 +241,12 @@ export function textLayerForPage(
             if (active.fontFamily === undefined || (!active.hasBodyStyle && isBodyChar)) {
               active.fontFamily = rawFont
               active.fontSize = size
-              active.baseline = origin[1] - active.bbox[1]
+              const rawBaseline = active.angle === 90
+                ? active.bbox[2] - origin[0]
+                : active.angle === 270
+                  ? origin[0] - active.bbox[0]
+                  : origin[1] - active.bbox[1]
+              active.baseline = Number.isFinite(rawBaseline) ? rawBaseline : undefined
               active.fontBold = bold
               active.fontItalic = italic
               active.fontMono = mono
@@ -264,6 +283,7 @@ export function textLayerForPage(
         endTextBlock() {
           finalizeLine()
           const blockLines = lines.slice(blockStart)
+          if (blockLines.length === 0) return
           const blockAlign = inferBlockAlign(blockLines, bounds[2] - bounds[0])
           paragraphs.push(...textParagraphs(
             blockLines, bounds[2] - bounds[0], bounds[3] - bounds[1], blockAlign,

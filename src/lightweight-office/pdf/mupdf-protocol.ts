@@ -376,6 +376,10 @@ export interface PdfTextLine {
   y: number
   width: number
   height: number
+  /** Whether the line is vertical (vertical writing mode or 90/270-degree rotated). */
+  vertical?: boolean
+  /** Cardinal text flow angle in visual page space (0 = LTR, 90 = TTB, 180 = RTL, 270 = BTT). */
+  angle?: PdfRotation
   /** 正文行的字体信息（用于“点原文直接改”时的就地编辑匹配） */
   fontFamily?: string
   fontSize?: number
@@ -446,9 +450,15 @@ export function isPdfWorkerResponse(value: unknown): value is PdfWorkerResponse 
       && typeof value.error.code === 'string' && typeof value.error.message === 'string'))
 }
 
+function validTextLineAngle(value: unknown): boolean {
+  return value === undefined || value === 0 || value === 90 || value === 180 || value === 270
+}
+
 function textLine(value: unknown): boolean {
   return record(value) && typeof value.text === 'string'
     && [value.x, value.y, value.width, value.height].every(Number.isFinite)
+    && (value.vertical === undefined || typeof value.vertical === 'boolean')
+    && validTextLineAngle(value.angle)
 }
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i

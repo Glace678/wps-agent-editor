@@ -6,13 +6,15 @@ import type { PdfPageSearchMatch } from '../pdf/pdf-search'
 
 type InViewport = (rect: PdfNormalizedRect) => boolean
 
-export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHeight, textEntryVisible }: {
+export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalWidth, canonicalHeight, textEntryVisible }: {
   pageIndex: number
   lines: PdfTextLine[]
   editMode: boolean
+  canonicalWidth?: number
   canonicalHeight: number
   textEntryVisible: InViewport
 }) {
+  const verticalFontRefWidth = canonicalWidth ?? canonicalHeight
   return (
     <div
       className="absolute inset-0"
@@ -25,29 +27,37 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
       {lines
         .map((line, lineIndex) => ({ line, lineIndex }))
         .filter(({ line }) => textEntryVisible(line))
-        .map(({ line, lineIndex }) => (
-        <div
-          key={lineIndex}
-          data-pdf-text-line
-          className="absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25"
-          style={{
-            left: `${line.x * 100}%`,
-            top: `${line.y * 100}%`,
-            width: `${line.width * 100}%`,
-            height: `${line.height * 100}%`,
-            fontSize: `${line.height * canonicalHeight}px`,
-            lineHeight: 1,
-          }}
-        >
-          <span
-            data-pdf-text-line-content
-            className="inline-block [&::selection]:bg-blue-600/25"
-            style={{ transformOrigin: 'left center' }}
-          >
-            {line.text}
-          </span>
-        </div>
-      ))}
+        .map(({ line, lineIndex }) => {
+          const isVerticalBox = line.angle === 90 || line.angle === 270 || (line.vertical === true && line.angle === undefined)
+          const rotate180 = line.angle === 180 || line.angle === 270
+          return (
+            <div
+              key={lineIndex}
+              data-pdf-text-line
+              data-pdf-text-vertical={isVerticalBox ? 'true' : undefined}
+              data-pdf-text-angle={line.angle !== undefined ? String(line.angle) : undefined}
+              className="absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25"
+              style={{
+                left: `${line.x * 100}%`,
+                top: `${line.y * 100}%`,
+                width: `${line.width * 100}%`,
+                height: `${line.height * 100}%`,
+                fontSize: `${isVerticalBox ? line.width * verticalFontRefWidth : line.height * canonicalHeight}px`,
+                lineHeight: 1,
+                writingMode: isVerticalBox ? 'vertical-rl' : undefined,
+                transform: rotate180 ? 'rotate(180deg)' : undefined,
+              }}
+            >
+              <span
+                data-pdf-text-line-content
+                className="inline-block [&::selection]:bg-blue-600/25"
+                style={{ transformOrigin: isVerticalBox ? 'center top' : 'left center' }}
+              >
+                {line.text}
+              </span>
+            </div>
+          )
+        })}
     </div>
   )
 }

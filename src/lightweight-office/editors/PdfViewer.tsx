@@ -192,11 +192,14 @@ export function alignPdfTextLines(root: ParentNode): void {
   root.querySelectorAll<HTMLElement>('[data-pdf-text-line]').forEach((element) => {
     const content = element.querySelector<HTMLElement>('[data-pdf-text-line-content]')
     if (!content) return
-    const natural = content.offsetWidth
-    const targetWidth = element.clientWidth
-    if (natural <= 0 || targetWidth <= 0) return
-    const ratio = targetWidth / natural
-    const nextTransform = Math.abs(ratio - 1) < 0.005 ? '' : `scaleX(${ratio})`
+    const vertical = element.dataset?.pdfTextVertical === 'true'
+    const natural = vertical ? content.offsetHeight : content.offsetWidth
+    const target = vertical ? element.clientHeight : element.clientWidth
+    if (natural <= 0 || target <= 0) return
+    const ratio = target / natural
+    const nextTransform = Math.abs(ratio - 1) < 0.005
+      ? ''
+      : vertical ? `scaleY(${ratio})` : `scaleX(${ratio})`
     pending.push({ content, nextTransform })
   })
   for (const { content, nextTransform } of pending) {
@@ -2795,7 +2798,7 @@ export function PdfViewer({
                           {/* 透明可选文字层：浏览模式可鼠标划选 PDF 原文 */}
                           {textLayer && (
                             <PdfSelectableTextLayer pageIndex={pageIndex} lines={textLayer.lines}
-                              editMode={editMode} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
+                              editMode={editMode} canonicalWidth={canonicalWidth} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
                             />
                           )}
                           {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}
