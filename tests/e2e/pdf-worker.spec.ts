@@ -2838,6 +2838,7 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
     (window as unknown as { __WAE_OPENED_PATHS__: string[] }).__WAE_OPENED_PATHS__
   ))).toContain('/mock/editable-edited.pdf')
 
+  await expect(page.getByTestId('shell-document-tab-bar').getByRole('tab')).toHaveCount(1)
   await expect(page.getByTestId('shell-document-tab-bar')).toContainText('editable-edited.pdf')
   await expect(page.locator('.pdf-annot-text')).toHaveText('Mid-save follow-up edit')
 
@@ -2847,11 +2848,12 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
 
   // Closing the newly active tab succeeds immediately without an unsaved-changes prompt,
   // proving the dirty state was accurately cleared after persisting the mid-save edit.
+  // Because Save As replaces the original tab in place, closing it leaves no open tabs.
   const activeTabClose = page.getByTestId('shell-document-tab-bar')
     .locator('[role="tab"][aria-selected="true"] button')
     .first()
   await activeTabClose.click()
-  await expect(page.getByTestId('shell-document-tab-bar')).not.toContainText('editable-edited.pdf')
+  await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0)
   expect(pageErrors).toEqual([])
 })
 
