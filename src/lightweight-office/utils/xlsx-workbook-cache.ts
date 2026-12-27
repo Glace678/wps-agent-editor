@@ -6,6 +6,7 @@ import {
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { onPreparedFileCacheInvalidate } from './file-io'
 import type { FileBaselineStat } from './save-conflict'
+import type { XlsxWorkbookMetadata } from './xlsx-defined-names'
 
 const ESTIMATED_BYTES_PER_CELL = 256
 const ESTIMATED_SHEET_BASE_BYTES = 4096
@@ -36,6 +37,7 @@ interface CachedWorkbookEntry {
   fingerprint?: string
   hasUnsupportedCharts?: boolean
   unsupportedChartCount?: number
+  workbookMetadata?: XlsxWorkbookMetadata
   estimatedBytes: number
   lastAccessedAt: number
 }
@@ -43,6 +45,7 @@ interface CachedWorkbookEntry {
 export interface CachedWorkbookMetadata {
   hasUnsupportedCharts?: boolean
   unsupportedChartCount?: number
+  workbookMetadata?: XlsxWorkbookMetadata
 }
 
 export interface CachedWorkbookHit {
@@ -50,6 +53,7 @@ export interface CachedWorkbookHit {
   fingerprint?: string
   hasUnsupportedCharts?: boolean
   unsupportedChartCount?: number
+  workbookMetadata?: XlsxWorkbookMetadata
 }
 
 const workbookCache = new Map<string, CachedWorkbookEntry>()
@@ -171,6 +175,16 @@ function cloneSheetsSnapshot(sheets: readonly Sheet[]): Sheet[] {
   return JSON.parse(JSON.stringify(sheets)) as Sheet[]
 }
 
+function cloneWorkbookMetadata(
+  metadata: XlsxWorkbookMetadata | undefined,
+): XlsxWorkbookMetadata | undefined {
+  if (!metadata) return undefined
+  if (typeof structuredClone === 'function') {
+    return structuredClone(metadata) as XlsxWorkbookMetadata
+  }
+  return JSON.parse(JSON.stringify(metadata)) as XlsxWorkbookMetadata
+}
+
 function evictOldestIfNeeded(incomingBytes: number): void {
   const { maxWorkbooks, maxCacheBytes } = currentWorkbookCacheBudget()
   while (
@@ -218,6 +232,7 @@ export function getCachedWorkbookEntry(
     fingerprint: entry.fingerprint,
     hasUnsupportedCharts: entry.hasUnsupportedCharts,
     unsupportedChartCount: entry.unsupportedChartCount,
+    workbookMetadata: cloneWorkbookMetadata(entry.workbookMetadata),
   }
 }
 
@@ -262,6 +277,7 @@ export function setCachedWorkbookSheets(
     fingerprint,
     hasUnsupportedCharts: metadata?.hasUnsupportedCharts,
     unsupportedChartCount: metadata?.unsupportedChartCount,
+    workbookMetadata: cloneWorkbookMetadata(metadata?.workbookMetadata),
     estimatedBytes,
     lastAccessedAt: Date.now(),
   })

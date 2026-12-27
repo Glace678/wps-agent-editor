@@ -17,7 +17,14 @@ import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
-import { DEFAULT_SPREADSHEET_FONT_SIZE, csvBufferToSheets, sheetsToCsvBuffer, sheetsToXlsxBuffer, xlsxBufferToSheetsWithMetadata } from '../utils/xlsx-convert'
+import {
+  DEFAULT_SPREADSHEET_FONT_SIZE,
+  csvBufferToSheets,
+  sheetsToCsvBuffer,
+  sheetsToXlsxBuffer,
+  xlsxBufferToSheetsWithMetadata,
+  type XlsxWorkbookMetadata,
+} from '../utils/xlsx-convert'
 import {
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
@@ -128,6 +135,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const [unsupportedChartCount, setUnsupportedChartCount] = useState(0)
   const [chartWarningDismissed, setChartWarningDismissed] = useState(false)
   const hasUnsupportedChartsRef = useRef(false)
+  const workbookMetadataRef = useRef<XlsxWorkbookMetadata | undefined>(undefined)
   const hasUnsupportedCharts = unsupportedChartCount > 0
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
@@ -227,6 +235,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     setUnsupportedChartCount(0)
     setChartWarningDismissed(false)
     hasUnsupportedChartsRef.current = false
+    workbookMetadataRef.current = undefined
     workbookRef.current = null
     readyRef.current = false
     suppressDirtyRef.current = true
@@ -275,11 +284,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         let loaded: Sheet[]
         let provisionalFingerprint: string
         let chartCount = 0
+        let loadedWorkbookMetadata: XlsxWorkbookMetadata | undefined
         if (cachedHit) {
           prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
           chartCount = cachedHit.unsupportedChartCount ?? (cachedHit.hasUnsupportedCharts ? 1 : 0)
+          loadedWorkbookMetadata = cachedHit.workbookMetadata
         } else {
           let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
           prefetchedBuffer = null
@@ -294,6 +305,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
               const imported = await xlsxBufferToSheetsWithMetadata(buffer)
               loaded = imported.sheets
               chartCount = imported.unsupportedChartCount
+              loadedWorkbookMetadata = imported.workbookMetadata
             }
           } finally {
             buffer = null
@@ -306,10 +318,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint, {
               hasUnsupportedCharts: chartCount > 0,
               unsupportedChartCount: chartCount,
+              workbookMetadata: loadedWorkbookMetadata,
             })
           }
         }
         hasUnsupportedChartsRef.current = chartCount > 0
+        workbookMetadataRef.current = loadedWorkbookMetadata
         setUnsupportedChartCount(chartCount)
         sheetsRef.current = loaded
         lastContentSnapshotRef.current = loaded
@@ -333,6 +347,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       loadGenerationRef.current += 1
       sheetsRef.current = []
       lastContentSnapshotRef.current = null
+      workbookMetadataRef.current = undefined
       documentBridge.clear()
     }
   }, [cancelBaselineSettle, cancelPendingDirtyCheck, filePath, reloadToken])
@@ -384,7 +399,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         const writtenFingerprint = fingerprintExcelSheets(snapshot)
         let buffer: ArrayBuffer | null = getExtension(target) === 'csv'
           ? sheetsToCsvBuffer(snapshot)
-          : await sheetsToXlsxBuffer(snapshot)
+          : await sheetsToXlsxBuffer(
+              snapshot,
+              workbookMetadataRef.current
+                ? { workbookMetadata: workbookMetadataRef.current }
+                : undefined,
+            )
         if (!isCurrent()) {
           buffer = null
           throw new Error(t('errors.cancelled'))

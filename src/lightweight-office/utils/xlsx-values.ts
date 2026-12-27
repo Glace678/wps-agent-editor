@@ -43,6 +43,33 @@ export function formatExcelDateSerial(serial: number, numFmt: string): string {
   }
 }
 
+export interface CseArrayFormulaMeta {
+  /** OOXML array formula range reference, e.g. "G1" or "G1:G3". */
+  ref?: string
+  /** Normalized formula text (without leading '=') captured at import time. */
+  formula: string
+}
+
+export type FortuneCellWithCse = Cell & {
+  cseArrayFormula?: CseArrayFormulaMeta
+}
+
+export type ExcelErrorToken =
+  | '#N/A'
+  | '#REF!'
+  | '#NAME?'
+  | '#DIV/0!'
+  | '#NULL!'
+  | '#VALUE!'
+  | '#NUM!'
+  | '#SPILL!'
+  | '#CALC!'
+  | '#FIELD!'
+  | '#CONNECT!'
+  | '#BLOCKED!'
+  | '#UNKNOWN!'
+  | '#GETTING_DATA'
+
 function excelErrorValue(value: unknown): CellErrorValue | undefined {
   switch (value) {
     case '#N/A':
@@ -52,7 +79,16 @@ function excelErrorValue(value: unknown): CellErrorValue | undefined {
     case '#NULL!':
     case '#VALUE!':
     case '#NUM!':
-      return { error: value }
+    case '#SPILL!':
+    case '#CALC!':
+    case '#FIELD!':
+    case '#CONNECT!':
+    case '#BLOCKED!':
+    case '#UNKNOWN!':
+    case '#GETTING_DATA':
+      // ExcelJS 4.4.0 runtime serializes and parses all Excel 365 error tokens
+      // as OOXML t="e", though its .d.ts only enumerates the 7 legacy tokens.
+      return { error: value } as CellErrorValue
     default:
       return undefined
   }
@@ -83,6 +119,17 @@ export function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | 
   const formula = typeof cell.f === 'string' ? cell.f.replace(/^=/, '') : ''
   if (formula) {
     const result = exportCellValue(cell)
+    const cseMeta = (cell as FortuneCellWithCse).cseArrayFormula
+    if (cseMeta && cseMeta.formula === formula) {
+      const ref = typeof cseMeta.ref === 'string' && cseMeta.ref.trim()
+        ? cseMeta.ref.trim()
+        : excelCell.address
+      const arrayValue = result === undefined
+        ? { formula, shareType: 'array', ref }
+        : { formula, result, shareType: 'array', ref }
+      excelCell.value = arrayValue as ExcelJS.CellFormulaValue
+      return
+    }
     excelCell.value = result === undefined ? { formula } : { formula, result }
     return
   }

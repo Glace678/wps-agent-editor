@@ -50,6 +50,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-autofilter-roundtrip.ts',
   'test-excel-canvas-transform-cache.ts',
   'test-excel-dark-color-preservation.mjs',
+  'test-excel-defined-names-cse-errors.ts',
   'test-excel-dirty-fingerprint.mjs',
   'test-excel-features-roundtrip.ts',
   'test-excel-font-picker-search-pin.mjs',

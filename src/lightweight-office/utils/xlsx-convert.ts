@@ -19,7 +19,18 @@ import {
   formatExcelDateSerial,
   normalizeExcelValue,
   utcDateToExcelSerial,
+  type CseArrayFormulaMeta,
+  type FortuneCellWithCse,
 } from './xlsx-values'
+import {
+  attachWorkbookMetadataToSheets,
+  extractXlsxDefinedNames,
+  installWorkbookXmlTap,
+  patchDefinedNamesInXlsxBuffer,
+  resolveWorkbookMetadata,
+  type XlsxDefinedName,
+  type XlsxWorkbookMetadata,
+} from './xlsx-defined-names'
 import {
   applyCommentsToCelldata,
   applyFortuneCellComment,
@@ -56,6 +67,8 @@ export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
 export { sheetsToCsvBuffer } from './xlsx-csv'
 export { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
+export type { XlsxDefinedName, XlsxWorkbookMetadata } from './xlsx-defined-names'
+export type { CseArrayFormulaMeta } from './xlsx-values'
 
 export const MAX_XLSX_INPUT_BYTES = 100 * 1024 * 1024 // 100 MiB
 export const MAX_XLSX_ZIP_ENTRIES = 4_096
@@ -273,6 +286,13 @@ function formatImportedNumericDisplayText(
 
 export interface XlsxImportResult extends XlsxChartDetectionResult {
   sheets: Sheet[]
+  definedNames?: XlsxDefinedName[]
+  workbookMetadata?: XlsxWorkbookMetadata
+}
+
+export interface SheetsToXlsxOptions {
+  definedNames?: XlsxDefinedName[]
+  workbookMetadata?: XlsxWorkbookMetadata
 }
 
 export async function xlsxBufferToSheetsWithMetadata(
@@ -280,23 +300,31 @@ export async function xlsxBufferToSheetsWithMetadata(
 ): Promise<XlsxImportResult> {
   // Enforce pre-decompression ZIP bounds BEFORE either ExcelJS or chart JSZip scanning runs.
   validateXlsxZipArchive(buffer)
-  const [sheets, chartDetection] = await Promise.all([
+  const [loaded, chartDetection] = await Promise.all([
     loadValidatedXlsxBufferToSheets(buffer),
     detectUnsupportedXlsxCharts(buffer),
   ])
   return {
-    sheets,
+    sheets: loaded.sheets,
+    ...(loaded.definedNames.length > 0 ? { definedNames: loaded.definedNames } : {}),
+    ...(loaded.workbookMetadata ? { workbookMetadata: loaded.workbookMetadata } : {}),
     ...chartDetection,
   }
 }
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   validateXlsxZipArchive(buffer)
-  return loadValidatedXlsxBufferToSheets(buffer)
+  const { sheets } = await loadValidatedXlsxBufferToSheets(buffer)
+  return sheets
 }
 
-async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
+async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<{
+  sheets: Sheet[]
+  definedNames: XlsxDefinedName[]
+  workbookMetadata?: XlsxWorkbookMetadata
+}> {
   const styledWorkbook = new ExcelJS.Workbook()
+  const getRawWorkbookXml = installWorkbookXmlTap(styledWorkbook)
   await styledWorkbook.xlsx.load(buffer as never)
   if (!styledWorkbook.worksheets.length) {
     throw new Error('The spreadsheet contains no worksheets')
@@ -348,8 +376,13 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   )
     ? rawActiveTab
     : (firstVisibleSheetIndex >= 0 ? firstVisibleSheetIndex : 0)
-  return styledWorkbook.worksheets.map((styledSheet, order) => {
-    const sheetId = ensureSheetId(order)
+  const sheetIdentities = sheetNames.map((name, order) => ({
+    id: ensureSheetId(order),
+    name,
+  }))
+  const definedNames = extractXlsxDefinedNames(getRawWorkbookXml(), styledWorkbook, sheetIdentities)
+  const sheets: Sheet[] = styledWorkbook.worksheets.map((styledSheet, order) => {
+    const sheetId = sheetIdentities[order].id
     const celldata: NonNullable<Sheet['celldata']> = []
     const calcChain: NonNullable<Sheet['calcChain']> = []
     const borderInfo: FortuneBorderInfoEntry[] = []
@@ -385,10 +418,21 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
         const rawValue = styledCell.value
         const isObjectValue = rawValue !== null && typeof rawValue === 'object'
         let formula: string | undefined
+        let cseArrayFormula: CseArrayFormulaMeta | undefined
         if (isObjectValue) {
           const rawFormula = styledCell.formula
           if (rawFormula) {
             formula = rawFormula.charCodeAt(0) === 61 ? rawFormula : '=' + rawFormula
+            const rawFormulaObj = rawValue as { shareType?: unknown; ref?: unknown }
+            const modelFormulaObj = styledCell.model as unknown as { shareType?: unknown; ref?: unknown } | undefined
+            const shareType = rawFormulaObj.shareType ?? modelFormulaObj?.shareType
+            if (shareType === 'array') {
+              const rawRef = rawFormulaObj.ref ?? modelFormulaObj?.ref
+              const normalizedFormula = formula.replace(/^=/, '')
+              cseArrayFormula = typeof rawRef === 'string' && rawRef.trim()
+                ? { formula: normalizedFormula, ref: rawRef.trim() }
+                : { formula: normalizedFormula }
+            }
           }
           if ('hyperlink' in rawValue) {
             const rawHyperlink = (rawValue as { hyperlink?: unknown }).hyperlink
@@ -474,19 +518,21 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
                         ? richTextValue
                         : (styledCell.text || String(cellValue)),
               )
+        const importedCell: FortuneCellWithCse = {
+          ...style,
+          v: cellValue,
+          m: displayText,
+          f: formula,
+          ct: richTextRuns
+            ? { fa: effectiveNumberFormat, t: 'inlineStr', s: richTextRuns }
+            : { fa: effectiveNumberFormat, t: cellType },
+          ...(ps ? { ps } : {}),
+          ...(cseArrayFormula ? { cseArrayFormula } : {}),
+        }
         celldata.push({
           r,
           c,
-          v: {
-            ...style,
-            v: cellValue,
-            m: displayText,
-            f: formula,
-            ct: richTextRuns
-              ? { fa: effectiveNumberFormat, t: 'inlineStr', s: richTextRuns }
-              : { fa: effectiveNumberFormat, t: cellType },
-            ...(ps ? { ps } : {}),
-          },
+          v: importedCell,
         })
         if (formula && formula.trim().length > 0) {
           calcChain.push({
@@ -562,9 +608,31 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       column: sheetCols,
     } satisfies Sheet
   })
+
+  let workbookMetadata: XlsxWorkbookMetadata | undefined
+  if (definedNames.length > 0) {
+    const importedSheetNames: Record<string, string> = {}
+    for (const identity of sheetIdentities) {
+      importedSheetNames[identity.id] = identity.name
+    }
+    workbookMetadata = {
+      definedNames,
+      importedSheetNames,
+    }
+    attachWorkbookMetadataToSheets(sheets, workbookMetadata)
+  }
+
+  return {
+    sheets,
+    definedNames,
+    workbookMetadata,
+  }
 }
 
-export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> {
+export async function sheetsToXlsxBuffer(
+  sheets: Sheet[],
+  options?: SheetsToXlsxOptions,
+): Promise<ArrayBuffer> {
   const workbook = new ExcelJS.Workbook()
   const sourceSheets = sheets.length > 0
     ? sheets
@@ -604,9 +672,12 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }]
 
   const usedNames = new Set<string>()
+  const exportedSheetNames: string[] = []
   const visibleCommentsBySheetId = new Map<number, Set<string>>()
   for (const [index, sheet] of orderedSheets.entries()) {
-    const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
+    const exportedName = uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames)
+    exportedSheetNames.push(exportedName)
+    const worksheet = workbook.addWorksheet(exportedName)
     if (sheet.hide === 1) worksheet.state = 'hidden'
     if (typeof sheet.color === 'string') {
       const tabColorArgb = fortuneColorToArgb(sheet.color)
@@ -699,9 +770,20 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     visibleCommentsBySheetId,
     patchedCfBuffer,
   )
-  return patchAutoFilterCriteriaInXlsxBuffer(
+  const patchedFilterBuffer = await patchAutoFilterCriteriaInXlsxBuffer(
     workbook,
     orderedSheets,
     patchedCommentBuffer,
+  )
+  const workbookMetadata = resolveWorkbookMetadata(
+    orderedSheets,
+    options?.workbookMetadata,
+    options?.definedNames,
+  )
+  return patchDefinedNamesInXlsxBuffer(
+    patchedFilterBuffer,
+    orderedSheets,
+    exportedSheetNames,
+    workbookMetadata,
   )
 }
