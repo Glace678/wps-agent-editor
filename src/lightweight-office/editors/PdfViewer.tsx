@@ -408,6 +408,7 @@ export function PdfViewer({
 
   const [workerWarning, setWorkerWarning] = useState<PdfWorkerWarning>(null)
   const previousDisplayWidthRef = useRef(0)
+  const scrollRestoredInCommitRef = useRef(false)
   const pendingReloadViewRef = useRef<{
     filePath: string
     snapshot: PdfViewStateSnapshot
@@ -420,6 +421,8 @@ export function PdfViewer({
   } | null>(null)
   const currentPageRef = useRef(1)
   const rotationRef = useRef<PdfRotation>(0)
+  const organizerOpenRef = useRef(organizerOpen)
+  organizerOpenRef.current = organizerOpen
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve())
   const dragStateRef = useRef<DragState | null>(null)
   // Detach for any in-flight annotation drag so a mid-drag unmount (tab switch)
@@ -779,6 +782,7 @@ export function PdfViewer({
       return
     }
     pendingScrollRestoreRef.current = null
+    scrollRestoredInCommitRef.current = true
     scroller.scrollTop = pending.scrollTop
     scroller.scrollLeft = pending.scrollLeft
     scrollPosRef.current = { top: pending.scrollTop, left: pending.scrollLeft }
@@ -839,6 +843,7 @@ export function PdfViewer({
         layout: currentLayout,
         fitMode: currentFitMode,
         zoom,
+        organizerOpen: organizerOpenRef.current,
       })
     },
     reset(nextFilePath) {
@@ -854,6 +859,8 @@ export function PdfViewer({
       pendingReplaceTargetRef.current = null
       pendingMergeInsertAtRef.current = undefined
       structureEditedRef.current = false
+      setOrganizerOpen(false)
+      organizerOpenRef.current = false
       setSelectedOrganizerPages([])
       setThumbnailVersion((value) => value + 1)
       forcedRerenderRef.current.clear()
@@ -869,6 +876,7 @@ export function PdfViewer({
       queuedEditsRef.current = 0
       editEpochRef.current++
       previousDisplayWidthRef.current = 0
+      scrollRestoredInCommitRef.current = false
       pendingScrollRestoreRef.current = null
       scrollPosRef.current = { top: 0, left: 0 }
       setWorkerWarning(null)
@@ -940,6 +948,9 @@ export function PdfViewer({
       if (savedView && result.pages.length > 0) {
         restoreViewport(savedView)
         const restored = computeRestoredPdfPageTargets(savedView.currentPage, result.pages.length)
+        const restoredOrganizerOpen = Boolean(savedView.organizerOpen)
+        setOrganizerOpen(restoredOrganizerOpen)
+        organizerOpenRef.current = restoredOrganizerOpen
         setRotation(savedView.rotation)
         rotationRef.current = savedView.rotation
         setCurrentPage(restored.currentPage)
@@ -2336,6 +2347,7 @@ export function PdfViewer({
       layout: currentLayout,
       fitMode: currentFitMode,
       zoom,
+      organizerOpen: organizerOpenRef.current,
     }
     pendingReloadViewRef.current = { filePath, snapshot }
     if (pagesRef.current.length > 0) {
@@ -2470,15 +2482,18 @@ export function PdfViewer({
 
   useLayoutEffect(() => {
     const element = scrollRef.current
+    if (!element || pages.length === 0) return
     const previous = previousDisplayWidthRef.current
     previousDisplayWidthRef.current = displayWidth
-    if (!element || previous <= 0 || previous === displayWidth || pages.length === 0) return
+    const skipRescale = Boolean(pendingScrollRestoreRef.current) || scrollRestoredInCommitRef.current
+    scrollRestoredInCommitRef.current = false
+    if (skipRescale || previous <= 0 || previous === displayWidth) return
     const ratio = displayWidth / previous
     const centerY = element.scrollTop + element.clientHeight / 2
     element.scrollTop = centerY * ratio - element.clientHeight / 2
     const centerX = element.scrollLeft + element.clientWidth / 2
     element.scrollLeft = centerX * ratio - element.clientWidth / 2
-  }, [displayWidth, pages.length])
+  }, [displayWidth, pages.length, loading])
 
   const selectedText = selectedAnnotId
     ? annotations.find((record): record is PdfTextAnnotationRecord => (
