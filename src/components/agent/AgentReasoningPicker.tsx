@@ -43,7 +43,11 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const configuredSelection = normalizeAgentReasoningSelection(value)
+  const configuredSelectionKey = reasoningSelectionKey(normalizeAgentReasoningSelection(value))
+  const configuredSelection = useMemo(
+    () => parseReasoningSelectionKey(configuredSelectionKey),
+    [configuredSelectionKey],
+  )
   const selection = profile
     ? normalizeReasoningForProfile(profile, configuredSelection)
     : configuredSelection
@@ -56,12 +60,10 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
     if (cached) return () => { cancelled = true }
     void loadProviderById(providerId).then((provider) => {
       if (!cancelled) setProfile(resolveAgentReasoningProfile(provider, model))
-    }).catch(() => {
-      if (!cancelled) setProfile({
-        mode: 'unsupported',
-        transport: 'none',
-        selections: [{ kind: 'auto' }],
-      })
+    }).catch((loadError) => {
+      if (!cancelled) {
+        console.error('[AgentReasoningPicker] Failed to load provider profile:', loadError)
+      }
     })
     return () => { cancelled = true }
   }, [model, providerId])
