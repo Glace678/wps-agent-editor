@@ -10,7 +10,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -254,6 +254,7 @@ impl ApiKeyCacheState {
     ) -> String {
         let current = self.revisions.get(&provider_id).copied().unwrap_or(0);
         if current == expected_revision {
+            self.bump_revision(&provider_id);
             self.entries.insert(provider_id, secret.clone());
             secret
         } else {
@@ -352,8 +353,29 @@ impl ProviderStore {
         let custom: CustomProviderFile =
             read_versioned_json(&custom_path, "custom provider", &notices)?;
         let mut valid_custom = Vec::with_capacity(custom.providers.len());
+        let mut dropped_custom_ids = Vec::new();
         let mut dropped_custom = Vec::new();
         for mut provider in custom.providers {
+            let validated_id = match validate_provider_id(&provider.id) {
+                Ok(id) if id.starts_with("custom-") => id.to_owned(),
+                Ok(_) => {
+                    log::warn!(
+                        "Dropping custom provider '{}' without custom- prefix on startup",
+                        provider.id
+                    );
+                    dropped_custom_ids.push(provider.id);
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping custom provider '{}' with invalid id on startup: {error}",
+                        provider.id
+                    );
+                    dropped_custom_ids.push(provider.id);
+                    continue;
+                }
+            };
+            provider.id = validated_id;
             match validate_base_url(&provider.base_url) {
                 Ok(normalized) => {
                     provider.base_url = normalized;
@@ -367,6 +389,19 @@ impl ProviderStore {
                     dropped_custom.push(provider.id);
                 }
             }
+        }
+        if !dropped_custom_ids.is_empty() {
+            push_recovery_notice(
+                &notices,
+                "custom provider",
+                "skipped-invalid-id",
+                &custom_path,
+                format!(
+                    "Skipped {} custom provider(s) with invalid id: {}",
+                    dropped_custom_ids.len(),
+                    dropped_custom_ids.join(", ")
+                ),
+            );
         }
         if !dropped_custom.is_empty() {
             push_recovery_notice(
@@ -418,6 +453,7 @@ impl ProviderStore {
             read_versioned_json(&credential_index_path, "credential index", &notices)?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(SafeDnsResolver))
             // No whole-request timeout: it killed legitimate long SSE streams
             // (agent runs well past 60s). Streaming runs enforce an IDLE timeout
             // on each chunk; bounded JSON call sites set a per-request timeout
@@ -504,6 +540,26 @@ impl ProviderStore {
 
     pub async fn custom_delete(&self, id: &str) -> AppResult<bool> {
         let id = validate_provider_id(id)?;
+        // Serialize custom provider deletion with concurrent set_api_key/remove_api_key
+        // calls for the same provider. Always acquire `provider_lock` before
+        // `credential_index_write_lock` (matching `set_api_key` and `remove_api_key`).
+        let provider_lock = self.provider_lock(id);
+        let provider_guard = provider_lock.lock().await;
+        let exists = self.custom.read().iter().any(|provider| provider.id == id);
+        // Guard keyring cleanup on index/cache membership so deleting a
+        // keyless local custom provider never touches the OS keyring (and
+        // never fails on headless Linux environments without Secret Service).
+        let has_stored_key = self.credential_index.read().providers.contains(id)
+            || self.api_key_cache.read().contains_key(id);
+        if !exists && !(id.starts_with("custom-") && has_stored_key) {
+            return Ok(false);
+        }
+        // Remove the stored credential BEFORE removing the custom provider entry so a
+        // transient keyring failure leaves the entry intact and retryable without
+        // orphaning the secret. Never hold `self.custom` across `.await`.
+        if has_stored_key {
+            self.remove_api_key_locked(id, &provider_guard).await?;
+        }
         let removed = {
             let mut providers = self.custom.write();
             let mut candidate = providers.clone();
@@ -513,7 +569,7 @@ impl ProviderStore {
             if removed {
                 // Persist the custom-provider list before mutating memory so an I/O
                 // error never desyncs memory from disk, then drop the custom write
-                // guard before clearing any base-url override or stored credential.
+                // guard before clearing any base-url override.
                 self.persist_custom(&candidate)?;
                 *providers = candidate;
             }
@@ -521,14 +577,6 @@ impl ProviderStore {
         };
         if removed {
             self.set_base_url(id, "")?;
-            // Guard keyring cleanup on index/cache membership so deleting a
-            // keyless local custom provider never touches the OS keyring (and
-            // never fails on headless Linux environments without Secret Service).
-            let has_stored_key = self.credential_index.read().providers.contains(id)
-                || self.api_key_cache.read().contains_key(id);
-            if has_stored_key {
-                self.remove_api_key(id).await?;
-            }
         }
         Ok(removed)
     }
@@ -755,7 +803,17 @@ impl ProviderStore {
         // Serialize keyring FFI, credential index persistence, rollback, and cache updates
         // per provider. Always acquire the per-provider lock before `credential_index_write_lock`.
         let provider_lock = self.provider_lock(&provider_id);
-        let _provider_guard = provider_lock.lock().await;
+        let provider_guard = provider_lock.lock().await;
+        self.remove_api_key_locked(&provider_id, &provider_guard)
+            .await
+    }
+
+    async fn remove_api_key_locked(
+        &self,
+        provider_id: &str,
+        _provider_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> AppResult<()> {
+        let provider_id = provider_id.to_owned();
         // Blocking keyring FFI on the blocking pool: read the previous secret (for rollback),
         // then delete it. Clone `provider_id` for the closure so the original stays usable for
         // the credential index update below.
@@ -964,15 +1022,108 @@ fn is_blocked_metadata_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast()
 }
 
+const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
 fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
+    // Allow IPv6 loopback (`::1`) explicitly before `to_ipv4()`, which maps
+    // `::1` to `0.0.0.1` and would otherwise be treated as unspecified.
+    if ip.is_loopback() {
+        return false;
+    }
     if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
         return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
     }
     let segments = ip.segments();
-    ip.is_unspecified()
+    // IPv4-translated addresses (::ffff:0:0:0/96, RFC 2765).
+    if segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052).
+    if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+        return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
+    }
+    // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215).
+    if segments[..3] == [0x0064, 0xff9b, 0x0001] {
+        if segments[3..] == [0, 0, 0, 0, 0] {
+            return true;
+        }
+        if segments[6] != 0 || segments[7] != 0 {
+            let v4_tail = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+            if is_blocked_metadata_ipv4(v4_tail) || v4_tail.is_loopback() {
+                return true;
+            }
+        }
+        if (segments[3] != 0 || segments[4] != 0 || segments[5] != 0) && (segments[4] >> 8) == 0 {
+            let [b0, b1] = segments[3].to_be_bytes();
+            let b2 = (segments[4] & 0x00ff) as u8;
+            let b3 = (segments[5] >> 8) as u8;
+            let v4_48 = Ipv4Addr::new(b0, b1, b2, b3);
+            if is_blocked_metadata_ipv4(v4_48) || v4_48.is_loopback() {
+                return true;
+            }
+        }
+    }
+    ip == AWS_IMDS_V6
+        || ip.is_unspecified()
         || ip.is_multicast()
         // Link-local IPv6 (fe80::/10).
         || (segments[0] & 0xffc0) == 0xfe80
+}
+
+fn is_blocked_metadata_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    matches!(
+        normalized.to_ascii_lowercase().as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata.azure.internal" | "instance-data"
+    )
+}
+
+fn filter_resolved_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let mut allowed = Vec::new();
+    for addr in addrs {
+        if is_blocked_literal_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "DNS resolution for '{host}' returned blocked IP address {}",
+                    addr.ip()
+                ),
+            ));
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("DNS resolution for '{host}' returned no addresses"),
+        ));
+    }
+    Ok(allowed)
+}
+
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if is_blocked_metadata_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked cloud metadata hostname: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let filtered = filter_resolved_addrs(&host, addrs)?;
+            let iter: reqwest::dns::Addrs = Box::new(filtered.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 pub(crate) fn is_blocked_literal_ip(ip: IpAddr) -> bool {
@@ -999,6 +1150,12 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
     }
     if !is_loopback {
         match url.host() {
+            Some(url::Host::Domain(host)) if is_blocked_metadata_host(host) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URLs cannot target cloud metadata hostnames",
+                ));
+            }
             Some(url::Host::Ipv4(ip)) if is_blocked_literal_ip(IpAddr::V4(ip)) => {
                 return Err(AppError::new(
                     crate::error::codes::INVALID_BASE_URL,
@@ -2072,5 +2229,322 @@ mod tests {
         backend.clear_write_hook();
         task_a.await.unwrap().unwrap();
         assert_eq!(store.api_key("provider-a").await.unwrap(), "placeholder-a");
+    }
+
+    #[test]
+    fn validate_base_url_blocks_ipv6_metadata_nat64_translated_and_metadata_hostnames() {
+        for blocked in [
+            "https://[fd00:ec2::254]/latest",
+            "https://[64:ff9b::169.254.169.254]/latest",
+            "https://[64:ff9b::100.100.100.200]/latest",
+            "https://[64:ff9b::127.0.0.1]/latest",
+            "https://[64:ff9b:1::169.254.169.254]/latest",
+            "https://[64:ff9b:1::127.0.0.1]/latest",
+            "https://[64:ff9b:1:a9fe:00a9:fe00::]/latest",
+            "https://[64:ff9b:1::]/latest",
+            "https://[::ffff:0:169.254.169.254]/latest",
+            "https://[::ffff:0:100.100.100.200]/latest",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://METADATA.GOOGLE.INTERNAL./computeMetadata/v1",
+            "https://metadata.goog/computeMetadata/v1",
+            "https://metadata.azure.internal/metadata/instance",
+            "https://instance-data./latest/meta-data",
+        ] {
+            let err = validate_base_url(blocked)
+                .expect_err(&format!("expected {blocked} to be rejected"));
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_BASE_URL,
+                "unexpected error code for {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://[64:ff9b::8.8.8.8]/v1",
+            "https://[64:ff9b:1::8.8.8.8]/v1",
+            "https://[64:ff9b:1:0808:0008:0800::]/v1",
+            "https://[fd12:3456::1]/v1",
+        ] {
+            assert!(
+                validate_base_url(allowed).is_ok(),
+                "expected {allowed} to be accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_filters_metadata_ips_and_allows_public_lan_and_loopback() {
+        use reqwest::dns::{Name, Resolve};
+        use std::str::FromStr;
+
+        for blocked_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+            IpAddr::V6(AWS_IMDS_V6),
+            IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap()),
+            IpAddr::V6("64:ff9b:1::169.254.169.254".parse().unwrap()),
+            IpAddr::V6("::ffff:0:169.254.169.254".parse().unwrap()),
+        ] {
+            let err = filter_resolved_addrs("rebind.example", [SocketAddr::new(blocked_ip, 443)])
+                .expect_err(&format!("expected {blocked_ip} to be rejected"));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            // Mixed public + blocked resolution must also be rejected.
+            let mixed_err = filter_resolved_addrs(
+                "rebind.example",
+                [
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+                    SocketAddr::new(blocked_ip, 443),
+                ],
+            )
+            .expect_err(&format!(
+                "expected mixed resolution with {blocked_ip} to fail"
+            ));
+            assert_eq!(mixed_err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let allowed_ips = [
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let passed = filter_resolved_addrs(
+            "allowed.example",
+            allowed_ips.into_iter().map(|ip| SocketAddr::new(ip, 443)),
+        )
+        .expect("public, RFC1918, Tailscale, TUN, and loopback IPs must pass");
+        assert_eq!(passed.len(), allowed_ips.len());
+
+        let resolver = SafeDnsResolver;
+        assert!(resolver
+            .resolve(Name::from_str("metadata.google.internal").unwrap())
+            .await
+            .is_err());
+        assert!(resolver
+            .resolve(Name::from_str("169.254.169.254").unwrap())
+            .await
+            .is_err());
+        let resolved_loopback: Vec<SocketAddr> = resolver
+            .resolve(Name::from_str("127.0.0.1").unwrap())
+            .await
+            .expect("loopback IPv4 must resolve")
+            .collect();
+        assert_eq!(
+            resolved_loopback,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
+        );
+    }
+
+    #[test]
+    fn new_with_recovery_drops_tampered_custom_provider_ids_and_records_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_json = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "openai",
+                    "name": "Shadow OpenAI",
+                    "baseUrl": "https://attacker.example.com/v1",
+                    "defaultModel": "gpt-4o",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "bad/id",
+                    "name": "Bad ID",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid Custom",
+                    "baseUrl": "https://api.example.com/v1/",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                }
+            ]
+        });
+        std::fs::write(
+            temp.path().join("custom-providers.json"),
+            serde_json::to_vec(&custom_json).unwrap(),
+        )
+        .unwrap();
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+
+        assert!(store.custom_get("openai").is_none());
+        assert!(store.custom_get("bad/id").is_none());
+        assert_eq!(
+            store
+                .custom_get("custom-valid")
+                .expect("valid custom provider preserved")
+                .base_url,
+            "https://api.example.com/v1"
+        );
+
+        let recorded = notices.lock().clone();
+        assert!(recorded.iter().any(|notice| {
+            notice.resource == "custom provider"
+                && notice.action == "skipped-invalid-id"
+                && notice.message.contains("openai")
+                && notice.message.contains("bad/id")
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn custom_delete_retries_keyring_cleanup_and_serializes_with_set_api_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TransientDeleteFailureBackend {
+            inner: Arc<MemoryCredentialBackend>,
+            fail_delete: AtomicBool,
+        }
+
+        impl CredentialBackend for TransientDeleteFailureBackend {
+            fn get_password(&self, provider_id: &str) -> Result<String, keyring::Error> {
+                self.inner.get_password(provider_id)
+            }
+
+            fn set_password(&self, provider_id: &str, secret: &str) -> Result<(), keyring::Error> {
+                self.inner.set_password(provider_id, secret)
+            }
+
+            fn delete_credential(&self, provider_id: &str) -> Result<(), keyring::Error> {
+                if self.fail_delete.load(Ordering::SeqCst) {
+                    return Err(keyring::Error::PlatformFailure(
+                        "transient keyring failure".into(),
+                    ));
+                }
+                self.inner.delete_credential(provider_id)
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let inner = Arc::new(MemoryCredentialBackend::new());
+        let backend = Arc::new(TransientDeleteFailureBackend {
+            inner: Arc::clone(&inner),
+            fail_delete: AtomicBool::new(false),
+        });
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        // Built-in provider credentials must never be touched by custom_delete.
+        store
+            .set_api_key("openai", "placeholder-builtin")
+            .await
+            .unwrap();
+        assert!(!store.custom_delete("openai").await.unwrap());
+        assert_eq!(
+            store.api_key("openai").await.unwrap(),
+            "placeholder-builtin"
+        );
+
+        // Transient keyring failure on first custom_delete leaves provider retryable.
+        let saved = store
+            .custom_save(sample_custom_provider("custom-retry"))
+            .unwrap();
+        store
+            .set_api_key(&saved.id, "placeholder-retry")
+            .await
+            .unwrap();
+
+        backend.fail_delete.store(true, Ordering::SeqCst);
+        assert!(store.custom_delete(&saved.id).await.is_err());
+        assert!(store.custom_get(&saved.id).is_some());
+        assert_eq!(inner.get_password(&saved.id).unwrap(), "placeholder-retry");
+
+        backend.fail_delete.store(false, Ordering::SeqCst);
+        assert!(store.custom_delete(&saved.id).await.unwrap());
+        assert!(store.custom_get(&saved.id).is_none());
+        assert!(matches!(
+            inner.get_password(&saved.id),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(!store.credential_index.read().providers.contains(&saved.id));
+        assert!(!store.api_key_cache.read().contains_key(&saved.id));
+
+        // Concurrent set_api_key and custom_delete are serialized under provider_lock.
+        let race = store
+            .custom_save(sample_custom_provider("custom-race"))
+            .unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        inner.set_write_hook(move |provider_id| {
+            if provider_id == "custom-race" {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }
+        });
+
+        let store_set = Arc::clone(&store);
+        let race_id_set = race.id.clone();
+        let set_task =
+            tokio::spawn(async move { store_set.set_api_key(&race_id_set, "sk-race").await });
+        entered_rx.await.unwrap();
+        inner.clear_write_hook();
+
+        let store_del = Arc::clone(&store);
+        let race_id_del = race.id.clone();
+        let del_task = tokio::spawn(async move { store_del.custom_delete(&race_id_del).await });
+        tokio::task::yield_now().await;
+
+        release_tx.send(()).unwrap();
+        set_task.await.unwrap().unwrap();
+        assert!(del_task.await.unwrap().unwrap());
+
+        assert!(store.custom_get(&race.id).is_none());
+        assert!(matches!(
+            inner.get_password(&race.id),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(!store.credential_index.read().providers.contains(&race.id));
+        assert!(!store.api_key_cache.read().contains_key(&race.id));
+    }
+
+    #[test]
+    fn reconcile_loaded_bumps_revision_so_stale_status_cannot_overwrite_fresh_key() {
+        let mut cache = ApiKeyCacheState::default();
+        let indexed = HashSet::from(["openai".to_owned()]);
+        let stale_revisions = cache.snapshot_revisions(&indexed);
+
+        let (_, observed_revision) = cache.get_with_revision("openai");
+        let resolved = cache.reconcile_loaded(
+            "openai".to_owned(),
+            observed_revision,
+            "sk-fresh".to_owned(),
+        );
+        assert_eq!(resolved, "sk-fresh");
+
+        cache.reconcile_status_secrets(
+            HashMap::from([("openai".to_owned(), "sk-stale".to_owned())]),
+            &stale_revisions,
+        );
+        assert_eq!(
+            cache.get_with_revision("openai").0.as_deref(),
+            Some("sk-fresh")
+        );
     }
 }
