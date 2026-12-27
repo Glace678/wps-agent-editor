@@ -520,28 +520,28 @@ fn openai_outbound_messages(
     }
 
     if openrouter_cache {
-        // Cache the static system prefix when large enough to cross Anthropic's
-        // minimum threshold, plus a rolling tail over the last 2 non-system turns.
-        let system_tokens: usize = messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| estimate_tokens(&m.content))
-            .sum();
-        if system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
-            if let Some(block) = outbound
-                .iter_mut()
-                .rev()
-                .filter(|entry| entry["role"] == "system")
-                .find_map(|entry| {
-                    entry["content"].as_array_mut().and_then(|blocks| {
-                        blocks
-                            .iter_mut()
-                            .rev()
-                            .find(|block| is_cache_control_eligible_block(block))
-                    })
-                })
-            {
-                block["cache_control"] = ephemeral_cache_control();
+        // Cache the static system prefix at the first system message where
+        // cumulative tokens reach Anthropic's minimum threshold (matching direct
+        // Anthropic), plus a rolling tail over the last 2 non-system turns.
+        let mut cumulative_system_tokens = 0usize;
+        for (message, entry) in messages.iter().zip(outbound.iter_mut()) {
+            if entry["role"] != "system" {
+                continue;
+            }
+            if !message.content.trim().is_empty() {
+                cumulative_system_tokens =
+                    cumulative_system_tokens.saturating_add(estimate_tokens(&message.content));
+            }
+            if cumulative_system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
+                if let Some(block) = entry["content"].as_array_mut().and_then(|blocks| {
+                    blocks
+                        .iter_mut()
+                        .rev()
+                        .find(|block| is_cache_control_eligible_block(block))
+                }) {
+                    block["cache_control"] = ephemeral_cache_control();
+                    break;
+                }
             }
         }
         let non_system_indices = outbound
@@ -1166,16 +1166,14 @@ fn google_thinking_config(reasoning: &Option<Value>) -> Option<Value> {
         "budget" => Some(json!({
             "thinkingBudget": uint(value.get("tokens")).unwrap_or(4096).min(32_768)
         })),
-        "effort" => {
-            let level = match valid_effort(value)? {
-                "minimal" => "minimal",
-                "low" => "low",
-                "medium" => "medium",
-                "high" | "xhigh" | "max" => "high",
-                _ => return None,
-            };
-            Some(json!({ "thinkingLevel": level }))
-        }
+        "effort" => match valid_effort(value)? {
+            "none" => Some(json!({ "thinkingBudget": 0 })),
+            "minimal" => Some(json!({ "thinkingLevel": "minimal" })),
+            "low" => Some(json!({ "thinkingLevel": "low" })),
+            "medium" => Some(json!({ "thinkingLevel": "medium" })),
+            "high" | "xhigh" | "max" => Some(json!({ "thinkingLevel": "high" })),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1371,5 +1369,130 @@ pub(super) fn detect_rejected_anthropic_features(
     RejectedFeatures {
         persistent: persistent & !already_disabled,
         transient: transient & !already_disabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn openrouter_provider() -> ResolvedProvider {
+        ResolvedProvider {
+            id: "openrouter".to_owned(),
+            api: "https://openrouter.ai/api/v1".to_owned(),
+            protocol: ProviderProtocol::OpenaiCompatible,
+            is_local: false,
+        }
+    }
+
+    #[test]
+    fn google_thinking_config_maps_effort_none_to_zero_budget() {
+        assert_eq!(
+            google_thinking_config(&Some(json!({ "kind": "effort", "value": "none" }))),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            google_thinking_config(&Some(json!({ "kind": "disabled" }))),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(
+            google_thinking_config(&Some(json!({ "kind": "enabled" }))),
+            Some(json!({ "thinkingBudget": -1 }))
+        );
+        assert_eq!(
+            google_thinking_config(&Some(json!({ "kind": "effort", "value": "minimal" }))),
+            Some(json!({ "thinkingLevel": "minimal" }))
+        );
+        assert_eq!(
+            google_thinking_config(&Some(json!({ "kind": "effort", "value": "low" }))),
+            Some(json!({ "thinkingLevel": "low" }))
+        );
+        assert_eq!(
+            google_thinking_config(&Some(json!({ "kind": "effort", "value": "medium" }))),
+            Some(json!({ "thinkingLevel": "medium" }))
+        );
+        for effort in ["high", "xhigh", "max"] {
+            assert_eq!(
+                google_thinking_config(&Some(json!({ "kind": "effort", "value": effort }))),
+                Some(json!({ "thinkingLevel": "high" }))
+            );
+        }
+    }
+
+    #[test]
+    fn openrouter_system_cache_anchors_forward_at_static_prefix() {
+        let provider = openrouter_provider();
+        // 4800 ASCII chars -> 1200 estimated tokens (>= 1024); 400 ASCII chars -> 100 tokens.
+        let static_prefix = "a".repeat(4800);
+        let dynamic_suffix = "b".repeat(400);
+        assert_eq!(estimate_tokens(&static_prefix), 1200);
+        assert_eq!(estimate_tokens(&dynamic_suffix), 100);
+
+        let messages = vec![
+            ProviderMessage::new("system", static_prefix),
+            ProviderMessage::new("system", dynamic_suffix),
+            ProviderMessage::new("user", "hello"),
+        ];
+        let outbound =
+            openai_outbound_messages(&provider, "anthropic/claude-sonnet-4.6", &messages, 0);
+
+        assert_eq!(
+            outbound[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert!(outbound[1]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            outbound[2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+    }
+
+    #[test]
+    fn openrouter_system_cache_skips_below_threshold_and_anchors_crossing_message() {
+        let provider = openrouter_provider();
+        let below_threshold = vec![
+            ProviderMessage::new("system", "a".repeat(1600)),
+            ProviderMessage::new("system", "b".repeat(1600)),
+            ProviderMessage::new("user", "hello"),
+        ];
+        let outbound_below = openai_outbound_messages(
+            &provider,
+            "anthropic/claude-sonnet-4.6",
+            &below_threshold,
+            0,
+        );
+        assert!(outbound_below[0]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert!(outbound_below[1]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert_eq!(
+            outbound_below[2]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+
+        let crossing = vec![
+            ProviderMessage::new("system", "a".repeat(2400)), // 600 tokens
+            ProviderMessage::new("system", "b".repeat(2400)), // cumulative 1200 >= 1024
+            ProviderMessage::new("system", "c".repeat(400)),  // trailing dynamic suffix
+            ProviderMessage::new("user", "hello"),
+        ];
+        let outbound_crossing =
+            openai_outbound_messages(&provider, "anthropic/claude-sonnet-4.6", &crossing, 0);
+        assert!(outbound_crossing[0]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert_eq!(
+            outbound_crossing[1]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert!(outbound_crossing[2]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert_eq!(
+            outbound_crossing[3]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
     }
 }
