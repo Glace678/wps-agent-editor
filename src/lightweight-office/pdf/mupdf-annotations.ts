@@ -416,6 +416,7 @@ export function checkpointDocumentJournal(
     const previous = state.document
     state.document = replacement
     replacement = undefined
+    state.journalEpoch = (state.journalEpoch ?? 0) + 1
     state.savedJournalPosition = options?.markSaved ? 0 : null
     invalidateAnnotationIndex(state)
     destroyObject(previous)
@@ -430,29 +431,57 @@ export function checkpointDocumentJournal(
   }
 }
 
+export interface MarkDocumentSavedOptions {
+  journalPosition?: number
+  journalEpoch?: number
+}
+
 /**
- * Record that the current document state has been durably written to disk.
- * When the journal has grown past the save checkpoint threshold, checkpoints
- * the journal here (strictly AFTER disk persistence succeeds) to cap WASM RAM.
+ * Record that the document state captured at `journalPosition`/`journalEpoch`
+ * has been durably written to disk. When the journal has grown past the save
+ * checkpoint threshold AND no newer unsaved edits exist beyond `journalPosition`,
+ * checkpoints the journal here (strictly AFTER disk persistence succeeds) to cap WASM RAM.
  */
-export function markDocumentSaved(state: OpenDocumentState): {
+export function markDocumentSaved(
+  state: OpenDocumentState,
+  options?: MarkDocumentSavedOptions,
+): {
   checkpointed: boolean
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
 } {
-  if (!state.journalEnabled) return { checkpointed: false, ...journalState(state) }
+  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
+    return { checkpointed: false, ...journalState(state) }
+  }
+  const journal = state.document.getJournal()
+  const currentPosition = journal.position
+  const currentSteps = journal.steps.length
+  const currentEpoch = state.journalEpoch ?? 0
+
+  const targetPosition = options?.journalPosition ?? currentPosition
+  const targetEpoch = options?.journalEpoch ?? currentEpoch
+
+  const positionValid = Number.isInteger(targetPosition)
+    && targetPosition >= 0
+    && targetPosition <= currentSteps
+  if (targetEpoch !== currentEpoch || !positionValid) {
+    state.savedJournalPosition = null
+    return { checkpointed: false, ...journalState(state) }
+  }
+
   const checkpointThreshold = state.saveCheckpointJournalSteps ?? DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS
   if (
-    !state.encrypted
+    currentPosition === targetPosition
+    && !state.encrypted
     && Number.isFinite(checkpointThreshold)
     && checkpointThreshold > 0
-    && getJournalStepCount(state) >= checkpointThreshold
+    && currentSteps >= checkpointThreshold
   ) {
     const checkpointed = checkpointDocumentJournal(state, { markSaved: true })
     if (checkpointed) return { checkpointed: true, ...journalState(state) }
   }
-  state.savedJournalPosition = state.document.getJournal().position
+  state.savedJournalPosition = targetPosition
   return { checkpointed: false, ...journalState(state) }
 }
 

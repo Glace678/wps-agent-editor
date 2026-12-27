@@ -51,7 +51,7 @@ interface PdfViewerProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
   onRegisterUndo?: (fn: (() => boolean) | null) => void
@@ -2349,11 +2349,12 @@ export function PdfViewer({
     setCanUndoEdit(canUndo)
     setCanRedoEdit(canRedo)
   }, [])
+  const getPageCount = useCallback(() => pagesRef.current.length, [])
   const { saving, saveInlineText, saveAsDocument, exportDocument } = usePdfSave({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
     editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, discardFreshAnnotations,
-    blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, onSaveSuccess,
-    onJournalState: handleSaveJournalState, onRegisterSave,
+    blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, getPageCount,
+    onSaveSuccess, onJournalState: handleSaveJournalState, onRegisterSave,
   })
 
   const runSaveAs = useCallback(() => {

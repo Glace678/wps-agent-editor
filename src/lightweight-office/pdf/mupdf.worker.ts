@@ -118,6 +118,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         authenticated: !needsPassword,
         journalEnabled: false,
         savedJournalPosition: 0,
+        journalEpoch: 0,
         fonts: new PdfFontLruCache<CachedMuPdfFont>(),
         fontDescriptors: new Map(),
         annotationsByPage: new Map(),
@@ -411,7 +412,10 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     return { result, transfer: [result.data] }
   }
   if (request.type === 'markSaved') {
-    markDocumentSaved(state)
+    markDocumentSaved(state, {
+      journalPosition: request.journalPosition,
+      journalEpoch: request.journalEpoch,
+    })
     const result = mutationResult(state)
     return {
       result,

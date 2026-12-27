@@ -19,6 +19,8 @@ export interface OpenDocumentState {
    * edits exist prior to a mid-session checkpoint or diverged undo branch so `dirty` remains `true`.
    */
   savedJournalPosition?: number | null
+  /** Monotonic epoch incremented on journal checkpoints and undo-branch divergence. */
+  journalEpoch?: number
   maxJournalSteps?: number
   saveCheckpointJournalSteps?: number
   fonts: PdfFontLruCache<CachedMuPdfFont>

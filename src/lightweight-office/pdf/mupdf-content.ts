@@ -506,6 +506,12 @@ export function saveDocument(
   let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  const journalSnapshot = state.journalEnabled && typeof state.document.getJournal === 'function'
+    ? {
+        journalPosition: state.document.getJournal().position,
+        journalEpoch: state.journalEpoch ?? 0,
+      }
+    : {}
   try {
     const rawSaveOptions = state.encrypted
       ? 'compress=yes,compress-fonts=yes,encrypt=keep'
@@ -530,6 +536,7 @@ export function saveDocument(
         data: rawData,
         needsOptimization: true,
         ...journalState(state),
+        ...journalSnapshot,
         checkpointed: false,
       }
     }
@@ -564,6 +571,7 @@ export function saveDocument(
       return {
         data,
         ...journalState(state),
+        ...journalSnapshot,
         checkpointed: false,
       }
     }
@@ -591,6 +599,7 @@ export function saveDocument(
     return {
       data,
       ...journalState(state),
+      ...journalSnapshot,
       checkpointed: false,
     }
   } finally {

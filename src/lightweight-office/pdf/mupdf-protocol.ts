@@ -341,7 +341,14 @@ export type PdfWorkerRequest =
       data: ArrayBuffer
     }
   | {
-      type: 'undo' | 'redo' | 'markSaved' | 'close'
+      type: 'markSaved'
+      requestId: string
+      documentId: string
+      journalPosition?: number
+      journalEpoch?: number
+    }
+  | {
+      type: 'undo' | 'redo' | 'close'
       requestId: string
       documentId: string
     }
@@ -367,6 +374,8 @@ export interface PdfSaveResult {
   canRedo?: boolean
   dirty?: boolean
   checkpointed?: boolean
+  journalPosition?: number
+  journalEpoch?: number
 }
 
 /** 一行可选文字（坐标已归一化到页面 CropBox 的 0..1，未旋转坐标系） */

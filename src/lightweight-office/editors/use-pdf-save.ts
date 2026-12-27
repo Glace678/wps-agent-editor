@@ -36,7 +36,8 @@ interface PdfSaveInputs {
   flushBodyDrafts: () => void
   preserveViewForReload: () => void
   requestReload: () => void
-  onSaveSuccess: () => void
+  getPageCount?: () => number
+  onSaveSuccess: (savedPath?: string) => void
   onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
 }
@@ -70,8 +71,8 @@ export function enqueuePdfSaveStep<T>(
 export function usePdfSave({
   filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
   editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, discardFreshAnnotations,
-  blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, onSaveSuccess,
-  onJournalState, onRegisterSave,
+  blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, getPageCount,
+  onSaveSuccess, onJournalState, onRegisterSave,
 }: PdfSaveInputs) {
   const setCurrentFile = useEditorStore(state => state.setCurrentFile)
   const savingOwner = useRef<MuPdfWorkerClient | null>(null)
@@ -127,15 +128,20 @@ export function usePdfSave({
             console.warn('[PdfViewer] Post-save stat failed:', cause)
             if (current()) baselineRef.current = null
           }
-          if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) {
-            return { saved: false, needsFollowUp: false }
-          }
+          let isCleanAfterSave = epoch === editEpochRef.current
           if (typeof client.markSaved === 'function') {
-            const marked = await client.markSaved()
+            const marked = await client.markSaved({
+              journalPosition: result.journalPosition,
+              journalEpoch: result.journalEpoch,
+            })
             if (!current()) return { saved: false, needsFollowUp: false }
             if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
               onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
             }
+            isCleanAfterSave = marked?.dirty === false
+          }
+          if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
+            return { saved: false, needsFollowUp: false }
           }
           dirtyRef.current = false
           onSaveSuccess()
@@ -144,7 +150,6 @@ export function usePdfSave({
         const needsFollowUp = epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()
         if (!needsFollowUp) {
           dirtyRef.current = false
-          onSaveSuccess()
         }
         return { saved: true, needsFollowUp }
       })
@@ -166,7 +171,6 @@ export function usePdfSave({
           if (!current()) return { saved: false }
           if (followUpEpoch === editEpochRef.current && queuedEditsRef.current === 0 && !hasUncommittedText()) {
             dirtyRef.current = false
-            onSaveSuccess()
           }
           return { saved: true }
         })
@@ -186,6 +190,8 @@ export function usePdfSave({
           }
           return
         }
+        dirtyRef.current = false
+        onSaveSuccess(target.path)
         setCurrentFile(target.path, target.path.split(/[/\\]/).pop() || target.path)
       }
     } catch (cause) {
@@ -256,14 +262,19 @@ export function usePdfSave({
           console.warn('[PdfViewer] Post-save stat failed:', cause)
           if (current()) baselineRef.current = null
         }
-        if (epoch !== editEpochRef.current || queuedEditsRef.current > 0 || hasUncommittedText()) return
+        let isCleanAfterSave = epoch === editEpochRef.current
         if (typeof client.markSaved === 'function') {
-          const marked = await client.markSaved()
+          const marked = await client.markSaved({
+            journalPosition: result.journalPosition,
+            journalEpoch: result.journalEpoch,
+          })
           if (!current()) return
           if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
             onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
           }
+          isCleanAfterSave = marked?.dirty === false
         }
+        if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) return
         dirtyRef.current = false
         onSaveSuccess()
       })
@@ -293,6 +304,16 @@ export function usePdfSave({
     const current = () => clientRef.current === client
     savingOwner.current = client
     setSavingClient(client)
+    let targetPath: string | null = null
+    const releaseExportGrantIfNeeded = (pathToRelease: string | null) => {
+      if (
+        pathToRelease
+        && !samePath(pathToRelease, filePath)
+        && !samePath(useEditorStore.getState().currentFile ?? '', pathToRelease)
+      ) {
+        releaseDocumentGrant(pathToRelease)
+      }
+    }
     try {
       discardFreshAnnotations()
       blurActiveTextEditor()
@@ -305,25 +326,40 @@ export function usePdfSave({
         ? exportedPdfName(filePath)
         : exportedImageName(filePath, uniquePages)
       const chosen = await desktopApi.files.selectSaveFile(defaultName)
+      targetPath = chosen?.path ?? null
       if (!current()) throw staleDocument()
-      const targetPath = chosen?.path ?? null
       if (!targetPath) throw new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled'))
 
-      let outputBytes: Uint8Array
-      if (format === 'pdf') {
-        const extracted = await client.extractPages(uniquePages)
+      discardFreshAnnotations()
+      blurActiveTextEditor()
+      flushBodyDrafts()
+      const outputBytes = await enqueuePdfSaveStep(mutationQueueRef, async () => {
         if (!current()) throw staleDocument()
-        outputBytes = new Uint8Array(extracted.data)
-      } else if (uniquePages.length === 1) {
-        const rendered = await client.render(uniquePages[0]!, EXPORT_PNG_TARGET_WIDTH, 0, {
-          priority: 'high',
-          includeWaeAnnotations: true,
-          format: 'png',
-        })
-        if (!current()) throw staleDocument()
-        if (!rendered.png) throw new Error('PNG render output missing')
-        outputBytes = new Uint8Array(rendered.png)
-      } else {
+        if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+        const livePageCount = getPageCount
+          ? getPageCount()
+          : (typeof client.pageCount === 'number' ? client.pageCount : null)
+        if (
+          livePageCount !== null
+          && uniquePages.some((pageIndex) => pageIndex < 0 || pageIndex >= livePageCount)
+        ) {
+          throw new MuPdfClientError('invalid-page', 'The requested PDF page is out of range')
+        }
+        if (format === 'pdf') {
+          const extracted = await client.extractPages(uniquePages)
+          if (!current()) throw staleDocument()
+          return new Uint8Array(extracted.data)
+        }
+        if (uniquePages.length === 1) {
+          const rendered = await client.render(uniquePages[0]!, EXPORT_PNG_TARGET_WIDTH, 0, {
+            priority: 'high',
+            includeWaeAnnotations: true,
+            format: 'png',
+          })
+          if (!current()) throw staleDocument()
+          if (!rendered.png) throw new Error('PNG render output missing')
+          return new Uint8Array(rendered.png)
+        }
         const { default: JSZip } = await import('jszip')
         const zip = new JSZip()
         for (const pageIndex of uniquePages) {
@@ -336,25 +372,23 @@ export function usePdfSave({
           if (!rendered.png) throw new Error('PNG render output missing')
           zip.file(`page-${pageIndex + 1}.png`, new Uint8Array(rendered.png))
         }
-        outputBytes = await zip.generateAsync({ type: 'uint8array' })
-      }
+        return zip.generateAsync({ type: 'uint8array' })
+      })
       if (!current()) throw staleDocument()
       await saveFileBuffer(targetPath, toArrayBuffer(outputBytes))
-      if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
-        releaseDocumentGrant(targetPath)
-      }
     } catch (cause) {
       if (current() && !(cause instanceof MuPdfClientError && ['export-cancelled', 'save-cancelled'].includes(cause.code))) {
         window.alert(errorMessage(cause))
       }
       throw cause
     } finally {
+      releaseExportGrantIfNeeded(targetPath)
       if (savingOwner.current === client) {
         savingOwner.current = null
         setSavingClient(null)
       }
     }
-  }, [blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, language, mutationQueueRef])
+  }, [blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, getPageCount, language, mutationQueueRef])
 
   return {
     saving: savingClient !== null && savingClient === clientRef.current,

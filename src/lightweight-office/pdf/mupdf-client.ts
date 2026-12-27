@@ -264,6 +264,10 @@ export class MuPdfWorkerClient {
   private readonly pooled: boolean
   private opened = false
   private documentPageCount: number | null = null
+
+  get pageCount(): number | null {
+    return this.documentPageCount
+  }
   private documentEpoch = 0
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -1140,18 +1144,21 @@ export class MuPdfWorkerClient {
   }
 
   async save(): Promise<PdfSaveResult> {
+    const extractJournalMeta = (res: PdfSaveResult) => ({
+      ...(typeof res.canUndo === 'boolean' ? { canUndo: res.canUndo } : {}),
+      ...(typeof res.canRedo === 'boolean' ? { canRedo: res.canRedo } : {}),
+      ...(typeof res.dirty === 'boolean' ? { dirty: res.dirty } : {}),
+      ...(typeof res.checkpointed === 'boolean' ? { checkpointed: res.checkpointed } : {}),
+      ...(typeof res.journalPosition === 'number' ? { journalPosition: res.journalPosition } : {}),
+      ...(typeof res.journalEpoch === 'number' ? { journalEpoch: res.journalEpoch } : {}),
+    })
     const threshold = ephemeralSaveThresholdBytes
     const first = await this.request<PdfSaveResult>(
       Number.isFinite(threshold)
         ? { type: 'save', ephemeralThresholdBytes: threshold }
         : { type: 'save' },
     )
-    const journalMeta = {
-      ...(typeof first.canUndo === 'boolean' ? { canUndo: first.canUndo } : {}),
-      ...(typeof first.canRedo === 'boolean' ? { canRedo: first.canRedo } : {}),
-      ...(typeof first.dirty === 'boolean' ? { dirty: first.dirty } : {}),
-      ...(typeof first.checkpointed === 'boolean' ? { checkpointed: first.checkpointed } : {}),
-    }
+    const journalMeta = extractJournalMeta(first)
     if (!first.needsOptimization) {
       return { data: first.data, ...journalMeta }
     }
@@ -1170,18 +1177,20 @@ export class MuPdfWorkerClient {
       }
       // Fall back to staged in-worker save (which itself falls back to rawBuffer on subsetting failure).
       const fallback = await this.request<PdfSaveResult>({ type: 'save' })
+      const fallbackMeta = extractJournalMeta(fallback)
       return {
         data: fallback.data,
-        ...(typeof fallback.canUndo === 'boolean' ? { canUndo: fallback.canUndo } : journalMeta),
-        ...(typeof fallback.canRedo === 'boolean' ? { canRedo: fallback.canRedo } : {}),
-        ...(typeof fallback.dirty === 'boolean' ? { dirty: fallback.dirty } : {}),
-        ...(typeof fallback.checkpointed === 'boolean' ? { checkpointed: fallback.checkpointed } : {}),
+        ...(Object.keys(fallbackMeta).length > 0 ? fallbackMeta : journalMeta),
       }
     }
   }
 
-  markSaved(): Promise<PdfMutationResult> {
-    return this.request({ type: 'markSaved' })
+  markSaved(options?: { journalPosition?: number; journalEpoch?: number }): Promise<PdfMutationResult> {
+    return this.request({
+      type: 'markSaved',
+      ...(options?.journalPosition !== undefined ? { journalPosition: options.journalPosition } : {}),
+      ...(options?.journalEpoch !== undefined ? { journalEpoch: options.journalEpoch } : {}),
+    })
   }
 
   dispose(): void {

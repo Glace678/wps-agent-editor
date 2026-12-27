@@ -78,13 +78,18 @@ export function withOperation(
   if (!state.journalEnabled || !state.document.hasPermission('annotate')) {
     throw new PdfWorkerError('annotation-denied', 'This PDF does not permit annotation changes')
   }
-  const previousPosition = typeof state.document.getJournal === 'function'
-    ? state.document.getJournal().position
-    : 0
+  const previousJournal = typeof state.document.getJournal === 'function'
+    ? state.document.getJournal()
+    : null
+  const previousPosition = previousJournal?.position ?? 0
+  const previousStepCount = previousJournal?.steps.length ?? 0
   state.document.beginOperation(name)
   try {
     operation()
     state.document.endOperation()
+    if (previousPosition < previousStepCount) {
+      state.journalEpoch = (state.journalEpoch ?? 0) + 1
+    }
     if (
       state.savedJournalPosition !== undefined
       && state.savedJournalPosition !== null
@@ -94,11 +99,16 @@ export function withOperation(
     }
   } catch (error) {
     state.document.abandonOperation()
+    const currentStepCount = typeof state.document.getJournal === 'function'
+      ? state.document.getJournal().steps.length
+      : previousStepCount
+    if (currentStepCount < previousStepCount) {
+      state.journalEpoch = (state.journalEpoch ?? 0) + 1
+    }
     if (
       state.savedJournalPosition !== undefined
       && state.savedJournalPosition !== null
-      && typeof state.document.getJournal === 'function'
-      && state.document.getJournal().steps.length < state.savedJournalPosition
+      && currentStepCount < state.savedJournalPosition
     ) {
       state.savedJournalPosition = null
     }

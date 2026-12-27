@@ -449,12 +449,178 @@ function testJournalCheckpointingAndDirtyAccuracy(): void {
   }
 }
 
+function testConcurrentSaveJournalSyncAndDivergence(): void {
+  const annotId = crypto.randomUUID()
+
+  // 1. Concurrent save sequence: Edit 1 -> saveDocument -> Edit 2 during disk write -> markDocumentSaved
+  {
+    const doc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf()))
+    const state: OpenDocumentState = {
+      documentId: 'concurrent-save-sync',
+      document: doc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      journalEpoch: 0,
+      // Threshold 2 would checkpoint if markDocumentSaved ignored journalPosition !== currentPosition.
+      saveCheckpointJournalSteps: 2,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      openResult(state)
+      withOperation(state, 'Edit 1', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 1'))
+      })
+      const saved = saveDocument(state)
+      assert.equal(saved.journalPosition, 1, 'saveDocument must capture exact journalPosition')
+      assert.equal(saved.journalEpoch, 0, 'saveDocument must capture exact journalEpoch')
+
+      // Edit 2 happens while disk write is in flight.
+      withOperation(state, 'Edit 2', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 2'))
+      })
+      assert.equal(state.document.getJournal().position, 2)
+
+      // Completing save records position 1 without checkpointing newer Edit 2.
+      const marked = markDocumentSaved(state, {
+        journalPosition: saved.journalPosition,
+        journalEpoch: saved.journalEpoch,
+      })
+      assert.equal(marked.checkpointed, false, 'must not checkpoint when newer unsaved edits exist')
+      assert.equal(state.savedJournalPosition, 1, 'savedJournalPosition must advance to saved position 1')
+      assert.equal(marked.dirty, true, 'document must remain dirty because Edit 2 is unsaved')
+
+      // Undoing Edit 2 returns memory to disk state (position 1) -> clean.
+      state.document.undo()
+      const afterUndo2 = mutationResult(state)
+      assert.equal(afterUndo2.dirty, false, 'undoing Edit 2 must report dirty === false')
+
+      // Undoing Edit 1 diverges from disk state (position 0 vs saved 1) -> dirty.
+      state.document.undo()
+      const afterUndo1 = mutationResult(state)
+      assert.equal(afterUndo1.dirty, true, 'undoing Edit 1 must report dirty === true')
+
+      // Redoing Edit 1 returns to saved position 1 -> clean again.
+      state.document.redo()
+      const afterRedo1 = mutationResult(state)
+      assert.equal(afterRedo1.dirty, false, 'redoing Edit 1 must restore dirty === false')
+    } finally {
+      state.fonts.clear()
+      destroyObject(state.document)
+    }
+  }
+
+  // 2. Mid-session checkpoint during in-flight disk write invalidates savedJournalPosition.
+  {
+    const doc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf()))
+    const state: OpenDocumentState = {
+      documentId: 'concurrent-save-checkpoint',
+      document: doc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      journalEpoch: 0,
+      maxJournalSteps: 3,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      openResult(state)
+      withOperation(state, 'Edit 1', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 1'))
+      })
+      const saved = saveDocument(state)
+      assert.equal(saved.journalPosition, 1)
+      assert.equal(saved.journalEpoch, 0)
+
+      // Trigger a mid-session checkpoint while disk write is in flight.
+      withOperation(state, 'Edit 2', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 2'))
+      })
+      withOperation(state, 'Edit 3', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 3'))
+      })
+      assert.equal(state.journalEpoch, 1, 'mid-session checkpoint must increment journalEpoch')
+
+      const marked = markDocumentSaved(state, {
+        journalPosition: saved.journalPosition,
+        journalEpoch: saved.journalEpoch,
+      })
+      assert.equal(marked.checkpointed, false)
+      assert.equal(state.savedJournalPosition, null, 'epoch mismatch must leave savedJournalPosition === null')
+      assert.equal(marked.dirty, true, 'epoch mismatch must leave dirty === true')
+    } finally {
+      state.fonts.clear()
+      destroyObject(state.document)
+    }
+  }
+
+  // 3. Undo-branch divergence during in-flight disk write invalidates savedJournalPosition.
+  {
+    const doc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf()))
+    const state: OpenDocumentState = {
+      documentId: 'concurrent-save-divergence',
+      document: doc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      journalEpoch: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      openResult(state)
+      withOperation(state, 'Edit 1', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 1'))
+      })
+      const saved = saveDocument(state)
+      assert.equal(saved.journalPosition, 1)
+      assert.equal(saved.journalEpoch, 0)
+
+      // Undo Edit 1 and apply a different Edit 2 on a diverged branch while disk write is in flight.
+      state.document.undo()
+      withOperation(state, 'Edit 2 diverged', () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Edit 2 diverged'))
+      })
+      assert.equal(state.document.getJournal().position, 1)
+      assert.ok((state.journalEpoch ?? 0) > 0, 'undo-branch divergence must increment journalEpoch')
+
+      const marked = markDocumentSaved(state, {
+        journalPosition: saved.journalPosition,
+        journalEpoch: saved.journalEpoch,
+      })
+      assert.equal(marked.checkpointed, false)
+      assert.equal(state.savedJournalPosition, null, 'undo-branch divergence must leave savedJournalPosition === null')
+      assert.equal(marked.dirty, true, 'undo-branch divergence must leave dirty === true')
+
+      // A subsequent save on the new branch captures the new epoch and succeeds cleanly.
+      const saved2 = saveDocument(state)
+      assert.equal(saved2.journalPosition, 1)
+      assert.equal(saved2.journalEpoch, state.journalEpoch)
+      const marked2 = markDocumentSaved(state, {
+        journalPosition: saved2.journalPosition,
+        journalEpoch: saved2.journalEpoch,
+      })
+      assert.equal(state.savedJournalPosition, 1)
+      assert.equal(marked2.dirty, false)
+    } finally {
+      state.fonts.clear()
+      destroyObject(state.document)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testFontLruEvictionPinningAndBuiltins()
   await testTransparentClientRetryOnEvictedFont()
   testRealMuPdfFontPinningAndEviction()
   testJournalCheckpointingAndDirtyAccuracy()
+  testConcurrentSaveJournalSyncAndDivergence()
   console.log('test-pdf-font-lru-and-journal-checkpoint: all checks passed')
 }
 
