@@ -89,6 +89,7 @@ export function useModalDialog<T extends HTMLElement>(
       : null
   } else if (!open && wasOpenRef.current) {
     wasOpenRef.current = false
+    previouslyFocusedRef.current = null
   }
 
   useEffect(() => {
@@ -96,6 +97,11 @@ export function useModalDialog<T extends HTMLElement>(
     const container = containerRef.current
     if (!container) return
     const previouslyFocused = previouslyFocusedRef.current
+      ?? (typeof document !== 'undefined'
+        && document.activeElement instanceof HTMLElement
+        && !container.contains(document.activeElement)
+        ? document.activeElement
+        : null)
 
     const existingIndex = activeDialogStack.indexOf(container)
     if (existingIndex !== -1) {
@@ -155,6 +161,9 @@ export function useModalDialog<T extends HTMLElement>(
         activeDialogStack.splice(stackIndex, 1)
       }
       if (previouslyFocused?.isConnected) previouslyFocused.focus({ preventScroll: true })
+      if (previouslyFocusedRef.current === previouslyFocused) {
+        previouslyFocusedRef.current = null
+      }
     }
   }, [open])
 

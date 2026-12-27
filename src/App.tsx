@@ -34,7 +34,27 @@ type EditMenuAction = Extract<
 >
 type ZoomMenuAction = Extract<OfficeActionId, 'zoomIn' | 'zoomOut' | 'zoomReset'>
 
-let lastFocusedEditable: HTMLElement | null = null
+let lastFocusedEditable: WeakRef<HTMLElement> | HTMLElement | null = null
+
+function setLastFocusedEditable(element: HTMLElement | null): void {
+  if (!element) {
+    lastFocusedEditable = null
+    return
+  }
+  lastFocusedEditable = typeof WeakRef === 'function' ? new WeakRef(element) : element
+}
+
+function readLastFocusedEditable(): HTMLElement | null {
+  if (!lastFocusedEditable) return null
+  if (typeof WeakRef === 'function' && lastFocusedEditable instanceof WeakRef) {
+    const element = lastFocusedEditable.deref() ?? null
+    if (!element) {
+      lastFocusedEditable = null
+    }
+    return element
+  }
+  return lastFocusedEditable as HTMLElement
+}
 
 function isMenuFocusTarget(target: EventTarget | null): boolean {
   return target instanceof Element
@@ -44,26 +64,28 @@ function isMenuFocusTarget(target: EventTarget | null): boolean {
 export function rememberFocusedEditable(target: EventTarget | null): void {
   if (isMenuFocusTarget(target)) return
   if (target instanceof HTMLElement && isEditable(target)) {
-    lastFocusedEditable = target
+    setLastFocusedEditable(target)
   } else {
-    lastFocusedEditable = null
+    setLastFocusedEditable(null)
   }
 }
 
 export function restoreFocusedEditable(): HTMLElement | null {
   const active = document.activeElement
   if (active instanceof HTMLElement && !isMenuFocusTarget(active) && isEditable(active)) {
-    lastFocusedEditable = active
+    setLastFocusedEditable(active)
     return active
   }
-  if (lastFocusedEditable && lastFocusedEditable.isConnected && isEditable(lastFocusedEditable)) {
+  const remembered = readLastFocusedEditable()
+  if (remembered && remembered.isConnected && isEditable(remembered)) {
     try {
-      lastFocusedEditable.focus({ preventScroll: true })
+      remembered.focus({ preventScroll: true })
     } catch {
-      lastFocusedEditable.focus()
+      remembered.focus()
     }
-    return lastFocusedEditable
+    return remembered
   }
+  setLastFocusedEditable(null)
   return null
 }
 
