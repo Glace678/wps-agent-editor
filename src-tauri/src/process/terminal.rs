@@ -883,10 +883,7 @@ fn spawn_reader(
                 }
             }
             coalescer.finish(&mut |text| emit_output(&session, text));
-            let code = terminate_session_child(&session);
-            remove_session_if_same(&session);
-            clear_orphan_marker(&session);
-            let _ = emit_exit(&session, code);
+            finish_reader_session(&session);
         })?;
     Ok(())
 }
@@ -941,12 +938,16 @@ fn spawn_reader(
             drain_coalesced_channel(rx, &session.output_bytes, &session.stopping, |text| {
                 emit_output(&session, text)
             });
-            let code = terminate_session_child(&session);
-            remove_session_if_same(&session);
-            clear_orphan_marker(&session);
-            let _ = emit_exit(&session, code);
+            finish_reader_session(&session);
         })?;
     Ok(())
+}
+
+fn finish_reader_session(session: &Arc<TerminalSession>) {
+    let code = terminate_session_child(session);
+    remove_session_if_same(session);
+    clear_orphan_marker(session);
+    let _ = emit_exit(session, code);
 }
 
 /// Poll `fd` and `wake_fd` for input. Returns true when `fd` is readable/hung up,
