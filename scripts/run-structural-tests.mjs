@@ -62,6 +62,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-perf-hotpaths.ts',
   'test-excel-print-controller.ts',
   'test-excel-save-conflict.ts',
+  'test-excel-serial-date-epoch.ts',
   'test-excel-shortcuts-f4-zoom-reset.mjs',
   'test-excel-sort-regressions.mjs',
   'test-excel-style-roundtrip.ts',

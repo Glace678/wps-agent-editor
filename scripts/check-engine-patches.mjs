@@ -241,6 +241,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('_dateResultSerials')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
+      && content.includes('if (v > DEC_31_9999 || v < 0) return null;')
       && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",

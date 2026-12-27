@@ -1,7 +1,16 @@
 diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
-index 5c9820b..dee3bcb 100644
+index 5c9820b..58eca47 100644
 --- a/node_modules/@fortune-sheet/core/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
+@@ -54175,7 +54175,7 @@ var make_ssf = function make_ssf(SSF) {
+   }
+   function parse_date_code(v, opts, b2) {
+     var _v$includes;
+-    if (v > DEC_31_9999 || v < JAN_1_1900) return null;
++    if (v > DEC_31_9999 || v < 0) return null;
+     var date = v | 0,
+       time = Math.floor(86400 * (v - date)),
+       dow = 0;
 @@ -56093,34 +56093,125 @@ function getFormulaRunList(updateValueArray, formulaCellInfoMap) {
    formulaRunList.reverse();
    return formulaRunList;
@@ -1660,9 +1669,18 @@ index 5c9820b..dee3bcb 100644
        handleFormulaStringPaste(ctx, clipboardData);
      } else {
 diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
-index 04113a1..6eeefea 100644
+index 04113a1..0d5bdbd 100644
 --- a/node_modules/@fortune-sheet/core/dist/index.js
 +++ b/node_modules/@fortune-sheet/core/dist/index.js
+@@ -54185,7 +54185,7 @@ var make_ssf = function make_ssf(SSF) {
+   }
+   function parse_date_code(v, opts, b2) {
+     var _v$includes;
+-    if (v > DEC_31_9999 || v < JAN_1_1900) return null;
++    if (v > DEC_31_9999 || v < 0) return null;
+     var date = v | 0,
+       time = Math.floor(86400 * (v - date)),
+       dow = 0;
 @@ -56103,34 +56103,125 @@ function getFormulaRunList(updateValueArray, formulaCellInfoMap) {
    formulaRunList.reverse();
    return formulaRunList;
