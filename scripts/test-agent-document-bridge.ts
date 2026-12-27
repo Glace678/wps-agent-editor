@@ -1059,18 +1059,20 @@ async function verifyOperationAndRequestIdDeduplication(): Promise<void> {
   )
   assert.equal(terminalAttempts, 1)
 
+  // Medium-tier default when navigator.deviceMemory is unavailable (max 64 settled operations).
+  const defaultCap = AGENT_BRIDGE_SETTLED_CACHE_BUDGETS.medium.maxEntries
   const lruQueue = new LiveOperationQueue()
   let lruExecutions = 0
-  for (let i = 0; i < 128; i++) {
+  for (let i = 0; i < defaultCap; i++) {
     await lruQueue.enqueue({ operationId: `op-lru-${i}` }, () => {
       lruExecutions += 1
       return i
     })
   }
   assert.equal(await lruQueue.enqueue({ operationId: 'op-lru-0' }, () => 999), 0)
-  await lruQueue.enqueue({ operationId: 'op-lru-128' }, () => {
+  await lruQueue.enqueue({ operationId: `op-lru-${defaultCap}` }, () => {
     lruExecutions += 1
-    return 128
+    return defaultCap
   })
   assert.equal(await lruQueue.enqueue({ operationId: 'op-lru-0' }, () => 999), 0)
   assert.equal(await lruQueue.enqueue({ operationId: 'op-lru-1' }, () => 1001), 1001)
