@@ -667,17 +667,23 @@ export function ExcelCircularColorPicker({
 }
 
 /** Mount root registry so roots can be properly cleaned up */
-const activeRoots = new WeakMap<HTMLElement, Root>()
+interface ActivePickerMount {
+  root: Root
+  markDisposed: () => void
+}
+
+const activeRoots = new WeakMap<HTMLElement, ActivePickerMount>()
 
 function disposeActiveRoot(container: HTMLElement) {
-  const root = activeRoots.get(container)
-  if (!root) return
+  const active = activeRoots.get(container)
+  if (!active) return
+  active.markDisposed()
+  activeRoots.delete(container)
   try {
-    root.unmount()
+    active.root.unmount()
   } catch {
     // FortuneSheet can remove the popup children before our decorator re-runs.
   }
-  activeRoots.delete(container)
 }
 
 function getLegacyColorPickerElements(container: HTMLElement) {
@@ -750,7 +756,11 @@ export function mountExcelCircularColorPicker(
     container.appendChild(mountPoint)
   }
 
+  let disposed = false
+  const isStaleMount = () => disposed || !container.contains(mountPoint)
+
   const handleSelect = (color: string) => {
+    if (isStaleMount()) return
     const { nativeInput } = getLegacyColorPickerElements(container)
     if (nativeInput) {
       const nativeSetter = Object.getOwnPropertyDescriptor(
@@ -765,6 +775,7 @@ export function mountExcelCircularColorPicker(
   }
 
   const handleConfirm = (color: string) => {
+    if (isStaleMount()) return
     handleSelect(color)
     if (options?.onConfirm) {
       options.onConfirm(color)
@@ -775,6 +786,7 @@ export function mountExcelCircularColorPicker(
   }
 
   const handleReset = () => {
+    if (isStaleMount()) return
     if (options?.onReset) {
       options.onReset()
     } else {
@@ -784,7 +796,12 @@ export function mountExcelCircularColorPicker(
   }
 
   const root = createRoot(mountPoint)
-  activeRoots.set(container, root)
+  activeRoots.set(container, {
+    root,
+    markDisposed: () => {
+      disposed = true
+    },
+  })
 
   root.render(
     <ExcelCircularColorPicker
@@ -801,10 +818,8 @@ export function mountExcelCircularColorPicker(
  * Unmount ExcelCircularColorPicker if the container is removed.
  */
 export function unmountExcelCircularColorPicker(container: HTMLElement): void {
-  const root = activeRoots.get(container)
-  if (root) {
-    root.unmount()
-    activeRoots.delete(container)
+  if (activeRoots.has(container)) {
+    disposeActiveRoot(container)
     delete container.dataset.excelCircularColorPickerMounted
   }
 }
