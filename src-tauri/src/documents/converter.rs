@@ -38,12 +38,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-    task::JoinHandle,
-    time::Instant,
-};
+use tokio::{io::AsyncReadExt, process::Command, time::Instant};
 
 const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(90);

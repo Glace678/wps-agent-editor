@@ -1,6 +1,9 @@
 use crate::{
     error::{codes, AppError, AppResult},
-    process::reaper::{self, OUTPUT_LIMIT_BYTES},
+    process::{
+        join_capped_output, read_capped_stream,
+        reaper::{self, OUTPUT_LIMIT_BYTES},
+    },
 };
 use serde::Serialize;
 use std::{
@@ -9,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 
 /// Time budget for a compile step. Cold `kotlinc` / large `javac` / first
 /// `go build` / `swift` runs routinely exceed 30 s, so compilation gets its
@@ -446,11 +449,11 @@ async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOu
     let stdout_task = child
         .stdout
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, OUTPUT_LIMIT_BYTES)));
     let stderr_task = child
         .stderr
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, OUTPUT_LIMIT_BYTES)));
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => Some(status),
         Ok(Err(error)) => {
@@ -494,23 +497,6 @@ async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOu
     .await
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = OUTPUT_LIMIT_BYTES.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..count.min(remaining)]);
-                truncated |= count > remaining;
-            }
-        }
-    }
-    (kept, truncated)
-}
-
 async fn output_from_tasks(
     stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
     stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
@@ -518,8 +504,8 @@ async fn output_from_tasks(
     extra_error: Option<String>,
     failure_code: &'static str,
 ) -> CommandOutput {
-    let (stdout, stdout_truncated) = join_output(stdout_task).await;
-    let (stderr, stderr_truncated) = join_output(stderr_task).await;
+    let (stdout, stdout_truncated) = join_capped_output(stdout_task, OUTPUT_DRAIN_TIMEOUT).await;
+    let (stderr, stderr_truncated) = join_capped_output(stderr_task, OUTPUT_DRAIN_TIMEOUT).await;
     let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
     let has_extra_error = extra_error.is_some();
     if let Some(extra) = extra_error {
@@ -541,23 +527,6 @@ async fn output_from_tasks(
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr,
         error_code: (!success).then_some(failure_code),
-    }
-}
-
-async fn join_output(task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    let Some(mut task) = task else {
-        return (Vec::new(), false);
-    };
-    match tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            // The child exited but a descendant still holds the pipe. Abort the
-            // read task and return whatever was captured, flagged truncated so
-            // the result message explains the missing tail.
-            task.abort();
-            (Vec::new(), true)
-        }
     }
 }
 

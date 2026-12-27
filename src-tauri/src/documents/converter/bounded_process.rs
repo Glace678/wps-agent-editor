@@ -74,14 +74,18 @@ async fn run_bounded_command(
     let mut child = command.spawn()?;
     let pid = child.id();
     reaper::bind_tokio_child(&child);
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+    let stdout_task = child.stdout.take().map(|stream| {
+        tokio::spawn(crate::process::read_capped_stream(
+            stream,
+            MAX_DIAGNOSTIC_BYTES,
+        ))
+    });
+    let stderr_task = child.stderr.take().map(|stream| {
+        tokio::spawn(crate::process::read_capped_stream(
+            stream,
+            MAX_DIAGNOSTIC_BYTES,
+        ))
+    });
 
     let deadline = tokio::time::sleep_until(Instant::now() + timeout);
     tokio::pin!(deadline);
@@ -107,8 +111,18 @@ async fn run_bounded_command(
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
-    let stdout = join_capture(stdout_task).await;
-    let stderr = join_capture(stderr_task).await;
+    let (stdout_bytes, stdout_truncated) =
+        crate::process::join_capped_output(stdout_task, OUTPUT_DRAIN_TIMEOUT).await;
+    let (stderr_bytes, stderr_truncated) =
+        crate::process::join_capped_output(stderr_task, OUTPUT_DRAIN_TIMEOUT).await;
+    let stdout = CapturedOutput {
+        bytes: stdout_bytes,
+        truncated: stdout_truncated,
+    };
+    let stderr = CapturedOutput {
+        bytes: stderr_bytes,
+        truncated: stderr_truncated,
+    };
     Ok(ProcessResult {
         status,
         stdout,
@@ -116,41 +130,6 @@ async fn run_bounded_command(
         timed_out,
         output_limit_bytes,
     })
-}
-
-pub(super) async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> CapturedOutput {
-    let mut output = CapturedOutput::default();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = MAX_DIAGNOSTIC_BYTES.saturating_sub(output.bytes.len());
-                output
-                    .bytes
-                    .extend_from_slice(&buffer[..count.min(remaining)]);
-                output.truncated |= count > remaining;
-            }
-        }
-    }
-    output
-}
-
-async fn join_capture(task: Option<JoinHandle<CapturedOutput>>) -> CapturedOutput {
-    let Some(mut task) = task else {
-        return CapturedOutput::default();
-    };
-    match tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => CapturedOutput::default(),
-        Err(_) => {
-            task.abort();
-            CapturedOutput {
-                bytes: Vec::new(),
-                truncated: true,
-            }
-        }
-    }
 }
 
 pub(super) async fn command_version(executable: &Path, args: &[OsString]) -> Option<String> {

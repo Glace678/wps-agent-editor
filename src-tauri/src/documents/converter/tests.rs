@@ -325,9 +325,10 @@ async fn invalid_spreadsheet_extension_is_rejected() {
 #[tokio::test]
 async fn capped_reader_discards_excess_without_growing_buffer() {
     let bytes = vec![b'x'; MAX_DIAGNOSTIC_BYTES + 8192];
-    let output = read_capped(std::io::Cursor::new(bytes)).await;
-    assert_eq!(output.bytes.len(), MAX_DIAGNOSTIC_BYTES);
-    assert!(output.truncated);
+    let (kept, truncated) =
+        crate::process::read_capped_stream(std::io::Cursor::new(bytes), MAX_DIAGNOSTIC_BYTES).await;
+    assert_eq!(kept.len(), MAX_DIAGNOSTIC_BYTES);
+    assert!(truncated);
 }
 
 #[tokio::test]
