@@ -229,17 +229,20 @@ function calculateAnchoredScroll(params: {
     /ZOOM_SETTLE_MS/,
     'WordDocumentLayout must not delay fitsTwoPages evaluation with ZOOM_SETTLE_MS',
   )
-  assert.match(layout, /coverWithPagesClone/, 'WordDocumentLayout must cover mode switches with a page clone')
-  assert.match(layout, /cloneNode\(true\)/, 'WordDocumentLayout must deep-clone the pages host as cover')
+  assert.doesNotMatch(
+    layout,
+    /coverWithPagesClone|cloneNode\(true\)|data-word-mode-swap-cover|wordModeSwapCover/,
+    'WordDocumentLayout must not mount an invisible deep-cloned swap cover overlay',
+  )
+  assert.match(
+    layout,
+    /savedVirtualizationEnabledRef/,
+    'WordDocumentLayout must save and restore virtualization.enabled across book <-> vertical mode swaps',
+  )
   assert.match(layout, /captureScrollAnchor/, 'WordDocumentLayout must capture a scroll anchor before switching')
   assert.match(layout, /restoreScrollAnchor/, 'WordDocumentLayout must restore the scroll anchor after switching')
   assert.match(layout, /syncWordLayoutWithZoom/, 'WordDocumentLayout must export syncWordLayoutWithZoom for atomic threshold transitions')
   assert.match(layout, /\.super-editor-container\.contained/, 'WordDocumentLayout must target the real scroll container .super-editor-container.contained')
-  assert.match(
-    layout,
-    /data-word-mode-swap-cover|wordModeSwapCover/,
-    'cover clone must be tagged for easy inspection/cleanup',
-  )
 }
 
 console.log('PASS  Word seamless zoom and anti-jitter / anti-blackscreen assertions passed')

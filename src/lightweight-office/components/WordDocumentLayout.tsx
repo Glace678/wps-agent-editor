@@ -38,11 +38,6 @@ const DEFAULT_TWO_PAGE_BASE_WIDTH =
 /** onReady 后 PresentationEditor / 对开 DOM 可能尚未就绪，轮询等待 */
 const APPLY_RETRY_MS = 120
 const APPLY_RETRY_LIMIT = 25
-/**
- * 模式切换后保留克隆覆盖层的时间：引擎已同步完成重绘与滚动锚定，
- * 透明覆盖层保留短暂窗口供过渡采样与无白帧兜底，随后自动撤除。
- */
-const MODE_SWAP_COVER_MS = 180
 /** paginationUpdate 事件丢失时的兜底超时（正常在同步重绘或事件回调里立即收尾）。 */
 const MODE_SWAP_FALLBACK_MS = 900
 
@@ -212,36 +207,6 @@ export function restoreScrollAnchor(
   }
 }
 
-/**
- * 模式切换时挂载页面宿主深克隆覆盖层（不随滚动移动、不接收指针事件），
- * 配合引擎同步 setLayoutMode 重绘与同步滚动锚定，保证双页↔单页切换全程无闪跳。
- * 返回撤收函数。
- */
-function coverWithPagesClone(container: HTMLElement, pagesHost: HTMLElement): () => void {
-  const clone = pagesHost.cloneNode(true) as HTMLElement
-  clone.removeAttribute('id')
-  clone.classList.remove('presentation-editor__pages')
-  for (const el of Array.from(
-    clone.querySelectorAll<HTMLElement>('.superdoc-page, .superdoc-spread, [data-page-index]'),
-  )) {
-    el.classList.remove('superdoc-page', 'superdoc-spread')
-    el.removeAttribute('data-page-index')
-  }
-  clone.setAttribute('aria-hidden', 'true')
-  clone.dataset.wordModeSwapCover = 'true'
-  const containerRect = container.getBoundingClientRect()
-  const hostRect = pagesHost.getBoundingClientRect()
-  clone.style.position = 'absolute'
-  clone.style.margin = '0'
-  clone.style.pointerEvents = 'none'
-  clone.style.opacity = '0'
-  clone.style.zIndex = '30'
-  clone.style.left = `${hostRect.left - containerRect.left}px`
-  clone.style.top = `${hostRect.top - containerRect.top}px`
-  container.appendChild(clone)
-  return () => clone.remove()
-}
-
 export interface WordLayoutZoomSyncOptions {
   nextPercent: number
   anchorCoords?: { x: number; y: number }
@@ -293,7 +258,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   const totalPagesRef = useRef(totalPages)
   const modeRef = useRef<WordPageLayoutMode>('vertical')
   const twoPageBaseWidthRef = useRef(DEFAULT_TWO_PAGE_BASE_WIDTH)
-  const coverCleanupRef = useRef<(() => void) | null>(null)
+  const savedVirtualizationEnabledRef = useRef<boolean | null>(null)
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   zoomFactorRef.current = zoom
   totalPagesRef.current = totalPages
@@ -404,9 +369,25 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
           ? captureScrollAnchor(viewport, pagesHost, options?.anchorCoords, prevZoom)
           : null
 
-      coverCleanupRef.current?.()
-      const removeCover = container && pagesHost ? coverWithPagesClone(container, pagesHost) : null
-      coverCleanupRef.current = removeCover
+      const virtualization = presentation.getLayoutOptions?.()?.virtualization
+      let savedVirtualizationHere = false
+      let restoredVirtualizationPrev: boolean | undefined
+      let didRestoreVirtualization = false
+      if (next === 'book') {
+        if (
+          savedVirtualizationEnabledRef.current === null &&
+          typeof virtualization?.enabled === 'boolean'
+        ) {
+          savedVirtualizationEnabledRef.current = virtualization.enabled
+          savedVirtualizationHere = true
+        }
+      } else if (next === 'vertical' && savedVirtualizationEnabledRef.current !== null) {
+        if (virtualization && typeof virtualization === 'object') {
+          restoredVirtualizationPrev = virtualization.enabled
+          virtualization.enabled = savedVirtualizationEnabledRef.current
+          didRestoreVirtualization = true
+        }
+      }
 
       try {
         if (Math.round(superdoc.getZoom()) !== targetPercent) {
@@ -416,9 +397,17 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         presentation.setLayoutMode(next)
       } catch (err) {
         console.warn('[WordDocumentLayout] setLayoutMode 失败:', err)
-        removeCover?.()
-        if (coverCleanupRef.current === removeCover) coverCleanupRef.current = null
+        if (savedVirtualizationHere) {
+          savedVirtualizationEnabledRef.current = null
+        }
+        if (didRestoreVirtualization && virtualization && typeof virtualization === 'object') {
+          virtualization.enabled = restoredVirtualizationPrev
+        }
         return false
+      }
+
+      if (next === 'vertical' && savedVirtualizationEnabledRef.current !== null) {
+        savedVirtualizationEnabledRef.current = null
       }
 
       container.dataset.wordLayoutMode = next
@@ -445,7 +434,43 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         const page = ph.querySelector<HTMLElement>(
           `.superdoc-page[data-page-index="${anchor.pageIndex}"]`,
         )
-        if (!page) return false
+        if (!page) {
+          // Virtualization enabled on book -> vertical may initially mount pages around
+          // the previous (smaller) book scrollTop. Jump scrollTop to the estimated offset
+          // of anchor.pageIndex so the virtualizer mounts it for exact restoration.
+          const ordered = getOrderedPages(ph)
+          if (ordered.length > 0) {
+            const first = ordered[0]
+            const firstIdx = Number.parseInt(first.dataset.pageIndex ?? '', 10)
+            if (Number.isFinite(firstIdx)) {
+              const firstRect = first.getBoundingClientRect()
+              let stride = firstRect.height + 24 * nextZoom
+              if (ordered.length >= 2) {
+                const second = ordered[1]
+                const secondIdx = Number.parseInt(second.dataset.pageIndex ?? '', 10)
+                if (Number.isFinite(secondIdx) && secondIdx !== firstIdx) {
+                  const measured =
+                    (second.getBoundingClientRect().top - firstRect.top) / (secondIdx - firstIdx)
+                  if (Number.isFinite(measured) && measured > 0) stride = measured
+                }
+              }
+              const vpRect = vp.getBoundingClientRect()
+              const scale =
+                nextZoom > 0 && typeof anchor.zoom === 'number' && anchor.zoom > 0
+                  ? nextZoom / anchor.zoom
+                  : 1
+              const estimatedTop = firstRect.top + (anchor.pageIndex - firstIdx) * stride
+              const desiredTop =
+                typeof anchor.cursorOffsetY === 'number' &&
+                typeof anchor.pageOffsetFromCursorY === 'number'
+                  ? vpRect.top + anchor.cursorOffsetY + anchor.pageOffsetFromCursorY * scale
+                  : vpRect.top + anchor.deltaY * scale
+              vp.scrollTop += estimatedTop - desiredTop
+              vp.dispatchEvent(new Event('scroll'))
+            }
+          }
+          return false
+        }
         restoreScrollAnchor(vp, ph, anchor, nextZoom)
         return true
       }
@@ -455,24 +480,41 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
 
       let settled = false
       let paginationHandler: (() => void) | null = null
+      let rafId: number | null = null
       const finish = () => {
         if (settled) return
         settled = true
         if (paginationHandler) presentation.off?.('paginationUpdate', paginationHandler)
         paginationHandler = null
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
         if (!anchoredImmediately) {
           correct()
         }
-        later(() => {
-          removeCover?.()
-          if (coverCleanupRef.current === removeCover) coverCleanupRef.current = null
-        }, MODE_SWAP_COVER_MS)
       }
 
       if (anchoredImmediately) {
         finish()
       } else {
-        paginationHandler = () => finish()
+        let rafAttempts = 0
+        const pollVirtualizedAnchor = () => {
+          rafId = null
+          if (settled) return
+          if (correct()) {
+            finish()
+            return
+          }
+          rafAttempts += 1
+          if (rafAttempts < 10) {
+            rafId = requestAnimationFrame(pollVirtualizedAnchor)
+          }
+        }
+        rafId = requestAnimationFrame(pollVirtualizedAnchor)
+        paginationHandler = () => {
+          if (correct()) finish()
+        }
         presentation.on?.('paginationUpdate', paginationHandler)
         later(finish, MODE_SWAP_FALLBACK_MS)
       }
@@ -508,6 +550,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
 
       if (appliedRef.current.superdoc !== superdoc) {
         appliedRef.current = { superdoc, mode: 'vertical' }
+        savedVirtualizationEnabledRef.current = null
       }
       if (appliedRef.current.mode === nextMode) {
         return false
@@ -530,11 +573,13 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   useLayoutEffect(() => {
     if (!superdoc) {
       appliedRef.current = { superdoc: null, mode: null }
+      savedVirtualizationEnabledRef.current = null
       return
     }
     if (appliedRef.current.superdoc !== superdoc) {
       // 新实例的画布默认就是 vertical
       appliedRef.current = { superdoc, mode: 'vertical' }
+      savedVirtualizationEnabledRef.current = null
     }
 
     let cancelled = false
@@ -575,8 +620,6 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current)
       for (const id of timersRef.current) clearTimeout(id)
       timersRef.current.clear()
-      coverCleanupRef.current?.()
-      coverCleanupRef.current = null
     },
     [],
   )

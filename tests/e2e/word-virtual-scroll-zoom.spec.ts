@@ -292,3 +292,151 @@ test('20-page DOCX virtualized scroll stays aligned with viewport at 50% and 150
 
   expect(pageErrors, `page errors: ${pageErrors.map((e) => e.message).join('; ')}`).toEqual([])
 })
+
+test('20-page DOCX 100% -> 50% -> 100% round-trip restores virtualization and mounts zero swap covers', async ({
+  page,
+}) => {
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/?session=word', { waitUntil: 'domcontentloaded' })
+
+  await expect
+    .poll(
+      () => page.locator('.presentation-editor__pages .superdoc-page[data-page-index]').count(),
+      { timeout: 45_000 },
+    )
+    .toBeGreaterThanOrEqual(2)
+  await expect(page.locator('.word-document-layout')).toHaveAttribute(
+    'data-word-page-count',
+    String(PAGE_COUNT),
+    { timeout: 30_000 },
+  )
+
+  await waitForInitialLayoutSettled(page)
+
+  const readVirtualizationState = async () =>
+    page.evaluate(() => {
+      const layoutEl = document.querySelector<HTMLElement>('.word-document-layout')
+      let virtualizationEnabled: boolean | null = null
+      if (layoutEl) {
+        const fiberKey = Object.keys(layoutEl).find((k) => k.startsWith('__reactFiber$'))
+        type FiberLike = {
+          return?: FiberLike | null
+          alternate?: FiberLike | null
+          memoizedProps?: Record<string, unknown>
+        }
+        let fiber: FiberLike | null = fiberKey
+          ? ((layoutEl as unknown as Record<string, FiberLike>)[fiberKey] ?? null)
+          : null
+        for (let depth = 0; depth < 15 && fiber; depth += 1) {
+          const superdoc = (fiber.memoizedProps?.superdoc ?? fiber.alternate?.memoizedProps?.superdoc) as
+            | {
+                activeEditor?: {
+                  presentationEditor?: {
+                    getLayoutOptions?: () => { virtualization?: { enabled?: boolean } } | null
+                  } | null
+                } | null
+              }
+            | undefined
+          if (superdoc?.activeEditor?.presentationEditor?.getLayoutOptions) {
+            const enabled = superdoc.activeEditor.presentationEditor.getLayoutOptions()?.virtualization?.enabled
+            virtualizationEnabled = typeof enabled === 'boolean' ? enabled : null
+            break
+          }
+          fiber = fiber.return ?? null
+        }
+      }
+      const mountedPages = document.querySelectorAll(
+        '.presentation-editor__pages:not([data-word-mode-swap-cover]) .superdoc-page[data-page-index]',
+      ).length
+      const hasVirtualSpacers = Boolean(
+        document.querySelector('[data-virtual-spacer="top"]')
+        && document.querySelector('[data-virtual-spacer="bottom"]'),
+      )
+      return {
+        mode: layoutEl?.getAttribute('data-word-layout-mode') ?? null,
+        virtualizationEnabled,
+        mountedPages,
+        hasVirtualSpacers,
+      }
+    })
+
+  // Record initial virtualized state at 100% zoom
+  const initial = await readVirtualizationState()
+  expect(initial.mode).toBe('vertical')
+  expect(initial.virtualizationEnabled).toBe(true)
+  expect(initial.hasVirtualSpacers).toBe(true)
+  expect(initial.mountedPages).toBeGreaterThan(0)
+  expect(initial.mountedPages).toBeLessThan(PAGE_COUNT)
+
+  // Observe any [data-word-mode-swap-cover] nodes appended during mode swaps
+  await page.evaluate(() => {
+    const tracker = { coverAppends: 0, coverClonedNodes: 0 }
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of Array.from(record.addedNodes)) {
+          if (node instanceof Element && node.matches('[data-word-mode-swap-cover]')) {
+            tracker.coverAppends += 1
+            tracker.coverClonedNodes += 1 + node.querySelectorAll('*').length
+          }
+        }
+      }
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+    Object.assign(window, { __wordSwapCoverTracker: { tracker, observer } })
+  })
+
+  // Zoom 100% -> 50% (enters book mode at 1440x900)
+  await setWordZoomPercent(page, 50)
+  await expect(page.locator('.word-document-layout')).toHaveAttribute(
+    'data-word-layout-mode',
+    'book',
+    { timeout: 15_000 },
+  )
+  await expect.poll(() => page.locator('.superdoc-spread').count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+
+  // Zoom 50% -> 100% (returns to vertical mode)
+  await setWordZoomPercent(page, 100)
+  await expect(page.locator('.word-document-layout')).toHaveAttribute(
+    'data-word-layout-mode',
+    'vertical',
+    { timeout: 15_000 },
+  )
+  await expect.poll(() => page.locator('.superdoc-spread').count(), { timeout: 15_000 }).toBe(0)
+
+  const afterReturn = await readVirtualizationState()
+  const coverStats = await page.evaluate(() => {
+    const holder = (
+      window as unknown as {
+        __wordSwapCoverTracker?: {
+          tracker: { coverAppends: number; coverClonedNodes: number }
+          observer: MutationObserver
+        }
+      }
+    ).__wordSwapCoverTracker
+    holder?.observer.disconnect()
+    return holder?.tracker ?? { coverAppends: -1, coverClonedNodes: -1 }
+  })
+
+  expect(
+    afterReturn.virtualizationEnabled,
+    `virtualization.enabled must be restored after book -> vertical return (got ${JSON.stringify(afterReturn)})`,
+  ).toBe(true)
+  expect(
+    afterReturn.hasVirtualSpacers,
+    `virtual spacers must be restored after book -> vertical return (got ${JSON.stringify(afterReturn)})`,
+  ).toBe(true)
+  expect(
+    afterReturn.mountedPages,
+    `mounted .superdoc-page count must remain virtualized (< ${PAGE_COUNT}), initial=${initial.mountedPages}, afterReturn=${afterReturn.mountedPages}`,
+  ).toBeLessThan(PAGE_COUNT)
+  expect(afterReturn.mountedPages).toBeLessThanOrEqual(initial.mountedPages + 2)
+  expect(
+    coverStats.coverAppends,
+    `zero [data-word-mode-swap-cover] nodes may be appended during mode swaps (got ${JSON.stringify(coverStats)})`,
+  ).toBe(0)
+
+  expect(pageErrors, `page errors: ${pageErrors.map((e) => e.message).join('; ')}`).toEqual([])
+})

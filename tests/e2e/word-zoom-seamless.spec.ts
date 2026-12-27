@@ -8,7 +8,7 @@ import { e2eTestTimeout } from './support/timeouts'
  * Word 无感缩放端到端验证：
  * - Ctrl+滚轮 跨 60% 双页阈值缩放，期间页面 DOM 不得被整批重建（整批重绘=闪烁根源）；
  * - book（双页）排版从第 1 页起两页一排（无「封面单页」闪现）；
- * - 双页↔单页切换时克隆覆盖层在位（[data-word-mode-swap-cover]），
+ * - 双页↔单页切换同步完成重绘（不再挂载无用的 [data-word-mode-swap-cover] 克隆覆盖层），
  *   且切换后滚动锚点页保持在视口顶部附近。
  *
  * 注意：Playwright 的 page.mouse.wheel 在按住 Control 时，部分平台/浏览器
@@ -373,9 +373,12 @@ async function measureBlankBelowLastPage(page: Page): Promise<number> {
                 sc.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom,
               )
             : Number.NaN
-          // 恢复原滚动位置，避免干扰后续锚点断言
+          // 恢复原滚动位置并等待虚拟窗重绘，避免干扰后续锚点断言
           sc.scrollTop = previousScrollTop
-          resolve(blank)
+          sc.dispatchEvent(new Event('scroll'))
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => resolve(blank))
+          })
         })
       })
     })
@@ -655,24 +658,12 @@ test('Word zoom across the two-page threshold is seamless (no page rebuild, pair
     `expected exactly 2 page-rebuild episodes (mode switches), got ${JSON.stringify(rebuildEpisodes)}`,
   ).toBe(2)
 
-  // 覆盖层：每次模式切换（两次 rebuild 事件）期间都必须有克隆覆盖帧，
-  // 且结束时已撤收。不能只看"全程出现过若干帧"——要逐次切换各自覆盖。
-  for (const [i, ep] of rebuildEpisodes.entries()) {
-    const coversInWindow = summary.frames.filter(
-      (f) => f.t >= ep.t0 - 200 && f.t <= ep.t1 + 500 && f.cover > 0,
-    )
-    expect(
-      coversInWindow.length,
-      `mode switch #${i + 1} at t=[${Math.round(ep.t0)},${Math.round(ep.t1)}] must show a clone cover`,
-    ).toBeGreaterThan(0)
-  }
+  // 覆盖层已移除：整个缩放与模式切换窗口内不得挂载任何 [data-word-mode-swap-cover] 克隆节点。
   const coverFrames = summary.frames.filter((f) => f.cover > 0)
-  const lastCover = Math.max(...coverFrames.map((f) => f.t))
-  const lastFrame = summary.frames[summary.frames.length - 1]
   expect(
-    lastFrame.t - lastCover,
-    'cover must be removed after the final switch',
-  ).toBeGreaterThan(300)
+    coverFrames.length,
+    `mode switches must not mount invisible [data-word-mode-swap-cover] clones, got ${JSON.stringify(coverFrames)}`,
+  ).toBe(0)
 
   // 滚动锚点：放大回单页后，视口顶部页与双页时锚定页一致（±3 页容差）
   const before = summary.anchor.beforeZoomIn
