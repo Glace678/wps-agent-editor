@@ -159,6 +159,7 @@ export const STRUCTURAL_TESTS = [
   'test-use-popover-scroll-focus.mjs',
   'test-window-events-lifecycle.ts',
   'test-word-agent-ops.ts',
+  'test-word-alignment-policy.ts',
   'test-word-dirty-state.ts',
   'test-word-dom-observers.mjs',
   'test-word-font-size-input.ts',
