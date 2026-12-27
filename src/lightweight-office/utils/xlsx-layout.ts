@@ -3,6 +3,7 @@ import type { WorksheetViewFrozen } from 'exceljs'
 import JSZip from 'jszip'
 import type { Cell, Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
+import { XlsxArchiveSession } from './xlsx-archive-session'
 import { EXCEL_COLUMN_WIDTH_PX_FACTOR, EXCEL_COLUMN_WIDTH_PX_PADDING, EXCEL_MAX_COLUMN, EXCEL_MAX_ROW, POINT_TO_PIXEL, excelColumnWidthToPixels, indexToColumnLetters, parseCellAddress, type ExcelRangeModel, validCellCoord } from './xlsx-coordinates'
 
 interface MergeRect {
@@ -414,11 +415,6 @@ function parseXmlAttributes(attrText: string): Record<string, string> {
   return attrs
 }
 
-function normalizeWorkbookRelTarget(target: string): string {
-  const cleaned = target.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '')
-  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
-}
-
 function resolveFilterRange(
   filterSelect: Sheet['filter_select'],
 ): { r1: number; r2: number; c1: number; c2: number } | null {
@@ -554,53 +550,32 @@ function parseRawAutoFilterFromSheetXml(xml: string): RawWorksheetAutoFilter | n
  */
 export async function extractRawWorksheetAutoFilters(
   buffer: ArrayBuffer,
+  session?: XlsxArchiveSession,
 ): Promise<Map<number, RawWorksheetAutoFilter> | undefined> {
-  let zip: JSZip
+  const activeSession = session ?? new XlsxArchiveSession(buffer)
   try {
-    zip = await JSZip.loadAsync(buffer)
-  } catch {
-    return undefined
-  }
+    let sheetPaths: readonly string[]
+    try {
+      sheetPaths = await activeSession.getWorksheetPaths()
+    } catch {
+      return undefined
+    }
 
-  const sheetPaths: string[] = []
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  if (workbookXml && relsXml) {
-    const relTargets = new Map<string, string>()
-    const relRe = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*?)\/?>/gi
-    let relMatch: RegExpExecArray | null
-    while ((relMatch = relRe.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(relMatch[1] ?? '')
-      if (attrs.Id && attrs.Target) {
-        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
+    const result = new Map<number, RawWorksheetAutoFilter>()
+    for (let index = 0; index < sheetPaths.length; index += 1) {
+      try {
+        const xml = await activeSession.readWorksheetXml(index)
+        if (!xml || !/autoFilter/i.test(xml)) continue
+        const parsed = parseRawAutoFilterFromSheetXml(xml)
+        if (parsed) result.set(index, parsed)
+      } catch {
+        // Swallow per-sheet parse failures so workbook opening never crashes.
       }
     }
-    const sheetRe = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/?>/gi
-    let sheetMatch: RegExpExecArray | null
-    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
-      const attrs = parseXmlAttributes(sheetMatch[1] ?? '')
-      const relId = attrs['r:id'] ?? attrs.id
-      const target = relId ? relTargets.get(relId) : undefined
-      sheetPaths.push(target ?? '')
-    }
+    return result.size > 0 ? result : undefined
+  } finally {
+    if (!session) activeSession.dispose()
   }
-
-  const result = new Map<number, RawWorksheetAutoFilter>()
-  for (let index = 0; index < sheetPaths.length; index += 1) {
-    try {
-      const primaryPath = sheetPaths[index]
-      const file = (primaryPath ? zip.file(primaryPath) : null)
-        ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
-      if (!file) continue
-      const xml = await file.async('string')
-      if (!/autoFilter/i.test(xml)) continue
-      const parsed = parseRawAutoFilterFromSheetXml(xml)
-      if (parsed) result.set(index, parsed)
-    } catch {
-      // Swallow per-sheet parse failures so workbook opening never crashes.
-    }
-  }
-  return result.size > 0 ? result : undefined
 }
 
 /**
@@ -710,18 +685,13 @@ export function collectFortuneAutoFilterCriteria(
   return Object.keys(reconstructed).length > 0 ? reconstructed : undefined
 }
 
-/**
- * ExcelJS 4.4.0 only emits a self-closing `<autoFilter ref="..."/>` leaf node.
- * Patch worksheets that have active `sheet.filter` criteria so exported XLSX
- * files carry standard OOXML `<filterColumn>` elements (for Excel interop)
- * plus a compact `<extLst>` Fortune filter state (for lossless round-trip).
- */
-export async function patchAutoFilterCriteriaInXlsxBuffer(
+export type PendingAutoFilterCriteria = Map<string, { ref: string; innerXml: string }>
+
+export function collectPendingAutoFilterCriteria(
   workbook: ExcelJS.Workbook,
   sheets: readonly Sheet[],
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  const pendingBySheetPath = new Map<string, { ref: string; innerXml: string }>()
+): PendingAutoFilterCriteria {
+  const pendingBySheetPath: PendingAutoFilterCriteria = new Map()
 
   for (const [index, sheet] of sheets.entries()) {
     const worksheet = workbook.worksheets[index]
@@ -809,9 +779,14 @@ export async function patchAutoFilterCriteriaInXlsxBuffer(
     })
   }
 
-  if (pendingBySheetPath.size === 0) return buffer
+  return pendingBySheetPath
+}
 
-  const zip = await JSZip.loadAsync(buffer)
+export async function patchAutoFilterCriteriaInZip(
+  zip: JSZip,
+  pendingBySheetPath: PendingAutoFilterCriteria,
+): Promise<boolean> {
+  if (pendingBySheetPath.size === 0) return false
   let modified = false
   for (const [sheetPath, { ref, innerXml }] of pendingBySheetPath) {
     const file = zip.file(sheetPath)
@@ -835,7 +810,25 @@ export async function patchAutoFilterCriteriaInXlsxBuffer(
       modified = true
     }
   }
+  return modified
+}
 
+/**
+ * ExcelJS 4.4.0 only emits a self-closing `<autoFilter ref="..."/>` leaf node.
+ * Patch worksheets that have active `sheet.filter` criteria so exported XLSX
+ * files carry standard OOXML `<filterColumn>` elements (for Excel interop)
+ * plus a compact `<extLst>` Fortune filter state (for lossless round-trip).
+ */
+export async function patchAutoFilterCriteriaInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  sheets: readonly Sheet[],
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const pendingBySheetPath = collectPendingAutoFilterCriteria(workbook, sheets)
+  if (pendingBySheetPath.size === 0) return buffer
+
+  const zip = await JSZip.loadAsync(buffer)
+  const modified = await patchAutoFilterCriteriaInZip(zip, pendingBySheetPath)
   if (!modified) return buffer
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

@@ -1,6 +1,13 @@
 import ExcelJS from 'exceljs'
 import type { Cell as ExcelCell } from 'exceljs'
+import JSZip from 'jszip'
 import type { Cell, Sheet } from '@fortune-sheet/core'
+import {
+  XlsxArchiveSession,
+  parseRelationshipsXml,
+  resolveOpcPath,
+  toRelsPath,
+} from './xlsx-archive-session'
 import { parseCellAddress, validCellCoord } from './xlsx-coordinates'
 
 /** Plain text of an ExcelJS note (string or rich-text comment). */
@@ -75,11 +82,6 @@ function decodeXmlEntities(text: string): string {
   })
 }
 
-const ATTR_REL_ID_PATTERN = /(?:^|\s)(?:[A-Za-z_][\w.-]*:)?id\s*=\s*(?:"([^"]*)"|'([^']*)')/
-const ATTR_ID_PATTERN = /(?:^|\s)Id\s*=\s*(?:"([^"]*)"|'([^']*)')/i
-const ATTR_TARGET_PATTERN = /(?:^|\s)Target\s*=\s*(?:"([^"]*)"|'([^']*)')/i
-const ATTR_TYPE_PATTERN = /(?:^|\s)Type\s*=\s*(?:"([^"]*)"|'([^']*)')/i
-const ATTR_TARGET_MODE_PATTERN = /(?:^|\s)TargetMode\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_REF_PATTERN = /(?:^|\s)ref\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_STYLE_PATTERN = /(?:^|\s)style\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_OBJECT_TYPE_PATTERN = /(?:^|\s)ObjectType\s*=\s*(?:"([^"]*)"|'([^']*)')/i
@@ -88,30 +90,6 @@ function extractAttr(attrs: string, pattern: RegExp): string | undefined {
   const match = pattern.exec(attrs)
   if (!match) return undefined
   return decodeXmlEntities(match[1] ?? match[2] ?? '')
-}
-
-function resolveOpcPath(baseFile: string, target: string): string {
-  const normalizedTarget = target.trim().replace(/\\/g, '/')
-  const rawSegments = normalizedTarget.startsWith('/')
-    ? normalizedTarget.slice(1).split('/')
-    : [...baseFile.replace(/\\/g, '/').split('/').slice(0, -1), ...normalizedTarget.split('/')]
-  const resolved: string[] = []
-  for (const segment of rawSegments) {
-    if (!segment || segment === '.') continue
-    if (segment === '..') {
-      resolved.pop()
-    } else {
-      resolved.push(segment)
-    }
-  }
-  return resolved.join('/')
-}
-
-function toRelsPath(partPath: string): string {
-  const normalized = partPath.replace(/\\/g, '/').replace(/^\/+/, '')
-  const slashIndex = normalized.lastIndexOf('/')
-  if (slashIndex < 0) return `_rels/${normalized}.rels`
-  return `${normalized.slice(0, slashIndex)}/_rels/${normalized.slice(slashIndex + 1)}.rels`
 }
 
 type ZipLike = {
@@ -128,45 +106,6 @@ function getZipEntry(zip: ZipLike, path: string): { async(type: 'string'): Promi
     if (key.toLowerCase() === lower) return zip.files[key]
   }
   return null
-}
-
-type OpcRelationship = {
-  id: string
-  target: string
-  type: string
-  external: boolean
-}
-
-function parseRelationshipsXml(xml: string): OpcRelationship[] {
-  const rels: OpcRelationship[] = []
-  const relPattern = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*)\/?>/gi
-  let match: RegExpExecArray | null
-  while ((match = relPattern.exec(xml)) !== null) {
-    const attrs = match[1] ?? ''
-    const id = extractAttr(attrs, ATTR_ID_PATTERN)
-    const target = extractAttr(attrs, ATTR_TARGET_PATTERN)
-    if (!id || !target) continue
-    const type = extractAttr(attrs, ATTR_TYPE_PATTERN) ?? ''
-    const targetMode = extractAttr(attrs, ATTR_TARGET_MODE_PATTERN) ?? ''
-    rels.push({
-      id,
-      target,
-      type,
-      external: targetMode.toLowerCase() === 'external',
-    })
-  }
-  return rels
-}
-
-function parseWorkbookSheetRelIds(workbookXml: string): string[] {
-  const relIds: string[] = []
-  const sheetPattern = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*)\/?>/gi
-  let match: RegExpExecArray | null
-  while ((match = sheetPattern.exec(workbookXml)) !== null) {
-    const relId = extractAttr(match[1] ?? '', ATTR_REL_ID_PATTERN)
-    relIds.push(relId ?? '')
-  }
-  return relIds
 }
 
 function extractCommentTextFromXml(commentBody: string): string {
@@ -260,6 +199,7 @@ function parseVmlVisibleComments(vmlXml: string): Set<string> {
  */
 export async function extractXlsxCommentMetadata(
   buffer: ArrayBuffer,
+  session?: XlsxArchiveSession,
 ): Promise<XlsxCommentMetadata> {
   const fallbackCommentsBySheet = new Map<number, FortuneCommentEntry[]>()
   const visibleCommentsBySheet = new Map<number, Set<string>>()
@@ -267,36 +207,20 @@ export async function extractXlsxCommentMetadata(
     return { fallbackCommentsBySheet, visibleCommentsBySheet }
   }
 
+  const activeSession = session ?? new XlsxArchiveSession(buffer)
   try {
-    const { default: JSZip } = await import('jszip')
-    const zip = await JSZip.loadAsync(buffer) as unknown as ZipLike
-    const workbookEntry = getZipEntry(zip, 'xl/workbook.xml')
-    const workbookRelsEntry = getZipEntry(zip, 'xl/_rels/workbook.xml.rels')
-    if (!workbookEntry || !workbookRelsEntry) {
+    const sheetPaths = await activeSession.getWorksheetPaths()
+    if (sheetPaths.length === 0) {
       return { fallbackCommentsBySheet, visibleCommentsBySheet }
     }
 
-    const [workbookXml, workbookRelsXml] = await Promise.all([
-      workbookEntry.async('string'),
-      workbookRelsEntry.async('string'),
-    ])
-    const sheetRelIds = parseWorkbookSheetRelIds(workbookXml)
-    const workbookTargetById = new Map<string, string>()
-    for (const rel of parseRelationshipsXml(workbookRelsXml)) {
-      if (rel.external) continue
-      workbookTargetById.set(rel.id, resolveOpcPath('xl/workbook.xml', rel.target))
-    }
-
-    for (let sheetIndex = 0; sheetIndex < sheetRelIds.length; sheetIndex += 1) {
+    for (let sheetIndex = 0; sheetIndex < sheetPaths.length; sheetIndex += 1) {
       try {
-        const relId = sheetRelIds[sheetIndex]
-        if (!relId) continue
-        const sheetPath = workbookTargetById.get(relId)
+        const sheetPath = sheetPaths[sheetIndex]
         if (!sheetPath) continue
-        const sheetRelsEntry = getZipEntry(zip, toRelsPath(sheetPath))
-        if (!sheetRelsEntry) continue
+        const sheetRelsXml = await activeSession.readText(toRelsPath(sheetPath))
+        if (!sheetRelsXml) continue
 
-        const sheetRelsXml = await sheetRelsEntry.async('string')
         const sheetRels = parseRelationshipsXml(sheetRelsXml)
 
         const vmlPaths = sheetRels
@@ -309,9 +233,8 @@ export async function extractXlsxCommentMetadata(
         const visibleCoords = new Set<string>()
         for (const vmlPath of vmlPaths) {
           try {
-            const vmlEntry = getZipEntry(zip, vmlPath)
-            if (!vmlEntry) continue
-            const vmlXml = await vmlEntry.async('string')
+            const vmlXml = await activeSession.readText(vmlPath)
+            if (!vmlXml) continue
             for (const coord of parseVmlVisibleComments(vmlXml)) {
               visibleCoords.add(coord)
             }
@@ -334,9 +257,8 @@ export async function extractXlsxCommentMetadata(
         const sheetComments: FortuneCommentEntry[] = []
         for (const commentPath of commentPaths) {
           try {
-            const commentEntry = getZipEntry(zip, commentPath)
-            if (!commentEntry) continue
-            const commentXml = await commentEntry.async('string')
+            const commentXml = await activeSession.readText(commentPath)
+            if (!commentXml) continue
             for (const comment of parseCommentsXml(commentXml)) {
               sheetComments.push({
                 ...comment,
@@ -356,6 +278,8 @@ export async function extractXlsxCommentMetadata(
     }
   } catch {
     return { fallbackCommentsBySheet: new Map(), visibleCommentsBySheet: new Map() }
+  } finally {
+    if (!session) activeSession.dispose()
   }
 
   return { fallbackCommentsBySheet, visibleCommentsBySheet }
@@ -504,19 +428,21 @@ function patchVmlVisibleShapes(vmlXml: string, visibleCoords: Set<string>): { xm
   return { xml: patched, modified }
 }
 
-/**
- * ExcelJS 4.4.0 hardcodes `visibility:hidden` and omits `<x:Visible/>` in
- * `xl/drawings/vmlDrawing*.vml`. Patch exported VML shapes for comments marked
- * `ps.isShow === true` so Excel and reopened sessions keep them pinned.
- */
-export async function patchVisibleCommentsInXlsxBuffer(
+export function hasPendingVisibleComments(
   visibleCommentsBySheetId: Map<number, Set<string>>,
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  if (visibleCommentsBySheetId.size === 0) return buffer
+): boolean {
+  for (const visibleCoords of visibleCommentsBySheetId.values()) {
+    if (visibleCoords.size > 0) return true
+  }
+  return false
+}
 
-  const { default: JSZip } = await import('jszip')
-  const zip = await JSZip.loadAsync(buffer)
+export async function patchVisibleCommentsInZip(
+  zip: JSZip,
+  visibleCommentsBySheetId: Map<number, Set<string>>,
+): Promise<boolean> {
+  if (!hasPendingVisibleComments(visibleCommentsBySheetId)) return false
+
   const zipLike = zip as unknown as ZipLike
   let modified = false
 
@@ -552,6 +478,22 @@ export async function patchVisibleCommentsInXlsxBuffer(
     }
   }
 
+  return modified
+}
+
+/**
+ * ExcelJS 4.4.0 hardcodes `visibility:hidden` and omits `<x:Visible/>` in
+ * `xl/drawings/vmlDrawing*.vml`. Patch exported VML shapes for comments marked
+ * `ps.isShow === true` so Excel and reopened sessions keep them pinned.
+ */
+export async function patchVisibleCommentsInXlsxBuffer(
+  visibleCommentsBySheetId: Map<number, Set<string>>,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  if (!hasPendingVisibleComments(visibleCommentsBySheetId)) return buffer
+
+  const zip = await JSZip.loadAsync(buffer)
+  const modified = await patchVisibleCommentsInZip(zip, visibleCommentsBySheetId)
   if (!modified) return buffer
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

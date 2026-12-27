@@ -1,3 +1,6 @@
+import JSZip from 'jszip'
+import type { XlsxArchiveSession } from './xlsx-archive-session'
+
 export interface XlsxChartDetectionResult {
   hasUnsupportedCharts: boolean
   unsupportedChartCount: number
@@ -33,14 +36,14 @@ function hasChartsMarker(buffer: ArrayBuffer): boolean {
  */
 export async function detectUnsupportedXlsxCharts(
   buffer: ArrayBuffer,
+  session?: XlsxArchiveSession,
 ): Promise<XlsxChartDetectionResult> {
   if (!hasChartsMarker(buffer)) {
     return { hasUnsupportedCharts: false, unsupportedChartCount: 0 }
   }
 
   try {
-    const { default: JSZip } = await import('jszip')
-    const zip = await JSZip.loadAsync(buffer)
+    const zip = session ? await session.getZip() : await JSZip.loadAsync(buffer)
     let unsupportedChartCount = 0
     for (const [entryName, entry] of Object.entries(zip.files)) {
       if (entry.dir) continue

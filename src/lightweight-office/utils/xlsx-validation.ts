@@ -1,7 +1,7 @@
 import ExcelJS from 'exceljs'
 import type { DataValidation } from 'exceljs'
-import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
+import { XlsxArchiveSession } from './xlsx-archive-session'
 import {
   EXCEL_MAX_COLUMN,
   EXCEL_MAX_ROW,
@@ -248,57 +248,33 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
   return model
 }
 
-function normalizeWorkbookRelTarget(target: string): string {
-  const cleaned = target.replace(/^\/+/, '').replace(/^\.\//, '')
-  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
-}
-
 /** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
  *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
  *  collapses to `A1` during `workbook.xlsx.load`. */
 export async function extractRawWorksheetDataValidations(
   buffer: ArrayBuffer,
+  session?: XlsxArchiveSession,
 ): Promise<Map<number, Record<string, unknown>> | undefined> {
-  let zip: JSZip
+  const activeSession = session ?? new XlsxArchiveSession(buffer)
   try {
-    zip = await JSZip.loadAsync(buffer)
-  } catch {
-    return undefined
-  }
-
-  const sheetPaths: string[] = []
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  if (workbookXml && relsXml) {
-    const relTargets = new Map<string, string>()
-    const relRe = /<Relationship\b([^>]*?)\/?>/g
-    let relMatch: RegExpExecArray | null
-    while ((relMatch = relRe.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(relMatch[1])
-      if (attrs.Id && attrs.Target) {
-        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
-      }
+    let sheetPaths: readonly string[]
+    try {
+      sheetPaths = await activeSession.getWorksheetPaths()
+    } catch {
+      return undefined
     }
-    const sheetRe = /<sheet\b([^>]*?)\/?>/g
-    let sheetMatch: RegExpExecArray | null
-    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
-      const attrs = parseXmlAttributes(sheetMatch[1])
-      const relId = attrs['r:id'] ?? attrs.id
-      const target = relId ? relTargets.get(relId) : undefined
-      if (target) sheetPaths.push(target)
-    }
-  }
 
-  const overrides = new Map<number, Record<string, unknown>>()
-  for (let index = 0; index < sheetPaths.length; index += 1) {
-    const file = zip.file(sheetPaths[index]) ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
-    if (!file) continue
-    const xml = await file.async('string')
-    if (!xml.includes('<dataValidations')) continue
-    const rawModel = parseRawDataValidationsFromSheetXml(xml)
-    if (rawModel) overrides.set(index, rawModel)
+    const overrides = new Map<number, Record<string, unknown>>()
+    for (let index = 0; index < sheetPaths.length; index += 1) {
+      const xml = await activeSession.readWorksheetXml(index)
+      if (!xml || !xml.includes('<dataValidations')) continue
+      const rawModel = parseRawDataValidationsFromSheetXml(xml)
+      if (rawModel) overrides.set(index, rawModel)
+    }
+    return overrides.size > 0 ? overrides : undefined
+  } finally {
+    if (!session) activeSession.dispose()
   }
-  return overrides.size > 0 ? overrides : undefined
 }
 
 /** Strip the leading '=' and surrounding quotes from a DV formula. */

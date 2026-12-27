@@ -25,7 +25,8 @@ import {
   applyFortuneCellComment,
   extractFortuneCellComment,
   extractXlsxCommentMetadata,
-  patchVisibleCommentsInXlsxBuffer,
+  hasPendingVisibleComments,
+  patchVisibleCommentsInZip,
 } from './xlsx-comments'
 import {
   applyFortuneSheetMerges,
@@ -35,9 +36,10 @@ import {
   collectFortuneColumnConfig,
   collectFortuneFrozen,
   collectFortuneMerges,
+  collectPendingAutoFilterCriteria,
   exportSheetLayout,
   extractRawWorksheetAutoFilters,
-  patchAutoFilterCriteriaInXlsxBuffer,
+  patchAutoFilterCriteriaInZip,
 } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import {
@@ -48,9 +50,11 @@ import {
 import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
-  patchDuplicateValueRulesInXlsxBuffer,
+  collectPendingDuplicateValueRules,
+  patchDuplicateValueRulesInZip,
 } from './xlsx-conditional-format'
 import { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
+import { XlsxArchiveSession } from './xlsx-archive-session'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
@@ -280,22 +284,35 @@ export async function xlsxBufferToSheetsWithMetadata(
 ): Promise<XlsxImportResult> {
   // Enforce pre-decompression ZIP bounds BEFORE either ExcelJS or chart JSZip scanning runs.
   validateXlsxZipArchive(buffer)
-  const [sheets, chartDetection] = await Promise.all([
-    loadValidatedXlsxBufferToSheets(buffer),
-    detectUnsupportedXlsxCharts(buffer),
-  ])
-  return {
-    sheets,
-    ...chartDetection,
+  const session = new XlsxArchiveSession(buffer)
+  try {
+    const [sheets, chartDetection] = await Promise.all([
+      loadValidatedXlsxBufferToSheets(buffer, session),
+      detectUnsupportedXlsxCharts(buffer, session),
+    ])
+    return {
+      sheets,
+      ...chartDetection,
+    }
+  } finally {
+    session.dispose()
   }
 }
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   validateXlsxZipArchive(buffer)
-  return loadValidatedXlsxBufferToSheets(buffer)
+  const session = new XlsxArchiveSession(buffer)
+  try {
+    return await loadValidatedXlsxBufferToSheets(buffer, session)
+  } finally {
+    session.dispose()
+  }
 }
 
-async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
+async function loadValidatedXlsxBufferToSheets(
+  buffer: ArrayBuffer,
+  session: XlsxArchiveSession,
+): Promise<Sheet[]> {
   const styledWorkbook = new ExcelJS.Workbook()
   await styledWorkbook.xlsx.load(buffer as never)
   if (!styledWorkbook.worksheets.length) {
@@ -316,11 +333,11 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
     return false
   })
   const rawValidationOverrides = hasAnyDataValidation
-    ? await extractRawWorksheetDataValidations(buffer)
+    ? await extractRawWorksheetDataValidations(buffer, session)
     : undefined
   const hasAnyAutoFilter = styledWorkbook.worksheets.some((styledSheet) => Boolean(styledSheet.autoFilter))
   const rawAutoFilters = hasAnyAutoFilter
-    ? await extractRawWorksheetAutoFilters(buffer)
+    ? await extractRawWorksheetAutoFilters(buffer, session)
     : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
@@ -329,7 +346,7 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   const {
     fallbackCommentsBySheet,
     visibleCommentsBySheet,
-  } = await extractXlsxCommentMetadata(buffer)
+  } = await extractXlsxCommentMetadata(buffer, session)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -691,17 +708,42 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }
 
   const buffer = await workbook.xlsx.writeBuffer()
-  const patchedCfBuffer = await patchDuplicateValueRulesInXlsxBuffer(
-    workbook,
-    asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
-  )
-  const patchedCommentBuffer = await patchVisibleCommentsInXlsxBuffer(
-    visibleCommentsBySheetId,
-    patchedCfBuffer,
-  )
-  return patchAutoFilterCriteriaInXlsxBuffer(
-    workbook,
-    orderedSheets,
-    patchedCommentBuffer,
-  )
+  const arrayBuffer = asArrayBuffer(buffer as ArrayBuffer | Uint8Array)
+
+  const pendingDuplicateValueRules = collectPendingDuplicateValueRules(workbook)
+  const hasVisibleComments = hasPendingVisibleComments(visibleCommentsBySheetId)
+  const pendingAutoFilterCriteria = collectPendingAutoFilterCriteria(workbook, orderedSheets)
+
+  if (
+    pendingDuplicateValueRules.size === 0
+    && !hasVisibleComments
+    && pendingAutoFilterCriteria.size === 0
+  ) {
+    return arrayBuffer
+  }
+
+  const session = new XlsxArchiveSession(arrayBuffer)
+  try {
+    const zip = await session.getZip()
+    let modified = false
+    if (pendingDuplicateValueRules.size > 0) {
+      if (await patchDuplicateValueRulesInZip(zip, pendingDuplicateValueRules)) {
+        modified = true
+      }
+    }
+    if (hasVisibleComments) {
+      if (await patchVisibleCommentsInZip(zip, visibleCommentsBySheetId)) {
+        modified = true
+      }
+    }
+    if (pendingAutoFilterCriteria.size > 0) {
+      if (await patchAutoFilterCriteriaInZip(zip, pendingAutoFilterCriteria)) {
+        modified = true
+      }
+    }
+    if (!modified) return arrayBuffer
+    return await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+  } finally {
+    session.dispose()
+  }
 }
