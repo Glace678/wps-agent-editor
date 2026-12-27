@@ -18,7 +18,7 @@ use crate::{
         models::{
             FileDialogKind, FileEntry, FileOperationResult, FileSessionSaveRequest,
             FileSessionSnapshot, FileStatInfo, FileVersion, GrantedPath, OpenedFile,
-            PathAccessRequest, RecentFile,
+            PathAccessRequest, RecentFile, SaveFileFilter,
         },
         operations, path_key, path_string,
         session::{
@@ -1079,12 +1079,13 @@ pub async fn files_select_attachments(
 pub async fn files_select_save_file(
     window: WebviewWindow,
     default_name: Option<String>,
+    filters: Option<Vec<SaveFileFilter>>,
     state: State<'_, AppState>,
 ) -> AppResult<Option<GrantedPath>> {
     let owner = window.label().to_owned();
     let app = window.app_handle().clone();
     let selected = tauri::async_runtime::spawn_blocking(move || {
-        dialogs::select_save_file(&app, default_name.as_deref())
+        dialogs::select_save_file(&app, default_name.as_deref(), filters.as_deref())
     })
     .await
     .map_err(|error| AppError::internal(format!("Save dialog failed: {error}")))??;

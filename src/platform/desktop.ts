@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -340,10 +340,17 @@ const files: FilesApi = {
     )
     return values.map((value) => grantedPath(value, 'files.selectAttachments'))
   },
-  async selectSaveFile(defaultName) {
+  async selectSaveFile(defaultName, filters) {
+    const hasFilters = Boolean(filters && filters.length > 0)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.files.selectSaveFile,
-      defaultName ? { defaultName } : undefined,
+      defaultName && hasFilters
+        ? { defaultName, filters }
+        : defaultName
+          ? { defaultName }
+          : hasFilters
+            ? { filters }
+            : undefined,
     )
     return optionalGrantedPath(value, 'files.selectSaveFile', 'document')
   },

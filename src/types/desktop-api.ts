@@ -25,14 +25,15 @@ import type {
   OpenedFile as RustOpenedFile,
   ProviderProtocol,
   RecentFile as RustRecentFile,
+  SaveFileFilter,
   TerminalStartResult,
   UpdateInfo,
 } from './generated'
 import type { AppError as RustAppError } from './generated/AppError'
 import type { ErrorCode } from './generated/ErrorCode'
-// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion
+// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion / SaveFileFilter
 // from the barrel ('@/types/desktop-api') like its sibling types.
-export type { FileStatInfo, FileVersion } from './generated'
+export type { FileStatInfo, FileVersion, SaveFileFilter } from './generated'
 import type { PresentationEditRequest, PresentationEditResult } from './presentation'
 import type {
   CustomProviderConfig,
@@ -146,7 +147,7 @@ export interface FilesApi {
   selectFolder: () => Promise<GrantedPath | null>
   selectFile: (kind?: FileDialogKind) => Promise<GrantedPath | null>
   selectAttachments: () => Promise<GrantedPath[]>
-  selectSaveFile: (defaultName?: string) => Promise<GrantedPath | null>
+  selectSaveFile: (defaultName?: string, filters?: SaveFileFilter[]) => Promise<GrantedPath | null>
   stat: (filePath: string) => Promise<FileStatInfo>
   rename: (filePath: string, newName: string) => Promise<FileMutationResult>
   delete: (filePath: string) => Promise<FileMutationResult>

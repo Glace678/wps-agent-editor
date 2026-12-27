@@ -34,7 +34,8 @@ const EXPECTED_DTOS = new Set([
   'PresentationEditMetadata', 'PresentationEditOperation',
   'PresentationEditResponseMetadata', 'PresentationSlideText',
   'ProviderBaseUrlInput', 'ProviderBaseUrlResult', 'ProviderDefinition',
-  'ProviderModel', 'ProviderProtocol', 'RecentFile', 'RecoveryNotice', 'SystemFont',
+  'ProviderModel', 'ProviderProtocol', 'RecentFile', 'RecoveryNotice', 'SaveFileFilter',
+  'SystemFont',
   'TerminalStartResult', 'UpdateInfo',
   // ts-rs emits this dependency type for fields typed serde_json::Value.
   'JsonValue',

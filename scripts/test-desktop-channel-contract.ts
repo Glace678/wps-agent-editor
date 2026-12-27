@@ -735,6 +735,50 @@ async function testSaveHistoryWarningContract(): Promise<void> {
   assert.equal(useEditorStore.getState().saveWarning, null)
 }
 
+async function testSelectSaveFileFilterContract(): Promise<void> {
+  const capturedCalls: Array<{ command: string; args: InvokeBody | undefined }> = []
+  configureTauriBindings({
+    channel: MockChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+      capturedCalls.push({ command, args })
+      if (command === 'files_select_save_file') {
+        return { path: '/mock/export.pdf', grantId: 'save-target-grant' } as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  await desktopApi.files.selectSaveFile()
+  await desktopApi.files.selectSaveFile('report.docx')
+  await desktopApi.files.selectSaveFile('report.pdf', [
+    { name: 'PDF Document', extensions: ['pdf'] },
+  ])
+  await desktopApi.files.selectSaveFile(undefined, [
+    { name: 'CSV', extensions: ['csv'] },
+  ])
+  await desktopApi.files.selectSaveFile('notes.txt', [])
+
+  assert.deepEqual(capturedCalls, [
+    { command: 'files_select_save_file', args: undefined },
+    { command: 'files_select_save_file', args: { defaultName: 'report.docx' } },
+    {
+      command: 'files_select_save_file',
+      args: {
+        defaultName: 'report.pdf',
+        filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+      },
+    },
+    {
+      command: 'files_select_save_file',
+      args: {
+        filters: [{ name: 'CSV', extensions: ['csv'] }],
+      },
+    },
+    { command: 'files_select_save_file', args: { defaultName: 'notes.txt' } },
+  ])
+}
+
 async function main(): Promise<void> {
   const restored = await desktopApi.files.loadSession()
   assert.deepEqual(restored.openFiles, ['C:\\workspace\\restored.txt'])
@@ -964,6 +1008,7 @@ async function main(): Promise<void> {
 
   await verifyWindowScopedTransportListen()
   await testSaveHistoryWarningContract()
+  await testSelectSaveFileFilterContract()
   console.log('Desktop Channel lifecycle checks passed')
 }
 
