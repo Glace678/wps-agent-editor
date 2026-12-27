@@ -20,7 +20,7 @@ use crate::{
             FileSessionSnapshot, FileStatInfo, FileVersion, GrantedPath, OpenedFile,
             PathAccessRequest, RecentFile,
         },
-        operations, path_key, path_string,
+        operations, path_key, path_locks, path_string,
         session::{
             StoredFileSession, StoredSessionPath, MAX_SESSION_DIRECTORIES, MAX_SESSION_FILES,
         },
@@ -555,15 +555,10 @@ fn resolve_rename_source(
 }
 
 async fn drain_history_before_rename(files: &FileServices, old_path: &Path) {
-    // Calling move_history with identical source and destination drains any
-    // pending open-time background snapshots and synchronizes with the history
-    // store lock without mutating disk or failing on history index errors.
-    if let Err(error) = files.history.move_history(old_path, old_path).await {
-        log::warn!(
-            "Failed to drain pending history snapshots before renaming {}: {error}",
-            old_path.display()
-        );
-    }
+    files
+        .history
+        .drain_pending_snapshots_for_path(old_path)
+        .await;
 }
 
 fn rename_file_with_grant(
@@ -705,6 +700,17 @@ pub async fn files_rename(
     )
 }
 
+fn resolve_delete_target(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<PathBuf> {
+    files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))
+}
+
 fn delete_file_with_resolve(
     owner: &str,
     path: &str,
@@ -712,14 +718,39 @@ fn delete_file_with_resolve(
     files: &FileServices,
     is_open_elsewhere: impl FnOnce(&Path) -> bool,
 ) -> AppResult<(PathBuf, FileOperationResult)> {
-    let file = files
-        .access
-        .resolve(owner, path, grant_id, true, Some(false))?;
+    let file = resolve_delete_target(owner, path, grant_id, files)?;
     if is_open_elsewhere(&file) {
         return Ok((file, FileOperationResult::failure(FILE_OPEN_ERROR_CODE)));
     }
     let result = operations::trash_file(&file)?;
     Ok((file, result))
+}
+
+async fn delete_granted_file<FOpen, FTrash, FTrashFut, FGrant, FGrantFut>(
+    owner: &str,
+    file: PathBuf,
+    files: &FileServices,
+    is_open_elsewhere: FOpen,
+    trash_task: FTrash,
+    grant_recent_entries: FGrant,
+) -> AppResult<FileOperationResult>
+where
+    FOpen: FnOnce(&Path) -> bool,
+    FTrash: FnOnce() -> FTrashFut,
+    FTrashFut: std::future::Future<Output = AppResult<(PathBuf, FileOperationResult)>>,
+    FGrant: FnOnce(Vec<crate::files::models::StoredRecentFile>) -> FGrantFut,
+    FGrantFut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
+{
+    if is_open_elsewhere(&file) {
+        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
+    }
+
+    let path_lock = path_locks::path_lock(&file);
+    let _path_guard = path_lock.lock().await;
+    files.history.drain_pending_snapshots_for_path(&file).await;
+
+    let (deleted_file, result) = trash_task().await?;
+    Ok(finalize_delete_result(owner, files, &deleted_file, result, grant_recent_entries).await)
 }
 
 async fn finalize_delete_result<F, Fut>(
@@ -776,20 +807,40 @@ pub async fn files_delete(
 ) -> AppResult<FileOperationResult> {
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
-    let (file, result) = run_blocking_file_task("File delete task", move || {
+    let path_for_resolve = path.clone();
+    let grant_for_resolve = grant_id.clone();
+    let owner_for_resolve = owner.clone();
+    let file = run_blocking_file_task("File delete resolve task", move || {
         let state = app.state::<AppState>();
-        delete_file_with_resolve(&owner, &path, &grant_id, &state.files, |p| {
-            state.is_file_open_in_other_window(&owner, p)
-        })
+        resolve_delete_target(
+            &owner_for_resolve,
+            &path_for_resolve,
+            &grant_for_resolve,
+            &state.files,
+        )
     })
     .await?;
 
-    Ok(
-        finalize_delete_result(window.label(), &state.files, &file, result, |entries| {
-            grant_recent_async(&window, entries)
-        })
-        .await,
+    let owner_for_check = owner.clone();
+    let app_for_delete = window.app_handle().clone();
+    let window_for_grant = window.clone();
+    delete_granted_file(
+        window.label(),
+        file,
+        &state.files,
+        |p| state.is_file_open_in_other_window(&owner_for_check, p),
+        move || async move {
+            run_blocking_file_task("File delete task", move || {
+                let state = app_for_delete.state::<AppState>();
+                delete_file_with_resolve(&owner, &path, &grant_id, &state.files, |p| {
+                    state.is_file_open_in_other_window(&owner, p)
+                })
+            })
+            .await
+        },
+        |entries| grant_recent_async(&window_for_grant, entries),
     )
+    .await
 }
 
 #[tauri::command]
@@ -971,6 +1022,8 @@ async fn restore_file_history_for_owner(
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
+    let path_lock = path_locks::path_lock(&file);
+    let _path_guard = path_lock.lock().await;
     let restored = files.history.restore(&file, version_id).await?;
     if restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
@@ -2124,6 +2177,323 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_delete_drains_pending_background_snapshot_before_trashing() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("delete-after-open.txt");
+        std::fs::write(&target, b"opened content").unwrap();
+
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let canonical =
+            resolve_delete_target("main", &grant.path, &grant.grant_id, &services).unwrap();
+
+        // Hold HistoryStore's blocking mutex on a dedicated thread so the
+        // spawned background snapshot stays pending until released.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let history_lock = services.history.lock_for_test();
+        let holder = std::thread::spawn(move || {
+            let _guard = history_lock.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        services.history.snapshot_background(&canonical);
+
+        let trash_invoked = Arc::new(AtomicBool::new(false));
+        let trash_invoked_for_task = Arc::clone(&trash_invoked);
+        let delete_fut = delete_granted_file(
+            "main",
+            canonical.clone(),
+            &services,
+            |_| false,
+            || async {
+                trash_invoked_for_task.store(true, Ordering::SeqCst);
+                delete_file_with_resolve("main", &grant.path, &grant.grant_id, &services, |_| false)
+            },
+            |entries| async { Ok(grant_recent("main", &services, entries)) },
+        );
+        tokio::pin!(delete_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut delete_fut)
+                .await
+                .is_err(),
+            "files_delete must wait for in-flight snapshot_background before trashing"
+        );
+        assert!(
+            !trash_invoked.load(Ordering::SeqCst),
+            "trash_file must not run while a background snapshot is still pending"
+        );
+        assert!(
+            target.exists(),
+            "target file must remain on disk until snapshot drains"
+        );
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut delete_fut)
+            .await
+            .expect("delete must complete promptly once background snapshot finishes")
+            .unwrap();
+        assert!(result.success);
+        assert!(trash_invoked.load(Ordering::SeqCst));
+        assert!(!target.exists());
+        assert!(
+            !services.history.directory_for_test(&canonical).exists(),
+            "delete must not leave an orphaned history directory behind"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_binary_save_and_history_restore_never_poison_same_length_word_cache() {
+        use std::io::{Cursor, Write as _};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+        fn build_same_length_docx(marker: char) -> Vec<u8> {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            writer.write_all(b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let body_text: String = std::iter::repeat(marker).take(128).collect();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{body_text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            writer.write_all(xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let doc_path = workspace.join("same-length.docx");
+
+        let v1_bytes = build_same_length_docx('A');
+        let v2_bytes = build_same_length_docx('B');
+        assert_eq!(
+            v1_bytes.len(),
+            v2_bytes.len(),
+            "test fixture requires identical byte lengths for V1 and V2"
+        );
+
+        std::fs::write(&doc_path, &v1_bytes).unwrap();
+        let services =
+            Arc::new(FileServices::new(temp.path().join("data"), workspace.clone()).unwrap());
+        let grant = services
+            .access
+            .grant_existing("main", &doc_path, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let canonical = services
+            .access
+            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+            .unwrap();
+
+        assert!(services.history.snapshot(&canonical, true).await.unwrap());
+        let versions = services.history.list(&canonical).await.unwrap();
+        let v1_id = versions[0].id.clone();
+
+        // First verify deterministic mutual exclusion: holding the shared path
+        // lock must block restore_file_history_for_owner until released.
+        {
+            let lock = path_locks::path_lock(&canonical);
+            let guard = lock.lock().await;
+            let restore_fut = restore_file_history_for_owner(
+                "main",
+                &grant.path,
+                &grant.grant_id,
+                &v1_id,
+                &services,
+                |_| false,
+            );
+            tokio::pin!(restore_fut);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut restore_fut)
+                    .await
+                    .is_err(),
+                "restore_file_history_for_owner must wait on the shared path lock"
+            );
+            drop(guard);
+            let res = restore_fut.await.unwrap();
+            assert!(res.success);
+        }
+
+        // Now stress concurrent same-length V2 binary saves against V1 history
+        // restores across fresh files (avoiding MAX_VERSIONS pruning of v1_id)
+        // and assert PrepareCache always matches committed disk bytes.
+        for round in 0..16 {
+            let round_path = workspace.join(format!("same-length-round-{round}.docx"));
+            std::fs::write(&round_path, &v1_bytes).unwrap();
+            let round_grant = services
+                .access
+                .grant_existing("main", &round_path, true, GrantSource::CurrentDocument)
+                .unwrap();
+            let round_canonical = services
+                .access
+                .resolve(
+                    "main",
+                    &round_grant.path,
+                    &round_grant.grant_id,
+                    true,
+                    Some(false),
+                )
+                .unwrap();
+            assert!(services
+                .history
+                .snapshot(&round_canonical, true)
+                .await
+                .unwrap());
+            let round_versions = services.history.list(&round_canonical).await.unwrap();
+            let round_v1_id = round_versions[0].id.clone();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let b_save = Arc::clone(&barrier);
+            let history_save = services.history.clone();
+            let path_save = round_canonical.clone();
+            let v2_save = v2_bytes.clone();
+            let save_task = tokio::spawn(async move {
+                b_save.wait().await;
+                crate::commands::documents::save_binary_and_seed_cache(
+                    &history_save,
+                    &path_save,
+                    &v2_save,
+                )
+                .await
+                .unwrap();
+            });
+
+            let b_restore = Arc::clone(&barrier);
+            let services_restore = Arc::clone(&services);
+            let grant_path = round_grant.path.clone();
+            let grant_id = round_grant.grant_id.clone();
+            let version_id = round_v1_id.clone();
+            let restore_task = tokio::spawn(async move {
+                b_restore.wait().await;
+                let res = restore_file_history_for_owner(
+                    "main",
+                    &grant_path,
+                    &grant_id,
+                    &version_id,
+                    &services_restore,
+                    |_| false,
+                )
+                .await
+                .unwrap();
+                assert!(res.success);
+            });
+
+            save_task.await.unwrap();
+            restore_task.await.unwrap();
+
+            let on_disk = tokio::fs::read(&round_canonical).await.unwrap();
+            let prepared =
+                crate::documents::converter::prepare_word_with_metadata(&round_canonical)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                prepared.data.as_ref(),
+                on_disk.as_slice(),
+                "PrepareCache must match final on-disk bytes after concurrent save and restore"
+            );
+            crate::documents::converter::evict_prepare_cache_path(&round_canonical);
+        }
+
+        crate::documents::converter::evict_prepare_cache_path(&canonical);
+    }
+
+    #[tokio::test]
+    async fn files_delete_holds_shared_path_lock_across_delete_and_cache_eviction() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("locked-delete.xlsx");
+        let payload = vec![b'X'; 2048];
+        std::fs::write(&target, &payload).unwrap();
+
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+        let grant = services
+            .access
+            .grant_existing("main", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let canonical =
+            resolve_delete_target("main", &grant.path, &grant.grant_id, &services).unwrap();
+
+        let _ = crate::documents::converter::prepare_spreadsheet(&canonical)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::documents::converter::cached_bytes_for_path(&canonical),
+            payload.len()
+        );
+
+        let lock = path_locks::path_lock(&canonical);
+        let guard = lock.lock().await;
+        let trash_invoked = Arc::new(AtomicBool::new(false));
+        let trash_invoked_for_task = Arc::clone(&trash_invoked);
+
+        let delete_fut = delete_granted_file(
+            "main",
+            canonical.clone(),
+            &services,
+            |_| false,
+            || async {
+                trash_invoked_for_task.store(true, Ordering::SeqCst);
+                delete_file_with_resolve("main", &grant.path, &grant.grant_id, &services, |_| false)
+            },
+            |entries| async { Ok(grant_recent("main", &services, entries)) },
+        );
+        tokio::pin!(delete_fut);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut delete_fut)
+                .await
+                .is_err(),
+            "files_delete must wait for shared path lock before trashing"
+        );
+        assert!(!trash_invoked.load(Ordering::SeqCst));
+
+        drop(guard);
+        let result = delete_fut.await.unwrap();
+        assert!(result.success);
+        assert!(trash_invoked.load(Ordering::SeqCst));
+        assert!(!target.exists());
+        assert_eq!(
+            crate::documents::converter::cached_bytes_for_path(&canonical),
+            0
         );
     }
 }

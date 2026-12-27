@@ -12,10 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::HashMap,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, Weak},
+    sync::OnceLock,
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
@@ -266,27 +265,6 @@ pub async fn documents_read_font(font_id: String) -> AppResult<Response> {
     Ok(Response::new(data))
 }
 
-/// Serializes overlapping binary saves to the same path across disk write and
-/// Word cache seeding so an earlier save cannot overwrite the cache with stale
-/// bytes after a later save commits to disk.
-static BINARY_SAVE_LOCKS: OnceLock<
-    parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-> = OnceLock::new();
-
-fn binary_save_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    let key = crate::files::path_key(path);
-    let mut locks = BINARY_SAVE_LOCKS
-        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-        .lock();
-    locks.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
-        return existing;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    lock
-}
-
 fn save_document_response(history_warning: Option<String>) -> Value {
     match history_warning {
         Some(warning) => serde_json::json!({
@@ -297,12 +275,12 @@ fn save_document_response(history_warning: Option<String>) -> Value {
     }
 }
 
-async fn save_binary_and_seed_cache(
+pub(super) async fn save_binary_and_seed_cache(
     history: &crate::files::history::HistoryStore,
     path: &Path,
     data: &[u8],
 ) -> AppResult<Option<String>> {
-    let path_lock = binary_save_lock(path);
+    let path_lock = crate::files::path_locks::path_lock(path);
     let _save_guard = path_lock.lock().await;
     let history_warning = history.write_with_snapshot(path, data).await?;
     converter::seed_word_cache(path, data).await;

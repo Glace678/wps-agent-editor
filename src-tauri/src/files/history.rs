@@ -160,6 +160,21 @@ impl HistoryStore {
         });
     }
 
+    /// Waits for all in-flight background snapshots targeting `path` to finish.
+    pub async fn drain_pending_snapshots_for_path(&self, path: &Path) {
+        self.drain_pending(path).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self) -> Arc<parking_lot::Mutex<()>> {
+        Arc::clone(&self.lock)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn directory_for_test(&self, path: &Path) -> PathBuf {
+        self.directory_for(path)
+    }
+
     async fn drain_pending(&self, path: &Path) {
         let key = path_key(path);
         loop {

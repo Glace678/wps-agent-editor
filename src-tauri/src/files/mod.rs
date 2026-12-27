@@ -4,6 +4,7 @@ pub mod dialogs;
 pub mod history;
 pub mod models;
 pub mod operations;
+pub(crate) mod path_locks;
 pub mod recent;
 pub mod session;
 
