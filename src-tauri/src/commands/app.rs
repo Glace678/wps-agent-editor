@@ -956,6 +956,76 @@ struct NativeMenuItemSpec {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_MENU_TITLE: &str = "Office Agentic";
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosTopLevelSubmenu {
+    App,
+    File,
+    Edit,
+    View,
+    Agent,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacosTopLevelSubmenu {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::App => MACOS_APP_MENU_TITLE,
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Agent => "Agent",
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_TOP_LEVEL_SUBMENUS: &[MacosTopLevelSubmenu] = &[
+    MacosTopLevelSubmenu::App,
+    MacosTopLevelSubmenu::File,
+    MacosTopLevelSubmenu::Edit,
+    MacosTopLevelSubmenu::View,
+    MacosTopLevelSubmenu::Agent,
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosAppMenuEntry {
+    About,
+    Services,
+    Hide,
+    HideOthers,
+    ShowAll,
+    Separator,
+    Custom(NativeMenuItemSpec),
+}
+
+// Custom quit item (not the predefined `.quit()`): native handling must route
+// through `handle_native_menu` -> `route_menu_action` -> `request_quit` so
+// dirty documents are guarded on macOS too (wps_10 A1).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_MENU_CUSTOM_ITEMS: &[NativeMenuItemSpec] = &[NativeMenuItemSpec {
+    id: "quit-app",
+    label: "Quit Office Agentic",
+    accelerator: Some("CmdOrCtrl+Q"),
+}];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_MENU_ENTRIES: &[MacosAppMenuEntry] = &[
+    MacosAppMenuEntry::About,
+    MacosAppMenuEntry::Separator,
+    MacosAppMenuEntry::Services,
+    MacosAppMenuEntry::Separator,
+    MacosAppMenuEntry::Hide,
+    MacosAppMenuEntry::HideOthers,
+    MacosAppMenuEntry::ShowAll,
+    MacosAppMenuEntry::Separator,
+    MacosAppMenuEntry::Custom(MACOS_APP_MENU_CUSTOM_ITEMS[0]),
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
     NativeMenuItemSpec {
         id: "open-file",
@@ -979,24 +1049,17 @@ const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
     },
 ];
 
-// Custom items (not the predefined close_window/quit): native handling must
-// route through request_quit / the close-requested event so dirty documents
-// are guarded on macOS too (wps_10 A1). `close-window` uses CmdOrCtrl+Shift+W
-// so Cmd+W reaches the renderer shortcut catalog (`file.close`) to close the
-// active document tab instead of closing the whole window.
+// Custom close-window item (not the predefined close_window): native handling
+// must route through the close-requested event so dirty documents are guarded
+// on macOS too (wps_10 A1). `close-window` uses CmdOrCtrl+Shift+W so Cmd+W
+// reaches the renderer shortcut catalog (`file.close`) to close the active
+// document tab instead of closing the whole window.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[
-    NativeMenuItemSpec {
-        id: "close-window",
-        label: "Close Window",
-        accelerator: Some("CmdOrCtrl+Shift+W"),
-    },
-    NativeMenuItemSpec {
-        id: "quit-app",
-        label: "Quit Office Agentic",
-        accelerator: Some("CmdOrCtrl+Q"),
-    },
-];
+const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[NativeMenuItemSpec {
+    id: "close-window",
+    label: "Close Window",
+    accelerator: Some("CmdOrCtrl+Shift+W"),
+}];
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
@@ -1009,6 +1072,21 @@ const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
         id: "force-reload",
         label: "Force Reload",
         accelerator: Some("CmdOrCtrl+Alt+Shift+R"),
+    },
+    NativeMenuItemSpec {
+        id: "reset-zoom",
+        label: "Reset Zoom",
+        accelerator: Some("CmdOrCtrl+0"),
+    },
+    NativeMenuItemSpec {
+        id: "zoom-in",
+        label: "Zoom In",
+        accelerator: Some("CmdOrCtrl+="),
+    },
+    NativeMenuItemSpec {
+        id: "zoom-out",
+        label: "Zoom Out",
+        accelerator: Some("CmdOrCtrl+-"),
     },
     NativeMenuItemSpec {
         id: "open-terminal",
@@ -1050,50 +1128,75 @@ fn build_native_menu_item(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<Wry>> {
-    let mut file_builder = SubmenuBuilder::new(app, "File");
-    for &spec in MACOS_FILE_MENU_PRIMARY_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        file_builder = file_builder.item(&item);
+    let mut menu_builder = MenuBuilder::new(app);
+    for &submenu in MACOS_TOP_LEVEL_SUBMENUS {
+        let built = match submenu {
+            MacosTopLevelSubmenu::App => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &entry in MACOS_APP_MENU_ENTRIES {
+                    builder = match entry {
+                        MacosAppMenuEntry::About => builder.about(None),
+                        MacosAppMenuEntry::Services => builder.services(),
+                        MacosAppMenuEntry::Hide => builder.hide(),
+                        MacosAppMenuEntry::HideOthers => builder.hide_others(),
+                        MacosAppMenuEntry::ShowAll => builder.show_all(),
+                        MacosAppMenuEntry::Separator => builder.separator(),
+                        MacosAppMenuEntry::Custom(spec) => {
+                            let item = build_native_menu_item(app, spec)?;
+                            builder.item(&item)
+                        }
+                    };
+                }
+                builder.build()?
+            }
+            MacosTopLevelSubmenu::File => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_FILE_MENU_PRIMARY_ITEMS {
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder = builder.separator();
+                for &spec in MACOS_FILE_MENU_LIFECYCLE_ITEMS {
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
+            MacosTopLevelSubmenu::Edit => SubmenuBuilder::new(app, submenu.title())
+                .undo()
+                .redo()
+                .separator()
+                .cut()
+                .copy()
+                .paste()
+                .select_all()
+                .build()?,
+            MacosTopLevelSubmenu::View => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_VIEW_MENU_ITEMS {
+                    if matches!(
+                        spec.id,
+                        "reset-zoom" | "open-terminal" | "toggle-fullscreen"
+                    ) {
+                        builder = builder.separator();
+                    }
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
+            MacosTopLevelSubmenu::Agent => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_AGENT_MENU_ITEMS {
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
+        };
+        menu_builder = menu_builder.item(&built);
     }
-    file_builder = file_builder.separator();
-    for &spec in MACOS_FILE_MENU_LIFECYCLE_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        file_builder = file_builder.item(&item);
-    }
-    let file = file_builder.build()?;
-
-    let edit = SubmenuBuilder::new(app, "Edit")
-        .undo()
-        .redo()
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
-
-    let mut view_builder = SubmenuBuilder::new(app, "View");
-    for &spec in MACOS_VIEW_MENU_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        view_builder = view_builder.item(&item);
-    }
-    let view = view_builder.build()?;
-
-    let mut agent_builder = SubmenuBuilder::new(app, "Agent");
-    for &spec in MACOS_AGENT_MENU_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        agent_builder = agent_builder.item(&item);
-    }
-    let agent = agent_builder.build()?;
-
-    let help = SubmenuBuilder::new(app, "Help").about(None).build()?;
-    MenuBuilder::new(app)
-        .item(&file)
-        .item(&edit)
-        .item(&view)
-        .item(&agent)
-        .item(&help)
-        .build()
+    menu_builder.build()
 }
 
 #[cfg(target_os = "macos")]
@@ -1514,8 +1617,9 @@ mod tests {
 
     #[test]
     fn macos_application_menu_rebinds_close_window_and_routes_view_actions_natively() {
-        let all_specs = MACOS_FILE_MENU_PRIMARY_ITEMS
+        let all_specs = MACOS_APP_MENU_CUSTOM_ITEMS
             .iter()
+            .chain(MACOS_FILE_MENU_PRIMARY_ITEMS.iter())
             .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
             .chain(MACOS_VIEW_MENU_ITEMS.iter())
             .chain(MACOS_AGENT_MENU_ITEMS.iter());
@@ -1543,6 +1647,9 @@ mod tests {
         let view_ids: Vec<&str> = MACOS_VIEW_MENU_ITEMS.iter().map(|spec| spec.id).collect();
         assert!(view_ids.contains(&"reload"));
         assert!(view_ids.contains(&"force-reload"));
+        assert!(view_ids.contains(&"reset-zoom"));
+        assert!(view_ids.contains(&"zoom-in"));
+        assert!(view_ids.contains(&"zoom-out"));
         assert!(view_ids.contains(&"toggle-fullscreen"));
         assert_eq!(
             route_menu_action("reload"),
@@ -1555,6 +1662,78 @@ mod tests {
         assert_eq!(
             route_menu_action("toggle-fullscreen"),
             Some(MenuActionDispatch::ToggleFullscreen)
+        );
+        assert_eq!(
+            route_menu_action("reset-zoom"),
+            Some(MenuActionDispatch::EmitMenuEvent("reset-zoom"))
+        );
+        assert_eq!(
+            route_menu_action("zoom-in"),
+            Some(MenuActionDispatch::EmitMenuEvent("zoom-in"))
+        );
+        assert_eq!(
+            route_menu_action("zoom-out"),
+            Some(MenuActionDispatch::EmitMenuEvent("zoom-out"))
+        );
+    }
+
+    #[test]
+    fn macos_application_menu_places_app_submenu_first_and_exposes_view_zoom_items() {
+        let top_level_titles: Vec<&str> = MACOS_TOP_LEVEL_SUBMENUS
+            .iter()
+            .map(|submenu| submenu.title())
+            .collect();
+        assert_eq!(
+            top_level_titles,
+            vec!["Office Agentic", "File", "Edit", "View", "Agent"]
+        );
+        assert_eq!(MACOS_TOP_LEVEL_SUBMENUS[0], MacosTopLevelSubmenu::App);
+        assert_eq!(MACOS_TOP_LEVEL_SUBMENUS[1], MacosTopLevelSubmenu::File);
+
+        let quit_spec = MACOS_APP_MENU_CUSTOM_ITEMS
+            .iter()
+            .find(|spec| spec.id == "quit-app")
+            .expect("macOS application submenu must contain custom quit-app item");
+        assert_eq!(quit_spec.accelerator, Some("CmdOrCtrl+Q"));
+        assert_eq!(
+            route_menu_action(quit_spec.id),
+            Some(MenuActionDispatch::Quit)
+        );
+        assert_eq!(
+            MACOS_APP_MENU_ENTRIES,
+            &[
+                MacosAppMenuEntry::About,
+                MacosAppMenuEntry::Separator,
+                MacosAppMenuEntry::Services,
+                MacosAppMenuEntry::Separator,
+                MacosAppMenuEntry::Hide,
+                MacosAppMenuEntry::HideOthers,
+                MacosAppMenuEntry::ShowAll,
+                MacosAppMenuEntry::Separator,
+                MacosAppMenuEntry::Custom(*quit_spec),
+            ]
+        );
+
+        assert!(
+            !MACOS_FILE_MENU_PRIMARY_ITEMS
+                .iter()
+                .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
+                .any(|spec| spec.id == "quit-app"),
+            "File submenu must not contain quit-app once moved to the App submenu"
+        );
+
+        let zoom_specs: Vec<(&str, Option<&str>)> = MACOS_VIEW_MENU_ITEMS
+            .iter()
+            .filter(|spec| matches!(spec.id, "reset-zoom" | "zoom-in" | "zoom-out"))
+            .map(|spec| (spec.id, spec.accelerator))
+            .collect();
+        assert_eq!(
+            zoom_specs,
+            vec![
+                ("reset-zoom", Some("CmdOrCtrl+0")),
+                ("zoom-in", Some("CmdOrCtrl+=")),
+                ("zoom-out", Some("CmdOrCtrl+-")),
+            ]
         );
     }
 
