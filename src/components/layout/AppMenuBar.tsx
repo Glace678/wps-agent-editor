@@ -86,7 +86,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const triggerPointerDownRef = useRef<{ top: AppMenuTop; wasOpen: boolean } | null>(null)
   const closeTimerRef = useRef<number | null>(null)
   const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
-  const restoreFocusOnCloseRef = useRef(false)
+  const restoreFocusMenuRef = useRef<AppMenuTop | null>(null)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
@@ -171,7 +171,7 @@ export function AppMenuBar({ className }: { className?: string }) {
     const nextIndex = (currentIndex + directionalDelta + menus.length) % menus.length
     const nextTop = menus[nextIndex].top
     if (openAdjacent) {
-      restoreFocusOnCloseRef.current = false
+      restoreFocusMenuRef.current = null
       setMenu(nextTop)
     } else {
       triggerRefs.current[nextTop]?.focus()
@@ -248,14 +248,14 @@ export function AppMenuBar({ className }: { className?: string }) {
               data-testid={'app-menu-content-' + menu.top}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
-                if (restoreFocusOnCloseRef.current) {
-                  restoreFocusOnCloseRef.current = false
+                if (restoreFocusMenuRef.current === menu.top) {
+                  restoreFocusMenuRef.current = null
                   return
                 }
                 event.preventDefault()
               }}
               onEscapeKeyDown={() => {
-                restoreFocusOnCloseRef.current = true
+                restoreFocusMenuRef.current = menu.top
                 setMenu(null)
               }}
             >
