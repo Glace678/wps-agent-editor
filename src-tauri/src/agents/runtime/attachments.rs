@@ -7,6 +7,158 @@ const MAX_WAE_PAYLOAD_BYTES: usize = 64 * 1024;
 const ATTACHMENT_CONTEXT_HEADER: &str = "[User-selected local attachments]\n";
 const ATTACHMENT_BLOCK_SEPARATOR: &str = "\n\n";
 const MIN_ATTACHMENT_RENDER_CHARS: usize = 128;
+const OMITTED_ATTACHMENT_NOTE_MAX_CHARS: usize = 256;
+const ATTACHMENT_MAGIC_SNIFF_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SniffedMime {
+    Executable,
+    Pdf,
+    Zip,
+    Ole2,
+    Rtf,
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Gzip,
+    SevenZip,
+    Rar,
+    Other,
+}
+
+fn sniff_attachment_mime(header: &[u8]) -> SniffedMime {
+    if header.starts_with(b"\x7fELF")
+        || header.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
+        || header.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+        || header.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || header.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || header.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || (header.starts_with(b"MZ") && !looks_like_text(header))
+    {
+        return SniffedMime::Executable;
+    }
+    let pdf_header = header.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(header);
+    if pdf_header.starts_with(b"%PDF-") {
+        return SniffedMime::Pdf;
+    }
+    if header.starts_with(b"PK\x03\x04")
+        || header.starts_with(b"PK\x05\x06")
+        || header.starts_with(b"PK\x07\x08")
+    {
+        return SniffedMime::Zip;
+    }
+    if header.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return SniffedMime::Ole2;
+    }
+    if header.starts_with(b"{\\rtf") {
+        return SniffedMime::Rtf;
+    }
+    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return SniffedMime::Png;
+    }
+    if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return SniffedMime::Jpeg;
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return SniffedMime::Gif;
+    }
+    if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return SniffedMime::Webp;
+    }
+    if header.len() >= 14 && header.starts_with(b"BM") && !looks_like_text(header) {
+        return SniffedMime::Bmp;
+    }
+    if header.starts_with(&[0x1F, 0x8B]) {
+        return SniffedMime::Gzip;
+    }
+    if header.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return SniffedMime::SevenZip;
+    }
+    if header.starts_with(b"Rar!\x1A\x07") {
+        return SniffedMime::Rar;
+    }
+    SniffedMime::Other
+}
+
+async fn validate_attachment_extension_and_mime(
+    path: &std::path::Path,
+    attachment: &super::super::models::AgentAttachment,
+    cancellation: &CancellationToken,
+) -> AppResult<()> {
+    let resolved_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let declared_ext = std::path::Path::new(&attachment.name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !resolved_ext.is_empty() && !declared_ext.is_empty() && resolved_ext != declared_ext {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            format!(
+                "Attachment name extension .{declared_ext} does not match file extension .{resolved_ext}"
+            ),
+        ));
+    }
+
+    let file = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = tokio::fs::File::open(path) => result?,
+    };
+    let mut header = Vec::with_capacity(ATTACHMENT_MAGIC_SNIFF_BYTES);
+    let mut reader = file.take(ATTACHMENT_MAGIC_SNIFF_BYTES as u64);
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = reader.read_to_end(&mut header) => {
+            result?;
+        }
+    }
+
+    let sniffed = sniff_attachment_mime(&header);
+    if sniffed == SniffedMime::Executable {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            "Attachment content matches an executable binary signature",
+        ));
+    }
+
+    let consistent = match resolved_ext.as_str() {
+        "pdf" => sniffed == SniffedMime::Pdf,
+        "docx" | "pptx" | "xlsx" | "ods" | "odt" | "odp" | "zip" | "jar" => {
+            sniffed == SniffedMime::Zip
+        }
+        "doc" => matches!(
+            sniffed,
+            SniffedMime::Ole2 | SniffedMime::Rtf | SniffedMime::Zip
+        ),
+        "ppt" | "xls" => matches!(sniffed, SniffedMime::Ole2 | SniffedMime::Zip),
+        "rtf" => sniffed == SniffedMime::Rtf,
+        "png" => sniffed == SniffedMime::Png,
+        "jpg" | "jpeg" => sniffed == SniffedMime::Jpeg,
+        "gif" => sniffed == SniffedMime::Gif,
+        "webp" => sniffed == SniffedMime::Webp,
+        "bmp" => header.starts_with(b"BM"),
+        "gz" => sniffed == SniffedMime::Gzip,
+        "7z" => sniffed == SniffedMime::SevenZip,
+        "rar" => sniffed == SniffedMime::Rar,
+        other if is_known_binary_extension(other) => true,
+        _ => sniffed == SniffedMime::Other,
+    };
+    if !consistent {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            format!("Attachment content MIME type does not match extension .{resolved_ext}"),
+        ));
+    }
+    Ok(())
+}
 
 fn check_extraction_cancelled(cancel: &AtomicBool) -> AppResult<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -1739,7 +1891,7 @@ impl AgentRuntime {
         mut before_read_hook: F,
     ) -> AppResult<String> {
         let attachments = message.attachments.as_deref().unwrap_or(&[]);
-        if attachments.is_empty() || maximum_chars == 0 {
+        if attachments.is_empty() {
             return Ok(String::new());
         }
         if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
@@ -1749,9 +1901,11 @@ impl AgentRuntime {
             ));
         }
 
-        // Validate every opaque grant even when rendered content is cached. This
-        // prevents a revoked/cross-window grant from becoming a cache oracle, and
-        // captures size + mtime so an edited file never serves stale cached text.
+        // Validate every opaque grant even when rendered content is cached or
+        // the remaining character budget is zero. This prevents a revoked or
+        // cross-window grant from becoming a cache oracle, enforces extension
+        // and MIME consistency, and captures size + mtime so an edited file
+        // never serves stale cached text.
         let mut resolved_paths = Vec::with_capacity(attachments.len());
         let mut display_names = Vec::with_capacity(attachments.len());
         let mut file_fingerprints = Vec::with_capacity(attachments.len());
@@ -1767,6 +1921,7 @@ impl AgentRuntime {
                 Some(false),
             )?;
             ensure_file_can_be_opened(&path)?;
+            validate_attachment_extension_and_mime(&path, attachment, cancellation).await?;
             let fingerprint = file_fingerprint(&path).await?;
             let display_name = path
                 .file_name()
@@ -1776,6 +1931,13 @@ impl AgentRuntime {
             resolved_paths.push(path);
             display_names.push(display_name);
             file_fingerprints.push(fingerprint);
+        }
+
+        if maximum_chars == 0 {
+            return Ok(format_omitted_attachments_note(
+                &display_names,
+                OMITTED_ATTACHMENT_NOTE_MAX_CHARS,
+            ));
         }
 
         // The effective render budget and file size/mtime are part of the cache
@@ -3384,5 +3546,141 @@ mod tests {
 
         let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
         assert_eq!(bounded.chars().count(), 41);
+    }
+
+    #[tokio::test]
+    async fn zero_budget_enforces_limits_grants_and_emits_omitted_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, attachment) = test_attachment(&files, owner, temp.path(), "note.txt", "hello");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![attachment.clone()]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        // Valid attachment with zero budget emits a compact <omitted_attachments> note.
+        let note = runtime
+            .attachment_context(owner, "conv-zero", &message, &files, 0, &cancellation)
+            .await
+            .unwrap();
+        assert!(
+            note.contains("<omitted_attachments") && note.contains("note.txt"),
+            "expected compact <omitted_attachments> note, got:\n{note}"
+        );
+
+        // Exceeding MAX_ATTACHMENTS_PER_MESSAGE is rejected even when budget is 0.
+        let too_many = ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![attachment.clone(); MAX_ATTACHMENTS_PER_MESSAGE + 1]),
+        };
+        let err = runtime
+            .attachment_context(owner, "conv-zero", &too_many, &files, 0, &cancellation)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::TOO_MANY_ATTACHMENTS);
+
+        // Revoked grant is rejected even when budget is 0.
+        files.access.revoke(owner, &attachment.grant_id);
+        let err = runtime
+            .attachment_context(owner, "conv-zero", &message, &files, 0, &cancellation)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ACCESS_DENIED);
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_attachment_extension_and_mime() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        let write_and_grant = |file_name: &str, bytes: &[u8], declared_name: &str| {
+            let path = temp.path().join(file_name);
+            std::fs::write(&path, bytes).unwrap();
+            let granted = files
+                .access
+                .grant_existing(
+                    owner,
+                    &path,
+                    false,
+                    crate::files::access::GrantSource::Attachment,
+                )
+                .unwrap();
+            crate::agents::models::AgentAttachment {
+                path: granted.path,
+                grant_id: granted.grant_id,
+                name: declared_name.to_owned(),
+                source: crate::agents::models::AttachmentSource::Picker,
+            }
+        };
+
+        // 1. Plain text disguised as .pdf.
+        let fake_pdf = write_and_grant("fake.pdf", b"not really a pdf document", "fake.pdf");
+        // 2. Plain text disguised as .docx.
+        let fake_docx = write_and_grant("fake.docx", b"plain text inside docx", "fake.docx");
+        // 3. PNG magic bytes disguised as .txt.
+        let spoofed_txt = write_and_grant(
+            "spoofed.txt",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            "spoofed.txt",
+        );
+        // 4. ELF binary header disguised as .txt.
+        let elf_txt = write_and_grant(
+            "binary.txt",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            "binary.txt",
+        );
+        // 5. Declared attachment name extension mismatches resolved path extension.
+        let name_mismatch = write_and_grant("real.pdf", b"%PDF-1.4\n%%EOF\n", "disguised.txt");
+
+        for (label, bad_attachment) in [
+            ("fake.pdf", fake_pdf),
+            ("fake.docx", fake_docx),
+            ("spoofed.txt", spoofed_txt),
+            ("binary.txt", elf_txt),
+            ("name_mismatch", name_mismatch),
+        ] {
+            let msg = ChatMessage {
+                role: ChatRole::User,
+                content: "inspect".to_owned(),
+                attachments: Some(vec![bad_attachment]),
+            };
+            // Must reject both at normal budget and at zero budget.
+            for budget in [4096, 0] {
+                let err = runtime
+                    .attachment_context(owner, "conv-mime", &msg, &files, budget, &cancellation)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "{label} with budget {budget} should fail with invalid-attachment, got {err:?}"
+                );
+            }
+        }
+
+        // Plain text starting with ASCII "MZ" must NOT false-positive as a PE executable.
+        let valid_mz_txt =
+            write_and_grant("mz-note.txt", b"MZ is a plain text prefix", "mz-note.txt");
+        let valid_msg = ChatMessage {
+            role: ChatRole::User,
+            content: "inspect".to_owned(),
+            attachments: Some(vec![valid_mz_txt]),
+        };
+        let rendered = runtime
+            .attachment_context(owner, "conv-mime", &valid_msg, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(rendered.contains("MZ is a plain text prefix"));
     }
 }
