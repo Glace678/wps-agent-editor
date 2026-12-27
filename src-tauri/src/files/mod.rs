@@ -158,7 +158,7 @@ fn is_wae_temp_file_name(name: &str) -> bool {
     uuid.len() == 36 && uuid::Uuid::parse_str(uuid).is_ok()
 }
 
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

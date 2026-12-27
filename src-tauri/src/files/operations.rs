@@ -10,7 +10,7 @@ use crate::error::{codes, AppResult};
 
 use super::{
     access::AccessRegistry,
-    app_error,
+    app_error, is_reparse_point,
     models::{FileEntry, FileOperationResult, FileStatInfo},
     path_string,
 };
@@ -153,17 +153,13 @@ pub fn list_directory(
         if output.len() >= MAX_LIST_DIRECTORY_ENTRIES {
             break;
         }
-        if entry
-            .file_type()
-            .map(|kind| kind.is_symlink())
-            .unwrap_or(true)
-        {
-            continue;
-        }
         let entry_path = entry.path();
-        let Ok(metadata) = std::fs::metadata(&entry_path) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&entry_path) else {
             continue;
         };
+        if is_reparse_point(&metadata) {
+            continue;
+        }
         if !metadata.is_dir() && !is_supported(&entry_path) {
             continue;
         }
@@ -209,16 +205,12 @@ pub fn search_files(
             }
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if entry
-                .file_type()
-                .map(|kind| kind.is_symlink())
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if is_reparse_point(&metadata) {
+                continue;
+            }
             if metadata.is_dir() {
                 if depth < 4 && !name.starts_with('.') && name != "node_modules" {
                     queue.push_back((path, depth + 1));
@@ -455,7 +447,43 @@ fn is_supported(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn is_case_only_rename(path: &Path, target: &Path, _target_meta: &std::fs::Metadata) -> bool {
-    path.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+    if path.to_string_lossy().to_lowercase() != target.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    is_same_file_identity(path, target)
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn is_same_file_identity(path: &Path, target: &Path) -> bool {
+    match (file_identity(path), file_identity(target)) {
+        (Some(source_id), Some(target_id)) => source_id == target_id,
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -496,7 +524,8 @@ fn valid_file_name(name: &str) -> bool {
             name.split('.')
                 .next()
                 .unwrap_or_default()
-                .to_uppercase()
+                .trim_end_matches(' ')
+                .to_ascii_uppercase()
                 .as_str(),
             "CON"
                 | "PRN"
@@ -674,5 +703,160 @@ mod rename_tests {
         let unicode_258 = "文".repeat(86);
         assert_eq!(unicode_258.len(), 258);
         assert!(!valid_file_name(&unicode_258));
+    }
+
+    #[test]
+    fn valid_file_name_rejects_reserved_device_names_with_trailing_spaces() {
+        for blocked in [
+            "CON .txt",
+            "con  .txt",
+            "LPT1  .md",
+            "PRN .docx",
+            "AUX .log",
+            "NUL .tar.gz",
+            "COM1 .txt",
+            "COM9   .md",
+        ] {
+            assert!(
+                !valid_file_name(blocked),
+                "{blocked:?} should be rejected as a Windows reserved device name"
+            );
+        }
+
+        assert!(valid_file_name("console.txt"));
+        assert!(valid_file_name("notes .txt"));
+        assert!(valid_file_name("my con.txt"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, "keep").unwrap();
+        let (result, renamed_path) = rename_file(&original, "CON .txt").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("invalid-name"));
+        assert!(renamed_path.is_none());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_directory_and_search_files_skip_symlinks() {
+        use crate::files::access::GrantSource;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("visible.txt"), "ok").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            root.path().join("linked-secret.txt"),
+        )
+        .unwrap();
+        symlink(outside.path(), root.path().join("linked-dir")).unwrap();
+
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing("main", root.path(), false, GrantSource::Dialog)
+            .unwrap();
+
+        let listed = list_directory("main", &granted.grant_id, root.path(), &access).unwrap();
+        let listed_names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(listed_names, vec!["visible.txt"]);
+
+        let searched =
+            search_files("main", &granted.grant_id, root.path(), "secret", &access).unwrap();
+        assert!(
+            searched.is_empty(),
+            "search_files must not traverse or return symlinked targets"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_same_file_identity_distinguishes_same_file_from_distinct_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Notes.txt");
+        let second = dir.path().join("other.txt");
+        let missing = dir.path().join("missing.txt");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+
+        assert!(is_same_file_identity(&first, &first));
+        assert!(!is_same_file_identity(&first, &second));
+        assert!(!is_same_file_identity(&first, &missing));
+        assert!(!is_same_file_identity(&missing, &first));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_rejects_case_only_collision_in_case_sensitive_directory_when_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("fsutil")
+            .args([
+                "file",
+                "setCaseSensitiveInfo",
+                &dir.path().to_string_lossy(),
+                "enable",
+            ])
+            .status();
+        if !status.is_ok_and(|result| result.success()) {
+            return;
+        }
+
+        let upper = dir.path().join("Notes.txt");
+        let lower = dir.path().join("notes.txt");
+        std::fs::write(&upper, "upper").unwrap();
+        std::fs::write(&lower, "lower").unwrap();
+
+        assert!(!is_same_file_identity(&upper, &lower));
+        let (result, renamed_path) = rename_file(&upper, "notes.txt").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("name-exists"));
+        assert!(renamed_path.is_none());
+        assert_eq!(std::fs::read_to_string(&upper).unwrap(), "upper");
+        assert_eq!(std::fs::read_to_string(&lower).unwrap(), "lower");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_directory_and_search_files_skip_ntfs_directory_junctions() {
+        use crate::files::access::GrantSource;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("visible.txt"), "ok").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+
+        let junction = root.path().join("linked-dir");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .expect("cmd /C mklink /J should launch");
+        assert!(
+            status.success(),
+            "mklink /J should create a directory junction"
+        );
+
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing("main", root.path(), false, GrantSource::Dialog)
+            .unwrap();
+
+        let listed = list_directory("main", &granted.grant_id, root.path(), &access).unwrap();
+        let listed_names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(listed_names, vec!["visible.txt"]);
+
+        let searched =
+            search_files("main", &granted.grant_id, root.path(), "secret", &access).unwrap();
+        assert!(
+            searched.is_empty(),
+            "search_files must not traverse NTFS directory junctions"
+        );
     }
 }
