@@ -1,0 +1,3 @@
+# Keep patch-package diffs LF on Windows so postinstall does not inject CRLF
+# into patched node_modules artifacts.
+patches/*.patch text eol=lf
