@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { PdfPageInfo, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 
 interface MockBitmap {
   id: string
@@ -33,6 +34,9 @@ interface InFlightRender {
   width: number
   rotation: PdfRotation
   sequence: number
+  priority?: 'high' | 'low'
+  forcedTick?: number
+  epoch?: number
 }
 
 interface PdfRenderClient {
@@ -69,6 +73,7 @@ interface PdfVisibleRendersDispatchOptions {
   devicePixelRatio: number
   forcedRerenderRef: { current: Set<number> }
   renderSequenceRef: { current: Map<number, number> }
+  renderDispatchTick?: number
 }
 
 interface VisibleRendersModule {
@@ -100,13 +105,14 @@ interface DeferredRender {
   rotation: PdfRotation
   resolveBitmap: (tag: string) => MockBitmap
   resolveRgba: () => void
+  reject: (error: unknown) => void
 }
 
 function makeFakeClient(closedTags: string[]) {
   const requests: DeferredRender[] = []
   const client: PdfRenderClient = {
     render(pageIndex: number, targetWidth: number, rotation: PdfRotation): Promise<PdfRenderResult> {
-      return new Promise<PdfRenderResult>((resolve) => {
+      return new Promise<PdfRenderResult>((resolve, reject) => {
         const height = Math.round(targetWidth * 1.4)
         requests.push({
           pageIndex,
@@ -138,6 +144,9 @@ function makeFakeClient(closedTags: string[]) {
               height,
               rgba: new ArrayBuffer(targetWidth * height * 4),
             })
+          },
+          reject(error: unknown) {
+            reject(error)
           },
         })
       })
@@ -335,7 +344,7 @@ function testConsumeForcedRerendersUnit(): void {
 
   const result = consumeForcedRerenders(forced, targets, 1000, renderedPages, inFlight, (rendered) => evictedIds.push(rendered.renderId))
 
-  assert.equal(forced.size, 0)
+  assert.deepEqual([...forced], [0], 'visible target forced page remains marked until new bitmap commits while off-screen pages are cleared')
   assert.equal(result.evictedCachedBitmap, true)
   assert.deepEqual([...result.staleWidths.entries()], [[0, 1000]])
   assert.equal(renderedPages.has(0), true, 'visible page keeps placeholder bitmap')
@@ -346,6 +355,109 @@ function testConsumeForcedRerendersUnit(): void {
   assert.equal(inFlight.has(5), false, 'off-screen uncached page in-flight entry is cleared')
 }
 
+async function testPreemptedOrSupersededForcedRerenderRetriesUntilCommitted(): Promise<void> {
+  const harness = makeHarness(4)
+
+  // 1. Render and cache initial visible page 0.
+  harness.state.renderDispatchTick = 0
+  harness.dispatch([0, 1], [0])
+  const v1Bitmap = harness.requests[0]!.resolveBitmap('page-0-v1')
+  harness.requests[1]!.resolveBitmap('page-1-v1')
+  await flushMicrotasks()
+  const v1RenderId = harness.state.renderedPagesRef.current.get(0)?.renderId
+  assert.ok(v1RenderId !== undefined)
+
+  // 2. Mark visible page 0 for forced re-render (edit batch tick = 1) and dispatch.
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.state.renderDispatchTick = 1
+  harness.dispatch([0, 1], [0])
+  assert.equal(harness.requests.length, 3)
+  assert.equal(harness.requests[2]!.pageIndex, 0)
+  assert.equal(
+    harness.state.forcedRerenderRef.current.has(0),
+    true,
+    'visible forced page must remain in forcedRerenderRef while render is in-flight',
+  )
+
+  // 3. Scrolling within the same edit batch (same renderDispatchTick) must not duplicate page 0's forced render.
+  harness.dispatch([0, 1, 2], [0])
+  assert.deepEqual(
+    harness.requests.slice(3).map((req) => req.pageIndex),
+    [2],
+    'same-tick scroll must deduplicate in-flight forced render for page 0',
+  )
+  harness.requests[3]!.resolveBitmap('page-2-v1')
+  await flushMicrotasks()
+
+  // 4. Preempt the first forced render by incrementing renderEpochRef; stale resolve must drop and keep forced mark.
+  harness.state.renderEpochRef.current += 1
+  const preemptedBitmap = harness.requests[2]!.resolveBitmap('page-0-preempted')
+  await flushMicrotasks()
+  assert.equal(preemptedBitmap.closed, true, 'preempted forced bitmap must be closed')
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.renderId, v1RenderId, 'placeholder bitmap remains after preemption')
+  assert.equal(
+    harness.state.forcedRerenderRef.current.has(0),
+    true,
+    'forcedRerenderRef must still contain page 0 after epoch preemption',
+  )
+
+  // 5. Next dispatch must re-trigger client.render for page 0 instead of permanently serving stale v1 bitmap.
+  const countBeforeRetry1 = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  assert.deepEqual(
+    harness.requests.slice(countBeforeRetry1).map((req) => req.pageIndex),
+    [0],
+    'dispatch after epoch preemption must retry forced render for page 0',
+  )
+
+  // 6. Rejecting with render-superseded must also keep page 0 in forcedRerenderRef.
+  harness.requests[countBeforeRetry1]!.reject(new MuPdfClientError('render-superseded', 'superseded'))
+  await flushMicrotasks()
+  assert.equal(
+    harness.state.forcedRerenderRef.current.has(0),
+    true,
+    'forcedRerenderRef must still contain page 0 after render-superseded rejection',
+  )
+
+  // 7. Next dispatch retries again; a newer edit batch (tick = 2) supersedes the in-flight forced render.
+  const countBeforeRetry2 = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  assert.deepEqual(
+    harness.requests.slice(countBeforeRetry2).map((req) => req.pageIndex),
+    [0],
+    'dispatch after render-superseded must retry forced render for page 0',
+  )
+  const retry2Request = harness.requests[countBeforeRetry2]!
+
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.state.renderDispatchTick = 2
+  const countBeforeEdit2 = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  assert.deepEqual(
+    harness.requests.slice(countBeforeEdit2).map((req) => req.pageIndex),
+    [0],
+    'new edit batch tick must re-dispatch forced render even while prior forced render is in-flight',
+  )
+  const edit2Request = harness.requests[countBeforeEdit2]!
+
+  // Stale retry2 resolving must drop its bitmap and NOT clear forcedRerenderRef for edit2.
+  const staleRetry2Bitmap = retry2Request.resolveBitmap('page-0-stale-retry2')
+  await flushMicrotasks()
+  assert.equal(staleRetry2Bitmap.closed, true)
+  assert.equal(harness.state.forcedRerenderRef.current.has(0), true)
+
+  // Only once edit2's fresh bitmap commits should forcedRerenderRef remove page 0 and close v1.
+  const finalBitmap = edit2Request.resolveBitmap('page-0-v2-final')
+  await flushMicrotasks()
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.bitmap, finalBitmap as unknown as ImageBitmap)
+  assert.equal(v1Bitmap.closed, true)
+  assert.equal(
+    harness.state.forcedRerenderRef.current.has(0),
+    false,
+    'forcedRerenderRef must remove page 0 once the new bitmap commits',
+  )
+}
+
 async function main(): Promise<void> {
   const loaded = (await import(visibleRendersModuleUrl)) as VisibleRendersModule
   consumeForcedRerenders = loaded.consumeForcedRerenders
@@ -354,6 +466,7 @@ async function main(): Promise<void> {
   await testOffscreenForcedRerenderEvictsAndRerendersOnScrollBack()
   await testOffscreenStaleInFlightRenderCannotRepopulateCache()
   await testVisibleForcedPageKeepsPlaceholderUntilNewBitmapArrives()
+  await testPreemptedOrSupersededForcedRerenderRetriesUntilCommitted()
   console.log('PASS  PDF off-screen forced re-renders evict stale bitmaps while visible pages keep placeholders')
 }
 
