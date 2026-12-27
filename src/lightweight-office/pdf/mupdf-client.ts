@@ -976,6 +976,13 @@ export class MuPdfWorkerClient {
     return result
   }
 
+  replaceImageAnnotation(
+    annotation: PdfImageAnnotationRecord,
+    imageData: ArrayBuffer,
+  ): Promise<PdfMutationResult> {
+    return this.request({ type: 'replaceImageAnnotation', annotation, imageData }, [imageData], true)
+  }
+
   async rotatePages(pageIndices: number[], delta: 90 | 180 | 270): Promise<PdfMutationResult> {
     const result = await this.request<PdfMutationResult>({ type: 'rotatePages', pageIndices, delta }, [], true)
     this.textLayerCache.clear()

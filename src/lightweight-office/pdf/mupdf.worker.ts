@@ -4,7 +4,7 @@ import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -333,6 +333,20 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     })
     const result = mutationResult(state, {
       dirtyPages: [request.pageIndex],
+      previewImageIds: new Set([request.annotation.id]),
+    })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'replaceImageAnnotation') {
+    let affectedPage = request.annotation.pageIndex
+    withOperation(state, 'Replace PDF image annotation', () => {
+      affectedPage = replaceImageAnnotation(state, request.annotation, request.imageData)
+    })
+    const result = mutationResult(state, {
+      dirtyPages: [affectedPage],
       previewImageIds: new Set([request.annotation.id]),
     })
     return {

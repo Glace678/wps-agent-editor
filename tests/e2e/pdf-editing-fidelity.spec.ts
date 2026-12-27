@@ -4,7 +4,7 @@ import zlib from 'node:zlib'
 import { normalizePdfUnicodeText } from '../../src/lightweight-office/pdf/pdf-text-normalize'
 import { e2eTestTimeout } from './support/timeouts'
 
-function makeSolidPng(w: number, h: number): Uint8Array {
+function makeSolidPng(w: number, h: number, r = 140, g = 140, b = 140): Uint8Array {
   const crcTable = new Uint32Array(256)
   for (let n = 0; n < 256; n++) {
     let c = n
@@ -26,8 +26,16 @@ function makeSolidPng(w: number, h: number): Uint8Array {
   }
   const ihdr = Buffer.alloc(13)
   ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2
-  const raw = Buffer.alloc((1 + w * 3) * h, 140)
-  for (let y = 0; y < h; y++) raw[y * (1 + w * 3)] = 0
+  const raw = Buffer.alloc((1 + w * 3) * h)
+  for (let y = 0; y < h; y++) {
+    const rowStart = y * (1 + w * 3)
+    raw[rowStart] = 0
+    for (let x = 0; x < w; x++) {
+      raw[rowStart + 1 + x * 3] = r
+      raw[rowStart + 2 + x * 3] = g
+      raw[rowStart + 3 + x * 3] = b
+    }
+  }
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     chunk('IHDR', ihdr),
@@ -123,6 +131,7 @@ async function installMock(page: Page, pdfBytes: number[], secondDocument = fals
         modifiedAt += 1_000
         saveCount += 1
         Reflect.set(window, '__WAE_FIDELITY_SAVE_COUNT__', saveCount)
+        Reflect.set(window, '__WAE_FIDELITY_SAVED_PDF__', Array.from(currentPdf))
         return null
       }
       if (command === 'files_stat') {
@@ -414,4 +423,151 @@ test('PDF preserves alignment, style-only body edits, live Ctrl+Z, Fit-mode zoom
   const countBeforeUndo = await page.locator('[data-annot-id]').count()
   await page.keyboard.press('Control+z')
   expect(await page.locator('[data-annot-id]').count()).toBe(countBeforeUndo)
+})
+
+test('PDF viewer replaces inserted and native-converted WAE image annotations in place with undo, redo, and persistence', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installMock(page, await buildFidelityTestPdf())
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const pageCanvas = page.locator('[data-page-num="1"] > canvas')
+  await expect(pageCanvas).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('pdf-edit-mode').click()
+  await expect(page.locator('[data-pdf-page-image="0-0"]')).toBeVisible({ timeout: 15_000 })
+
+  const redPng = Buffer.from(makeSolidPng(80, 60, 220, 24, 24))
+  const greenPng = Buffer.from(makeSolidPng(80, 60, 24, 200, 32))
+  const bluePng = Buffer.from(makeSolidPng(80, 60, 24, 48, 220))
+
+  const sampleAnnotImgCenter = async (annotId: string): Promise<[number, number, number]> => {
+    const img = page.locator(`[data-annot-id="${annotId}"] img`)
+    await expect(img).toBeVisible({ timeout: 15_000 })
+    return img.evaluate(async (el: HTMLImageElement) => {
+      if (!el.complete || el.naturalWidth === 0) {
+        await new Promise<void>((resolve, reject) => {
+          el.addEventListener('load', () => resolve(), { once: true })
+          el.addEventListener('error', () => reject(new Error('Image failed to load')), { once: true })
+        })
+      }
+      const canvas = document.createElement('canvas')
+      canvas.width = el.naturalWidth || 10
+      canvas.height = el.naturalHeight || 10
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('2d context unavailable')
+      ctx.drawImage(el, 0, 0)
+      const data = ctx.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data
+      return [data[0], data[1], data[2]] as [number, number, number]
+    })
+  }
+
+  // 1. Insert a WAE image annotation and replace it in place via toolbar button
+  const insertInput = page.locator('input[type="file"][accept="image/png,image/jpeg,image/webp"]:not([data-testid="pdf-replace-image-input"])')
+  await insertInput.setInputFiles({ name: 'red.png', mimeType: 'image/png', buffer: redPng })
+
+  const insertedAnnot = page.locator('[data-annot-id]').first()
+  await expect(insertedAnnot).toBeVisible({ timeout: 15_000 })
+  const insertedId = (await insertedAnnot.getAttribute('data-annot-id')) ?? ''
+  expect(insertedId).toBeTruthy()
+  await expect(page.getByTestId('pdf-replace-image')).toBeEnabled()
+  await expect(page.getByTestId('pdf-image-annot-replace-btn')).toBeVisible()
+
+  const insertedBoxBefore = await insertedAnnot.boundingBox()
+  expect(insertedBoxBefore).not.toBeNull()
+  const redSample = await sampleAnnotImgCenter(insertedId)
+  expect(redSample[0]).toBeGreaterThan(180)
+  expect(redSample[1]).toBeLessThan(60)
+
+  // Replace inserted image in place via toolbar button
+  await page.getByTestId('pdf-replace-image').click()
+  await page.getByTestId('pdf-replace-image-input').setInputFiles({ name: 'green.png', mimeType: 'image/png', buffer: greenPng })
+
+  await expect.poll(async () => (await sampleAnnotImgCenter(insertedId))[1], { timeout: 15_000 }).toBeGreaterThan(160)
+  const insertedBoxAfter = await insertedAnnot.boundingBox()
+  expect(insertedBoxAfter?.x).toBeCloseTo(insertedBoxBefore!.x, 0)
+  expect(insertedBoxAfter?.y).toBeCloseTo(insertedBoxBefore!.y, 0)
+  expect(insertedBoxAfter?.width).toBeCloseTo(insertedBoxBefore!.width, 0)
+  expect(insertedBoxAfter?.height).toBeCloseTo(insertedBoxBefore!.height, 0)
+
+  // Undo & Redo must refresh the Stamp preview
+  await page.getByTestId('pdf-edit-undo').click()
+  await expect.poll(async () => (await sampleAnnotImgCenter(insertedId))[0], { timeout: 15_000 }).toBeGreaterThan(180)
+  await page.getByTestId('pdf-edit-redo').click()
+  await expect.poll(async () => (await sampleAnnotImgCenter(insertedId))[1], { timeout: 15_000 }).toBeGreaterThan(160)
+
+  // 2. Replace a native embedded PDF image twice consecutively
+  const embeddedImg = page.locator('[data-pdf-page-image="0-0"]')
+  await embeddedImg.click()
+  await page.getByTestId('pdf-page-image-replace-btn').click()
+  await page.getByTestId('pdf-replace-image-input').setInputFiles({ name: 'native-red.png', mimeType: 'image/png', buffer: redPng })
+
+  await expect(page.locator('[data-annot-id]')).toHaveCount(2, { timeout: 15_000 })
+  const convertedAnnot = page.locator(`[data-annot-id]:not([data-annot-id="${insertedId}"])`)
+  await expect(convertedAnnot).toBeVisible({ timeout: 15_000 })
+  const convertedId = (await convertedAnnot.getAttribute('data-annot-id')) ?? ''
+  expect(convertedId).toBeTruthy()
+  await expect.poll(async () => (await sampleAnnotImgCenter(convertedId))[0], { timeout: 15_000 }).toBeGreaterThan(180)
+
+  // After replacing native image, the newly selected WAE Stamp annotation must remain replaceable via toolbar & overlay button
+  await expect(page.getByTestId('pdf-replace-image')).toBeEnabled()
+  const overlayReplaceBtn = convertedAnnot.getByTestId('pdf-image-annot-replace-btn')
+  await expect(overlayReplaceBtn).toBeVisible()
+  const convertedBoxBefore = await convertedAnnot.boundingBox()
+  expect(convertedBoxBefore).not.toBeNull()
+
+  // Replace a second time via the floating overlay button
+  await overlayReplaceBtn.click()
+  await page.getByTestId('pdf-replace-image-input').setInputFiles({ name: 'native-blue.png', mimeType: 'image/png', buffer: bluePng })
+
+  await expect.poll(async () => (await sampleAnnotImgCenter(convertedId))[2], { timeout: 15_000 }).toBeGreaterThan(180)
+  const convertedBoxAfter = await convertedAnnot.boundingBox()
+  expect(convertedBoxAfter?.x).toBeCloseTo(convertedBoxBefore!.x, 0)
+  expect(convertedBoxAfter?.y).toBeCloseTo(convertedBoxBefore!.y, 0)
+
+  // Single-step undo/redo on the second replacement
+  await page.getByTestId('pdf-edit-undo').click()
+  await expect.poll(async () => (await sampleAnnotImgCenter(convertedId))[0], { timeout: 15_000 }).toBeGreaterThan(180)
+  await page.getByTestId('pdf-edit-redo').click()
+  await expect.poll(async () => (await sampleAnnotImgCenter(convertedId))[2], { timeout: 15_000 }).toBeGreaterThan(180)
+
+  // 3. Save and reopen persists both replaced WAE image annotations
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WAE_FIDELITY_SAVE_COUNT__')), { timeout: 15_000 }).toBe(1)
+  const savedPdfBytes = await page.evaluate(() => Reflect.get(window, '__WAE_FIDELITY_SAVED_PDF__') as number[])
+  expect(savedPdfBytes.length).toBeGreaterThan(100)
+
+  const reopenedPage = await page.context().newPage()
+  try {
+    await installMock(reopenedPage, savedPdfBytes)
+    await reopenedPage.setViewportSize({ width: 1280, height: 800 })
+    await reopenedPage.goto('/')
+    await expect(reopenedPage.locator('[data-page-num="1"] > canvas')).toBeVisible({ timeout: 30_000 })
+    await expect(reopenedPage.locator(`[data-annot-id="${insertedId}"] img`)).toBeVisible({ timeout: 15_000 })
+    await expect(reopenedPage.locator(`[data-annot-id="${convertedId}"] img`)).toBeVisible({ timeout: 15_000 })
+    const sampleOnReopened = async (annotId: string): Promise<[number, number, number]> => {
+      const img = reopenedPage.locator(`[data-annot-id="${annotId}"] img`)
+      return img.evaluate(async (el: HTMLImageElement) => {
+        if (!el.complete || el.naturalWidth === 0) {
+          await new Promise<void>((resolve, reject) => {
+            el.addEventListener('load', () => resolve(), { once: true })
+            el.addEventListener('error', () => reject(new Error('Image failed to load')), { once: true })
+          })
+        }
+        const canvas = document.createElement('canvas')
+        canvas.width = el.naturalWidth || 10
+        canvas.height = el.naturalHeight || 10
+        const ctx = canvas.getContext('2d')
+        if (!ctx) throw new Error('2d context unavailable')
+        ctx.drawImage(el, 0, 0)
+        const data = ctx.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data
+        return [data[0], data[1], data[2]] as [number, number, number]
+      })
+    }
+    const reopenedGreen = await sampleOnReopened(insertedId)
+    const reopenedBlue = await sampleOnReopened(convertedId)
+    expect(reopenedGreen[1]).toBeGreaterThan(160)
+    expect(reopenedBlue[2]).toBeGreaterThan(180)
+  } finally {
+    await reopenedPage.close()
+  }
 })

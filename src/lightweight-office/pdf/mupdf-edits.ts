@@ -409,6 +409,44 @@ export function replacePageImage(
   }
 }
 
+export function replaceImageAnnotation(
+  state: OpenDocumentState,
+  record: PdfImageAnnotationRecord,
+  imageData: ArrayBuffer,
+): number {
+  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
+    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
+  }
+  const detectedType = detectImageMime(new Uint8Array(imageData))
+  if (!detectedType || detectedType !== record.mimeType) {
+    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
+  }
+  const located = findEditableAnnotation(state, record.id, record.pageIndex)
+  if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
+  try {
+    if (located.annotation.getType() !== 'Stamp') {
+      throw new PdfWorkerError('invalid-annotation', 'Only image annotations can be replaced')
+    }
+    const image = new mupdf.Image(imageData)
+    try {
+      if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
+        throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
+      }
+      const normalizedRecord: PdfImageAnnotationRecord = {
+        ...record,
+        pageIndex: located.pageIndex,
+      }
+      applyStampAppearance(state, located.page, located.annotation, normalizedRecord, image)
+      return located.pageIndex
+    } finally {
+      destroyObject(image)
+    }
+  } finally {
+    destroyObject(located.annotation)
+    destroyObject(located.page)
+  }
+}
+
 export function rotatePages(
   state: OpenDocumentState,
   pageIndices: number[],

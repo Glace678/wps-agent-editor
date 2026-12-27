@@ -1,6 +1,7 @@
 import { placeCaretAtPoint } from '../pdf/pdf-caret'
 import { usePdfViewport } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
+import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -300,7 +301,7 @@ export function PdfViewer({
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
   // renders (F8).
   const [, setRenderRevision] = useState(0)
-  const [, setPreviewRevision] = useState(0)
+  const [previewRevision, setPreviewRevision] = useState(0)
   // Drives the render-dispatch effect only when a forced single-page
   // re-render is needed.
   const [renderDispatchTick, setRenderDispatchTick] = useState(0)
@@ -353,7 +354,11 @@ export function PdfViewer({
   const replaceImageInputRef = useRef<HTMLInputElement>(null)
   const mergePdfInputRef = useRef<HTMLInputElement>(null)
   const pendingMergeInsertAtRef = useRef<number | undefined>(undefined)
-  const pendingReplaceTargetRef = useRef<{ pageIndex: number; rect: PdfPageImage } | null>(null)
+  const pendingReplaceTargetRef = useRef<
+    | { kind: 'page-image'; pageIndex: number; rect: PdfPageImage }
+    | { kind: 'annotation'; annotation: PdfUiImageAnnotation }
+    | null
+  >(null)
   const structureEditedRef = useRef(false)
   const focusPageInputRef = useRef<(() => void) | null>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
@@ -397,6 +402,7 @@ export function PdfViewer({
   const previewUrlsRef = useRef(new Map<string, string>())
   const previewRectDimsRef = useRef(new Map<string, string>())
   const inFlightStampPreviewsRef = useRef(new Set<string>())
+  const previewEpochRef = useRef(0)
   const mountedPagesRef = useRef<Set<number>>(new Set([0, 1, 2]))
   const pagesRef = useRef<PdfPageInfo[]>([])
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
@@ -535,6 +541,7 @@ export function PdfViewer({
   }, [])
 
   const clearPreviewUrls = useCallback(() => {
+    previewEpochRef.current += 1
     inFlightStampPreviewsRef.current.clear()
     previewRectDimsRef.current.clear()
     for (const url of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(url)
@@ -705,8 +712,10 @@ export function PdfViewer({
     setRenderDispatchTick((value) => value + 1)
   }, [clearRenderedPages])
 
-  /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转：重拉相关页的位图与文字层。 */
+  /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转/图片批注：重拉相关页的位图、文字层与 Stamp 预览。 */
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
+    clearPreviewUrls()
+    setPreviewRevision((value) => value + 1)
     if (structureEditedRef.current) {
       invalidatePagesAfterStructureChange(client)
       return
@@ -727,7 +736,7 @@ export function PdfViewer({
     }
     setThumbnailVersion((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
-  }, [invalidatePagesAfterStructureChange])
+  }, [clearPreviewUrls, invalidatePagesAfterStructureChange])
 
   const {
     layout,
@@ -1062,10 +1071,11 @@ export function PdfViewer({
       if (!cache.has(id)) previewRectDimsRef.current.delete(id)
     }
     for (const stamp of missingVisibleStamps) {
+      const requestEpoch = previewEpochRef.current
       inFlightStampPreviewsRef.current.add(stamp.id)
       void client.renderStampPreview(stamp.id, stamp.pageIndex)
         .then((result) => {
-          if (clientRef.current !== client) return
+          if (clientRef.current !== client || previewEpochRef.current !== requestEpoch) return
           const liveStamp = annotationsRef.current.find(
             (item): item is PdfUiImageAnnotation => item.type === 'image' && item.id === stamp.id,
           )
@@ -1099,10 +1109,12 @@ export function PdfViewer({
           }
         })
         .finally(() => {
-          inFlightStampPreviewsRef.current.delete(stamp.id)
+          if (previewEpochRef.current === requestEpoch) {
+            inFlightStampPreviewsRef.current.delete(stamp.id)
+          }
         })
     }
-  }, [annotations, mountedPages, pages.length])
+  }, [annotations, mountedPages, pages.length, previewRevision])
 
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
@@ -2144,21 +2156,72 @@ export function PdfViewer({
   }, [blurActiveTextEditor, discardFreshAnnotations, editMode, flushBodyDrafts, selectPageImage])
 
   const handleTriggerReplaceImage = useCallback(() => {
-    const target = selectedPageImageRef.current
-    if (!target) return
-    pendingReplaceTargetRef.current = { pageIndex: target.pageIndex, rect: target.rect }
+    const pageImageTarget = selectedPageImageRef.current
+    if (pageImageTarget) {
+      pendingReplaceTargetRef.current = {
+        kind: 'page-image',
+        pageIndex: pageImageTarget.pageIndex,
+        rect: pageImageTarget.rect,
+      }
+      replaceImageInputRef.current?.click()
+      return
+    }
+    const selectedId = selectedAnnotIdRef.current
+    const imageAnnotation = selectedId
+      ? annotationsRef.current.find(
+          (record): record is PdfUiImageAnnotation => record.id === selectedId && record.type === 'image',
+        )
+      : undefined
+    if (!imageAnnotation) return
+    pendingReplaceTargetRef.current = { kind: 'annotation', annotation: imageAnnotation }
     replaceImageInputRef.current?.click()
   }, [])
 
   const handleReplaceImageFile = useCallback(async (file: File) => {
     const client = clientRef.current
-    const target = pendingReplaceTargetRef.current ?? selectedPageImageRef.current
+    const fallbackTarget = selectedPageImageRef.current
+      ? ({
+          kind: 'page-image',
+          pageIndex: selectedPageImageRef.current.pageIndex,
+          rect: selectedPageImageRef.current.rect,
+        } as const)
+      : (() => {
+          const selectedId = selectedAnnotIdRef.current
+          const imageAnnotation = selectedId
+            ? annotationsRef.current.find(
+                (record): record is PdfUiImageAnnotation => record.id === selectedId && record.type === 'image',
+              )
+            : undefined
+          return imageAnnotation ? ({ kind: 'annotation', annotation: imageAnnotation } as const) : null
+        })()
+    const target = pendingReplaceTargetRef.current ?? fallbackTarget
     pendingReplaceTargetRef.current = null
     if (!client || !target) return
     const current = () => clientRef.current === client
     try {
       const prepared = await preparePdfImageBytes(file, language, current)
       if (!prepared || !current()) return
+      if (target.kind === 'annotation') {
+        const latestAnnotation = annotationsRef.current.find(
+          (record): record is PdfUiImageAnnotation => (
+            record.id === target.annotation.id && record.type === 'image'
+          ),
+        )
+        const baseAnnotation = latestAnnotation ?? target.annotation
+        const record: PdfImageAnnotationRecord = {
+          id: baseAnnotation.id,
+          type: 'image',
+          pageIndex: baseAnnotation.pageIndex,
+          rect: baseAnnotation.rect,
+          mimeType: prepared.mimeType,
+        }
+        queueMutation(
+          client,
+          () => client.replaceImageAnnotation(record, prepared.data),
+          'replace image annotation',
+        )
+        return
+      }
       const record: PdfImageAnnotationRecord = {
         id: crypto.randomUUID(),
         type: 'image',
@@ -2485,6 +2548,11 @@ export function PdfViewer({
         record.id === selectedAnnotId && record.type === 'text'
       ))
     : undefined
+  const selectedImage = selectedAnnotId
+    ? annotations.find((record): record is PdfUiImageAnnotation => (
+        record.id === selectedAnnotId && record.type === 'image'
+      ))
+    : undefined
 
   return (
     <div ref={rootRef} data-manages-document-zoom className="pdf-viewer-panel relative flex h-full min-h-0 flex-col">
@@ -2508,7 +2576,7 @@ export function PdfViewer({
           canUndoEdit={canUndoEdit}
           canRedoEdit={canRedoEdit}
           canDeleteSelection={Boolean(selectedAnnotId || selectedPageImage)}
-          canReplaceImage={Boolean(selectedPageImage)}
+          canReplaceImage={Boolean(selectedPageImage || selectedImage)}
           organizerOpen={organizerOpen}
           canExport={!loading && !saving && pages.length > 0}
           onPrevPage={() => goToPage(stepPdfPage(currentPageRef.current, -1, layout))}
@@ -2595,6 +2663,7 @@ export function PdfViewer({
         onChange={(event) => {
           const file = event.target.files?.[0]
           if (file) void handleReplaceImageFile(file)
+          else pendingReplaceTargetRef.current = null
           event.target.value = ''
         }}
       />
@@ -2873,6 +2942,25 @@ export function PdfViewer({
 
                                 {selected && !isBodyDraft && (
                                   <>
+                                    {annotation.type === 'image' && (
+                                      <button
+                                        type="button"
+                                        data-testid="pdf-image-annot-replace-btn"
+                                        title={t('pdfViewer.toolbarReplaceImage')}
+                                        className="absolute -top-8 right-0 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90"
+                                        onPointerDown={(event) => {
+                                          event.preventDefault()
+                                          event.stopPropagation()
+                                        }}
+                                        onClick={(event) => {
+                                          event.preventDefault()
+                                          event.stopPropagation()
+                                          handleTriggerReplaceImage()
+                                        }}
+                                      >
+                                        <RefreshCw className="h-3.5 w-3.5" />
+                                      </button>
+                                    )}
                                     {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const).map((corner) => (
                                       <div
                                         key={corner}

@@ -3470,3 +3470,167 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
 
   expect(pageErrors).toEqual([])
 })
+
+test('MuPDF worker replaces WAE image annotations in place with undo, redo, rotated pages, and save/reopen', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, MINIMAL_PDF_BASE64)
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, fixture }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl)
+    const makePng = async (r: number, g: number, b: number): Promise<ArrayBuffer> => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 48
+      canvas.height = 32
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('2d context unavailable')
+      ctx.fillStyle = `rgb(${r}, ${g}, ${b})`
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+      if (!blob) throw new Error('toBlob failed')
+      return blob.arrayBuffer()
+    }
+    const samplePngCenter = async (pngBytes: ArrayBuffer): Promise<[number, number, number]> => {
+      const bitmap = await createImageBitmap(new Blob([pngBytes], { type: 'image/png' }))
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+        const ctx = canvas.getContext('2d')
+        if (!ctx) throw new Error('2d context unavailable')
+        ctx.drawImage(bitmap, 0, 0)
+        const pixel = ctx.getImageData(Math.floor(bitmap.width / 2), Math.floor(bitmap.height / 2), 1, 1).data
+        return [pixel[0], pixel[1], pixel[2]]
+      } finally {
+        bitmap.close()
+      }
+    }
+
+    const pdfBytes = Uint8Array.from(atob(fixture), (c) => c.charCodeAt(0))
+    const redPng = await makePng(220, 20, 20)
+    const greenPng = await makePng(20, 200, 20)
+    const bluePng = await makePng(20, 40, 220)
+
+    const client = new MuPdfWorkerClient(`replace-annot-${crypto.randomUUID()}`)
+    try {
+      await client.open(pdfBytes.slice().buffer)
+      const baseRecord = {
+        id: crypto.randomUUID(),
+        type: 'image' as const,
+        pageIndex: 0,
+        rect: { x: 0.15, y: 0.2, width: 0.3, height: 0.2 },
+        mimeType: 'image/png' as const,
+      }
+      type TestAnnot = {
+        id: string
+        type: string
+        pageIndex: number
+        rect: { x: number; y: number; width: number; height: number }
+        previewPng?: ArrayBuffer
+      }
+      const created = await client.createImage(baseRecord, redPng.slice(0))
+      const createdAnnot = (created.annotations as TestAnnot[]).find((a) => a.id === baseRecord.id)
+      const createdColor = createdAnnot?.type === 'image' && createdAnnot.previewPng
+        ? await samplePngCenter(createdAnnot.previewPng)
+        : null
+
+      const replaced = await client.replaceImageAnnotation(baseRecord, greenPng.slice(0))
+      const replacedAnnot = (replaced.annotations as TestAnnot[]).find((a) => a.id === baseRecord.id)
+      const replacedColor = replacedAnnot?.type === 'image' && replacedAnnot.previewPng
+        ? await samplePngCenter(replacedAnnot.previewPng)
+        : null
+
+      await client.undo()
+      const undoPreview = await client.renderStampPreview(baseRecord.id, 0)
+      const undoColor = await samplePngCenter(undoPreview.previewPng)
+
+      await client.redo()
+      const redoPreview = await client.renderStampPreview(baseRecord.id, 0)
+      const redoColor = await samplePngCenter(redoPreview.previewPng)
+
+      const saved = await client.save()
+      const reopenedClient = new MuPdfWorkerClient(`reopened-${crypto.randomUUID()}`)
+      let reopenedColor: [number, number, number] | null = null
+      let reopenedRect: { x: number; y: number; width: number; height: number } | null = null
+      try {
+        const opened = await reopenedClient.open(saved.data.slice(0))
+        const reopenedAnnot = (opened.annotations as TestAnnot[]).find((a) => a.id === baseRecord.id)
+        if (reopenedAnnot?.type === 'image') {
+          reopenedRect = reopenedAnnot.rect
+          const preview = await reopenedClient.renderStampPreview(reopenedAnnot.id, reopenedAnnot.pageIndex)
+          reopenedColor = await samplePngCenter(preview.previewPng)
+        }
+      } finally {
+        reopenedClient.dispose()
+      }
+
+      // Replace on a rotated page (90°)
+      await client.rotatePages([0], 90)
+      const rotatedReplace = await client.replaceImageAnnotation(baseRecord, bluePng.slice(0))
+      const rotatedAnnot = (rotatedReplace.annotations as TestAnnot[]).find((a) => a.id === baseRecord.id)
+      const rotatedColor = rotatedAnnot?.type === 'image' && rotatedAnnot.previewPng
+        ? await samplePngCenter(rotatedAnnot.previewPng)
+        : null
+
+      // Replacing a deleted annotation throws annotation-not-found
+      await client.deleteAnnotation(baseRecord.id)
+      let missingErrorCode: string | null = null
+      try {
+        await client.replaceImageAnnotation(baseRecord, redPng.slice(0))
+      } catch (err) {
+        missingErrorCode = (err as { code?: string })?.code ?? String(err)
+      }
+
+      return {
+        createdCount: created.annotations.length,
+        replacedCount: replaced.annotations.length,
+        replacedRect: replacedAnnot?.rect ?? null,
+        createdColor,
+        replacedColor,
+        undoColor,
+        redoColor,
+        reopenedColor,
+        reopenedRect,
+        rotatedColor,
+        missingErrorCode,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: MINIMAL_PDF_BASE64,
+  })
+
+  expect(result.createdCount).toBe(1)
+  expect(result.replacedCount).toBe(1)
+  expect(result.replacedRect?.x).toBeCloseTo(0.15, 2)
+  expect(result.replacedRect?.y).toBeCloseTo(0.2, 2)
+  expect(result.replacedRect?.width).toBeCloseTo(0.3, 2)
+  expect(result.replacedRect?.height).toBeCloseTo(0.2, 2)
+  // Red
+  expect(result.createdColor?.[0]).toBeGreaterThan(180)
+  expect(result.createdColor?.[1]).toBeLessThan(60)
+  // Green
+  expect(result.replacedColor?.[1]).toBeGreaterThan(160)
+  expect(result.replacedColor?.[0]).toBeLessThan(60)
+  // Undo -> Red
+  expect(result.undoColor[0]).toBeGreaterThan(180)
+  expect(result.undoColor[1]).toBeLessThan(60)
+  // Redo -> Green
+  expect(result.redoColor[1]).toBeGreaterThan(160)
+  expect(result.redoColor[0]).toBeLessThan(60)
+  // Reopened -> Green + preserved rect
+  expect(result.reopenedColor?.[1]).toBeGreaterThan(160)
+  expect(result.reopenedColor?.[0]).toBeLessThan(60)
+  expect(result.reopenedRect?.x).toBeCloseTo(0.15, 2)
+  expect(result.reopenedRect?.y).toBeCloseTo(0.2, 2)
+  // Rotated replace -> Blue
+  expect(result.rotatedColor?.[2]).toBeGreaterThan(180)
+  expect(result.rotatedColor?.[0]).toBeLessThan(60)
+  // Missing annotation -> annotation-not-found
+  expect(result.missingErrorCode).toBe('annotation-not-found')
+  expect(pageErrors).toEqual([])
+})

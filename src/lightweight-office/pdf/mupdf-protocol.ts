@@ -289,6 +289,13 @@ export type PdfWorkerRequest =
       imageData: ArrayBuffer
     }
   | {
+      type: 'replaceImageAnnotation'
+      requestId: string
+      documentId: string
+      annotation: PdfImageAnnotationRecord
+      imageData: ArrayBuffer
+    }
+  | {
       type: 'rotatePages'
       requestId: string
       documentId: string
