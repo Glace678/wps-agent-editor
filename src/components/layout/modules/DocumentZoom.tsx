@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImeComposing } from '@/lib/ime'
+import { hasActiveModalDialog } from '@/lib/office-shortcuts/useGlobalOfficeShortcutListener'
 import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from './document-zoom-wheel'
 
 const MIN_ZOOM = 0.1  // 10%
@@ -201,6 +202,7 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
       const zoomResetPressed = !zoomInPressed && !zoomOutPressed && !e.shiftKey && isZoomResetKey(e)
       if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
 
+      if (hasActiveModalDialog()) return
       if (hasManagedDocumentZoom(rootRef.current, e.target)) return
 
       e.preventDefault()
@@ -253,6 +255,7 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
 
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return
+      if (hasActiveModalDialog()) return
       if (hasManagedDocumentZoom(rootRef.current, e.target)) return
       // 浏览器宿主（非 Tauri）下 Ctrl/Cmd+wheel 会同时触发整页缩放，必须接管并
       // preventDefault；为此监听器以非 passive 注册，否则无法阻止默认行为。

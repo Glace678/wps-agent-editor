@@ -80,6 +80,7 @@ export const STRUCTURAL_TESTS = [
   'test-ime-composition-guard.ts',
   'test-memory-tier-caches-and-observers.ts',
   'test-modal-dialog-focus.mjs',
+  'test-modal-shortcut-isolation.ts',
   'test-monaco-action-disposal.ts',
   'test-monaco-workers-and-text-history.ts',
   'test-notepad-clipboard-paste.ts',

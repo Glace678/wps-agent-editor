@@ -10,6 +10,29 @@ import {
 } from './registry'
 import type { OfficeActionId } from './types'
 
+const ACTIVE_MODAL_DIALOG_SELECTOR =
+  '[role="dialog"][aria-modal="true"]:not([hidden]):not([inert])'
+
+/**
+ * Returns true when an active, non-hidden, non-inert modal dialog is mounted
+ * in the document. Modeless dialogs (`aria-modal="false"` or omitted) and
+ * dialogs hidden via `[hidden]` / `[inert]` (directly or on an ancestor) are
+ * ignored.
+ */
+export function hasActiveModalDialog(): boolean {
+  if (typeof document === 'undefined') return false
+  const match = document.querySelector(ACTIVE_MODAL_DIALOG_SELECTOR)
+  if (!match) return false
+  if (!match.closest('[hidden], [inert]')) return true
+  const dialogs = document.querySelectorAll(ACTIVE_MODAL_DIALOG_SELECTOR)
+  for (const dialog of dialogs) {
+    if (!dialog.closest('[hidden], [inert]')) {
+      return true
+    }
+  }
+  return false
+}
+
 let storageInitialized = false
 let globalBypassDepth = 0
 
@@ -101,6 +124,12 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
 
       // Ignore pure modifier presses
       if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') {
+        return
+      }
+
+      // Never route global Office shortcuts into the background document while
+      // an active modal dialog is open.
+      if (hasActiveModalDialog()) {
         return
       }
 
