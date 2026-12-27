@@ -1739,8 +1739,41 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       crashClient.dispose()
     }
 
-    // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
-    for (const code of ['font-subset-failed', 'pdf-too-large'] as const) {
+    // 3. font-subset-failed from ephemeral worker terminates it and falls back to staged in-worker save.
+    const subsetClient = new MuPdfWorkerClient('ephemeral-font-subset-fallback')
+    const subsetLive = WorkerPort.latest!
+    try {
+      const subsetSave = subsetClient.save()
+      const firstReq = subsetLive.requestAt(0)
+      assert.equal(firstReq.type, 'save')
+      assert.equal(firstReq.ephemeralThresholdBytes, 0)
+      subsetLive.reply(firstReq, { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const subsetEphemeral = WorkerPort.latest!
+      assert.notEqual(subsetEphemeral, subsetLive)
+      const optReq = subsetEphemeral.requestAt(0)
+      assert.equal(optReq.type, 'optimizeSavedPdf')
+      subsetEphemeral.respond({
+        requestId: optReq.requestId,
+        documentId: optReq.documentId,
+        ok: false,
+        error: { code: 'font-subset-failed', message: 'simulated font-subset-failed' },
+      })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(subsetEphemeral.terminated, true, 'ephemeral worker must terminate on font-subset-failed')
+      const fallbackReq = subsetLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback save must run in-worker without threshold')
+      const fallbackData = new TextEncoder().encode('%PDF-1.7\nfont-subset-fallback').buffer
+      subsetLive.reply(fallbackReq, { data: fallbackData })
+      const res = await deadline(subsetSave, 'ephemeral font-subset-failed fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nfont-subset-fallback')
+    } finally {
+      subsetClient.dispose()
+    }
+
+    // 3b. Deterministic non-recoverable errors (pdf-too-large / save-failed) propagate without fallback.
+    for (const code of ['pdf-too-large', 'save-failed'] as const) {
       const errClient = new MuPdfWorkerClient(`ephemeral-err-${code}`)
       const errLive = WorkerPort.latest!
       try {

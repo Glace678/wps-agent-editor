@@ -1689,6 +1689,189 @@ test('ephemeral save worker isolates unencrypted save optimization and preserves
   expect(pageErrors).toEqual([])
 })
 
+test('ephemeral save falls back to in-worker save on font-subset-failed while rethrowing pdf-too-large and save-failed', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Ephemeral Fallback Baseline'))
+  await page.goto('/?session=pdf')
+
+  const result = await page.evaluate(async ({ clientUrl, fixture }) => {
+    const { MuPdfWorkerClient, MuPdfClientError } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+
+    const NativeWorker = window.Worker
+    let simulatedErrorCode: string | null = null
+    let ephemeralTerminatedCount = 0
+    let liveSaveThresholds: Array<number | undefined> = []
+
+    class InterceptingWorker {
+      constructor(scriptURL: string | URL, options?: WorkerOptions) {
+        if (options?.name?.startsWith('wae-pdf-save-') && simulatedErrorCode) {
+          const errorCode = simulatedErrorCode
+          const target = new EventTarget()
+          let terminated = false
+          const fakeWorker = {
+            addEventListener: target.addEventListener.bind(target),
+            removeEventListener: target.removeEventListener.bind(target),
+            dispatchEvent: target.dispatchEvent.bind(target),
+            postMessage(message: { type?: string; requestId?: string; documentId?: string }) {
+              if (terminated || message?.type !== 'optimizeSavedPdf') return
+              queueMicrotask(() => {
+                if (terminated) return
+                target.dispatchEvent(new MessageEvent('message', {
+                  data: {
+                    requestId: message.requestId,
+                    documentId: message.documentId,
+                    ok: false,
+                    error: { code: errorCode, message: `simulated ${errorCode}` },
+                  },
+                }))
+              })
+            },
+            terminate() {
+              if (!terminated) {
+                terminated = true
+                ephemeralTerminatedCount += 1
+              }
+            },
+          }
+          return fakeWorker as unknown as InterceptingWorker
+        }
+
+        const realWorker = new NativeWorker(scriptURL, options)
+        const originalPostMessage = realWorker.postMessage.bind(realWorker)
+        realWorker.postMessage = ((message: unknown, transfer?: Transferable[] | StructuredSerializeOptions) => {
+          if (message && typeof message === 'object' && (message as { type?: unknown }).type === 'save') {
+            liveSaveThresholds.push((message as { ephemeralThresholdBytes?: number }).ephemeralThresholdBytes)
+          }
+          if (Array.isArray(transfer)) {
+            originalPostMessage(message, transfer)
+          } else if (transfer) {
+            originalPostMessage(message, transfer)
+          } else {
+            originalPostMessage(message)
+          }
+        }) as typeof realWorker.postMessage
+        return realWorker as unknown as InterceptingWorker
+      }
+    }
+
+    window.Worker = InterceptingWorker as unknown as typeof Worker
+    const client = new MuPdfWorkerClient(`ephemeral-fallback-${crypto.randomUUID()}`)
+    try {
+      await client.open(decode(fixture))
+      const noteId = crypto.randomUUID()
+      await client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.15 },
+        text: 'Saved via in-worker fallback',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 14,
+        underline: false,
+        color: '#112233',
+      })
+
+      // 1. font-subset-failed from ephemeral worker must fall back to staged in-worker save.
+      simulatedErrorCode = 'font-subset-failed'
+      liveSaveThresholds = []
+      ephemeralTerminatedCount = 0
+      const saved = await client.save()
+      const fallbackSaveThresholds = [...liveSaveThresholds]
+      const fallbackEphemeralTerminated = ephemeralTerminatedCount
+      const savedHeader = new TextDecoder().decode(new Uint8Array(saved.data.slice(0, 5)))
+
+      // Verify fallback bytes reopen cleanly with the persisted annotation.
+      simulatedErrorCode = null
+      const verifier = new MuPdfWorkerClient(`ephemeral-fallback-verify-${crypto.randomUUID()}`)
+      let reopenedText = ''
+      try {
+        const reopened = await verifier.open(saved.data.slice(0))
+        const annot = reopened.annotations.find((item) => item.id === noteId)
+        reopenedText = annot?.type === 'text' ? annot.text : ''
+      } finally {
+        verifier.dispose()
+      }
+
+      // 2. pdf-too-large and save-failed must reject immediately without retrying in-worker save.
+      const fatalResults: Array<{
+        expectedCode: string
+        actualCode: string | null
+        isClientError: boolean
+        saveCallCount: number
+        ephemeralTerminated: number
+      }> = []
+      for (const code of ['pdf-too-large', 'save-failed'] as const) {
+        simulatedErrorCode = code
+        liveSaveThresholds = []
+        ephemeralTerminatedCount = 0
+        let actualCode: string | null = null
+        let isClientError = false
+        try {
+          await client.save()
+        } catch (error) {
+          isClientError = error instanceof MuPdfClientError
+          actualCode = error instanceof MuPdfClientError ? error.code : String(error)
+        }
+        fatalResults.push({
+          expectedCode: code,
+          actualCode,
+          isClientError,
+          saveCallCount: liveSaveThresholds.length,
+          ephemeralTerminated: ephemeralTerminatedCount,
+        })
+      }
+
+      return {
+        fallbackSaveThresholds,
+        fallbackEphemeralTerminated,
+        savedHeader,
+        savedByteLength: saved.data.byteLength,
+        reopenedText,
+        fatalResults,
+      }
+    } finally {
+      window.Worker = NativeWorker
+      client.dispose()
+      MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: buildTextPdfBase64('Ephemeral Fallback Baseline'),
+  })
+
+  expect(result.fallbackSaveThresholds).toEqual([0, undefined])
+  expect(result.fallbackEphemeralTerminated).toBe(1)
+  expect(result.savedHeader).toBe('%PDF-')
+  expect(result.savedByteLength).toBeGreaterThan(200)
+  expect(result.reopenedText).toBe('Saved via in-worker fallback')
+  expect(result.fatalResults).toEqual([
+    {
+      expectedCode: 'pdf-too-large',
+      actualCode: 'pdf-too-large',
+      isClientError: true,
+      saveCallCount: 1,
+      ephemeralTerminated: 1,
+    },
+    {
+      expectedCode: 'save-failed',
+      actualCode: 'save-failed',
+      isClientError: true,
+      saveCallCount: 1,
+      ephemeralTerminated: 1,
+    },
+  ])
+  expect(pageErrors).toEqual([])
+})
+
 test('PDF Browse mode supports AI undo/redo, in-place save checkpoint, active AI run continuity, and atomic batchReplaceText', async ({ page }) => {
   test.setTimeout(e2eTestTimeout(90_000))
   const pageErrors: Error[] = []

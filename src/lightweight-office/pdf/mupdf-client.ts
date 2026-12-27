@@ -1164,7 +1164,7 @@ export class MuPdfWorkerClient {
       }
       if (
         error instanceof MuPdfClientError
-        && (error.code === 'font-subset-failed' || error.code === 'pdf-too-large' || error.code === 'save-failed')
+        && (error.code === 'pdf-too-large' || error.code === 'save-failed')
       ) {
         throw error
       }
