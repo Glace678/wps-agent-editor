@@ -6,6 +6,7 @@
 //! A single [`WindowGuard`] lives in [`crate::state::AppState`].
 
 use std::collections::{HashMap, HashSet};
+use tokio::sync::oneshot;
 
 /// Final process action once a guarded quit flow completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,6 +14,13 @@ pub(crate) enum ExitMode {
     #[default]
     Exit,
     Restart,
+}
+
+/// Outcome of a deferred restart confirmation flow awaited by `app_update_install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferredRestartOutcome {
+    Confirmed,
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -38,6 +46,11 @@ pub(crate) struct WindowGuard {
 struct QuitGuard {
     /// A quit flow is in progress and windows must ack before exit.
     armed: bool,
+    /// A deferred update restart has been confirmed by all windows and is now
+    /// preparing its health transaction / installing the payload on disk before
+    /// calling `finalize_exit`. Keeps `is_quit_armed()` true so new windows and
+    /// concurrent quit flows remain blocked until installation finishes or fails.
+    deferred_install_in_progress: bool,
     /// Monotonically incremented each time a quit flow is armed so a stale
     /// unresponsive-renderer fallback timer from a cancelled quit can never
     /// force-exit a later quit flow.
@@ -55,6 +68,9 @@ struct QuitGuard {
     /// fallback distinguish "no renderer answered at all" from "a human is
     /// slowly working through prompts".
     total: usize,
+    /// Optional channel notified when a deferred restart flow finishes
+    /// (confirmed or cancelled) instead of immediately finalizing exit.
+    deferred_restart: Option<oneshot::Sender<DeferredRestartOutcome>>,
 }
 
 impl WindowGuard {
@@ -82,9 +98,10 @@ impl WindowGuard {
         self.exit_approved
     }
 
-    /// Whether a coordinated quit flow is currently armed.
+    /// Whether a coordinated quit flow or post-confirm deferred update install
+    /// is currently armed.
     pub(crate) fn is_quit_armed(&self) -> bool {
-        self.quit.armed
+        self.quit.armed || self.quit.deferred_install_in_progress
     }
 
     /// Begin a quit flow for the given window labels using [`ExitMode::Exit`].
@@ -107,7 +124,7 @@ impl WindowGuard {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if self.quit.armed || self.exit_approved {
+        if self.is_quit_armed() || self.exit_approved {
             return None;
         }
         let pending: HashSet<String> = labels.into_iter().map(Into::into).collect();
@@ -116,11 +133,97 @@ impl WindowGuard {
         }
         self.quit.generation = self.quit.generation.wrapping_add(1);
         self.quit.armed = true;
+        self.quit.deferred_install_in_progress = false;
         self.quit.mode = mode;
         self.quit.total = pending.len();
         self.quit.pending = pending;
         self.quit.acknowledged.clear();
+        self.quit.deferred_restart = None;
         Some(self.quit.generation)
+    }
+
+    /// Begin a deferred-restart confirmation flow for the given window labels.
+    /// Instead of returning `Some(ExitMode::Restart)` when the last window
+    /// confirms/closes/times out, the guard signals [`DeferredRestartOutcome::Confirmed`]
+    /// on the returned oneshot receiver and keeps `is_quit_armed()` true until
+    /// [`Self::release_deferred_restart`] is called.
+    pub(crate) fn arm_deferred_restart<I, S>(
+        &mut self,
+        labels: I,
+    ) -> Option<(u64, oneshot::Receiver<DeferredRestartOutcome>)>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if self.is_quit_armed() || self.exit_approved {
+            return None;
+        }
+        let pending: HashSet<String> = labels.into_iter().map(Into::into).collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.quit.generation = self.quit.generation.wrapping_add(1);
+        self.quit.armed = true;
+        self.quit.deferred_install_in_progress = false;
+        self.quit.mode = ExitMode::Restart;
+        self.quit.total = pending.len();
+        self.quit.pending = pending;
+        self.quit.acknowledged.clear();
+        self.quit.deferred_restart = Some(tx);
+        Some((self.quit.generation, rx))
+    }
+
+    /// Enter the post-confirm deferred-install state immediately when no
+    /// windows are open, blocking new windows and concurrent quits until
+    /// [`Self::release_deferred_restart`] runs.
+    pub(crate) fn begin_deferred_install(&mut self) -> Option<u64> {
+        if self.is_quit_armed() || self.exit_approved {
+            return None;
+        }
+        self.quit.generation = self.quit.generation.wrapping_add(1);
+        self.quit.armed = false;
+        self.quit.deferred_install_in_progress = true;
+        self.quit.mode = ExitMode::Restart;
+        self.quit.total = 0;
+        self.quit.pending.clear();
+        self.quit.acknowledged.clear();
+        self.quit.deferred_restart = None;
+        Some(self.quit.generation)
+    }
+
+    /// Release a deferred restart / install lease if `generation` is still the
+    /// active quit generation. Safe to call from an RAII drop guard after
+    /// `finalize_exit`, on install failure, on cancel, or on future drop.
+    pub(crate) fn release_deferred_restart(&mut self, generation: u64) {
+        if self.quit.generation != generation {
+            return;
+        }
+        if let Some(tx) = self.quit.deferred_restart.take() {
+            let _ = tx.send(DeferredRestartOutcome::Cancelled);
+        }
+        self.quit.armed = false;
+        self.quit.deferred_install_in_progress = false;
+        self.quit.mode = ExitMode::Exit;
+        self.quit.pending.clear();
+        self.quit.acknowledged.clear();
+        self.quit.total = 0;
+    }
+
+    fn complete_armed_quit(&mut self) -> Option<ExitMode> {
+        let mode = self.quit.mode;
+        self.quit.armed = false;
+        self.quit.mode = ExitMode::Exit;
+        self.quit.pending.clear();
+        self.quit.acknowledged.clear();
+        self.quit.total = 0;
+        if let Some(tx) = self.quit.deferred_restart.take() {
+            self.quit.deferred_install_in_progress = true;
+            let _ = tx.send(DeferredRestartOutcome::Confirmed);
+            None
+        } else {
+            Some(mode)
+        }
     }
 
     /// Record that a window's renderer received `app:quit-requested` and is
@@ -135,7 +238,8 @@ impl WindowGuard {
 
     /// One window's renderer finished (saved or discarded every dirty tab).
     /// Returns `Some(mode)` when the last pending window confirmed and the app
-    /// must finalize its exit or restart.
+    /// must finalize its exit or restart immediately. For deferred restarts,
+    /// signals [`DeferredRestartOutcome::Confirmed`] and returns `None`.
     pub(crate) fn confirm_quit(&mut self, label: &str) -> Option<ExitMode> {
         if !self.quit.armed {
             return None;
@@ -144,12 +248,7 @@ impl WindowGuard {
             return None;
         }
         if self.quit.pending.is_empty() {
-            let mode = self.quit.mode;
-            self.quit.armed = false;
-            self.quit.mode = ExitMode::Exit;
-            self.quit.total = 0;
-            self.quit.acknowledged.clear();
-            Some(mode)
+            self.complete_armed_quit()
         } else {
             None
         }
@@ -157,6 +256,9 @@ impl WindowGuard {
 
     /// Abort the whole flow (a user pressed Cancel in any window).
     pub(crate) fn cancel_quit(&mut self) {
+        if let Some(tx) = self.quit.deferred_restart.take() {
+            let _ = tx.send(DeferredRestartOutcome::Cancelled);
+        }
         self.quit.armed = false;
         self.quit.mode = ExitMode::Exit;
         self.quit.pending.clear();
@@ -226,23 +328,20 @@ impl WindowGuard {
     pub(crate) fn quit_completely_unanswered(&self, generation: u64) -> bool {
         self.quit.armed
             && self.quit.generation == generation
+            && self.quit.total > 0
             && self.quit.acknowledged.is_empty()
             && self.quit.pending.len() == self.quit.total
     }
 
     /// If `generation` is still completely unanswered, disarm the quit flow and
     /// return its armed [`ExitMode`] so the fallback timer can finalize exit.
+    /// For deferred restarts, signals [`DeferredRestartOutcome::Confirmed`] and
+    /// returns `None`.
     pub(crate) fn take_unanswered_quit(&mut self, generation: u64) -> Option<ExitMode> {
         if !self.quit_completely_unanswered(generation) {
             return None;
         }
-        let mode = self.quit.mode;
-        self.quit.armed = false;
-        self.quit.mode = ExitMode::Exit;
-        self.quit.pending.clear();
-        self.quit.acknowledged.clear();
-        self.quit.total = 0;
-        Some(mode)
+        self.complete_armed_quit()
     }
 }
 
@@ -495,5 +594,144 @@ mod tests {
         let blur_gen_3 = guard.bump_occlusion_generation("main");
         assert_eq!(guard.note_window_destroyed("main"), None);
         assert!(!guard.set_window_occluded_if_generation("main", blur_gen_3, true));
+    }
+
+    #[test]
+    fn deferred_restart_signals_confirmed_only_when_last_window_confirms() {
+        let mut guard = WindowGuard::default();
+        let (generation, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(guard.is_quit_armed());
+        assert!(
+            guard.arm_deferred_restart(["main"]).is_none(),
+            "duplicate deferred restart arm is ignored"
+        );
+        assert!(guard.quit_completely_unanswered(generation));
+
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "channel must remain pending until all windows confirm"
+        );
+        assert_eq!(
+            guard.confirm_quit("main"),
+            None,
+            "duplicate confirmation from the same window must not satisfy doc-1"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert_eq!(
+            guard.confirm_quit("doc-1"),
+            None,
+            "deferred restart must not trigger immediate finalize_exit"
+        );
+        assert_eq!(
+            rx.try_recv().expect("confirmed outcome"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(
+            guard.is_quit_armed(),
+            "guard stays armed during post-confirm install so new windows stay blocked"
+        );
+        assert!(!guard.is_exit_approved());
+        assert!(
+            guard.arm_quit(["main"]).is_none(),
+            "concurrent quit must be blocked during post-confirm install"
+        );
+
+        guard.release_deferred_restart(generation);
+        assert!(!guard.is_quit_armed());
+        assert!(guard.arm_quit(["main"]).is_some());
+    }
+
+    #[test]
+    fn deferred_restart_signals_confirmed_on_last_window_destroyed_and_timeout() {
+        // Destroy path.
+        let mut guard = WindowGuard::default();
+        let (gen_destroy, mut rx_destroy) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart for destroy path");
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert!(matches!(
+            rx_destroy.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            guard.note_window_destroyed("doc-1"),
+            None,
+            "destroying last window signals deferred channel instead of finalizing exit"
+        );
+        assert_eq!(
+            rx_destroy.try_recv().expect("confirmed on destroy"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(guard.is_quit_armed());
+        guard.release_deferred_restart(gen_destroy);
+        assert!(!guard.is_quit_armed());
+
+        // Timeout fallback path.
+        let (gen_timeout, mut rx_timeout) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart for timeout path");
+        assert!(guard.quit_completely_unanswered(gen_timeout));
+        assert_eq!(
+            guard.take_unanswered_quit(gen_timeout),
+            None,
+            "unanswered timeout signals deferred channel instead of finalizing exit"
+        );
+        assert_eq!(
+            rx_timeout.try_recv().expect("confirmed on timeout"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(guard.is_quit_armed());
+        assert_eq!(
+            guard.take_unanswered_quit(gen_timeout),
+            None,
+            "fallback cannot fire twice"
+        );
+        guard.release_deferred_restart(gen_timeout);
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn deferred_restart_signals_cancelled_on_cancel_quit_and_allows_rearm() {
+        let mut guard = WindowGuard::default();
+        let (first_gen, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(guard.is_quit_armed());
+        assert!(guard.ack_quit("main"));
+
+        guard.cancel_quit();
+        assert!(!guard.is_quit_armed());
+        assert!(!guard.is_exit_approved());
+        assert_eq!(
+            rx.try_recv().expect("cancelled outcome"),
+            DeferredRestartOutcome::Cancelled
+        );
+
+        let (second_gen, mut rx2) = guard
+            .arm_deferred_restart(["main"])
+            .expect("re-arms deferred restart after cancel");
+        assert_ne!(first_gen, second_gen);
+        // Releasing the stale generation must not disarm the new flow.
+        guard.release_deferred_restart(first_gen);
+        assert!(guard.is_quit_armed());
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            rx2.try_recv().expect("second confirmed"),
+            DeferredRestartOutcome::Confirmed
+        );
+        guard.release_deferred_restart(second_gen);
+        assert!(!guard.is_quit_armed());
     }
 }

@@ -4,7 +4,7 @@ use crate::{
     files::{access::GrantSource, ensure_file_can_be_opened, models::GrantedPath},
     state::{AppState, RecoveryNotice},
     update_health::UpdateHealthTransaction,
-    window_guard::ExitMode,
+    window_guard::{DeferredRestartOutcome, ExitMode},
 };
 use serde::Serialize;
 use std::sync::{
@@ -427,6 +427,170 @@ enum QuitDispatchOutcome {
     AlreadyArmed,
     Armed(u64),
     AllConfirmed(ExitMode),
+}
+
+struct DeferredRestartGuard<'a> {
+    guard: &'a parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    generation: u64,
+}
+
+impl Drop for DeferredRestartGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.lock().release_deferred_restart(self.generation);
+    }
+}
+
+enum DeferredRestartDispatch<'a> {
+    AlreadyArmed,
+    Armed {
+        generation: u64,
+        lease: DeferredRestartGuard<'a>,
+        receiver: tokio::sync::oneshot::Receiver<DeferredRestartOutcome>,
+    },
+}
+
+fn dispatch_deferred_restart_requests<'a, F>(
+    guard: &'a parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    labels: Vec<String>,
+    mut emit: F,
+) -> AppResult<DeferredRestartDispatch<'a>>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let Some((generation, receiver)) = guard.lock().arm_deferred_restart(labels.iter().cloned())
+    else {
+        return Ok(DeferredRestartDispatch::AlreadyArmed);
+    };
+    let lease = DeferredRestartGuard { guard, generation };
+
+    let mut delivered = 0usize;
+    let mut failed_labels = Vec::new();
+    let mut last_error: Option<String> = None;
+    for label in &labels {
+        match emit(label) {
+            Ok(()) => delivered += 1,
+            Err(error) => {
+                log::warn!("Failed to emit {QUIT_REQUESTED_EVENT} to window {label}: {error}");
+                failed_labels.push(label.as_str());
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if delivered == 0 {
+        guard.lock().cancel_quit();
+        return Err(AppError::internal(last_error.unwrap_or_else(|| {
+            "Failed to deliver quit request to any open window".to_owned()
+        })));
+    }
+
+    if !failed_labels.is_empty() {
+        let mut locked = guard.lock();
+        for label in failed_labels {
+            let _ = locked.note_window_destroyed(label);
+        }
+    }
+
+    Ok(DeferredRestartDispatch::Armed {
+        generation,
+        lease,
+        receiver,
+    })
+}
+
+struct DeferredUpdateInstallHooks<
+    FEmit,
+    FSpawnTimeout,
+    FPrepare,
+    FInstall,
+    FAbort,
+    FInstalled,
+    FFinalize,
+> {
+    emit_quit_request: FEmit,
+    spawn_timeout: FSpawnTimeout,
+    prepare_health: FPrepare,
+    install_payload: FInstall,
+    abort_health: FAbort,
+    emit_installed: FInstalled,
+    finalize_restart: FFinalize,
+}
+
+async fn run_deferred_update_install<
+    H,
+    FEmit,
+    FSpawnTimeout,
+    FPrepare,
+    FInstall,
+    FAbort,
+    FInstalled,
+    FFinalize,
+>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    labels: Vec<String>,
+    hooks: DeferredUpdateInstallHooks<
+        FEmit,
+        FSpawnTimeout,
+        FPrepare,
+        FInstall,
+        FAbort,
+        FInstalled,
+        FFinalize,
+    >,
+) -> AppResult<SuccessResult>
+where
+    FEmit: FnMut(&str) -> Result<(), String>,
+    FSpawnTimeout: FnOnce(u64),
+    FPrepare: FnOnce() -> AppResult<H>,
+    FInstall: FnOnce() -> AppResult<()>,
+    FAbort: FnOnce(H, String),
+    FInstalled: FnOnce(),
+    FFinalize: FnOnce(),
+{
+    let _lease = if labels.is_empty() {
+        let Some(generation) = guard.lock().begin_deferred_install() else {
+            return Err(AppError::new(
+                crate::error::codes::CANCELLED,
+                "Another quit or restart flow is already in progress",
+            ));
+        };
+        DeferredRestartGuard { guard, generation }
+    } else {
+        match dispatch_deferred_restart_requests(guard, labels, hooks.emit_quit_request)? {
+            DeferredRestartDispatch::AlreadyArmed => {
+                return Err(AppError::new(
+                    crate::error::codes::CANCELLED,
+                    "Another quit or restart flow is already in progress",
+                ));
+            }
+            DeferredRestartDispatch::Armed {
+                generation,
+                lease,
+                receiver,
+            } => {
+                (hooks.spawn_timeout)(generation);
+                match receiver.await {
+                    Ok(DeferredRestartOutcome::Confirmed) => lease,
+                    Ok(DeferredRestartOutcome::Cancelled) | Err(_) => {
+                        return Err(AppError::new(
+                            crate::error::codes::CANCELLED,
+                            "Update restart was cancelled",
+                        ));
+                    }
+                }
+            }
+        }
+    };
+
+    let health = (hooks.prepare_health)()?;
+    if let Err(error) = (hooks.install_payload)() {
+        (hooks.abort_health)(health, error.to_string());
+        return Err(error);
+    }
+
+    (hooks.emit_installed)();
+    (hooks.finalize_restart)();
+    Ok(success())
 }
 
 fn dispatch_quit_requests<F>(
@@ -884,29 +1048,59 @@ pub async fn app_update_install(
             },
         );
     }
-    let health = UpdateHealthTransaction::prepare(&app, &version)?;
-    if let Err(error) = update.install(&payload) {
-        let error: AppError = error.into();
-        let _ = health.abort(error.to_string());
-        return Err(error);
-    }
-
-    if throttle
-        .lock()
-        .should_emit("installed", std::time::Instant::now())
-    {
-        let _ = window.emit_to(
-            window.label(),
-            "app:update-progress",
-            UpdateProgress {
-                event: "installed",
-                version,
-                downloaded: 0,
-                total: None,
+    let windows = app.webview_windows();
+    let labels: Vec<String> = windows.keys().cloned().collect();
+    run_deferred_update_install(
+        &state.window_guard,
+        labels,
+        DeferredUpdateInstallHooks {
+            emit_quit_request: |label: &str| {
+                let Some(target) = windows.get(label) else {
+                    return Err(format!("Window {label} is no longer available"));
+                };
+                target
+                    .emit_to(target.label(), QUIT_REQUESTED_EVENT, ())
+                    .map_err(|error| error.to_string())
             },
-        );
-    }
-    request_quit_with_mode(&app, &state, ExitMode::Restart)
+            spawn_timeout: |generation| {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(QUIT_UNRESPONSIVE_RENDERER_TIMEOUT).await;
+                    let Some(state) = handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    let completed_mode = state.window_guard.lock().take_unanswered_quit(generation);
+                    if let Some(completed_mode) = completed_mode {
+                        finalize_exit(&handle, &state, completed_mode);
+                    }
+                });
+            },
+            prepare_health: || UpdateHealthTransaction::prepare(&app, &version),
+            install_payload: || update.install(&payload).map_err(AppError::from),
+            abort_health: |health: UpdateHealthTransaction, reason| {
+                let _ = health.abort(reason);
+            },
+            emit_installed: || {
+                if throttle
+                    .lock()
+                    .should_emit("installed", std::time::Instant::now())
+                {
+                    let _ = window.emit_to(
+                        window.label(),
+                        "app:update-progress",
+                        UpdateProgress {
+                            event: "installed",
+                            version: version.clone(),
+                            downloaded: 0,
+                            total: None,
+                        },
+                    );
+                }
+            },
+            finalize_restart: || finalize_exit(&app, &state, ExitMode::Restart),
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1578,5 +1772,200 @@ mod tests {
 
         let blank = url::Url::parse("about:blank").unwrap();
         assert_eq!(build_force_reload_url(&blank, "789-3"), None);
+    }
+
+    #[tokio::test]
+    async fn deferred_update_cancel_skips_prepare_and_install_and_allows_retry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let guard = Arc::new(Mutex::new(WindowGuard::default()));
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let install_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_calls = Arc::new(AtomicUsize::new(0));
+
+        // First attempt: user cancels the dirty-document prompt.
+        let cancel_guard = Arc::clone(&guard);
+        let first_prepare = Arc::clone(&prepare_calls);
+        let first_install = Arc::clone(&install_calls);
+        let first_finalize = Arc::clone(&finalize_calls);
+        let first_error = run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {
+                    assert!(
+                        ensure_new_window_allowed(&cancel_guard).is_err(),
+                        "new windows must be blocked while deferred restart is armed"
+                    );
+                    cancel_guard.lock().cancel_quit();
+                },
+                prepare_health: || {
+                    first_prepare.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                install_payload: || {
+                    first_install.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                abort_health: |_, _| panic!("abort must not be called when prepare never ran"),
+                emit_installed: || panic!("installed event must not emit on cancel"),
+                finalize_restart: || {
+                    first_finalize.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+        )
+        .await
+        .expect_err("cancelled restart must return CANCELLED error");
+
+        assert_eq!(first_error.code, crate::error::codes::CANCELLED);
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
+        assert!(!guard.lock().is_quit_armed());
+        assert!(!guard.lock().is_exit_approved());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        // Second attempt: all windows confirm -> prepare, install, emit, finalize run in order.
+        let confirm_guard = Arc::clone(&guard);
+        let check_guard = Arc::clone(&guard);
+        let second_prepare = Arc::clone(&prepare_calls);
+        let second_install = Arc::clone(&install_calls);
+        let second_finalize = Arc::clone(&finalize_calls);
+        let installed_emitted = Arc::new(AtomicBool::new(false));
+        let installed_flag = Arc::clone(&installed_emitted);
+
+        let result = run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {
+                    assert_eq!(confirm_guard.lock().confirm_quit("main"), None);
+                    assert_eq!(confirm_guard.lock().confirm_quit("doc-1"), None);
+                },
+                prepare_health: || {
+                    assert!(
+                        ensure_new_window_allowed(&check_guard).is_err(),
+                        "new windows must remain blocked during post-confirm install"
+                    );
+                    second_prepare.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                install_payload: || {
+                    second_install.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                abort_health: |_, _| panic!("abort must not run on successful install"),
+                emit_installed: || {
+                    installed_flag.store(true, Ordering::SeqCst);
+                },
+                finalize_restart: || {
+                    check_guard.lock().approve_exit();
+                    second_finalize.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+        )
+        .await
+        .expect("second deferred update restart should succeed");
+
+        assert!(result.success);
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(install_calls.load(Ordering::SeqCst), 1);
+        assert!(installed_emitted.load(Ordering::SeqCst));
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 1);
+        assert!(guard.lock().is_exit_approved());
+        assert!(ensure_new_window_allowed(&guard).is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_update_install_failure_aborts_health_and_keeps_exit_unapproved() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let guard = Arc::new(Mutex::new(WindowGuard::default()));
+        let confirm_guard = Arc::clone(&guard);
+        let aborted_reason = Arc::new(Mutex::new(None::<String>));
+        let abort_slot = Arc::clone(&aborted_reason);
+        let installed_emitted = Arc::new(AtomicBool::new(false));
+        let installed_flag = Arc::clone(&installed_emitted);
+        let finalize_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_counter = Arc::clone(&finalize_calls);
+
+        let error = run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {
+                    assert_eq!(confirm_guard.lock().confirm_quit("main"), None);
+                },
+                prepare_health: || Ok("health-tx"),
+                install_payload: || Err(AppError::internal("disk write failed")),
+                abort_health: |tx, reason| {
+                    assert_eq!(tx, "health-tx");
+                    *abort_slot.lock() = Some(reason);
+                },
+                emit_installed: || {
+                    installed_flag.store(true, Ordering::SeqCst);
+                },
+                finalize_restart: || {
+                    finalize_counter.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+        )
+        .await
+        .expect_err("install failure must return error");
+
+        assert_eq!(error.code, crate::error::codes::INTERNAL);
+        assert!(
+            aborted_reason
+                .lock()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disk write failed"),
+            "health transaction must be aborted with install error"
+        );
+        assert!(!installed_emitted.load(Ordering::SeqCst));
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
+        assert!(!guard.lock().is_exit_approved());
+        assert!(!guard.lock().is_quit_armed());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dropping_deferred_update_future_disarms_window_guard() {
+        use std::future::Future;
+
+        let guard = Arc::new(Mutex::new(WindowGuard::default()));
+        let mut future = Box::pin(run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {},
+                prepare_health: || Ok(()),
+                install_payload: || Ok(()),
+                abort_health: |_, _| {},
+                emit_installed: || {},
+                finalize_restart: || {},
+            },
+        ));
+
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            future.as_mut().poll(&mut cx).is_pending(),
+            "future must wait for window confirmation"
+        );
+        assert!(guard.lock().is_quit_armed());
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        drop(future);
+        assert!(
+            !guard.lock().is_quit_armed(),
+            "dropping deferred update future must disarm WindowGuard"
+        );
+        assert!(!guard.lock().is_exit_approved());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
     }
 }
