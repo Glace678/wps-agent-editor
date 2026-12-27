@@ -36,6 +36,7 @@ export const STRUCTURAL_TESTS = [
   'test-collaboration-stream-batching.ts',
   'test-command-contract-drift.ts',
   'test-ctrl-w-close-tab.mjs',
+  'test-debug-console-batching-and-isolation.ts',
   'test-dev-server-port.mjs',
   'test-document-tab-bar-layers-focus.mjs',
   'test-document-tab-displacement.ts',
