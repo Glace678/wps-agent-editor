@@ -38,6 +38,14 @@ export function inferBlockAlign(
     )
     if (bodyLeftAligned) return 'left'
   }
+  if (lines.length === 2 && first.x > lines[1].x) {
+    const fontSize = first.fontSize ?? lines[1].fontSize ?? 12
+    const indentPt = (first.x - lines[1].x) * pageWidth
+    if (indentPt >= fontSize * 0.5 && indentPt <= fontSize * 3
+      && /[A-Za-z\u4e00-\u9fff]{2,}/.test(first.text)) {
+      return 'left'
+    }
+  }
   if (rightHits > leftHits && rightHits >= lines.length - 2) return 'right'
   if (leftHits >= lines.length - 2) return 'left'
   return 'left'
