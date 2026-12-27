@@ -79,7 +79,6 @@ impl AgentRuntime {
         window_label: &str,
         result: Value,
     ) -> AppResult<()> {
-        ensure_json_size(&result, MAX_DOCUMENT_RESULT_BYTES, "Document result")?;
         let mut commands = self.pending_documents.lock();
         let Some(expected_window) = commands
             .get(request_id)
@@ -104,6 +103,12 @@ impl AgentRuntime {
             .remove(request_id)
             .ok_or_else(|| AppError::internal("Document result registry changed unexpectedly"))?;
         drop(commands);
+        if let Err(size_err) =
+            ensure_json_size(&result, MAX_DOCUMENT_RESULT_BYTES, "Document result")
+        {
+            let _ = pending.sender.send(Err(size_err.clone()));
+            return Err(size_err);
+        }
         pending.sender.send(Ok(result)).map_err(|_| {
             AppError::new(
                 codes::DOCUMENT_REQUEST_EXPIRED,
@@ -181,49 +186,20 @@ impl AgentRuntime {
         call: &ParsedToolCall,
         cancellation: &CancellationToken,
     ) -> AppResult<Value> {
-        if cancellation.is_cancelled() {
-            return Err(provider::cancelled_error());
-        }
-        // Queue behind any other agent's tool call on this document so
-        // concurrent edits cannot interleave or lose updates (wps_06 C3).
-        let document_guard = self
-            .acquire_document_lock(window.label(), cancellation)
-            .await?;
-
-        let operation_id = Uuid::new_v4().to_string();
-        let command = build_document_command(call, run_id, agent, &operation_id)?;
-        let mut prepared =
-            AgentCollaborationEvent::new(run_id, "document-operation-prepared").for_agent(agent);
-        prepared.operation_id = Some(operation_id.clone());
-        prepared.action = Some(call.tool.clone());
-        prepared.phase = Some("prepared".to_owned());
-        self.emit_event(window, &prepared)?;
-
-        let request_id = Uuid::new_v4().to_string();
-        let (receiver, _pending_guard) =
-            self.register_pending_document(request_id.clone(), run_id, window.label());
-
-        window
-            .emit_to(
-                window.label(),
-                "lw:agent-command",
-                json!({ "requestId": request_id, "command": command }),
-            )
-            .map_err(AppError::from)?;
-
-        let result = await_document_result(receiver, cancellation).await;
-        drop(_pending_guard);
-
-        finalize_document_tool_outcome(
-            document_guard,
-            result,
-            DocumentOperationMeta {
+        self.execute_document_tool_with(
+            DocumentToolContext {
+                window_label: window.label(),
                 run_id,
                 agent,
-                operation_id,
-                action: &call.tool,
+                call,
             },
+            cancellation,
             |event| self.emit_event(window, event),
+            |payload| {
+                window
+                    .emit_to(window.label(), "lw:agent-command", payload)
+                    .map_err(AppError::from)
+            },
             |target| {
                 let payload = match target {
                     CancelTarget::Run(cancelled_run_id) => json!({ "runId": cancelled_run_id }),
@@ -236,7 +212,78 @@ impl AgentRuntime {
                 }
             },
         )
+        .await
     }
+
+    async fn execute_document_tool_with(
+        &self,
+        ctx: DocumentToolContext<'_>,
+        cancellation: &CancellationToken,
+        mut emit_event: impl FnMut(&AgentCollaborationEvent) -> AppResult<()>,
+        mut emit_command: impl FnMut(Value) -> AppResult<()>,
+        emit_cancel: impl FnMut(CancelTarget<'_>),
+    ) -> AppResult<Value> {
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
+        // Queue behind any other agent's tool call on this document so
+        // concurrent edits cannot interleave or lose updates (wps_06 C3).
+        let document_guard = self
+            .acquire_document_lock(ctx.window_label, cancellation)
+            .await?;
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
+
+        let operation_id = Uuid::new_v4().to_string();
+        let command = build_document_command(ctx.call, ctx.run_id, ctx.agent, &operation_id)?;
+        let mut prepared = AgentCollaborationEvent::new(ctx.run_id, "document-operation-prepared")
+            .for_agent(ctx.agent);
+        prepared.operation_id = Some(operation_id.clone());
+        prepared.action = Some(ctx.call.tool.clone());
+        prepared.phase = Some("prepared".to_owned());
+        emit_event(&prepared)?;
+
+        let request_id = Uuid::new_v4().to_string();
+        let (receiver, _pending_guard) =
+            self.register_pending_document(request_id.clone(), ctx.run_id, ctx.window_label);
+
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
+
+        emit_command(build_agent_command_payload(&request_id, command))?;
+
+        let result = await_document_result(receiver, cancellation).await;
+        drop(_pending_guard);
+
+        finalize_document_tool_outcome(
+            document_guard,
+            result,
+            DocumentOperationMeta {
+                run_id: ctx.run_id,
+                agent: ctx.agent,
+                operation_id,
+                action: &ctx.call.tool,
+            },
+            emit_event,
+            emit_cancel,
+        )
+    }
+}
+
+struct DocumentToolContext<'a> {
+    window_label: &'a str,
+    run_id: &'a str,
+    agent: &'a AgentConfig,
+    call: &'a ParsedToolCall,
+}
+
+fn build_agent_command_payload(request_id: &str, command: Value) -> Value {
+    json!({
+        "requestId": request_id,
+        "command": stringify_unsafe_ints(command),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,5 +697,184 @@ mod tests {
             let result = wait_fut.await;
             assert!(matches!(result, Err(DocumentResultFailure::Cancelled)));
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_result_wakes_waiter_immediately_and_cleans_up_pending_entry() {
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let request_id = "req-oversized".to_owned();
+        let (receiver, _pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-1", "main");
+
+        let oversized = json!({
+            "success": true,
+            "content": "x".repeat(MAX_DOCUMENT_RESULT_BYTES + 1),
+        });
+        let err = runtime
+            .accept_document_result(&request_id, "main", oversized)
+            .unwrap_err();
+        assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+        assert!(
+            runtime.pending_documents.lock().is_empty(),
+            "oversized result must remove pending_documents entry"
+        );
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(1),
+            await_document_result(receiver, &cancellation),
+        )
+        .await
+        .expect("waiter must wake up immediately instead of timing out");
+        let waiter_err = waited
+            .expect("waiter should receive an explicit error rather than DocumentResultFailure")
+            .unwrap_err();
+        assert_eq!(waiter_err.code, codes::RESPONSE_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn oversized_result_from_mismatched_window_preserves_pending_entry() {
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let request_id = "req-wrong-window".to_owned();
+        let (receiver, _pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-1", "main");
+
+        let oversized = json!({
+            "success": true,
+            "content": "x".repeat(MAX_DOCUMENT_RESULT_BYTES + 1),
+        });
+        let err = runtime
+            .accept_document_result(&request_id, "other-window", oversized)
+            .unwrap_err();
+        assert_eq!(err.code, codes::PERMISSION_DENIED);
+        assert!(
+            runtime.pending_documents.lock().contains_key(&request_id),
+            "mismatched window must not remove valid pending entry"
+        );
+
+        runtime
+            .accept_document_result(&request_id, "main", json!({ "success": true }))
+            .expect("rightful window should still be able to complete the request");
+        let result = await_document_result(receiver, &cancellation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({ "success": true }));
+    }
+
+    #[tokio::test]
+    async fn oversized_result_after_waiter_dropped_returns_size_error_cleanly() {
+        let runtime = AgentRuntime::default();
+        let request_id = "req-dropped-waiter".to_owned();
+        let (receiver, _pending_guard) =
+            runtime.register_pending_document(request_id.clone(), "run-1", "main");
+        drop(receiver);
+
+        let oversized = json!({
+            "success": true,
+            "content": "x".repeat(MAX_DOCUMENT_RESULT_BYTES + 1),
+        });
+        let err = runtime
+            .accept_document_result(&request_id, "main", oversized)
+            .unwrap_err();
+        assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
+        assert!(runtime.pending_documents.lock().is_empty());
+    }
+
+    #[test]
+    fn build_agent_command_payload_stringifies_unsafe_integers_recursively() {
+        let max_safe = (1i64 << 53) - 1;
+        let command = json!({
+            "action": "batchEdits",
+            "safePositive": max_safe,
+            "safeNegative": -max_safe,
+            "unsafePositive": 9_007_199_254_740_993u64,
+            "edits": [
+                {
+                    "action": "setCellValue",
+                    "value": i64::MAX,
+                    "negative": i64::MIN,
+                    "row": 0,
+                    "col": 1
+                }
+            ]
+        });
+
+        let payload = build_agent_command_payload("req-ints-1", command);
+        assert_eq!(payload["requestId"], json!("req-ints-1"));
+        assert_eq!(payload["command"]["safePositive"], json!(max_safe));
+        assert_eq!(payload["command"]["safeNegative"], json!(-max_safe));
+        assert_eq!(
+            payload["command"]["unsafePositive"],
+            json!("9007199254740993")
+        );
+        assert_eq!(
+            payload["command"]["edits"][0]["value"],
+            json!(i64::MAX.to_string())
+        );
+        assert_eq!(
+            payload["command"]["edits"][0]["negative"],
+            json!(i64::MIN.to_string())
+        );
+        assert_eq!(payload["command"]["edits"][0]["row"], json!(0));
+        assert_eq!(payload["command"]["edits"][0]["col"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn execute_document_tool_rejects_post_lock_cancellation_before_emit_command() {
+        let runtime = AgentRuntime::default();
+        let agent = test_agent();
+        let cancellation = CancellationToken::new();
+        let call = ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args: Map::new(),
+        };
+        let mut emitted_commands = Vec::new();
+        let mut emitted_cancels = Vec::new();
+        let cancel_handle = cancellation.clone();
+
+        let err = runtime
+            .execute_document_tool_with(
+                DocumentToolContext {
+                    window_label: "main",
+                    run_id: "run-cancel-post-lock",
+                    agent: &agent,
+                    call: &call,
+                },
+                &cancellation,
+                |_event| {
+                    // Simulate cancellation arriving after acquire_document_lock
+                    // succeeded and before lw:agent-command is emitted.
+                    cancel_handle.cancel();
+                    Ok(())
+                },
+                |payload| {
+                    emitted_commands.push(payload);
+                    Ok(())
+                },
+                |target| emitted_cancels.push(record_cancel(target)),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code, codes::CANCELLED);
+        assert!(
+            emitted_commands.is_empty(),
+            "lw:agent-command must not be emitted once cancelled"
+        );
+        assert!(
+            emitted_cancels.is_empty(),
+            "lw:agent-cancel is unnecessary when lw:agent-command was never emitted"
+        );
+        assert!(
+            runtime.pending_documents.lock().is_empty(),
+            "pending_documents must be cleaned up on post-lock cancellation"
+        );
+        let lock = runtime.document_lock("main").await;
+        assert!(
+            lock.try_lock().is_ok(),
+            "document lock must be released on post-lock cancellation"
+        );
     }
 }
