@@ -1,0 +1,4 @@
+# patch-package@8.0.1 splits patch files on `\n` only; checking out
+# patches/*.patch with CRLF on Windows injects trailing `\r` into patched
+# node_modules files.
+patches/*.patch text eol=lf
