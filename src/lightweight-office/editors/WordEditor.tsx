@@ -610,15 +610,28 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     isInitializedRef.current = true
   }, [])
 
+  const isViewingMode = useCallback((): boolean => documentModeRef.current === 'viewing', [])
+  const canMutateDocument = useCallback(
+    (): boolean => !isViewingMode() && viewModeRef.current === 'page' && !hasOpenModalDialog(),
+    [isViewingMode],
+  )
+
+  useEffect(() => {
+    documentBridge.setWordDocumentMode(documentMode)
+    if (documentMode === 'viewing') {
+      setInsertTableDialogOpen(false)
+    }
+  }, [documentMode, editorInstance, superdocInstance])
+
   handleAddCommentRef.current = () => {
     const inst = instanceRef.current
-    if (!inst || documentModeRef.current === 'viewing') return
+    if (!inst || isViewingMode()) return
     armDirtyTracking()
     // Defer past the toolbar button's click event bubble; SuperDoc's comment
     // composer mounts with a document click-outside listener that otherwise
     // catches this same click and immediately cancels the pending comment.
     window.setTimeout(() => {
-      if (instanceRef.current !== inst || documentModeRef.current === 'viewing') return
+      if (instanceRef.current !== inst || isViewingMode()) return
       const commentsStore = (inst as unknown as {
         commentsStore?: { showAddComment?: (superdoc: SuperDocInstance) => unknown } | null
       }).commentsStore
@@ -974,7 +987,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return installWordTablePicker({
       language,
       getEditor: () => resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance),
-      onOpenCustomDialog: () => setInsertTableDialogOpen(true),
+      onOpenCustomDialog: () => {
+        if (!isViewingMode()) setInsertTableDialogOpen(true)
+      },
     })
   }, [editorInstance, language, superdocInstance])
 
@@ -1336,6 +1351,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
       if (!isUndo && !isRedo) return
 
+      if (isViewingMode()) {
+        e.preventDefault()
+        e.stopPropagation()
+        return
+      }
+
       const activeEditor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
       if ((activeEditor as { view?: { composing?: boolean } } | null)?.view?.composing) return
       const cmds = (activeEditor as { commands?: Record<string, unknown> } | null)?.commands
@@ -1363,7 +1384,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [editorInstance, superdocInstance])
+  }, [editorInstance, isViewingMode, superdocInstance])
 
   // Track the last non-menu focused element so top-bar Edit menu clicks do not
   // steal actions intended for Agent Chat, Search, or modal inputs.
@@ -1421,6 +1442,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         if (lastFocus && lastFocus.isConnected && isForeignEditableOrPanel(lastFocus, activeEditor)) {
           return false
         }
+      }
+
+      if (
+        isViewingMode()
+        && (action === 'undo' || action === 'redo' || action === 'cut' || action === 'paste')
+      ) {
+        return true
       }
 
       const cmds = activeEditor.commands
@@ -1539,7 +1567,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           ) {
             try {
               const items = await navigator.clipboard.read()
-              if (activeLoadKeyRef.current !== capturedLoadKey) return
+              if (activeLoadKeyRef.current !== capturedLoadKey || !canMutateDocument()) return
               let html: string | null = null
               let text: string | null = null
               const images: File[] = []
@@ -1562,7 +1590,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                   }
                 }
               }
-              if (activeLoadKeyRef.current !== capturedLoadKey) return
+              if (activeLoadKeyRef.current !== capturedLoadKey || !canMutateDocument()) return
               if (html || images.length > 0) {
                 const currentEditor = resolveWordEditor(
                   editorRef.current ?? editorInstance,
@@ -1595,7 +1623,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           }
 
           const read = await readClipboardText()
-          if (activeLoadKeyRef.current !== capturedLoadKey) return
+          if (activeLoadKeyRef.current !== capturedLoadKey || !canMutateDocument()) return
           if (!read.ok) {
             showPasteHint(hint)
             return
@@ -1654,7 +1682,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return () => {
       documentBridge.setWordEditHandler(null)
     }
-  }, [armDirtyTracking, editorInstance, superdocInstance])
+  }, [armDirtyTracking, canMutateDocument, editorInstance, isViewingMode, superdocInstance])
 
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
     const instance = instanceRef.current
@@ -1780,8 +1808,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const getActiveEditor = (): Editor | null =>
       resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
 
-    const canRunEditingCommand = (): boolean =>
-      viewModeRef.current === 'page' && !hasOpenModalDialog()
+    const canRunEditingCommand = (): boolean => canMutateDocument()
+    const isBlockedInViewingMode = (): boolean =>
+      isViewingMode() && viewModeRef.current === 'page' && !hasOpenModalDialog()
 
     const canRunZoomShortcut = (): boolean => {
       if (hasOpenModalDialog() || isComposingRef.current) return false
@@ -1809,6 +1838,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         superdocRoot.tabIndex = -1
       }
       focusTarget.focus({ preventScroll: true })
+      if (superdocRoot && !superdocRoot.contains(globalThis.document.activeElement)) {
+        if (superdocRoot.tabIndex < 0 && !superdocRoot.hasAttribute('tabindex')) {
+          superdocRoot.tabIndex = -1
+        }
+        superdocRoot.focus({ preventScroll: true })
+      }
 
       const dispatchTarget = superdocRoot ?? editorDom ?? root
       if (!dispatchTarget) return false
@@ -1854,6 +1889,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     const openLinkPopover = (): boolean => {
+      if (isBlockedInViewingMode()) return true
       if (!canRunEditingCommand()) return false
       const inst = (instanceRef.current ?? superdocInstance) as WordSuperdocWithCleanups | null
       const toolbar = inst?.toolbar as {
@@ -1899,6 +1935,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     const pastePlainText = async (): Promise<void> => {
       if (!canRunEditingCommand()) return
+      const capturedLoadKey = activeLoadKeyRef.current
       const activeEditor = getActiveEditor()
       const view = (activeEditor as {
         view?: {
@@ -1921,7 +1958,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       } catch {
         return
       }
-      if (!rawText) return
+      if (!rawText || activeLoadKeyRef.current !== capturedLoadKey || !canRunEditingCommand()) return
 
       armDirtyTracking()
       view.focus?.()
@@ -1946,6 +1983,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const saveAs = (): Promise<void> => enqueueWordSave('save-as')
 
     const runMutatingCommand = (runner: (editor: Editor) => boolean): boolean => {
+      if (isBlockedInViewingMode()) return true
       if (!canRunEditingCommand()) return false
       const activeEditor = getActiveEditor()
       if (!activeEditor) return false
@@ -2014,7 +2052,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const handlers: ShortcutHandlerMap = {
       saveAs,
       find: () => openFindReplace(false),
-      replace: () => openFindReplace(true),
+      replace: () => {
+        if (isBlockedInViewingMode()) return true
+        if (!canRunEditingCommand()) return false
+        return openFindReplace(true)
+      },
       findNext: () => navigateFindMatch('next'),
       findPrevious: () => navigateFindMatch('prev'),
       hyperlink: () => openLinkPopover(),
@@ -2049,8 +2091,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   }, [
     applyZoomWithAnchor,
     armDirtyTracking,
+    canMutateDocument,
     editorInstance,
     enqueueWordSave,
+    isViewingMode,
     onRegisterShortcuts,
     superdocInstance,
   ])
@@ -2383,6 +2427,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         open={insertTableDialogOpen}
         onClose={() => setInsertTableDialogOpen(false)}
         onInsert={(rows, cols, fixedWidthCm) => {
+          if (isViewingMode() || viewModeRef.current !== 'page') return
           const editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
           if (editor) {
             try {

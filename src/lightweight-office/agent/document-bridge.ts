@@ -44,6 +44,7 @@ import {
 export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
+export type WordDocumentMode = 'editing' | 'suggesting' | 'viewing'
 export type WordEditMenuAction = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
 export interface WordEditActionOptions {
   pasteHint?: string
@@ -68,6 +69,7 @@ export interface CodeEditorAdapter {
 interface BridgeState {
   kind: DocKind
   filePath: string | null
+  wordDocumentMode: WordDocumentMode
   superdoc: SuperDocInstance | null
   workbook: WorkbookInstance | null
   codeEditor: CodeEditorAdapter | null
@@ -81,10 +83,12 @@ interface BridgeState {
 type PlainTextListener = (text: string) => void
 type DocumentEventListener = (event: DocumentEvent) => void
 type IdentityResetListener = () => void
+type WordDocumentModeListener = () => void
 
 const state: BridgeState = {
   kind: 'none',
   filePath: null,
+  wordDocumentMode: 'editing',
   superdoc: null,
   workbook: null,
   codeEditor: null,
@@ -98,8 +102,23 @@ const state: BridgeState = {
 const plainTextListeners = new Set<PlainTextListener>()
 const documentEventListeners = new Set<DocumentEventListener>()
 const identityResetListeners = new Set<IdentityResetListener>()
+const wordDocumentModeListeners = new Set<WordDocumentModeListener>()
 const operationQueue = new LiveOperationQueue()
 let wordEditHandler: WordEditActionHandler | null = null
+let lastWordViewingState = false
+
+function notifyWordDocumentModeListeners(): void {
+  const nextViewing = state.kind === 'word' && state.wordDocumentMode === 'viewing'
+  if (nextViewing === lastWordViewingState) return
+  lastWordViewingState = nextViewing
+  for (const listener of wordDocumentModeListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error('[DocumentBridge] Word document-mode listener failed:', error)
+    }
+  }
+}
 
 registerCacheEvictionParticipant({
   id: 'agentDocumentBridgeOperationQueue',
@@ -333,9 +352,11 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
 
 export const documentBridge = {
   setWord(superdoc: SuperDocInstance | null, filePath: string) {
+    const sameDoc = state.kind === 'word' && state.filePath !== null && isSamePath(state.filePath, filePath)
     changeIdentity('word', filePath)
     state.kind = 'word'
     state.filePath = filePath
+    if (!sameDoc) state.wordDocumentMode = 'editing'
     state.superdoc = superdoc
     state.workbook = null
     state.codeEditor = null
@@ -343,6 +364,21 @@ export const documentBridge = {
     state.pdfText = ''
     state.presentationText = ''
     state.plainText = ''
+    notifyWordDocumentModeListeners()
+  },
+
+  setWordDocumentMode(mode: WordDocumentMode) {
+    state.wordDocumentMode = mode
+    notifyWordDocumentModeListeners()
+  },
+
+  isWordViewingMode(): boolean {
+    return state.kind === 'word' && state.wordDocumentMode === 'viewing'
+  },
+
+  subscribeWordDocumentMode(listener: WordDocumentModeListener): () => void {
+    wordDocumentModeListeners.add(listener)
+    return () => wordDocumentModeListeners.delete(listener)
   },
 
   setWordEditHandler(handler: WordEditActionHandler | null) {
@@ -361,6 +397,7 @@ export const documentBridge = {
     changeIdentity('excel', filePath)
     state.kind = 'excel'
     state.filePath = filePath
+    state.wordDocumentMode = 'editing'
     state.workbook = workbook
     state.superdoc = null
     state.codeEditor = null
@@ -369,6 +406,7 @@ export const documentBridge = {
     state.presentationText = ''
     state.plainText = ''
     wordEditHandler = null
+    notifyWordDocumentModeListeners()
   },
 
   setPdf(text: string, filePath: string) {
@@ -376,6 +414,7 @@ export const documentBridge = {
     changeIdentity('pdf', filePath)
     state.kind = 'pdf'
     state.filePath = filePath
+    state.wordDocumentMode = 'editing'
     state.pdfText = text
     state.presentationText = ''
     state.plainText = ''
@@ -384,12 +423,14 @@ export const documentBridge = {
     state.workbook = null
     state.codeEditor = null
     wordEditHandler = null
+    notifyWordDocumentModeListeners()
   },
 
   setPresentation(text: string, filePath: string) {
     changeIdentity('presentation', filePath)
     state.kind = 'presentation'
     state.filePath = filePath
+    state.wordDocumentMode = 'editing'
     state.presentationText = text
     state.pdfText = ''
     state.plainText = ''
@@ -398,6 +439,7 @@ export const documentBridge = {
     state.codeEditor = null
     state.pdfAdapter = null
     wordEditHandler = null
+    notifyWordDocumentModeListeners()
   },
 
   setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
@@ -413,6 +455,7 @@ export const documentBridge = {
       changeIdentity('pdf', targetPath)
       state.kind = 'pdf'
       state.filePath = targetPath
+      state.wordDocumentMode = 'editing'
       if (!sameDoc) state.pdfText = ''
       state.presentationText = ''
       state.plainText = ''
@@ -420,6 +463,7 @@ export const documentBridge = {
       state.workbook = null
       state.codeEditor = null
       wordEditHandler = null
+      notifyWordDocumentModeListeners()
     }
     state.pdfAdapter = adapter
   },
@@ -429,6 +473,7 @@ export const documentBridge = {
     changeIdentity('text', filePath)
     state.kind = 'text'
     state.filePath = filePath
+    state.wordDocumentMode = 'editing'
     state.plainText = text
     state.pdfText = ''
     state.presentationText = ''
@@ -436,6 +481,7 @@ export const documentBridge = {
     state.workbook = null
     state.pdfAdapter = null
     wordEditHandler = null
+    notifyWordDocumentModeListeners()
     if (!sameDocument) state.codeEditor = null
     if (sameDocument && source === 'user' && !suppressUserRevision) {
       state.revision += 1
@@ -451,6 +497,7 @@ export const documentBridge = {
     changeIdentity('text', filePath)
     state.kind = 'text'
     state.filePath = filePath
+    state.wordDocumentMode = 'editing'
     state.codeEditor = editor
     state.superdoc = null
     state.workbook = null
@@ -458,6 +505,7 @@ export const documentBridge = {
     state.pdfText = ''
     state.presentationText = ''
     wordEditHandler = null
+    notifyWordDocumentModeListeners()
     state.plainText = editor.getValue()
     notifyPlainTextListeners()
   },
@@ -490,6 +538,7 @@ export const documentBridge = {
     }
     state.kind = 'none'
     state.filePath = null
+    state.wordDocumentMode = 'editing'
     state.superdoc = null
     state.workbook = null
     state.codeEditor = null
@@ -498,6 +547,7 @@ export const documentBridge = {
     state.presentationText = ''
     state.plainText = ''
     wordEditHandler = null
+    notifyWordDocumentModeListeners()
   },
 
   isAgentMutating(): boolean {

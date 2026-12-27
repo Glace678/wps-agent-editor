@@ -31,12 +31,59 @@ async function installWordSaveRoundTripMock(page: Page, initialBytes: Uint8Array
 
   await page.addInitScript(() => {
     const callbacks = new Map<number, (payload: unknown) => void>()
+    const eventListeners = new Map<string, Array<{ id: number; handlerId: number }>>()
     let callbackId = 0
+    let listenerSeq = 0
     const docPath = '/mock/review-contract.docx'
 
+    const emitEvent = (eventName: string, payload: unknown = null) => {
+      const entries = eventListeners.get(eventName) ?? []
+      for (const entry of entries) {
+        const cb = callbacks.get(entry.handlerId)
+        cb?.({ event: eventName, id: entry.id, payload })
+      }
+    }
+
+    const clipboardState = { text: '' }
+    Object.assign(window, {
+      __WAE_MOCK_CLIPBOARD__: clipboardState,
+      __waeEmitMenuEvent: (action: string) => emitEvent(`menu:${action}`, null),
+    })
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        readText: async () => clipboardState.text,
+        writeText: async (value: string) => {
+          clipboardState.text = String(value)
+        },
+      },
+    })
+
     const invoke = async (command: string, args?: unknown): Promise<unknown> => {
-      if (command === 'plugin:event|listen') return 1
-      if (command === 'plugin:event|unlisten') return null
+      const record = args && typeof args === 'object' ? (args as Record<string, unknown>) : undefined
+      if (command === 'plugin:event|listen') {
+        const eventName = typeof record?.event === 'string' ? record.event : ''
+        const handlerId = typeof record?.handler === 'number' ? record.handler : -1
+        const id = ++listenerSeq
+        const list = eventListeners.get(eventName) ?? []
+        list.push({ id, handlerId })
+        eventListeners.set(eventName, list)
+        return id
+      }
+      if (command === 'plugin:event|unlisten') {
+        const eventName = typeof record?.event === 'string' ? record.event : ''
+        const id = typeof record?.eventId === 'number' ? record.eventId : -1
+        const list = eventListeners.get(eventName)
+        if (list) {
+          eventListeners.set(eventName, list.filter((entry) => entry.id !== id))
+        }
+        return null
+      }
+      if (command === 'app_menu_perform') {
+        const action = typeof record?.action === 'string' ? record.action : ''
+        if (action) emitEvent(`menu:${action}`, null)
+        return { success: true }
+      }
       if (command === 'files_session_load') {
         return {
           mainDirectory: null,
@@ -315,5 +362,181 @@ test('Word comment toolbar entry creates comment, marks dirty, persists word/com
       return list.map((c) => c.commentText ?? '').join('\n')
     })
   }).toContain(commentBody)
+  expect(errors).toEqual([])
+})
+
+test('Word Viewing mode blocks mutating shortcuts and Edit menu writes while preserving read-only actions and external inputs', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const initialDocx = await createMinimalPagedDocx(2)
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Seed an undoable edit in Editing mode and save so dirty dot starts clean,
+  // while ProseMirror history has an entry that Ctrl+Z / Edit -> Undo could otherwise revert.
+  await clickFirstWordParagraph(page)
+  const baselineMarker = 'VIEWING_BASELINE_OK '
+  await page.keyboard.type(baselineMarker, { delay: 12 })
+  await expectDirtyDot(page, true)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+  await expectDirtyDot(page, false)
+
+  // Switch documentMode to Viewing (3rd option: Editing, Suggesting, Viewing).
+  const switchDocumentMode = async (optionIndex: 0 | 1 | 2, expected: 'editing' | 'suggesting' | 'viewing') => {
+    const modeButton = page.locator('.superdoc-toolbar .sd-toolbar-item--doc-mode').first()
+    await modeButton.click()
+    const modeOptions = page.locator('[data-item="btn-documentMode-option"]')
+    await expect(modeOptions).toHaveCount(3)
+    await modeOptions.nth(optionIndex).click()
+    await expect(page.locator('.word-editor-panel')).toHaveAttribute('data-word-document-mode', expected)
+    await expect(modeOptions).toHaveCount(0)
+  }
+
+  await switchDocumentMode(2, 'viewing')
+
+  // Capture baseline DOM text/HTML before attempting mutations in Viewing mode.
+  const readWordDom = () => page.evaluate(() => {
+    const pm = document.querySelector('.ProseMirror')
+    return {
+      text: pm?.textContent ?? '',
+      html: (pm?.innerHTML ?? '').replace(/\s+style=""/g, ''),
+    }
+  })
+  const baselineDom = await readWordDom()
+  expect(baselineDom.text).toContain(baselineMarker.trim())
+
+  // 1. Open top Edit menu: Undo, Redo, Cut, Paste must be disabled; Copy & Select All enabled.
+  await page.getByTestId('app-menu-edit').click()
+  await expect(page.getByTestId('app-menu-action-undo')).toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-redo')).toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-cut')).toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-paste')).toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-copy')).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-select-all')).not.toHaveAttribute('aria-disabled', 'true')
+
+  const viewingScreenshotPath = process.env.WAE_VIEWING_MENU_SCREENSHOT_PATH
+  if (viewingScreenshotPath) {
+    await page.screenshot({ path: viewingScreenshotPath })
+  }
+
+  // Click Edit -> Select All (read-only action) and verify selection works.
+  await page.getByTestId('app-menu-action-select-all').click()
+  await expect.poll(() => page.evaluate(() => (window.getSelection()?.toString() ?? '').length)).toBeGreaterThan(10)
+
+  // Verify Edit -> Copy works in Viewing mode.
+  await page.evaluate(() => {
+    const win = window as unknown as { __WAE_MOCK_CLIPBOARD__?: { text: string } }
+    if (win.__WAE_MOCK_CLIPBOARD__) win.__WAE_MOCK_CLIPBOARD__.text = ''
+  })
+  await page.getByTestId('app-menu-edit').click()
+  await page.getByTestId('app-menu-action-copy').click()
+  await page.waitForTimeout(120)
+
+  // 2. Attempt mutating keyboard shortcuts in Viewing mode.
+  await page.evaluate(() => {
+    const win = window as unknown as { __WAE_MOCK_CLIPBOARD__?: { text: string } }
+    if (win.__WAE_MOCK_CLIPBOARD__) win.__WAE_MOCK_CLIPBOARD__.text = 'PASTED_IN_VIEWING'
+  })
+  await page.keyboard.press('Control+a')
+  await page.keyboard.press('Control+b')
+  await page.keyboard.press('Control+Shift+X')
+  await page.keyboard.press('Control+z')
+  await page.keyboard.press('Control+y')
+  await page.keyboard.press('Control+Shift+Z')
+  await page.keyboard.press('Control+Shift+V')
+  await page.keyboard.press('Control+k')
+  await page.keyboard.press('Control+h')
+  await page.waitForTimeout(250)
+
+  // 3. Dispatch direct menu:* IPC events (bypassing UI disabled state) — must still be blocked.
+  await page.evaluate(() => {
+    const win = window as unknown as { __waeEmitMenuEvent?: (action: string) => void }
+    win.__waeEmitMenuEvent?.('cut')
+    win.__waeEmitMenuEvent?.('paste')
+    win.__waeEmitMenuEvent?.('undo')
+    win.__waeEmitMenuEvent?.('redo')
+  })
+  await page.waitForTimeout(250)
+
+  // Verify DOM unchanged, dirty dot stays hidden, and Ctrl+S export contains no mutations.
+  const afterViewingDom = await readWordDom()
+  expect(afterViewingDom.text).toBe(baselineDom.text)
+  expect(afterViewingDom.html).toBe(baselineDom.html)
+  await expectDirtyDot(page, false)
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+  const savedViewingZip = await JSZip.loadAsync(store.bytes)
+  const viewingXml = await savedViewingZip.file('word/document.xml')?.async('string')
+  expect(viewingXml).toBeTruthy()
+  expect(viewingXml).not.toContain('PASTED_IN_VIEWING')
+  expect(viewingXml).not.toMatch(/<w:b(?:\s|\/|>)/)
+  expect(viewingXml).not.toMatch(/<w:strike(?:\s|\/|>)/)
+  expect(viewingXml).toContain(baselineMarker.trim())
+
+  // 4. Verify read-only zoom shortcuts (Ctrl+=, Ctrl+-, Ctrl+0) and Find (Ctrl+F) still work.
+  const zoomLabel = page.locator('[data-testid="word-zoom-percent"], .word-status-bar').first()
+  const readZoomText = async () => (await zoomLabel.textContent()) ?? ''
+  const initialZoom = await readZoomText()
+  await page.keyboard.press('Control+=')
+  await expect.poll(readZoomText).not.toBe(initialZoom)
+  await page.keyboard.press('Control+-')
+  await page.keyboard.press('Control+0')
+  await expect.poll(readZoomText).toBe(initialZoom)
+
+  await page.keyboard.press('Control+f')
+  await expect(page.locator('.sd-find-replace')).toBeVisible({ timeout: 10_000 })
+  await page.keyboard.press('Escape')
+
+  // 5. Verify external editable input (e.g. Agent Chat) keeps Edit menu write items enabled.
+  await page.evaluate(() => {
+    const panel = document.createElement('div')
+    panel.setAttribute('data-panel', 'agent-assistant')
+    panel.style.position = 'fixed'
+    panel.style.right = '16px'
+    panel.style.bottom = '16px'
+    panel.style.zIndex = '50'
+    const input = document.createElement('input')
+    input.id = 'test-viewing-external-input'
+    panel.appendChild(input)
+    document.body.appendChild(panel)
+  })
+  await page.locator('#test-viewing-external-input').click()
+  await page.keyboard.type('hello', { delay: 10 })
+  await page.getByTestId('app-menu-edit').click()
+  await expect(page.getByTestId('app-menu-action-paste')).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-undo')).not.toHaveAttribute('aria-disabled', 'true')
+  await page.getByTestId('app-menu-action-paste').click()
+  await expect(page.locator('#test-viewing-external-input')).toHaveValue(/PASTED_IN_VIEWING/)
+  expect((await readWordDom()).text).toBe(baselineDom.text)
+  await page.evaluate(() => {
+    document.getElementById('test-viewing-external-input')?.parentElement?.remove()
+  })
+
+  // 6. Switch back to Editing mode: Edit menu re-enables and mutating commands work again.
+  await switchDocumentMode(0, 'editing')
+  await page.getByTestId('app-menu-edit').click()
+  await expect(page.getByTestId('app-menu-action-undo')).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-redo')).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-cut')).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('app-menu-action-paste')).not.toHaveAttribute('aria-disabled', 'true')
+  await page.keyboard.press('Escape')
+
+  await clickFirstWordParagraph(page)
+  await page.keyboard.press('Control+a')
+  await page.keyboard.press('Control+b')
+  await expectDirtyDot(page, true)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(3)
+  const savedEditingZip = await JSZip.loadAsync(store.bytes)
+  const editingXml = await savedEditingZip.file('word/document.xml')?.async('string')
+  expect(editingXml).toMatch(/<w:b(?:\s|\/|>)/)
+
   expect(errors).toEqual([])
 })
