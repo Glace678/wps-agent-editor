@@ -140,6 +140,7 @@ export const STRUCTURAL_TESTS = [
   'test-reload-cancel-lifecycle.ts',
   'test-resizable-layout-drag-race.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
+  'test-safe-storage-convergence.ts',
   'test-save-conflict-reload.ts',
   'test-session-cache-rate.ts',
   'test-superdoc-cjk-line-breaking.mjs',

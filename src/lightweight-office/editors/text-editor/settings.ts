@@ -1,17 +1,11 @@
+import { safeStorage } from '@/lib/safe-storage'
+
 export function readBooleanSetting(key: string, fallback: boolean): boolean {
-  try {
-    const value = localStorage.getItem(key)
-    return value === null ? fallback : value === 'true'
-  } catch {
-    return fallback
-  }
+  const value = safeStorage.get(key)
+  return value === null ? fallback : value === 'true'
 }
 
 export function readNumberSetting(key: string, fallback: number): number {
-  try {
-    const value = Number(localStorage.getItem(key))
-    return Number.isFinite(value) && value > 0 ? value : fallback
-  } catch {
-    return fallback
-  }
+  const value = Number(safeStorage.get(key))
+  return Number.isFinite(value) && value > 0 ? value : fallback
 }

@@ -1,4 +1,5 @@
 import { desktopApi } from '@/platform'
+import { safeStorage } from '@/lib/safe-storage'
 
 export type ThemePreference = 'system' | 'light' | 'dark'
 
@@ -12,14 +13,8 @@ function syncNativeTheme(preference: ThemePreference): void {
 }
 
 export function getThemePreference(): ThemePreference {
-  try {
-    const value = localStorage.getItem(APP_THEME_KEY)
-    return value === 'light' || value === 'dark' || value === 'system' ? value : 'system'
-  } catch {
-    // Storage can be unavailable (private mode / sandboxed renderer). Fall back
-    // to the system preference rather than throwing during startup.
-    return 'system'
-  }
+  const value = safeStorage.get(APP_THEME_KEY)
+  return value === 'light' || value === 'dark' || value === 'system' ? value : 'system'
 }
 
 export function resolveDarkTheme(preference: ThemePreference): boolean {
@@ -39,11 +34,7 @@ export function applyDocumentTheme(
 }
 
 export function setThemePreference(preference: ThemePreference): void {
-  try {
-    localStorage.setItem(APP_THEME_KEY, preference)
-  } catch {
-    // Keep the in-memory preference and native sync even if persistence fails.
-  }
+  safeStorage.set(APP_THEME_KEY, preference)
   applyDocumentTheme(preference)
   syncNativeTheme(preference)
   window.dispatchEvent(new CustomEvent<ThemePreference>(APP_THEME_EVENT, { detail: preference }))

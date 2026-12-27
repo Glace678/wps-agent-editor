@@ -6,24 +6,34 @@
  * same try/catch boilerplate; centralize it here. Failures are swallowed on
  * purpose — callers keep their in-memory state.
  */
+function getStorage(): Storage | null {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    return window.localStorage
+  }
+  if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+    return (globalThis as { localStorage?: Storage }).localStorage ?? null
+  }
+  return null
+}
+
 export const safeStorage = {
   get(key: string): string | null {
     try {
-      return window.localStorage.getItem(key)
+      return getStorage()?.getItem(key) ?? null
     } catch {
       return null
     }
   },
   set(key: string, value: string): void {
     try {
-      window.localStorage.setItem(key, value)
+      getStorage()?.setItem(key, value)
     } catch {
       // The in-memory preference still applies for this session.
     }
   },
   remove(key: string): void {
     try {
-      window.localStorage.removeItem(key)
+      getStorage()?.removeItem(key)
     } catch {
       // Ignored: same rationale as set().
     }
