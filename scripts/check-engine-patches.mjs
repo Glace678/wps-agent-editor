@@ -113,6 +113,9 @@ for (const chunk of layoutChunks) {
       && source.includes('suppressPendingSectionForBlankParityPage')
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
+      && source.includes('#virtualizationSuspendedByLayoutMode = false;')
+      && source.includes('#syncVirtualizationForMode(mode, options)')
+      && source.includes('this.#syncVirtualizationForMode(mode, arguments[1]);')
       && source.includes('tocInstruction: { default: null }')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),

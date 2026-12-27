@@ -294,6 +294,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   const modeRef = useRef<WordPageLayoutMode>('vertical')
   const twoPageBaseWidthRef = useRef(DEFAULT_TWO_PAGE_BASE_WIDTH)
   const coverCleanupRef = useRef<(() => void) | null>(null)
+  const stitchResetRef = useRef<(() => void) | null>(null)
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   zoomFactorRef.current = zoom
   totalPagesRef.current = totalPages
@@ -409,6 +410,11 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       coverCleanupRef.current = removeCover
 
       try {
+        if (next !== 'vertical') {
+          // 离开 vertical 前同步恢复被拼接改写为 0 的 virtualization.gap，
+          // 防止快速缩放 book -> vertical 在 passive effect 之前绘制出 0px 页距。
+          stitchResetRef.current?.()
+        }
         if (Math.round(superdoc.getZoom()) !== targetPercent) {
           superdoc.setZoom(targetPercent)
         }
@@ -591,7 +597,12 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
     >
       {children}
       {/* 双击页间黑边拼接所有页面 / 双击接缝恢复（Word「隐藏空白」） */}
-      <WordPageStitch superdoc={superdoc} active={mode === 'vertical'} showHint={showHint} />
+      <WordPageStitch
+        superdoc={superdoc}
+        active={mode === 'vertical'}
+        showHint={showHint}
+        resetRef={stitchResetRef}
+      />
       {/* 挂左下角：右下角被快捷键设置悬浮按钮（z-20）占用，会盖住本气泡 */}
       {hint && (
         <div

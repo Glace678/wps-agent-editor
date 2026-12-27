@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from 'react'
 import type { SuperDocInstance } from '@superdoc-dev/react'
 import { useTranslation } from '@/lib/i18n/runtime'
 
@@ -8,8 +8,16 @@ export interface VirtualizationOptionsLike {
   [key: string]: unknown
 }
 
+export interface SetLayoutModeOptions {
+  restoreVirtualization?: boolean
+  clearSuspendedVirtualization?: boolean
+}
+
 export interface PresentationEditorLike {
-  setLayoutMode?: (mode: 'vertical' | 'horizontal' | 'book') => void
+  setLayoutMode?: (
+    mode: 'vertical' | 'horizontal' | 'book',
+    options?: SetLayoutModeOptions,
+  ) => void
   setZoom?: (zoom: number) => void
   zoom?: number
   getLayoutOptions?: () => {
@@ -54,6 +62,28 @@ interface WordPageStitchProps {
   active: boolean
   /** 复用 WordDocumentLayout 左下角的瞬时提示气泡 */
   showHint: (text: string) => void
+  /** 供 WordDocumentLayout 在同步缩放切换离 vertical 前立即恢复页距并归零拼接态 */
+  resetRef?: MutableRefObject<(() => void) | null>
+}
+
+export interface SavedStitchVirtualization {
+  gap: number | undefined
+  enabled: boolean | undefined
+}
+
+/** 离开 vertical 布局时恢复原始 virtualization.gap 并清空快照，避免切回单页后泄漏 0px 页距 */
+export function restoreStitchGapOnExit(
+  superdoc: SuperDocInstance | null,
+  originalRef: MutableRefObject<SavedStitchVirtualization | null>,
+): boolean {
+  const original = originalRef.current
+  originalRef.current = null
+  if (!original || !superdoc) return false
+  const presentation = resolvePresentationEditor(superdoc)
+  const live = presentation?.getLayoutOptions?.()?.virtualization
+  if (!live || typeof live !== 'object') return false
+  live.gap = original.gap
+  return true
 }
 
 interface Band {
@@ -217,7 +247,7 @@ function bandsEqual(a: Band[], b: Band[]): boolean {
  * 公式都从这一个值派生；而 getLayoutOptions() 返回浅拷贝，其 virtualization
  * 是活引用——改它 + 重建 painter 即可让视觉与几何整体一致地换挡。
  */
-export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchProps) {
+export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPageStitchProps) {
   const { t } = useTranslation()
   const overlayRef = useRef<HTMLDivElement>(null)
   const [bands, setBands] = useState<Band[]>([])
@@ -319,10 +349,34 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
     if (settleRafRef.current != null) cancelAnimationFrame(settleRafRef.current)
   }, [])
 
-  // 进入对开时引擎已把 virtualization 关掉、间距回到默认，拼接状态同步归零
+  const resetStitchState = useCallback(() => {
+    if (settleRafRef.current != null) {
+      cancelAnimationFrame(settleRafRef.current)
+      settleRafRef.current = null
+    }
+    restoreStitchGapOnExit(superdoc, originalRef)
+    stitchedRef.current = false
+    const container = overlayRef.current?.parentElement
+    if (container?.hasAttribute('data-word-stitched')) {
+      container.removeAttribute('data-word-stitched')
+    }
+    setStitched(false)
+  }, [superdoc])
+
+  useLayoutEffect(() => {
+    if (!resetRef) return
+    resetRef.current = resetStitchState
+    return () => {
+      if (resetRef.current === resetStitchState) {
+        resetRef.current = null
+      }
+    }
+  }, [resetRef, resetStitchState])
+
+  // 进入对开时恢复原始 virtualization.gap 并归零拼接状态，避免切回 vertical 后泄漏 0px 页距
   useEffect(() => {
-    if (!active) setStitched(false)
-  }, [active])
+    if (!active) resetStitchState()
+  }, [active, resetStitchState])
 
   // 刚从 book 切回 vertical 时引擎正在重建单列 DOM，延迟激活命中带计算，
   // 避免在过渡关键帧抢布局资源造成卡顿。
@@ -479,7 +533,10 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
         const current = presentation.getLayoutOptions()?.virtualization ?? virtualization
         current.enabled = goStitch ? true : originalRef.current?.enabled
         current.gap = goStitch ? 0 : originalRef.current?.gap
-        presentation.setLayoutMode('vertical')
+        presentation.setLayoutMode('vertical', {
+          restoreVirtualization: false,
+          clearSuspendedVirtualization: true,
+        })
       } catch (err) {
         // The virtualization object may already have been mutated; roll it back to
         // the pre-stitch values so the engine and UI state do not drift apart.
@@ -489,7 +546,10 @@ export function WordPageStitch({ superdoc, active, showHint }: WordPageStitchPro
             live.enabled = originalRef.current?.enabled
             live.gap = originalRef.current?.gap
           }
-          presentation.setLayoutMode('vertical')
+          presentation.setLayoutMode('vertical', {
+            restoreVirtualization: false,
+            clearSuspendedVirtualization: true,
+          })
         } catch {
           // best-effort rollback
         }

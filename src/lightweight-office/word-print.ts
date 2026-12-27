@@ -271,14 +271,14 @@ export function createWordPrintController(options: {
         if (live && typeof live === 'object') {
           live.enabled = false
         }
-        presentation.setLayoutMode('vertical')
+        presentation.setLayoutMode('vertical', { restoreVirtualization: false })
         changed = true
       } else if (layoutMode !== 'vertical') {
         const live = presentation.getLayoutOptions()?.virtualization
         if (live && typeof live === 'object') {
           live.enabled = false
         }
-        presentation.setLayoutMode('vertical')
+        presentation.setLayoutMode('vertical', { restoreVirtualization: false })
         changed = true
       }
     } catch (err) {

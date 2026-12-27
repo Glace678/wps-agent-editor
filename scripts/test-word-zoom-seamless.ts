@@ -201,6 +201,16 @@ function calculateAnchoredScroll(params: {
       /setLayoutMode\(mode\)\s*\{[\s\S]{0,600}if \(this\.#repaintCurrentLayout\(\)\)/,
       `${chunk}: setLayoutMode must repaint existing layout synchronously via #repaintCurrentLayout()`,
     )
+    assert.match(
+      code,
+      /#virtualizationSuspendedByLayoutMode = false;/,
+      `${chunk}: PresentationEditor must track virtualization suspended by non-vertical layout mode`,
+    )
+    assert.match(
+      code,
+      /#syncVirtualizationForMode\(mode, options\)[\s\S]{0,500}options\?\.restoreVirtualization !== false/,
+      `${chunk}: setLayoutMode must restore suspended virtualization on return to vertical unless opted out`,
+    )
     assert.doesNotMatch(
       code,
       /setZoom\(zoom\)\s*\{[\s\S]{0,600}this\.#shouldScrollSelectionIntoView = true/,
@@ -239,6 +249,11 @@ function calculateAnchoredScroll(params: {
     layout,
     /data-word-mode-swap-cover|wordModeSwapCover/,
     'cover clone must be tagged for easy inspection/cleanup',
+  )
+  assert.match(
+    layout,
+    /if \(next !== 'vertical'\)[\s\S]{0,200}stitchResetRef\.current\?\.\(\)/,
+    'WordDocumentLayout must synchronously reset stitch gap before leaving vertical mode',
   )
 }
 
