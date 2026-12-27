@@ -4,9 +4,18 @@ import { e2eTestTimeout } from './support/timeouts'
 
 const docxBytesPromise = createMinimalPagedDocx(1)
 
-async function installDesktopMock(page: Page, options: { openWordDoc?: boolean } = {}): Promise<void> {
+async function installDesktopMock(
+  page: Page,
+  options: { openWordDoc?: boolean; openTextDoc?: { path: string; content: string } } = {},
+): Promise<void> {
   const bytes = options.openWordDoc ? Array.from(await docxBytesPromise) : []
-  await page.addInitScript(({ rawBytes, openWordDoc }: { rawBytes: number[]; openWordDoc: boolean }) => {
+  const textDoc = options.openTextDoc ?? null
+  await page.addInitScript(({ rawBytes, openWordDoc, openTextDoc }: {
+    rawBytes: number[]
+    openWordDoc: boolean
+    openTextDoc: { path: string; content: string } | null
+  }) => {
+    const textBytes = openTextDoc ? Array.from(new TextEncoder().encode(openTextDoc.content)) : []
     const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
       const meta = new TextEncoder().encode(JSON.stringify(metadata))
       const out = new Uint8Array(8 + meta.length + payload.length)
@@ -55,10 +64,27 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
             mainDirectory: null,
             currentDirectory: null,
             recentDirectories: [],
-            openFiles: openWordDoc ? [{ path: '/mock/modal-test.docx', grantId: 'word-grant' }] : [],
-            activeFile: openWordDoc ? '/mock/modal-test.docx' : null,
+            openFiles: openWordDoc
+              ? [{ path: '/mock/modal-test.docx', grantId: 'word-grant' }]
+              : openTextDoc
+                ? [{ path: openTextDoc.path, grantId: 'text-grant' }]
+                : [],
+            activeFile: openWordDoc
+              ? '/mock/modal-test.docx'
+              : openTextDoc
+                ? openTextDoc.path
+                : null,
           }
         case 'files_stat':
+          if (openTextDoc) {
+            return {
+              exists: true,
+              size: textBytes.length,
+              modifiedAt: 1_788_825_600_000,
+              createdAt: 1_788_825_600_000,
+              extension: 'txt',
+            }
+          }
           return {
             exists: true,
             size: rawBytes.length,
@@ -79,7 +105,9 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
             Uint8Array.from(rawBytes),
           )
         case 'documents_read_file':
-          return Uint8Array.from(rawBytes)
+          return Uint8Array.from(openTextDoc ? textBytes : rawBytes)
+        case 'files_read_text':
+          return openTextDoc?.content ?? ''
         case 'agents_list':
           return agents
         case 'providers_list':
@@ -127,7 +155,7 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
       __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     })
-  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc) })
+  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc), openTextDoc: textDoc })
 }
 
 test('AgentConfigDialog, CollaborationConfigDialog, and ProviderSettings trap focus, guard IME, and dismiss on Escape', async ({ page }) => {
@@ -260,4 +288,132 @@ test('WordInsertTableDialog traps focus and Enter on Cancel closes without inser
   await expect(tableDialog).toHaveCount(0)
   const tablesAfter = await page.locator('.superdoc-page table').count()
   expect(tablesAfter).toBe(tablesBefore)
+})
+
+test('NotepadSettingsPage traps Tab/Shift+Tab, dismisses on Escape with exit animation, and restores focus', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    openTextDoc: { path: '/mock/notepad-settings.txt', content: 'hello notepad settings\n' },
+  })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const settingsTrigger = page.getByTestId('notepad-settings-button')
+  await settingsTrigger.waitFor({ state: 'visible', timeout: 30_000 })
+  await settingsTrigger.focus()
+  await settingsTrigger.click()
+
+  const settingsDialog = page.getByTestId('notepad-settings-page')
+  await expect(settingsDialog).toHaveCount(1)
+  await expect(settingsDialog).toHaveAttribute('role', 'dialog')
+  await expect(settingsDialog).toHaveAttribute('aria-modal', 'true')
+  await expect(settingsDialog).toHaveAttribute('tabindex', '-1')
+
+  // Initial focus lands on the dialog container via useModalDialog({ initialFocus: 'container' })
+  const containerFocused = await settingsDialog.evaluate((el) => document.activeElement === el)
+  expect(containerFocused).toBe(true)
+
+  // Verify Tab wraps from last visible control back to first, and stays inside the dialog
+  const visibleCount = await settingsDialog.evaluate((container) => {
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',')
+    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((el) =>
+      typeof el.checkVisibility === 'function' ? el.checkVisibility({ checkVisibilityCSS: true }) : true,
+    ).length
+  })
+  expect(visibleCount).toBeGreaterThan(2)
+
+  // Tab from container into first control, then Shift+Tab wraps to last control
+  await page.keyboard.press('Tab')
+  const firstActive = await settingsDialog.evaluate((el) => {
+    const firstBtn = el.querySelector<HTMLElement>('button.notepad-settings-back')
+    return document.activeElement === firstBtn
+  })
+  expect(firstActive).toBe(true)
+
+  await page.keyboard.press('Shift+Tab')
+  const wrappedToLast = await settingsDialog.evaluate((container) => {
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',')
+    const visible = Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((el) =>
+      typeof el.checkVisibility === 'function' ? el.checkVisibility({ checkVisibilityCSS: true }) : true,
+    )
+    return document.activeElement === visible[visible.length - 1]
+  })
+  expect(wrappedToLast).toBe(true)
+
+  // Tab from last control wraps back to first control
+  await page.keyboard.press('Tab')
+  const wrappedBackToFirst = await settingsDialog.evaluate((el) => {
+    const firstBtn = el.querySelector<HTMLElement>('button.notepad-settings-back')
+    return document.activeElement === firstBtn
+  })
+  expect(wrappedBackToFirst).toBe(true)
+
+  // Cycle more Tabs than visible controls to confirm focus never escapes
+  for (let i = 0; i < visibleCount + 2; i += 1) {
+    await page.keyboard.press('Tab')
+    const activeInside = await settingsDialog.evaluate((el) => el.contains(document.activeElement))
+    expect(activeInside).toBe(true)
+  }
+
+  // Verify Escape during IME composition does NOT close NotepadSettingsPage
+  await page.evaluate(() => {
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }),
+    )
+  })
+  await expect(settingsDialog).toHaveCount(1)
+
+  // Track exit animation on the dialog section, then dismiss with Escape even if focus is outside TextEditor
+  await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="notepad-settings-page"]') as HTMLElement | null
+    if (!el) return
+    const origAnimate = el.animate.bind(el)
+    ;(window as unknown as { __NOTEPAD_EXIT_ANIM_COUNT__?: number }).__NOTEPAD_EXIT_ANIM_COUNT__ = 0
+    el.animate = (...args: Parameters<HTMLElement['animate']>) => {
+      ;(window as unknown as { __NOTEPAD_EXIT_ANIM_COUNT__?: number }).__NOTEPAD_EXIT_ANIM_COUNT__! += 1
+      return origAnimate(...args)
+    }
+  })
+
+  // Move focus outside TextEditor (to left sidebar search input, without opening a tooltip)
+  // and press Escape: document-level useModalDialog handler still closes NotepadSettingsPage.
+  const outsideFocusTarget = page.getByRole('textbox', { name: /Search files|搜索文件/i })
+  await expect(outsideFocusTarget).toBeVisible()
+  await outsideFocusTarget.focus()
+
+  await page.keyboard.press('Escape')
+  await expect(settingsDialog).toHaveCount(0)
+
+  const exitAnimCount = await page.evaluate(
+    () => (window as unknown as { __NOTEPAD_EXIT_ANIM_COUNT__?: number }).__NOTEPAD_EXIT_ANIM_COUNT__ ?? 0,
+  )
+  expect(exitAnimCount).toBe(1)
+
+  // Focus is restored to the settings trigger button after unmount
+  const restoredToTrigger = await settingsTrigger.evaluate((el) => document.activeElement === el)
+  expect(restoredToTrigger).toBe(true)
+
+  // Also verify prefers-reduced-motion: reduce closes immediately and restores focus
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await settingsTrigger.focus()
+  await settingsTrigger.click()
+  await expect(settingsDialog).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(settingsDialog).toHaveCount(0)
+  const restoredWithReducedMotion = await settingsTrigger.evaluate((el) => document.activeElement === el)
+  expect(restoredWithReducedMotion).toBe(true)
 })
