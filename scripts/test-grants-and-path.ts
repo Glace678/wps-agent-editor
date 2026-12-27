@@ -167,4 +167,101 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   }
 }
 
+// 5. Active workspace root directory grant survives browsing > MAX_CACHED_GRANTS children.
+{
+  const root = '/workspace'
+  const totalFiles = MAX_CACHED_GRANTS + 1
+  try {
+    registerFileGrant({ path: root, grantId: 'g-workspace-root' }, 'browse')
+    for (let i = 0; i < totalFiles; i += 1) {
+      registerFileGrant({ path: `${root}/file-${i}.txt`, grantId: `g-file-${i}` }, 'browse')
+    }
+
+    assert.equal(getFileGrantId(root), 'g-workspace-root')
+    assert.equal(getFileGrantId(`${root}/file-0.txt`), undefined)
+    assert.equal(getFileGrantId(`${root}/file-1.txt`), undefined)
+    assert.equal(getFileGrantId(`${root}/file-${totalFiles - 1}.txt`), `g-file-${totalFiles - 1}`)
+
+    let survivingCount = getFileGrantId(root) !== undefined ? 1 : 0
+    for (let i = 0; i < totalFiles; i += 1) {
+      if (getFileGrantId(`${root}/file-${i}.txt`) !== undefined) {
+        survivingCount += 1
+      }
+    }
+    assert.ok(
+      survivingCount <= MAX_CACHED_GRANTS,
+      `expected surviving entries (${survivingCount}) <= MAX_CACHED_GRANTS (${MAX_CACHED_GRANTS})`,
+    )
+    assert.equal(survivingCount, MAX_CACHED_GRANTS)
+  } finally {
+    forgetFileGrant(root)
+  }
+}
+
+// 5b. Browse ancestor directory with a cached descendant is protected over unrelated leaf browse entries.
+{
+  const ancestor = '/workspace/active-root'
+  const activeDoc = `${ancestor}/open.docx`
+  const otherDir = '/other-tree'
+  try {
+    registerFileGrant({ path: ancestor, grantId: 'g-active-root' }, 'browse')
+    registerFileGrant({ path: activeDoc, grantId: 'g-open-doc' }, 'document')
+    for (let i = 0; i < MAX_CACHED_GRANTS; i += 1) {
+      registerFileGrant({ path: `${otherDir}/leaf-${i}.txt`, grantId: `g-leaf-${i}` }, 'browse')
+    }
+
+    assert.equal(getFileGrantId(ancestor), 'g-active-root')
+    assert.equal(getFileGrantId(activeDoc), 'g-open-doc')
+    assert.equal(getFileGrantId(`${otherDir}/leaf-0.txt`), undefined)
+    assert.equal(getFileGrantId(`${otherDir}/leaf-${MAX_CACHED_GRANTS - 1}.txt`), `g-leaf-${MAX_CACHED_GRANTS - 1}`)
+  } finally {
+    forgetFileGrant(ancestor)
+    forgetFileGrant(otherDir)
+  }
+}
+
+// 6. Trailing slash normalization for non-root paths and grant lookup consistency.
+{
+  assert.equal(normalizePath('/workspace/demo/'), '/workspace/demo')
+  assert.equal(normalizePath('/workspace/demo///'), '/workspace/demo')
+  assert.equal(normalizePath('C:\\workspace\\'), 'C:/workspace')
+  assert.equal(normalizePath('\\\\server\\share\\'), '//server/share')
+  assert.equal(normalizePath('//server/share///'), '//server/share')
+  assert.equal(normalizePath('/'), '/')
+  assert.equal(normalizePath('///'), '/')
+  assert.equal(normalizePath('C:\\'), 'C:/')
+  assert.equal(normalizePath('C:///'), 'C:/')
+
+  assert.equal(pathKey('/workspace/demo/'), '/workspace/demo')
+  assert.equal(pathKey('/'), '/')
+  assert.equal(pathKey('\\\\server\\share\\'), '//server/share')
+  assert.equal(isSamePath('/workspace/demo/', '/workspace/demo'), true)
+  assert.equal(isSamePath('\\\\server\\share\\', '//server/share'), true)
+
+  withNavigatorPlatform('Win32', () => {
+    assert.equal(pathKey('C:\\Workspace\\'), 'c:/workspace')
+    assert.equal(pathKey('C:\\'), 'c:/')
+    assert.equal(isSamePath('C:\\Workspace\\', 'c:/workspace'), true)
+    assert.equal(isSamePath('C:\\', 'c:/'), true)
+    assert.equal(isSamePath('\\\\SERVER\\Share\\', '//server/share'), true)
+  })
+
+  try {
+    registerFileGrant({ path: '/workspace/demo/', grantId: 'g-demo-slash' }, 'browse')
+    assert.equal(getFileGrantId('/workspace/demo'), 'g-demo-slash')
+    assert.equal(getFileGrantId('/workspace/demo/'), 'g-demo-slash')
+
+    registerFileGrant({ path: '/workspace/demo2', grantId: 'g-demo-noslash' }, 'browse')
+    assert.equal(getFileGrantId('/workspace/demo2/'), 'g-demo-noslash')
+    assert.equal(getFileGrantId('/workspace/demo2'), 'g-demo-noslash')
+
+    registerFileGrant({ path: '\\\\server\\share\\', grantId: 'g-unc-root' }, 'browse')
+    assert.equal(getFileGrantId('//server/share'), 'g-unc-root')
+  } finally {
+    forgetFileGrant('/workspace/demo')
+    forgetFileGrant('/workspace/demo2')
+    forgetFileGrant('//server/share')
+  }
+}
+
 console.log('grants and path regression tests passed')
