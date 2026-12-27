@@ -1,7 +1,9 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -197,6 +199,9 @@ const PDF_COLORS = [
 
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 8
+const FONT_SIZE_OPTIONS = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72] as const
+const FONT_FAMILY_COLLATOR = new Intl.Collator('zh-CN')
+const EMPTY_FONT_FAMILIES: string[] = []
 
 export function useFixedToolbarPopup(width: number) {
   const [open, setOpen] = useState(false)
@@ -317,7 +322,7 @@ export function useFixedToolbarPopup(width: number) {
   return { close, open, popupRef, position, toggle, triggerRef }
 }
 
-export function PdfToolbar({
+export const PdfToolbar = memo(function PdfToolbar({
   currentPage,
   totalPages,
   percent,
@@ -488,12 +493,13 @@ export function PdfToolbar({
     action()
   }
 
-  // 字体列表（去重，按家族名排序）
-  const fontFamilies = [...new Map(
-    fontFaces.map((f) => [f.familyName.trim().toLowerCase(), f.familyName]),
-  ).values()].sort((a, b) => a.localeCompare(b, 'zh-CN'))
-
-  const fontSizeOptions = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72]
+  // 字体列表（去重，按家族名排序）；非编辑态跳过计算
+  const fontFamilies = useMemo(() => {
+    if (!editMode) return EMPTY_FONT_FAMILIES
+    return [...new Map(
+      fontFaces.map((f) => [f.familyName.trim().toLowerCase(), f.familyName]),
+    ).values()].sort(FONT_FAMILY_COLLATOR.compare)
+  }, [editMode, fontFaces])
 
   return (
     <TooltipProvider delayDuration={450}>
@@ -702,7 +708,7 @@ export function PdfToolbar({
                     data-testid="pdf-font-size-menu"
                     onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
                   >
-                    {fontSizeOptions.map((size) => (
+                    {FONT_SIZE_OPTIONS.map((size) => (
                       <button
                         key={size}
                         type="button"
@@ -1143,4 +1149,4 @@ export function PdfToolbar({
       </div>
     </TooltipProvider>
   )
-}
+})
