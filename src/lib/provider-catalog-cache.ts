@@ -73,19 +73,29 @@ export function loadProviderCatalog(options?: { force?: boolean }): Promise<Prov
     cachedCatalogAt = 0
     cachedCatalogLastAccessedAt = 0
     cachedCatalogStartSeq = 0
+    providerByIdCache.clear()
     inFlightProviderById.clear()
+    providerRequestSeq.clear()
+    providerLatestResolvedSeq.clear()
   }
 
   const generation = catalogGeneration
   const catalogStartSeq = ++requestSequence
-  const request = desktopApi.providers.list()
+  const request = (options?.force ? desktopApi.providers.list(true) : desktopApi.providers.list())
     .then((list) => {
       if (generation === catalogGeneration) {
         const now = Date.now()
-        cachedCatalog = list
-        cachedCatalogAt = now
-        cachedCatalogLastAccessedAt = now
-        cachedCatalogStartSeq = catalogStartSeq
+        if (list.length > 0) {
+          cachedCatalog = list
+          cachedCatalogAt = now
+          cachedCatalogLastAccessedAt = now
+          cachedCatalogStartSeq = catalogStartSeq
+        } else {
+          cachedCatalog = null
+          cachedCatalogAt = 0
+          cachedCatalogLastAccessedAt = 0
+          cachedCatalogStartSeq = 0
+        }
         for (const [providerId, entry] of [...providerByIdCache.entries()]) {
           if (entry.writtenAtSeq <= catalogStartSeq) {
             providerByIdCache.delete(providerId)

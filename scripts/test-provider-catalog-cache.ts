@@ -478,11 +478,181 @@ async function testCacheLifecycleRegistrationAndEviction() {
   assert.equal(getCachedProvider('anthropic'), null)
 }
 
+async function testForceRefreshForwardsFlagToDesktopBridge(
+  originalList: typeof desktopApi.providers.list,
+) {
+  invalidateProviderCatalog()
+  const prevList = desktopApi.providers.list
+  desktopApi.providers.list = originalList
+
+  const invocations: Array<{ command: string; args: unknown }> = []
+  configureTauriBindings({
+    invoke: async <T>(command: string, args?: unknown): Promise<T> => {
+      invocations.push({ command, args })
+      if (command === DESKTOP_COMMANDS.providers.list) {
+        return [
+          {
+            id: 'openai',
+            name: 'OpenAI',
+            api: 'https://api.openai.com/v1',
+            env: ['OPENAI_API_KEY'],
+            npm: '@ai-sdk/openai',
+            protocol: 'openai',
+            models: [],
+            isCustom: false,
+            isLocal: false,
+          },
+        ] as T
+      }
+      throw new Error(`Unexpected command in test: ${command}`)
+    },
+  })
+
+  try {
+    await loadProviderCatalog()
+    assert.equal(invocations.length, 1)
+    assert.equal(invocations[0].command, DESKTOP_COMMANDS.providers.list)
+    assert.equal(
+      invocations[0].args,
+      undefined,
+      'non-forced loadProviderCatalog() must not send forceRefresh',
+    )
+
+    // Warm TTL hit must not issue a second IPC call.
+    await loadProviderCatalog()
+    assert.equal(invocations.length, 1, 'warm non-empty catalog must reuse 60s TTL cache')
+
+    // Forced refresh must forward { forceRefresh: true } to providers_list.
+    await loadProviderCatalog({ force: true })
+    assert.equal(invocations.length, 2)
+    assert.equal(invocations[1].command, DESKTOP_COMMANDS.providers.list)
+    assert.deepEqual(
+      invocations[1].args,
+      { forceRefresh: true },
+      'forced loadProviderCatalog({ force: true }) must forward { forceRefresh: true }',
+    )
+  } finally {
+    configureTauriBindings(undefined)
+    desktopApi.providers.list = prevList
+  }
+}
+
+async function testForcedRefreshClearsPerProviderCacheWhileInFlight() {
+  invalidateProviderCatalog()
+
+  const staleOpenAi = makeProvider('openai', 'OpenAI Stale V1')
+  const staleExtra = makeProvider('custom-extra', 'Extra Stale V1', true)
+  const freshOpenAi = makeProvider('openai', 'OpenAI Fresh V2')
+  const refreshDeferred = createDeferred<ProviderDefinition[]>()
+  const recordedForceArgs: Array<boolean | undefined> = []
+  let listCalls = 0
+
+  desktopApi.providers.list = (forceRefresh?: boolean) => {
+    recordedForceArgs.push(forceRefresh)
+    listCalls += 1
+    return listCalls === 1 ? Promise.resolve([staleOpenAi]) : refreshDeferred.promise
+  }
+  desktopApi.providers.get = async (id: string) => (id === 'custom-extra' ? staleExtra : null)
+
+  // Warm both cachedCatalog and providerByIdCache (including an extra by-id entry).
+  await loadProviderCatalog()
+  await loadProviderById('custom-extra')
+  assert.equal(getCachedProvider('openai')?.name, 'OpenAI Stale V1')
+  assert.equal(getCachedProvider('custom-extra')?.name, 'Extra Stale V1')
+
+  // Trigger forced refresh; while in flight, per-provider reads must return null.
+  const forcedPromise = loadProviderCatalog({ force: true })
+  assert.deepEqual(recordedForceArgs, [undefined, true])
+  assert.equal(
+    getCachedProviderCatalog(),
+    null,
+    'forced refresh must clear cachedCatalog before IPC resolves',
+  )
+  assert.equal(
+    getCachedProvider('openai'),
+    null,
+    'concurrent getCachedProvider must not return stale pre-refresh catalog provider',
+  )
+  assert.equal(
+    getCachedProvider('custom-extra'),
+    null,
+    'concurrent getCachedProvider must not return stale pre-refresh by-id provider',
+  )
+
+  // A newer loadProviderById started during the forced refresh must remain fenced and win.
+  const newerById = makeProvider('custom-during', 'Custom During Force', true)
+  desktopApi.providers.get = async (id: string) => (id === 'custom-during' ? newerById : null)
+  assert.equal((await loadProviderById('custom-during'))?.name, 'Custom During Force')
+
+  refreshDeferred.resolve([freshOpenAi])
+  await forcedPromise
+
+  assert.equal(getCachedProvider('openai')?.name, 'OpenAI Fresh V2')
+  assert.equal(getCachedProvider('custom-extra'), null)
+  assert.equal(
+    getCachedProvider('custom-during')?.name,
+    'Custom During Force',
+    'loadProviderById resolved after forced refresh started must not be pruned by slower list()',
+  )
+}
+
+async function testEmptyCatalogIsNotCached() {
+  invalidateProviderCatalog()
+
+  const recoveredCatalog = [makeProvider('openai', 'OpenAI Recovered')]
+  let listCalls = 0
+  desktopApi.providers.list = async () => {
+    listCalls += 1
+    if (listCalls <= 2) return []
+    return recoveredCatalog
+  }
+
+  // First non-forced load returns [] — must not populate TTL cache.
+  assert.deepEqual(await loadProviderCatalog(), [])
+  assert.equal(listCalls, 1)
+  assert.equal(
+    getCachedProviderCatalog(),
+    null,
+    'empty catalog response must not populate cachedCatalog',
+  )
+
+  // Follow-up non-forced load must issue a fresh IPC call instead of reusing [].
+  assert.deepEqual(await loadProviderCatalog(), [])
+  assert.equal(listCalls, 2)
+  assert.equal(getCachedProviderCatalog(), null)
+
+  // Third load recovers with non-empty catalog and populates TTL cache.
+  assert.deepEqual(await loadProviderCatalog(), recoveredCatalog)
+  assert.equal(listCalls, 3)
+  assert.deepEqual(getCachedProviderCatalog(), recoveredCatalog)
+
+  // Subsequent non-forced call reuses cached non-empty catalog.
+  assert.deepEqual(await loadProviderCatalog(), recoveredCatalog)
+  assert.equal(listCalls, 3)
+
+  // Forced refresh returning [] must also leave cache empty for immediate retry.
+  desktopApi.providers.list = async () => {
+    listCalls += 1
+    return listCalls === 4 ? [] : recoveredCatalog
+  }
+  assert.deepEqual(await loadProviderCatalog({ force: true }), [])
+  assert.equal(listCalls, 4)
+  assert.equal(getCachedProviderCatalog(), null)
+  assert.equal(getCachedProvider('openai'), null)
+
+  assert.deepEqual(await loadProviderCatalog(), recoveredCatalog)
+  assert.equal(listCalls, 5)
+  assert.deepEqual(getCachedProviderCatalog(), recoveredCatalog)
+}
+
 async function main() {
   const originalList = desktopApi.providers.list
   const originalGet = desktopApi.providers.get
 
   try {
+    await testForceRefreshForwardsFlagToDesktopBridge(originalList)
+    await testForcedRefreshClearsPerProviderCacheWhileInFlight()
+    await testEmptyCatalogIsNotCached()
     await testForcedCatalogSupersedesOlderInFlight()
     await testForcedCatalogSupersedesOlderInFlightProviderById()
     await testFullCatalogRefreshPrunesDeletedProviders()
