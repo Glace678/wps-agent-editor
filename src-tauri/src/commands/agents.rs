@@ -38,7 +38,12 @@ pub async fn agents_delete(id: String, state: State<'_, AppState>) -> AppResult<
 pub async fn agents_conversations_list(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<ConversationSummary>> {
-    Ok(state.conversations.list())
+    Ok(state
+        .conversations
+        .list()
+        .iter()
+        .map(|summary| summary.as_ref().clone())
+        .collect())
 }
 
 #[tauri::command]
@@ -67,16 +72,29 @@ pub async fn agents_conversations_save(
         .map_err(|error| AppError::internal(format!("Conversation save task failed: {error}")))?
 }
 
+async fn delete_conversation_and_evict_cache(
+    conversations: &crate::agents::conversations::ConversationStore,
+    runtime: &crate::agents::runtime::AgentRuntime,
+    id: &str,
+) -> AppResult<bool> {
+    let store = conversations.clone();
+    let id = id.trim().to_owned();
+    let delete_id = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || store.delete(&delete_id))
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Conversation delete task failed: {error}"))
+        })??;
+    runtime.evict_attachment_cache_for_conversation(&id);
+    Ok(deleted)
+}
+
 #[tauri::command]
 pub async fn agents_conversations_delete(
     id: String,
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
-    let store = state.conversations.clone();
-    let id = id.trim().to_owned();
-    tokio::task::spawn_blocking(move || store.delete(&id))
-        .await
-        .map_err(|error| AppError::internal(format!("Conversation delete task failed: {error}")))?
+    delete_conversation_and_evict_cache(&state.conversations, &state.agent_runtime, &id).await
 }
 
 #[tauri::command]
@@ -141,13 +159,17 @@ pub async fn agents_chat(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id) {
+            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
                 log::warn!(
                     "Failed to emit run-cancelled event for run {run_id}: {}",
                     emit_error.message
                 );
             }
-        } else if let Err(emit_error) = state.agent_runtime.emit_error(&window, &run_id, error) {
+        } else if let Err(emit_error) = state
+            .agent_runtime
+            .emit_error(&window, &run_id, error)
+            .await
+        {
             log::warn!(
                 "Failed to emit error event for run {run_id}: {}",
                 emit_error.message
@@ -184,13 +206,17 @@ pub async fn agents_run_task(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id) {
+            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
                 log::warn!(
                     "Failed to emit run-cancelled event for run {run_id}: {}",
                     emit_error.message
                 );
             }
-        } else if let Err(emit_error) = state.agent_runtime.emit_error(&window, &run_id, error) {
+        } else if let Err(emit_error) = state
+            .agent_runtime
+            .emit_error(&window, &run_id, error)
+            .await
+        {
             log::warn!(
                 "Failed to emit error event for run {run_id}: {}",
                 emit_error.message
@@ -246,4 +272,133 @@ pub async fn agents_document_event(
         success: true,
         already_finished: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agents::{
+            conversations::{ConversationMessage, ConversationStore},
+            models::{AgentAttachment, AttachmentSource, ChatMessage, ChatRole},
+            runtime::AgentRuntime,
+        },
+        files::{access::GrantSource, FileServices},
+        state::new_recovery_notices,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_attachment_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let conversations = ConversationStore::new_with_recovery(
+            temp.path().join("conversations"),
+            temp.path(),
+            new_recovery_notices(),
+        )
+        .unwrap();
+        let runtime = AgentRuntime::default();
+
+        conversations
+            .save(ConversationSaveRequest {
+                id: "conv-delete-evict".to_owned(),
+                title: Some("Delete Evict Test".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+
+        let file_path = temp.path().join("notes.txt");
+        std::fs::write(&file_path, "cached conversation payload").unwrap();
+        let granted = files
+            .access
+            .grant_existing("main", &file_path, false, GrantSource::Attachment)
+            .unwrap();
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "summarize".to_owned(),
+            attachments: Some(vec![AgentAttachment {
+                path: granted.path,
+                grant_id: granted.grant_id,
+                name: "notes.txt".to_owned(),
+                source: AttachmentSource::Picker,
+            }]),
+        };
+
+        let cancellation = CancellationToken::new();
+        runtime
+            .attachment_context(
+                "main",
+                "conv-delete-evict",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        let deleted =
+            delete_conversation_and_evict_cache(&conversations, &runtime, "conv-delete-evict")
+                .await
+                .unwrap();
+        assert!(deleted);
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "deleting a conversation must evict its cached attachment bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_deleted_conversation_from_attachment_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+        let runtime = AgentRuntime::default();
+
+        let saved_a = store
+            .save(ConversationSaveRequest {
+                id: "conv-delete-me".to_owned(),
+                title: Some("Delete me".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+        let saved_b = store
+            .save(ConversationSaveRequest {
+                id: "conv-keep-me".to_owned(),
+                title: Some("Keep me".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "world".to_owned(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+
+        runtime.insert_attachment_session_for_test(&saved_a.summary.id, "sig-a", &"x".repeat(2048));
+        runtime.insert_attachment_session_for_test(&saved_b.summary.id, "sig-b", &"y".repeat(2048));
+        assert!(runtime.has_attachment_session(&saved_a.summary.id));
+        assert!(runtime.has_attachment_session(&saved_b.summary.id));
+
+        let deleted = delete_conversation_and_evict_cache(&store, &runtime, &saved_a.summary.id)
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert!(store.get(&saved_a.summary.id).is_err());
+        assert!(!runtime.has_attachment_session(&saved_a.summary.id));
+        assert!(runtime.has_attachment_session(&saved_b.summary.id));
+    }
 }

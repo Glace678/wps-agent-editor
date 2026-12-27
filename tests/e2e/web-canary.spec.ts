@@ -166,6 +166,12 @@ async function installDesktopMock(
           })
         }
         Object.assign(window, { __WAE_COMPLETED_TEXT_WRITES__: ++completedTextWrites })
+        if (new URL(window.location.href).searchParams.get('historyWarning') === 'once' && saveAttempts === 1) {
+          return {
+            success: true,
+            historyWarning: 'Local version history could not be saved: Permission denied',
+          }
+        }
         return { success: true }
       }
       unknownCommands.push(command)
@@ -421,6 +427,30 @@ test('opens, edits, and saves a granted text startup file through typed commands
   expect(saveCall.text).toBe('changed through Tauri')
   expect(typeof saveCall.encoding).toBe('string')
   expect(saveCall.encoding.length).toBeGreaterThan(0)
+})
+
+test('surfaces a non-blocking history warning notice when snapshot fails while marking the document saved', async ({ page }) => {
+  await page.goto('/?startup=text&historyWarning=once')
+
+  const editor = page.getByTestId('text-editor-input')
+  const dirty = page.getByTestId('shell-document-tab-bar').locator('button[title^="Unsaved"]')
+  const warning = page.getByTestId('save-history-warning')
+  const shortcut = process.platform === 'darwin' ? 'Meta+s' : 'Control+s'
+
+  await expect(editor).toBeVisible()
+  await editor.fill('saved despite read-only history store')
+  await expect(dirty).toHaveCount(1)
+
+  await editor.press(shortcut)
+  await expect(dirty).toHaveCount(0)
+  await expect(warning).toBeVisible()
+  await expect(warning).toContainText('Local version history could not be saved: Permission denied')
+
+  // Dismissing the notice does not disturb the saved editor state.
+  await warning.locator('button').click()
+  await expect(warning).toHaveCount(0)
+  await expect(editor).toHaveValue('saved despite read-only history store')
+  await expect(dirty).toHaveCount(0)
 })
 
 test('Save all preserves typing during the write and clears the tab only after a matching save', async ({ page }) => {

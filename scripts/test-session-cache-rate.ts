@@ -93,4 +93,68 @@ assert.equal(aggregated.hitRate, 0.5)
 assert.equal(aggregated.tooltipRateText, '50.0%')
 assert.equal(aggregated.isWarmedOnly, false)
 
-console.log('PASS  session cache hit-rate includes cache write tokens in denominator')
+// 7. Scoped aggregation isolates turns by active providerId + model and skips untagged legacy turns
+const crossProviderMessages: ChatMessage[] = [
+  { role: 'user', content: 'start' },
+  // Legacy untagged turn (must be skipped whenever a scope is active)
+  {
+    role: 'assistant',
+    content: 'legacy untagged',
+    cacheUsage: makeUsage({ cacheReadTokens: 8000, cacheWriteTokens: 0, cacheMissTokens: 2000, requests: 1 }),
+  },
+  // Anthropic 90% hit turn
+  {
+    role: 'assistant',
+    content: 'anthropic reply',
+    providerId: 'anthropic',
+    model: 'claude-sonnet-4-6',
+    cacheUsage: makeUsage({ cacheReadTokens: 9000, cacheWriteTokens: 0, cacheMissTokens: 1000, requests: 1 }),
+  },
+  // Same provider, different model turn
+  {
+    role: 'assistant',
+    content: 'anthropic haiku reply',
+    providerId: 'anthropic',
+    model: 'claude-haiku-4-5',
+    cacheUsage: makeUsage({ cacheReadTokens: 2000, cacheWriteTokens: 0, cacheMissTokens: 2000, requests: 1 }),
+  },
+]
+
+// Active Anthropic Sonnet sees only its 90% turn (9000 / 10000)
+const anthropicKey = summarizeSessionCacheKey(crossProviderMessages, {
+  providerId: 'anthropic',
+  model: 'claude-sonnet-4-6',
+})
+assert.equal(anthropicKey, '9000|0|1000|1')
+assert.equal(parseSessionCacheSummary(anthropicKey)?.rateText, '90%')
+
+// Switching to unmeasured Ollama hides the pill (returns '')
+const ollamaKey = summarizeSessionCacheKey(crossProviderMessages, {
+  providerId: 'ollama',
+  model: 'llama3.2',
+})
+assert.equal(ollamaKey, '')
+assert.equal(parseSessionCacheSummary(ollamaKey), null)
+
+// Switching to OpenAI and recording an uncached turn shows 0% (0|0|5000|1), NOT blended 60% (9000|0|6000|2)
+const withOpenAiTurn: ChatMessage[] = [
+  ...crossProviderMessages,
+  {
+    role: 'assistant',
+    content: 'openai reply',
+    providerId: 'openai',
+    model: 'gpt-4o',
+    cacheUsage: makeUsage({ cacheReadTokens: 0, cacheWriteTokens: 0, cacheMissTokens: 5000, requests: 1 }),
+  },
+]
+const openAiKey = summarizeSessionCacheKey(withOpenAiTurn, {
+  providerId: 'openai',
+  model: 'gpt-4o',
+})
+assert.equal(openAiKey, '0|0|5000|1')
+const openAiMetrics = parseSessionCacheSummary(openAiKey)
+assert.ok(openAiMetrics)
+assert.equal(openAiMetrics.hitRate, 0)
+assert.equal(openAiMetrics.rateText, '0%')
+
+console.log('PASS  session cache hit-rate includes cache write tokens in denominator and scopes by provider/model')
