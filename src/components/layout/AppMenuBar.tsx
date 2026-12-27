@@ -86,16 +86,17 @@ export function AppMenuBar({ className }: { className?: string }) {
   const triggerPointerDownRef = useRef<{ top: AppMenuTop; wasOpen: boolean } | null>(null)
   const closeTimerRef = useRef<number | null>(null)
   const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
-  const restoreFocusOnCloseRef = useRef(false)
+  const restoreFocusOnCloseTopRef = useRef<AppMenuTop | null>(null)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
     window.clearTimeout(closeTimerRef.current)
     closeTimerRef.current = null
   }
-  const setMenu = (top: AppMenuTop | null) => {
+  const setMenu = (top: AppMenuTop | null, restoreFocusTop: AppMenuTop | null = null) => {
     clearCloseTimer()
     if (top === null) hoverOpenedMenuRef.current = null
+    restoreFocusOnCloseTopRef.current = top === null ? restoreFocusTop : null
     openMenuRef.current = top
     setOpenMenu(top)
   }
@@ -171,7 +172,6 @@ export function AppMenuBar({ className }: { className?: string }) {
     const nextIndex = (currentIndex + directionalDelta + menus.length) % menus.length
     const nextTop = menus[nextIndex].top
     if (openAdjacent) {
-      restoreFocusOnCloseRef.current = false
       setMenu(nextTop)
     } else {
       triggerRefs.current[nextTop]?.focus()
@@ -248,15 +248,14 @@ export function AppMenuBar({ className }: { className?: string }) {
               data-testid={'app-menu-content-' + menu.top}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
-                if (restoreFocusOnCloseRef.current) {
-                  restoreFocusOnCloseRef.current = false
-                  return
-                }
                 event.preventDefault()
+                if (restoreFocusOnCloseTopRef.current === menu.top) {
+                  restoreFocusOnCloseTopRef.current = null
+                  triggerRefs.current[menu.top]?.focus()
+                }
               }}
               onEscapeKeyDown={() => {
-                restoreFocusOnCloseRef.current = true
-                setMenu(null)
+                setMenu(null, menu.top)
               }}
             >
               {menu.items.map((item, index) => item === 'separator' ? (
