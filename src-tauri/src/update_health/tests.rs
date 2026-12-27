@@ -782,3 +782,80 @@ fn clean_terminal_transaction_clears_rollback_failed_state() {
     assert!(!state.backup_path.exists());
     assert!(!state.guardian_path.exists());
 }
+
+#[test]
+fn build_guardian_command_omits_seal_flag_and_secret_from_argv() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    let command = build_guardian_command(
+        &state.guardian_launch_path,
+        &state.guardian_path,
+        &state.guardian_kind,
+        &paths.state,
+        &state.transaction_id,
+    );
+    let args = command
+        .get_args()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+
+    assert!(args.iter().any(|arg| arg == GUARDIAN_FLAG));
+    assert_eq!(
+        required_guardian_value(&args, GUARDIAN_STATE_FLAG).unwrap(),
+        paths.state.as_os_str()
+    );
+    assert_eq!(
+        required_guardian_value(&args, GUARDIAN_TOKEN_FLAG).unwrap(),
+        OsStr::new(&state.transaction_id)
+    );
+    assert!(!args.iter().any(|arg| arg == GUARDIAN_SEAL_FLAG));
+    assert!(!args.iter().any(|arg| arg == TEST_SECRET));
+}
+
+#[test]
+fn guardian_startup_loads_secret_from_key_file_and_rejects_missing_or_invalid_key() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    persist(&paths, &state);
+
+    let command = build_guardian_command(
+        &state.guardian_launch_path,
+        &state.guardian_path,
+        &state.guardian_kind,
+        &paths.state,
+        &state.transaction_id,
+    );
+    let args = command
+        .get_args()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+
+    // Without GUARDIAN_SEAL_FLAG in argv, guardian startup reads transaction.key.
+    let (resolved_state_path, resolved_token, resolved_seal) =
+        resolve_guardian_startup(&args).unwrap().unwrap();
+    assert_eq!(resolved_state_path, paths.state);
+    assert_eq!(resolved_token, state.transaction_id);
+    assert_eq!(resolved_seal, TEST_SECRET);
+
+    // Invalid key contents are rejected.
+    fs::write(&paths.secret, b"not-a-valid-64-hex-seal").unwrap();
+    assert!(resolve_guardian_startup(&args).is_err());
+
+    // Missing transaction.key is rejected.
+    fs::remove_file(&paths.secret).unwrap();
+    assert!(resolve_guardian_startup(&args).is_err());
+
+    // Non-updater-health directory is rejected even when transaction.key exists.
+    let outside = root.path().join("other-dir");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_state = outside.join("transaction.json");
+    fs::write(&outside_state, b"{}").unwrap();
+    fs::write(outside.join("transaction.key"), TEST_SECRET).unwrap();
+    assert!(load_guardian_secret_from_state_path(&outside_state).is_err());
+
+    // Wrong filename inside updater-health is rejected.
+    let wrong_name = paths.root.join("other.json");
+    fs::write(&wrong_name, b"{}").unwrap();
+    write_guardian_secret(&paths, TEST_SECRET).unwrap();
+    assert!(load_guardian_secret_from_state_path(&wrong_name).is_err());
+}

@@ -386,6 +386,169 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
 }
 
 #[test]
+fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-recover-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    // Second save populates `{id}.json.bak` with v1 before replacing `{id}.json` with v2.
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+
+    // Corrupt primary record while leaving valid `.bak` intact.
+    fs::write(&record_path, b"{corrupt-json").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary.id, id);
+    assert_eq!(recovered.summary.title, "First Version");
+    assert_eq!(recovered.messages.len(), 1);
+    assert_eq!(recovered.messages[0].content, "v1 message");
+
+    // Primary record should be atomically restored from the validated backup.
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+
+    // Subsequent read succeeds directly from the restored primary even without `.bak`.
+    fs::remove_file(&backup_path).unwrap();
+    let reloaded = store.get(id).unwrap();
+    assert_eq!(reloaded.summary.title, "First Version");
+    assert_eq!(reloaded.messages[0].content, "v1 message");
+}
+
+#[test]
+fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-future-version";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let future_payload = serde_json::json!({
+        "version": DATA_SCHEMA_VERSION + 1,
+        "conversation": {}
+    })
+    .to_string();
+    fs::write(&record_path, &future_payload).unwrap();
+
+    let error = store.get(id).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::UNSUPPORTED_DATA_VERSION);
+    assert_eq!(fs::read_to_string(&record_path).unwrap(), future_payload);
+}
+
+#[test]
+fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-missing-primary";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    fs::remove_file(root.join(format!("{id}.json"))).unwrap();
+    assert!(root.join(format!("{id}.json.bak")).is_file());
+
+    let error = store.get(id).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::NOT_FOUND);
+}
+
+#[test]
+fn get_returns_corrupt_when_both_primary_and_backup_are_corrupt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    fs::create_dir_all(&root).unwrap();
+    let id = "conv-both-corrupt";
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    let store = ConversationStore::new(root, temp.path()).unwrap();
+    // Write both corrupt files after startup so startup quarantine does not move them first.
+    fs::write(&record_path, b"broken-primary").unwrap();
+    fs::write(&backup_path, b"broken-backup").unwrap();
+
+    let error = store.get(id).unwrap_err();
+    assert_eq!(error.code, crate::error::codes::CONVERSATION_CORRUPT);
+    assert_eq!(fs::read(&record_path).unwrap(), b"broken-primary");
+}
+
+#[test]
 fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conversations");
@@ -410,8 +573,6 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
     let corrupt_path = root.join(format!("{corrupt_id}.json"));
     fs::write(&corrupt_path, b"{not valid json").unwrap();
 
-    // First startup scans, quarantines the damaged file, preserves its bytes,
-    // and emits exactly one `quarantined` recovery notice.
     let first_notices = new_recovery_notices();
     let first_store =
         ConversationStore::new_with_recovery(root.clone(), temp.path(), first_notices.clone())
@@ -439,15 +600,15 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
     }
     drop(first_store);
 
-    // Second startup sees `directory_ids_match_index == true` (fast-path) and
-    // emits zero recovery notices.
     let index: ConversationIndex = read_versioned_json(
         &root.join("index.json"),
         "conversation index",
         &new_recovery_notices(),
     )
     .unwrap();
-    assert!(directory_ids_match_index(&root, &index.conversations).unwrap());
+    let index_arcs: Vec<Arc<ConversationSummary>> =
+        index.conversations.into_iter().map(Arc::new).collect();
+    assert!(directory_ids_match_index(&root, &index_arcs).unwrap());
 
     let second_notices = new_recovery_notices();
     let second_store =
@@ -462,7 +623,6 @@ fn id_mismatch_is_quarantined_and_unsupported_version_is_fatal() {
     let root = temp.path().join("conversations");
     fs::create_dir_all(&root).unwrap();
 
-    // Write a valid conversation JSON under a mismatched filename.
     let mismatch_path = root.join("expected-id.json");
     atomic_write_json(
         &mismatch_path,
@@ -503,7 +663,6 @@ fn id_mismatch_is_quarantined_and_unsupported_version_is_fatal() {
         assert!(guard[0].path.contains("expected-id.json.corrupt."));
     }
 
-    // Unsupported schema version must remain fatal without quarantining.
     let future_path = root.join("future-version.json");
     let future_bytes = br#"{"version":999,"conversation":{}}"#;
     fs::write(&future_path, future_bytes).unwrap();
@@ -521,7 +680,6 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
     let root = temp.path().join("conversations");
     fs::create_dir_all(&root).unwrap();
 
-    // Disappearing file (`NotFound`) is ignored without emitting a notice.
     let missing_notices = new_recovery_notices();
     quarantine_corrupt_records(
         &[CorruptConversationRecord {
@@ -532,7 +690,6 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
     );
     assert!(missing_notices.lock().is_empty());
 
-    // An OS I/O error during rename falls back to a `record-corrupt` notice.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -552,7 +709,6 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
             &fallback_notices,
         );
 
-        // Restore write permission before assertions/cleanup.
         fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
         let guard = fallback_notices.lock();
@@ -584,10 +740,6 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
         })
         .unwrap();
 
-    // Corrupt the file on disk while holding `write_gate`, spawn background
-    // reconciliation so its lock-free scan observes the corrupt bytes and then
-    // blocks on `write_gate`, and commit a fresh valid write + `write_epoch`
-    // bump before releasing `write_gate`.
     let path = root.join(format!("{id}.json"));
     let gate = store.write_gate.lock();
     fs::write(&path, b"corrupt-mid-flight").unwrap();
@@ -603,7 +755,6 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
     store.upsert_summary(fresh.summary.clone());
     drop(gate);
 
-    // Give the reconcile thread time to retry and finish.
     std::thread::sleep(std::time::Duration::from_millis(80));
 
     let loaded = store.get(id).unwrap();
@@ -628,7 +779,6 @@ fn delete_removes_unindexed_corrupt_files_and_advances_write_epoch() {
     let root = temp.path().join("conversations");
     let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
 
-    // Deleting a completely absent ID returns Ok(false) without advancing epoch.
     let epoch_before_missing = store.write_epoch.load(Ordering::Acquire);
     assert!(!store.delete("never-existed").unwrap());
     assert_eq!(
@@ -636,7 +786,6 @@ fn delete_removes_unindexed_corrupt_files_and_advances_write_epoch() {
         epoch_before_missing
     );
 
-    // Create an unindexed corrupt `{id}.json` and `{id}.json.bak` directly on disk.
     let orphan_id = "orphan-corrupt";
     let record_path = root.join(format!("{orphan_id}.json"));
     let backup_path = root.join(format!("{orphan_id}.json.bak"));
@@ -672,7 +821,6 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
         })
         .unwrap();
 
-    // Block atomic replacement of `index.json` cross-platform by replacing it with a directory.
     let index_path = root.join("index.json");
     fs::remove_file(&index_path).unwrap();
     fs::create_dir(&index_path).unwrap();
@@ -690,4 +838,225 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
         epoch_before + 1,
         "write_epoch must advance after unlinking disk files even if index.json write fails"
     );
+}
+
+struct CountingReader {
+    remaining: usize,
+    total_read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let count = buf.len().min(self.remaining);
+        buf[..count].fill(b'a');
+        self.remaining -= count;
+        self.total_read.fetch_add(count, Ordering::SeqCst);
+        Ok(count)
+    }
+}
+
+#[test]
+fn read_capped_reader_stops_at_limit_plus_one_bytes() {
+    let limit = 1024usize;
+    let total_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = CountingReader {
+        remaining: limit + 100_000,
+        total_read: Arc::clone(&total_read),
+    };
+    match read_capped_reader(reader, limit) {
+        Err(CappedReadError::TooLarge { read_bytes }) => {
+            assert_eq!(read_bytes, limit + 1);
+        }
+        other => panic!("expected TooLarge error, got {:?}", other.is_ok()),
+    }
+    assert_eq!(total_read.load(Ordering::SeqCst), limit + 1);
+}
+
+#[test]
+fn get_rejects_oversized_record_with_structured_error_without_reading_past_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "oversized-record";
+    let path = root.join(format!("{id}.json"));
+    fs::write(&path, vec![b'x'; 2048]).unwrap();
+
+    let err = store.get_with_limit(id, 512).unwrap_err();
+    assert_eq!(err.code, crate::error::codes::FILE_TOO_LARGE);
+    let details = err.details.as_ref().expect("structured details expected");
+    assert_eq!(details["limitBytes"], 512);
+    assert_eq!(details["readBytes"], 513);
+}
+
+#[test]
+fn save_enforces_message_content_attachment_and_summary_caps() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root, temp.path())
+        .unwrap()
+        .with_max_conversations(2);
+
+    let too_many_messages: Vec<ConversationMessage> = (0..=MAX_MESSAGES_PER_CONVERSATION)
+        .map(|index| ConversationMessage {
+            role: ChatRole::User,
+            content: format!("m-{index}"),
+            attachments: None,
+            timestamp: None,
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "too-many-msgs".into(),
+            title: Some("Overflow".into()),
+            messages: too_many_messages,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(
+        err.details.as_ref().unwrap()["kind"],
+        "conversation-messages"
+    );
+
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "oversized-content".into(),
+            title: Some("Huge msg".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "a".repeat(MAX_MESSAGE_CONTENT_BYTES + 1),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-content");
+
+    let too_many_attachments: Vec<ConversationAttachment> = (0..=MAX_ATTACHMENTS_PER_MESSAGE)
+        .map(|index| ConversationAttachment {
+            name: format!("file-{index}.txt"),
+            path: format!("file-{index}.txt"),
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "too-many-attachments".into(),
+            title: Some("Attachments".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "with attachments".into(),
+                attachments: Some(too_many_attachments),
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::TOO_MANY_ATTACHMENTS);
+
+    for id in ["conv-1", "conv-2"] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(format!("Title {id}")),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "normal message".into(),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+    }
+    assert_eq!(store.list().len(), 2);
+
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-1".into(),
+            title: Some("Updated conv-1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "updated content".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "conv-3".into(),
+            title: Some("Third".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "should fail".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "conversation-count");
+    assert_eq!(store.list().len(), 2);
+}
+
+#[test]
+fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+    for id in ["alpha", "beta"] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(format!("Title {id}")),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {id}"),
+                    attachments: None,
+                    timestamp: None,
+                }],
+            })
+            .unwrap();
+    }
+
+    let first = store.list();
+    let second = store.list();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&first[0], &second[0]));
+
+    let alpha_before = first
+        .iter()
+        .find(|summary| summary.id == "alpha")
+        .cloned()
+        .unwrap();
+
+    store
+        .save(ConversationSaveRequest {
+            id: "gamma".into(),
+            title: Some("Title gamma".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "hello gamma".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+
+    let after_save = store.list();
+    assert!(!Arc::ptr_eq(&first, &after_save));
+    let alpha_after = after_save
+        .iter()
+        .find(|summary| summary.id == "alpha")
+        .unwrap();
+    assert!(Arc::ptr_eq(&alpha_before, alpha_after));
+
+    assert!(store.delete("beta").unwrap());
+    let after_delete = store.list();
+    let alpha_after_delete = after_delete
+        .iter()
+        .find(|summary| summary.id == "alpha")
+        .unwrap();
+    assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
 }
