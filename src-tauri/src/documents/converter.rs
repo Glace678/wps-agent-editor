@@ -985,7 +985,7 @@ foreach ($item in $items) {
 }
 "#;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WINDOWS_COM_SCRIPT: &str = r#"param(
     [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Destination,
@@ -1000,7 +1000,16 @@ try {
     $application = New-Object -ComObject $ProgramId
     try { $application.Visible = $false } catch {}
     try { $application.DisplayAlerts = 0 } catch {}
-    try { $application.AutomationSecurity = 3 } catch {}
+    try {
+        $application.AutomationSecurity = 3
+        $effectiveSecurity = [int]$application.AutomationSecurity
+    }
+    catch {
+        throw "Failed to force-disable Office macros: $($_.Exception.Message)"
+    }
+    if ($effectiveSecurity -ne 3) {
+        throw "Failed to force-disable Office macros (AutomationSecurity=$effectiveSecurity)"
+    }
     switch ($Kind) {
         'word' {
             $document = $application.Documents.Open($Source, $false, $true)

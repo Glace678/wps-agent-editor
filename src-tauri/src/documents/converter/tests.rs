@@ -940,3 +940,221 @@ async fn prepare_cached_singleflight_coalesces_eight_concurrent_callers_and_clea
     }
     evict_prepare_cache_path(&err_path);
 }
+
+#[test]
+fn windows_com_script_enforces_fail_closed_macro_disable_before_open() {
+    assert!(
+        !WINDOWS_COM_SCRIPT.contains("try { $application.AutomationSecurity = 3 } catch {}"),
+        "WINDOWS_COM_SCRIPT must not swallow AutomationSecurity assignment failures"
+    );
+
+    let assign_idx = WINDOWS_COM_SCRIPT
+        .find("$application.AutomationSecurity = 3")
+        .expect("WINDOWS_COM_SCRIPT must set AutomationSecurity = 3");
+    let readback_idx = WINDOWS_COM_SCRIPT
+        .find("[int]$application.AutomationSecurity")
+        .expect("WINDOWS_COM_SCRIPT must read back AutomationSecurity as an integer");
+    let check_idx = WINDOWS_COM_SCRIPT
+        .find("if ($effectiveSecurity -ne 3)")
+        .expect("WINDOWS_COM_SCRIPT must assert effective AutomationSecurity equals 3");
+    let throw_idx = WINDOWS_COM_SCRIPT[check_idx..]
+        .find("throw ")
+        .map(|offset| check_idx + offset)
+        .expect("WINDOWS_COM_SCRIPT must throw when AutomationSecurity is not 3");
+
+    assert!(
+        assign_idx < readback_idx && readback_idx < check_idx && check_idx < throw_idx,
+        "AutomationSecurity assignment, readback, and fail-closed throw must appear in order"
+    );
+
+    for open_call in [
+        "$application.Documents.Open(",
+        "$application.Presentations.Open(",
+        "$application.Workbooks.Open(",
+    ] {
+        let open_idx = WINDOWS_COM_SCRIPT
+            .find(open_call)
+            .unwrap_or_else(|| panic!("missing expected open call {open_call}"));
+        assert!(
+            throw_idx < open_idx,
+            "fail-closed macro security verification must occur before {open_call}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_com_script_aborts_before_open_when_macro_disable_fails() {
+    let windows = std::env::var_os("SystemRoot").expect("Windows system directory");
+    let shell = PathBuf::from(windows)
+        .join("System32")
+        .join("WindowsPowerShell/v1.0/powershell.exe");
+
+    let harness_script = r#"param(
+    [Parameter(Mandatory = $true)][string]$TargetScript,
+    [Parameter(Mandatory = $true)][ValidateSet('throw', 'ignore', 'accept-enum')][string]$Mode,
+    [Parameter(Mandatory = $true)][string]$Source,
+    [Parameter(Mandatory = $true)][string]$Destination,
+    [Parameter(Mandatory = $true)][string]$OpenMarker,
+    [Parameter(Mandatory = $true)][string]$QuitMarker
+)
+$ErrorActionPreference = 'Stop'
+$docs = [pscustomobject]@{ _openMarker = $OpenMarker }
+$docs | Add-Member -MemberType ScriptMethod -Name Open -Value {
+    param($src, $confirm, $readOnly)
+    Set-Content -LiteralPath $this._openMarker -Value 'OPENED' -Encoding UTF8
+    $doc = [pscustomobject]@{}
+    $doc | Add-Member -MemberType ScriptMethod -Name SaveAs -Value {
+        param($dest, $fmt)
+        Set-Content -LiteralPath $dest -Value 'SAVED' -Encoding UTF8
+    }
+    $doc | Add-Member -MemberType ScriptMethod -Name Close -Value { param($save) }
+    return $doc
+}
+$stub = [pscustomobject]@{
+    Visible = $true
+    DisplayAlerts = 1
+    Documents = $docs
+    _mode = $Mode
+    _security = 1
+    _quitMarker = $QuitMarker
+}
+$stub | Add-Member -MemberType ScriptMethod -Name Quit -Value {
+    Set-Content -LiteralPath $this._quitMarker -Value 'QUIT' -Encoding UTF8
+}
+$securityProp = [System.Management.Automation.PSScriptProperty]::new(
+    'AutomationSecurity',
+    {
+        if ($this._mode -eq 'accept-enum' -and $this._security -eq 3) {
+            return [System.DayOfWeek]::Wednesday
+        }
+        return $this._security
+    },
+    {
+        param($value)
+        if ($this._mode -eq 'throw') {
+            throw 'COM AutomationSecurity setter rejected'
+        }
+        if ($this._mode -eq 'accept-enum') {
+            $this._security = [int]$value
+        }
+    }
+)
+$stub.PSObject.Properties.Add($securityProp)
+$global:waeTestComStub = $stub
+
+function New-Object {
+    param([string]$ComObject)
+    return $global:waeTestComStub
+}
+
+& $TargetScript -Source $Source -Destination $Destination -ProgramId 'Stub.Word' -Kind 'word' -SaveFormat 16
+"#;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target_script = temp.path().join("convert.ps1");
+    let harness_path = temp.path().join("harness.ps1");
+    let source_path = temp.path().join("untrusted.doc");
+    tokio::fs::write(&target_script, WINDOWS_COM_SCRIPT)
+        .await
+        .unwrap();
+    tokio::fs::write(&harness_path, harness_script)
+        .await
+        .unwrap();
+    tokio::fs::write(&source_path, b"dummy").await.unwrap();
+
+    for (mode, expected_err) in [
+        ("throw", "Failed to force-disable Office macros"),
+        (
+            "ignore",
+            "Failed to force-disable Office macros (AutomationSecurity=1)",
+        ),
+    ] {
+        let dest = temp.path().join(format!("out-{mode}.docx"));
+        let open_marker = temp.path().join(format!("opened-{mode}.flag"));
+        let quit_marker = temp.path().join(format!("quit-{mode}.flag"));
+        let args = vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-ExecutionPolicy"),
+            OsString::from("Bypass"),
+            OsString::from("-File"),
+            harness_path.as_os_str().to_owned(),
+            OsString::from("-TargetScript"),
+            target_script.as_os_str().to_owned(),
+            OsString::from("-Mode"),
+            OsString::from(mode),
+            OsString::from("-Source"),
+            source_path.as_os_str().to_owned(),
+            OsString::from("-Destination"),
+            dest.as_os_str().to_owned(),
+            OsString::from("-OpenMarker"),
+            open_marker.as_os_str().to_owned(),
+            OsString::from("-QuitMarker"),
+            quit_marker.as_os_str().to_owned(),
+        ];
+        let result = run_process(&shell, &args, Duration::from_secs(30), None)
+            .await
+            .unwrap();
+        assert!(
+            !result.timed_out,
+            "mode {mode} should terminate cleanly without timing out"
+        );
+        assert!(
+            !result.status.is_some_and(|status| status.success()),
+            "mode {mode} must fail closed with a non-zero exit code"
+        );
+        assert!(
+            !open_marker.exists(),
+            "mode {mode} must abort before calling Documents.Open"
+        );
+        assert!(
+            quit_marker.exists(),
+            "mode {mode} must still execute finally cleanup ($application.Quit())"
+        );
+        let combined = format!("{}\n{}", result.stdout.text(), result.stderr.text());
+        assert!(
+            combined.contains(expected_err),
+            "mode {mode} expected error containing {expected_err:?}, got: {combined}"
+        );
+    }
+
+    // Positive control: enum value 3 (msoAutomationSecurityForceDisable) succeeds.
+    let ok_dest = temp.path().join("out-accept-enum.docx");
+    let ok_open = temp.path().join("opened-accept-enum.flag");
+    let ok_quit = temp.path().join("quit-accept-enum.flag");
+    let ok_args = vec![
+        OsString::from("-NoLogo"),
+        OsString::from("-NoProfile"),
+        OsString::from("-NonInteractive"),
+        OsString::from("-ExecutionPolicy"),
+        OsString::from("Bypass"),
+        OsString::from("-File"),
+        harness_path.as_os_str().to_owned(),
+        OsString::from("-TargetScript"),
+        target_script.as_os_str().to_owned(),
+        OsString::from("-Mode"),
+        OsString::from("accept-enum"),
+        OsString::from("-Source"),
+        source_path.as_os_str().to_owned(),
+        OsString::from("-Destination"),
+        ok_dest.as_os_str().to_owned(),
+        OsString::from("-OpenMarker"),
+        ok_open.as_os_str().to_owned(),
+        OsString::from("-QuitMarker"),
+        ok_quit.as_os_str().to_owned(),
+    ];
+    let ok_result = run_process(&shell, &ok_args, Duration::from_secs(30), None)
+        .await
+        .unwrap();
+    assert!(!ok_result.timed_out);
+    assert!(
+        ok_result.status.is_some_and(|status| status.success()),
+        "accept-enum mode should succeed, stderr: {}",
+        ok_result.stderr.text()
+    );
+    assert!(ok_open.exists(), "accept-enum mode should call Open");
+    assert!(ok_dest.exists(), "accept-enum mode should write output");
+    assert!(ok_quit.exists(), "accept-enum mode should call Quit");
+}
