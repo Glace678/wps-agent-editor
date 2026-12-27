@@ -165,12 +165,14 @@ test('CodeEditor zooms natively via Monaco fontSize without CSS transform scalin
   expect(initial.lineHeight).toBe(22)
   expect(initial.hasMinimap).toBe(true)
 
-  // 2) Zoom in via Ctrl+wheel (4 steps -> fontSize 18, lineHeight 28)
+  // 2) Zoom in via Ctrl+wheel (4 discrete wheel notches -> fontSize 18, lineHeight 28)
   const hostBox = await host.boundingBox()
   expect(hostBox).not.toBeNull()
   await page.mouse.move(hostBox!.x + hostBox!.width / 2, hostBox!.y + hostBox!.height / 2)
   await page.keyboard.down('Control')
-  await page.mouse.wheel(0, -400)
+  for (let i = 0; i < 4; i += 1) {
+    await page.mouse.wheel(0, -100)
+  }
   await page.keyboard.up('Control')
 
   await expect(zoomStatus).toHaveText('129%')
@@ -186,9 +188,11 @@ test('CodeEditor zooms natively via Monaco fontSize without CSS transform scalin
     await page.screenshot({ path: process.env.WAE_CAPTURE_CODE_ZOOM_SCREENSHOT })
   }
 
-  // 3) Zoom out below 100% (8 steps down -> fontSize 10, lineHeight 16) without 4x canvas inflation
+  // 3) Zoom out below 100% (8 discrete wheel notches -> fontSize 10, lineHeight 16) without 4x canvas inflation
   await page.keyboard.down('Control')
-  await page.mouse.wheel(0, 800)
+  for (let i = 0; i < 8; i += 1) {
+    await page.mouse.wheel(0, 100)
+  }
   await page.keyboard.up('Control')
 
   await expect(zoomStatus).toHaveText('71%')

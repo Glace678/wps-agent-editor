@@ -1,5 +1,73 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_agent_turn(
+    runtime: &AgentRuntime,
+    files: &FileServices,
+    window_label: &str,
+    run_id: &str,
+    cancellation: &CancellationToken,
+    agent: &AgentConfig,
+    messages: Vec<ChatMessage>,
+    conversation_id: &str,
+    allow_document_tools: bool,
+    delegation: Option<&DelegationCapability<'_>>,
+) -> AppResult<(String, Vec<ProviderMessage>)> {
+    let messages = portable_chat_context(messages);
+    validate_agent(agent)?;
+    validate_messages(&messages)?;
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
+    // Unique per invocation: a peer can be delegated to more than once, and the
+    // UI merges stream frames by operation id, so streams must not be shared
+    // across separate invocations of the same agent.
+    let invocation_token = Uuid::new_v4().simple().to_string()[..8].to_owned();
+    // Agents already at the depth limit execute as leaves: the delegation tool
+    // is neither advertised nor accepted for them.
+    let delegation_protocol = match delegation {
+        Some(capability) if capability.chain.len() < MAX_DELEGATION_DEPTH => Some(
+            delegation_protocol_text(capability.peers, &agent.id, capability.chain.len()),
+        ),
+        _ => None,
+    };
+    let mut provider_messages = build_provider_messages(
+        runtime,
+        files,
+        window_label,
+        agent,
+        messages,
+        conversation_id,
+        delegation_protocol.as_deref(),
+        cancellation,
+    )
+    .await?;
+    if !allow_document_tools {
+        // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
+        // front of the prompt so synthesis passes reuse the warm prefix cache.
+        let insert_index = provider_messages
+            .iter()
+            .take_while(|message| message.role == "system")
+            .count();
+        provider_messages.insert(
+            insert_index,
+            ProviderMessage::new(
+                "system",
+                "This is a synthesis pass. Return prose only and do not emit any tool block.",
+            ),
+        );
+    }
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
+
+    runtime.emit_event_for_window(
+        window_label,
+        &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
+    )?;
+    Ok((invocation_token, provider_messages))
+}
+
 pub async fn run_agent_chat(
     context: AgentExecutionContext<'_>,
     input: AgentChatInput<'_>,
@@ -19,52 +87,20 @@ pub async fn run_agent_chat(
         allow_document_tools,
         delegation,
     } = input;
-    let messages = portable_chat_context(messages);
-    validate_agent(agent)?;
-    validate_messages(&messages)?;
-    // Unique per invocation: a peer can be delegated to more than once, and the
-    // UI merges stream frames by operation id, so streams must not be shared
-    // across separate invocations of the same agent.
-    let invocation_token = Uuid::new_v4().simple().to_string();
-    let invocation_token = &invocation_token[..8];
-    // Agents already at the depth limit execute as leaves: the delegation tool
-    // is neither advertised nor accepted for them.
-    let delegation_protocol = match &delegation {
-        Some(capability) if capability.chain.len() < MAX_DELEGATION_DEPTH => Some(
-            delegation_protocol_text(capability.peers, &agent.id, capability.chain.len()),
-        ),
-        _ => None,
-    };
-    let mut provider_messages = build_provider_messages(
+    let (invocation_token, mut provider_messages) = prepare_agent_turn(
         runtime,
         files,
         window.label(),
+        run_id,
+        cancellation,
         agent,
         messages,
         &conversation_id,
-        delegation_protocol.as_deref(),
+        allow_document_tools,
+        delegation.as_ref(),
     )
     .await?;
-    if !allow_document_tools {
-        // Keep `[DOCUMENT_PROTOCOL, agent.system_prompt]` byte-identical at the
-        // front of the prompt so synthesis passes reuse the warm prefix cache.
-        let insert_index = provider_messages
-            .iter()
-            .take_while(|message| message.role == "system")
-            .count();
-        provider_messages.insert(
-            insert_index,
-            ProviderMessage::new(
-                "system",
-                "This is a synthesis pass. Return prose only and do not emit any tool block.",
-            ),
-        );
-    }
-
-    runtime.emit_event(
-        window,
-        &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
-    )?;
+    let invocation_token = invocation_token.as_str();
 
     let mut executed_tools = Vec::new();
     let mut total_usage = AgentCacheUsage::default();
@@ -143,7 +179,7 @@ pub async fn run_agent_chat(
             complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
             complete.content = Some(response_text);
             complete.cache_usage = Some(total_usage);
-            runtime.emit_event(window, &complete)?;
+            runtime.emit_terminal_event(window, &complete).await?;
             return Ok(result);
         }
         if calls.len() > MAX_TOOLS_PER_ROUND
@@ -257,7 +293,7 @@ pub async fn run_agent_chat(
     complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
     complete.content = Some(response_text);
     complete.cache_usage = Some(total_usage);
-    runtime.emit_event(window, &complete)?;
+    runtime.emit_terminal_event(window, &complete).await?;
     Ok(result)
 }
 
@@ -281,15 +317,25 @@ fn provider_message_chars(message: &ProviderMessage) -> usize {
     )
 }
 
+const REQUEST_BUDGET_LOW_WATERMARK_NUM: usize = 65;
+const REQUEST_BUDGET_LOW_WATERMARK_DEN: usize = 100;
+
 fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_chars: usize) {
     let mut total_chars: usize = messages.iter().map(provider_message_chars).sum();
     if total_chars <= max_chars {
         return;
     }
 
+    let low_watermark_chars = (max_chars.saturating_mul(REQUEST_BUDGET_LOW_WATERMARK_NUM)
+        / REQUEST_BUDGET_LOW_WATERMARK_DEN)
+        .max(1)
+        .min(max_chars);
+
     // 1. Preserve the opening user request and all system prompts while
-    // dropping the oldest intermediate tool rounds before the latest pair.
-    while total_chars > max_chars {
+    // dropping the oldest intermediate tool rounds before the latest pair
+    // down to the 65% low watermark so subsequent appended tool rounds keep
+    // a byte-identical prefix for LLM prompt caching.
+    while total_chars > low_watermark_chars {
         let protected_start = messages.len().saturating_sub(2);
         let first_user_idx = messages[..protected_start]
             .iter()
@@ -306,8 +352,8 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
         // If we dropped an intermediate assistant turn and its paired tool-result
         // user turn is also before the protected tail, drop it together when still
-        // over budget to keep alternating rounds compact.
-        if total_chars > max_chars && removed.role == "assistant" {
+        // above the low watermark to keep alternating rounds compact.
+        if total_chars > low_watermark_chars && removed.role == "assistant" {
             let protected_start = messages.len().saturating_sub(2);
             if drop_index < protected_start && messages[drop_index].role == "user" {
                 let paired = messages.remove(drop_index);
@@ -565,5 +611,135 @@ mod tests {
         assert_eq!(first_non_system.role, "user");
         assert_eq!(first_non_system.content, "old-user-message");
         assert_eq!(messages.last().unwrap().content, "t".repeat(150));
+    }
+
+    #[test]
+    fn provider_request_budget_leaves_messages_under_limit_untouched() {
+        let original = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", "opening request"),
+            ProviderMessage::new("assistant", "tool call 1"),
+            ProviderMessage::new("user", "tool result 1"),
+            ProviderMessage::new("assistant", "tool call 2"),
+            ProviderMessage::new("user", "tool result 2"),
+        ];
+        let mut messages = original.clone();
+        let total_chars: usize = messages.iter().map(provider_message_chars).sum();
+
+        enforce_provider_request_budget(&mut messages, total_chars);
+
+        assert_eq!(messages.len(), original.len());
+        for (actual, expected) in messages.iter().zip(original.iter()) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+            assert_eq!(actual.reasoning_content, expected.reasoning_content);
+        }
+    }
+
+    #[test]
+    fn provider_request_budget_hysteresis_pins_prefix_across_subsequent_rounds() {
+        let max_chars = 1_000usize;
+        let low_watermark =
+            max_chars * REQUEST_BUDGET_LOW_WATERMARK_NUM / REQUEST_BUDGET_LOW_WATERMARK_DEN;
+        let mut messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", "opening request"),
+        ];
+
+        // Append tool rounds of 100 chars each (50 assistant + 50 user) until
+        // crossing max_chars to trigger the first hysteresis compaction.
+        let mut round = 0usize;
+        loop {
+            messages.push(ProviderMessage::new(
+                "assistant",
+                format!("a{round:02}:{}", "x".repeat(46)),
+            ));
+            messages.push(ProviderMessage::new(
+                "user",
+                format!("u{round:02}:{}", "y".repeat(46)),
+            ));
+            round += 1;
+            let current_chars: usize = messages.iter().map(provider_message_chars).sum();
+            enforce_provider_request_budget(&mut messages, max_chars);
+            if current_chars > max_chars {
+                break;
+            }
+        }
+
+        let after_first_prune: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            after_first_prune <= low_watermark,
+            "first prune should trim to <= {low_watermark}, got {after_first_prune}"
+        );
+        let pinned_prefix = messages.clone();
+
+        // Subsequent appended tool rounds must keep the pruned prefix
+        // byte-identical until total_chars exceeds max_chars again.
+        let mut stable_rounds = 0usize;
+        for _ in 0..3 {
+            messages.push(ProviderMessage::new(
+                "assistant",
+                format!("a{round:02}:{}", "x".repeat(46)),
+            ));
+            messages.push(ProviderMessage::new(
+                "user",
+                format!("u{round:02}:{}", "y".repeat(46)),
+            ));
+            round += 1;
+            let pre_chars: usize = messages.iter().map(provider_message_chars).sum();
+            assert!(
+                pre_chars <= max_chars,
+                "expected subsequent round to stay within max_chars headroom"
+            );
+            enforce_provider_request_budget(&mut messages, max_chars);
+            for (actual, expected) in messages.iter().zip(pinned_prefix.iter()) {
+                assert_eq!(actual.role, expected.role);
+                assert_eq!(actual.content, expected.content);
+                assert_eq!(actual.reasoning_content, expected.reasoning_content);
+            }
+            stable_rounds += 1;
+        }
+        assert_eq!(stable_rounds, 3);
+    }
+
+    #[test]
+    fn provider_request_budget_preserves_protected_messages_above_low_watermark() {
+        let max_chars = 1_000usize;
+        let low_watermark =
+            max_chars * REQUEST_BUDGET_LOW_WATERMARK_NUM / REQUEST_BUDGET_LOW_WATERMARK_DEN;
+        // System prompts + opening user + protected 2-message tail = 800 chars,
+        // which is above the 650-char low watermark but below max_chars (1000).
+        let sys_1 = "S".repeat(150);
+        let sys_2 = "P".repeat(150);
+        let opening_user = "U".repeat(200);
+        let latest_assistant = "A".repeat(150);
+        let latest_user = "T".repeat(150);
+        let mut messages = vec![
+            ProviderMessage::new("system", sys_1.clone()),
+            ProviderMessage::new("system", sys_2.clone()),
+            ProviderMessage::new("user", opening_user.clone()),
+            // Intermediate tool round pushes total to 1100 > max_chars.
+            ProviderMessage::new("assistant", "i".repeat(150)),
+            ProviderMessage::new("user", "r".repeat(150)),
+            ProviderMessage::new("assistant", latest_assistant.clone()),
+            ProviderMessage::new("user", latest_user.clone()),
+        ];
+
+        enforce_provider_request_budget(&mut messages, max_chars);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(after_chars > low_watermark);
+        assert!(after_chars <= max_chars);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, sys_1);
+        assert_eq!(messages[1].role, "system");
+        assert_eq!(messages[1].content, sys_2);
+        assert_eq!(messages[2].role, "user");
+        assert_eq!(messages[2].content, opening_user);
+        assert_eq!(messages[3].role, "assistant");
+        assert_eq!(messages[3].content, latest_assistant);
+        assert_eq!(messages[4].role, "user");
+        assert_eq!(messages[4].content, latest_user);
     }
 }

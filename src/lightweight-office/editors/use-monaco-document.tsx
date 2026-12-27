@@ -10,13 +10,27 @@ import {
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
+import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
 import { documentBridge } from '../agent/document-bridge'
 import { onPreparedFileCacheInvalidate, readFileBytes } from '../utils/file-io'
 import { CODE_FONT_LINE_HEIGHT_RATIO, decodeSource, getDarkTheme } from '../utils/code-editor-constants'
 import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
+import type { FileBaselineStat } from '../utils/save-conflict'
 import type { CodeCommand } from './CodeEditor'
+
+export function isValidUtf8Bytes(bytes: Uint8Array): boolean {
+  try {
+    const body = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes
+    new TextDecoder('utf-8', { fatal: true }).decode(body)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const MAX_VIEW_STATES = 64
 const viewStates = new Map<string, monaco.editor.ICodeEditorViewState>()
@@ -35,6 +49,50 @@ export const MAX_CACHED_MODEL_BYTES = MONACO_MODEL_CACHE_BUDGETS.high.maxBytes
 const cachedCodeModels = new Map<string, CachedCodeModel>()
 let cachedCodeModelsBytes = 0
 const activeModelRefs = new Map<string, number>()
+
+const MAX_TRACKED_INVALIDATION_PATHS = 512
+let cacheInvalidationEpoch = 0
+let globalCacheInvalidationEpoch = 0
+const pathCacheInvalidationEpochs = new Map<string, number>()
+
+export interface CodeModelCacheInvalidationSnapshot {
+  globalEpoch: number
+  pathEpoch: number
+}
+
+export function getCodeModelCacheInvalidationSnapshot(
+  cacheKey: string,
+): CodeModelCacheInvalidationSnapshot {
+  return {
+    globalEpoch: globalCacheInvalidationEpoch,
+    pathEpoch: pathCacheInvalidationEpochs.get(cacheKey) ?? 0,
+  }
+}
+
+export function hasCodeModelCacheInvalidatedSince(
+  cacheKey: string,
+  snapshot: CodeModelCacheInvalidationSnapshot,
+): boolean {
+  if (globalCacheInvalidationEpoch !== snapshot.globalEpoch) return true
+  return (pathCacheInvalidationEpochs.get(cacheKey) ?? 0) !== snapshot.pathEpoch
+}
+
+function recordCodeModelCacheInvalidation(filePath?: string): void {
+  cacheInvalidationEpoch += 1
+  if (!filePath) {
+    globalCacheInvalidationEpoch = cacheInvalidationEpoch
+    pathCacheInvalidationEpochs.clear()
+    return
+  }
+  const key = pathKey(filePath)
+  pathCacheInvalidationEpochs.delete(key)
+  pathCacheInvalidationEpochs.set(key, cacheInvalidationEpoch)
+  while (pathCacheInvalidationEpochs.size > MAX_TRACKED_INVALIDATION_PATHS) {
+    const oldest = pathCacheInvalidationEpochs.keys().next().value
+    if (oldest === undefined) break
+    pathCacheInvalidationEpochs.delete(oldest)
+  }
+}
 
 function currentCodeModelCacheBudget() {
   return resolveCacheBudget(MONACO_MODEL_CACHE_BUDGETS)
@@ -72,6 +130,8 @@ export interface ManagedMonacoModelReleaseOptions {
   nonUtf8: boolean
   stat: { size: number; modifiedAt: number } | null
   bytes: number
+  skipCache?: boolean
+  invalidationSnapshot?: CodeModelCacheInvalidationSnapshot
 }
 
 export function releaseManagedMonacoModel({
@@ -81,14 +141,20 @@ export function releaseManagedMonacoModel({
   nonUtf8,
   stat,
   bytes,
+  skipCache = false,
+  invalidationSnapshot,
 }: ManagedMonacoModelReleaseOptions): 'retained' | 'cached' | 'disposed' | 'already-disposed' {
   const uriKey = model.uri.toString()
   const remaining = releaseMonacoModelRef(uriKey)
   if (remaining > 0) return 'retained'
   if (model.isDisposed()) return 'already-disposed'
+  const invalidated = skipCache
+    || (invalidationSnapshot !== undefined
+      && hasCodeModelCacheInvalidatedSince(cacheKey, invalidationSnapshot))
   const budget = currentCodeModelCacheBudget()
   if (
-    !dirty
+    !invalidated
+    && !dirty
     && !nonUtf8
     && stat
     && bytes > 0
@@ -193,6 +259,7 @@ registerCacheEvictionParticipant({
 })
 
 onPreparedFileCacheInvalidate((filePath) => {
+  recordCodeModelCacheInvalidation(filePath)
   if (filePath) {
     evictCachedCodeModel(filePath)
     return
@@ -352,20 +419,7 @@ export function installMonacoAnimationGuards(
   }
 }
 
-interface MonacoDocumentOptions {
-  editorHostRef: React.RefObject<HTMLDivElement>
-  language: CodeLanguageDefinition|null
-  unmountedRef: React.MutableRefObject<boolean>
-  filePath: string
-  modelRef: React.MutableRefObject<monaco.editor.ITextModel | null>
-  setLoadState: React.Dispatch<React.SetStateAction<"loading" | "error" | "ready">>
-  nonUtf8Ref: React.MutableRefObject<boolean>
-  editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>
-  decorationsRef: React.MutableRefObject<monaco.editor.IEditorDecorationsCollection | null>
-  onDirtyRef: React.MutableRefObject<() => void>
-  setCursor: React.Dispatch<React.SetStateAction<{ line: number; column: number; }>>
-  setContextMenu: React.Dispatch<React.SetStateAction<{ x: number; y: number; } | null>>
-  debuggable: boolean
+export interface MonacoDocumentActionHandlers {
   saveCurrentRef: React.MutableRefObject<() => Promise<void>>
   onShellNextTabRef: React.MutableRefObject<(() => void) | undefined>
   onShellPreviousTabRef: React.MutableRefObject<(() => void) | undefined>
@@ -375,13 +429,178 @@ interface MonacoDocumentOptions {
   stopDebugRef: React.MutableRefObject<() => Promise<void>>
   restartDebugRef: React.MutableRefObject<() => Promise<void>>
   debugCommandRef: React.MutableRefObject<(command: DebugCommand) => void>
+}
+
+export function registerMonacoDocumentActions(
+  editor: Pick<monaco.editor.IStandaloneCodeEditor, 'addAction'>,
+  {
+    saveCurrentRef,
+    onShellNextTabRef,
+    onShellPreviousTabRef,
+    onShellCloseTabRef,
+    executeCommandRef,
+    toggleDebugRef,
+    stopDebugRef,
+    restartDebugRef,
+    debugCommandRef,
+  }: MonacoDocumentActionHandlers,
+): monaco.IDisposable[] {
+  const descriptors: monaco.editor.IActionDescriptor[] = [
+    {
+      id: 'office-agentic.code.save',
+      label: 'Save File',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS],
+      run: () => {
+        void saveCurrentRef.current().catch((error: unknown) => {
+          console.error('[CodeEditor] Save failed:', error)
+        })
+      },
+    },
+    {
+      id: 'office-agentic.code.next-tab',
+      label: 'Next Tab',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Tab],
+      run: () => { onShellNextTabRef.current?.() },
+    },
+    {
+      id: 'office-agentic.code.previous-tab',
+      label: 'Previous Tab',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Tab],
+      run: () => { onShellPreviousTabRef.current?.() },
+    },
+    {
+      id: 'office-agentic.code.close-tab',
+      label: 'Close Tab',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW],
+      run: () => { onShellCloseTabRef.current?.() },
+    },
+    {
+      id: 'office-agentic.code.run',
+      label: 'Run Code',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyN],
+      run: () => { void executeCommandRef.current('run') },
+    },
+    {
+      id: 'office-agentic.code.definition',
+      label: 'Go to Definition',
+      keybindings: [monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('definition') },
+    },
+    {
+      id: 'office-agentic.code.implementation',
+      label: 'Go to Implementation',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('implementation') },
+    },
+    {
+      id: 'office-agentic.code.references',
+      label: 'Peek References',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('references') },
+    },
+    {
+      id: 'office-agentic.code.all-references',
+      label: 'Find All References',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.F12],
+      run: () => { void executeCommandRef.current('all-references') },
+    },
+    {
+      id: 'office-agentic.code.call-hierarchy',
+      label: 'Show Call Hierarchy',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyH],
+      run: () => { void executeCommandRef.current('call-hierarchy') },
+    },
+    {
+      id: 'office-agentic.code.inline-chat',
+      label: 'Open Inline Chat',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI],
+      run: () => { void executeCommandRef.current('inline-chat') },
+    },
+    {
+      id: 'office-agentic.code.rename',
+      label: 'Rename Symbol',
+      keybindings: [monaco.KeyCode.F2],
+      run: () => { void executeCommandRef.current('rename') },
+    },
+    {
+      id: 'office-agentic.code.change-all',
+      label: 'Change All Occurrences',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.F2],
+      run: () => { void executeCommandRef.current('change-all') },
+    },
+    {
+      id: 'office-agentic.code.refactor',
+      label: 'Refactor',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyR],
+      run: () => { void executeCommandRef.current('refactor') },
+    },
+    {
+      id: 'office-agentic.code.debug-toggle',
+      label: 'Start or Continue Debugging',
+      keybindings: [monaco.KeyCode.F5],
+      run: () => { toggleDebugRef.current() },
+    },
+    {
+      id: 'office-agentic.code.debug-stop',
+      label: 'Stop Debugging',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F5],
+      run: () => { void stopDebugRef.current() },
+    },
+    {
+      id: 'office-agentic.code.debug-step-over',
+      label: 'Step Over',
+      keybindings: [monaco.KeyCode.F10],
+      run: () => { debugCommandRef.current('step-over') },
+    },
+    {
+      id: 'office-agentic.code.debug-step-into',
+      label: 'Step Into',
+      keybindings: [monaco.KeyCode.F11],
+      run: () => { debugCommandRef.current('step-into') },
+    },
+    {
+      id: 'office-agentic.code.debug-step-out',
+      label: 'Step Out',
+      keybindings: [monaco.KeyMod.Shift | monaco.KeyCode.F11],
+      run: () => { debugCommandRef.current('step-out') },
+    },
+    {
+      id: 'office-agentic.code.debug-restart',
+      label: 'Restart Debugging',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.F5],
+      run: () => {
+        void restartDebugRef.current()
+      },
+    },
+  ]
+
+  return descriptors.map((descriptor) => editor.addAction(descriptor))
+}
+
+interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
+  editorHostRef: React.RefObject<HTMLDivElement>
+  language: CodeLanguageDefinition|null
+  unmountedRef: React.MutableRefObject<boolean>
+  filePath: string
+  modelRef: React.MutableRefObject<monaco.editor.ITextModel | null>
+  setLoadState: React.Dispatch<React.SetStateAction<"loading" | "error" | "ready">>
+  nonUtf8Ref: React.MutableRefObject<boolean>
+  baselineStatRef: React.MutableRefObject<FileBaselineStat | null>
+  suppressDirtyRef: React.MutableRefObject<boolean>
+  editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>
+  decorationsRef: React.MutableRefObject<monaco.editor.IEditorDecorationsCollection | null>
+  onDirtyRef: React.MutableRefObject<() => void>
+  setCursor: React.Dispatch<React.SetStateAction<{ line: number; column: number; }>>
+  setContextMenu: React.Dispatch<React.SetStateAction<{ x: number; y: number; } | null>>
+  debuggable: boolean
   onReadyRef: React.MutableRefObject<() => void>
   fontSize: number
   changeFontSize: (delta: number) => void
 }
 
 export function useMonacoDocument({
-    editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref, editorRef,
+    editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
+    baselineStatRef, suppressDirtyRef, editorRef,
     decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
@@ -397,11 +616,13 @@ export function useMonacoDocument({
       lineHeight: computeCodeLineHeight(fontSize),
     })
   }, [editorRef, fontSize])
+
   useEffect(() => {
     configureMonaco()
     const host = editorHostRef.current
     if (!host || !language) return
     notifyCodeEditorMounted()
+    baselineStatRef.current = null
     let cancelled = false
     let editor: monaco.editor.IStandaloneCodeEditor | null = null
     let retainedModel: monaco.editor.ITextModel | null = null
@@ -410,6 +631,7 @@ export function useMonacoDocument({
     let loadedStat: { size: number; modifiedAt: number } | null = null
     let loadedBytes = 0
     const cacheKey = pathKey(filePath)
+    const mountInvalidationSnapshot = getCodeModelCacheInvalidationSnapshot(cacheKey)
     unmountedRef.current = false
     const disposables: monaco.IDisposable[] = []
     const uri = monaco.Uri.file(filePath)
@@ -431,6 +653,7 @@ export function useMonacoDocument({
         nonUtf8: nonUtf8Ref.current,
         stat: loadedStat,
         bytes: loadedBytes,
+        invalidationSnapshot: mountInvalidationSnapshot,
       })
     }
     const unsubscribePlainText = documentBridge.subscribePlainText((value) => {
@@ -493,15 +716,7 @@ export function useMonacoDocument({
             if (cancelled) return
             // Detect non-UTF-8 content so we can fail closed on save instead of
             // silently corrupting the file by re-encoding it as UTF-8.
-            try {
-              const body = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
-                ? bytes.subarray(3)
-                : bytes
-              new TextDecoder('utf-8', { fatal: true }).decode(body)
-              nonUtf8Ref.current = false
-            } catch {
-              nonUtf8Ref.current = true
-            }
+            nonUtf8Ref.current = !isValidUtf8Bytes(bytes)
             const raced = monaco.editor.getModel(uri)
             if (raced && !raced.isDisposed()) {
               model = raced
@@ -524,6 +739,7 @@ export function useMonacoDocument({
         }
 
         modelRef.current = model
+        baselineStatRef.current = loadedStat
         documentBridge.setPlainText(model.getValue(), filePath, 'system')
         const currentFontSize = fontSizeRef.current
         const initialAnimationOptions = resolveMonacoAnimationOptions({
@@ -578,6 +794,7 @@ export function useMonacoDocument({
 
         disposables.push(
           editor.onDidChangeModelContent(() => {
+            if (suppressDirtyRef.current) return
             dirtyDuringMount = true
             documentBridge.setPlainText(model.getValue(), filePath)
             onDirtyRef.current()
@@ -600,32 +817,19 @@ export function useMonacoDocument({
           }),
         )
 
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-          void saveCurrentRef.current().catch((error: unknown) => {
-            console.error('[CodeEditor] Save failed:', error)
-          })
-        })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Tab, () => onShellNextTabRef.current?.())
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.Tab, () => onShellPreviousTabRef.current?.())
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyW, () => onShellCloseTabRef.current?.())
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyN, () => { void executeCommandRef.current('run') })
-        editor.addCommand(monaco.KeyCode.F12, () => { void executeCommandRef.current('definition') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.F12, () => { void executeCommandRef.current('implementation') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F12, () => { void executeCommandRef.current('references') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.F12, () => { void executeCommandRef.current('all-references') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyH, () => { void executeCommandRef.current('call-hierarchy') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, () => { void executeCommandRef.current('inline-chat') })
-        editor.addCommand(monaco.KeyCode.F2, () => { void executeCommandRef.current('rename') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.F2, () => { void executeCommandRef.current('change-all') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyR, () => { void executeCommandRef.current('refactor') })
-        editor.addCommand(monaco.KeyCode.F5, () => { toggleDebugRef.current() })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F5, () => { void stopDebugRef.current() })
-        editor.addCommand(monaco.KeyCode.F10, () => { debugCommandRef.current('step-over') })
-        editor.addCommand(monaco.KeyCode.F11, () => { debugCommandRef.current('step-into') })
-        editor.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F11, () => { debugCommandRef.current('step-out') })
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.F5, () => {
-          void restartDebugRef.current()
-        })
+        disposables.push(
+          ...registerMonacoDocumentActions(editor, {
+            saveCurrentRef,
+            onShellNextTabRef,
+            onShellPreviousTabRef,
+            onShellCloseTabRef,
+            executeCommandRef,
+            toggleDebugRef,
+            stopDebugRef,
+            restartDebugRef,
+            debugCommandRef,
+          }),
+        )
 
         setLoadState('ready')
         onReadyRef.current()
@@ -639,14 +843,22 @@ export function useMonacoDocument({
     void mount()
 
     let wheelAccumulator = 0
+    let wheelDirection: -1 | 0 | 1 = 0
     const onWheel = (event: WheelEvent) => {
       if (!event.ctrlKey && !event.metaKey) return
       event.preventDefault()
       event.stopPropagation()
-      wheelAccumulator += event.deltaY
-      const steps = Math.trunc(wheelAccumulator / 100)
+      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+      if (delta === 0) return
+      const direction = Math.sign(delta) as -1 | 1
+      if (wheelDirection !== 0 && wheelDirection !== direction) {
+        wheelAccumulator = 0
+      }
+      wheelDirection = direction
+      wheelAccumulator += delta
+      const { steps, remainder } = consumeWheelZoomSteps(wheelAccumulator)
+      wheelAccumulator = remainder
       if (steps === 0) return
-      wheelAccumulator -= steps * 100
       changeFontSize(-steps)
     }
     host.addEventListener('wheel', onWheel, { passive: false, capture: true })
@@ -654,6 +866,7 @@ export function useMonacoDocument({
     return () => {
       cancelled = true
       unmountedRef.current = true
+      baselineStatRef.current = null
       unsubscribePlainText()
       documentBridge.clear()
       host.removeEventListener('wheel', onWheel, { capture: true })

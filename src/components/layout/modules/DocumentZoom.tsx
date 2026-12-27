@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from './document-zoom-wheel'
 
 const MIN_ZOOM = 0.1  // 10%
@@ -192,11 +193,12 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
 
-      const zoomInPressed = isZoomInKey(e)
-      const zoomOutPressed = !zoomInPressed && isZoomOutKey(e)
-      const zoomResetPressed = !zoomInPressed && !zoomOutPressed && isZoomResetKey(e)
+      const zoomInPressed = e.key === '+' || (!e.shiftKey && isZoomInKey(e))
+      const zoomOutPressed = !zoomInPressed && !e.shiftKey && isZoomOutKey(e)
+      const zoomResetPressed = !zoomInPressed && !zoomOutPressed && !e.shiftKey && isZoomResetKey(e)
       if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
 
       if (hasManagedDocumentZoom(rootRef.current, e.target)) return
