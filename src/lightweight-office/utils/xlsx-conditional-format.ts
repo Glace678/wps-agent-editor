@@ -331,8 +331,11 @@ export function applyFortuneConditionalFormats(
         .filter((value: string | undefined): value is string => Boolean(value))
         .map((value: string) => ({ argb: `FF${value}` }))
       if (colors.length < 2) continue
+      const normalizedColors = colors.length > 3
+        ? [colors[0], colors[Math.floor((colors.length - 1) / 2)], colors[colors.length - 1]]
+        : colors
       const cfvo: ExcelJS.Cvfo[] = [{ type: 'min' }]
-      if (colors.length === 3) cfvo.push({ type: 'percentile', value: 50 })
+      if (normalizedColors.length === 3) cfvo.push({ type: 'percentile', value: 50 })
       cfvo.push({ type: 'max' })
       worksheet.addConditionalFormatting({
         ref,
@@ -340,7 +343,7 @@ export function applyFortuneConditionalFormats(
           type: 'colorScale',
           priority,
           cfvo,
-          color: colors,
+          color: normalizedColors,
         }],
       })
     } else {
@@ -387,10 +390,13 @@ export function applyFortuneConditionalFormats(
           style,
         }
       } else if (conditionName === 'formula') {
+        const rawFormula = String(entry.conditionValue?.[0] ?? '').trim()
+        const formula = rawFormula.startsWith('=') ? rawFormula.slice(1).trim() : rawFormula
+        if (!formula) continue
         rule = {
           type: 'expression',
           priority,
-          formulae: [String(entry.conditionValue?.[0] ?? '')],
+          formulae: [formula],
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
       } else {

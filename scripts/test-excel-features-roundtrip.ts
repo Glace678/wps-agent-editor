@@ -1803,6 +1803,143 @@ async function assertTop10AverageAndUniqueCfRoundtrip(): Promise<void> {
   assert.deepEqual(invalidRankRules[0].conditionValue, ['10'])
 }
 
+async function assertConditionalFormatFormulaAndColorScaleExport(): Promise<void> {
+  const sourceSheets: Sheet[] = [{
+    name: 'CfNormalization',
+    id: 'cf-normalization',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: [{ r: 0, c: 0, v: { v: 10, m: '10' } }],
+    luckysheet_conditionformat_save: [
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['=A1>5'],
+        cellrange: [{ row: [0, 4], column: [0, 0] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['  =  B1=C1  '],
+        cellrange: [{ row: [0, 4], column: [1, 1] }],
+        format: { textColor: '#006100', cellColor: '#C6EFCE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['A1>5'],
+        cellrange: [{ row: [0, 4], column: [2, 2] }],
+        format: { textColor: '#1F497D', cellColor: '#D9E1F2' },
+      },
+      // Blank / equals-only expression rules must be skipped instead of emitting empty <formula/>.
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: [''],
+        cellrange: [{ row: [0, 4], column: [3, 3] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['   '],
+        cellrange: [{ row: [0, 4], column: [3, 3] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['='],
+        cellrange: [{ row: [0, 4], column: [3, 3] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: [' = '],
+        cellrange: [{ row: [0, 4], column: [3, 3] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      // 2-color scale.
+      {
+        type: 'colorGradation',
+        cellrange: [{ row: [0, 4], column: [4, 4] }],
+        format: ['#F8696B', '#63BE7B'],
+      },
+      // 3-color scale.
+      {
+        type: 'colorGradation',
+        cellrange: [{ row: [0, 4], column: [5, 5] }],
+        format: ['#F8696B', '#FFEB84', '#63BE7B'],
+      },
+      // 4-color scale must clamp to 3 representative stops (first, middle, last).
+      {
+        type: 'colorGradation',
+        cellrange: [{ row: [0, 4], column: [6, 6] }],
+        format: ['#FF0000', '#00FF00', '#0000FF', '#FFFF00'],
+      },
+      // Invalid colors reducing valid stops below 2 must be skipped.
+      {
+        type: 'colorGradation',
+        cellrange: [{ row: [0, 4], column: [7, 7] }],
+        format: ['#FF0000', 'not-a-color', 'rgba(0,0,0,0)'],
+      },
+    ],
+  }]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sourceSheets)
+  const sheetXml = await (await JSZip.loadAsync(exportedBuf)).file('xl/worksheets/sheet1.xml')!.async('string')
+
+  const getCfBlock = (sqref: string): string => {
+    const match = new RegExp(`<conditionalFormatting sqref="${sqref}">([\\s\\S]*?)</conditionalFormatting>`).exec(sheetXml)
+    assert.ok(match, `expected conditionalFormatting block for ${sqref}`)
+    return match[1]
+  }
+
+  // Expression rules: leading '=' stripped, inner '=' preserved, blank/'=' rules omitted.
+  assert.ok(getCfBlock('A1:A5').includes('<formula>A1&gt;5</formula>'))
+  assert.ok(getCfBlock('B1:B5').includes('<formula>B1=C1</formula>'))
+  assert.ok(getCfBlock('C1:C5').includes('<formula>A1&gt;5</formula>'))
+  assert.ok(!sheetXml.includes('sqref="D1:D5"'), 'blank or "=" expression rules must not be emitted')
+  assert.ok(!sheetXml.includes('<formula>='), 'exported expression formula must not start with "="')
+  assert.ok(!sheetXml.includes('<formula/>'), 'exported expression formula must not be empty')
+
+  // Color scale rules: matching cfvo and color counts of 2 or 3.
+  const assertColorScaleXml = (sqref: string, expectedArgbs: string[]) => {
+    const block = getCfBlock(sqref)
+    const cfvos = [...block.matchAll(/<cfvo\b[^>]*\/>/g)]
+    const colors = [...block.matchAll(/<color\b[^>]*rgb="([0-9A-F]{8})"[^>]*\/>/g)].map((m) => m[1])
+    assert.equal(cfvos.length, expectedArgbs.length, `${sqref}: cfvo count mismatch`)
+    assert.equal(colors.length, expectedArgbs.length, `${sqref}: color count mismatch`)
+    assert.deepEqual(colors, expectedArgbs, `${sqref}: color stops mismatch`)
+  }
+  assertColorScaleXml('E1:E5', ['FFF8696B', 'FF63BE7B'])
+  assertColorScaleXml('F1:F5', ['FFF8696B', 'FFFFEB84', 'FF63BE7B'])
+  assertColorScaleXml('G1:G5', ['FFFF0000', 'FF00FF00', 'FFFFFF00'])
+  assert.ok(!sheetXml.includes('sqref="H1:H5"'), 'colorGradation with <2 valid colors must not be emitted')
+
+  // Round-trip re-import preserves normalized formulas and color scales.
+  const [reimported] = await xlsxBufferToSheets(exportedBuf)
+  const rules = (reimported.luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    format?: string[] | { textColor: string | null; cellColor: string | null }
+  }>
+  assert.equal(rules.length, 6)
+  const formulas = rules.filter((r) => r.conditionName === 'formula').map((r) => r.conditionValue?.[0])
+  assert.deepEqual(formulas, ['A1>5', 'B1=C1', 'A1>5'])
+  const scales = rules.filter((r) => r.type === 'colorGradation').map((r) => r.format)
+  assert.deepEqual(scales, [
+    ['rgb(248,105,107)', 'rgb(99,190,123)'],
+    ['rgb(248,105,107)', 'rgb(255,235,132)', 'rgb(99,190,123)'],
+    ['rgb(255,0,0)', 'rgb(0,255,0)', 'rgb(255,255,0)'],
+  ])
+}
+
 async function assertMergedCellEdgeBordersAndBorderNone(): Promise<void> {
   const sheets: Sheet[] = [{
     name: 'MergedBorders',
@@ -2673,6 +2810,7 @@ async function main() {
   await assertCommentVisibilityRoundtripAndDirtyTracking()
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertTop10AverageAndUniqueCfRoundtrip()
+  await assertConditionalFormatFormulaAndColorScaleExport()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
