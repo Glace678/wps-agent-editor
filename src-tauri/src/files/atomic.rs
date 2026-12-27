@@ -148,6 +148,18 @@ where
             ),
         ));
     }
+    #[cfg(windows)]
+    if fs::symlink_metadata(&destination)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+    {
+        return Err(app_error(
+            codes::ACCESS_DENIED,
+            format!(
+                "The destination file {} is read-only",
+                destination.display()
+            ),
+        ));
+    }
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -198,12 +210,14 @@ where
     };
     #[cfg(unix)]
     if let Some(preserved) = &preserved {
-        file.set_permissions(preserved.0.clone()).map_err(|error| {
-            app_error(
-                codes::IO_ERROR,
-                format!("Failed to preserve destination permissions: {error}"),
-            )
-        })?;
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(preserved.0.mode() & 0o777))
+            .map_err(|error| {
+                app_error(
+                    codes::IO_ERROR,
+                    format!("Failed to preserve destination permissions: {error}"),
+                )
+            })?;
     }
     file.sync_all().map_err(|error| {
         app_error(
@@ -235,7 +249,7 @@ where
             Err(error) => {
                 let Some(delay) = retry_delay(attempt, &error) else {
                     return Err(app_error(
-                        codes::IO_ERROR,
+                        replace_error_code(&error),
                         format!("Failed to replace {}: {error}", destination.display()),
                     ));
                 };
@@ -280,6 +294,14 @@ impl Drop for RemoveUncommittedFile {
                 );
             }
         }
+    }
+}
+
+fn replace_error_code(error: &std::io::Error) -> &'static str {
+    if error.kind() == ErrorKind::PermissionDenied {
+        codes::ACCESS_DENIED
+    } else {
+        codes::IO_ERROR
     }
 }
 
@@ -548,7 +570,7 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn assert_no_temp_files(dir: &std::path::Path) {
         let leaked: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -662,6 +684,75 @@ mod tests {
             b"via canonical parent"
         );
         assert_no_temp_files(&real_dir);
+    }
+
+    #[test]
+    fn maps_replace_permission_denied_to_access_denied() {
+        use super::replace_error_code;
+        use crate::error::codes;
+        use std::io::{Error, ErrorKind};
+
+        assert_eq!(
+            replace_error_code(&Error::new(ErrorKind::PermissionDenied, "access denied")),
+            codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            replace_error_code(&Error::other("generic io failure")),
+            codes::IO_ERROR
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strips_special_unix_mode_bits_while_preserving_basic_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("sticky.txt");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o1644)).unwrap();
+        let initial_mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(
+            initial_mode & 0o7000,
+            0o1000,
+            "fixture must have sticky bit set before replacement"
+        );
+
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o7000,
+            0,
+            "special mode bits (setuid/setgid/sticky) must not survive atomic replace"
+        );
+        assert_eq!(
+            mode & 0o777,
+            0o644,
+            "basic permission bits must be preserved"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_readonly_target_before_writing_temp_file_on_windows() {
+        use crate::error::codes;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("readonly.txt");
+        std::fs::write(&target, b"protected").unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+
+        let error = write_atomic(&target, b"overwritten").unwrap_err();
+        assert_eq!(error.code, codes::ACCESS_DENIED);
+        assert_eq!(std::fs::read(&target).unwrap(), b"protected");
+        assert_no_temp_files(temp.path());
+
+        let mut cleanup_perms = std::fs::metadata(&target).unwrap().permissions();
+        cleanup_perms.set_readonly(false);
+        std::fs::set_permissions(&target, cleanup_perms).unwrap();
     }
 
     #[cfg(windows)]
