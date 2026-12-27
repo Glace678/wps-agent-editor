@@ -132,12 +132,12 @@
     },
     "glob": {
       "minimatch": {
-        "brace-expansion": "1.1.18"
+        "brace-expansion": "1.1.21"
       }
     },
     "readdir-glob": {
       "minimatch": {
-        "brace-expansion": "2.1.4"
+        "brace-expansion": "2.1.7"
       }
     },
     "nanoid": "3.3.18",
