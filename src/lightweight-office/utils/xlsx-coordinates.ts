@@ -117,7 +117,7 @@ export function excelColumnWidthToPixels(width: number): number {
 }
 
 /** Column letters (`A`, `Z`, `AA`) → 0-based index. */
-function columnLettersToIndex(text: string): number {
+export function columnLettersToIndex(text: string): number {
   let index = 0
   for (const character of text.toUpperCase()) {
     const digit = character.charCodeAt(0) - 64

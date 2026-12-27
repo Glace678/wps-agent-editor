@@ -1,33 +1,12 @@
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { AgentEditCommand, DocumentOperationResult } from '@/types/document'
+import { columnLettersToIndex, indexToColumnLetters } from '../utils/xlsx-coordinates'
 
 const MAX_EXCEL_ROWS = 1_048_576
 const MAX_EXCEL_COLS = 16_384
 
-export function colIndexToLetter(col: number): string {
-  let n = col + 1
-  let out = ''
-  while (n > 0) {
-    const rem = (n - 1) % 26
-    out = String.fromCharCode(65 + rem) + out
-    n = Math.floor((n - 1) / 26)
-  }
-  return out
-}
-
-export function letterToColIndex(letters: string): number {
-  let col = 0
-  const upper = letters.toUpperCase()
-  for (let i = 0; i < upper.length; i++) {
-    const code = upper.charCodeAt(i)
-    if (code < 65 || code > 90) return -1
-    col = col * 26 + (code - 64)
-  }
-  return col - 1
-}
-
 export function formatA1Ref(row: number, col: number): string {
-  return `${colIndexToLetter(col)}${row + 1}`
+  return `${indexToColumnLetters(col)}${row + 1}`
 }
 
 export interface ParsedA1Ref {
@@ -53,7 +32,7 @@ export function parseA1Ref(raw: string): ParsedA1Ref | null {
   }
   const m = cellPart.match(/^\$?([A-Za-z]{1,3})\$?(\d+)$/)
   if (!m) return null
-  const col = letterToColIndex(m[1])
+  const col = columnLettersToIndex(m[1])
   const row = Number.parseInt(m[2], 10) - 1
   if (!Number.isInteger(row) || row < 0 || row >= MAX_EXCEL_ROWS) return null
   if (!Number.isInteger(col) || col < 0 || col >= MAX_EXCEL_COLS) return null
@@ -260,7 +239,7 @@ export function readExcelDocument(
   const visibleRows = sortedRows.slice(0, maxRows)
 
   if (sortedCols.length > 0 && visibleRows.length > 0) {
-    const colLetters = sortedCols.map((c) => colIndexToLetter(c))
+    const colLetters = sortedCols.map((c) => indexToColumnLetters(c))
     lines.push(`| Row | ${colLetters.join(' | ')} |`)
     lines.push(`| --- | ${colLetters.map(() => '---').join(' | ')} |`)
     for (const r of visibleRows) {
