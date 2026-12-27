@@ -30,6 +30,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-turn-settlement.ts',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',
+  'test-bottom-panel-output-and-height.ts',
   'test-code-editor-zoom-and-animations.ts',
   'test-code-file-tab-visuals.ts',
   'test-collaboration-events-cap.ts',
