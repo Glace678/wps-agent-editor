@@ -73,7 +73,7 @@ export function AgentConfigDialog({
           const selected = configuredProviders.find((provider) => provider.id === current.providerId)
           return {
             ...current,
-            model: current.model || selected?.defaultModel || selected?.models[0]?.id || 'default',
+            model: current.model || selected?.defaultModel || selected?.models[0]?.id || '',
           }
         }
         const fallback = configuredProviders[0]
@@ -81,7 +81,7 @@ export function AgentConfigDialog({
           return {
             ...current,
             providerId: fallback.id,
-            model: fallback.defaultModel || fallback.models[0]?.id || 'default',
+            model: fallback.defaultModel || fallback.models[0]?.id || '',
           }
         }
         return current
@@ -113,21 +113,21 @@ export function AgentConfigDialog({
         : current)
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [form?.providerId, form?.model, providers])
+  }, [form?.providerId, providers])
 
   if (!agent || !form) return null
 
   const hasConfiguredProvider = providers.some((provider) => provider.id === form.providerId)
   const selectedProvider = providers.find((provider) => provider.id === form.providerId)
   const modelOptions = selectedProvider?.models ?? []
-  const hasModelOptions = modelOptions.length > 0 || Boolean(form.model)
+  const hasModelOptions = modelOptions.length > 0
 
   const handleProviderChange = (providerId: string) => {
     const provider = providers.find((item) => item.id === providerId)
     setForm({
       ...form,
       providerId,
-      model: provider?.defaultModel || provider?.models[0]?.id || 'default',
+      model: provider?.defaultModel || provider?.models[0]?.id || '',
     })
   }
 
