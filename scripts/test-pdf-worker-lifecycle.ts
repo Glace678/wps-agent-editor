@@ -1116,8 +1116,8 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
 }
 
 async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
-  // 1. Source guard: PdfViewer.tsx queueMutation must wire documentBridge.markUserEdit()
-  //    guarded by !documentBridge.isAgentMutating().
+  // 1. Source guard: PdfViewer.tsx queueMutation must report user edits via
+  //    deferredUserEditTrackerRef (recording immediately or deferring until agent mutation settles).
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const pdfViewerSource = fs.readFileSync(
     path.join(repoRoot, 'src/lightweight-office/editors/PdfViewer.tsx'),
@@ -1128,8 +1128,13 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   assert.ok(queueMutationMatch, 'expected queueMutation callback in PdfViewer.tsx')
   assert.match(
     queueMutationMatch[0],
-    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
-    'queueMutation must call documentBridge.markUserEdit() when not agent-mutating',
+    /deferredUserEditTrackerRef\.current\?\.recordUserEdit\(\)/,
+    'queueMutation must record user edits via deferredUserEditTrackerRef',
+  )
+  assert.match(
+    queueMutationMatch[0],
+    /deferredUserEditTrackerRef\.current\?\.flush\(\)/,
+    'queueMutation must flush deferred user edits after operation resolves',
   )
 
   const makeParagraph = (text: string, y = 0.1): PdfTextParagraph => ({

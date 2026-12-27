@@ -275,6 +275,81 @@ function applyLiveDomStyleUpdate(
   })
 }
 
+export interface DeferredPdfUserEditBridge {
+  isAgentMutating: () => boolean
+  markUserEdit: () => void
+  subscribeDocumentEvents: (listener: (event: { type: string }) => void) => () => void
+  subscribeIdentityReset: (listener: () => void) => () => void
+}
+
+export interface DeferredPdfUserEditTracker {
+  recordUserEdit: () => void
+  flush: () => void
+  scheduleFlush: () => void
+  reset: () => void
+  hasPendingUserEdit: () => boolean
+  attach: () => () => void
+}
+
+export function createDeferredPdfUserEditTracker(
+  bridge: DeferredPdfUserEditBridge = documentBridge,
+): DeferredPdfUserEditTracker {
+  let pending = false
+  let flushScheduled = false
+
+  const flush = (): void => {
+    if (!pending || bridge.isAgentMutating()) return
+    pending = false
+    bridge.markUserEdit()
+  }
+
+  const scheduleFlush = (): void => {
+    if (!pending || flushScheduled) return
+    flushScheduled = true
+    queueMicrotask(() => {
+      flushScheduled = false
+      flush()
+    })
+  }
+
+  const reset = (): void => {
+    pending = false
+  }
+
+  const recordUserEdit = (): void => {
+    if (!bridge.isAgentMutating()) {
+      pending = false
+      bridge.markUserEdit()
+      return
+    }
+    pending = true
+  }
+
+  const attach = (): (() => void) => {
+    const unsubscribeEvents = bridge.subscribeDocumentEvents((event) => {
+      if (event.type === 'operation-applied' || event.type === 'operation-rejected') {
+        scheduleFlush()
+      }
+    })
+    const unsubscribeIdentity = bridge.subscribeIdentityReset(() => {
+      reset()
+    })
+    return () => {
+      unsubscribeEvents()
+      unsubscribeIdentity()
+    }
+  }
+
+  return {
+    recordUserEdit,
+    flush,
+    scheduleFlush,
+    reset,
+    hasPendingUserEdit: () => pending,
+    attach,
+  }
+}
+
 export function PdfViewer({
   filePath,
   onReady,
@@ -362,6 +437,10 @@ export function PdfViewer({
   const pageBandsRef = useRef<Array<{ top: number; height: number }>>([])
   const printControllerRef = useRef<PdfPrintController | null>(null)
   const clientRef = useRef<MuPdfWorkerClient | null>(null)
+  const deferredUserEditTrackerRef = useRef<DeferredPdfUserEditTracker | null>(null)
+  if (deferredUserEditTrackerRef.current === null) {
+    deferredUserEditTrackerRef.current = createDeferredPdfUserEditTracker()
+  }
 
   const renderEpochRef = useRef(0)
   // F8: live render targets (stale closure avoided), in-flight requests
@@ -842,6 +921,7 @@ export function PdfViewer({
       })
     },
     reset(nextFilePath) {
+      deferredUserEditTrackerRef.current?.reset()
       dragDetachRef.current?.()
       dragDetachRef.current = null
       pendingTextEditRef.current.clear()
@@ -919,6 +999,7 @@ export function PdfViewer({
       setFindHasSelectableText(true)
     },
     release() {
+      deferredUserEditTrackerRef.current?.reset()
       clearRenderedPages()
       clearPreviewUrls()
     },
@@ -1191,15 +1272,14 @@ export function PdfViewer({
     if (clientRef.current !== client) return
     queuedEditsRef.current++
     editEpochRef.current++
-    if (!documentBridge.isAgentMutating()) {
-      documentBridge.markUserEdit()
-    }
+    deferredUserEditTrackerRef.current?.recordUserEdit()
     const run = async () => {
       if (clientRef.current !== client) return
       try {
         const result = await operation()
         if (clientRef.current === client) {
           applyMutationResult(result)
+          deferredUserEditTrackerRef.current?.flush()
           afterCommit?.(result)
           if (synchronizeSelection && selectedAnnotIdRef.current) {
             const selected = result.annotations.find(
@@ -1416,9 +1496,7 @@ export function PdfViewer({
           const nextList = annotationsRef.current.map((item) => item.id === annotation.id ? updatedRecord : item)
           annotationsRef.current = nextList
           setAnnotations(nextList)
-          if (!documentBridge.isAgentMutating()) {
-            documentBridge.markUserEdit()
-          }
+          deferredUserEditTrackerRef.current?.recordUserEdit()
         }
         return true
       }
@@ -1610,9 +1688,7 @@ export function PdfViewer({
     const next = [...annotationsRef.current, annotation]
     annotationsRef.current = next
     setAnnotations(next)
-    if (!documentBridge.isAgentMutating()) {
-      documentBridge.markUserEdit()
-    }
+    deferredUserEditTrackerRef.current?.recordUserEdit()
     setSelectedAnnotationId(annotation.id)
     syncTextEditState(annotation)
     pendingTextEditRef.current.add(annotation.id)
@@ -1752,9 +1828,7 @@ export function PdfViewer({
       annotationsRef.current = updated
       setAnnotations(updated)
       syncTextEditState(next)
-      if (!documentBridge.isAgentMutating()) {
-        documentBridge.markUserEdit()
-      }
+      deferredUserEditTrackerRef.current?.recordUserEdit()
       return
     }
     if (!client) return
@@ -2449,6 +2523,17 @@ export function PdfViewer({
     return unsubscribe
   }, [goToPage])
 
+  useEffect(() => {
+    const tracker = deferredUserEditTrackerRef.current
+    if (!tracker) return
+    tracker.reset()
+    const detach = tracker.attach()
+    return () => {
+      detach()
+      tracker.reset()
+    }
+  }, [filePath, reloadToken])
+
   // 用户在图片选择对话框点取消时，重置工具栏图片按钮选中态
   useEffect(() => {
     const input = fileInputRef.current
@@ -2859,9 +2944,7 @@ export function PdfViewer({
                                       : undefined}
                                     onInput={(id) => {
                                       freshTextAnnotationsRef.current.delete(id)
-                                      if (!documentBridge.isAgentMutating()) {
-                                        documentBridge.markUserEdit()
-                                      }
+                                      deferredUserEditTrackerRef.current?.recordUserEdit()
                                     }}
                                     onSave={saveInlineText} onFinish={finishTextAnnotationEdit}
                                   />

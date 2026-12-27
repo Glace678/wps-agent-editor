@@ -2194,27 +2194,27 @@ async function verifyPdfBridgeReplaceParityAndDraftSafety(): Promise<void> {
   assert.ok(startBodyMatch, 'expected startBodyParagraphEdit in PdfViewer.tsx')
   assert.match(
     startBodyMatch[0],
-    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
-    'startBodyParagraphEdit must call documentBridge.markUserEdit() when not agent-mutating',
+    /deferredUserEditTrackerRef\.current\?\.recordUserEdit\(\)/,
+    'startBodyParagraphEdit must report user edits via deferredUserEditTrackerRef',
   )
   const updateSelectedMatch = pdfViewerSource.match(/const updateSelectedText = useCallback\([\s\S]*?if\s*\(!client\)\s*return/)
   assert.ok(updateSelectedMatch, 'expected updateSelectedText body-draft branch in PdfViewer.tsx')
   assert.match(
     updateSelectedMatch[0],
-    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
-    'updateSelectedText body-draft branch must call documentBridge.markUserEdit()',
+    /deferredUserEditTrackerRef\.current\?\.recordUserEdit\(\)/,
+    'updateSelectedText body-draft branch must report user edits via deferredUserEditTrackerRef',
   )
   const finishEditMatch = pdfViewerSource.match(/if\s*\(!cancel && movingToToolbar\)\s*\{[\s\S]*?return true\s*\}/)
   assert.ok(finishEditMatch, 'expected finishTextAnnotationEdit toolbar-blur branch in PdfViewer.tsx')
   assert.match(
     finishEditMatch[0],
-    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
-    'finishTextAnnotationEdit toolbar-blur branch must call documentBridge.markUserEdit()',
+    /deferredUserEditTrackerRef\.current\?\.recordUserEdit\(\)/,
+    'finishTextAnnotationEdit toolbar-blur branch must report user edits via deferredUserEditTrackerRef',
   )
   assert.match(
     pdfViewerSource,
-    /onInput=\{\(id\)\s*=>\s*\{[\s\S]*?documentBridge\.markUserEdit\(\)[\s\S]*?\}\}/,
-    'PdfAnnotationText onInput must call documentBridge.markUserEdit()',
+    /onInput=\{\(id\)\s*=>\s*\{[\s\S]*?deferredUserEditTrackerRef\.current\?\.recordUserEdit\(\)[\s\S]*?\}\}/,
+    'PdfAnnotationText onInput must report user edits via deferredUserEditTrackerRef',
   )
   assert.match(
     pdfViewerSource,
