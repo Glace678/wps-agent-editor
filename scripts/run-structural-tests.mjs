@@ -44,6 +44,7 @@ export const STRUCTURAL_TESTS = [
   'test-editor-preload-scheduling.mjs',
   'test-editor-save-conflict.mjs',
   'test-editor-state-regressions.mjs',
+  'test-editor-store-equality.ts',
   'test-editor-zoom-standardization.ts',
   'test-engine-cache.mjs',
   'test-excel-array-match.mjs',
