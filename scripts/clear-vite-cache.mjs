@@ -26,6 +26,11 @@ function computeEnginePatchStamp(root) {
   }
   const trackedPaths = [
     path.join(root, 'vite.config.ts'),
+    path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', 'index.esm.js'),
+    path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'error.js'),
+    path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'parser.js'),
+    path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'grammar-parser', 'grammar-parser.js'),
+    path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'helper', 'cell.js'),
     path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', 'index.esm.js'),
     path.join(root, 'node_modules', '@aiden0z', 'pptx-renderer', 'dist', 'aiden0z-pptx-renderer.es.js'),
   ]

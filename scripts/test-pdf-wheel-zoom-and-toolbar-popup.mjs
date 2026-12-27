@@ -309,7 +309,7 @@ async function runTest(name, fn) {
   }
 }
 
-await runTest('usePdfViewShortcuts: 40-tick Ctrl+wheel burst coalesces to 1 commit per frame with synchronous preventDefault/stopPropagation', async () => {
+await runTest('usePdfViewShortcuts: 40-tick Ctrl+wheel burst coalesces trailing ticks to 1 commit per frame with synchronous preventDefault/stopPropagation', async () => {
   await withWheelHarness(async (h) => {
     assert.equal(h.wheelListenerOptions.length, 1, 'wheel listener should be registered once')
     assert.deepEqual(h.wheelListenerOptions[0], { passive: false }, 'wheel listener must preserve passive: false')
@@ -332,17 +332,17 @@ await runTest('usePdfViewShortcuts: 40-tick Ctrl+wheel burst coalesces to 1 comm
     })
 
     assert.equal(parentSawWheel, false, 'Ctrl+wheel must synchronously call stopPropagation()')
-    assert.equal(h.getZoomInCount(), 0, 'zoomInPdf must wait for animation frame flush')
-    assert.equal(h.raf.scheduledCount, 1, '40 wheel ticks in one frame must schedule only 1 rAF')
+    assert.equal(h.getZoomInCount(), 1, 'leading-edge tick fires immediately while trailing ticks wait for rAF')
+    assert.equal(h.raf.scheduledCount, 1, '39 trailing wheel ticks in one frame must schedule only 1 rAF')
 
     await act(async () => {
       h.raf.flushOnce()
     })
 
-    assert.equal(h.getZoomInCount(), 1, '40-tick burst in one frame must coalesce to 1 zoomInPdf commit')
+    assert.equal(h.getZoomInCount(), 2, '40-tick burst in one frame must coalesce to 1 leading + 1 trailing commit')
     assert.equal(h.getZoomOutCount(), 0, 'negative deltaY burst must not call zoomOutPdf')
 
-    // 4 frames x 10 ticks = 40 ticks -> 4 commits (matching benchmark contract)
+    // 4 frames x 10 ticks = 40 ticks -> 1 leading (direction switch) + 4 coalesced frame commits
     h.resetCounts()
     for (let frame = 0; frame < 4; frame++) {
       await act(async () => {
@@ -361,11 +361,11 @@ await runTest('usePdfViewShortcuts: 40-tick Ctrl+wheel burst coalesces to 1 comm
     }
 
     assert.equal(h.raf.scheduledCount, 4, '4 frames of ticks should schedule 4 rAFs')
-    assert.equal(h.getZoomOutCount(), 4, '40-tick burst across 4 frames must coalesce to 4 zoomOutPdf commits')
+    assert.equal(h.getZoomOutCount(), 5, '40-tick burst across 4 frames must coalesce to 1 leading + 4 frame commits')
   })
 })
 
-await runTest('usePdfViewShortcuts: ignores unmodified/zero-delta wheel events and opposing ticks summing to zero', async () => {
+await runTest('usePdfViewShortcuts: ignores unmodified/zero-delta wheel events and sub-threshold opposing ticks', async () => {
   await withWheelHarness(async (h) => {
     const plainWheel = new h.dom.window.WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true })
     const zeroWheel = new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: 0, bubbles: true, cancelable: true })
@@ -377,16 +377,16 @@ await runTest('usePdfViewShortcuts: ignores unmodified/zero-delta wheel events a
     assert.equal(zeroWheel.defaultPrevented, false, 'deltaY === 0 wheel must not be prevented')
     assert.equal(h.raf.scheduledCount, 0, 'ignored wheel events must not schedule rAF')
 
-    // Opposing ticks cancelling out to 0 within a single frame
+    // Opposing sub-threshold trackpad ticks (< STANDARD_WHEEL_DELTA=40) reset rather than accumulate into a spurious zoom step
     await act(async () => {
-      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true }))
-      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: 100, bubbles: true, cancelable: true }))
+      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: -20, bubbles: true, cancelable: true }))
+      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: 20, bubbles: true, cancelable: true }))
     })
     await act(async () => {
       h.raf.flushOnce()
     })
-    assert.equal(h.getZoomInCount(), 0, 'zero-sum ticks must not zoom in')
-    assert.equal(h.getZoomOutCount(), 0, 'zero-sum ticks must not zoom out')
+    assert.equal(h.getZoomInCount(), 0, 'sub-threshold opposing ticks must not zoom in')
+    assert.equal(h.getZoomOutCount(), 0, 'sub-threshold opposing ticks must not zoom out')
   })
 })
 
@@ -404,9 +404,12 @@ await runTest('usePdfViewShortcuts: effect cleanup cancels pending wheel rAF and
 
     h.resetCounts()
     await act(async () => {
+      // First tick fires leading edge; second tick within cooldown schedules 1 pending rAF
+      h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: -120, bubbles: true, cancelable: true }))
       h.rootEl.dispatchEvent(new h.dom.window.WheelEvent('wheel', { ctrlKey: true, deltaY: -120, bubbles: true, cancelable: true }))
     })
-    assert.equal(h.raf.pendingCount, 1, 'wheel tick should schedule 1 pending rAF')
+    assert.equal(h.getZoomInCount(), 1, 'leading-edge tick fires synchronously')
+    assert.equal(h.raf.pendingCount, 1, 'trailing wheel tick should schedule 1 pending rAF')
 
     await h.unmount()
     assert.equal(h.raf.pendingCount, 0, 'unmount must cancel pending wheel rAF')
@@ -415,7 +418,7 @@ await runTest('usePdfViewShortcuts: effect cleanup cancels pending wheel rAF and
     await act(async () => {
       h.raf.flush()
     })
-    assert.equal(h.getZoomInCount(), 0, 'cancelled wheel rAF must not invoke zoomInPdf after unmount')
+    assert.equal(h.getZoomInCount(), 1, 'cancelled wheel rAF must not invoke zoomInPdf after unmount')
   })
 })
 

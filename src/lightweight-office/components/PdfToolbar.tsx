@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -12,14 +13,19 @@ import {
   ChevronDown,
   ChevronUp,
   Columns2,
+  Download,
   Fullscreen,
   ImageIcon,
   Italic,
   MoveHorizontal,
+  PanelLeft,
   Pencil,
   RectangleVertical,
+  RefreshCw,
   RotateCcw,
   RotateCw,
+  SaveAll,
+  Search,
   Trash2,
   Type,
   Underline,
@@ -29,6 +35,11 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import {
+  computePopoverPosition,
+  isTriggerVisibleInViewport,
+  type PopoverPosition,
+} from '@/hooks/use-popover'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { SystemFontFace } from '../utils/system-fonts'
@@ -58,6 +69,9 @@ interface PdfToolbarProps {
   canUndoEdit: boolean
   canRedoEdit: boolean
   canDeleteSelection?: boolean
+  canReplaceImage?: boolean
+  organizerOpen?: boolean
+  canExport?: boolean
   onPrevPage: () => void
   onNextPage: () => void
   onGoToPage: (page: number) => void
@@ -70,6 +84,7 @@ interface PdfToolbarProps {
   onRotateRight: () => void
   onLayoutSingle: () => void
   onLayoutTwo: () => void
+  onToggleOrganizer?: () => void
   onToggleEditMode: () => void
   onSetTool: (tool: PdfEditTool) => void
   onSetFontFamily: (family: string) => void
@@ -79,9 +94,15 @@ interface PdfToolbarProps {
   onToggleUnderline: () => void
   onSetFontColor: (color: string) => void
   onInsertImage: () => void
+  onReplaceImage?: () => void
   onDeleteSelection?: () => void
   onUndoEdit: () => void
   onRedoEdit: () => void
+  findOpen?: boolean
+  onToggleFind?: () => void
+  onSaveAs?: () => void
+  onExportPdf?: () => void
+  onExportPng?: () => void
   /** 注册「聚焦页码输入框」回调（Ctrl+G） */
   onRegisterFocusPageInput?: (focus: (() => void) | null) => void
 }
@@ -174,20 +195,20 @@ const PDF_COLORS = [
   '#002060', '#7030a0',
 ]
 
-interface PopupPosition {
-  left: number
-  top: number
-  width: number
-}
-
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 8
 
 export function useFixedToolbarPopup(width: number) {
   const [open, setOpen] = useState(false)
-  const [position, setPosition] = useState<PopupPosition | null>(null)
+  const [position, setPosition] = useState<PopoverPosition | null>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const popupRef = useRef<HTMLDivElement>(null)
+
+  const close = useCallback((restoreFocus = false) => {
+    setOpen(false)
+    setPosition(null)
+    if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus())
+  }, [])
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current
@@ -195,27 +216,31 @@ export function useFixedToolbarPopup(width: number) {
     if (!trigger || !popup) return
 
     const triggerRect = trigger.getBoundingClientRect()
-    const popupHeight = popup.getBoundingClientRect().height
-    const resolvedWidth = Math.min(width, Math.max(0, window.innerWidth - VIEWPORT_PADDING * 2))
-    const maxLeft = Math.max(VIEWPORT_PADDING, window.innerWidth - resolvedWidth - VIEWPORT_PADDING)
-    const left = Math.min(Math.max(VIEWPORT_PADDING, triggerRect.left), maxLeft)
-    const below = triggerRect.bottom + POPUP_GAP
-    const above = triggerRect.top - POPUP_GAP - popupHeight
-    const top = below + popupHeight <= window.innerHeight - VIEWPORT_PADDING
-      ? below
-      : Math.max(VIEWPORT_PADDING, above)
+    if (!isTriggerVisibleInViewport(triggerRect, window.innerWidth, window.innerHeight)) {
+      close()
+      return
+    }
+    const popupHeight = Math.max(popup.getBoundingClientRect().height, popup.scrollHeight)
+    const next = computePopoverPosition({
+      triggerRect,
+      popoverHeight: popupHeight,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      minWidth: width,
+      matchTriggerWidth: false,
+      gap: POPUP_GAP,
+      padding: VIEWPORT_PADDING,
+    })
     setPosition((prev) => (
-      prev && prev.left === left && prev.top === top && prev.width === resolvedWidth
+      prev
+      && prev.left === next.left
+      && prev.top === next.top
+      && prev.width === next.width
+      && prev.maxHeight === next.maxHeight
         ? prev
-        : { left, top, width: resolvedWidth }
+        : next
     ))
-  }, [width])
-
-  const close = useCallback((restoreFocus = false) => {
-    setOpen(false)
-    setPosition(null)
-    if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus())
-  }, [])
+  }, [close, width])
 
   const toggle = useCallback(() => {
     setPosition(null)
@@ -225,7 +250,20 @@ export function useFixedToolbarPopup(width: number) {
   useLayoutEffect(() => {
     if (!open) return
     updatePosition()
-    const frame = requestAnimationFrame(updatePosition)
+    const focusOption = () => {
+      const popup = popupRef.current
+      if (!popup) return
+      const selected = popup.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')
+        ?? popup.querySelector<HTMLElement>('[role="option"]')
+      selected?.focus()
+    }
+    focusOption()
+    const frame = requestAnimationFrame(() => {
+      updatePosition()
+      if (popupRef.current && !popupRef.current.contains(document.activeElement)) {
+        focusOption()
+      }
+    })
     return () => cancelAnimationFrame(frame)
   }, [open, updatePosition])
 
@@ -253,12 +291,16 @@ export function useFixedToolbarPopup(width: number) {
         updatePosition()
       })
     }
+    const handleScroll = (event: Event) => {
+      if (event.target instanceof Node && popupRef.current?.contains(event.target)) return
+      scheduleUpdatePosition()
+    }
 
     document.addEventListener('pointerdown', handlePointerDown, true)
     document.addEventListener('focusin', handleFocusIn, true)
     document.addEventListener('keydown', handleKeyDown, true)
     window.addEventListener('resize', scheduleUpdatePosition, { passive: true })
-    window.addEventListener('scroll', scheduleUpdatePosition, { capture: true, passive: true })
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true })
     return () => {
       if (repositionFrame !== null) {
         cancelAnimationFrame(repositionFrame)
@@ -268,7 +310,7 @@ export function useFixedToolbarPopup(width: number) {
       document.removeEventListener('focusin', handleFocusIn, true)
       document.removeEventListener('keydown', handleKeyDown, true)
       window.removeEventListener('resize', scheduleUpdatePosition)
-      window.removeEventListener('scroll', scheduleUpdatePosition, true)
+      window.removeEventListener('scroll', handleScroll, true)
     }
   }, [close, open, updatePosition])
 
@@ -294,6 +336,9 @@ export function PdfToolbar({
   canUndoEdit,
   canRedoEdit,
   canDeleteSelection,
+  canReplaceImage,
+  organizerOpen,
+  canExport = true,
   onPrevPage,
   onNextPage,
   onGoToPage,
@@ -306,6 +351,7 @@ export function PdfToolbar({
   onRotateRight,
   onLayoutSingle,
   onLayoutTwo,
+  onToggleOrganizer,
   onToggleEditMode,
   onSetTool,
   onSetFontFamily,
@@ -315,9 +361,15 @@ export function PdfToolbar({
   onToggleUnderline,
   onSetFontColor,
   onInsertImage,
+  onReplaceImage,
   onDeleteSelection,
   onUndoEdit,
   onRedoEdit,
+  findOpen,
+  onToggleFind,
+  onSaveAs,
+  onExportPdf,
+  onExportPng,
   onRegisterFocusPageInput,
 }: PdfToolbarProps) {
   const { t } = useTranslation()
@@ -347,6 +399,45 @@ export function PdfToolbar({
     toggle: toggleColorDropdown,
     triggerRef: colorTriggerRef,
   } = useFixedToolbarPopup(236)
+  const {
+    close: closeExportDropdown,
+    open: exportDropdownOpen,
+    popupRef: exportListRef,
+    position: exportPopupPosition,
+    toggle: toggleExportDropdown,
+    triggerRef: exportTriggerRef,
+  } = useFixedToolbarPopup(168)
+
+  const handleListboxKeyDown = useCallback((
+    container: HTMLElement | null,
+    event: ReactKeyboardEvent<HTMLElement>,
+    columns = 1,
+  ) => {
+    if (!container) return
+    const options = [...container.querySelectorAll<HTMLElement>('[role="option"]')]
+    if (options.length === 0) return
+    const currentIndex = options.indexOf(document.activeElement as HTMLElement)
+    const active = currentIndex >= 0 ? currentIndex : 0
+    let nextIndex: number | null = null
+    if (columns > 1) {
+      if (event.key === 'ArrowRight') nextIndex = (active + 1) % options.length
+      else if (event.key === 'ArrowLeft') nextIndex = (active - 1 + options.length) % options.length
+      else if (event.key === 'ArrowDown') nextIndex = Math.min(options.length - 1, active + columns)
+      else if (event.key === 'ArrowUp') nextIndex = Math.max(0, active - columns)
+      else if (event.key === 'Home') nextIndex = 0
+      else if (event.key === 'End') nextIndex = options.length - 1
+    } else {
+      if (event.key === 'ArrowDown') nextIndex = (active + 1) % options.length
+      else if (event.key === 'ArrowUp') nextIndex = (active - 1 + options.length) % options.length
+      else if (event.key === 'Home') nextIndex = 0
+      else if (event.key === 'End') nextIndex = options.length - 1
+    }
+    if (nextIndex === null) return
+    event.preventDefault()
+    const target = options[nextIndex]
+    target?.focus()
+    target?.scrollIntoView({ block: 'nearest' })
+  }, [])
 
   // 输入框未聚焦时跟随当前页
   useEffect(() => {
@@ -372,6 +463,11 @@ export function PdfToolbar({
     closeFontSizeDropdown()
     closeColorDropdown()
   }, [editMode, closeFontDropdown, closeFontSizeDropdown, closeColorDropdown])
+
+  useEffect(() => {
+    if (canExport && totalPages > 0) return
+    closeExportDropdown()
+  }, [canExport, closeExportDropdown, totalPages])
 
   const commitPageInput = () => {
     const n = Number.parseInt(pageInput, 10)
@@ -406,10 +502,25 @@ export function PdfToolbar({
         role="toolbar"
         aria-label={t('pdfViewer.toolbarLabel')}
         data-testid="pdf-toolbar"
+        data-pdf-print-hide="true"
       >
         <div className="h-full overflow-x-auto overflow-y-hidden px-2">
           {/* 按钮轨道单独滚动；弹层通过 Portal 脱离此裁剪区域。 */}
           <div className="mx-auto flex h-full w-max items-center gap-0.5">
+          {/* 页面缩略图管理侧边栏 */}
+          {onToggleOrganizer && (
+            <ToolButton
+              name={t('pdfViewer.toolbarOrganizer')}
+              description={t('pdfViewer.toolbarOrganizerDesc')}
+              pressed={organizerOpen}
+              disabled={totalPages <= 0}
+              testId="pdf-toggle-organizer"
+              onClick={onToggleOrganizer}
+            >
+              <PanelLeft className={ICON} />
+            </ToolButton>
+          )}
+
           {/* 编辑模式开关 */}
           <ToolButton
             name={editMode ? t('pdfViewer.toolbarExitEdit') : t('pdfViewer.toolbarEditMode')}
@@ -422,11 +533,11 @@ export function PdfToolbar({
             <Pencil className={ICON} />
           </ToolButton>
 
-          {editMode && (
+          {(editMode || canUndoEdit || canRedoEdit) && (
             <>
               <Divider />
 
-              {/* 撤销/重做（编辑模式） */}
+              {/* 撤销/重做 */}
               <ToolButton
                 name={t('pdfViewer.toolbarUndo')}
                 shortcut="Ctrl+Z"
@@ -447,7 +558,11 @@ export function PdfToolbar({
               >
                 <Redo2 className={ICON} />
               </ToolButton>
+            </>
+          )}
 
+          {editMode && (
+            <>
               <Divider />
 
               {/* 工具：文本 */}
@@ -494,6 +609,12 @@ export function PdfToolbar({
                     data-testid="pdf-font-family"
                     aria-expanded={fontDropdownOpen}
                     onClick={toggleFontDropdown}
+                    onKeyDown={(event) => {
+                      if (!fontDropdownOpen && event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        toggleFontDropdown()
+                      }
+                    }}
                     style={{ fontFamily, maxWidth: 140 }}
                   >
                     <span className="truncate">{fontFamily}</span>
@@ -508,10 +629,13 @@ export function PdfToolbar({
                       left: fontPopupPosition?.left ?? -9999,
                       top: fontPopupPosition?.top ?? -9999,
                       width: fontPopupPosition?.width ?? 192,
+                      maxHeight: fontPopupPosition?.maxHeight,
                       visibility: fontPopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
+                    aria-label={t('pdfViewer.toolbarFontFamily')}
                     data-testid="pdf-font-family-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(fontListRef.current, event)}
                   >
                     {fontFamilies.map((family) => (
                       <button
@@ -520,14 +644,14 @@ export function PdfToolbar({
                         role="option"
                         aria-selected={fontFamily === family}
                         className={cn(
-                          'block w-full truncate rounded px-2 py-1 text-left text-[12px]',
+                          'block w-full truncate rounded px-2 py-1 text-left text-[12px] outline-none focus-visible:ring-1 focus-visible:ring-ring',
                           'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
                           fontFamily === family && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
                         )}
                         style={{ fontFamily: family }}
                         onClick={() => {
                           onSetFontFamily(family)
-                          closeFontDropdown()
+                          closeFontDropdown(true)
                         }}
                       >
                         {family}
@@ -551,6 +675,12 @@ export function PdfToolbar({
                     data-testid="pdf-font-size"
                     aria-expanded={fontSizeDropdownOpen}
                     onClick={toggleFontSizeDropdown}
+                    onKeyDown={(event) => {
+                      if (!fontSizeDropdownOpen && event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        toggleFontSizeDropdown()
+                      }
+                    }}
                   >
                     <span className="min-w-0 truncate tabular-nums">{formatPdfFontSizeLabel(fontSize)}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
@@ -564,10 +694,13 @@ export function PdfToolbar({
                       left: fontSizePopupPosition?.left ?? -9999,
                       top: fontSizePopupPosition?.top ?? -9999,
                       width: fontSizePopupPosition?.width ?? 56,
+                      maxHeight: fontSizePopupPosition?.maxHeight,
                       visibility: fontSizePopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
+                    aria-label={t('pdfViewer.toolbarFontSize')}
                     data-testid="pdf-font-size-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
                   >
                     {fontSizeOptions.map((size) => (
                       <button
@@ -576,13 +709,13 @@ export function PdfToolbar({
                         role="option"
                         aria-selected={Math.abs(fontSize - size) < 0.1}
                         className={cn(
-                          'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums',
+                          'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums outline-none focus-visible:ring-1 focus-visible:ring-ring',
                           'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
                           Math.abs(fontSize - size) < 0.1 && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
                         )}
                         onClick={() => {
                           onSetFontSize(size)
-                          closeFontSizeDropdown()
+                          closeFontSizeDropdown(true)
                         }}
                       >
                         {size}
@@ -640,8 +773,15 @@ export function PdfToolbar({
                     type="button"
                     className="relative flex h-7 w-7 items-center justify-center rounded-[4px] hover:bg-black/[0.07] dark:hover:bg-white/[0.08]"
                     data-testid="pdf-font-color"
+                    aria-label={t('pdfViewer.toolbarFontColor')}
                     aria-expanded={colorDropdownOpen}
                     onClick={toggleColorDropdown}
+                    onKeyDown={(event) => {
+                      if (!colorDropdownOpen && event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        toggleColorDropdown()
+                      }
+                    }}
                   >
                     <svg viewBox="0 0 24 24" className={ICON} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                       <path d="M4 20h16" />
@@ -657,15 +797,18 @@ export function PdfToolbar({
                 {colorDropdownOpen && createPortal(
                   <div
                     ref={colorListRef}
-                    className="fixed z-[10000] grid grid-cols-9 gap-1 rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
+                    className="fixed z-[10000] grid grid-cols-9 gap-1 overflow-y-auto rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
                     style={{
                       left: colorPopupPosition?.left ?? -9999,
                       top: colorPopupPosition?.top ?? -9999,
                       width: colorPopupPosition?.width ?? 236,
+                      maxHeight: colorPopupPosition?.maxHeight,
                       visibility: colorPopupPosition ? 'visible' : 'hidden',
                     }}
                     role="listbox"
+                    aria-label={t('pdfViewer.toolbarFontColor')}
                     data-testid="pdf-font-color-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(colorListRef.current, event, 9)}
                   >
                     {PDF_COLORS.map((color) => (
                       <button
@@ -675,13 +818,13 @@ export function PdfToolbar({
                         aria-selected={fontColor === color}
                         aria-label={color}
                         className={cn(
-                          'h-5 w-5 rounded border border-black/10 transition-transform hover:scale-110 dark:border-white/20',
+                          'h-5 w-5 rounded border border-black/10 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/20',
                           fontColor === color && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
                         )}
                         style={{ backgroundColor: color }}
                         onClick={() => {
                           onSetFontColor(color)
-                          closeColorDropdown()
+                          closeColorDropdown(true)
                         }}
                       />
                     ))}
@@ -689,6 +832,18 @@ export function PdfToolbar({
                   document.body,
                 )}
               </div>
+
+              {onReplaceImage && (
+                <ToolButton
+                  name={t('pdfViewer.toolbarReplaceImage')}
+                  description={t('pdfViewer.toolbarReplaceImageDesc')}
+                  disabled={!canReplaceImage}
+                  testId="pdf-replace-image"
+                  onClick={onReplaceImage}
+                >
+                  <RefreshCw className={ICON} />
+                </ToolButton>
+              )}
 
               {onDeleteSelection && (
                 <ToolButton
@@ -826,7 +981,7 @@ export function PdfToolbar({
           {/* 旋转 */}
           <ToolButton
             name={t('pdfViewer.toolbarRotateLeft')}
-            shortcut="Ctrl+Shift+-"
+            shortcut="Ctrl+Alt+Shift+R"
             description={t('pdfViewer.toolbarRotateLeftDesc')}
             testId="pdf-rotate-left"
             onClick={onRotateLeft}
@@ -835,7 +990,7 @@ export function PdfToolbar({
           </ToolButton>
           <ToolButton
             name={t('pdfViewer.toolbarRotateRight')}
-            shortcut="Ctrl+Shift+="
+            shortcut="Ctrl+Shift+R"
             description={t('pdfViewer.toolbarRotateRightDesc')}
             testId="pdf-rotate-right"
             onClick={onRotateRight}
@@ -866,6 +1021,123 @@ export function PdfToolbar({
           >
             <Columns2 className={ICON} />
           </ToolButton>
+
+          {onToggleFind && (
+            <>
+              <Divider />
+              <ToolButton
+                name={t('pdfViewer.toolbarFind')}
+                shortcut="Ctrl+F"
+                description={t('pdfViewer.toolbarFindDesc')}
+                pressed={findOpen}
+                testId="pdf-find-button"
+                onClick={onToggleFind}
+              >
+                <Search className={ICON} />
+              </ToolButton>
+            </>
+          )}
+
+          {(onSaveAs || onExportPdf || onExportPng) && (
+            <>
+              <Divider />
+              {onSaveAs && (
+                <ToolButton
+                  name={t('pdfViewer.toolbarSaveAs')}
+                  description={t('pdfViewer.toolbarSaveAsDesc')}
+                  disabled={!canExport || totalPages <= 0}
+                  testId="pdf-save-as"
+                  onClick={onSaveAs}
+                >
+                  <SaveAll className={ICON} />
+                </ToolButton>
+              )}
+              {(onExportPdf || onExportPng) && (
+                <div className="relative">
+                  <RichTooltip
+                    name={t('pdfViewer.toolbarExport')}
+                    description={t('pdfViewer.toolbarExportDesc')}
+                  >
+                    <button
+                      ref={exportTriggerRef}
+                      type="button"
+                      className={cn(
+                        'flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-foreground/80 outline-none',
+                        'hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] dark:hover:bg-white/[0.08]',
+                        exportDropdownOpen && 'bg-black/[0.09] text-foreground dark:bg-white/[0.12]',
+                        (!canExport || totalPages <= 0) && 'cursor-default opacity-40 hover:bg-transparent dark:hover:bg-transparent',
+                      )}
+                      aria-label={t('pdfViewer.toolbarExport')}
+                      aria-expanded={exportDropdownOpen}
+                      aria-disabled={!canExport || totalPages <= 0 || undefined}
+                      data-testid="pdf-export"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        if (canExport && totalPages > 0) toggleExportDropdown()
+                      }}
+                      onKeyDown={(event) => {
+                        if (!exportDropdownOpen && event.key === 'ArrowDown' && canExport && totalPages > 0) {
+                          event.preventDefault()
+                          toggleExportDropdown()
+                        }
+                      }}
+                    >
+                      <Download className={ICON} />
+                    </button>
+                  </RichTooltip>
+                  {exportDropdownOpen && createPortal(
+                    <div
+                      ref={exportListRef}
+                      className="fixed z-[10000] overflow-y-auto rounded-md border border-black/10 bg-background p-1 shadow-lg dark:border-white/10"
+                      style={{
+                        left: exportPopupPosition?.left ?? -9999,
+                        top: exportPopupPosition?.top ?? -9999,
+                        width: exportPopupPosition?.width ?? 168,
+                        maxHeight: exportPopupPosition?.maxHeight,
+                        visibility: exportPopupPosition ? 'visible' : 'hidden',
+                      }}
+                      role="listbox"
+                      aria-label={t('pdfViewer.toolbarExport')}
+                      data-testid="pdf-export-menu"
+                      onKeyDown={(event) => handleListboxKeyDown(exportListRef.current, event)}
+                    >
+                      {onExportPdf && (
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={false}
+                          data-testid="pdf-export-pdf"
+                          className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] outline-none hover:bg-black/[0.07] focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-white/[0.08]"
+                          onClick={() => {
+                            closeExportDropdown(true)
+                            onExportPdf()
+                          }}
+                        >
+                          {t('pdfViewer.exportSelectedPdf')}
+                        </button>
+                      )}
+                      {onExportPng && (
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={false}
+                          data-testid="pdf-export-png"
+                          className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] outline-none hover:bg-black/[0.07] focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-white/[0.08]"
+                          onClick={() => {
+                            closeExportDropdown(true)
+                            onExportPng()
+                          }}
+                        >
+                          {t('pdfViewer.exportSelectedPng')}
+                        </button>
+                      )}
+                    </div>,
+                    document.body,
+                  )}
+                </div>
+              )}
+            </>
+          )}
           </div>
         </div>
       </div>
