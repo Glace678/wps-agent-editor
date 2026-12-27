@@ -223,6 +223,7 @@ impl WindowGuard {
     /// unresponsive-renderer fallback uses this to force-exit only when every
     /// WebView is dead in the same quit flow; as soon as one renderer
     /// acknowledges, confirms, cancels, or closes this returns false.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn quit_completely_unanswered(&self, generation: u64) -> bool {
         self.quit.armed
             && self.quit.generation == generation
@@ -230,19 +231,28 @@ impl WindowGuard {
             && self.quit.pending.len() == self.quit.total
     }
 
-    /// If `generation` is still completely unanswered, disarm the quit flow and
-    /// return its armed [`ExitMode`] so the fallback timer can finalize exit.
+    /// Prune pending windows that never acknowledged `app:quit-requested` for
+    /// `generation`. If no acknowledged pending windows remain, disarm the quit
+    /// flow and return its armed [`ExitMode`] so the fallback timer can finalize
+    /// exit. Otherwise keep the quit flow armed while healthy windows finish
+    /// their save prompts.
     pub(crate) fn take_unanswered_quit(&mut self, generation: u64) -> Option<ExitMode> {
-        if !self.quit_completely_unanswered(generation) {
+        if !self.quit.armed || self.quit.generation != generation {
             return None;
         }
-        let mode = self.quit.mode;
-        self.quit.armed = false;
-        self.quit.mode = ExitMode::Exit;
-        self.quit.pending.clear();
-        self.quit.acknowledged.clear();
-        self.quit.total = 0;
-        Some(mode)
+        self.quit
+            .pending
+            .retain(|label| self.quit.acknowledged.contains(label));
+        if self.quit.pending.is_empty() {
+            let mode = self.quit.mode;
+            self.quit.armed = false;
+            self.quit.mode = ExitMode::Exit;
+            self.quit.total = 0;
+            self.quit.acknowledged.clear();
+            Some(mode)
+        } else {
+            None
+        }
     }
 }
 
@@ -343,12 +353,118 @@ mod tests {
 
     #[test]
     fn unanswered_tracks_any_interaction() {
+        // When every window has acknowledged receipt, the timeout must not
+        // force-exit while users are still resolving save dialogs.
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
+        assert!(guard.quit_completely_unanswered(generation));
+        assert!(guard.ack_quit("main"));
+        assert!(guard.ack_quit("doc-1"));
+        assert!(!guard.quit_completely_unanswered(generation));
+        assert_eq!(guard.take_unanswered_quit(generation), None);
+        assert!(guard.is_quit_armed());
+
+        // When one window confirmed while another never acknowledged, timeout
+        // prunes the unresponsive window and completes the quit flow.
         let mut guard = WindowGuard::default();
         let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
         assert!(guard.quit_completely_unanswered(generation));
         assert_eq!(guard.confirm_quit("main"), None);
         assert!(!guard.quit_completely_unanswered(generation));
+        assert_eq!(guard.take_unanswered_quit(generation), Some(ExitMode::Exit));
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn partial_unresponsive_timeout_completes_when_healthy_window_already_confirmed() {
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
+
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert!(guard.is_quit_armed());
+
+        // `doc-1` never acknowledged; timeout prunes it and completes exit.
+        assert_eq!(guard.take_unanswered_quit(generation), Some(ExitMode::Exit));
+        assert!(!guard.is_quit_armed());
+
+        // Quit guard is disarmed so a subsequent quit flow can be armed cleanly.
+        let next_generation = guard.arm_quit(["main"]).expect("can re-arm after timeout");
+        assert_ne!(generation, next_generation);
+        assert!(guard.is_quit_armed());
+    }
+
+    #[test]
+    fn partial_unresponsive_timeout_preserves_acknowledged_window_prompt() {
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
+
+        // `main` acknowledged and is showing a save prompt; `doc-1` is dead.
+        assert!(guard.ack_quit("main"));
         assert_eq!(guard.take_unanswered_quit(generation), None);
+        assert!(
+            guard.is_quit_armed(),
+            "acknowledged window must keep quit armed while its prompt is open"
+        );
+
+        // Once `main` finishes its prompt, quit completes immediately without
+        // waiting on the pruned `doc-1` window.
+        assert_eq!(guard.confirm_quit("main"), Some(ExitMode::Exit));
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn partial_unresponsive_timeout_preserves_restart_ignores_stale_gen_and_late_responses() {
+        // Restart mode is preserved when timeout prunes the unresponsive window.
+        let mut guard = WindowGuard::default();
+        let restart_gen = guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+            .unwrap();
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            guard.take_unanswered_quit(restart_gen),
+            Some(ExitMode::Restart)
+        );
+        assert!(!guard.is_quit_armed());
+
+        // Stale generation timeout does not prune windows in a newer quit flow.
+        let mut guard = WindowGuard::default();
+        let first_gen = guard.arm_quit(["main", "doc-1"]).unwrap();
+        guard.cancel_quit();
+        let second_gen = guard.arm_quit(["main", "doc-1"]).unwrap();
+        assert_ne!(first_gen, second_gen);
+        assert!(guard.ack_quit("main"));
+        assert_eq!(
+            guard.take_unanswered_quit(first_gen),
+            None,
+            "stale generation timeout must be ignored"
+        );
+        assert_eq!(
+            guard.confirm_quit("main"),
+            None,
+            "stale generation must not have pruned doc-1 from the active flow"
+        );
+
+        // Late ack/confirm from an already-pruned unresponsive window are safely ignored.
+        let mut guard = WindowGuard::default();
+        let generation = guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+            .unwrap();
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.take_unanswered_quit(generation), None);
+        assert!(
+            !guard.ack_quit("doc-1"),
+            "late ack from pruned window must return false"
+        );
+        assert_eq!(
+            guard.confirm_quit("doc-1"),
+            None,
+            "late confirm from pruned window must return None"
+        );
+        assert!(guard.is_quit_armed());
+        assert_eq!(guard.confirm_quit("main"), Some(ExitMode::Restart));
+        assert!(!guard.is_quit_armed());
     }
 
     #[test]
