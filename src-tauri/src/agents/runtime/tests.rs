@@ -1444,3 +1444,191 @@ async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_re
     assert_eq!(runtime.cancel_window("main"), 1);
     assert!(!runtime.document_locks.lock().contains_key("main"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_generation_guard_cannot_emit_to_or_evict_reused_run_id_after_window_reload() {
+    let runtime = AgentRuntime::default();
+
+    // Run #1 (gen 1) starts on "main" with run_id = "r1", then window reload cancels it.
+    let guard1 = runtime
+        .begin_run_guard("r1", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    assert_eq!(guard1.run_id(), "r1");
+    assert_eq!(guard1.generation(), 1);
+    assert_eq!(runtime.cancel_window_runs("main"), 1);
+    assert!(guard1.cancel_token().is_cancelled());
+
+    // Run #2 (gen 2) immediately reuses run_id = "r1" on the same window.
+    let delivered_r2 = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_r2_clone = Arc::clone(&delivered_r2);
+    let channel2 = Channel::new(move |body| {
+        delivered_r2_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+    let guard2 = runtime.begin_run_guard("r1", "main", channel2).unwrap();
+    assert_eq!(guard2.run_id(), "r1");
+    assert_eq!(guard2.generation(), 2);
+
+    let (tx_r2, mut rx_r2) = oneshot::channel();
+    runtime.pending_documents.lock().insert(
+        "req-r2".to_owned(),
+        PendingDocumentCommand {
+            run_id: "r1".to_owned(),
+            window_label: "main".to_owned(),
+            sender: tx_r2,
+        },
+    );
+
+    // Stale Run #1 cleanup must not inject events into Run #2 or evict its state.
+    let cancel_err = guard1
+        .emit_cancelled_for_window("main")
+        .await
+        .expect_err("stale generation emit_cancelled must fail with AGENT_RUN_EXPIRED");
+    assert_eq!(cancel_err.code, codes::AGENT_RUN_EXPIRED);
+
+    let error_err = guard1
+        .emit_error_for_window("main", &AppError::internal("stale failure"))
+        .await
+        .expect_err("stale generation emit_error must fail with AGENT_RUN_EXPIRED");
+    assert_eq!(error_err.code, codes::AGENT_RUN_EXPIRED);
+
+    guard1.finish().await;
+
+    // Run #2 and its pending document command must remain intact.
+    {
+        let runs = runtime.active_runs.lock();
+        let active = runs
+            .get("r1")
+            .expect("Run #2 must remain active after stale Run #1 finish");
+        assert_eq!(active.generation, 2);
+    }
+    assert!(
+        runtime.pending_documents.lock().contains_key("req-r2"),
+        "Run #2 pending_documents entry must not be cleared by stale Run #1"
+    );
+    assert!(rx_r2.try_recv().is_err());
+
+    // Run #2 continues emitting normally and receives none of Run #1's terminal events.
+    let start = AgentCollaborationEvent::new("r1", "agent-start");
+    runtime.emit_event_for_window("main", &start).unwrap();
+    guard2.finish().await;
+
+    let types: Vec<String> = delivered_r2
+        .lock()
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(types, vec!["agent-start"]);
+
+    // Stale guard Drop (without finish) must also leave a newer generation untouched.
+    let guard3 = runtime
+        .begin_run_guard("r1", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    assert_eq!(guard3.generation(), 3);
+    assert_eq!(runtime.cancel_window_runs("main"), 1);
+
+    let guard4 = runtime
+        .begin_run_guard("r1", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    assert_eq!(guard4.generation(), 4);
+    let (tx_r4, _rx_r4) = oneshot::channel();
+    runtime.pending_documents.lock().insert(
+        "req-r4".to_owned(),
+        PendingDocumentCommand {
+            run_id: "r1".to_owned(),
+            window_label: "main".to_owned(),
+            sender: tx_r4,
+        },
+    );
+
+    drop(guard3);
+
+    {
+        let runs = runtime.active_runs.lock();
+        let active = runs
+            .get("r1")
+            .expect("Run #4 must remain active after stale Run #3 drop");
+        assert_eq!(active.generation, 4);
+    }
+    assert!(runtime.pending_documents.lock().contains_key("req-r4"));
+    guard4.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_run_guard_drop_and_panic_reclaim_slot_pending_docs_and_forwarder() {
+    let runtime = AgentRuntime::default();
+    let guard = runtime
+        .begin_run_guard("r-drop", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    let first_generation = guard.generation();
+    let cancellation = guard.cancel_token().clone();
+    let control_tx = runtime
+        .active_runs
+        .lock()
+        .get("r-drop")
+        .expect("run should be active")
+        .control_tx
+        .clone();
+
+    let (tx_pending, _rx_pending) = oneshot::channel();
+    runtime.pending_documents.lock().insert(
+        "req-drop".to_owned(),
+        PendingDocumentCommand {
+            run_id: "r-drop".to_owned(),
+            window_label: "main".to_owned(),
+            sender: tx_pending,
+        },
+    );
+
+    // Simulate a command panic unwinding before `guard.finish().await` is reached.
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = guard;
+        panic!("simulated command panic");
+    }));
+    assert!(panic_result.is_err());
+
+    assert!(
+        runtime.active_runs.lock().is_empty(),
+        "active_runs must be immediately emptied on guard drop"
+    );
+    assert!(
+        runtime.pending_documents.lock().is_empty(),
+        "pending_documents must be cleared on guard drop"
+    );
+    assert!(cancellation.is_cancelled());
+
+    tokio::time::timeout(Duration::from_secs(1), control_tx.closed())
+        .await
+        .expect("forwarder task should be aborted promptly on guard drop");
+
+    // Reusing the same run_id immediately succeeds with a strictly higher generation.
+    let next_guard = runtime
+        .begin_run_guard("r-drop", "main", Channel::new(|_| Ok(())))
+        .expect("run_id should be reusable immediately after guard drop");
+    assert!(next_guard.generation() > first_generation);
+    next_guard.finish().await;
+}
+
+#[tokio::test]
+async fn dropping_max_active_run_guards_does_not_leak_concurrency_slots() {
+    let runtime = AgentRuntime::default();
+
+    for index in 0..MAX_ACTIVE_RUNS {
+        let guard = runtime
+            .begin_run_guard(
+                &format!("r-drop-cap-{index}"),
+                "main",
+                Channel::new(|_| Ok(())),
+            )
+            .unwrap();
+        drop(guard);
+    }
+
+    assert!(runtime.active_runs.lock().is_empty());
+
+    let ninth = runtime
+        .begin_run_guard("r-drop-cap-9", "main", Channel::new(|_| Ok(())))
+        .expect("9th run must succeed after 8 dropped guards");
+    assert_eq!(ninth.generation(), (MAX_ACTIVE_RUNS as u64) + 1);
+    ninth.finish().await;
+}

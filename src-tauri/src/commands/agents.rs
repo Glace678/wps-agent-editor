@@ -125,10 +125,9 @@ pub async fn agents_chat(
                 "Agent is missing or disabled",
             )
         })?;
-    let (run_id, cancellation) =
-        state
-            .agent_runtime
-            .begin_run(&request.run_id, window.label(), on_event)?;
+    let guard = state
+        .agent_runtime
+        .begin_run_guard(&request.run_id, window.label(), on_event)?;
     let conversation_id = request
         .conversation_id
         .as_deref()
@@ -136,7 +135,7 @@ pub async fn agents_chat(
         .unwrap_or(&agent.id)
         .trim();
     if let Err(error) = validate_conversation_id(conversation_id) {
-        state.agent_runtime.finish_run(&run_id).await;
+        guard.finish().await;
         return Err(error);
     }
     let result = run_agent_chat(
@@ -145,8 +144,8 @@ pub async fn agents_chat(
             provider_store: &state.providers,
             files: &state.files,
             window: &window,
-            run_id: &run_id,
-            cancellation: &cancellation,
+            run_id: guard.run_id(),
+            cancellation: guard.cancel_token(),
         },
         AgentChatInput {
             agent: &agent,
@@ -159,24 +158,22 @@ pub async fn agents_chat(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
+            if let Err(emit_error) = guard.emit_cancelled(&window).await {
                 log::warn!(
-                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    "Failed to emit run-cancelled event for run {}: {}",
+                    guard.run_id(),
                     emit_error.message
                 );
             }
-        } else if let Err(emit_error) = state
-            .agent_runtime
-            .emit_error(&window, &run_id, error)
-            .await
-        {
+        } else if let Err(emit_error) = guard.emit_error(&window, error).await {
             log::warn!(
-                "Failed to emit error event for run {run_id}: {}",
+                "Failed to emit error event for run {}: {}",
+                guard.run_id(),
                 emit_error.message
             );
         }
     }
-    state.agent_runtime.finish_run(&run_id).await;
+    guard.finish().await;
     result
 }
 
@@ -187,18 +184,17 @@ pub async fn agents_run_task(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<AgentTaskResult>> {
-    let (run_id, cancellation) =
-        state
-            .agent_runtime
-            .begin_run(&request.run_id, window.label(), on_event)?;
+    let guard = state
+        .agent_runtime
+        .begin_run_guard(&request.run_id, window.label(), on_event)?;
     let result = run_multi_agent_task(
         AgentExecutionContext {
             runtime: &state.agent_runtime,
             provider_store: &state.providers,
             files: &state.files,
             window: &window,
-            run_id: &run_id,
-            cancellation: &cancellation,
+            run_id: guard.run_id(),
+            cancellation: guard.cancel_token(),
         },
         &state.agents,
         request,
@@ -206,24 +202,22 @@ pub async fn agents_run_task(
     .await;
     if let Err(error) = &result {
         if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
+            if let Err(emit_error) = guard.emit_cancelled(&window).await {
                 log::warn!(
-                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    "Failed to emit run-cancelled event for run {}: {}",
+                    guard.run_id(),
                     emit_error.message
                 );
             }
-        } else if let Err(emit_error) = state
-            .agent_runtime
-            .emit_error(&window, &run_id, error)
-            .await
-        {
+        } else if let Err(emit_error) = guard.emit_error(&window, error).await {
             log::warn!(
-                "Failed to emit error event for run {run_id}: {}",
+                "Failed to emit error event for run {}: {}",
+                guard.run_id(),
                 emit_error.message
             );
         }
     }
-    state.agent_runtime.finish_run(&run_id).await;
+    guard.finish().await;
     result
 }
 
