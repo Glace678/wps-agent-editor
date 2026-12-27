@@ -257,6 +257,7 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
         `,
         '@/platform': `export const { desktopApi } = globalThis.${globalRegistryKey}.platform;`,
         '@/lib/agent-model': `export const { modelDisplayName, stripCustomPrefix } = globalThis.${globalRegistryKey}.agentModel;`,
+        '@/lib/ime': `export const isImeComposing = () => false; export const ensureImeCompositionTracking = () => null;`,
         '@/lib/provider-catalog-cache': `export const { loadProviderCatalog } = globalThis.${globalRegistryKey}.catalogCache;`,
         '@/lib/provider-search': `export const { createProviderSearchIndex, searchProviderIndex, searchProviders } = globalThis.${globalRegistryKey}.providerSearch;`,
         '@/lib/i18n/runtime': `export const { useTranslation } = globalThis.${globalRegistryKey}.i18n;`,

@@ -182,9 +182,17 @@ try {
   assert.equal(isImeComposing(makeKeyEvent({ key: 'Tab', isComposing: false, keyCode: 9 })), true)
   assert.equal(isImeComposing(makeKeyEvent({ key: 'Backspace', isComposing: false, keyCode: 8 })), true)
 
-  // End IME composition and capture timestamp.
-  input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
-  const endAt = Date.now()
+  // End IME composition at a deterministic timestamp so exact grace-window
+  // boundary assertions cannot flake if Date.now() ticks by 1ms between
+  // compositionend and the next line.
+  const endAt = 1_700_000_000_000
+  const originalDateNow = Date.now
+  Date.now = () => endAt
+  try {
+    input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
+  } finally {
+    Date.now = originalDateNow
+  }
 
   // Within Safari / WKWebView grace window: trailing Enter / Escape are guarded.
   assert.equal(IME_COMPOSITION_END_GRACE_MS >= 30 && IME_COMPOSITION_END_GRACE_MS <= 50, true)
