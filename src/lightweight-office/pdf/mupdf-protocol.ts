@@ -63,6 +63,8 @@ export interface PdfTextAnnotationRecord {
   letterSpacingPt?: number
   underline: boolean
   color: string
+  /** Page `/Rotate` angle (0 | 90 | 180 | 270) at which this annotation's `/AP /N` was authored. */
+  appearanceRotation?: PdfRotation
 }
 
 export interface PdfImageAnnotationRecord {
@@ -72,6 +74,8 @@ export interface PdfImageAnnotationRecord {
   rect: PdfNormalizedRect
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
   previewPng?: ArrayBuffer
+  /** Page `/Rotate` angle (0 | 90 | 180 | 270) at which this annotation's `/AP /N` was authored. */
+  appearanceRotation?: PdfRotation
 }
 
 export type PdfAnnotationRecord = PdfTextAnnotationRecord | PdfImageAnnotationRecord

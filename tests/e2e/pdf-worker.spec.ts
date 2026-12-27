@@ -1,4 +1,5 @@
 import { expect, test, type Page } from './support/browser-acceptance'
+import fs from 'node:fs'
 import path from 'node:path'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 import { e2eStepTimeout, e2eTestTimeout } from './support/timeouts'
@@ -3467,6 +3468,588 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
   await expect.poll(async () => page.evaluate(() => (
     (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
   ))).toBe(5)
+
+  expect(pageErrors).toEqual([])
+})
+
+/**
+ * Builds a 1-page PDF with customizable MediaBox, optional CropBox, optional
+ * page or inherited `/Pages` `/Rotate`, body text, and an optional standard
+ * non-WAE annotation.
+ */
+function buildCustomPagePdfBase64(options: {
+  mediaBox?: [number, number, number, number]
+  cropBox?: [number, number, number, number]
+  pageRotate?: number
+  inheritedRotate?: number
+  bodyText?: string
+  bodyPos?: [number, number]
+  includeNonWaeAnnot?: boolean
+}): string {
+  const mediaBox = options.mediaBox ?? [0, 0, 300, 400]
+  const bodyText = options.bodyText ?? 'BODY_MARKER'
+  const [bx, by] = options.bodyPos ?? [mediaBox[0] + 40, mediaBox[1] + 320]
+  const content = `BT /F1 18 Tf ${bx} ${by} Td (${bodyText.replace(/[()\\]/g, '\\$&')}) Tj ET\n`
+  const pagesRotate = options.inheritedRotate !== undefined ? ` /Rotate ${options.inheritedRotate}` : ''
+  const pageRotate = options.pageRotate !== undefined ? ` /Rotate ${options.pageRotate}` : ''
+  const cropBoxStr = options.cropBox ? ` /CropBox [${options.cropBox.join(' ')}]` : ''
+  const annotsRef = options.includeNonWaeAnnot ? ' /Annots [6 0 R]' : ''
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [3 0 R] /Count 1${pagesRotate} >>`,
+    `<< /Type /Page /Parent 2 0 R /MediaBox [${mediaBox.join(' ')}]${cropBoxStr}${pageRotate}${annotsRef} /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${content.length} >>\nstream\n${content}endstream`,
+  ]
+  if (options.includeNonWaeAnnot) {
+    objects.push('<< /Type /Annot /Subtype /Text /Rect [20 20 44 44] /Contents (Standard Non-WAE Note) >>')
+  }
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((objectBody, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${objectBody}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(pdf, 'latin1').toString('base64')
+}
+
+test('rotatePages rotates existing WAE FreeText and Stamp annotations naturally with page content', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page)
+  await page.goto('/')
+
+  const customFontBase64 = fs
+    .readFileSync(path.resolve('node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf'))
+    .toString('base64')
+
+  const result = await page.evaluate(async ({
+    clientUrl,
+    mupdfUrl,
+    basePdf,
+    cropBoxPdf,
+    inheritedRotatePdf,
+    customFontB64,
+  }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    // Build an asymmetric 160x90 PNG via OffscreenCanvas:
+    // top-left quadrant red (#dc2626), bottom-right quadrant blue (#1d4ed8).
+    const makeAsymmetricPng = async (width: number, height: number): Promise<ArrayBuffer> => {
+      const canvas = new OffscreenCanvas(width, height)
+      const ctx = canvas.getContext('2d')!
+      ctx.fillStyle = '#e5e7eb'
+      ctx.fillRect(0, 0, width, height)
+      ctx.fillStyle = '#dc2626'
+      ctx.fillRect(0, 0, width / 2, height / 2)
+      ctx.fillStyle = '#1d4ed8'
+      ctx.fillRect(width / 2, height / 2, width / 2, height / 2)
+      const blob = await canvas.convertToBlob({ type: 'image/png' })
+      return blob.arrayBuffer()
+    }
+
+    const inspectPdfBytes = (
+      pdfData: ArrayBuffer,
+      predicate: (r: number, g: number, b: number) => boolean,
+    ) => {
+      const doc = new mupdf.PDFDocument(new Uint8Array(pdfData))
+      try {
+        const p = doc.loadPage(0)
+        try {
+          const bounds = p.getBounds('CropBox')
+          const pix = p.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true)
+          try {
+            const w = pix.getWidth()
+            const h = pix.getHeight()
+            const data = pix.getPixels()
+            let x0 = w
+            let y0 = h
+            let x1 = -1
+            let y1 = -1
+            let count = 0
+            for (let y = 0; y < h; y += 1) {
+              for (let x = 0; x < w; x += 1) {
+                const idx = (y * w + x) * 3
+                if (predicate(data[idx]!, data[idx + 1]!, data[idx + 2]!)) {
+                  count += 1
+                  if (x < x0) x0 = x
+                  if (y < y0) y0 = y
+                  if (x > x1) x1 = x
+                  if (y > y1) y1 = y
+                }
+              }
+            }
+            const pageObj = doc.findPage(0)
+            const rotateObj = pageObj.getInheritable('Rotate')
+            const pageRotate = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+            rotateObj.destroy()
+            pageObj.destroy()
+            const annots = p.getAnnotations()
+            const annotMeta = annots.map((a) => {
+              const obj = a.getObject()
+              const rawRect = obj.get('Rect').toString()
+              const wae = obj.get('WAE')
+              const payloadStr = wae.isDictionary() ? wae.get('Payload').asString() : null
+              wae.destroy()
+              obj.destroy()
+              const visualRect = a.getRect()
+              const name = a.getName()
+              const contents = a.getContents()
+              a.destroy()
+              return { name, contents, rawRect, visualRect, payload: payloadStr ? JSON.parse(payloadStr) : null }
+            })
+            return {
+              pageW: bounds[2] - bounds[0],
+              pageH: bounds[3] - bounds[1],
+              pageRotate,
+              ink: count > 0 ? { x0, y0, x1: x1 + 1, y1: y1 + 1, w: x1 - x0 + 1, h: y1 - y0 + 1, count } : null,
+              annotMeta,
+            }
+          } finally {
+            pix.destroy()
+          }
+        } finally {
+          p.destroy()
+        }
+      } finally {
+        doc.destroy()
+      }
+    }
+
+    const isRed = (r: number, g: number, b: number) => r > 170 && g < 80 && b < 80
+    const isBlue = (r: number, g: number, b: number) => b > 170 && r < 80 && g < 110
+    const isGreen = (r: number, g: number, b: number) => g > 130 && r < 80 && b < 80
+
+    // --- Case 1b: Built-in font FreeText ("HELLO_WORLD") rotated 90, 180, 270 + undo/redo + non-WAE preservation ---
+    const client1b = new MuPdfWorkerClient(`rot-1b-${crypto.randomUUID()}`)
+    let case1b: Record<string, unknown>
+    try {
+      await client1b.open(decode(basePdf))
+      const textId = crypto.randomUUID()
+      await client1b.upsertText({
+        id: textId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.25, width: 0.65, height: 0.1 },
+        text: 'HELLO_WORLD',
+        align: 'left',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 18,
+        underline: false,
+        color: '#cc0000',
+      })
+      const snap0 = inspectPdfBytes((await client1b.save()).data, isRed)
+      const rot90 = await client1b.rotatePages([0], 90)
+      const snap90 = inspectPdfBytes((await client1b.save()).data, isRed)
+      await client1b.rotatePages([0], 90)
+      const snap180 = inspectPdfBytes((await client1b.save()).data, isRed)
+      await client1b.rotatePages([0], 90)
+      const snap270 = inspectPdfBytes((await client1b.save()).data, isRed)
+
+      // Undo back to 180, 90, 0 and verify restoration
+      await client1b.undo()
+      await client1b.undo()
+      const undoneTo0 = await client1b.undo()
+      const snapUndo0 = inspectPdfBytes((await client1b.save()).data, isRed)
+      const redoneTo90 = await client1b.redo()
+      const snapRedo90 = inspectPdfBytes((await client1b.save()).data, isRed)
+
+      const wae0 = snap0.annotMeta.find((a) => a.name === `WAE:${textId}`)!
+      const wae90 = snap90.annotMeta.find((a) => a.name === `WAE:${textId}`)!
+      const nonWae0 = snap0.annotMeta.find((a) => a.contents === 'Standard Non-WAE Note')!
+      const nonWae90 = snap90.annotMeta.find((a) => a.contents === 'Standard Non-WAE Note')!
+
+      case1b = {
+        ink0: snap0.ink,
+        ink90: snap90.ink,
+        ink180: snap180.ink,
+        ink270: snap270.ink,
+        rawRectUnchanged: wae0.rawRect === wae90.rawRect,
+        nonWaeRawRectUnchanged: nonWae0.rawRect === nonWae90.rawRect,
+        appearanceRotAt90: rot90.annotations.find((a) => a.id === textId)?.appearanceRotation,
+        payloadAppearanceRotAt90: wae90.payload?.appearanceRotation,
+        undoRotate: snapUndo0.pageRotate,
+        undoRectMatchesOrig: Math.abs((undoneTo0.annotations.find((a) => a.id === textId)?.rect.x ?? -1) - wae0.payload.rect.x) < 1e-4,
+        redoRotate: snapRedo90.pageRotate,
+        redoRectMatches90: Math.abs((redoneTo90.annotations.find((a) => a.id === textId)?.rect.x ?? -1) - wae90.payload.rect.x) < 1e-4,
+      }
+    } finally {
+      client1b.dispose()
+    }
+
+    // --- Case 1c: Uncached custom-font FreeText rotated 90 degrees ---
+    let case1c: Record<string, unknown>
+    const client1cCreate = new MuPdfWorkerClient(`rot-1c-create-${crypto.randomUUID()}`)
+    let saved1c: ArrayBuffer
+    const customId = crypto.randomUUID()
+    try {
+      await client1cCreate.open(decode(basePdf))
+      await client1cCreate.upsertText(
+        {
+          id: customId,
+          type: 'text',
+          pageIndex: 0,
+          rect: { x: 0.1, y: 0.3, width: 0.65, height: 0.1 },
+          text: 'CUSTOM_FONT_LINE',
+          align: 'left',
+          font: { fontId: 'custom:liberation-sans', familyName: 'Liberation Sans', faceIndex: 0, weight: 400, style: 'normal' },
+          fontSize: 16,
+          underline: false,
+          color: '#008800',
+        },
+        decode(customFontB64),
+      )
+      saved1c = (await client1cCreate.save()).data
+    } finally {
+      client1cCreate.dispose()
+    }
+    const snap1cBefore = inspectPdfBytes(saved1c, isGreen)
+    // Reopen in a fresh worker where custom:liberation-sans is NOT cached
+    const client1cRotate = new MuPdfWorkerClient(`rot-1c-rotate-${crypto.randomUUID()}`)
+    try {
+      await client1cRotate.open(saved1c.slice(0))
+      const rotated1c = await client1cRotate.rotatePages([0], 90)
+      const saved1cAfter = (await client1cRotate.save()).data
+      const snap1cAfter = inspectPdfBytes(saved1cAfter, isGreen)
+      // Also verify moving rotated custom-font FreeText via updateGeometry preserves rotated appearance without throwing
+      const rotatedRec = rotated1c.annotations.find((a) => a.id === customId)!
+      await client1cRotate.updateGeometry({
+        ...rotatedRec,
+        rect: {
+          ...rotatedRec.rect,
+          x: Math.min(0.85, rotatedRec.rect.x + 0.05),
+          y: Math.min(0.85, rotatedRec.rect.y + 0.05),
+        },
+      })
+      const snap1cMoved = inspectPdfBytes((await client1cRotate.save()).data, isGreen)
+      case1c = {
+        before: snap1cBefore.ink,
+        after: snap1cAfter.ink,
+        moved: snap1cMoved.ink,
+        appearanceRotation: rotatedRec.appearanceRotation,
+      }
+    } finally {
+      client1cRotate.dispose()
+    }
+
+    // --- Cases 1d, 4.2-rotatePages-wae-orientation, and move rotated Stamp via updateGeometry ---
+    const pngBuf = await makeAsymmetricPng(160, 90)
+    const client1d = new MuPdfWorkerClient(`rot-1d-${crypto.randomUUID()}`)
+    let case1d: Record<string, unknown>
+    try {
+      await client1d.open(decode(basePdf))
+      const stampId = crypto.randomUUID()
+      // 160x90pt on a 300x400pt page: width=160/300, height=90/400
+      await client1d.createImage(
+        {
+          id: stampId,
+          type: 'image',
+          pageIndex: 0,
+          rect: { x: 30 / 300, y: 40 / 400, width: 160 / 300, height: 90 / 400 },
+          mimeType: 'image/png',
+        },
+        pngBuf.slice(0),
+      )
+      const snap0Red = inspectPdfBytes((await client1d.save()).data, isRed)
+      const snap0Blue = inspectPdfBytes((await client1d.save()).data, isBlue)
+      const rot90 = await client1d.rotatePages([0], 90)
+      const saved90 = (await client1d.save()).data
+      const snap90Red = inspectPdfBytes(saved90, isRed)
+      const snap90Blue = inspectPdfBytes(saved90, isBlue)
+
+      // Move rotated Stamp by (+20pt, +15pt) on 400x300 rotated page via updateGeometry
+      const stampRec90 = rot90.annotations.find((a) => a.id === stampId)!
+      await client1d.updateGeometry({
+        ...stampRec90,
+        rect: {
+          x: stampRec90.rect.x + 20 / 400,
+          y: stampRec90.rect.y + 15 / 300,
+          width: stampRec90.rect.width,
+          height: stampRec90.rect.height,
+        },
+      })
+      const savedMoved = (await client1d.save()).data
+      const snapMovedRed = inspectPdfBytes(savedMoved, isRed)
+      const snapMovedBlue = inspectPdfBytes(savedMoved, isBlue)
+
+      case1d = {
+        red0: snap0Red.ink,
+        blue0: snap0Blue.ink,
+        red90: snap90Red.ink,
+        blue90: snap90Blue.ink,
+        redMoved: snapMovedRed.ink,
+        blueMoved: snapMovedBlue.ink,
+        appearanceRotation: stampRec90.appearanceRotation,
+      }
+    } finally {
+      client1d.dispose()
+    }
+
+    // --- Case 1e: Add new FreeText + Stamp on a 90-deg page, then rotate to 180 + save & reopen ---
+    const client1e = new MuPdfWorkerClient(`rot-1e-${crypto.randomUUID()}`)
+    let case1e: Record<string, unknown>
+    try {
+      await client1e.open(decode(basePdf))
+      await client1e.rotatePages([0], 90)
+      const text90Id = crypto.randomUUID()
+      const stamp90Id = crypto.randomUUID()
+      await client1e.upsertText({
+        id: text90Id,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.15, width: 0.5, height: 0.12 },
+        text: 'UPRIGHT_AT_90',
+        align: 'left',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 16,
+        underline: false,
+        color: '#008800',
+      })
+      await client1e.createImage(
+        {
+          id: stamp90Id,
+          type: 'image',
+          pageIndex: 0,
+          rect: { x: 40 / 400, y: 120 / 300, width: 160 / 400, height: 90 / 300 },
+          mimeType: 'image/png',
+        },
+        pngBuf.slice(0),
+      )
+      const savedAt90 = (await client1e.save()).data
+      const textAt90 = inspectPdfBytes(savedAt90, isGreen).ink
+      const stampAt90 = inspectPdfBytes(savedAt90, isRed).ink
+
+      await client1e.rotatePages([0], 90) // now 180
+      const savedAt180 = (await client1e.save()).data
+      const textAt180 = inspectPdfBytes(savedAt180, isGreen).ink
+      const stampAt180 = inspectPdfBytes(savedAt180, isRed).ink
+
+      // Save & reopen in fresh client
+      const reopen1e = new MuPdfWorkerClient(`rot-1e-reopen-${crypto.randomUUID()}`)
+      let reopenedAnnots: Array<{ id: string; appearanceRotation?: number }> = []
+      try {
+        const opened = await reopen1e.open(savedAt180.slice(0))
+        reopenedAnnots = opened.annotations.map((a) => ({ id: a.id, appearanceRotation: a.appearanceRotation }))
+      } finally {
+        reopen1e.dispose()
+      }
+      case1e = {
+        textAt90,
+        stampAt90,
+        textAt180,
+        stampAt180,
+        text90AppRot: reopenedAnnots.find((a) => a.id === text90Id)?.appearanceRotation,
+        stamp90AppRot: reopenedAnnots.find((a) => a.id === stamp90Id)?.appearanceRotation,
+      }
+    } finally {
+      client1e.dispose()
+    }
+
+    // --- Case 1h: Non-zero origin MediaBox + CropBox + inherited /Rotate ---
+    const client1h = new MuPdfWorkerClient(`rot-1h-${crypto.randomUUID()}`)
+    let case1h: Record<string, unknown>
+    try {
+      await client1h.open(decode(cropBoxPdf))
+      const cropId = crypto.randomUUID()
+      await client1h.upsertText({
+        id: cropId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.25, width: 0.7, height: 0.1 },
+        text: 'CROPBOX_LINE',
+        align: 'left',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 16,
+        underline: false,
+        color: '#cc0000',
+      })
+      const snapBefore = inspectPdfBytes((await client1h.save()).data, isRed)
+      await client1h.rotatePages([0], 90)
+      const savedAfter = (await client1h.save()).data
+      const snapAfter = inspectPdfBytes(savedAfter, isRed)
+      const reopen1h = new MuPdfWorkerClient(`rot-1h-reopen-${crypto.randomUUID()}`)
+      let reopenedRectMatch = false
+      try {
+        const opened = await reopen1h.open(savedAfter.slice(0))
+        const rec = opened.annotations.find((a) => a.id === cropId)
+        const waeAfter = snapAfter.annotMeta.find((a) => a.name === `WAE:${cropId}`)
+        reopenedRectMatch = Boolean(
+          rec && waeAfter
+          && Math.abs(rec.rect.x - waeAfter.payload.rect.x) < 1e-4
+          && Math.abs(rec.rect.y - waeAfter.payload.rect.y) < 1e-4
+          && Math.abs(rec.rect.width - waeAfter.payload.rect.width) < 1e-4
+          && Math.abs(rec.rect.height - waeAfter.payload.rect.height) < 1e-4,
+        )
+      } finally {
+        reopen1h.dispose()
+      }
+
+      // Inherited /Rotate 90 on parent /Pages
+      const clientInh = new MuPdfWorkerClient(`rot-inh-${crypto.randomUUID()}`)
+      let inhRotateAfter = 0
+      let inhAppRot: number | undefined
+      try {
+        await clientInh.open(decode(inheritedRotatePdf))
+        const inhId = crypto.randomUUID()
+        await clientInh.upsertText({
+          id: inhId,
+          type: 'text',
+          pageIndex: 0,
+          rect: { x: 0.1, y: 0.2, width: 0.5, height: 0.12 },
+          text: 'INHERITED_ROT',
+          align: 'left',
+          font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+          fontSize: 14,
+          underline: false,
+          color: '#cc0000',
+        })
+        const rotInh = await clientInh.rotatePages([0], 90)
+        inhAppRot = rotInh.annotations.find((a) => a.id === inhId)?.appearanceRotation
+        inhRotateAfter = inspectPdfBytes((await clientInh.save()).data, isRed).pageRotate
+      } finally {
+        clientInh.dispose()
+      }
+
+      case1h = {
+        before: snapBefore.ink,
+        after: snapAfter.ink,
+        reopenedRectMatch,
+        inhRotateAfter,
+        inhAppRot,
+      }
+    } finally {
+      client1h.dispose()
+    }
+
+    return { case1b, case1c, case1d, case1e, case1h }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js'),
+    basePdf: buildCustomPagePdfBase64({ includeNonWaeAnnot: true }),
+    cropBoxPdf: buildCustomPagePdfBase64({
+      mediaBox: [50, 100, 350, 500],
+      cropBox: [70, 120, 330, 480],
+      bodyPos: [100, 420],
+    }),
+    inheritedRotatePdf: buildCustomPagePdfBase64({ inheritedRotate: 90 }),
+    customFontB64: customFontBase64,
+  })
+
+  // Case 1b assertions: single-line HELLO_WORLD rotates cleanly 90/180/270, undo/redo restores, non-WAE untouched
+  const c1b = result.case1b as {
+    ink0: { w: number; h: number }
+    ink90: { w: number; h: number }
+    ink180: { w: number; h: number }
+    ink270: { w: number; h: number }
+    rawRectUnchanged: boolean
+    nonWaeRawRectUnchanged: boolean
+    appearanceRotAt90: number
+    payloadAppearanceRotAt90: number
+    undoRotate: number
+    undoRectMatchesOrig: boolean
+    redoRotate: number
+    redoRectMatches90: boolean
+  }
+  expect(c1b.rawRectUnchanged).toBe(true)
+  expect(c1b.nonWaeRawRectUnchanged).toBe(true)
+  expect(c1b.appearanceRotAt90).toBe(0)
+  expect(c1b.payloadAppearanceRotAt90).toBe(0)
+  expect(c1b.ink0.w).toBeGreaterThan(c1b.ink0.h * 3)
+  expect(c1b.ink90.h / c1b.ink0.w).toBeGreaterThan(0.92)
+  expect(c1b.ink90.h / c1b.ink0.w).toBeLessThan(1.08)
+  expect(c1b.ink90.w / c1b.ink0.h).toBeGreaterThan(0.85)
+  expect(c1b.ink90.w / c1b.ink0.h).toBeLessThan(1.15)
+  expect(c1b.ink180.w / c1b.ink0.w).toBeGreaterThan(0.92)
+  expect(c1b.ink180.w / c1b.ink0.w).toBeLessThan(1.08)
+  expect(c1b.ink270.h / c1b.ink0.w).toBeGreaterThan(0.92)
+  expect(c1b.ink270.h / c1b.ink0.w).toBeLessThan(1.08)
+  expect(c1b.undoRotate).toBe(0)
+  expect(c1b.undoRectMatchesOrig).toBe(true)
+  expect(c1b.redoRotate).toBe(90)
+  expect(c1b.redoRectMatches90).toBe(true)
+
+  // Case 1c assertions: uncached custom font keeps ~1.00x width/height ratios (no 0.30x/3.33x stretch)
+  const c1c = result.case1c as {
+    before: { w: number; h: number }
+    after: { w: number; h: number }
+    moved: { w: number; h: number }
+    appearanceRotation: number
+  }
+  expect(c1c.appearanceRotation).toBe(0)
+  expect(c1c.after.h / c1c.before.w).toBeGreaterThan(0.92)
+  expect(c1c.after.h / c1c.before.w).toBeLessThan(1.08)
+  expect(c1c.after.w / c1c.before.h).toBeGreaterThan(0.85)
+  expect(c1c.after.w / c1c.before.h).toBeLessThan(1.15)
+  // Moving rotated custom-font FreeText preserves rotated dimensions
+  expect(c1c.moved.h / c1c.after.h).toBeGreaterThan(0.92)
+  expect(c1c.moved.h / c1c.after.h).toBeLessThan(1.08)
+
+  // Case 1d & 4.2 assertions: 160x90 Stamp rotates clockwise with page, keeps ~1.00x aspect fidelity, and moves cleanly
+  const c1d = result.case1d as {
+    red0: { x0: number; y0: number; w: number; h: number }
+    blue0: { x0: number; y0: number; w: number; h: number }
+    red90: { x0: number; y0: number; w: number; h: number }
+    blue90: { x0: number; y0: number; w: number; h: number }
+    redMoved: { x0: number; y0: number; w: number; h: number }
+    blueMoved: { x0: number; y0: number; w: number; h: number }
+    appearanceRotation: number
+  }
+  expect(c1d.appearanceRotation).toBe(0)
+  // At 0 deg: red is top-left (80x45), blue is bottom-right (80x45)
+  expect(c1d.red0.x0).toBeLessThan(c1d.blue0.x0)
+  expect(c1d.red0.y0).toBeLessThan(c1d.blue0.y0)
+  // At 90 deg CW: red moves to top-right (45x80), blue moves to bottom-left (45x80)
+  expect(c1d.red90.x0).toBeGreaterThan(c1d.blue90.x0)
+  expect(c1d.red90.y0).toBeLessThan(c1d.blue90.y0)
+  expect(c1d.red90.w / c1d.red0.h).toBeGreaterThan(0.95)
+  expect(c1d.red90.w / c1d.red0.h).toBeLessThan(1.05)
+  expect(c1d.red90.h / c1d.red0.w).toBeGreaterThan(0.95)
+  expect(c1d.red90.h / c1d.red0.w).toBeLessThan(1.05)
+  // Moving rotated Stamp by (+20, +15) shifts both quadrants cleanly without distortion
+  expect(Math.abs((c1d.redMoved.x0 - c1d.red90.x0) - 20)).toBeLessThanOrEqual(2)
+  expect(Math.abs((c1d.redMoved.y0 - c1d.red90.y0) - 15)).toBeLessThanOrEqual(2)
+  expect(c1d.redMoved.x0).toBeGreaterThan(c1d.blueMoved.x0)
+  expect(c1d.redMoved.w / c1d.red90.w).toBeGreaterThan(0.95)
+  expect(c1d.redMoved.h / c1d.red90.h).toBeGreaterThan(0.95)
+
+  // Case 1e assertions: annotations created on a 90 deg page are upright at 90, rotate rigidly at 180, persist across save/reopen
+  const c1e = result.case1e as {
+    textAt90: { w: number; h: number }
+    stampAt90: { w: number; h: number }
+    textAt180: { w: number; h: number }
+    stampAt180: { w: number; h: number }
+    text90AppRot: number
+    stamp90AppRot: number
+  }
+  expect(c1e.textAt90.w).toBeGreaterThan(c1e.textAt90.h * 3)
+  expect(c1e.stampAt90.w).toBeGreaterThan(c1e.stampAt90.h)
+  expect(c1e.textAt180.h / c1e.textAt90.w).toBeGreaterThan(0.92)
+  expect(c1e.textAt180.h / c1e.textAt90.w).toBeLessThan(1.08)
+  expect(c1e.stampAt180.h / c1e.stampAt90.w).toBeGreaterThan(0.95)
+  expect(c1e.stampAt180.h / c1e.stampAt90.w).toBeLessThan(1.05)
+  expect(c1e.text90AppRot).toBe(90)
+  expect(c1e.stamp90AppRot).toBe(90)
+
+  // Case 1h assertions: non-zero origin MediaBox/CropBox + inherited /Rotate
+  const c1h = result.case1h as {
+    before: { w: number; h: number }
+    after: { w: number; h: number }
+    reopenedRectMatch: boolean
+    inhRotateAfter: number
+    inhAppRot: number
+  }
+  expect(c1h.after.h / c1h.before.w).toBeGreaterThan(0.92)
+  expect(c1h.after.h / c1h.before.w).toBeLessThan(1.08)
+  expect(c1h.reopenedRectMatch).toBe(true)
+  expect(c1h.inhRotateAfter).toBe(180)
+  expect(c1h.inhAppRot).toBe(90)
 
   expect(pageErrors).toEqual([])
 })

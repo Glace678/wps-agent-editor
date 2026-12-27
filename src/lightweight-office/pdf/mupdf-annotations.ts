@@ -1,8 +1,8 @@
-import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfStampPreviewResult, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
-import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
+import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfRotation, PdfStampPreviewResult, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeAppearanceRotation, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
-import { normalizeRect, pageBounds } from './mupdf-geometry'
+import { getPageRotation, normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
 
@@ -31,6 +31,7 @@ export function readWaeRecord(
   pageIndex: number,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
   includeImagePreview: ImagePreviewSelection,
+  fallbackAppearanceRotation?: PdfRotation,
 ): PdfAnnotationRecord | null {
   const match = WAE_NAME_PATTERN.exec(annotation.getName())
   if (!match) return null
@@ -50,6 +51,9 @@ export function readWaeRecord(
       if (payload.id !== match[1] || !validNormalizedRect(payload.rect)) return null
 
       const rect = normalizeRect(page, annotation.getRect())
+      const appearanceRotation = sanitizeAppearanceRotation(payload.appearanceRotation)
+        ?? fallbackAppearanceRotation
+        ?? getPageRotation(page)
       if (kind === 'Text' && annotation.getType() === 'FreeText' && validFontDescriptor(payload.font)) {
         const color = sanitizeHexColor(payload.color, '#000000')
         const contents = annotation.getContents()
@@ -81,6 +85,7 @@ export function readWaeRecord(
             ? payload.letterSpacingPt : undefined,
           underline: payload.underline === true,
           color,
+          appearanceRotation,
         }
       }
 
@@ -94,6 +99,7 @@ export function readWaeRecord(
           pageIndex,
           rect,
           mimeType,
+          appearanceRotation,
         }
         const shouldIncludePreview = includeImagePreview === true
           || (includeImagePreview !== false && includeImagePreview.has(match[1]))
@@ -666,11 +672,13 @@ export function writeMetadata(
           ...(record.letterSpacingPt ? { letterSpacingPt: record.letterSpacingPt } : {}),
           underline: record.underline,
           color: record.color,
+          ...(record.appearanceRotation !== undefined ? { appearanceRotation: record.appearanceRotation } : {}),
         }
       : {
           id: record.id,
           rect: record.rect,
           mimeType: record.mimeType,
+          ...(record.appearanceRotation !== undefined ? { appearanceRotation: record.appearanceRotation } : {}),
         }
     const metadata = own(state.document.newDictionary())
     metadata.put('Version', own(state.document.newInteger(WAE_METADATA_VERSION)))

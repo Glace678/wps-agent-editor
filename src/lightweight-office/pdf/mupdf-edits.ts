@@ -1,11 +1,11 @@
-import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfBatchReplaceStep, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
+import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfBatchReplaceStep, PdfImageAnnotationRecord, PdfNormalizedRect, PdfRotation, PdfTextAnnotationRecord } from './mupdf-protocol'
 import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeRect, pageBounds } from './mupdf-geometry'
-import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord } from './mupdf-annotations'
-import { applyStampAppearance, applyTextAppearance, reorientExistingAnnotationAppearance, updateStampAppearanceRect } from './mupdf-appearance'
+import { denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
+import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord, writeMetadata } from './mupdf-annotations'
+import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { removeTargetedPageImage } from './mupdf-image-delete'
 
 /**
@@ -158,7 +158,19 @@ export function updateAnnotationGeometry(
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
     if (record.type === 'text') {
-      applyTextAppearance(state, located.page, located.annotation, record)
+      const pageRotation = getPageRotation(located.page)
+      const existing = record.appearanceRotation === undefined
+        ? readWaeRecord(located.page, located.pageIndex, located.annotation, false)
+        : null
+      const appearanceRotation = record.appearanceRotation ?? existing?.appearanceRotation ?? pageRotation
+      if (appearanceRotation !== pageRotation) {
+        updateTextAppearanceRect(state, located.page, located.annotation, {
+          ...record,
+          appearanceRotation,
+        })
+      } else {
+        applyTextAppearance(state, located.page, located.annotation, record)
+      }
     } else {
       updateStampAppearanceRect(state, located.page, located.annotation, record)
     }
@@ -433,22 +445,26 @@ export function rotatePages(
     }
   }
   for (const pageIndex of unique) {
+    let previousRotation: PdfRotation = 0
     withPdfHandles((own) => {
       const pageObj = own(state.document.findPage(pageIndex))
       const rotateObj = own(pageObj.getInheritable('Rotate'))
       const current = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+      previousRotation = normalizePdfRotation(current)
       const next = (((current + delta) % 360) + 360) % 360
       pageObj.put('Rotate', own(state.document.newInteger(next)))
     })
-    // Re-orient existing WAE annotation appearances on this page for the new /Rotate.
+    // Keep each existing WAE annotation's PDF user-space /Rect and /AP /N
+    // unchanged so MuPDF rotates it naturally with /Rotate, and synchronize
+    // only WAE.Payload.rect (preserving appearanceRotation) to the new visual rect.
     const page = state.document.loadPage(pageIndex)
     try {
       const annotations = page.getAnnotations()
       try {
         for (const annotation of annotations) {
-          const record = readWaeRecord(page, pageIndex, annotation, false)
+          const record = readWaeRecord(page, pageIndex, annotation, false, previousRotation)
           if (record) {
-            reorientExistingAnnotationAppearance(state, page, annotation, record)
+            writeMetadata(state, annotation, record)
           }
         }
       } finally {
