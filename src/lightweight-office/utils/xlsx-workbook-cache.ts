@@ -34,13 +34,22 @@ interface CachedWorkbookEntry {
   modifiedAt: number | null
   sheets: Sheet[]
   fingerprint?: string
+  hasUnsupportedCharts?: boolean
+  unsupportedChartCount?: number
   estimatedBytes: number
   lastAccessedAt: number
+}
+
+export interface CachedWorkbookMetadata {
+  hasUnsupportedCharts?: boolean
+  unsupportedChartCount?: number
 }
 
 export interface CachedWorkbookHit {
   sheets: Sheet[]
   fingerprint?: string
+  hasUnsupportedCharts?: boolean
+  unsupportedChartCount?: number
 }
 
 const workbookCache = new Map<string, CachedWorkbookEntry>()
@@ -207,6 +216,8 @@ export function getCachedWorkbookEntry(
   return {
     sheets: cloneSheetsSnapshot(entry.sheets),
     fingerprint: entry.fingerprint,
+    hasUnsupportedCharts: entry.hasUnsupportedCharts,
+    unsupportedChartCount: entry.unsupportedChartCount,
   }
 }
 
@@ -226,6 +237,7 @@ export function setCachedWorkbookSheets(
   stat: FileBaselineStat | null | undefined,
   sheets: readonly Sheet[],
   fingerprint?: string,
+  metadata?: CachedWorkbookMetadata,
 ): void {
   if (!stat || stat.modifiedAt == null || sheets.length === 0) return
   const estimatedBytes = estimateWorkbookSheetsBytes(sheets)
@@ -248,6 +260,8 @@ export function setCachedWorkbookSheets(
     modifiedAt: stat.modifiedAt,
     sheets: cloneSheetsSnapshot(sheets),
     fingerprint,
+    hasUnsupportedCharts: metadata?.hasUnsupportedCharts,
+    unsupportedChartCount: metadata?.unsupportedChartCount,
     estimatedBytes,
     lastAccessedAt: Date.now(),
   })

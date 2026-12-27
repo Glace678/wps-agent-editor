@@ -103,11 +103,33 @@ impl FontBytesCache {
         self.total_bytes = self.total_bytes.saturating_add(size);
         self.entries.push_back((font_id, data));
     }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
 }
 
 fn font_bytes_cache() -> &'static parking_lot::Mutex<FontBytesCache> {
     static CACHE: OnceLock<parking_lot::Mutex<FontBytesCache>> = OnceLock::new();
     CACHE.get_or_init(|| parking_lot::Mutex::new(FontBytesCache::default()))
+}
+
+pub fn clear_font_bytes_cache() {
+    font_bytes_cache().lock().clear();
+}
+
+#[cfg(test)]
+pub(crate) fn font_bytes_cache_stats() -> (usize, usize) {
+    let guard = font_bytes_cache().lock();
+    (guard.entries.len(), guard.total_bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_font_bytes_for_test(font_id: &str, data: Vec<u8>) {
+    font_bytes_cache()
+        .lock()
+        .insert(font_id.to_owned(), Arc::from(data));
 }
 
 const ENGLISH_FONT_LANGUAGES: &[Language] = &[Language::English_UnitedStates];
@@ -118,6 +140,14 @@ const CHINESE_FONT_LANGUAGES: &[Language] = &[
     Language::Chinese_HongKongSAR,
     Language::Chinese_MacaoSAR,
 ];
+const TRADITIONAL_CHINESE_FONT_LANGUAGES: &[Language] = &[
+    Language::Chinese_Taiwan,
+    Language::Chinese_HongKongSAR,
+    Language::Chinese_MacaoSAR,
+    Language::Chinese_PeoplesRepublicOfChina,
+    Language::Chinese_Singapore,
+];
+const KOREAN_FONT_LANGUAGES: &[Language] = &[Language::Korean_Korea];
 const JAPANESE_FONT_LANGUAGES: &[Language] = &[Language::Japanese_Japan];
 const SPANISH_FONT_LANGUAGES: &[Language] = &[
     Language::Spanish_ModernSort_Spain,
@@ -131,7 +161,9 @@ const ARABIC_FONT_LANGUAGES: &[Language] = &[Language::Arabic_SaudiArabia];
 
 fn preferred_font_languages(language: Option<&str>) -> &'static [Language] {
     match language.unwrap_or("en").to_ascii_lowercase().as_str() {
-        "zh-cn" | "zh" => CHINESE_FONT_LANGUAGES,
+        "zh-cn" | "zh" | "zh-hans" => CHINESE_FONT_LANGUAGES,
+        "zh-tw" | "zh-hk" | "zh-hant" => TRADITIONAL_CHINESE_FONT_LANGUAGES,
+        "ko" | "ko-kr" => KOREAN_FONT_LANGUAGES,
         "ja" | "ja-jp" => JAPANESE_FONT_LANGUAGES,
         "es" | "es-es" => SPANISH_FONT_LANGUAGES,
         "pt" | "pt-br" => PORTUGUESE_FONT_LANGUAGES,
@@ -143,21 +175,55 @@ fn preferred_font_languages(language: Option<&str>) -> &'static [Language] {
     }
 }
 
+fn canonical_family_name(families: &[(String, Language)]) -> Option<&str> {
+    families
+        .iter()
+        .find(|(name, lang)| *lang == Language::English_UnitedStates && !name.trim().is_empty())
+        .or_else(|| {
+            families
+                .iter()
+                .find(|(name, _)| !name.trim().is_empty() && name.is_ascii())
+        })
+        .or_else(|| families.iter().find(|(name, _)| !name.trim().is_empty()))
+        .map(|(name, _)| name.trim())
+}
+
+fn format_face_name(weight: u16, style: fontdb::Style) -> String {
+    let weight_label = match weight {
+        ..=149 => "Thin",
+        150..=249 => "ExtraLight",
+        250..=349 => "Light",
+        350..=449 => "Regular",
+        450..=549 => "Medium",
+        550..=649 => "SemiBold",
+        650..=749 => "Bold",
+        750..=849 => "ExtraBold",
+        850.. => "Black",
+    };
+
+    match (weight_label, style) {
+        ("Regular", fontdb::Style::Italic) => "Italic".to_owned(),
+        ("Regular", fontdb::Style::Oblique) => "Oblique".to_owned(),
+        (label, fontdb::Style::Italic) => format!("{label} Italic"),
+        (label, fontdb::Style::Oblique) => format!("{label} Oblique"),
+        (label, fontdb::Style::Normal) => label.to_owned(),
+    }
+}
+
 fn localized_family_name<'a>(
     families: &'a [(String, Language)],
     language: Option<&str>,
 ) -> Option<&'a str> {
     for preferred in preferred_font_languages(language) {
-        if let Some((name, _)) = families.iter().find(|(_, lang)| lang == preferred) {
-            return Some(name.as_str());
+        if let Some((name, _)) = families
+            .iter()
+            .find(|(name, lang)| lang == preferred && !name.trim().is_empty())
+        {
+            return Some(name.trim());
         }
     }
 
-    families
-        .iter()
-        .find(|(_, lang)| *lang == Language::English_UnitedStates)
-        .or_else(|| families.first())
-        .map(|(name, _)| name.as_str())
+    canonical_family_name(families)
 }
 
 fn catalog() -> &'static FontCatalog {
@@ -188,23 +254,15 @@ fn build_catalog() -> FontCatalog {
     let mut open_files: HashMap<PathBuf, File> = HashMap::new();
 
     for face in database.faces() {
-        let Some((family_name, _)) = face.families.first() else {
+        let Some(family_name) = canonical_family_name(&face.families) else {
             continue;
         };
-        if family_name.trim().is_empty() {
-            continue;
-        }
         let style = match face.style {
             fontdb::Style::Normal => "normal",
             fontdb::Style::Italic => "italic",
             fontdb::Style::Oblique => "oblique",
         };
-        let face_name = match (face.weight.0 >= 700, face.style) {
-            (true, fontdb::Style::Italic | fontdb::Style::Oblique) => "Bold Italic",
-            (true, _) => "Bold",
-            (false, fontdb::Style::Italic | fontdb::Style::Oblique) => "Italic",
-            _ => "Regular",
-        };
+        let face_name = format_face_name(face.weight.0, face.style);
         let (embedding, subset_allowed, outline_embedding_allowed) = match &face.source {
             Source::File(path) | Source::SharedFile(path, _) => {
                 read_font_permissions_fast(path, face.index, &mut open_files).unwrap_or_else(|| {
@@ -220,8 +278,8 @@ fn build_catalog() -> FontCatalog {
             font_id,
             source: face.source.clone(),
             families: face.families.clone(),
-            family_name: family_name.clone(),
-            face_name: face_name.to_owned(),
+            family_name: family_name.to_owned(),
+            face_name,
             face_index: face.index,
             weight: face.weight.0,
             style,
@@ -550,6 +608,149 @@ mod tests {
     }
 
     #[test]
+    fn canonical_family_name_prefers_english_us_then_ascii_then_first_non_empty() {
+        let localized_first = vec![
+            ("宋体".to_owned(), Language::Chinese_PeoplesRepublicOfChina),
+            ("SimSun".to_owned(), Language::English_UnitedStates),
+        ];
+        assert_eq!(canonical_family_name(&localized_first), Some("SimSun"));
+
+        let ascii_without_en_us = vec![
+            ("微軟正黑體".to_owned(), Language::Chinese_Taiwan),
+            (
+                "Microsoft JhengHei".to_owned(),
+                Language::English_UnitedKingdom,
+            ),
+        ];
+        assert_eq!(
+            canonical_family_name(&ascii_without_en_us),
+            Some("Microsoft JhengHei")
+        );
+
+        let non_ascii_only = vec![
+            ("   ".to_owned(), Language::English_UnitedStates),
+            (
+                "方正书宋".to_owned(),
+                Language::Chinese_PeoplesRepublicOfChina,
+            ),
+        ];
+        assert_eq!(canonical_family_name(&non_ascii_only), Some("方正书宋"));
+
+        let empty_only = vec![("   ".to_owned(), Language::English_UnitedStates)];
+        assert_eq!(canonical_family_name(&empty_only), None);
+        assert_eq!(canonical_family_name(&[]), None);
+    }
+
+    #[test]
+    fn preferred_font_languages_supports_zh_hans_traditional_chinese_and_korean() {
+        assert_eq!(
+            preferred_font_languages(Some("zh-Hans")),
+            CHINESE_FONT_LANGUAGES
+        );
+
+        for tag in ["zh-tw", "zh-TW", "zh-hk", "zh-HK", "zh-hant", "zh-Hant"] {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                &[
+                    Language::Chinese_Taiwan,
+                    Language::Chinese_HongKongSAR,
+                    Language::Chinese_MacaoSAR,
+                    Language::Chinese_PeoplesRepublicOfChina,
+                    Language::Chinese_Singapore,
+                ],
+                "unexpected preference order for {tag}"
+            );
+        }
+
+        for tag in ["ko", "ko-kr", "ko-KR"] {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                &[Language::Korean_Korea],
+                "unexpected preference order for {tag}"
+            );
+        }
+
+        let zh_families = vec![
+            ("SimSun".to_owned(), Language::English_UnitedStates),
+            ("宋体".to_owned(), Language::Chinese_PeoplesRepublicOfChina),
+            ("宋體".to_owned(), Language::Chinese_Taiwan),
+        ];
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-Hans")),
+            Some("宋体")
+        );
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-TW")),
+            Some("宋體")
+        );
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-Hant")),
+            Some("宋體")
+        );
+
+        let hk_fallback_families = vec![
+            ("MingLiU".to_owned(), Language::English_UnitedStates),
+            ("細明體_HKSCS".to_owned(), Language::Chinese_HongKongSAR),
+            (
+                "细明体".to_owned(),
+                Language::Chinese_PeoplesRepublicOfChina,
+            ),
+        ];
+        assert_eq!(
+            localized_family_name(&hk_fallback_families, Some("zh-HK")),
+            Some("細明體_HKSCS")
+        );
+
+        let ko_families = vec![
+            ("Malgun Gothic".to_owned(), Language::English_UnitedStates),
+            ("맑은 고딕".to_owned(), Language::Korean_Korea),
+        ];
+        assert_eq!(
+            localized_family_name(&ko_families, Some("ko")),
+            Some("맑은 고딕")
+        );
+        assert_eq!(
+            localized_family_name(&ko_families, Some("ko-KR")),
+            Some("맑은 고딕")
+        );
+    }
+
+    #[test]
+    fn format_face_name_preserves_opentype_weights_and_styles() {
+        let cases = [
+            (100, fontdb::Style::Normal, "Thin"),
+            (149, fontdb::Style::Normal, "Thin"),
+            (150, fontdb::Style::Normal, "ExtraLight"),
+            (200, fontdb::Style::Normal, "ExtraLight"),
+            (300, fontdb::Style::Normal, "Light"),
+            (300, fontdb::Style::Italic, "Light Italic"),
+            (300, fontdb::Style::Oblique, "Light Oblique"),
+            (400, fontdb::Style::Normal, "Regular"),
+            (400, fontdb::Style::Italic, "Italic"),
+            (400, fontdb::Style::Oblique, "Oblique"),
+            (500, fontdb::Style::Normal, "Medium"),
+            (500, fontdb::Style::Italic, "Medium Italic"),
+            (600, fontdb::Style::Normal, "SemiBold"),
+            (600, fontdb::Style::Italic, "SemiBold Italic"),
+            (700, fontdb::Style::Normal, "Bold"),
+            (700, fontdb::Style::Italic, "Bold Italic"),
+            (700, fontdb::Style::Oblique, "Bold Oblique"),
+            (800, fontdb::Style::Normal, "ExtraBold"),
+            (800, fontdb::Style::Italic, "ExtraBold Italic"),
+            (900, fontdb::Style::Normal, "Black"),
+            (900, fontdb::Style::Oblique, "Black Oblique"),
+        ];
+
+        for (weight, style, expected) in cases {
+            assert_eq!(
+                format_face_name(weight, style),
+                expected,
+                "weight={weight}, style={style:?}"
+            );
+        }
+    }
+
+    #[test]
     fn opaque_ids_do_not_expose_font_paths() {
         let id = opaque_font_id(
             &Source::File(std::path::PathBuf::from("/private/fonts/example.ttf")),
@@ -823,5 +1024,29 @@ mod tests {
                 "TTC face {face_index} fast OS/2 permissions diverged from ttf-parser"
             );
         }
+    }
+
+    #[test]
+    fn clear_font_bytes_cache_drops_payloads_and_resets_total_bytes() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
+
+        let mut local = FontBytesCache::default();
+        let payload = Arc::<[u8]>::from(vec![7u8; 64 * 1024]);
+        let weak = Arc::downgrade(&payload);
+        local.insert("font-local".to_owned(), payload);
+        assert_eq!(local.entries.len(), 1);
+        assert_eq!(local.total_bytes, 64 * 1024);
+
+        local.clear();
+        assert!(local.entries.is_empty());
+        assert_eq!(local.total_bytes, 0);
+        assert!(weak.upgrade().is_none());
+
+        clear_font_bytes_cache();
+        insert_font_bytes_for_test("font-global", vec![9u8; 32 * 1024]);
+        assert_eq!(font_bytes_cache_stats(), (1, 32 * 1024));
+
+        clear_font_bytes_cache();
+        assert_eq!(font_bytes_cache_stats(), (0, 0));
     }
 }
