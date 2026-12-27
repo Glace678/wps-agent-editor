@@ -35,7 +35,7 @@ pub struct ProviderModel {
     pub reasoning: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
 #[serde(rename_all = "kebab-case")]
@@ -490,15 +490,18 @@ impl ProviderStore {
         if provider.created_at == 0 {
             provider.created_at = unix_millis();
         }
-        let mut providers = self.custom.write();
-        let mut candidate = providers.clone();
-        if let Some(existing) = candidate.iter_mut().find(|item| item.id == provider.id) {
-            *existing = provider.clone();
-        } else {
-            candidate.push(provider.clone());
+        {
+            let mut providers = self.custom.write();
+            let mut candidate = providers.clone();
+            if let Some(existing) = candidate.iter_mut().find(|item| item.id == provider.id) {
+                *existing = provider.clone();
+            } else {
+                candidate.push(provider.clone());
+            }
+            self.persist_custom(&candidate)?;
+            *providers = candidate;
         }
-        self.persist_custom(&candidate)?;
-        *providers = candidate;
+        crate::agents::provider::invalidate_unsupported_features_for_provider(&provider.id);
         Ok(provider)
     }
 
@@ -529,6 +532,7 @@ impl ProviderStore {
             if has_stored_key {
                 self.remove_api_key(id).await?;
             }
+            crate::agents::provider::invalidate_unsupported_features_for_provider(id);
         }
         Ok(removed)
     }

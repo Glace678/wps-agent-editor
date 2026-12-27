@@ -2425,6 +2425,7 @@ fn downgrade_cache_lru_evicts_only_single_least_recently_used_entry() {
     let now = Instant::now();
     let make_key = |idx: usize| UnsupportedFeatureKey {
         provider_id: "anthropic".to_owned(),
+        protocol: ProviderProtocol::Anthropic,
         api: "https://api.anthropic.com".to_owned(),
         model: format!("model-{idx}"),
         credential_fingerprint: "fp".to_owned(),
@@ -2472,6 +2473,7 @@ fn downgrade_cache_expires_flags_lazily_after_ttl() {
     let t0 = Instant::now();
     let key = UnsupportedFeatureKey {
         provider_id: "anthropic".to_owned(),
+        protocol: ProviderProtocol::Anthropic,
         api: "https://api.anthropic.com".to_owned(),
         model: "claude-sonnet-4-6".to_owned(),
         credential_fingerprint: "fp-ttl".to_owned(),
@@ -2873,4 +2875,358 @@ async fn transient_cache_control_400_retries_once_without_poisoning_shared_cache
     assert_eq!(turn2.text, "turn-2-with-cache");
     server.join().unwrap();
     invalidate_unsupported_features_for_provider(&provider.id);
+}
+
+#[test]
+fn downgrade_cache_separates_identical_entries_across_protocols() {
+    let provider_id = "custom-protocol-isolation-test";
+    let api = "https://proxy.example.com/v1";
+    let model = "claude-sonnet-4-6";
+    let cred_fp = credential_fingerprint(Some("test-key-protocol-isolation"));
+
+    let openai_provider = ResolvedProvider {
+        id: provider_id.to_owned(),
+        api: api.to_owned(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let anthropic_provider = ResolvedProvider {
+        id: provider_id.to_owned(),
+        api: api.to_owned(),
+        protocol: ProviderProtocol::Anthropic,
+        is_local: false,
+    };
+
+    assert_ne!(
+        unsupported_feature_cache_key(&openai_provider, model, &cred_fp),
+        unsupported_feature_cache_key(&anthropic_provider, model, &cred_fp)
+    );
+
+    invalidate_unsupported_features_for_provider(provider_id);
+    record_unsupported_features(
+        &openai_provider,
+        model,
+        &cred_fp,
+        FEAT_THINKING | FEAT_CACHE_CONTROL,
+    );
+
+    assert_eq!(
+        cached_unsupported_features(&openai_provider, model, &cred_fp),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+    assert_eq!(
+        cached_unsupported_features(&anthropic_provider, model, &cred_fp),
+        0,
+        "switching protocol must not inherit prior protocol downgrade flags"
+    );
+
+    record_unsupported_features(&anthropic_provider, model, &cred_fp, FEAT_THINKING);
+    assert_eq!(
+        cached_unsupported_features(&anthropic_provider, model, &cred_fp),
+        FEAT_THINKING
+    );
+    assert_eq!(
+        cached_unsupported_features(&openai_provider, model, &cred_fp),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+
+    invalidate_unsupported_features_for_provider(provider_id);
+}
+
+#[tokio::test]
+async fn custom_save_and_keyless_custom_delete_invalidate_downgrade_cache() {
+    use crate::providers::store::CustomProviderConfig;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+
+    let custom_id = "custom-cache-invalidation-test";
+    let other_id = "custom-cache-invalidation-other";
+    let api = "http://127.0.0.1:11434/v1";
+    let model = "claude-sonnet-4-6";
+
+    let saved = store
+        .custom_save(CustomProviderConfig {
+            id: custom_id.to_owned(),
+            name: "Local Proxy".to_owned(),
+            base_url: api.to_owned(),
+            default_model: model.to_owned(),
+            models: Vec::new(),
+            protocol: ProviderProtocol::OpenaiCompatible,
+            created_at: 1,
+        })
+        .unwrap();
+
+    let openai_resolved = ResolvedProvider {
+        id: saved.id.clone(),
+        api: saved.base_url.clone(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: true,
+    };
+    let other_resolved = ResolvedProvider {
+        id: other_id.to_owned(),
+        api: api.to_owned(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: true,
+    };
+
+    invalidate_unsupported_features_for_provider(custom_id);
+    invalidate_unsupported_features_for_provider(other_id);
+
+    record_unsupported_features(
+        &openai_resolved,
+        model,
+        "local",
+        FEAT_THINKING | FEAT_CACHE_CONTROL,
+    );
+    record_unsupported_features(&other_resolved, model, "local", FEAT_CACHE_CONTROL);
+    assert_eq!(
+        cached_unsupported_features(&openai_resolved, model, "local"),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+
+    // Editing the custom provider (e.g. changing protocol) must clear cached flags.
+    let mut updated = saved.clone();
+    updated.protocol = ProviderProtocol::Anthropic;
+    store.custom_save(updated).unwrap();
+    assert_eq!(
+        cached_unsupported_features(&openai_resolved, model, "local"),
+        0,
+        "custom_save must invalidate cached downgrade flags for the saved provider"
+    );
+    assert_eq!(
+        cached_unsupported_features(&other_resolved, model, "local"),
+        FEAT_CACHE_CONTROL,
+        "custom_save must not affect other providers"
+    );
+
+    // Re-populate cache for the keyless custom provider and delete it.
+    let anthropic_resolved = ResolvedProvider {
+        id: saved.id.clone(),
+        api: saved.base_url.clone(),
+        protocol: ProviderProtocol::Anthropic,
+        is_local: true,
+    };
+    record_unsupported_features(
+        &anthropic_resolved,
+        model,
+        "local",
+        FEAT_THINKING | FEAT_CACHE_CONTROL,
+    );
+    assert_eq!(
+        cached_unsupported_features(&anthropic_resolved, model, "local"),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+
+    assert!(store.custom_delete(&saved.id).await.unwrap());
+    assert_eq!(
+        cached_unsupported_features(&anthropic_resolved, model, "local"),
+        0,
+        "keyless custom_delete must invalidate cached downgrade flags"
+    );
+    assert_eq!(
+        cached_unsupported_features(&other_resolved, model, "local"),
+        FEAT_CACHE_CONTROL,
+        "custom_delete must not affect other providers"
+    );
+
+    invalidate_unsupported_features_for_provider(other_id);
+}
+
+#[test]
+fn detect_rejected_features_tightens_400_classifiers_and_blocks_validation_poisoning() {
+    let anth_body = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 4096,
+        "system": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral" } }],
+        "thinking": { "type": "enabled", "budget_tokens": 8192 },
+        "output_config": { "effort": "high" },
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello", "cache_control": { "type": "ephemeral" } }] }]
+    });
+    let openai_body = json!({
+        "model": "claude-sonnet-4-6",
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "reasoning_effort": "high",
+        "thinking": { "type": "enabled", "budget_tokens": 4096 },
+        "reasoning": { "effort": "high" },
+        "prompt_cache_key": "conv-1",
+        "messages": [
+            { "role": "developer", "content": "rules" },
+            { "role": "assistant", "content": "prev", "reasoning_content": "thought" },
+            { "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": { "type": "ephemeral" } }] }
+        ]
+    });
+
+    let err_400 = |msg: &str| {
+        AppError::new(
+            codes::PROVIDER_HTTP_ERROR,
+            format!("Provider returned HTTP 400 Bad Request: {msg}"),
+        )
+        .with_details(json!({ "status": 400 }))
+    };
+
+    // Genuine unsupported-parameter errors must still classify as persistent.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("thinking: Extra inputs are not permitted"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_THINKING,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("unsupported parameter: output_config"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_OUTPUT_CONFIG,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("unrecognized key: cache_control"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_CACHE_CONTROL,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("unknown parameter: stream_options"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_STREAM_OPTIONS,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("unsupported field: reasoning_effort"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_REASONING_EFFORT,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("invalid role: 'developer' is not one of ['system', 'user', 'assistant']"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_DEVELOPER_ROLE,
+            transient: 0,
+        }
+    );
+
+    // Request-level parameter validation errors must never produce persistent downgrades.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("max_tokens must be greater than thinking.budget_tokens"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("max_tokens must be greater than thinking.budget_tokens"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("thinking.budget_tokens: Input should be greater than or equal to 1024"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("temperature may only be set to 1 when thinking is enabled"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+
+    // Block-placement cache_control errors (even when mentioning "thinking" or "not supported on")
+    // must classify as transient FEAT_CACHE_CONTROL only — never persistent and never FEAT_THINKING.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("messages.1.content.0: cache_control cannot be set on thinking blocks"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: 0,
+            transient: FEAT_CACHE_CONTROL,
+        }
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("cache_control is not supported on thinking blocks"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: 0,
+            transient: FEAT_CACHE_CONTROL,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("messages.1.content.0: cache_control cannot be set on thinking blocks"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: 0,
+            transient: FEAT_CACHE_CONTROL,
+        }
+    );
+
+    // Bare substring mentions without unsupported-feature signals must be ignored.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("best effort request validation failed"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("please contact the developer with request id 12345"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("thinking took too long before cancellation"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
 }
