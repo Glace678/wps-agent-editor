@@ -80,15 +80,11 @@ pub fn run() {
                 let Some(state) = window.app_handle().try_state::<AppState>() else {
                     return;
                 };
-                let mut guard = state.window_guard.lock();
-                if guard.take_close_allowed(window.label()) {
-                    // The renderer already resolved every dirty tab in this window.
-                    return;
+                if should_prevent_native_close(&state.window_guard, window.label(), || {
+                    window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ())
+                }) {
+                    api.prevent_close();
                 }
-                // Block the native close and ask the renderer to walk its dirty
-                // tabs; it closes for real via app_close_confirmed (wps_10 A1).
-                api.prevent_close();
-                let _ = window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ());
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
@@ -137,7 +133,7 @@ pub fn run() {
                             .bump_occlusion_generation(window.label())
                     });
                     let window_handle = window.clone();
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn_blocking(move || {
                         let visible = window_handle.is_visible().unwrap_or(true);
                         let minimized = window_handle.is_minimized().unwrap_or(false);
                         let occluded = !visible || minimized;
@@ -307,6 +303,31 @@ pub fn run() {
         });
 }
 
+fn should_prevent_native_close<E: std::fmt::Display>(
+    window_guard: &parking_lot::Mutex<window_guard::WindowGuard>,
+    label: &str,
+    emit: impl FnOnce() -> Result<(), E>,
+) -> bool {
+    let close_allowed = window_guard.lock().take_close_allowed(label);
+    if close_allowed {
+        // The renderer already resolved every dirty tab in this window.
+        return false;
+    }
+    // Ask the renderer to walk its dirty tabs; it closes for real via
+    // app_close_confirmed (wps_10 A1). Only prevent native close when IPC
+    // delivery succeeds so a dead or disconnected renderer never wedges the window.
+    match emit() {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "Failed to emit {} to window '{label}': {error}; allowing native close",
+                commands::app::CLOSE_REQUESTED_EVENT
+            );
+            false
+        }
+    }
+}
+
 fn emit_window_occluded_if_changed(window: &tauri::Window, occluded: bool) {
     let should_emit = match window.app_handle().try_state::<AppState>() {
         Some(state) => state
@@ -385,10 +406,19 @@ fn handle_second_instance(
             ) {
                 Ok(grant) => {
                     state.enqueue_startup_file(window.label(), grant);
-                    let _ = window.emit_to(window.label(), "app:open-file", ());
+                    if let Err(error) = window.emit_to(window.label(), "app:open-file", ()) {
+                        log::warn!(
+                            "Failed to emit app:open-file to window '{}': {error}",
+                            window.label()
+                        );
+                    }
                 }
                 Err(error) => log::warn!("Cannot grant second-instance file: {error}"),
             }
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            return;
         }
     }
     commands::app::focus_main_window(app);
@@ -424,8 +454,74 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::find_second_instance_file_argument;
+    use super::{find_second_instance_file_argument, should_prevent_native_close};
+    use crate::window_guard::WindowGuard;
     use std::fs;
+
+    #[test]
+    fn close_requested_skips_emit_and_allows_native_close_when_already_confirmed() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+        window_guard.lock().mark_close_confirmed("main");
+
+        let mut emitted = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || -> Result<(), &str> {
+            emitted = true;
+            Ok(())
+        });
+
+        assert!(!prevent, "confirmed close must allow native close");
+        assert!(
+            !emitted,
+            "confirmed close must not emit another close-requested event"
+        );
+        assert!(
+            !window_guard.lock().take_close_allowed("main"),
+            "close confirmation token must be consumed"
+        );
+    }
+
+    #[test]
+    fn close_requested_prevents_native_close_and_drops_lock_when_emit_succeeds() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        let mut emitted = false;
+        let mut lock_free_during_emit = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || -> Result<(), &str> {
+            emitted = true;
+            lock_free_during_emit = window_guard.try_lock().is_some();
+            Ok(())
+        });
+
+        assert!(
+            prevent,
+            "successful close-requested IPC must prevent native close"
+        );
+        assert!(emitted, "unconfirmed close must emit close-requested event");
+        assert!(
+            lock_free_during_emit,
+            "window_guard mutex must be released before emitting IPC"
+        );
+    }
+
+    #[test]
+    fn close_requested_allows_native_close_and_drops_lock_when_emit_fails() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        let mut lock_free_during_emit = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || {
+            lock_free_during_emit = window_guard.try_lock().is_some();
+            Err("ipc channel closed")
+        });
+
+        assert!(
+            !prevent,
+            "failed close-requested IPC must not prevent native close"
+        );
+        assert!(
+            lock_free_during_emit,
+            "window_guard mutex must be released before emitting IPC"
+        );
+    }
 
     #[test]
     fn second_instance_never_opens_argv_zero_as_a_document() {
