@@ -2657,6 +2657,290 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertDataValidationConstraintsListFormulasAndCustomTime(): Promise<void> {
+  const workbook = new ExcelJS.Workbook()
+  const ws = workbook.addWorksheet('DvConstraints')
+  const dvApi = (ws as unknown as {
+    dataValidations: { add(address: string, validation: unknown): void }
+  }).dataValidations
+
+  // 1. allowBlank: false vs true (identical rule otherwise; must not coalesce).
+  dvApi.add('A1', {
+    type: 'whole',
+    operator: 'between',
+    allowBlank: false,
+    formulae: [1, 10],
+    showErrorMessage: true,
+    errorStyle: 'stop',
+  })
+  dvApi.add('A2', {
+    type: 'whole',
+    operator: 'between',
+    allowBlank: true,
+    formulae: [1, 10],
+    showErrorMessage: true,
+    errorStyle: 'stop',
+  })
+
+  // 2. errorStyle: warning & information (must not hard-block in Fortune, must keep showErrorMessage & errorStyle).
+  dvApi.add('B1', {
+    type: 'whole',
+    operator: 'greaterThan',
+    allowBlank: true,
+    formulae: [0],
+    showErrorMessage: true,
+    errorStyle: 'warning',
+    errorTitle: 'Warn Title',
+    error: 'Value should be positive',
+  })
+  dvApi.add('B2', {
+    type: 'whole',
+    operator: 'greaterThan',
+    allowBlank: true,
+    formulae: [0],
+    showErrorMessage: true,
+    errorStyle: 'information',
+    errorTitle: 'Info Title',
+    error: 'Positive value recommended',
+  })
+
+  // 3. promptTitle-only input message (no prompt body).
+  dvApi.add('C1', {
+    type: 'whole',
+    operator: 'between',
+    allowBlank: true,
+    formulae: [1, 100],
+    showInputMessage: true,
+    promptTitle: 'Required ID',
+  })
+
+  // 4. Formula / reference dropdown lists vs quoted literal dropdown lists.
+  dvApi.add('D1', { type: 'list', allowBlank: true, formulae: ['=Sheet2!$A:$A'] })
+  dvApi.add('D2', { type: 'list', allowBlank: true, formulae: ['=Sheet2!$1:$5'] })
+  dvApi.add('D3', { type: 'list', allowBlank: true, formulae: ['=MyNamedList'] })
+  dvApi.add('D4', { type: 'list', allowBlank: true, formulae: ['=INDIRECT(A1)'] })
+  dvApi.add('D5', { type: 'list', allowBlank: true, formulae: ['"Item1"'] })
+  dvApi.add('D6', { type: 'list', allowBlank: true, formulae: ['"MyNamedList"'] })
+  dvApi.add('D7', { type: 'list', allowBlank: true, formulae: ['"x,y,z"'] })
+
+  // 5. custom and time validations.
+  dvApi.add('E1', {
+    type: 'custom',
+    allowBlank: false,
+    formulae: ['=AND(C1>0,C1<100)'],
+    showErrorMessage: true,
+    errorStyle: 'stop',
+    errorTitle: 'Custom Invalid',
+    error: 'C1 must be between 1 and 99',
+  })
+  dvApi.add('E2', {
+    type: 'custom',
+    allowBlank: true,
+    formulae: ['"foo"="bar"'],
+  })
+  dvApi.add('F1', {
+    type: 'time',
+    operator: 'between',
+    allowBlank: true,
+    formulae: ['0.375', '0.75'],
+    showErrorMessage: true,
+    errorStyle: 'warning',
+  })
+  dvApi.add('F2', {
+    type: 'time',
+    operator: 'greaterThanOrEqual',
+    allowBlank: false,
+    formulae: ['0.5'],
+  })
+
+  const sourceBuffer = Uint8Array.from(new Uint8Array(await workbook.xlsx.writeBuffer())).buffer
+  const [imported] = await xlsxBufferToSheets(sourceBuffer)
+  const dv = imported.dataVerification as Record<string, Record<string, unknown>> | undefined
+  assert.ok(dv)
+
+  // Verify imported Fortune entries.
+  assert.equal(dv['0_0']?.allowBlank, false)
+  assert.equal(dv['1_0']?.allowBlank, true)
+  assert.equal(dv['0_0']?.prohibitInput, true)
+  assert.equal(dv['1_0']?.prohibitInput, true)
+
+  assert.equal(dv['0_1']?.prohibitInput, false)
+  assert.equal(dv['0_1']?.showErrorMessage, true)
+  assert.equal(dv['0_1']?.errorStyle, 'warning')
+  assert.equal(dv['1_1']?.prohibitInput, false)
+  assert.equal(dv['1_1']?.showErrorMessage, true)
+  assert.equal(dv['1_1']?.errorStyle, 'information')
+
+  assert.equal(dv['0_2']?.hintShow, true)
+  assert.equal(dv['0_2']?.hintText, undefined)
+  assert.equal(dv['0_2']?.promptTitle, 'Required ID')
+
+  assert.equal(dv['0_3']?.value1, 'Sheet2!$A:$A')
+  assert.equal(dv['0_3']?.listFormula, true)
+  assert.equal(dv['1_3']?.value1, 'Sheet2!$1:$5')
+  assert.equal(dv['1_3']?.listFormula, true)
+  assert.equal(dv['2_3']?.value1, 'MyNamedList')
+  assert.equal(dv['2_3']?.listFormula, true)
+  assert.equal(dv['3_3']?.value1, 'INDIRECT(A1)')
+  assert.equal(dv['3_3']?.listFormula, true)
+  assert.equal(dv['4_3']?.value1, 'Item1')
+  assert.equal(dv['4_3']?.listFormula, false)
+  assert.equal(dv['5_3']?.value1, 'MyNamedList')
+  assert.equal(dv['5_3']?.listFormula, false)
+  assert.equal(dv['6_3']?.value1, 'x,y,z')
+  assert.equal(dv['6_3']?.listFormula, false)
+
+  assert.equal(dv['0_4']?.type, 'custom')
+  assert.equal(dv['0_4']?.type2, '')
+  assert.equal(dv['0_4']?.value1, 'AND(C1>0,C1<100)')
+  assert.equal(dv['0_4']?.value2, '')
+  assert.equal(dv['0_4']?.allowBlank, false)
+  assert.equal(dv['1_4']?.type, 'custom')
+  assert.equal(dv['1_4']?.value1, '"foo"="bar"')
+
+  assert.equal(dv['0_5']?.type, 'time')
+  assert.equal(dv['0_5']?.type2, 'between')
+  assert.equal(dv['0_5']?.value1, '0.375')
+  assert.equal(dv['0_5']?.value2, '0.75')
+  assert.equal(dv['0_5']?.prohibitInput, false)
+  assert.equal(dv['1_5']?.type, 'time')
+  assert.equal(dv['1_5']?.type2, 'greaterOrEqualTo')
+  assert.equal(dv['1_5']?.value1, '0.5')
+  assert.equal(dv['1_5']?.allowBlank, false)
+
+  // Fortune Sheet validateCellData must safely return true for custom and time rules.
+  const ctx = { lang: 'en' } as unknown as Context
+  assert.equal(validateCellData(ctx, dv['0_4'], 'anything'), true)
+  assert.equal(validateCellData(ctx, dv['0_5'], '0.5'), true)
+
+  // Export and verify both ExcelJS model and raw XML.
+  const exportedBuffer = await sheetsToXlsxBuffer([imported])
+  const exportedXml = await readSheetDataValidationsXml(exportedBuffer)
+  assert.ok(exportedXml.includes('sqref="A1"'), 'A1 (allowBlank=false) must not coalesce with A2 (allowBlank=true)')
+  assert.ok(exportedXml.includes('sqref="A2"'), 'A2 (allowBlank=true) must remain separate from A1')
+  assert.ok(!/<dataValidation\b[^>]*allowBlank="1"[^>]*sqref="A1"/.test(exportedXml))
+  assert.ok(/<dataValidation\b[^>]*allowBlank="1"[^>]*sqref="A2"/.test(exportedXml))
+  assert.ok(exportedXml.includes('<formula1>AND(C1&gt;0,C1&lt;100)</formula1>'))
+
+  const reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(exportedBuffer as never)
+  const reloadedWs = reloaded.getWorksheet('DvConstraints')
+  assert.ok(reloadedWs)
+  const model = (reloadedWs as unknown as {
+    dataValidations: {
+      model: Record<string, {
+        type: string
+        operator?: string
+        allowBlank?: boolean
+        showErrorMessage?: boolean
+        showInputMessage?: boolean
+        errorStyle?: string
+        errorTitle?: string
+        error?: string
+        promptTitle?: string
+        prompt?: string
+        formulae: unknown[]
+      }>
+    }
+  }).dataValidations.model
+
+  assert.notEqual(model.A1?.allowBlank, true)
+  assert.equal(model.A2?.allowBlank, true)
+
+  assert.equal(model.B1?.showErrorMessage, true)
+  assert.equal(model.B1?.errorStyle, 'warning')
+  assert.equal(model.B1?.errorTitle, 'Warn Title')
+  assert.equal(model.B1?.error, 'Value should be positive')
+  assert.equal(model.B2?.showErrorMessage, true)
+  assert.equal(model.B2?.errorStyle, 'information')
+  assert.equal(model.B2?.errorTitle, 'Info Title')
+  assert.equal(model.B2?.error, 'Positive value recommended')
+
+  assert.equal(model.C1?.showInputMessage, true)
+  assert.equal(model.C1?.promptTitle, 'Required ID')
+  assert.equal(model.C1?.prompt, undefined)
+
+  assert.deepEqual(model.D1?.formulae, ['Sheet2!$A:$A'])
+  assert.deepEqual(model.D2?.formulae, ['Sheet2!$1:$5'])
+  assert.deepEqual(model.D3?.formulae, ['MyNamedList'])
+  assert.deepEqual(model.D4?.formulae, ['INDIRECT(A1)'])
+  assert.deepEqual(model.D5?.formulae, ['"Item1"'])
+  assert.deepEqual(model.D6?.formulae, ['"MyNamedList"'])
+  assert.deepEqual(model.D7?.formulae, ['"x,y,z"'])
+
+  assert.equal(model.E1?.type, 'custom')
+  assert.notEqual(model.E1?.allowBlank, true)
+  assert.deepEqual(model.E1?.formulae, ['AND(C1>0,C1<100)'])
+  assert.equal(model.E2?.type, 'custom')
+  assert.equal(model.E2?.allowBlank, true)
+  assert.deepEqual(model.E2?.formulae, ['"foo"="bar"'])
+
+  assert.equal(model.F1?.type, 'time')
+  assert.equal(model.F1?.operator, 'between')
+  assert.equal(model.F1?.allowBlank, true)
+  assert.equal(model.F1?.showErrorMessage, true)
+  assert.equal(model.F1?.errorStyle, 'warning')
+  assert.deepEqual(model.F1?.formulae, ['0.375', '0.75'])
+  assert.equal(model.F2?.type, 'time')
+  assert.equal(model.F2?.operator, 'greaterThanOrEqual')
+  assert.notEqual(model.F2?.allowBlank, true)
+  assert.deepEqual(model.F2?.formulae, ['0.5'])
+
+  // Direct Fortune-authored entries (without listFormula metadata) must still recognize
+  // whole-column, whole-row, explicit leading `=`, and balanced function calls while
+  // keeping plain literals and multi-item parenthesized literals quoted.
+  const authoredSheets: Sheet[] = [{
+    name: 'Authored',
+    id: 'authored-dv',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 10,
+    celldata: [],
+    dataVerification: {
+      '0_0': { type: 'dropdown', type2: 0, value1: 'Sheet2!$A:$A', value2: '' },
+      '1_0': { type: 'dropdown', type2: 0, value1: '$A:$A', value2: '' },
+      '2_0': { type: 'dropdown', type2: 0, value1: 'Sheet2!$1:$5', value2: '' },
+      '3_0': { type: 'dropdown', type2: 0, value1: 'INDIRECT(A1)', value2: '' },
+      '4_0': { type: 'dropdown', type2: 0, value1: 'OFFSET($A$1,0,0,COUNTA($A:$A),1)', value2: '' },
+      '5_0': { type: 'dropdown', type2: 0, value1: 'INDEX(Sheet2!$A:$C,0,1)', value2: '' },
+      '6_0': { type: 'dropdown', type2: 0, value1: '=MyNamedList', value2: '' },
+      '7_0': { type: 'dropdown', type2: 0, value1: 'Option(1),Option(2)', value2: '' },
+      '8_0': { type: 'dropdown', type2: 0, value1: 'Item1', value2: '' },
+      '9_0': { type: 'custom', type2: '', value1: '=A1>0', value2: '' },
+    },
+  }]
+  const authoredWb = new ExcelJS.Workbook()
+  await authoredWb.xlsx.load((await sheetsToXlsxBuffer(authoredSheets)) as never)
+  const authoredModel = (authoredWb.getWorksheet('Authored') as unknown as {
+    dataValidations: { model: Record<string, { type: string; formulae: unknown[] }> }
+  }).dataValidations.model
+  assert.deepEqual(authoredModel.A1?.formulae, ['Sheet2!$A:$A'])
+  assert.deepEqual(authoredModel.A2?.formulae, ['$A:$A'])
+  assert.deepEqual(authoredModel.A3?.formulae, ['Sheet2!$1:$5'])
+  assert.deepEqual(authoredModel.A4?.formulae, ['INDIRECT(A1)'])
+  assert.deepEqual(authoredModel.A5?.formulae, ['OFFSET($A$1,0,0,COUNTA($A:$A),1)'])
+  assert.deepEqual(authoredModel.A6?.formulae, ['INDEX(Sheet2!$A:$C,0,1)'])
+  assert.deepEqual(authoredModel.A7?.formulae, ['MyNamedList'])
+  assert.deepEqual(authoredModel.A8?.formulae, ['"Option(1),Option(2)"'])
+  assert.deepEqual(authoredModel.A9?.formulae, ['"Item1"'])
+  assert.equal(authoredModel.A10?.type, 'custom')
+  assert.deepEqual(authoredModel.A10?.formulae, ['A1>0'])
+
+  // Direct collectFortuneDataVerification with explicit showErrorMessage: false.
+  const directErrDv = collectFortuneDataVerification({
+    rowCount: 10,
+    columnCount: 5,
+    dataValidations: {
+      model: {
+        A1: { type: 'whole', operator: 'between', formulae: [1, 5], showErrorMessage: false, errorStyle: 'stop' },
+      },
+    },
+  } as unknown as ExcelJS.Worksheet) as Record<string, Record<string, unknown>> | undefined
+  assert.equal(directErrDv?.['0_0']?.prohibitInput, false)
+  assert.equal(directErrDv?.['0_0']?.showErrorMessage, false)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2669,6 +2953,7 @@ async function main() {
   await assertRenderBudgetAndSheetNameApostrophes()
   await assertBoundedValidationAndRangeCoalescing()
   await assertDateValidationOperatorsAndErrorMessages()
+  await assertDataValidationConstraintsListFormulasAndCustomTime()
   await assertBlankCellCommentsFallback()
   await assertCommentVisibilityRoundtripAndDirtyTracking()
   await assertConditionalFormatDxfAndRulesRoundtrip()

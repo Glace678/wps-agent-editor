@@ -311,6 +311,14 @@ function dvFormulaText(value: unknown): string {
   return text
 }
 
+/** Return true when a raw OOXML list formula is a quoted literal string (e.g. `"a,b,c"` or `="Q1"`). */
+function isQuotedListLiteral(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
+  return /^"(?:[^"]|"")*"$/.test(stripped)
+}
+
 /** Format a Date using UTC calendar fields so Excel dates never shift across time zones. */
 function formatUtcDateYmd(date: Date): string {
   const year = String(date.getUTCFullYear()).padStart(4, '0')
@@ -371,6 +379,7 @@ function toFortuneDataVerificationEntry(
     type?: string
     operator?: string
     formulae?: unknown[]
+    allowBlank?: boolean
     showErrorMessage?: boolean
     showInputMessage?: boolean
     promptTitle?: string
@@ -381,12 +390,15 @@ function toFortuneDataVerificationEntry(
   }
   if (!validation || !validation.type || !Array.isArray(validation.formulae)) return null
   const isDate = validation.type === 'date'
+  const isCustom = validation.type === 'custom'
   const operator = isDate
     ? DATE_DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
     : DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
   const formatBound = isDate ? dvDateFormulaText : dvFormulaText
-  const value1 = formatBound(validation.formulae[0])
-  const value2 = validation.formulae[1] !== undefined
+  const value1 = isCustom
+    ? String(validation.formulae[0] ?? '').replace(/^=/, '')
+    : formatBound(validation.formulae[0])
+  const value2 = !isCustom && validation.formulae[1] !== undefined
     ? formatBound(validation.formulae[1])
     : ''
 
@@ -413,21 +425,39 @@ function toFortuneDataVerificationEntry(
       type = 'date'
       type2 = operator ?? 'between'
       break
-    // custom expressions have no Fortune equivalent.
+    case 'time':
+      type = 'time'
+      type2 = operator ?? 'between'
+      break
+    case 'custom':
+      type = 'custom'
+      type2 = ''
+      break
     default:
       return null
   }
+
+  const hasPrompt = typeof validation.prompt === 'string' && validation.prompt.length > 0
+  const hasPromptTitle = typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0
+  const isStopErrorStyle = !validation.errorStyle || validation.errorStyle === 'stop'
 
   const entry: Record<string, unknown> = {
     type,
     type2,
     value1,
     value2,
-    prohibitInput: validation.showErrorMessage !== false,
-    hintShow: Boolean(validation.showInputMessage && validation.prompt),
+    allowBlank: validation.allowBlank === true,
+    prohibitInput: validation.showErrorMessage !== false && isStopErrorStyle,
+    hintShow: Boolean(validation.showInputMessage && (hasPrompt || hasPromptTitle)),
   }
-  if (entry.hintShow) entry.hintText = validation.prompt
-  if (typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0) {
+  if (validation.type === 'list' && value1.length > 0) {
+    entry.listFormula = !isQuotedListLiteral(validation.formulae[0])
+  }
+  if (typeof validation.showErrorMessage === 'boolean') {
+    entry.showErrorMessage = validation.showErrorMessage
+  }
+  if (entry.hintShow && hasPrompt) entry.hintText = validation.prompt
+  if (hasPromptTitle) {
     entry.promptTitle = validation.promptTitle
   }
   if (typeof validation.errorTitle === 'string' && validation.errorTitle.length > 0) {
@@ -562,16 +592,71 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   noEarlierThan: 'greaterThanOrEqual',
 }
 
-const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
+const SHEET_QUALIFIER_PREFIX = `(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\\u0080-\\uFFFF]+)!)?`
+const DROPDOWN_RANGE_REF_RE = new RegExp(
+  `^${SHEET_QUALIFIER_PREFIX}\\$?[A-Za-z]{1,3}\\$?[1-9]\\d{0,6}(?::\\$?[A-Za-z]{1,3}\\$?[1-9]\\d{0,6})?$`,
+)
+const DROPDOWN_COL_REF_RE = new RegExp(
+  `^${SHEET_QUALIFIER_PREFIX}\\$?[A-Za-z]{1,3}:\\$?[A-Za-z]{1,3}$`,
+)
+const DROPDOWN_ROW_REF_RE = new RegExp(
+  `^${SHEET_QUALIFIER_PREFIX}\\$?[1-9]\\d{0,6}:\\$?[1-9]\\d{0,6}$`,
+)
+const EXCEL_FUNC_CALL_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_.]*\(/
 
-function dropdownListFormula(value1: string): string {
+/** Return true when `text` is a single balanced Excel function call like `INDIRECT(A1)`. */
+function isExcelFunctionCall(text: string): boolean {
+  if (!text.endsWith(')') || !EXCEL_FUNC_CALL_PREFIX_RE.test(text)) return false
+  const openIdx = text.indexOf('(')
+  let depth = 0
+  let inQuotes = false
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          i += 1
+        } else {
+          inQuotes = false
+        }
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = true
+    } else if (ch === '(') {
+      depth += 1
+    } else if (ch === ')') {
+      depth -= 1
+      if (depth === 0) return i === text.length - 1
+      if (depth < 0) return false
+    }
+  }
+  return false
+}
+
+function dropdownListFormula(value1: string, listFormula?: boolean): string {
   const trimmed = value1.trim()
-  // Pass through explicit Excel cell/range references (ranges with `:`,
-  // cross-sheet references with `!`, or `$`-anchored cell refs) while quoting
-  // literal list items like `"Item1"` or `"Q1"` instead of mistaking them for refs.
   const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
-  if ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
-    && DROPDOWN_RANGE_REF_RE.test(stripped)) {
+  if (listFormula === true) {
+    return stripped
+  }
+  if (listFormula === false) {
+    return `"${value1.replace(/"/g, '""')}"`
+  }
+  // Pass through explicit leading `=`, Excel cell/range/column/row references,
+  // or balanced Excel function calls while quoting literal list items like
+  // `"Item1"` or `"Q1"` instead of mistaking them for references.
+  if (trimmed.startsWith('=')) {
+    return stripped
+  }
+  if (
+    ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
+      && DROPDOWN_RANGE_REF_RE.test(stripped))
+    || DROPDOWN_COL_REF_RE.test(stripped)
+    || DROPDOWN_ROW_REF_RE.test(stripped)
+    || isExcelFunctionCall(stripped)
+  ) {
     return stripped
   }
   return `"${value1.replace(/"/g, '""')}"`
@@ -596,8 +681,10 @@ function toExcelDataValidation(
   const value1 = String(entry.value1 ?? '')
   const value2 = String(entry.value2 ?? '')
   const base = {
-    allowBlank: true,
-    showErrorMessage: entry.prohibitInput !== false,
+    allowBlank: entry.allowBlank !== false,
+    showErrorMessage: typeof entry.showErrorMessage === 'boolean'
+      ? entry.showErrorMessage
+      : entry.prohibitInput !== false,
     showInputMessage: entry.hintShow === true,
     promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
       ? entry.promptTitle
@@ -615,9 +702,11 @@ function toExcelDataValidation(
   }
   const operator = FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between'
   switch (entry.type) {
-    case 'dropdown':
+    case 'dropdown': {
       if (!value1) return null
-      return { ...base, type: 'list', formulae: [dropdownListFormula(value1)] }
+      const listFormula = typeof entry.listFormula === 'boolean' ? entry.listFormula : undefined
+      return { ...base, type: 'list', formulae: [dropdownListFormula(value1, listFormula)] }
+    }
     case 'number_integer':
       return {
         ...base,
@@ -647,6 +736,18 @@ function toExcelDataValidation(
         operator,
         formulae: buildNumericDvFormulae(operator, value1, value2),
       }
+    case 'time':
+      return {
+        ...base,
+        type: 'time' as DataValidation['type'],
+        operator,
+        formulae: buildNumericDvFormulae(operator, value1, value2),
+      }
+    case 'custom': {
+      const formula = value1.replace(/^=/, '').trim()
+      if (!formula) return null
+      return { ...base, type: 'custom', formulae: [formula] }
+    }
     default:
       return null
   }
