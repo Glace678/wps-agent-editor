@@ -1353,7 +1353,7 @@ async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
         runtime
             .attachment_cache
             .lock()
-            .get("conv-pre-cancelled-turn")
+            .get(&(owner.to_owned(), "conv-pre-cancelled-turn".to_owned()))
             .is_none(),
         "pre-cancelled turn must not extract or cache attachments"
     );

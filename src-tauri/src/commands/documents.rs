@@ -299,6 +299,7 @@ fn save_document_response(history_warning: Option<String>) -> Value {
 
 async fn save_binary_and_seed_cache(
     history: &crate::files::history::HistoryStore,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
     path: &Path,
     data: &[u8],
 ) -> AppResult<Option<String>> {
@@ -306,6 +307,7 @@ async fn save_binary_and_seed_cache(
     let _save_guard = path_lock.lock().await;
     let history_warning = history.write_with_snapshot(path, data).await?;
     converter::seed_word_cache(path, data).await;
+    agent_runtime.evict_attachment_cache_for_path(path);
     Ok(history_warning)
 }
 
@@ -317,7 +319,8 @@ pub async fn documents_save_binary(
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
     let path = raw_request_path(&request, &state, window.label(), true)?;
-    let history_warning = save_binary_and_seed_cache(&state.files.history, &path, data).await?;
+    let history_warning =
+        save_binary_and_seed_cache(&state.files.history, &state.agent_runtime, &path, data).await?;
     Ok(save_document_response(history_warning))
 }
 
@@ -333,6 +336,19 @@ fn raw_binary_body(body: &InvokeBody) -> AppResult<&[u8]> {
     }
 }
 
+async fn save_text_and_evict_cache(
+    history: &crate::files::history::HistoryStore,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    path: &Path,
+    text: &str,
+    encoding: &str,
+) -> AppResult<Option<String>> {
+    let data = encode_text_bounded(text, encoding, MAX_BINARY_IPC_BYTES)?;
+    let history_warning = history.write_with_snapshot(path, &data).await?;
+    agent_runtime.evict_attachment_cache_for_path(path);
+    Ok(history_warning)
+}
+
 #[tauri::command]
 pub async fn documents_save_text(
     path: String,
@@ -346,12 +362,14 @@ pub async fn documents_save_text(
         .files
         .access
         .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let data = encode_text_bounded(&text, &encoding, MAX_BINARY_IPC_BYTES)?;
-    let history_warning = state
-        .files
-        .history
-        .write_with_snapshot(&path, &data)
-        .await?;
+    let history_warning = save_text_and_evict_cache(
+        &state.files.history,
+        &state.agent_runtime,
+        &path,
+        &text,
+        &encoding,
+    )
+    .await?;
     Ok(save_document_response(history_warning))
 }
 
@@ -974,12 +992,14 @@ mod tests {
             })
             .collect();
 
+        let runtime = std::sync::Arc::new(crate::agents::runtime::AgentRuntime::default());
         let mut handles = Vec::new();
         for payload in payloads {
             let history = history.clone();
+            let runtime = std::sync::Arc::clone(&runtime);
             let path = path.clone();
             handles.push(tokio::spawn(async move {
-                save_binary_and_seed_cache(&history, &path, &payload)
+                save_binary_and_seed_cache(&history, &runtime, &path, &payload)
                     .await
                     .unwrap();
             }));
@@ -995,5 +1015,136 @@ mod tests {
             on_disk.as_slice(),
             "Word prepare cache must match the final committed bytes on disk"
         );
+    }
+
+    #[tokio::test]
+    async fn document_saves_evict_attachment_cache_for_saved_paths() {
+        use crate::{
+            agents::{
+                models::{AgentAttachment, AttachmentSource, ChatMessage, ChatRole},
+                runtime::AgentRuntime,
+            },
+            files::{access::GrantSource, FileServices},
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        // 1. documents_save_text helper invalidates cached text attachment even on equal-length overwrite.
+        let text_path = temp.path().join("note.txt");
+        tokio::fs::write(&text_path, "before-111").await.unwrap();
+        let canonical_text = tokio::fs::canonicalize(&text_path).await.unwrap();
+        let text_grant = files
+            .access
+            .grant_existing("main", &canonical_text, true, GrantSource::Attachment)
+            .unwrap();
+        let text_msg = ChatMessage {
+            role: ChatRole::User,
+            content: "read note".to_owned(),
+            attachments: Some(vec![AgentAttachment {
+                path: text_grant.path,
+                grant_id: text_grant.grant_id,
+                name: "note.txt".to_owned(),
+                source: AttachmentSource::Picker,
+            }]),
+        };
+        let initial_text = runtime
+            .attachment_context(
+                "main",
+                "conv-doc-text",
+                &text_msg,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(initial_text.contains("before-111"));
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        save_text_and_evict_cache(
+            &files.history,
+            &runtime,
+            &canonical_text,
+            "after!-222",
+            "utf-8",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "documents_save_text must evict cached attachment entries for the saved path"
+        );
+        let refreshed_text = runtime
+            .attachment_context(
+                "main",
+                "conv-doc-text",
+                &text_msg,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(refreshed_text.contains("after!-222"));
+
+        // 2. documents_save_binary helper invalidates cached binary attachment.
+        let bin_path = temp.path().join("binary.txt");
+        tokio::fs::write(&bin_path, b"bin-v1-aaa").await.unwrap();
+        let canonical_bin = tokio::fs::canonicalize(&bin_path).await.unwrap();
+        let bin_grant = files
+            .access
+            .grant_existing("main", &canonical_bin, true, GrantSource::Attachment)
+            .unwrap();
+        let bin_msg = ChatMessage {
+            role: ChatRole::User,
+            content: "read binary".to_owned(),
+            attachments: Some(vec![AgentAttachment {
+                path: bin_grant.path,
+                grant_id: bin_grant.grant_id,
+                name: "binary.txt".to_owned(),
+                source: AttachmentSource::Picker,
+            }]),
+        };
+        runtime.clear_attachment_cache();
+        let initial_bin = runtime
+            .attachment_context(
+                "main",
+                "conv-doc-bin",
+                &bin_msg,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(initial_bin.contains("bin-v1-aaa"));
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        save_binary_and_seed_cache(&files.history, &runtime, &canonical_bin, b"bin-v2-bbb")
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "documents_save_binary must evict cached attachment entries for the saved path"
+        );
+        let refreshed_bin = runtime
+            .attachment_context(
+                "main",
+                "conv-doc-bin",
+                &bin_msg,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(refreshed_bin.contains("bin-v2-bbb"));
     }
 }

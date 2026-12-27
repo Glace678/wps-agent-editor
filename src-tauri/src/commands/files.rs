@@ -602,6 +602,7 @@ fn rename_file_with_grant(
 
 async fn finalize_rename_result<F, Fut>(
     files: &FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
     mut result: FileOperationResult,
     renamed: Option<RenamedFileGrant>,
     grant_recent_entries: F,
@@ -621,6 +622,8 @@ where
 
     crate::documents::converter::evict_prepare_cache_path(&old_path);
     crate::documents::converter::evict_prepare_cache_path(&new_path);
+    agent_runtime.evict_attachment_cache_for_path(&old_path);
+    agent_runtime.evict_attachment_cache_for_path(&new_path);
 
     result.path = Some(granted.path);
     result.grant_id = Some(granted.grant_id);
@@ -697,12 +700,14 @@ pub async fn files_rename(
     })
     .await?;
 
-    Ok(
-        finalize_rename_result(&state.files, result, renamed, |entries| {
-            grant_recent_async(&window, entries)
-        })
-        .await,
+    Ok(finalize_rename_result(
+        &state.files,
+        &state.agent_runtime,
+        result,
+        renamed,
+        |entries| grant_recent_async(&window, entries),
     )
+    .await)
 }
 
 fn delete_file_with_resolve(
@@ -725,6 +730,7 @@ fn delete_file_with_resolve(
 async fn finalize_delete_result<F, Fut>(
     owner: &str,
     files: &FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
     file: &Path,
     mut result: FileOperationResult,
     grant_recent_entries: F,
@@ -736,6 +742,7 @@ where
     if result.success {
         files.access.revoke_owner_path(owner, file);
         crate::documents::converter::evict_prepare_cache_path(file);
+        agent_runtime.evict_attachment_cache_for_path(file);
         let recent = match files.recent.remove(file).await {
             Ok(entries) => Some(entries),
             Err(error) => {
@@ -784,12 +791,15 @@ pub async fn files_delete(
     })
     .await?;
 
-    Ok(
-        finalize_delete_result(window.label(), &state.files, &file, result, |entries| {
-            grant_recent_async(&window, entries)
-        })
-        .await,
+    Ok(finalize_delete_result(
+        window.label(),
+        &state.files,
+        &state.agent_runtime,
+        &file,
+        result,
+        |entries| grant_recent_async(&window, entries),
     )
+    .await)
 }
 
 #[tauri::command]
@@ -963,6 +973,7 @@ async fn restore_file_history_for_owner(
     grant_id: &str,
     version_id: &str,
     files: &FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
     is_open_elsewhere: impl FnOnce(&Path) -> bool,
 ) -> AppResult<FileOperationResult> {
     let file = files
@@ -974,6 +985,7 @@ async fn restore_file_history_for_owner(
     let restored = files.history.restore(&file, version_id).await?;
     if restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
+        agent_runtime.evict_attachment_cache_for_path(&file);
     }
     Ok(if restored {
         FileOperationResult {
@@ -997,9 +1009,15 @@ pub async fn files_history_restore(
     state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
     let owner = window.label();
-    restore_file_history_for_owner(owner, &path, &grant_id, &version_id, &state.files, |p| {
-        state.is_file_open_in_other_window(owner, p)
-    })
+    restore_file_history_for_owner(
+        owner,
+        &path,
+        &grant_id,
+        &version_id,
+        &state.files,
+        &state.agent_runtime,
+        |p| state.is_file_open_in_other_window(owner, p),
+    )
     .await
 }
 
@@ -1808,10 +1826,12 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        let final_result = finalize_rename_result(&services, result, renamed, |entries| async {
-            Ok(grant_recent("main", &services, entries))
-        })
-        .await;
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+        let final_result =
+            finalize_rename_result(&services, &runtime, result, renamed, |entries| async {
+                Ok(grant_recent("main", &services, entries))
+            })
+            .await;
         assert!(final_result.success);
         let after_path = final_result.path.clone().unwrap();
         let after_grant_id = final_result.grant_id.clone().unwrap();
@@ -1839,7 +1859,7 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        let degraded = finalize_rename_result(&services, result, renamed, |_| async {
+        let degraded = finalize_rename_result(&services, &runtime, result, renamed, |_| async {
             Err(AppError::internal("simulated recent grant task failure"))
         })
         .await;
@@ -1876,11 +1896,16 @@ mod tests {
         let (file, result) =
             delete_file_with_resolve("main", &grant.path, &grant.grant_id, &services, |_| false)
                 .unwrap();
-        let final_result =
-            finalize_delete_result("main", &services, &file, result, |entries| async {
-                Ok(grant_recent("main", &services, entries))
-            })
-            .await;
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+        let final_result = finalize_delete_result(
+            "main",
+            &services,
+            &runtime,
+            &file,
+            result,
+            |entries| async { Ok(grant_recent("main", &services, entries)) },
+        )
+        .await;
 
         assert!(final_result.success);
         assert!(!target.exists());
@@ -1936,7 +1961,8 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        let _ = finalize_rename_result(&services, result, renamed, |entries| async {
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+        let _ = finalize_rename_result(&services, &runtime, result, renamed, |entries| async {
             Ok(grant_recent("main", &services, entries))
         })
         .await;
@@ -1970,9 +1996,14 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        let _ = finalize_delete_result("main", &services, &file, result, |entries| async {
-            Ok(grant_recent("main", &services, entries))
-        })
+        let _ = finalize_delete_result(
+            "main",
+            &services,
+            &runtime,
+            &file,
+            result,
+            |entries| async { Ok(grant_recent("main", &services, entries)) },
+        )
         .await;
         assert_eq!(cached_bytes_for_path(&delete_canonical), 0);
 
@@ -2007,6 +2038,7 @@ mod tests {
             &history_grant.grant_id,
             &versions[0].id,
             &services,
+            &runtime,
             |_| false,
         )
         .await
@@ -2086,6 +2118,7 @@ mod tests {
             &grant_a.grant_id,
             &v1_id,
             &state.files,
+            &state.agent_runtime,
             |p| state.is_file_open_in_other_window("window-a", p),
         )
         .await
@@ -2103,6 +2136,7 @@ mod tests {
             &grant_a.grant_id,
             &v1_id,
             &state.files,
+            &state.agent_runtime,
             |p| state.is_file_open_in_other_window("window-a", p),
         )
         .await
@@ -2125,5 +2159,183 @@ mod tests {
             std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
             "v1 content"
         );
+    }
+
+    #[tokio::test]
+    async fn file_mutations_evict_attachment_cache_on_rename_delete_and_history_restore() {
+        use crate::agents::{
+            models::{AgentAttachment, AttachmentSource, ChatMessage, ChatRole},
+            runtime::AgentRuntime,
+        };
+        use tokio_util::sync::CancellationToken;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        let cache_file = |services: &FileServices, path: &Path, name: &str| {
+            let grant = services
+                .access
+                .grant_existing("main", path, true, GrantSource::Attachment)
+                .unwrap();
+            let msg = ChatMessage {
+                role: ChatRole::User,
+                content: format!("read {name}"),
+                attachments: Some(vec![AgentAttachment {
+                    path: grant.path.clone(),
+                    grant_id: grant.grant_id.clone(),
+                    name: name.to_owned(),
+                    source: AttachmentSource::Picker,
+                }]),
+            };
+            (grant, msg)
+        };
+
+        // 1. Rename evicts cached attachment entries for both old_path and new_path.
+        let old_file = workspace.join("rename-old.txt");
+        let new_file = workspace.join("rename-new.txt");
+        tokio::fs::write(&old_file, "old-rename-body")
+            .await
+            .unwrap();
+        tokio::fs::write(&new_file, "new-rename-body")
+            .await
+            .unwrap();
+        let old_canonical = tokio::fs::canonicalize(&old_file).await.unwrap();
+        let new_canonical = tokio::fs::canonicalize(&new_file).await.unwrap();
+        let (old_grant, old_msg) = cache_file(&services, &old_canonical, "rename-old.txt");
+        let (_, new_msg) = cache_file(&services, &new_canonical, "rename-new.txt");
+        runtime
+            .attachment_context("main", "conv-old", &old_msg, &services, 4096, &cancellation)
+            .await
+            .unwrap();
+        runtime
+            .attachment_context("main", "conv-new", &new_msg, &services, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        tokio::fs::remove_file(&new_canonical).await.unwrap();
+        let (result, renamed) = rename_file_with_grant(
+            "main",
+            &old_grant.path,
+            &old_grant.grant_id,
+            "rename-new.txt",
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let _ = finalize_rename_result(&services, &runtime, result, renamed, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "files_rename must evict cached attachments for both old and new paths"
+        );
+
+        // 2. Delete evicts cached attachment entries for the deleted path.
+        let delete_file = workspace.join("delete-target.txt");
+        tokio::fs::write(&delete_file, "delete-body").await.unwrap();
+        let delete_canonical = tokio::fs::canonicalize(&delete_file).await.unwrap();
+        let (delete_grant, delete_msg) =
+            cache_file(&services, &delete_canonical, "delete-target.txt");
+        runtime
+            .attachment_context(
+                "main",
+                "conv-delete",
+                &delete_msg,
+                &services,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        let (file, result) = delete_file_with_resolve(
+            "main",
+            &delete_grant.path,
+            &delete_grant.grant_id,
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let _ = finalize_delete_result(
+            "main",
+            &services,
+            &runtime,
+            &file,
+            result,
+            |entries| async { Ok(grant_recent("main", &services, entries)) },
+        )
+        .await;
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "files_delete must evict cached attachments for the deleted path"
+        );
+
+        // 3. History restore evicts cached attachment entries even for equal-length versions.
+        let history_file = workspace.join("history-target.txt");
+        tokio::fs::write(&history_file, "version-111")
+            .await
+            .unwrap();
+        let history_canonical = tokio::fs::canonicalize(&history_file).await.unwrap();
+        services
+            .history
+            .write_with_snapshot(&history_canonical, b"version-222")
+            .await
+            .unwrap();
+        let (history_grant, history_msg) =
+            cache_file(&services, &history_canonical, "history-target.txt");
+        let cached_v2 = runtime
+            .attachment_context(
+                "main",
+                "conv-history",
+                &history_msg,
+                &services,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(cached_v2.contains("version-222"));
+        assert!(runtime.attachment_cache_bytes() > 0);
+
+        let versions = services.history.list(&history_canonical).await.unwrap();
+        let restore_result = restore_file_history_for_owner(
+            "main",
+            &history_grant.path,
+            &history_grant.grant_id,
+            &versions[0].id,
+            &services,
+            &runtime,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(restore_result.success);
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "files_history_restore must evict cached attachments for the restored path"
+        );
+
+        let reopened = runtime
+            .attachment_context(
+                "main",
+                "conv-history",
+                &history_msg,
+                &services,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(reopened.contains("version-111"));
     }
 }

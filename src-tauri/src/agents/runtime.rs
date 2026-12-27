@@ -11,7 +11,7 @@ use delegation::*;
 use std::{
     collections::{HashMap, HashSet},
     io::{Cursor, Read, Seek},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -159,31 +159,45 @@ struct PendingDocumentCommand {
     sender: oneshot::Sender<AppResult<Value>>,
 }
 
-/// One cached rendered attachment result, tracked with a last-used timestamp so
-/// the session can evict least-recently-used entries under its size budget.
+/// One cached rendered attachment result, tracked with a strictly monotonic
+/// sequence counter for LRU eviction and normalized source path keys for
+/// write-triggered invalidation.
 struct CachedAttachment {
     text: String,
-    used_at: u64,
+    used_seq: u64,
+    path_keys: Vec<String>,
 }
 
-type AttachmentInFlightKey = (String, String);
+type AttachmentSessionKey = (String, String);
+type AttachmentInFlightKey = (String, String, String);
 type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<String>>>>;
 
 #[derive(Default)]
 struct AttachmentSession {
-    owner: String,
     touched_at: u64,
+    next_used_seq: u64,
     messages: HashMap<String, CachedAttachment>,
     session_bytes: usize,
+}
+
+impl AttachmentSession {
+    fn next_seq(&mut self) -> u64 {
+        self.next_used_seq = self.next_used_seq.wrapping_add(1);
+        self.next_used_seq
+    }
 }
 
 #[derive(Default)]
 pub struct AgentRuntime {
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
-    attachment_cache: Mutex<HashMap<String, AttachmentSession>>,
-    /// Key-scoped singleflight map (`(conversation_id, signature)`) coalescing
-    /// concurrent attachment extractions so only one caller parses the file.
+    /// Window- and conversation-scoped attachment cache keyed by
+    /// `(window_label, conversation_id)` so closing one window never leaks or
+    /// evicts another window's entries for a shared conversation.
+    attachment_cache: Mutex<HashMap<AttachmentSessionKey, AttachmentSession>>,
+    /// Key-scoped singleflight map (`(window_label, conversation_id, signature)`)
+    /// coalescing concurrent attachment extractions within the same window so
+    /// only one caller parses the file and windows never share extracted text.
     attachment_in_flight: Mutex<HashMap<AttachmentInFlightKey, AttachmentInFlightSender>>,
     /// Per-document serialization for tool execution (wps_06 C3). Document
     /// tools operate on the window's active document, so the window label is
@@ -399,18 +413,52 @@ impl AgentRuntime {
         }
         let mut cache = self.attachment_cache.lock();
         let before = cache.len();
-        cache.retain(|_, session| session.owner != key);
+        cache.retain(|(owner, _), _| owner != key);
         before.saturating_sub(cache.len())
     }
 
-    /// Evicts the cached attachment session for `conversation_id`, reclaiming
-    /// cached attachment text immediately when a conversation is deleted.
+    /// Evicts every window's cached attachment session for `conversation_id`,
+    /// reclaiming cached attachment text immediately when a conversation is
+    /// deleted.
     pub fn evict_attachment_cache_for_conversation(&self, conversation_id: &str) -> bool {
         let key = conversation_id.trim();
         if key.is_empty() {
             return false;
         }
-        self.attachment_cache.lock().remove(key).is_some()
+        let mut cache = self.attachment_cache.lock();
+        let before = cache.len();
+        cache.retain(|(_, conv_id), _| conv_id != key);
+        cache.len() < before
+    }
+
+    /// Evicts every cached attachment entry referencing `path` across all
+    /// window and conversation sessions without performing filesystem I/O under
+    /// the cache mutex. Returns the number of evicted cached entries.
+    pub fn evict_attachment_cache_for_path(&self, path: &Path) -> usize {
+        let target_key = crate::files::path_key(path);
+        if target_key.is_empty() {
+            return 0;
+        }
+        let mut cache = self.attachment_cache.lock();
+        let mut removed_entries = 0usize;
+        cache.retain(|_, session| {
+            let mut removed_bytes = 0usize;
+            let before = session.messages.len();
+            session.messages.retain(|signature, entry| {
+                if entry.path_keys.iter().any(|key| key == &target_key) {
+                    removed_bytes =
+                        removed_bytes.saturating_add(signature.len() + entry.text.len());
+                    false
+                } else {
+                    true
+                }
+            });
+            let evicted = before.saturating_sub(session.messages.len());
+            removed_entries = removed_entries.saturating_add(evicted);
+            session.session_bytes = session.session_bytes.saturating_sub(removed_bytes);
+            !session.messages.is_empty()
+        });
+        removed_entries
     }
 
     pub fn evict_attachment_session(&self, conversation_id: &str) {
@@ -438,7 +486,9 @@ impl AgentRuntime {
         text: &str,
     ) {
         let mut cache = self.attachment_cache.lock();
-        let session = cache.entry(conversation_id.to_owned()).or_default();
+        let session = cache
+            .entry(("main".to_owned(), conversation_id.to_owned()))
+            .or_default();
         session.touched_at = unix_millis();
         let entry_bytes = message_key.len() + text.len();
         if let Some(previous) = session.messages.remove(message_key) {
@@ -446,19 +496,24 @@ impl AgentRuntime {
                 .session_bytes
                 .saturating_sub(previous.text.len() + message_key.len());
         }
+        let used_seq = session.next_seq();
         session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
         session.messages.insert(
             message_key.to_owned(),
             CachedAttachment {
                 text: text.to_owned(),
-                used_at: unix_millis(),
+                used_seq,
+                path_keys: Vec::new(),
             },
         );
     }
 
     #[cfg(test)]
     pub(crate) fn has_attachment_session(&self, conversation_id: &str) -> bool {
-        self.attachment_cache.lock().contains_key(conversation_id)
+        self.attachment_cache
+            .lock()
+            .keys()
+            .any(|(_, conv_id)| conv_id == conversation_id)
     }
 
     #[cfg(test)]

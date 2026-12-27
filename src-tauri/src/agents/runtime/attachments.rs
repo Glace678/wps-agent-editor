@@ -1788,7 +1788,12 @@ impl AgentRuntime {
             maximum_chars,
             &file_fingerprints,
         );
-        let in_flight_key = (conversation_id.to_owned(), signature.clone());
+        let session_key = (owner.to_owned(), conversation_id.to_owned());
+        let in_flight_key = (
+            owner.to_owned(),
+            conversation_id.to_owned(),
+            signature.clone(),
+        );
 
         loop {
             if cancellation.is_cancelled() {
@@ -1796,13 +1801,11 @@ impl AgentRuntime {
             }
             {
                 let mut cache = self.attachment_cache.lock();
-                if let Some(session) = cache.get_mut(conversation_id) {
+                if let Some(session) = cache.get_mut(&session_key) {
                     session.touched_at = unix_millis();
-                    if session.owner.is_empty() {
-                        session.owner = owner.to_owned();
-                    }
                     if let Some(entry) = session.messages.get_mut(&signature) {
-                        entry.used_at = unix_millis();
+                        session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                        entry.used_seq = session.next_used_seq;
                         return Ok(entry.text.clone());
                     }
                 }
@@ -1819,13 +1822,11 @@ impl AgentRuntime {
                     follower_rx = Some(existing_tx.subscribe());
                 } else {
                     let mut cache = self.attachment_cache.lock();
-                    if let Some(session) = cache.get_mut(conversation_id) {
+                    if let Some(session) = cache.get_mut(&session_key) {
                         session.touched_at = unix_millis();
-                        if session.owner.is_empty() {
-                            session.owner = owner.to_owned();
-                        }
                         if let Some(entry) = session.messages.get_mut(&signature) {
-                            entry.used_at = unix_millis();
+                            session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                            entry.used_seq = session.next_used_seq;
                             return Ok(entry.text.clone());
                         }
                     }
@@ -1989,36 +1990,45 @@ impl AgentRuntime {
 
             match extraction {
                 Ok((context, fingerprints_stable)) => {
-                    // Cache only while this single conversation stays within its per-session
-                    // entry count and byte budgets, and only when fingerprints stayed stable.
+                    // Cache only while this single window/conversation session stays within its
+                    // per-session entry count and byte budgets, and only when fingerprints stayed
+                    // stable.
                     let entry_bytes = signature.len() + context.len();
                     if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+                        let mut path_keys = resolved_paths
+                            .iter()
+                            .map(|path| crate::files::path_key(path))
+                            .collect::<Vec<_>>();
+                        path_keys.sort();
+                        path_keys.dedup();
+
                         let mut cache = self.attachment_cache.lock();
                         if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
-                            && !cache.contains_key(conversation_id)
+                            && !cache.contains_key(&session_key)
                         {
                             if let Some(oldest) = cache
                                 .iter()
                                 .min_by_key(|(_, session)| session.touched_at)
-                                .map(|(id, _)| id.clone())
+                                .map(|(key, _)| key.clone())
                             {
                                 cache.remove(&oldest);
                             }
                         }
-                        let session = cache.entry(conversation_id.to_owned()).or_default();
-                        session.owner = owner.to_owned();
+                        let session = cache.entry(session_key.clone()).or_default();
                         session.touched_at = unix_millis();
                         if let Some(previous) = session.messages.remove(&signature) {
                             session.session_bytes = session
                                 .session_bytes
                                 .saturating_sub(previous.text.len() + signature.len());
                         }
+                        let used_seq = session.next_seq();
                         session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
                         session.messages.insert(
                             signature.clone(),
                             CachedAttachment {
                                 text: context.clone(),
-                                used_at: unix_millis(),
+                                used_seq,
+                                path_keys,
                             },
                         );
                         while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
@@ -2027,7 +2037,8 @@ impl AgentRuntime {
                             let Some(oldest_key) = session
                                 .messages
                                 .iter()
-                                .min_by_key(|(_, entry)| entry.used_at)
+                                .filter(|(key, _)| key.as_str() != signature.as_str())
+                                .min_by_key(|(_, entry)| entry.used_seq)
                                 .map(|(key, _)| key.clone())
                             else {
                                 break;
@@ -2472,7 +2483,9 @@ mod tests {
         {
             let cache = runtime.attachment_cache.lock();
             assert!(
-                cache.get("conv-toctou").is_none(),
+                cache
+                    .get(&(owner.to_owned(), "conv-toctou".to_owned()))
+                    .is_none(),
                 "TOCTOU-mismatched read must not be inserted into attachment cache"
             );
         }
@@ -2489,7 +2502,7 @@ mod tests {
             let cache = runtime.attachment_cache.lock();
             assert_eq!(
                 cache
-                    .get("conv-toctou")
+                    .get(&(owner.to_owned(), "conv-toctou".to_owned()))
                     .map(|session| session.messages.len()),
                 Some(1),
                 "stable read should populate attachment cache"
@@ -2541,7 +2554,7 @@ mod tests {
             runtime
                 .attachment_cache
                 .lock()
-                .get("conv-pre-cancelled")
+                .get(&(owner.to_owned(), "conv-pre-cancelled".to_owned()))
                 .is_none(),
             "pre-cancelled extraction must not populate attachment cache"
         );
@@ -3055,9 +3068,9 @@ mod tests {
 
         {
             let cache = runtime.attachment_cache.lock();
-            assert!(!cache.contains_key("conv-a1"));
-            assert!(!cache.contains_key("conv-a2"));
-            assert!(cache.contains_key("conv-b1"));
+            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-a1".to_owned())));
+            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-a2".to_owned())));
+            assert!(cache.contains_key(&("window-b".to_owned(), "conv-b1".to_owned())));
         }
 
         runtime.cancel_window("window-b");
@@ -3066,6 +3079,312 @@ mod tests {
             0,
             "all cached attachment bytes must be reclaimed after owning windows close"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_conversation_window_close_evicts_only_closing_window_and_conversation_evict_clears_all(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let (_, att_a) = test_attachment(
+            &files,
+            "window-a",
+            temp.path(),
+            "shared-a.txt",
+            &"A".repeat(512),
+        );
+        let (_, att_b) = test_attachment(
+            &files,
+            "window-b",
+            temp.path(),
+            "shared-b.txt",
+            &"B".repeat(512),
+        );
+
+        let msg_a = ChatMessage {
+            role: ChatRole::User,
+            content: "read a".to_owned(),
+            attachments: Some(vec![att_a]),
+        };
+        let msg_b = ChatMessage {
+            role: ChatRole::User,
+            content: "read b".to_owned(),
+            attachments: Some(vec![att_b]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        runtime
+            .attachment_context(
+                "window-a",
+                "conv-shared",
+                &msg_a,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        runtime
+            .attachment_context(
+                "window-b",
+                "conv-shared",
+                &msg_b,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(runtime.evict_attachment_cache_for_window("window-a"), 1);
+        {
+            let cache = runtime.attachment_cache.lock();
+            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-shared".to_owned())));
+            assert!(cache.contains_key(&("window-b".to_owned(), "conv-shared".to_owned())));
+        }
+
+        // Window B's entry remains a live cache hit after window A closes.
+        let mut window_b_reads = 0usize;
+        let cached_b = runtime
+            .attachment_context_inner(
+                "window-b",
+                "conv-shared",
+                &msg_b,
+                &files,
+                4096,
+                &cancellation,
+                || window_b_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(window_b_reads, 0, "window B cache entry must remain intact");
+        assert!(cached_b.contains(&"B".repeat(32)));
+
+        // Re-populate window A, then verify conversation deletion evicts every window bucket.
+        runtime
+            .attachment_context(
+                "window-a",
+                "conv-shared",
+                &msg_a,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.evict_attachment_cache_for_conversation("conv-shared"));
+        assert_eq!(runtime.attachment_cache_bytes(), 0);
+        assert!(runtime.attachment_cache.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_millisecond_burst_inserts_evict_oldest_seq_without_self_eviction() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "window-burst";
+        // MAX_ATTACHMENT_CHARS_PER_FILE is 24 KiB, so attach 3 x 20 KiB files per
+        // message (~60 KiB rendered per entry). Four entries (~240 KiB) fit under
+        // the 256 KiB session budget, and inserting the 5th must evict the oldest
+        // entry without self-evicting.
+        let part_len = 20 * 1024;
+        let mut messages = Vec::with_capacity(5);
+        for idx in 0..5 {
+            let mut atts = Vec::with_capacity(3);
+            for part in 0..3 {
+                let marker = format!("ENTRY-{idx}-P{part}-");
+                let mut body = marker.clone();
+                body.push_str(&"x".repeat(part_len - marker.len()));
+                let (_, att) = test_attachment(
+                    &files,
+                    owner,
+                    temp.path(),
+                    &format!("burst-{idx}-{part}.txt"),
+                    &body,
+                );
+                atts.push(att);
+            }
+            messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: format!("turn {idx}"),
+                attachments: Some(atts),
+            });
+        }
+
+        let cancellation = CancellationToken::new();
+        for iteration in 0..100 {
+            let runtime = AgentRuntime::default();
+            let conv_id = format!("conv-burst-{iteration}");
+
+            for msg in &messages {
+                runtime
+                    .attachment_context(owner, &conv_id, msg, &files, 64 * 1024, &cancellation)
+                    .await
+                    .unwrap();
+            }
+
+            {
+                let cache = runtime.attachment_cache.lock();
+                let session = cache
+                    .get(&(owner.to_owned(), conv_id.clone()))
+                    .expect("session must exist after burst inserts");
+                assert!(
+                    session.session_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES,
+                    "iteration {iteration}: session_bytes={} exceeded cap",
+                    session.session_bytes
+                );
+                assert_eq!(
+                    session.messages.len(),
+                    4,
+                    "iteration {iteration}: expected 4 retained entries"
+                );
+                assert!(
+                    session
+                        .messages
+                        .values()
+                        .any(|entry| entry.text.contains("ENTRY-4-")),
+                    "iteration {iteration}: newly inserted entry 4 was self-evicted"
+                );
+                assert!(
+                    !session
+                        .messages
+                        .values()
+                        .any(|entry| entry.text.contains("ENTRY-0-")),
+                    "iteration {iteration}: oldest entry 0 should have been evicted"
+                );
+            }
+        }
+
+        // Verify a cache hit bumps used_seq so entry 1 becomes the oldest and is evicted instead.
+        let runtime = AgentRuntime::default();
+        for msg in &messages[0..4] {
+            runtime
+                .attachment_context(owner, "conv-lru-hit", msg, &files, 64 * 1024, &cancellation)
+                .await
+                .unwrap();
+        }
+        // Touch entry 0 so its used_seq is newer than entry 1.
+        let mut hit_reads = 0usize;
+        runtime
+            .attachment_context_inner(
+                owner,
+                "conv-lru-hit",
+                &messages[0],
+                &files,
+                64 * 1024,
+                &cancellation,
+                || hit_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit_reads, 0);
+        // Inserting entry 4 should now evict entry 1 and keep entry 0 and entry 4.
+        runtime
+            .attachment_context(
+                owner,
+                "conv-lru-hit",
+                &messages[4],
+                &files,
+                64 * 1024,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        let cache = runtime.attachment_cache.lock();
+        let session = cache
+            .get(&(owner.to_owned(), "conv-lru-hit".to_owned()))
+            .unwrap();
+        assert!(session
+            .messages
+            .values()
+            .any(|entry| entry.text.contains("ENTRY-0-")));
+        assert!(!session
+            .messages
+            .values()
+            .any(|entry| entry.text.contains("ENTRY-1-")));
+        assert!(session
+            .messages
+            .values()
+            .any(|entry| entry.text.contains("ENTRY-4-")));
+    }
+
+    #[tokio::test]
+    async fn evict_attachment_cache_for_path_invalidates_equal_length_same_mtime_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "window-a";
+        let (path_target, att_target) =
+            test_attachment(&files, owner, temp.path(), "target.txt", "alpha-1111");
+        let (_, att_other) =
+            test_attachment(&files, owner, temp.path(), "other.txt", "untouched-body");
+        let canonical_target = std::fs::canonicalize(&path_target).unwrap();
+        let original_mtime = std::fs::metadata(&canonical_target)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let msg_target = ChatMessage {
+            role: ChatRole::User,
+            content: "read target".to_owned(),
+            attachments: Some(vec![att_target]),
+        };
+        let msg_other = ChatMessage {
+            role: ChatRole::User,
+            content: "read other".to_owned(),
+            attachments: Some(vec![att_other]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let first = runtime
+            .attachment_context(owner, "conv-path", &msg_target, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(first.contains("alpha-1111"));
+        runtime
+            .attachment_context(owner, "conv-other", &msg_other, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+
+        // Overwrite with equal byte length and restore the exact original mtime.
+        std::fs::write(&canonical_target, "omega-2222").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&canonical_target)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+
+        let evicted = runtime.evict_attachment_cache_for_path(&canonical_target);
+        assert_eq!(evicted, 1);
+
+        let second = runtime
+            .attachment_context(owner, "conv-path", &msg_target, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(
+            second.contains("omega-2222"),
+            "after path eviction, equal-length same-mtime overwrite must be re-extracted, got:\n{second}"
+        );
+
+        // Unrelated cached attachment remains intact.
+        let mut other_reads = 0usize;
+        runtime
+            .attachment_context_inner(
+                owner,
+                "conv-other",
+                &msg_other,
+                &files,
+                4096,
+                &cancellation,
+                || other_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_reads, 0);
     }
 
     fn utf16be_pdf_string(text: &str) -> lopdf::Object {
