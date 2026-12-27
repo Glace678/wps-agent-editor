@@ -8,6 +8,7 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import { defaultSettings, type Op, type Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
@@ -799,7 +800,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             ? t('excelEditor.conversionFailed')
             : t('excelEditor.cannotLoadGeneric')
     return (
-      <div
+      <LiveFeedback
+        variant="error"
         className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm"
         data-testid="excel-load-error"
         data-error-code={loadError.code}
@@ -818,7 +820,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         >
           {t('excelEditor.retry')}
         </button>
-      </div>
+      </LiveFeedback>
     )
   }
 

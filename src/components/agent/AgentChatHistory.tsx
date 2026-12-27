@@ -18,6 +18,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import type { CodexImportResult, ConversationSummary } from '@/types/generated'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 
@@ -253,6 +254,7 @@ export function AgentChatHistory({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t('agentUi.searchConversations')}
+            aria-label={t('agentUi.searchConversations')}
             className="h-7 rounded-md pl-7 text-[11px]"
             data-testid="agent-history-search"
           />
@@ -271,7 +273,11 @@ export function AgentChatHistory({
             })}
           </div>
         )}
-        {error && <p className="text-[10px] text-destructive">{error}</p>}
+        {error && (
+          <LiveFeedback as="p" variant="error" className="text-[10px] text-destructive">
+            {error}
+          </LiveFeedback>
+        )}
       </div>
 
       <ScrollArea className="min-h-0 flex-1">

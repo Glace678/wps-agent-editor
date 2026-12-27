@@ -17,6 +17,7 @@ const assertRegister = pathToFileURL(
 ).href
 
 export const STRUCTURAL_TESTS = [
+  'test-a11y-live-region-and-popup-primitives.mjs',
   'test-agent-attachments.ts',
   'test-agent-chat-keystroke-isolation.ts',
   'test-agent-config-dialog-scroll.mjs',
@@ -172,6 +173,7 @@ export const STRUCTURAL_TESTS = [
 ]
 
 const NEEDS_TSX = new Set([
+  'test-a11y-live-region-and-popup-primitives.mjs',
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
   'test-editor-save-conflict.mjs',

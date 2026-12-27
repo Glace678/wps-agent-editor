@@ -12,6 +12,7 @@ import { getCodeLanguage } from '@/lib/code-languages'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useAgentStore } from '@/stores/agent.store'
 import { handleDebugEvent, useDebugStore } from '@/stores/debug.store'
 import { useEditorStore } from '@/stores/editor.store'
@@ -893,9 +894,12 @@ export function CodeEditor({
             </div>
           )}
           {loadState === 'error' && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center bg-background text-sm text-destructive">
+            <LiveFeedback
+              variant="error"
+              className="absolute inset-0 z-10 flex items-center justify-center bg-background text-sm text-destructive"
+            >
               {t('codeEditor.cannotLoad')}
-            </div>
+            </LiveFeedback>
           )}
 
           {inlineChatOpen && (
@@ -907,6 +911,7 @@ export function CodeEditor({
                   rows={2}
                   className="min-h-14 flex-1 resize-none border-0 bg-transparent px-1 py-1.5 text-sm outline-none"
                   placeholder={t('codeEditor.inlinePlaceholder')}
+                  aria-label={t('codeEditor.inlinePlaceholder')}
                   value={inlineInstruction}
                   onChange={(event) => setInlineInstruction(event.target.value)}
                   onKeyDown={(event) => {

@@ -3,6 +3,7 @@ import { usePdfViewport } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { cn } from '@/lib/utils'
@@ -2668,7 +2669,10 @@ export function PdfViewer({
             data-pdf-scroll-container
           >
             {error ? (
-              <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-destructive">
+              <LiveFeedback
+                variant="error"
+                className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-destructive"
+              >
                 <p className="font-medium">{t('pdfViewer.cannotLoadPdf')}</p>
                 <p className="max-w-xl text-xs opacity-80">{error}</p>
                 {errorCode === 'password-cancelled' && (
@@ -2681,7 +2685,7 @@ export function PdfViewer({
                     {pdfMessage(language, 'retryUnlock')}
                   </button>
                 )}
-              </div>
+              </LiveFeedback>
             ) : loading ? (
               <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                 <WaitingText text={t('pdfViewer.loadingPdf')} />

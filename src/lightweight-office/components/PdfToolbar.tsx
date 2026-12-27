@@ -44,6 +44,7 @@ import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { SystemFontFace } from '../utils/system-fonts'
 import { formatPdfFontSizeLabel } from '../pdf/pdf-text-normalize'
+import { ListboxTriggerButton } from './ListboxTriggerButton'
 
 export type PdfFitMode = 'custom' | 'page' | 'width'
 export type PdfPageLayout = 'single' | 'two'
@@ -602,24 +603,19 @@ export function PdfToolbar({
                   name={t('pdfViewer.toolbarFontFamily')}
                   description={t('pdfViewer.toolbarFontFamilyDesc')}
                 >
-                  <button
+                  <ListboxTriggerButton
                     ref={fontTriggerRef}
-                    type="button"
                     className="flex h-7 items-center gap-1 rounded-[4px] border border-black/10 bg-background px-2 text-[12px] text-foreground/80 hover:bg-black/[0.07] dark:border-white/20 dark:hover:bg-white/[0.08]"
                     data-testid="pdf-font-family"
-                    aria-expanded={fontDropdownOpen}
+                    label={t('pdfViewer.toolbarFontFamily')}
+                    expanded={fontDropdownOpen}
                     onClick={toggleFontDropdown}
-                    onKeyDown={(event) => {
-                      if (!fontDropdownOpen && event.key === 'ArrowDown') {
-                        event.preventDefault()
-                        toggleFontDropdown()
-                      }
-                    }}
+                    onOpenFromKeyboard={toggleFontDropdown}
                     style={{ fontFamily, maxWidth: 140 }}
                   >
                     <span className="truncate">{fontFamily}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
-                  </button>
+                  </ListboxTriggerButton>
                 </RichTooltip>
                 {fontDropdownOpen && createPortal(
                   <div
@@ -668,23 +664,18 @@ export function PdfToolbar({
                   name={t('pdfViewer.toolbarFontSize')}
                   description={t('pdfViewer.toolbarFontSizeDesc')}
                 >
-                  <button
+                  <ListboxTriggerButton
                     ref={fontSizeTriggerRef}
-                    type="button"
                     className="flex h-7 w-14 shrink-0 items-center justify-between gap-0.5 overflow-hidden rounded-[4px] border border-black/10 bg-background px-1.5 text-[12px] text-foreground/80 hover:bg-black/[0.07] dark:border-white/20 dark:hover:bg-white/[0.08]"
                     data-testid="pdf-font-size"
-                    aria-expanded={fontSizeDropdownOpen}
+                    label={t('pdfViewer.toolbarFontSize')}
+                    expanded={fontSizeDropdownOpen}
                     onClick={toggleFontSizeDropdown}
-                    onKeyDown={(event) => {
-                      if (!fontSizeDropdownOpen && event.key === 'ArrowDown') {
-                        event.preventDefault()
-                        toggleFontSizeDropdown()
-                      }
-                    }}
+                    onOpenFromKeyboard={toggleFontSizeDropdown}
                   >
                     <span className="min-w-0 truncate tabular-nums">{formatPdfFontSizeLabel(fontSize)}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
-                  </button>
+                  </ListboxTriggerButton>
                 </RichTooltip>
                 {fontSizeDropdownOpen && createPortal(
                   <div
@@ -768,20 +759,14 @@ export function PdfToolbar({
                   name={t('pdfViewer.toolbarFontColor')}
                   description={t('pdfViewer.toolbarFontColorDesc')}
                 >
-                  <button
+                  <ListboxTriggerButton
                     ref={colorTriggerRef}
-                    type="button"
                     className="relative flex h-7 w-7 items-center justify-center rounded-[4px] hover:bg-black/[0.07] dark:hover:bg-white/[0.08]"
                     data-testid="pdf-font-color"
-                    aria-label={t('pdfViewer.toolbarFontColor')}
-                    aria-expanded={colorDropdownOpen}
+                    label={t('pdfViewer.toolbarFontColor')}
+                    expanded={colorDropdownOpen}
                     onClick={toggleColorDropdown}
-                    onKeyDown={(event) => {
-                      if (!colorDropdownOpen && event.key === 'ArrowDown') {
-                        event.preventDefault()
-                        toggleColorDropdown()
-                      }
-                    }}
+                    onOpenFromKeyboard={toggleColorDropdown}
                   >
                     <svg viewBox="0 0 24 24" className={ICON} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                       <path d="M4 20h16" />
@@ -792,7 +777,7 @@ export function PdfToolbar({
                       style={{ backgroundColor: fontColor }}
                       aria-hidden="true"
                     />
-                  </button>
+                  </ListboxTriggerButton>
                 </RichTooltip>
                 {colorDropdownOpen && createPortal(
                   <div
@@ -1058,32 +1043,28 @@ export function PdfToolbar({
                     name={t('pdfViewer.toolbarExport')}
                     description={t('pdfViewer.toolbarExportDesc')}
                   >
-                    <button
+                    <ListboxTriggerButton
                       ref={exportTriggerRef}
-                      type="button"
                       className={cn(
                         'flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-foreground/80 outline-none',
                         'hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] dark:hover:bg-white/[0.08]',
                         exportDropdownOpen && 'bg-black/[0.09] text-foreground dark:bg-white/[0.12]',
                         (!canExport || totalPages <= 0) && 'cursor-default opacity-40 hover:bg-transparent dark:hover:bg-transparent',
                       )}
-                      aria-label={t('pdfViewer.toolbarExport')}
-                      aria-expanded={exportDropdownOpen}
+                      label={t('pdfViewer.toolbarExport')}
+                      expanded={exportDropdownOpen}
                       aria-disabled={!canExport || totalPages <= 0 || undefined}
                       data-testid="pdf-export"
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => {
                         if (canExport && totalPages > 0) toggleExportDropdown()
                       }}
-                      onKeyDown={(event) => {
-                        if (!exportDropdownOpen && event.key === 'ArrowDown' && canExport && totalPages > 0) {
-                          event.preventDefault()
-                          toggleExportDropdown()
-                        }
+                      onOpenFromKeyboard={() => {
+                        if (canExport && totalPages > 0) toggleExportDropdown()
                       }}
                     >
                       <Download className={ICON} />
-                    </button>
+                    </ListboxTriggerButton>
                   </RichTooltip>
                   {exportDropdownOpen && createPortal(
                     <div

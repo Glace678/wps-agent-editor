@@ -21,6 +21,7 @@ import { isSamePath } from '@/lib/path'
 import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
@@ -2057,7 +2058,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
   if (error) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive">
+      <LiveFeedback
+        variant="error"
+        className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive"
+      >
         <p className="font-medium">{t('wordEditor.cannotLoad')}</p>
         {error === 'legacy' && (
           <p className="max-w-md text-center text-muted-foreground">
@@ -2069,7 +2073,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             {errorDetail}
           </p>
         )}
-      </div>
+      </LiveFeedback>
     )
   }
 

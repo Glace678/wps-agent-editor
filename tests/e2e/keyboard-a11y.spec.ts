@@ -31,6 +31,8 @@ interface BaseMockOptions {
   failAgentUpdate?: boolean
   failRename?: boolean
   failCustomProviderTest?: boolean
+  failAuthSet?: boolean
+  includeRemoteProvider?: boolean
   agents?: Array<{
     id: string
     name: string
@@ -66,6 +68,21 @@ async function installA11yDesktopMock(page: Page, options: BaseMockOptions = {})
     }
 
     const providers = [
+      ...(opts.includeRemoteProvider
+        ? [{
+            id: 'openai',
+            name: 'OpenAI',
+            api: 'https://api.openai.com/v1',
+            defaultApi: 'https://api.openai.com/v1',
+            npm: '@ai-sdk/openai',
+            env: ['OPENAI_API_KEY'],
+            protocol: 'openai',
+            defaultModel: 'gpt-4o',
+            models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+            isCustom: false,
+            isLocal: false,
+          }]
+        : []),
       {
         id: 'ollama',
         name: 'Ollama',
@@ -171,8 +188,13 @@ async function installA11yDesktopMock(page: Page, options: BaseMockOptions = {})
           const path = typeof args?.path === 'string' ? args.path : ''
           return opts.fileContents?.[path] ?? 'Hello world\nHello keyboard accessibility\n'
         }
-        case 'documents_read_file':
+        case 'documents_read_file': {
+          const path = typeof args?.path === 'string' ? args.path : ''
+          if (typeof opts.fileContents?.[path] === 'string') {
+            return new TextEncoder().encode(opts.fileContents[path])
+          }
           return Uint8Array.from(opts.binaryBytes ?? [])
+        }
         case 'documents_prepare_word':
           return encodeWae1(
             {
@@ -240,8 +262,22 @@ async function installA11yDesktopMock(page: Page, options: BaseMockOptions = {})
           return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
         case 'providers_list':
           return providers
-        case 'providers_get':
-          return providers[0]
+        case 'providers_get': {
+          const targetId = typeof args?.id === 'string' ? args.id : ''
+          return providers.find((item) => item.id === targetId) ?? providers[0]
+        }
+        case 'providers_set_base_url': {
+          const nextUrl = typeof args?.baseUrl === 'string'
+            ? args.baseUrl
+            : (typeof args?.baseURL === 'string' ? args.baseURL : '')
+          if (!/^https?:\/\//.test(nextUrl)) {
+            return { success: false, error: 'Invalid base URL' }
+          }
+          return { success: true }
+        }
+        case 'providers_auth_set':
+          if (opts.failAuthSet) throw new Error('Simulated key save failure')
+          return { success: true }
         case 'providers_auth_status':
           return {}
         case 'providers_custom_test':
@@ -617,13 +653,17 @@ test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-co
   await expect(editModeBtn).toBeVisible({ timeout: 30_000 })
   await editModeBtn.click()
 
-  // 1. Font-family listbox arrow navigation + Escape focus restore.
+  // 1. Font-family listbox trigger ARIA + arrow navigation + Escape focus restore.
   const fontTrigger = page.getByTestId('pdf-font-family')
   await expect(fontTrigger).toBeVisible()
+  await expect(fontTrigger).toHaveAttribute('aria-haspopup', 'listbox')
+  await expect(fontTrigger).toHaveAttribute('aria-expanded', 'false')
+  expect(((await fontTrigger.getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
   await fontTrigger.focus()
   await page.keyboard.press('ArrowDown')
   const fontMenu = page.getByTestId('pdf-font-family-menu')
   await expect(fontMenu).toBeVisible()
+  await expect(fontTrigger).toHaveAttribute('aria-expanded', 'true')
   await expect(fontMenu.locator('[role="option"]:focus')).toHaveCount(1)
   const initialFontText = await page.evaluate(() => document.activeElement?.textContent ?? '')
   await page.keyboard.press('ArrowDown')
@@ -631,14 +671,19 @@ test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-co
   expect(nextFontText).not.toBe(initialFontText)
   await page.keyboard.press('Escape')
   await expect(fontMenu).toBeHidden()
+  await expect(fontTrigger).toHaveAttribute('aria-expanded', 'false')
   await expect(fontTrigger).toBeFocused()
 
-  // 2. Font-size listbox arrow navigation + Escape focus restore.
+  // 2. Font-size listbox trigger ARIA + arrow navigation + Escape focus restore.
   const sizeTrigger = page.getByTestId('pdf-font-size')
+  await expect(sizeTrigger).toHaveAttribute('aria-haspopup', 'listbox')
+  await expect(sizeTrigger).toHaveAttribute('aria-expanded', 'false')
+  expect(((await sizeTrigger.getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
   await sizeTrigger.focus()
   await page.keyboard.press('ArrowDown')
   const sizeMenu = page.getByTestId('pdf-font-size-menu')
   await expect(sizeMenu).toBeVisible()
+  await expect(sizeTrigger).toHaveAttribute('aria-expanded', 'true')
   await expect(sizeMenu.locator('[role="option"]:focus')).toHaveCount(1)
   const initialSizeText = await page.evaluate(() => document.activeElement?.textContent ?? '')
   await page.keyboard.press('ArrowDown')
@@ -646,16 +691,20 @@ test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-co
   expect(nextSizeText).not.toBe(initialSizeText)
   await page.keyboard.press('Escape')
   await expect(sizeMenu).toBeHidden()
+  await expect(sizeTrigger).toHaveAttribute('aria-expanded', 'false')
   await expect(sizeTrigger).toBeFocused()
 
-  // 3. Font-color trigger aria-label + 2D grid arrow navigation + Escape focus restore.
+  // 3. Font-color trigger ARIA + 2D grid arrow navigation + Escape focus restore.
   const colorTrigger = page.getByTestId('pdf-font-color')
+  await expect(colorTrigger).toHaveAttribute('aria-haspopup', 'listbox')
+  await expect(colorTrigger).toHaveAttribute('aria-expanded', 'false')
   const colorLabel = await colorTrigger.getAttribute('aria-label')
   expect((colorLabel ?? '').trim().length).toBeGreaterThan(0)
   await colorTrigger.focus()
   await page.keyboard.press('ArrowDown')
   const colorMenu = page.getByTestId('pdf-font-color-menu')
   await expect(colorMenu).toBeVisible()
+  await expect(colorTrigger).toHaveAttribute('aria-expanded', 'true')
   await expect(colorMenu.locator('[role="option"]:focus')).toHaveCount(1)
   const initialColor = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '')
   await page.keyboard.press('ArrowRight')
@@ -666,5 +715,99 @@ test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-co
   expect(downColor).not.toBe(rightColor)
   await page.keyboard.press('Escape')
   await expect(colorMenu).toBeHidden()
+  await expect(colorTrigger).toHaveAttribute('aria-expanded', 'false')
   await expect(colorTrigger).toBeFocused()
+
+  // 4. Export trigger ARIA + listbox opening + Escape focus restore.
+  const exportTrigger = page.getByTestId('pdf-export')
+  await expect(exportTrigger).toBeVisible()
+  await expect(exportTrigger).toHaveAttribute('aria-haspopup', 'listbox')
+  await expect(exportTrigger).toHaveAttribute('aria-expanded', 'false')
+  expect(((await exportTrigger.getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
+  await exportTrigger.focus()
+  await page.keyboard.press('ArrowDown')
+  const exportMenu = page.getByTestId('pdf-export-menu')
+  await expect(exportMenu).toBeVisible()
+  await expect(exportTrigger).toHaveAttribute('aria-expanded', 'true')
+  await page.keyboard.press('Escape')
+  await expect(exportMenu).toBeHidden()
+  await expect(exportTrigger).toHaveAttribute('aria-expanded', 'false')
+  await expect(exportTrigger).toBeFocused()
+})
+
+test('ProviderDetailPanel, AgentChatHistory, and CodeEditor ARIA live regions & accessible labels', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installA11yDesktopMock(page, {
+    includeRemoteProvider: true,
+    failAuthSet: true,
+    openFiles: [
+      { path: '/mock/workspace/sample.ts', grantId: 'code-grant' },
+    ],
+    activeFile: '/mock/workspace/sample.ts',
+    fileContents: {
+      '/mock/workspace/sample.ts': 'export const greeting = "hello"\n',
+    },
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  // 1. CodeEditor inline chat textarea accessible label.
+  await expect(page.getByTestId('monaco-editor-host')).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('monaco-editor-host').click()
+  await page.keyboard.press('Control+i')
+  const inlineChat = page.getByTestId('code-inline-chat')
+  await expect(inlineChat).toBeVisible()
+  const inlineTextarea = inlineChat.locator('textarea')
+  expect(((await inlineTextarea.getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
+  await page.keyboard.press('Escape')
+  await expect(inlineChat).toBeHidden()
+
+  // 2. Select an agent -> open AgentChatHistory -> verify search aria-label.
+  await page.getByTestId('agent-selector-trigger').click()
+  await page.getByTestId('agent-option-writer').click()
+  await page.getByTestId('agent-history-toggle').click()
+  const historySearch = page.getByTestId('agent-history-search')
+  await expect(historySearch).toBeVisible()
+  expect(((await historySearch.getAttribute('aria-label')) ?? '').trim().length).toBeGreaterThan(0)
+  await page.getByTestId('agent-history-close').click()
+
+  // 3. Open ProviderSettings -> verify ProviderDetailPanel label binding and live-region alerts/status.
+  await page.getByTestId('agent-model-picker-trigger').click()
+  const modelPicker = page.getByTestId('agent-model-picker')
+  await expect(modelPicker).toBeVisible()
+  await modelPicker.locator('button').nth(0).click()
+  await page.getByRole('button', { name: /OpenAI/i }).first().click()
+  const apiKeyInput = page.getByTestId('provider-api-key')
+  await expect(apiKeyInput).toBeVisible()
+  await expect(apiKeyInput).toHaveAttribute('id', 'provider-api-key')
+  const apiKeyLabel = page.locator('label[for="provider-api-key"]')
+  await expect(apiKeyLabel).toBeVisible()
+
+  // Trigger invalid base URL error -> role="alert" + aria-describedby.
+  const baseUrlInput = page.getByTestId('provider-base-url')
+  await baseUrlInput.fill('not-a-valid-url')
+  await page.getByTestId('provider-save-base-url').click()
+  const baseUrlErr = page.locator('#provider-base-url-error')
+  await expect(baseUrlErr).toBeVisible()
+  await expect(baseUrlErr).toHaveAttribute('role', 'alert')
+  await expect(baseUrlInput).toHaveAttribute('aria-invalid', 'true')
+  await expect(baseUrlInput).toHaveAttribute('aria-describedby', 'provider-base-url-error')
+
+  // Trigger valid base URL save -> role="status" + aria-live="polite".
+  await baseUrlInput.fill('https://api.example.com/v1')
+  await page.getByTestId('provider-save-base-url').click()
+  const baseUrlSaved = page.getByTestId('provider-base-url-saved')
+  await expect(baseUrlSaved).toBeVisible()
+  await expect(baseUrlSaved).toHaveAttribute('role', 'status')
+  await expect(baseUrlSaved).toHaveAttribute('aria-live', 'polite')
+
+  // Trigger API key save error -> role="alert" + aria-invalid + aria-describedby.
+  await apiKeyInput.fill('test-key')
+  await page.getByTestId('provider-save-key').click()
+  const apiKeyErr = page.getByTestId('provider-save-key-error')
+  await expect(apiKeyErr).toBeVisible()
+  await expect(apiKeyErr).toHaveAttribute('role', 'alert')
+  await expect(apiKeyInput).toHaveAttribute('aria-invalid', 'true')
+  await expect(apiKeyInput).toHaveAttribute('aria-describedby', 'provider-api-key-error')
+  await page.keyboard.press('Escape')
 })

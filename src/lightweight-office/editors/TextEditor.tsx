@@ -9,6 +9,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
 import { isImeComposing } from '@/lib/ime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
@@ -1856,10 +1857,13 @@ export function TextEditor({
 
   if (error) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive">
+      <LiveFeedback
+        variant="error"
+        className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive"
+      >
         <p className="font-medium">{t('notepad.cannotLoadTextFile')}</p>
         <p className="text-xs text-muted-foreground">{displayName}</p>
-      </div>
+      </LiveFeedback>
     )
   }
 
