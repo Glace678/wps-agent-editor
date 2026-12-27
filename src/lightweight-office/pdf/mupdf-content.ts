@@ -7,6 +7,7 @@ import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
 import { journalState, pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
+import { graftPagesWithAnnotations } from './mupdf-graft'
 
 export interface RenderPageOptions {
   includeWaeAnnotations?: boolean
@@ -616,23 +617,83 @@ export function extractPages(
       throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
     }
   }
-  const output = new mupdf.PDFDocument()
+  if (state.encrypted) {
+    trimStore(0)
+    let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+    let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
+    let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+    try {
+      rawBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep')
+      if (rawBuffer.length <= 0) {
+        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      scratch = new mupdf.PDFDocument(rawBuffer)
+      // Release rawBuffer before rearranging pages and allocating finalBuffer to bound WASM heap peaks.
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+
+      if (scratch.needsPassword()) {
+        if (scratch.authenticatePassword(state.password ?? '') <= 0) {
+          throw new PdfWorkerError('password-required', 'Could not authenticate encrypted PDF for page export')
+        }
+      }
+      scratch.rearrangePages(pageIndices)
+      try {
+        scratch.subsetFonts()
+      } catch (error) {
+        console.warn('Font subsetting failed on encrypted scratch PDF copy during page export', error)
+      }
+      finalBuffer = scratch.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate')
+      destroyObject(scratch)
+      scratch = undefined
+      if (finalBuffer.length <= 0) {
+        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      if (finalBuffer.length > MAX_SAVE_BYTES) {
+        throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
+      }
+      const data = copyArrayBuffer(finalBuffer.asUint8Array())
+      destroyObject(finalBuffer)
+      finalBuffer = undefined
+      return { data }
+    } finally {
+      destroyObject(finalBuffer)
+      destroyObject(scratch)
+      destroyObject(rawBuffer)
+      trimStore(0)
+    }
+  }
+
+  let output: InstanceType<typeof mupdf.PDFDocument> | undefined = new mupdf.PDFDocument()
   let buffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
-    for (let i = 0; i < pageIndices.length; i += 1) {
-      output.graftPage(-1, state.document, pageIndices[i]!)
-      if ((i + 1) % EXPORT_GRAFT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
-      }
+    graftPagesWithAnnotations({
+      destDoc: output,
+      sourceDoc: state.document,
+      pages: pageIndices.map((sourcePageIndex) => ({
+        sourcePageIndex,
+        destPageIndex: -1,
+      })),
+      shrinkInterval: EXPORT_GRAFT_SHRINK_INTERVAL,
+    })
+    try {
+      output.subsetFonts()
+    } catch (error) {
+      console.warn('Font subsetting failed on grafted PDF copy during page export', error)
     }
     buffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+    destroyObject(output)
+    output = undefined
     if (buffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     if (buffer.length > MAX_SAVE_BYTES) {
       throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
     }
-    return { data: copyArrayBuffer(buffer.asUint8Array()) }
+    const data = copyArrayBuffer(buffer.asUint8Array())
+    destroyObject(buffer)
+    buffer = undefined
+    return { data }
   } finally {
     destroyObject(buffer)
     destroyObject(output)

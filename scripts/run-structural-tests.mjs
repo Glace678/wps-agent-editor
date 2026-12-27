@@ -107,6 +107,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-font-normalization.ts',
   'test-pdf-inline-edit-dom.ts',
   'test-pdf-memory-budgets.mjs',
+  'test-pdf-merge-extract-fidelity.ts',
   'test-pdf-normalize-rect.ts',
   'test-pdf-offscreen-rerender.ts',
   'test-pdf-page-visibility-perf.ts',

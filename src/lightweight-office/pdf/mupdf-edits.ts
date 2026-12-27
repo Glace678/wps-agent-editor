@@ -6,6 +6,7 @@ import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupd
 import { denormalizeRect, pageBounds } from './mupdf-geometry'
 import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord } from './mupdf-annotations'
 import { applyStampAppearance, applyTextAppearance, reorientExistingAnnotationAppearance, updateStampAppearanceRect } from './mupdf-appearance'
+import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
 
 /**
@@ -591,12 +592,18 @@ export function mergePdf(
     if (sourceCount <= 0) {
       throw new PdfWorkerError('invalid-pdf', 'The selected PDF has no pages to merge')
     }
-    for (let i = 0; i < sourceCount; i += 1) {
-      state.document.graftPage(targetIndex + i, sourceDoc, i)
-      if ((i + 1) % MERGE_GRAFT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
-      }
-    }
+    const usedWaeIds = collectWaeAnnotationIds(state.document)
+    const pages = Array.from({ length: sourceCount }, (_, i) => ({
+      sourcePageIndex: i,
+      destPageIndex: targetIndex + i,
+    }))
+    graftPagesWithAnnotations({
+      destDoc: state.document,
+      sourceDoc,
+      pages,
+      shrinkInterval: MERGE_GRAFT_SHRINK_INTERVAL,
+      usedWaeIds,
+    })
   } finally {
     destroyObject(sourceDoc)
     trimStore(0)
