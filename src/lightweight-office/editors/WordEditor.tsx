@@ -1007,9 +1007,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
     isReadyRef.current = false
-    dirtyStateRef.current.reset()
     if (pendingConflictReloadRef.current !== filePath) {
       pendingConflictReloadRef.current = null
+      dirtyStateRef.current.reset()
     }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
@@ -1069,7 +1069,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
       isReadyRef.current = false
       isInitializedRef.current = false
-      dirtyStateRef.current.reset()
+      if (pendingConflictReloadRef.current !== filePath) {
+        dirtyStateRef.current.reset()
+      }
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
         initGateTimerRef.current = null
@@ -1713,27 +1715,33 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (instanceRef.current !== instance) return
       await saveFileBuffer(target, bytes)
       if (instanceRef.current !== instance) return
-      savePathRef.current = target
-      // Our write becomes the new conflict baseline. Never fail an already
-      // completed save if the follow-up stat call fails.
+      const previousBaselineStat = baselineStatRef.current
+      let nextBaselineStat: FileBaselineStat | null = null
+      // Our write becomes the new conflict baseline once committed. Never fail
+      // an already completed save if the follow-up stat call fails.
       try {
         const nextStat = await desktopApi.files.stat(target)
-        if (instanceRef.current === instance) baselineStatRef.current = nextStat
+        if (instanceRef.current !== instance) return
+        nextBaselineStat = nextStat.exists ? nextStat : null
       } catch (err) {
         console.warn('[WordEditor] post-save stat failed:', err)
-        if (instanceRef.current === instance) baselineStatRef.current = null
+        if (instanceRef.current !== instance) return
+        nextBaselineStat = null
       }
-      if (instanceRef.current !== instance) return
       if (!isSamePath(target, filePath)) {
         if (dirtyStateRef.current.hasEditsSince(saveEpoch)) {
+          baselineStatRef.current = previousBaselineStat
           onDirtyRef.current()
           return
         }
+        savePathRef.current = target
+        baselineStatRef.current = nextBaselineStat
         dirtyStateRef.current.completeSave(saveEpoch)
         onSaveSuccess(target)
         setCurrentFile(target)
         return
       }
+      baselineStatRef.current = nextBaselineStat
       if (dirtyStateRef.current.completeSave(saveEpoch)) {
         onSaveSuccess(target)
       } else {

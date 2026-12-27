@@ -375,6 +375,16 @@ function testEditorConflictReloadContracts(): void {
   assert.ok(wordReloadBranch.includes('setReloadToken('), 'WordEditor must preserve setReloadToken reload flow')
   assert.match(
     wordSrc,
+    /if \(pendingConflictReloadRef\.current !== filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyStateRef\.current\.reset\(\)\s*\}/,
+    'WordEditor load effect must preserve dirtyStateRef during pending conflict reload',
+  )
+  assert.match(
+    wordSrc,
+    /isReadyRef\.current = false\s*isInitializedRef\.current = false\s*if \(pendingConflictReloadRef\.current !== filePath\) \{\s*dirtyStateRef\.current\.reset\(\)\s*\}/,
+    'WordEditor load effect cleanup must preserve dirtyStateRef during pending conflict reload',
+  )
+  assert.match(
+    wordSrc,
     /if \(pendingConflictReloadRef\.current === filePath\) \{\s*pendingConflictReloadRef\.current = null\s*(?:dirtyStateRef\.current\.reset\(\)\s*)?onSaveSuccess\(\)\s*\}/,
     'WordEditor must clear dirty state only when reload finishes mounting in onReady',
   )
