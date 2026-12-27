@@ -11,7 +11,7 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
-import { parseA1Ref } from '../agent/excel-document-ops'
+import { isExcelWorkbookEditingCell, parseA1Ref } from '../agent/excel-document-ops'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
@@ -703,6 +703,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       if (event.engine !== 'excel' || event.type !== 'operation-applied') return
       const workbook = workbookRef.current
       if (!workbook) return
+      if (isExcelWorkbookEditingCell(workbook)) {
+        cancelPendingScroll()
+        return
+      }
 
       const position = event.position
       const range = event.range
@@ -746,8 +750,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
             if (switchedSheet) {
               pendingScrollFrame = window.requestAnimationFrame(() => {
                 pendingScrollFrame = null
+                const liveWorkbook = workbookRef.current
+                if (!liveWorkbook || isExcelWorkbookEditingCell(liveWorkbook)) return
                 try {
-                  workbookRef.current?.scroll?.(scrollOptions)
+                  liveWorkbook.scroll?.(scrollOptions)
                 } catch {
                   /* Best-effort post-sheet-switch scroll must not throw. */
                 }

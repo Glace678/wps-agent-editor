@@ -31,7 +31,9 @@ import {
 } from './word-document-ops'
 import {
   captureExcelCommandRollbackEntries,
+  EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
   formatA1Ref,
+  isExcelWorkbookEditingCell,
   parseA1Ref,
   readExcelDocument,
   rollbackExcelCellWrites,
@@ -583,6 +585,24 @@ export const documentBridge = {
             message,
           })
           return { success: false, operationId, revision: state.revision, error: message }
+        }
+        if (
+          operation.action !== 'readDocument'
+          && state.kind === 'excel'
+          && isExcelWorkbookEditingCell(state.workbook)
+        ) {
+          const message = EXCEL_CELL_EDIT_IN_PROGRESS_ERROR
+          emitDocumentEvent('conflict', operation, {
+            baseRevision: expectedRevision ?? state.revision,
+            message,
+          })
+          return {
+            success: false,
+            changed: false,
+            operationId,
+            revision: state.revision,
+            error: message,
+          }
         }
         if (operation.runId && !runRevisions.has(operation.runId)) {
           runRevisions.set(operation.runId, state.revision)

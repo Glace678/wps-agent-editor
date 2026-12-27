@@ -7,6 +7,12 @@ import {
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
+import {
+  classifyExcelWriteValue,
+  isExcelWorkbookEditingCell,
+  setExcelCellsBatch,
+  setExcelCellValue,
+} from '../src/lightweight-office/agent/excel-document-ops'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
 import {
@@ -3500,6 +3506,277 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyExcelCellEditGuardAndFormulaPrefixAlignment(): Promise<void> {
+  // 1. Helper safety on mocks omitting isEditingCell or throwing.
+  assert.equal(isExcelWorkbookEditingCell(null), false)
+  assert.equal(isExcelWorkbookEditingCell(undefined), false)
+  assert.equal(isExcelWorkbookEditingCell({} as never), false)
+  assert.equal(
+    isExcelWorkbookEditingCell({
+      isEditingCell: () => {
+        throw new Error('detached workbook')
+      },
+    } as never),
+    false,
+  )
+
+  // 2. Active inline cell edit blocks setCellValue, setCells, and batchEdits while allowing readDocument.
+  let editingCell = true
+  const sheetData: any[][] = [
+    [{ v: 'Item', m: 'Item' }, { v: 'Amount', m: 'Amount' }],
+    [{ v: 'Alpha', m: 'Alpha' }, { v: 10, m: '10' }],
+    [{ v: 'Total', m: 'Total' }, { v: 10, m: '10', f: '=SUM(B2:B2)' }],
+  ]
+  const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+  const recordedBatchCalls: Array<Array<{ name: string; args: unknown[] }>> = []
+  let directWriteCount = 0
+
+  const workbook = {
+    getAllSheets: () => sheets,
+    getSheet: () => sheets[0],
+    isEditingCell: () => editingCell,
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const cell = sheetData[r]?.[c]
+      if (!cell) return null
+      if (opts?.type === 'f') return cell.f ?? null
+      if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+      return cell.v ?? null
+    },
+    setCellValue: (r: number, c: number, v: unknown) => {
+      directWriteCount += 1
+      while (sheetData.length <= r) sheetData.push([])
+      sheetData[r][c] = typeof v === 'string' && v.startsWith('=') && v.length > 1
+        ? { f: v, v: 99, m: '99' }
+        : { v, m: String(v) }
+    },
+    batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
+      recordedBatchCalls.push(calls)
+      for (const call of calls) {
+        if (call.name === 'setCellValue') {
+          workbook.setCellValue(call.args[0], call.args[1], call.args[2])
+        }
+      }
+    },
+    calculateFormula: () => {},
+  }
+
+  const events: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+  try {
+    documentBridge.setExcel(workbook as never, 'inline-edit-guard.xlsx')
+    documentBridge.beginRun('excel-edit-guard-run', 'inline-edit-guard.xlsx')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // readDocument remains available while the user is typing in a cell.
+    const readWhileEditing = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'excel-edit-guard-run',
+      operationId: 'excel-read-while-editing',
+    }) as { success: boolean; content: string }
+    assert.equal(readWhileEditing.success, true)
+    assert.match(readWhileEditing.content, /Alpha/)
+    assert.equal(events.some((e) => e.type === 'conflict'), false)
+    assert.equal(documentBridge.getState().revision, 0)
+
+    // setCellValue rejected with conflict event and unchanged revision.
+    events.length = 0
+    const blockedSingle = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'B2',
+      value: 999,
+      runId: 'excel-edit-guard-run',
+      operationId: 'excel-single-while-editing',
+    }) as { success: boolean; changed: boolean; error?: string; revision: number }
+    assert.equal(blockedSingle.success, false)
+    assert.equal(blockedSingle.changed, false)
+    assert.match(blockedSingle.error ?? '', /^EXCEL_CELL_EDIT_IN_PROGRESS:/)
+    assert.equal(blockedSingle.revision, 0)
+    assert.equal(documentBridge.getState().revision, 0)
+    assert.equal(directWriteCount, 0)
+    assert.equal(recordedBatchCalls.length, 0)
+    assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'excel-single-while-editing'))
+    assert.equal(events.some((e) => e.type === 'operation-prepared'), false)
+
+    // setCells rejected with conflict event and unchanged revision.
+    events.length = 0
+    const blockedSetCells = await documentBridge.execute({
+      action: 'setCells',
+      cells: [{ ref: 'B2', value: 888 }],
+      runId: 'excel-edit-guard-run',
+      operationId: 'excel-cells-while-editing',
+    }) as { success: boolean; changed: boolean; error?: string; revision: number }
+    assert.equal(blockedSetCells.success, false)
+    assert.equal(blockedSetCells.changed, false)
+    assert.match(blockedSetCells.error ?? '', /^EXCEL_CELL_EDIT_IN_PROGRESS:/)
+    assert.equal(blockedSetCells.revision, 0)
+    assert.equal(documentBridge.getState().revision, 0)
+    assert.equal(directWriteCount, 0)
+    assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'excel-cells-while-editing'))
+
+    // batchEdits rejected with conflict event and unchanged revision.
+    events.length = 0
+    const blockedBatchEdits = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'B2', value: 777 } }],
+      runId: 'excel-edit-guard-run',
+      operationId: 'excel-batch-while-editing',
+    }) as { success: boolean; changed: boolean; error?: string; revision: number }
+    assert.equal(blockedBatchEdits.success, false)
+    assert.equal(blockedBatchEdits.changed, false)
+    assert.match(blockedBatchEdits.error ?? '', /^EXCEL_CELL_EDIT_IN_PROGRESS:/)
+    assert.equal(blockedBatchEdits.revision, 0)
+    assert.equal(documentBridge.getState().revision, 0)
+    assert.equal(directWriteCount, 0)
+    assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'excel-batch-while-editing'))
+
+    // Direct callers of setExcelCellValue / setExcelCellsBatch are also protected.
+    const directSingle = setExcelCellValue(workbook as never, { action: 'setCellValue', ref: 'B2', value: 123 })
+    assert.equal(directSingle.success, false)
+    assert.equal(directSingle.changed, false)
+    assert.match(directSingle.error ?? '', /^EXCEL_CELL_EDIT_IN_PROGRESS:/)
+
+    const directBatch = setExcelCellsBatch(workbook as never, {
+      action: 'setCells',
+      cells: [{ ref: 'B2', value: 123 }],
+    })
+    assert.equal(directBatch.success, false)
+    assert.equal(directBatch.changed, false)
+    assert.match(directBatch.error ?? '', /^EXCEL_CELL_EDIT_IN_PROGRESS:/)
+    assert.equal(directWriteCount, 0)
+
+    // Once editing finishes, writes proceed normally.
+    editingCell = false
+    const allowedAfterEdit = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'B2',
+      value: 25,
+      runId: 'excel-edit-guard-run',
+      operationId: 'excel-write-after-edit',
+    }) as { success: boolean; changed: boolean; revision: number; display: unknown }
+    assert.equal(allowedAfterEdit.success, true)
+    assert.equal(allowedAfterEdit.changed, true)
+    assert.equal(allowedAfterEdit.revision, 1)
+    assert.equal(allowedAfterEdit.display, '25')
+
+    // 3. Formula prefix alignment: leading whitespace is a literal string, trailing whitespace is a valid formula.
+    assert.deepEqual(classifyExcelWriteValue(' =SUM(B2:B2)'), {
+      isFormula: false,
+      writeValue: ' =SUM(B2:B2)',
+    })
+    assert.deepEqual(classifyExcelWriteValue('=SUM(B2:B2)  '), {
+      isFormula: true,
+      normalizedFormula: '=SUM(B2:B2)',
+      writeValue: '=SUM(B2:B2)',
+    })
+    assert.deepEqual(classifyExcelWriteValue('=   '), {
+      isFormula: false,
+      writeValue: '=   ',
+    })
+
+    // Leading-space string must NOT bypass FORMULA_OVERWRITE_BLOCKED on B3 (=SUM(B2:B2)).
+    const leadingSpaceBlocked = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'B3',
+      value: ' =SUM(B2:B2)',
+      runId: 'excel-edit-guard-run',
+    }) as { success: boolean; changed: boolean; error?: string }
+    assert.equal(leadingSpaceBlocked.success, false)
+    assert.equal(leadingSpaceBlocked.changed, false)
+    assert.match(leadingSpaceBlocked.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+
+    // Same check in setCells batch.
+    const leadingSpaceBatchBlocked = await documentBridge.execute({
+      action: 'setCells',
+      cells: [{ ref: 'B3', value: ' =SUM(B2:B2)' }],
+      runId: 'excel-edit-guard-run',
+    }) as { success: boolean; changed: boolean; error?: string }
+    assert.equal(leadingSpaceBatchBlocked.success, false)
+    assert.equal(leadingSpaceBatchBlocked.changed, false)
+    assert.match(leadingSpaceBatchBlocked.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+
+    // Valid formula with trailing spaces overwrites existing formula cell, writes normalized formula, and returns formula receipt.
+    recordedBatchCalls.length = 0
+    const trailingSpaceFormula = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'B3',
+      value: '=SUM(B2:B2)  ',
+      runId: 'excel-edit-guard-run',
+    }) as { success: boolean; value: unknown; formula?: string }
+    assert.equal(trailingSpaceFormula.success, true)
+    assert.equal(trailingSpaceFormula.value, '=SUM(B2:B2)')
+    assert.equal(trailingSpaceFormula.formula, '=SUM(B2:B2)')
+    assert.equal(recordedBatchCalls[0]?.[0]?.args?.[2], '=SUM(B2:B2)')
+
+    // With allowOverwriteFormula: true, leading-space string writes verbatim literal and never emits a false formula field.
+    recordedBatchCalls.length = 0
+    const leadingSpaceLiteral = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'B3',
+      value: ' =SUM(B2:B2)',
+      allowOverwriteFormula: true,
+      runId: 'excel-edit-guard-run',
+    }) as { success: boolean; value: unknown; display: unknown; formula?: string; updated?: Array<Record<string, unknown>> }
+    assert.equal(leadingSpaceLiteral.success, true)
+    assert.equal(leadingSpaceLiteral.value, ' =SUM(B2:B2)')
+    assert.equal(leadingSpaceLiteral.display, ' =SUM(B2:B2)')
+    assert.equal('formula' in leadingSpaceLiteral, false)
+    assert.equal('formula' in (leadingSpaceLiteral.updated?.[0] ?? {}), false)
+    assert.equal(recordedBatchCalls[0]?.[0]?.args?.[2], ' =SUM(B2:B2)')
+
+    // Async FortuneSheet-style handle (getCellValue still returns stale pre-render formula):
+    // writing " =SUM(B2:B2)" with allowOverwriteFormula: true must still omit `formula` in receipt.
+    const asyncData: any[][] = [[{ v: 10, m: '10', f: '=SUM(B2:B2)' }]]
+    const asyncSheets = [{ id: 's1', name: 'Sheet1', status: 1, data: asyncData }]
+    const asyncWorkbook = {
+      getAllSheets: () => asyncSheets,
+      getSheet: () => asyncSheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = asyncData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? cell.m : cell.v
+      },
+      setCellValue: () => {},
+      batchCallApis: () => {},
+    }
+    const asyncLiteralReceipt = setExcelCellValue(asyncWorkbook as never, {
+      action: 'setCellValue',
+      ref: 'A1',
+      value: ' =SUM(B2:B2)',
+      allowOverwriteFormula: true,
+    }) as { success: boolean; value: unknown; display: unknown; formula?: string }
+    assert.equal(asyncLiteralReceipt.success, true)
+    assert.equal(asyncLiteralReceipt.value, ' =SUM(B2:B2)')
+    assert.equal(asyncLiteralReceipt.display, ' =SUM(B2:B2)')
+    assert.equal('formula' in asyncLiteralReceipt, false)
+
+    documentBridge.endRun('excel-edit-guard-run')
+
+    // 4. ExcelEditor auto-locate wiring check: skips navigation & deferred rAF scroll during active inline edits.
+    const excelEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/ExcelEditor.tsx'),
+      'utf8',
+    )
+    const editGuardIndex = excelEditorSource.indexOf('if (isExcelWorkbookEditingCell(workbook))')
+    const activateIndex = excelEditorSource.indexOf('workbook.activateSheet(')
+    const selectionIndex = excelEditorSource.indexOf('workbook.setSelection(')
+    const scrollIndex = excelEditorSource.indexOf('workbook.scroll(scrollOptions)')
+    assert.ok(editGuardIndex > 0, 'ExcelEditor must guard auto-locate with isExcelWorkbookEditingCell(workbook)')
+    assert.ok(
+      editGuardIndex < activateIndex && editGuardIndex < selectionIndex && editGuardIndex < scrollIndex,
+      'ExcelEditor must check isExcelWorkbookEditingCell before activateSheet, setSelection, and scroll',
+    )
+    assert.match(
+      excelEditorSource,
+      /window\.requestAnimationFrame\(\(\) => \{[\s\S]*?isExcelWorkbookEditingCell\(liveWorkbook\)[\s\S]*?liveWorkbook\.scroll\?\.\(scrollOptions\)/,
+      'ExcelEditor must re-check isExcelWorkbookEditingCell inside requestAnimationFrame before deferred scroll',
+    )
+  } finally {
+    unsubscribe()
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3519,6 +3796,7 @@ async function main(): Promise<void> {
   await verifyBatchPrevalidationAndPerFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
+  await verifyExcelCellEditGuardAndFormulaPrefixAlignment()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

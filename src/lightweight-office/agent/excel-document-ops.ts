@@ -4,6 +4,53 @@ import type { AgentEditCommand, DocumentOperationResult } from '@/types/document
 const MAX_EXCEL_ROWS = 1_048_576
 const MAX_EXCEL_COLS = 16_384
 
+export const EXCEL_CELL_EDIT_IN_PROGRESS_ERROR =
+  'EXCEL_CELL_EDIT_IN_PROGRESS: User is currently editing a cell. Wait for the active inline edit to finish before writing.'
+
+type EditableWorkbookHandle = WorkbookInstance & {
+  isEditingCell?: () => boolean
+}
+
+export function isExcelWorkbookEditingCell(workbook: WorkbookInstance | null | undefined): boolean {
+  if (!workbook) return false
+  const check = (workbook as EditableWorkbookHandle).isEditingCell
+  if (typeof check !== 'function') return false
+  try {
+    return Boolean(check.call(workbook))
+  } catch {
+    return false
+  }
+}
+
+export interface ClassifiedExcelWriteValue {
+  isFormula: boolean
+  normalizedFormula?: string
+  writeValue: unknown
+}
+
+/**
+ * Match FortuneSheet's formula semantics: a string is a formula only when it
+ * begins with '=' with no leading whitespace and has non-empty content after '='.
+ * Trailing whitespace on a valid formula is normalized away; strings with leading
+ * whitespace (e.g. " =SUM(A1:A2)") are preserved verbatim as text literals.
+ */
+export function classifyExcelWriteValue(value: unknown): ClassifiedExcelWriteValue {
+  if (typeof value === 'string' && value.startsWith('=')) {
+    const normalizedFormula = value.trimEnd()
+    if (normalizedFormula.length > 1) {
+      return {
+        isFormula: true,
+        normalizedFormula,
+        writeValue: normalizedFormula,
+      }
+    }
+  }
+  return {
+    isFormula: false,
+    writeValue: value,
+  }
+}
+
 export function colIndexToLetter(col: number): string {
   let n = col + 1
   let out = ''
@@ -480,9 +527,9 @@ function resolveSingleWrite(
   }
 
   const allowOverwriteFormula = Boolean(item.allowOverwriteFormula)
-  const isNewFormula = typeof value === 'string' && value.trimStart().startsWith('=')
+  const classifiedValue = classifyExcelWriteValue(value)
 
-  if (!allowOverwriteFormula && !isNewFormula) {
+  if (!allowOverwriteFormula && !classifiedValue.isFormula) {
     const existingFormula = readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
     if (existingFormula) {
       return {
@@ -500,7 +547,7 @@ function resolveSingleWrite(
     row,
     col,
     ref,
-    value,
+    value: classifiedValue.writeValue,
     allowOverwriteFormula,
   }
 }
@@ -514,20 +561,22 @@ function buildCellWriteApiCall(
   workbook: WorkbookInstance,
   write: ResolvedCellWrite,
 ): { name: string; args: unknown[] } {
-  return write.value === null && typeof workbook.clearCell === 'function'
+  const { writeValue } = classifyExcelWriteValue(write.value)
+  return writeValue === null && typeof workbook.clearCell === 'function'
     ? { name: 'clearCell', args: write.sheetId ? [write.row, write.col, { id: write.sheetId }] : [write.row, write.col] }
-    : { name: 'setCellValue', args: write.sheetId ? [write.row, write.col, write.value, { id: write.sheetId }] : [write.row, write.col, write.value] }
+    : { name: 'setCellValue', args: write.sheetId ? [write.row, write.col, writeValue, { id: write.sheetId }] : [write.row, write.col, writeValue] }
 }
 
 function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
-  const fallbackDisplay: unknown = write.value === null ? '' : write.value
-  const trimmedWrite = typeof write.value === 'string' ? write.value.trim() : null
-  const expectedFormula = trimmedWrite && trimmedWrite.startsWith('=') ? trimmedWrite : undefined
+  const classified = classifyExcelWriteValue(write.value)
+  const writeValue = classified.writeValue
+  const fallbackDisplay: unknown = writeValue === null ? '' : writeValue
+  const expectedFormula = classified.normalizedFormula
 
   let display: unknown = fallbackDisplay
   let formula: string | undefined = expectedFormula
 
-  if (write.value !== null && typeof workbook.getCellValue === 'function') {
+  if (writeValue !== null && typeof workbook.getCellValue === 'function') {
     try {
       const m = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'm' } : { type: 'm' })
       const v = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'v' } : { type: 'v' })
@@ -540,9 +589,9 @@ function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
           formula = postFormula
         }
       } else if (!postFormula) {
-        const committedLiteral = v === write.value
-          || (m !== undefined && m !== null && String(m) === String(write.value))
-          || (write.value === '' && (v === undefined || v === null || v === '') && (m === undefined || m === null || m === ''))
+        const committedLiteral = v === writeValue
+          || (m !== undefined && m !== null && String(m) === String(writeValue))
+          || (writeValue === '' && (v === undefined || v === null || v === '') && (m === undefined || m === null || m === ''))
         if (committedLiteral) {
           display = m ?? v ?? fallbackDisplay
         }
@@ -556,7 +605,7 @@ function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
     sheet: write.sheetName,
     row: write.row,
     col: write.col,
-    value: write.value,
+    value: writeValue,
     display,
     ...(formula ? { formula } : {}),
   }
@@ -672,6 +721,13 @@ export function setExcelCellValue(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
 ): DocumentOperationResult {
+  if (isExcelWorkbookEditingCell(workbook)) {
+    return {
+      success: false,
+      changed: false,
+      error: EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
+    }
+  }
   const resolved = resolveSingleWrite(workbook, command)
   if ('error' in resolved) {
     return {
@@ -719,6 +775,13 @@ export function setExcelCellsBatch(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
 ): DocumentOperationResult {
+  if (isExcelWorkbookEditingCell(workbook)) {
+    return {
+      success: false,
+      changed: false,
+      error: EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
+    }
+  }
   const items = Array.isArray(command.cells) ? command.cells : []
   if (items.length === 0) {
     return { success: false, changed: false, error: 'set_cells requires a non-empty cells array' }
