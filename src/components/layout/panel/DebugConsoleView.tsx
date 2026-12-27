@@ -1,11 +1,46 @@
 import { desktopApi } from '@/platform'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type UIEvent } from 'react'
 import { Bug, ChevronRight } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useDebugStore } from '@/stores/debug.store'
 import { usePanelStore } from '@/stores/panel.store'
 import { isSamePath } from '@/lib/path'
 import { isImeComposing } from '@/lib/ime'
+
+const ESTIMATED_LINE_HEIGHT_PX = 20
+const FALLBACK_VIEWPORT_HEIGHT_PX = 240
+const OVERSCAN_LINES = 30
+const BOTTOM_PIN_THRESHOLD_PX = 24
+
+interface ConsoleWindow {
+  startIndex: number
+  endIndex: number
+  topSpacerPx: number
+  bottomSpacerPx: number
+}
+
+function computeConsoleWindow(
+  totalCount: number,
+  scrollTop: number,
+  viewportHeight: number,
+): ConsoleWindow {
+  if (totalCount <= 0) {
+    return { startIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0 }
+  }
+  const effectiveHeight = viewportHeight > 0 ? viewportHeight : FALLBACK_VIEWPORT_HEIGHT_PX
+  const clampedScrollTop = Math.max(0, scrollTop)
+  const visibleCount = Math.max(1, Math.ceil(effectiveHeight / ESTIMATED_LINE_HEIGHT_PX))
+  const maxVisibleStart = Math.max(0, totalCount - visibleCount)
+  const visibleStart = Math.min(maxVisibleStart, Math.floor(clampedScrollTop / ESTIMATED_LINE_HEIGHT_PX))
+  const startIndex = Math.max(0, visibleStart - OVERSCAN_LINES)
+  const endIndex = Math.min(totalCount, visibleStart + visibleCount + OVERSCAN_LINES)
+  return {
+    startIndex,
+    endIndex,
+    topSpacerPx: startIndex * ESTIMATED_LINE_HEIGHT_PX,
+    bottomSpacerPx: Math.max(0, (totalCount - endIndex) * ESTIMATED_LINE_HEIGHT_PX),
+  }
+}
 
 export function DebugConsoleView() {
   const { t } = useTranslation()
@@ -20,17 +55,70 @@ export function DebugConsoleView() {
   const navigateToLine = usePanelStore((s) => s.navigateToLine)
   const [input, setInput] = useState('')
   const scrollRef = useRef<HTMLDivElement>(null)
+  const isPinnedToBottomRef = useRef(true)
+  const rafIdRef = useRef<number | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(FALLBACK_VIEWPORT_HEIGHT_PX)
 
   useEffect(() => {
     const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    const measure = () => {
+      const nextHeight = el.clientHeight > 0 ? el.clientHeight : FALLBACK_VIEWPORT_HEIGHT_PX
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight))
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    const el = scrollRef.current
+    if (consoleLines.length === 0) {
+      isPinnedToBottomRef.current = true
+      if (el && el.scrollTop !== 0) {
+        el.scrollTop = 0
+      }
+      setScrollTop(0)
+      return
+    }
+    if (!el || !isPinnedToBottomRef.current) return
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null
+      const target = scrollRef.current
+      if (!target || !isPinnedToBottomRef.current) return
+      target.scrollTop = target.scrollHeight
+      const nextScrollTop = target.scrollTop
+      setScrollTop((prev) => (prev === nextScrollTop ? prev : nextScrollTop))
+    })
+    return () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+    }
   }, [consoleLines, status])
+
+  const handleScroll = (event: UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget
+    const nextScrollTop = el.scrollTop
+    const distanceFromBottom = el.scrollHeight - nextScrollTop - el.clientHeight
+    isPinnedToBottomRef.current = distanceFromBottom <= BOTTOM_PIN_THRESHOLD_PX
+    setScrollTop((prev) => (prev === nextScrollTop ? prev : nextScrollTop))
+  }
 
   const canEvaluate = status === 'paused' || status === 'running'
   const evaluate = () => {
     const expression = input.trim()
     if (!expression || !canEvaluate || !sessionId) return
     setInput('')
+    isPinnedToBottomRef.current = true
     useDebugStore.getState().addConsoleLine({ kind: 'eval', text: `> ${expression}` })
     // The eval result arrives via a routed debug event; if the invoke itself rejects
     // (e.g. the debug session died between commands), surface it as a console line
@@ -48,6 +136,8 @@ export function DebugConsoleView() {
   }
 
   const breakpointEntries = Object.entries(breakpoints)
+  const windowSlice = computeConsoleWindow(consoleLines.length, scrollTop, viewportHeight)
+  const visibleLines = consoleLines.slice(windowSlice.startIndex, windowSlice.endIndex)
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -146,28 +236,38 @@ export function DebugConsoleView() {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div
           ref={scrollRef}
+          onScroll={handleScroll}
           className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-xs leading-5"
           data-testid="debug-console-output"
         >
-          {consoleLines.length === 0 && (
+          {consoleLines.length === 0 ? (
             <p className="text-muted-foreground">{t('bottomPanel.debugConsoleEmpty')}</p>
+          ) : (
+            <>
+              {windowSlice.topSpacerPx > 0 && (
+                <div aria-hidden="true" style={{ height: windowSlice.topSpacerPx }} />
+              )}
+              {visibleLines.map((line) => (
+                <div
+                  key={line.id}
+                  className={`whitespace-pre-wrap break-all ${
+                    line.kind === 'err'
+                      ? 'text-red-600 dark:text-red-400'
+                      : line.kind === 'eval'
+                        ? 'text-blue-700 dark:text-blue-300'
+                        : line.kind === 'system'
+                          ? 'text-muted-foreground italic'
+                          : 'text-foreground/90'
+                  }`}
+                >
+                  {line.text}
+                </div>
+              ))}
+              {windowSlice.bottomSpacerPx > 0 && (
+                <div aria-hidden="true" style={{ height: windowSlice.bottomSpacerPx }} />
+              )}
+            </>
           )}
-          {consoleLines.map((line) => (
-            <div
-              key={line.id}
-              className={`whitespace-pre-wrap break-all ${
-                line.kind === 'err'
-                  ? 'text-red-600 dark:text-red-400'
-                  : line.kind === 'eval'
-                    ? 'text-blue-700 dark:text-blue-300'
-                    : line.kind === 'system'
-                      ? 'text-muted-foreground italic'
-                      : 'text-foreground/90'
-              }`}
-            >
-              {line.text}
-            </div>
-          ))}
         </div>
         <div className="flex shrink-0 items-center gap-2 border-t px-3 py-1.5">
           <span className={`font-mono text-xs ${status === 'paused' ? 'text-amber-600 dark:text-amber-400' : 'text-green-600 dark:text-green-400'}`}>
