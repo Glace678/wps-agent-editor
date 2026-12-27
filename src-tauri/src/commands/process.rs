@@ -12,8 +12,32 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 use tauri::{ipc::Channel, State, WebviewWindow};
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_CODE_RUNS: usize = 4;
+
+fn code_run_semaphore() -> &'static Semaphore {
+    static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Semaphore::new(MAX_CONCURRENT_CODE_RUNS))
+}
+
+async fn run_code_with_limit<F, Fut>(semaphore: &Semaphore, run: F) -> AppResult<CodeRunResult>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AppResult<CodeRunResult>>,
+{
+    let _permit = semaphore
+        .acquire()
+        .await
+        .map_err(|error| AppError::internal(format!("Code run semaphore closed: {error}")))?;
+    run().await
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,7 +138,10 @@ pub async fn process_run_code(
     state: State<'_, AppState>,
 ) -> AppResult<CodeRunResult> {
     let path = resolve_execution_target(&state.files.access, window.label(), &path, &grant_id)?;
-    crate::process::runner::run_file(&path).await
+    run_code_with_limit(code_run_semaphore(), || {
+        crate::process::runner::run_file(&path)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -130,13 +157,13 @@ pub async fn process_debug_start(
         &request.path,
         &request.grant_id,
     )?;
-    crate::process::debugger::start(
-        window,
-        on_event,
-        request.session_id,
-        path,
-        request.breakpoints,
-    )
+    let session_id = request.session_id;
+    let breakpoints = request.breakpoints;
+    tokio::task::spawn_blocking(move || {
+        crate::process::debugger::start(window, on_event, session_id, path, breakpoints)
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("Debugger start task failed: {error}")))?
 }
 
 #[tauri::command]
@@ -144,9 +171,11 @@ pub async fn process_debug_stop(
     session_id: String,
     window: WebviewWindow,
 ) -> AppResult<SuccessResult> {
-    Ok(SuccessResult {
-        success: crate::process::debugger::stop(&window, &session_id)?,
-    })
+    let success =
+        tokio::task::spawn_blocking(move || crate::process::debugger::stop(&window, &session_id))
+            .await
+            .map_err(|error| AppError::internal(format!("Debugger stop task failed: {error}")))??;
+    Ok(SuccessResult { success })
 }
 
 #[tauri::command]
@@ -388,5 +417,58 @@ mod tests {
         let resolved_dialog =
             resolve_execution_target(&access, "main", &dialog.path, &dialog.grant_id).unwrap();
         assert_eq!(resolved_dialog, canonical_file);
+    }
+
+    #[tokio::test]
+    async fn process_run_code_semaphore_enforces_concurrency_cap() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::time::{sleep, Duration};
+
+        assert_eq!(
+            code_run_semaphore().available_permits(),
+            MAX_CONCURRENT_CODE_RUNS
+        );
+
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CODE_RUNS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_CODE_RUNS * 2) {
+            let sem = semaphore.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            handles.push(tokio::spawn(async move {
+                run_code_with_limit(&sem, || async {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    sleep(Duration::from_millis(30)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(CodeRunResult {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        command: String::new(),
+                        duration_ms: 0,
+                        error_code: None,
+                    })
+                })
+                .await
+            }));
+        }
+
+        for handle in handles {
+            let result = handle.await.unwrap().unwrap();
+            assert!(result.success);
+        }
+        assert!(
+            max_active.load(Ordering::SeqCst) <= MAX_CONCURRENT_CODE_RUNS,
+            "active code runs must never exceed MAX_CONCURRENT_CODE_RUNS"
+        );
+        assert_eq!(semaphore.available_permits(), MAX_CONCURRENT_CODE_RUNS);
     }
 }

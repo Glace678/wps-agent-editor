@@ -79,33 +79,31 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
         .parent()
         .ok_or_else(|| AppError::invalid("Code file has no parent directory"))?;
     let mut display = Vec::new();
-    let mut stdout = String::new();
-    let mut stderr = String::new();
+    let mut stdout = BoundedOutput::new(OUTPUT_LIMIT_BYTES);
+    let mut stderr = BoundedOutput::new(OUTPUT_LIMIT_BYTES);
 
     if let Some(spec) = plan.compile {
         display.push(display_command(&spec));
         // Compilation uses the longer COMPILE_TIMEOUT budget; run steps below
         // use RUN_TIMEOUT.
         let result = execute(&spec, cwd, COMPILE_TIMEOUT).await;
-        stdout.push_str(&result.stdout);
-        stderr.push_str(&result.stderr);
         if !result.success {
             // P9 note: this early return does NOT route stdout/stderr through
             // truncate_output(). Each stream was already capped individually by
-            // read_capped (per-stream drain limit), so the *merged* strings
-            // below share a single OUTPUT_LIMIT_BYTES truncation budget rather
-            // than the per-stream one. This is intentional: compile output is
-            // normally small, and merging keeps the error display complete.
+            // read_capped (per-stream drain limit), so moving the owned strings
+            // directly avoids an extra copy while keeping error display intact.
             return Ok(CodeRunResult {
                 success: false,
                 exit_code: result.exit_code,
-                stdout,
-                stderr,
+                stdout: result.stdout,
+                stderr: result.stderr,
                 command: display.join("\n"),
                 duration_ms: started.elapsed().as_millis() as u64,
                 error_code: result.error_code,
             });
         }
+        stdout.append(result.stdout);
+        stderr.append(result.stderr);
     }
 
     let mut last_missing = None;
@@ -116,13 +114,13 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
             last_missing = Some(result);
             continue;
         }
-        stdout.push_str(&result.stdout);
-        stderr.push_str(&result.stderr);
+        stdout.append(result.stdout);
+        stderr.append(result.stderr);
         return Ok(CodeRunResult {
             success: result.success,
             exit_code: result.exit_code,
-            stdout: truncate_output(stdout),
-            stderr: truncate_output(stderr),
+            stdout: stdout.into_string(),
+            stderr: stderr.into_string(),
             command: display.join("\n"),
             duration_ms: started.elapsed().as_millis() as u64,
             error_code: result.error_code,
@@ -136,13 +134,14 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
         stderr: "No runtime is configured for this file".into(),
         error_code: Some("runtime-missing"),
     });
-    // Same truncation policy as the success path (wps_09 C-2): the merged
-    // stderr may have accumulated one missing-runtime message per run spec.
+    // Same truncation policy as the success path (wps_09 C-2): append directly
+    // into the bounded buffer without allocating a temporary `format!` copy.
+    stderr.append(result.stderr);
     Ok(CodeRunResult {
         success: false,
         exit_code: None,
-        stdout: truncate_output(stdout),
-        stderr: truncate_output(format!("{stderr}{}", result.stderr)),
+        stdout: stdout.into_string(),
+        stderr: stderr.into_string(),
         command: display.join("\n"),
         duration_ms: started.elapsed().as_millis() as u64,
         error_code: Some("runtime-missing"),
@@ -529,10 +528,7 @@ async fn output_from_tasks(
         stderr.push_str(&extra);
     }
     if stdout_truncated || stderr_truncated {
-        stderr.push_str(&format!(
-            "\n[output truncated at {} MiB]",
-            OUTPUT_LIMIT_BYTES / (1024 * 1024)
-        ));
+        append_truncation_notice(&mut stderr);
     }
     let success = exit_code == Some(0) && !has_extra_error;
     CommandOutput {
@@ -663,14 +659,66 @@ fn java_package(source: &str) -> Option<&str> {
     is_valid_java_package(candidate).then_some(candidate)
 }
 
-/// Truncate merged output to OUTPUT_LIMIT_BYTES. `String::truncate` panics
+struct BoundedOutput {
+    buffer: String,
+    truncated: bool,
+    limit: usize,
+}
+
+impl BoundedOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            buffer: String::new(),
+            truncated: false,
+            limit,
+        }
+    }
+
+    fn append(&mut self, incoming: String) {
+        if incoming.is_empty() || self.truncated {
+            return;
+        }
+        if self.buffer.is_empty() {
+            if incoming.len() <= self.limit {
+                self.buffer = incoming;
+            } else {
+                self.buffer = truncate_to_limit(incoming, self.limit);
+                self.truncated = true;
+            }
+            return;
+        }
+        let remaining = self.limit.saturating_sub(self.buffer.len());
+        if incoming.len() <= remaining {
+            self.buffer.push_str(&incoming);
+        } else {
+            let mut kept = remaining;
+            while !incoming.is_char_boundary(kept) {
+                kept -= 1;
+            }
+            self.buffer.push_str(&incoming[..kept]);
+            append_truncation_notice(&mut self.buffer);
+            self.truncated = true;
+        }
+    }
+
+    fn into_string(self) -> String {
+        self.buffer
+    }
+}
+
+fn append_truncation_notice(target: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        target,
+        "\n[output truncated at {} MiB]",
+        OUTPUT_LIMIT_BYTES / (1024 * 1024)
+    );
+}
+
+/// Truncate merged output to `limit` bytes. `String::truncate` panics
 /// when the cut lands inside a multi-byte UTF-8 sequence (Chinese output hits
 /// 4 MiB constantly), so walk back to the nearest char boundary first
 /// (review report P5).
-fn truncate_output(value: String) -> String {
-    truncate_to_limit(value, OUTPUT_LIMIT_BYTES)
-}
-
 fn truncate_to_limit(mut value: String, limit: usize) -> String {
     if value.len() <= limit {
         return value;
@@ -680,10 +728,7 @@ fn truncate_to_limit(mut value: String, limit: usize) -> String {
         kept -= 1;
     }
     value.truncate(kept);
-    value.push_str(&format!(
-        "\n[output truncated at {} MiB]",
-        OUTPUT_LIMIT_BYTES / (1024 * 1024)
-    ));
+    append_truncation_notice(&mut value);
     value
 }
 
@@ -852,5 +897,40 @@ mod tests {
             let out = truncate_to_limit(input.clone(), limit);
             assert!(std::str::from_utf8(out.as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn bounded_output_moves_first_chunk_and_caps_merged_output() {
+        let first = "hello ".to_owned();
+        let first_ptr = first.as_ptr();
+        let mut out = BoundedOutput::new(10);
+        out.append(first);
+        // First chunk within limit is moved directly without reallocating/copying.
+        assert_eq!(out.buffer.as_ptr(), first_ptr);
+
+        // Appending a second chunk that crosses the limit inside a 3-byte UTF-8
+        // character ('中') must walk back to a valid char boundary and append
+        // the truncation notice once.
+        out.append("中中中".to_owned());
+        out.append("ignored-after-truncation".to_owned());
+        let merged = out.into_string();
+        assert!(merged.starts_with("hello 中\n[output truncated at "));
+        assert!(!merged.contains("ignored-after-truncation"));
+        assert!(std::str::from_utf8(merged.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn bounded_output_enforces_output_limit_bytes_across_compile_and_run() {
+        let half = OUTPUT_LIMIT_BYTES / 2 + 1024;
+        let mut out = BoundedOutput::new(OUTPUT_LIMIT_BYTES);
+        out.append("a".repeat(half));
+        out.append("b".repeat(half));
+        let merged = out.into_string();
+        let notice = format!(
+            "\n[output truncated at {} MiB]",
+            OUTPUT_LIMIT_BYTES / (1024 * 1024)
+        );
+        assert!(merged.ends_with(&notice));
+        assert_eq!(merged.len() - notice.len(), OUTPUT_LIMIT_BYTES);
     }
 }

@@ -570,7 +570,7 @@ pub(crate) fn extract_legacy_presentation_metafiles(
 #[cfg(any(test, windows))]
 pub(crate) fn replace_legacy_presentation_metafiles(
     source: &[u8],
-    converted: &BTreeMap<String, Vec<u8>>,
+    mut converted: BTreeMap<String, Vec<u8>>,
 ) -> AppResult<(Vec<u8>, usize)> {
     if converted.is_empty() {
         return Ok((source.to_vec(), 0));
@@ -591,7 +591,7 @@ pub(crate) fn replace_legacy_presentation_metafiles(
     // so relationship targets with differing ASCII case still resolve to the converted PNG.
     let mut path_updates = BTreeMap::<String, (String, String)>::new();
     let mut allocated = HashSet::new();
-    for (source_path, png) in converted {
+    for (source_path, png) in &converted {
         if !is_legacy_metafile_path(source_path) || !package.contains(source_path) {
             continue;
         }
@@ -673,18 +673,15 @@ pub(crate) fn replace_legacy_presentation_metafiles(
         modify_content_types(&content_types, &removed_parts, &added_parts)?,
     );
 
-    for (source_path, target_path) in path_updates.values() {
-        package.set_part(
-            target_path.clone(),
-            converted
-                .get(source_path)
-                .expect("validated conversion map entry")
-                .clone(),
-        );
-        package.remove_part(source_path);
+    let count = path_updates.len();
+    for (_, (source_path, target_path)) in path_updates {
+        let png = converted
+            .remove(&source_path)
+            .expect("validated conversion map entry");
+        package.set_part(target_path, png);
+        package.remove_part(&source_path);
     }
 
-    let count = path_updates.len();
     Ok((package.finish()?, count))
 }
 

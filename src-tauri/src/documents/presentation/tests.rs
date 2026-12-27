@@ -690,7 +690,7 @@ fn legacy_metafile_replacement_is_transactional_and_preserves_unknown_parts() {
         ("ppt/media/image1.wmf".to_owned(), test_png(b"wmf-png")),
         ("ppt/media/image2.EMF".to_owned(), test_png(b"emf-png")),
     ]);
-    let (output, count) = replace_legacy_presentation_metafiles(&input, &converted).unwrap();
+    let (output, count) = replace_legacy_presentation_metafiles(&input, converted).unwrap();
     assert_eq!(count, 2);
 
     let entries = read_test_zip(&output);
@@ -726,7 +726,7 @@ fn legacy_metafile_replacement_is_transactional_and_preserves_unknown_parts() {
 fn legacy_metafile_replacement_changes_only_successful_items() {
     let input = with_legacy_metafiles(make_pptx(&[("Only", "Slide")], b"media"));
     let converted = BTreeMap::from([("ppt/media/image1.wmf".to_owned(), test_png(b"wmf-png"))]);
-    let (output, count) = replace_legacy_presentation_metafiles(&input, &converted).unwrap();
+    let (output, count) = replace_legacy_presentation_metafiles(&input, converted).unwrap();
     assert_eq!(count, 1);
 
     let entries = read_test_zip(&output);
@@ -771,14 +771,14 @@ fn invalid_or_unmatched_metafile_outputs_are_never_counted() {
     let input = with_legacy_metafiles(make_pptx(&[("Only", "Slide")], b"media"));
     let invalid = BTreeMap::from([("ppt/media/image1.wmf".to_owned(), b"not-a-png".to_vec())]);
     assert_eq!(
-        replace_legacy_presentation_metafiles(&input, &invalid)
+        replace_legacy_presentation_metafiles(&input, invalid)
             .unwrap_err()
             .code,
         "invalid-presentation"
     );
 
     let unmatched = BTreeMap::from([("ppt/media/missing.wmf".to_owned(), test_png(b"unused"))]);
-    let (output, count) = replace_legacy_presentation_metafiles(&input, &unmatched).unwrap();
+    let (output, count) = replace_legacy_presentation_metafiles(&input, unmatched).unwrap();
     assert_eq!(count, 0);
     assert_eq!(output, input);
 }

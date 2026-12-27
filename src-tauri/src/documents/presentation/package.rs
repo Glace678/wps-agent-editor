@@ -662,8 +662,7 @@ mod tests {
 
         let png_bytes = valid_test_png();
         let converted = BTreeMap::from([("ppt/media/image2.EMF".to_owned(), png_bytes.clone())]);
-        let (output, count) =
-            replace_legacy_presentation_metafiles(&zip_bytes, &converted).unwrap();
+        let (output, count) = replace_legacy_presentation_metafiles(&zip_bytes, converted).unwrap();
         assert_eq!(count, 1);
 
         let reopened = Package::open(&output).unwrap();

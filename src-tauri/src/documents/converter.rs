@@ -685,7 +685,9 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
     let script_path = temp.path().join("rasterize-metafiles.ps1");
     let manifest_path = temp.path().join("manifest.json");
     let mut manifest = Vec::with_capacity(metafiles.len());
-    for (index, metafile) in metafiles.iter().enumerate() {
+    // Consume `metafiles` as temp files are written so raw WMF/EMF buffers are
+    // released before spawning PowerShell and reading converted PNGs back.
+    for (index, metafile) in metafiles.into_iter().enumerate() {
         let extension = Path::new(&metafile.package_path)
             .extension()
             .and_then(|value| value.to_str())
@@ -695,7 +697,7 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
         let target = temp.path().join(format!("target-{index}.png"));
         tokio::fs::write(&source, &metafile.data).await?;
         manifest.push(MetafileManifestItem {
-            package_path: metafile.package_path.clone(),
+            package_path: metafile.package_path,
             source,
             target,
         });
@@ -766,7 +768,7 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
         return Ok((data, 0));
     }
 
-    tokio::task::spawn_blocking(move || replace_legacy_presentation_metafiles(&data, &converted))
+    tokio::task::spawn_blocking(move || replace_legacy_presentation_metafiles(&data, converted))
         .await
         .map_err(|error| {
             AppError::internal(format!("Presentation media rewrite failed: {error}"))
