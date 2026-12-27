@@ -17,33 +17,149 @@ const CELLIS_OPERATOR_TO_CONDITION: Record<string, string> = {
   containsText: 'textContains',
 }
 
+type DxfBorderEdgeShape = {
+  style?: ExcelJS.BorderStyle | string
+  color?: ExtendedExcelColor
+}
+
+type DxfDiagonalBorderShape = DxfBorderEdgeShape & {
+  up?: boolean
+  down?: boolean
+}
+
+type DxfBorderShape = {
+  top?: DxfBorderEdgeShape
+  bottom?: DxfBorderEdgeShape
+  left?: DxfBorderEdgeShape
+  right?: DxfBorderEdgeShape
+  diagonal?: DxfDiagonalBorderShape
+  color?: ExtendedExcelColor
+}
+
 type DxfStyleShape = {
-  font?: { color?: ExtendedExcelColor }
+  font?: {
+    color?: ExtendedExcelColor
+    bold?: boolean
+    italic?: boolean
+    underline?: boolean | ExcelJS.Font['underline']
+    strike?: boolean
+  }
   fill?: {
     pattern?: string
     fgColor?: ExtendedExcelColor
     bgColor?: ExtendedExcelColor
   }
+  border?: DxfBorderShape
+  numFmt?: string | { id?: number; formatCode?: string }
+}
+
+type FortuneCfBorderEdge = {
+  style?: string
+  color?: string
+}
+
+type FortuneCfDiagonalBorder = FortuneCfBorderEdge & {
+  up?: boolean
+  down?: boolean
+}
+
+type FortuneCfBorder = {
+  top?: FortuneCfBorderEdge
+  bottom?: FortuneCfBorderEdge
+  left?: FortuneCfBorderEdge
+  right?: FortuneCfBorderEdge
+  diagonal?: FortuneCfDiagonalBorder
+}
+
+type FortuneCfFormat = {
+  textColor: string | null
+  cellColor: string | null
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean | ExcelJS.Font['underline']
+  strike?: boolean
+  border?: FortuneCfBorder
+  numFmt?: string
+}
+
+function normalizeDxfBorderEdge(
+  edge: DxfBorderEdgeShape | undefined,
+  fallbackColor: ExtendedExcelColor | undefined,
+  themeColors: string[],
+): FortuneCfBorderEdge | undefined {
+  if (!edge) return undefined
+  const style = typeof edge.style === 'string' && edge.style.length > 0 ? edge.style : undefined
+  const color = resolveExcelColor(edge.color ?? fallbackColor, themeColors)
+  if (!style && !color) return undefined
+  const normalized: FortuneCfBorderEdge = {}
+  if (style) normalized.style = style
+  if (color) normalized.color = color
+  return normalized
+}
+
+function normalizeDxfBorderToFortune(
+  border: DxfBorderShape | undefined,
+  themeColors: string[],
+): FortuneCfBorder | undefined {
+  if (!border || typeof border !== 'object') return undefined
+  const out: FortuneCfBorder = {}
+  const top = normalizeDxfBorderEdge(border.top, border.color, themeColors)
+  const bottom = normalizeDxfBorderEdge(border.bottom, border.color, themeColors)
+  const left = normalizeDxfBorderEdge(border.left, border.color, themeColors)
+  const right = normalizeDxfBorderEdge(border.right, border.color, themeColors)
+  if (top) out.top = top
+  if (bottom) out.bottom = bottom
+  if (left) out.left = left
+  if (right) out.right = right
+  if (border.diagonal) {
+    const diagBase = normalizeDxfBorderEdge(border.diagonal, border.color, themeColors)
+    const diagonal: FortuneCfDiagonalBorder = diagBase ? { ...diagBase } : {}
+    if (typeof border.diagonal.up === 'boolean') diagonal.up = border.diagonal.up
+    if (typeof border.diagonal.down === 'boolean') diagonal.down = border.diagonal.down
+    if (Object.keys(diagonal).length > 0) out.diagonal = diagonal
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function extractDxfNumFmt(numFmt: DxfStyleShape['numFmt']): string | undefined {
+  if (typeof numFmt === 'string' && numFmt.length > 0) return numFmt
+  if (numFmt && typeof numFmt === 'object' && typeof numFmt.formatCode === 'string' && numFmt.formatCode.length > 0) {
+    return numFmt.formatCode
+  }
+  return undefined
 }
 
 /**
- * dxf style attached to a CF rule → Fortune format colors.
+ * dxf style attached to a CF rule → Fortune format colors & differential styles.
  * FortuneSheet's live renderer & setConditionRules expect plain string|null
  * colors (`{ textColor: '#AA0000', cellColor: '#FFC7CE' }`), not `{check,color}`.
+ * Additional dxf attributes (bold/italic/underline/strike/border/numFmt) are
+ * attached only when present so color-only rules keep the exact legacy shape.
  */
 function toFortuneCfFormat(
   style: DxfStyleShape | undefined,
   themeColors: string[],
-): { textColor: string | null; cellColor: string | null } {
+): FortuneCfFormat {
   const fontColor = resolveExcelColor(style?.font?.color, themeColors)
   const fillColor = style?.fill?.pattern === 'none'
     ? undefined
     : (resolveExcelColor(style?.fill?.fgColor, themeColors)
       ?? resolveExcelColor(style?.fill?.bgColor, themeColors))
-  return {
+  const format: FortuneCfFormat = {
     textColor: fontColor ?? null,
     cellColor: fillColor ?? null,
   }
+  if (typeof style?.font?.bold === 'boolean') format.bold = style.font.bold
+  if (typeof style?.font?.italic === 'boolean') format.italic = style.font.italic
+  if (typeof style?.font?.underline === 'boolean' || typeof style?.font?.underline === 'string') {
+    format.underline = style.font.underline
+  }
+  if (typeof style?.font?.strike === 'boolean') format.strike = style.font.strike
+  const border = normalizeDxfBorderToFortune(style?.border, themeColors)
+  if (border) format.border = border
+  const numFmt = extractDxfNumFmt(style?.numFmt)
+  if (numFmt) format.numFmt = numFmt
+  return format
 }
 
 function hexToRgbCss(hex: string): string {
@@ -71,6 +187,99 @@ function extractSearchFormulaText(formula: string): string | undefined {
 function extractQuotedStringLiteral(formula: string): string | undefined {
   const match = /^"((?:[^"]|"")*)"$/.exec(formula.trim())
   return match ? match[1].replace(/""/g, '"') : undefined
+}
+
+const NOT_CONTAINS_FORMULA_PATTERNS = [
+  /^(?:=\s*)?ISERROR\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)\s*\)$/i,
+  /^(?:=\s*)?NOT\s*\(\s*ISNUMBER\s*\(\s*SEARCH\s*\(\s*"((?:[^"]|"")*)"\s*,[^)]+\)\s*\)\s*\)$/i,
+]
+
+const BEGINS_WITH_FORMULA_PATTERN =
+  /^(?:=\s*)?LEFT\s*\([^,]+,\s*(?:\d+|LEN\s*\(\s*"(?:[^"]|"")*"\s*\))\s*\)\s*=\s*"((?:[^"]|"")*)"$/i
+
+const ENDS_WITH_FORMULA_PATTERN =
+  /^(?:=\s*)?RIGHT\s*\([^,]+,\s*(?:\d+|LEN\s*\(\s*"(?:[^"]|"")*"\s*\))\s*\)\s*=\s*"((?:[^"]|"")*)"$/i
+
+type ExtendedTextRuleType = 'notContainsText' | 'beginsWith' | 'endsWith'
+
+function extractExtendedTextFormulaValue(
+  ruleType: ExtendedTextRuleType,
+  formula: string,
+): string | undefined {
+  const trimmed = formula.trim()
+  if (ruleType === 'notContainsText') {
+    for (const pattern of NOT_CONTAINS_FORMULA_PATTERNS) {
+      const match = pattern.exec(trimmed)
+      if (match) return match[1].replace(/""/g, '"')
+    }
+    return extractSearchFormulaText(trimmed) ?? extractQuotedStringLiteral(trimmed)
+  }
+  const pattern = ruleType === 'beginsWith' ? BEGINS_WITH_FORMULA_PATTERN : ENDS_WITH_FORMULA_PATTERN
+  const match = pattern.exec(trimmed)
+  if (match) return match[1].replace(/""/g, '"')
+  return extractQuotedStringLiteral(trimmed)
+}
+
+function defaultExtendedTextFormula(
+  ruleType: ExtendedTextRuleType,
+  text: string,
+  topLeftCell: string,
+): string {
+  const escapedText = text.replace(/"/g, '""')
+  if (ruleType === 'notContainsText') {
+    return `ISERROR(SEARCH("${escapedText}",${topLeftCell}))`
+  }
+  if (ruleType === 'beginsWith') {
+    return `LEFT(${topLeftCell},${text.length})="${escapedText}"`
+  }
+  return `RIGHT(${topLeftCell},${text.length})="${escapedText}"`
+}
+
+function defaultIconSetCfvo(iconSet: string): Array<{ type: string; value: number }> {
+  if (iconSet.startsWith('5')) {
+    return [
+      { type: 'percent', value: 0 },
+      { type: 'percent', value: 20 },
+      { type: 'percent', value: 40 },
+      { type: 'percent', value: 60 },
+      { type: 'percent', value: 80 },
+    ]
+  }
+  if (iconSet.startsWith('4')) {
+    return [
+      { type: 'percent', value: 0 },
+      { type: 'percent', value: 25 },
+      { type: 'percent', value: 50 },
+      { type: 'percent', value: 75 },
+    ]
+  }
+  return [
+    { type: 'percent', value: 0 },
+    { type: 'percent', value: 33 },
+    { type: 'percent', value: 67 },
+  ]
+}
+
+function normalizeCfvoList(
+  rawCfvo: unknown,
+  fallbackIconSet: string,
+): Array<{ type: string; value?: number }> {
+  if (!Array.isArray(rawCfvo) || rawCfvo.length === 0) {
+    return defaultIconSetCfvo(fallbackIconSet)
+  }
+  const normalized = rawCfvo
+    .filter((item): item is { type: string; value?: unknown } => (
+      Boolean(item && typeof item === 'object' && typeof (item as { type?: unknown }).type === 'string')
+    ))
+    .map((item) => {
+      const numericValue = item.value !== undefined && item.value !== null && item.value !== ''
+        ? Number(item.value)
+        : Number.NaN
+      return Number.isFinite(numericValue)
+        ? { type: item.type, value: numericValue }
+        : { type: item.type }
+    })
+  return normalized.length > 0 ? normalized : defaultIconSetCfvo(fallbackIconSet)
 }
 
 function firstCellFromRef(ref: string): string {
@@ -124,11 +333,16 @@ export function collectFortuneConditionalFormats(
         operator?: string
         formulae?: unknown[]
         text?: string
+        timePeriod?: string
         rank?: number
         percent?: boolean
         bottom?: boolean
         aboveAverage?: boolean
         above?: boolean
+        iconSet?: string
+        reverse?: boolean
+        showValue?: boolean
+        custom?: boolean
         style?: DxfStyleShape
         color?: ExtendedExcelColor | Array<ExtendedExcelColor>
         cfvo?: Array<{ type?: string; value?: number }>
@@ -214,6 +428,54 @@ export function collectFortuneConditionalFormats(
         if (colors.length >= 2) {
           result.push({ type: 'colorGradation', cellrange, format: colors })
         }
+      } else if (r.type === 'notContainsText' || r.type === 'beginsWith' || r.type === 'endsWith') {
+        const rawFormula = r.formulae?.[0] !== undefined ? String(r.formulae[0]) : undefined
+        const extractedText = typeof r.text === 'string'
+          ? r.text
+          : (rawFormula !== undefined ? extractExtendedTextFormulaValue(r.type, rawFormula) : undefined)
+        const textEntry: Record<string, unknown> = {
+          type: 'default',
+          conditionName: r.type,
+          conditionValue: [extractedText ?? ''],
+          cellrange,
+          format: toFortuneCfFormat(r.style, themeColors),
+        }
+        if (rawFormula !== undefined) {
+          textEntry.formulae = (r.formulae ?? []).map((value) => String(value))
+        }
+        result.push(textEntry)
+      } else if (r.type === 'timePeriod') {
+        const timePeriod = typeof r.timePeriod === 'string' && r.timePeriod.length > 0
+          ? r.timePeriod
+          : 'today'
+        const timeEntry: Record<string, unknown> = {
+          type: 'default',
+          conditionName: 'timePeriod',
+          conditionValue: [timePeriod],
+          timePeriod,
+          cellrange,
+          format: toFortuneCfFormat(r.style, themeColors),
+        }
+        if (Array.isArray(r.formulae) && r.formulae.length > 0) {
+          timeEntry.formulae = r.formulae.map((value) => String(value))
+        }
+        result.push(timeEntry)
+      } else if (r.type === 'iconSet') {
+        const iconSet = typeof r.iconSet === 'string' && r.iconSet.length > 0
+          ? r.iconSet
+          : '3TrafficLights'
+        const cfvo = normalizeCfvoList(r.cfvo, iconSet)
+        const iconEntry: Record<string, unknown> = {
+          type: 'icons',
+          cellrange,
+          iconSet,
+          cfvo,
+          format: { iconSet, cfvo },
+        }
+        if (typeof r.reverse === 'boolean') iconEntry.reverse = r.reverse
+        if (typeof r.showValue === 'boolean') iconEntry.showValue = r.showValue
+        if (typeof r.custom === 'boolean') iconEntry.custom = r.custom
+        result.push(iconEntry)
       } else if (r.type === 'dataBar') {
         const rawBarColor = Array.isArray(r.color) ? r.color[0] : r.color
         const barColor = resolveExcelColor(rawBarColor, themeColors) ?? '#638EC6'
@@ -223,7 +485,6 @@ export function collectFortuneConditionalFormats(
           format: [hexToRgbCss(barColor)],
         })
       }
-      // iconSet and timePeriod are not mapped on import.
     }
   }
   return result.length > 0 ? result : undefined
@@ -265,16 +526,68 @@ function extractCfColor(value: unknown): string | undefined {
   return undefined
 }
 
-/** Build the dxf style (font/fill colors) attached to a generic rule. */
+function fortuneBorderEdgeToExcel(edge: unknown): Partial<ExcelJS.Border> | undefined {
+  if (!edge || typeof edge !== 'object') return undefined
+  const e = edge as { style?: unknown; color?: unknown }
+  const style = typeof e.style === 'string' && e.style.length > 0
+    ? (e.style as ExcelJS.BorderStyle)
+    : undefined
+  const rgb = typeof e.color === 'string' ? normalizeRgb(e.color) : undefined
+  if (!style && !rgb) return undefined
+  const out: Partial<ExcelJS.Border> = {}
+  if (style) out.style = style
+  if (rgb) out.color = { argb: `FF${rgb}` }
+  return out
+}
+
+function fortuneBorderToExcelBorder(border: unknown): Partial<ExcelJS.Borders> | undefined {
+  if (!border || typeof border !== 'object') return undefined
+  const b = border as FortuneCfBorder
+  const out: Partial<ExcelJS.Borders> = {}
+  const top = fortuneBorderEdgeToExcel(b.top)
+  const bottom = fortuneBorderEdgeToExcel(b.bottom)
+  const left = fortuneBorderEdgeToExcel(b.left)
+  const right = fortuneBorderEdgeToExcel(b.right)
+  if (top) out.top = top
+  if (bottom) out.bottom = bottom
+  if (left) out.left = left
+  if (right) out.right = right
+  if (b.diagonal && typeof b.diagonal === 'object') {
+    const diagBase = fortuneBorderEdgeToExcel(b.diagonal)
+    const diagonal: Partial<ExcelJS.BorderDiagonal> = diagBase ? { ...diagBase } : {}
+    if (typeof b.diagonal.up === 'boolean') diagonal.up = b.diagonal.up
+    if (typeof b.diagonal.down === 'boolean') diagonal.down = b.diagonal.down
+    if (Object.keys(diagonal).length > 0) out.diagonal = diagonal
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/** Build the dxf style (font/fill/border/numFmt) attached to a generic rule. */
 function fortuneCfFormatToExcelStyle(format: unknown): Partial<ExcelJS.Style> {
   const f = (format && typeof format === 'object' ? format : {}) as {
     textColor?: unknown
     cellColor?: unknown
+    bold?: unknown
+    italic?: unknown
+    underline?: unknown
+    strike?: unknown
+    border?: unknown
+    numFmt?: unknown
   }
   const textColor = extractCfColor(f.textColor)
   const cellColor = extractCfColor(f.cellColor)
-  return {
-    font: textColor ? { color: { argb: `FF${textColor}` } } : undefined,
+  const font: Partial<ExcelJS.Font> = {}
+  if (textColor) font.color = { argb: `FF${textColor}` }
+  if (typeof f.bold === 'boolean') font.bold = f.bold
+  if (typeof f.italic === 'boolean') font.italic = f.italic
+  if (typeof f.underline === 'boolean' || typeof f.underline === 'string') {
+    font.underline = f.underline as ExcelJS.Font['underline']
+  }
+  if (typeof f.strike === 'boolean') font.strike = f.strike
+  const border = fortuneBorderToExcelBorder(f.border)
+  const numFmt = typeof f.numFmt === 'string' && f.numFmt.length > 0 ? f.numFmt : undefined
+  const style: Partial<ExcelJS.Style> = {
+    font: Object.keys(font).length > 0 ? font : undefined,
     fill: cellColor
       ? {
           type: 'pattern',
@@ -284,12 +597,22 @@ function fortuneCfFormatToExcelStyle(format: unknown): Partial<ExcelJS.Style> {
         }
       : undefined,
   }
+  if (border) style.border = border
+  if (numFmt) style.numFmt = numFmt
+  return style
 }
 
 type ExportedCfEntry = {
   type?: string
   conditionName?: string
   conditionValue?: unknown[]
+  timePeriod?: string
+  formulae?: unknown[]
+  iconSet?: string
+  cfvo?: unknown[]
+  reverse?: boolean
+  showValue?: boolean
+  custom?: boolean
   cellrange?: unknown[]
   format?: unknown
 }
@@ -343,6 +666,39 @@ export function applyFortuneConditionalFormats(
           color: colors,
         }],
       })
+    } else if (entry.type === 'icons' || entry.type === 'iconSet') {
+      const formatObj = (entry.format && typeof entry.format === 'object' ? entry.format : undefined) as {
+        iconSet?: unknown
+        cfvo?: unknown
+        reverse?: unknown
+        showValue?: unknown
+        custom?: unknown
+      } | undefined
+      const iconSet = typeof entry.iconSet === 'string' && entry.iconSet.length > 0
+        ? entry.iconSet
+        : (typeof formatObj?.iconSet === 'string' && formatObj.iconSet.length > 0
+          ? formatObj.iconSet
+          : '3TrafficLights')
+      const cfvo = normalizeCfvoList(entry.cfvo ?? formatObj?.cfvo, iconSet)
+      const reverse = typeof entry.reverse === 'boolean'
+        ? entry.reverse
+        : (typeof formatObj?.reverse === 'boolean' ? formatObj.reverse : undefined)
+      const showValue = typeof entry.showValue === 'boolean'
+        ? entry.showValue
+        : (typeof formatObj?.showValue === 'boolean' ? formatObj.showValue : undefined)
+      const custom = typeof entry.custom === 'boolean'
+        ? entry.custom
+        : (typeof formatObj?.custom === 'boolean' ? formatObj.custom : undefined)
+      const rule = {
+        type: 'iconSet',
+        priority,
+        iconSet,
+        cfvo,
+        ...(reverse !== undefined ? { reverse } : {}),
+        ...(showValue !== undefined ? { showValue } : {}),
+        ...(custom !== undefined ? { custom } : {}),
+      } as unknown as ExcelJS.ConditionalFormattingRule
+      worksheet.addConditionalFormatting({ ref, rules: [rule] })
     } else {
       const conditionName = String(entry.conditionName ?? '')
       const style = fortuneCfFormatToExcelStyle(entry.format)
@@ -354,13 +710,57 @@ export function applyFortuneConditionalFormats(
         const topLeftCell = firstCellFromRef(ref)
         // The ContainsText type drops `formulae`; exceljs writes it anyway,
         // and omits the `text` attribute on `<cfRule>`, so emit a valid OOXML
-        // `NOT(ISERROR(SEARCH("...",topLeft)))` formula with escaped quotes.
+        // `NOT(ISERROR(SEARCH("...",topLeft)))` formula with escaped quotes;
+        // patchDuplicateValueRulesInXlsxBuffer injects the OOXML `text="..."` attribute.
         rule = {
           type: 'containsText',
           operator: 'containsText',
           priority,
           text,
           formulae: [`NOT(ISERROR(SEARCH("${escapedText}",${topLeftCell})))`],
+          style,
+        } as unknown as ExcelJS.ConditionalFormattingRule
+      } else if (
+        conditionName === 'notContainsText'
+        || conditionName === 'beginsWith'
+        || conditionName === 'endsWith'
+      ) {
+        const rawFormulae = Array.isArray(entry.formulae) && entry.formulae.length > 0
+          ? entry.formulae.map((value) => String(value))
+          : undefined
+        const rawValue = entry.conditionValue?.[0] !== undefined ? String(entry.conditionValue[0]) : undefined
+        const text = rawValue !== undefined && rawValue.length > 0
+          ? (extractExtendedTextFormulaValue(conditionName, rawValue) ?? rawValue)
+          : (rawFormulae?.[0] !== undefined
+            ? (extractExtendedTextFormulaValue(conditionName, rawFormulae[0]) ?? '')
+            : '')
+        const topLeftCell = firstCellFromRef(ref)
+        const formulae = rawFormulae ?? [defaultExtendedTextFormula(conditionName, text, topLeftCell)]
+        // ExcelJS CfRuleXform.render() only routes `type: 'containsText'` to
+        // renderText(), which writes `type="${model.operator}"`. Passing the
+        // specific rule type via `operator` lets ExcelJS allocate dxfId and
+        // emit the `<cfRule>` + `<formula>`; post-processing injects `text="..."`
+        // and normalizes `notContainsText`'s OOXML `operator="notContains"`.
+        rule = {
+          type: 'containsText',
+          operator: conditionName,
+          priority,
+          text,
+          formulae,
+          style,
+        } as unknown as ExcelJS.ConditionalFormattingRule
+      } else if (conditionName === 'timePeriod') {
+        const timePeriod = typeof entry.timePeriod === 'string' && entry.timePeriod.length > 0
+          ? entry.timePeriod
+          : String(entry.conditionValue?.[0] ?? 'today')
+        const formulae = Array.isArray(entry.formulae) && entry.formulae.length > 0
+          ? entry.formulae.map((value) => String(value))
+          : undefined
+        rule = {
+          type: 'timePeriod',
+          priority,
+          timePeriod,
+          ...(formulae ? { formulae } : {}),
           style,
         } as unknown as ExcelJS.ConditionalFormattingRule
       } else if (conditionName === 'duplicateValue') {
@@ -412,15 +812,93 @@ export function applyFortuneConditionalFormats(
 
 type ExcelJsRuntimeCfEntry = {
   ref?: string
-  rules?: Array<{ type?: string; priority?: number; dxfId?: number }>
+  rules?: Array<{
+    type?: string
+    operator?: string
+    text?: string
+    priority?: number
+    dxfId?: number
+  }>
+}
+
+type PendingDupRulePatch = {
+  type: 'duplicateValues' | 'uniqueValues'
+  ref: string
+  priority: number
+  dxfId?: number
+}
+
+type PendingTextRulePatch = {
+  xmlType: 'containsText' | 'notContainsText' | 'beginsWith' | 'endsWith'
+  ref: string
+  priority: number
+  text: string
+}
+
+const PATCHABLE_TEXT_RULE_TYPES = new Set<PendingTextRulePatch['xmlType']>([
+  'containsText',
+  'notContainsText',
+  'beginsWith',
+  'endsWith',
+])
+
+function escapeXmlAttribute(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function patchTextCfRuleTag(xml: string, rule: PendingTextRulePatch): { xml: string; changed: boolean } {
+  let changed = false
+  const escapedText = escapeXmlAttribute(rule.text)
+  const typeToken = `type="${rule.xmlType}"`
+  const priorityToken = `priority="${rule.priority}"`
+  const patchOpeningTag = (tagXml: string): string => tagXml.replace(
+    /<cfRule\b([^>]*?)(\/?)>/g,
+    (fullMatch, attrs: string, selfClose: string) => {
+      if (changed) return fullMatch
+      if (!attrs.includes(typeToken) || !attrs.includes(priorityToken)) return fullMatch
+      let nextAttrs = attrs
+      if (rule.xmlType === 'notContainsText' && nextAttrs.includes('operator="notContainsText"')) {
+        nextAttrs = nextAttrs.replace('operator="notContainsText"', 'operator="notContains"')
+      }
+      if (!/\btext\s*=/.test(nextAttrs)) {
+        nextAttrs = `${nextAttrs} text="${escapedText}"`
+      }
+      if (nextAttrs === attrs) return fullMatch
+      changed = true
+      return `<cfRule${nextAttrs}${selfClose}>`
+    },
+  )
+
+  const scopedPattern = new RegExp(
+    `(<conditionalFormatting\\b[^>]*\\bsqref="${escapeRegExp(rule.ref)}"[^>]*>)([\\s\\S]*?)(<\\/conditionalFormatting>)`,
+    'g',
+  )
+  const scopedXml = xml.replace(scopedPattern, (full, open: string, inner: string, close: string) => {
+    if (changed) return full
+    const nextInner = patchOpeningTag(inner)
+    return changed ? `${open}${nextInner}${close}` : full
+  })
+  if (changed) return { xml: scopedXml, changed: true }
+
+  const fallbackXml = patchOpeningTag(xml)
+  return { xml: fallbackXml, changed }
 }
 
 /**
- * ExcelJS 4.4.0 allocates `dxfId` for `duplicateValues` and `uniqueValues`
- * rules in `prepare()` and writes `<conditionalFormatting sqref="..."/>`, but
- * omits both rule types from `CfRuleXform.render()`. Patch those empty
- * elements when present so exported workbooks serialize valid OOXML
- * `<cfRule type="duplicateValues|uniqueValues"/>`.
+ * ExcelJS 4.4.0 has two conditional-formatting writer gaps:
+ * 1. It allocates `dxfId` for `duplicateValues` and `uniqueValues` in `prepare()`
+ *    and writes `<conditionalFormatting sqref="..."/>`, omitting `<cfRule>`.
+ * 2. It omits the OOXML `text="..."` attribute on text rules (`containsText`,
+ *    `notContainsText`, `beginsWith`, `endsWith`) in `CfRuleXform.renderText()`.
+ * Patch both in the serialized worksheet XML so exported workbooks are valid OOXML.
  */
 export async function patchDuplicateValueRulesInXlsxBuffer(
   workbook: ExcelJS.Workbook,
@@ -428,33 +906,46 @@ export async function patchDuplicateValueRulesInXlsxBuffer(
 ): Promise<ArrayBuffer> {
   const pendingBySheetPath = new Map<
     string,
-    Array<{ type: 'duplicateValues' | 'uniqueValues'; ref: string; priority: number; dxfId?: number }>
+    { dupRules: PendingDupRulePatch[]; textRules: PendingTextRulePatch[] }
   >()
   for (const worksheet of workbook.worksheets) {
     const entries = (worksheet as unknown as {
       conditionalFormattings?: ExcelJsRuntimeCfEntry[]
     }).conditionalFormattings
     if (!entries || entries.length === 0) continue
-    const dupRules: Array<{
-      type: 'duplicateValues' | 'uniqueValues'
-      ref: string
-      priority: number
-      dxfId?: number
-    }> = []
+    const dupRules: PendingDupRulePatch[] = []
+    const textRules: PendingTextRulePatch[] = []
     for (const entry of entries) {
       if (!entry.ref || !entry.rules) continue
       for (const rule of entry.rules) {
-        if (rule.type !== 'duplicateValues' && rule.type !== 'uniqueValues') continue
-        dupRules.push({
-          type: rule.type,
-          ref: entry.ref,
-          priority: typeof rule.priority === 'number' ? rule.priority : 1,
-          dxfId: typeof rule.dxfId === 'number' ? rule.dxfId : undefined,
-        })
+        if (rule.type === 'duplicateValues' || rule.type === 'uniqueValues') {
+          dupRules.push({
+            type: rule.type,
+            ref: entry.ref,
+            priority: typeof rule.priority === 'number' ? rule.priority : 1,
+            dxfId: typeof rule.dxfId === 'number' ? rule.dxfId : undefined,
+          })
+          continue
+        }
+        if (typeof rule.text !== 'string') continue
+        const candidateXmlType = rule.type === 'containsText'
+          ? (rule.operator ?? 'containsText')
+          : rule.type
+        if (
+          candidateXmlType
+          && PATCHABLE_TEXT_RULE_TYPES.has(candidateXmlType as PendingTextRulePatch['xmlType'])
+        ) {
+          textRules.push({
+            xmlType: candidateXmlType as PendingTextRulePatch['xmlType'],
+            ref: entry.ref,
+            priority: typeof rule.priority === 'number' ? rule.priority : 1,
+            text: rule.text,
+          })
+        }
       }
     }
-    if (dupRules.length > 0) {
-      pendingBySheetPath.set(`xl/worksheets/sheet${worksheet.id}.xml`, dupRules)
+    if (dupRules.length > 0 || textRules.length > 0) {
+      pendingBySheetPath.set(`xl/worksheets/sheet${worksheet.id}.xml`, { dupRules, textRules })
     }
   }
   if (pendingBySheetPath.size === 0) return buffer
@@ -462,7 +953,7 @@ export async function patchDuplicateValueRulesInXlsxBuffer(
   const { default: JSZip } = await import('jszip')
   const zip = await JSZip.loadAsync(buffer)
   let modified = false
-  for (const [sheetPath, dupRules] of pendingBySheetPath) {
+  for (const [sheetPath, { dupRules, textRules }] of pendingBySheetPath) {
     const file = zip.file(sheetPath)
     if (!file) continue
     let xml = await file.async('string')
@@ -473,6 +964,13 @@ export async function patchDuplicateValueRulesInXlsxBuffer(
       const fullTag = `<conditionalFormatting sqref="${rule.ref}"><cfRule type="${rule.type}"${dxfAttr} priority="${rule.priority}"/></conditionalFormatting>`
       if (xml.includes(emptyTag)) {
         xml = xml.replace(emptyTag, fullTag)
+        sheetModified = true
+      }
+    }
+    for (const rule of textRules) {
+      const patched = patchTextCfRuleTag(xml, rule)
+      if (patched.changed) {
+        xml = patched.xml
         sheetModified = true
       }
     }
