@@ -717,6 +717,67 @@ fn resolves_cached_remote_only_provider_without_unknown_provider_error() {
     assert_eq!(missing.code, codes::UNKNOWN_PROVIDER);
 }
 
+#[test]
+fn cold_start_resolves_persisted_remote_provider_offline_and_handles_corrupt_snapshot() {
+    use crate::providers::catalog::{
+        builtin, builtin_provider, builtin_providers, CATALOG_SNAPSHOT_FILENAME,
+    };
+
+    let remote_id = "remote-cold-restart-provider";
+    assert!(
+        builtin_provider(remote_id).is_none(),
+        "test fixture provider must not be in BUILTIN_CATALOG"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_data_dir = temp.path().to_path_buf();
+
+    // First session persists a merged catalog snapshot containing a non-builtin provider.
+    {
+        let first_store = ProviderStore::new_for_test(app_data_dir.clone()).unwrap();
+        let mut merged = builtin_providers();
+        merged.push(builtin(
+            remote_id,
+            "Cold Restart Provider",
+            "https://api.cold-restart.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        ));
+        first_store.catalog().store(merged);
+        assert!(app_data_dir.join(CATALOG_SNAPSHOT_FILENAME).is_file());
+    }
+
+    // Cold restart with a brand new ProviderStore must resolve the remote provider offline.
+    let restarted_store = ProviderStore::new_for_test(app_data_dir.clone()).unwrap();
+    assert!(
+        restarted_store.catalog().fresh_providers().is_none(),
+        "cold-start hydrated snapshot must have expired TTL"
+    );
+    let resolved = resolve_provider(&restarted_store, remote_id)
+        .expect("cold-start resolve_provider must succeed offline from persisted snapshot");
+    assert_eq!(resolved.id, remote_id);
+    assert_eq!(resolved.api, "https://api.cold-restart.example/v1");
+    assert!(matches!(
+        resolved.protocol,
+        ProviderProtocol::OpenaiCompatible
+    ));
+
+    // Corrupt snapshot file on disk must not fail startup and must fall back to BUILTIN_CATALOG.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        corrupt_dir.path().join(CATALOG_SNAPSHOT_FILENAME),
+        b"{truncated-json",
+    )
+    .unwrap();
+    let corrupt_store = ProviderStore::new_for_test(corrupt_dir.path().to_path_buf()).unwrap();
+    assert!(corrupt_store.catalog().cached_providers().is_none());
+    let builtin_resolved =
+        resolve_provider(&corrupt_store, "openai").expect("builtin fallback must resolve");
+    assert_eq!(builtin_resolved.id, "openai");
+    let unknown_err = resolve_provider(&corrupt_store, remote_id).unwrap_err();
+    assert_eq!(unknown_err.code, codes::UNKNOWN_PROVIDER);
+}
+
 #[tokio::test]
 async fn retries_transient_429_and_downgrades_400_stream_options() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

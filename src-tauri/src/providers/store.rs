@@ -1,5 +1,6 @@
 use crate::{
     error::{AppError, AppResult},
+    providers::catalog::{CatalogCache, CATALOG_SNAPSHOT_FILENAME, REMOTE_CATALOG_TTL},
     state::{
         atomic_write_json, new_recovery_notices, push_recovery_notice, read_versioned_json,
         RecoveryNotices, DATA_SCHEMA_VERSION,
@@ -306,6 +307,7 @@ pub struct ProviderStore {
     custom_path: PathBuf,
     base_url_path: PathBuf,
     credential_index_path: PathBuf,
+    catalog: CatalogCache,
     custom: RwLock<Vec<CustomProviderConfig>>,
     base_urls: RwLock<HashMap<String, String>>,
     credential_index: RwLock<CredentialIndexState>,
@@ -349,6 +351,8 @@ impl ProviderStore {
         let custom_path = app_data_dir.join("custom-providers.json");
         let base_url_path = app_data_dir.join("provider-base-urls.json");
         let credential_index_path = app_data_dir.join("credential-index.json");
+        let catalog_snapshot_path = app_data_dir.join(CATALOG_SNAPSHOT_FILENAME);
+        let catalog = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, catalog_snapshot_path);
         let custom: CustomProviderFile =
             read_versioned_json(&custom_path, "custom provider", &notices)?;
         let mut valid_custom = Vec::with_capacity(custom.providers.len());
@@ -432,6 +436,7 @@ impl ProviderStore {
             custom_path,
             base_url_path,
             credential_index_path,
+            catalog,
             custom: RwLock::new(valid_custom),
             base_urls: RwLock::new(valid_base_urls),
             credential_index: RwLock::new(CredentialIndexState::new(credential_index.providers)),
@@ -459,6 +464,10 @@ impl ProviderStore {
                 .entry(provider_id.to_owned())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub fn catalog(&self) -> &CatalogCache {
+        &self.catalog
     }
 
     pub fn custom_list(&self) -> Vec<CustomProviderConfig> {

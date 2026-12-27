@@ -1,8 +1,13 @@
-use crate::providers::store::{ProviderDefinition, ProviderProtocol};
+use crate::{
+    providers::store::{ProviderDefinition, ProviderProtocol},
+    state::{atomic_write_json, decode_versioned_json, DATA_SCHEMA_VERSION},
+};
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     future::Future,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -10,6 +15,17 @@ use tokio::sync::Notify;
 
 /// Default monotonic TTL for the in-memory merged remote provider catalog.
 pub const REMOTE_CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Filename for the persisted merged remote provider catalog snapshot inside `app_data_dir`.
+pub const CATALOG_SNAPSHOT_FILENAME: &str = "provider-catalog-snapshot.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogSnapshotFile {
+    version: u32,
+    #[serde(default)]
+    providers: Vec<ProviderDefinition>,
+}
 
 struct BuiltinCatalog {
     sorted: Vec<ProviderDefinition>,
@@ -74,12 +90,15 @@ impl Drop for SingleflightGuard<'_> {
     }
 }
 
-/// Shared in-memory catalog cache with a monotonic TTL and singleflight refresh
-/// coordination. Keeps the last valid merged remote catalog snapshot across
-/// reloads and failed refreshes, falling back to `BUILTIN_CATALOG` only when
-/// no valid remote snapshot has been cached yet.
+/// Shared catalog cache with a monotonic TTL, optional versioned disk snapshot
+/// persistence, and singleflight refresh coordination. Keeps the last valid
+/// merged remote catalog snapshot across reloads, restarts, and failed
+/// refreshes, falling back to `BUILTIN_CATALOG` only when no valid remote
+/// snapshot has been cached or hydrated yet.
 pub struct CatalogCache {
     ttl: Duration,
+    snapshot_path: Option<PathBuf>,
+    persist_lock: Mutex<()>,
     snapshot: RwLock<Option<CachedCatalogSnapshot>>,
     refresh_state: Mutex<Option<Arc<Notify>>>,
 }
@@ -88,7 +107,25 @@ impl CatalogCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
+            snapshot_path: None,
+            persist_lock: Mutex::new(()),
             snapshot: RwLock::new(None),
+            refresh_state: Mutex::new(None),
+        }
+    }
+
+    /// Creates a catalog cache backed by a versioned JSON snapshot file on disk.
+    /// If a valid snapshot exists at `snapshot_path`, it is hydrated immediately
+    /// with an expired TTL timestamp so lookups succeed offline at startup while
+    /// normal or background refreshes still update when stale.
+    pub fn with_snapshot_path(ttl: Duration, snapshot_path: PathBuf) -> Self {
+        let hydrated = load_snapshot_from_disk(&snapshot_path)
+            .map(|providers| CachedCatalogSnapshot::new(providers, Instant::now()));
+        Self {
+            ttl,
+            snapshot_path: Some(snapshot_path),
+            persist_lock: Mutex::new(()),
+            snapshot: RwLock::new(hydrated),
             refresh_state: Mutex::new(None),
         }
     }
@@ -135,13 +172,33 @@ impl CatalogCache {
             .or_else(|| builtin_provider(id).cloned())
     }
 
-    /// Stores a non-empty merged catalog snapshot with a fresh monotonic TTL.
+    /// Stores a non-empty merged catalog snapshot with a fresh monotonic TTL
+    /// and atomically persists it to disk when a snapshot path is configured.
     pub fn store(&self, providers: Vec<ProviderDefinition>) {
         if providers.is_empty() {
             return;
         }
+        let _persist_guard = self.persist_lock.lock();
+        let persist_payload = self.snapshot_path.as_ref().map(|_| CatalogSnapshotFile {
+            version: DATA_SCHEMA_VERSION,
+            providers: providers
+                .iter()
+                .filter(|provider| !provider.is_custom && !provider.id.trim().is_empty())
+                .cloned()
+                .collect(),
+        });
         let expires_at = Instant::now() + self.ttl;
         *self.snapshot.write() = Some(CachedCatalogSnapshot::new(providers, expires_at));
+        if let (Some(path), Some(payload)) = (self.snapshot_path.as_ref(), persist_payload) {
+            if !payload.providers.is_empty() {
+                if let Err(error) = atomic_write_json(path, &payload) {
+                    log::warn!(
+                        "Failed to persist remote provider catalog snapshot to {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
 
     /// Refreshes the catalog using `fetch_and_merge` when the cache is cold or
@@ -153,8 +210,37 @@ impl CatalogCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Option<Vec<ProviderDefinition>>>,
     {
-        if let Some(fresh) = self.fresh_providers() {
-            return fresh;
+        self.refresh_with_mode(false, fetch_and_merge).await
+    }
+
+    /// Forces a remote catalog refresh even when the cached snapshot is still
+    /// within its monotonic TTL, while preserving singleflight deduplication
+    /// for concurrent in-flight refresh requests.
+    pub async fn force_refresh_with<F, Fut>(&self, fetch_and_merge: F) -> Vec<ProviderDefinition>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Vec<ProviderDefinition>>>,
+    {
+        self.refresh_with_mode(true, fetch_and_merge).await
+    }
+
+    /// Refreshes the catalog using `fetch_and_merge`. When `force_refresh` is
+    /// `true`, bypasses the TTL early return while still coalescing concurrent
+    /// callers via singleflight. Preserves any prior valid in-memory and on-disk
+    /// snapshot whenever the fetch fails or returns empty.
+    pub async fn refresh_with_mode<F, Fut>(
+        &self,
+        force_refresh: bool,
+        fetch_and_merge: F,
+    ) -> Vec<ProviderDefinition>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<Vec<ProviderDefinition>>>,
+    {
+        if !force_refresh {
+            if let Some(fresh) = self.fresh_providers() {
+                return fresh;
+            }
         }
 
         enum RefreshRole<'a> {
@@ -165,7 +251,7 @@ impl CatalogCache {
 
         let role = {
             let mut in_flight = self.refresh_state.lock();
-            if let Some(fresh) = self.fresh_providers() {
+            if let Some(fresh) = (!force_refresh).then(|| self.fresh_providers()).flatten() {
                 RefreshRole::Fresh(fresh)
             } else if let Some(notify) = in_flight.as_ref() {
                 let mut notified = Box::pin(Arc::clone(notify).notified_owned());
@@ -201,6 +287,46 @@ impl CatalogCache {
             }
         }
     }
+}
+
+fn load_snapshot_from_disk(path: &Path) -> Option<Vec<ProviderDefinition>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::warn!(
+                "Failed to read remote provider catalog snapshot {}: {error}; falling back to builtin catalog",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let parsed: CatalogSnapshotFile = match decode_versioned_json(
+        &bytes,
+        "provider catalog snapshot",
+    ) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            log::warn!(
+                    "Ignoring invalid remote provider catalog snapshot {}: {error}; falling back to builtin catalog",
+                    path.display()
+                );
+            return None;
+        }
+    };
+    let providers: Vec<ProviderDefinition> = parsed
+        .providers
+        .into_iter()
+        .filter(|provider| !provider.is_custom && !provider.id.trim().is_empty())
+        .collect();
+    if providers.is_empty() {
+        log::warn!(
+            "Ignoring empty remote provider catalog snapshot {}; falling back to builtin catalog",
+            path.display()
+        );
+        return None;
+    }
+    Some(providers)
 }
 
 static BUILTIN_CATALOG: OnceLock<BuiltinCatalog> = OnceLock::new();
@@ -601,5 +727,152 @@ mod tests {
         .await
         .expect("subsequent refresh must not hang after leader cancellation");
         assert!(recovered.iter().any(|p| p.id == "remote-recovered"));
+    }
+
+    #[tokio::test]
+    async fn disk_snapshot_persists_hydrates_expired_and_preserves_last_valid_on_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let snapshot_path = temp.path().join(CATALOG_SNAPSHOT_FILENAME);
+
+        let cache = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, snapshot_path.clone());
+        assert!(cache.cached_providers().is_none());
+
+        let mut merged = builtin_providers();
+        merged.push(builtin(
+            "remote-disk-v1",
+            "Disk Provider v1",
+            "https://api.disk-v1.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        ));
+        let mut custom = builtin(
+            "custom-secret-provider",
+            "Custom Secret",
+            "https://private.internal.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        );
+        custom.is_custom = true;
+        merged.push(custom);
+        cache.store(merged);
+        assert!(snapshot_path.is_file());
+
+        // Verify failed and empty refreshes preserve both memory and on-disk snapshot.
+        let disk_before = std::fs::read(&snapshot_path).expect("read persisted snapshot");
+        let after_none = cache.force_refresh_with(|| async { None }).await;
+        assert!(after_none.iter().any(|p| p.id == "remote-disk-v1"));
+        let after_empty = cache.force_refresh_with(|| async { Some(vec![]) }).await;
+        assert!(after_empty.iter().any(|p| p.id == "remote-disk-v1"));
+        assert_eq!(
+            std::fs::read(&snapshot_path).expect("read persisted snapshot after failure"),
+            disk_before
+        );
+
+        // Cold restart hydrates from disk with an expired TTL and excludes custom entries.
+        let hydrated = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, snapshot_path.clone());
+        assert!(
+            hydrated.fresh_providers().is_none(),
+            "hydrated snapshot must have an expired TTL"
+        );
+        assert!(
+            hydrated.provider("remote-disk-v1").is_some(),
+            "hydrated snapshot must resolve remote provider immediately offline"
+        );
+        assert!(
+            hydrated.cached_provider("custom-secret-provider").is_none(),
+            "custom providers must never be persisted to the catalog snapshot"
+        );
+
+        // Normal refresh on an expired hydrated cache fetches fresh remote data.
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_clone = Arc::clone(&fetches);
+        let refreshed = hydrated
+            .refresh_with(|| async move {
+                fetches_clone.fetch_add(1, Ordering::SeqCst);
+                let mut next = builtin_providers();
+                next.push(builtin(
+                    "remote-disk-v2",
+                    "Disk Provider v2",
+                    "https://api.disk-v2.example/v1",
+                    ProviderProtocol::OpenaiCompatible,
+                    false,
+                ));
+                Some(next)
+            })
+            .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert!(refreshed.iter().any(|p| p.id == "remote-disk-v2"));
+        assert!(hydrated.fresh_providers().is_some());
+
+        // Normal refresh within TTL short-circuits without fetching.
+        let skipped = hydrated
+            .refresh_with(|| async {
+                panic!("normal refresh within TTL must not call fetch_and_merge")
+            })
+            .await;
+        assert!(skipped.iter().any(|p| p.id == "remote-disk-v2"));
+
+        // Force refresh within TTL bypasses TTL and updates memory + disk.
+        let forced = hydrated
+            .force_refresh_with(|| async {
+                let mut next = builtin_providers();
+                next.push(builtin(
+                    "remote-disk-v3",
+                    "Disk Provider v3",
+                    "https://api.disk-v3.example/v1",
+                    ProviderProtocol::OpenaiCompatible,
+                    false,
+                ));
+                Some(next)
+            })
+            .await;
+        assert!(forced.iter().any(|p| p.id == "remote-disk-v3"));
+        let reloaded = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, snapshot_path);
+        assert!(reloaded.provider("remote-disk-v3").is_some());
+    }
+
+    #[test]
+    fn corrupt_unsupported_or_unreadable_snapshot_falls_back_to_builtin_catalog() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Corrupt JSON file
+        let corrupt_path = temp.path().join("corrupt-snapshot.json");
+        std::fs::write(&corrupt_path, b"{not valid json").expect("write corrupt file");
+        let corrupt_cache = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, corrupt_path);
+        assert!(corrupt_cache.cached_providers().is_none());
+        assert!(corrupt_cache
+            .providers_or_builtin()
+            .iter()
+            .any(|p| p.id == "openai"));
+
+        // 2. Unsupported future schema version
+        let unsupported_path = temp.path().join("future-version.json");
+        std::fs::write(
+            &unsupported_path,
+            br#"{"version":999,"providers":[{"id":"remote-x","name":"X","api":"https://x.example/v1","protocol":"openai-compatible"}]}"#,
+        )
+        .expect("write future version file");
+        let unsupported_cache =
+            CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, unsupported_path);
+        assert!(unsupported_cache.cached_providers().is_none());
+        assert!(unsupported_cache.provider("remote-x").is_none());
+        assert!(unsupported_cache.provider("openai").is_some());
+
+        // 3. Empty providers list
+        let empty_path = temp.path().join("empty-providers.json");
+        std::fs::write(&empty_path, br#"{"version":1,"providers":[]}"#)
+            .expect("write empty providers file");
+        let empty_cache = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, empty_path);
+        assert!(empty_cache.cached_providers().is_none());
+        assert!(empty_cache.provider("openai").is_some());
+
+        // 4. Unreadable path (directory where file is expected)
+        let dir_path = temp.path().join("snapshot-is-dir");
+        std::fs::create_dir(&dir_path).expect("create dir");
+        let dir_cache = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, dir_path);
+        assert!(dir_cache.cached_providers().is_none());
+        assert!(dir_cache.provider("openai").is_some());
     }
 }
