@@ -1,0 +1,3 @@
+# Preserve LF line endings in patch-package unified diffs on Windows checkouts
+# so patch-package@8.0.1 does not inject CRLF into patched node_modules files.
+patches/*.patch text eol=lf
