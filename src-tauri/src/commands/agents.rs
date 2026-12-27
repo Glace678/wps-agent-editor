@@ -310,6 +310,9 @@ mod tests {
                     content: "hello".to_owned(),
                     attachments: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -372,6 +375,9 @@ mod tests {
                     content: "hello".to_owned(),
                     attachments: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -384,6 +390,9 @@ mod tests {
                     content: "world".to_owned(),
                     attachments: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();

@@ -2221,7 +2221,7 @@ fn anthropic_usage_ignores_null_missing_and_negative_cache_fields_but_measures_z
 }
 
 #[test]
-fn google_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero() {
+fn google_usage_measures_zero_hit_turns_when_prompt_tokens_present_and_ignores_empty_payloads() {
     for payload in [
         json!({
             "promptTokenCount": 800,
@@ -2237,24 +2237,142 @@ fn google_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero
             "candidatesTokenCount": 60,
             "cachedContentTokenCount": -3
         }),
+        json!({
+            "promptTokenCount": 800,
+            "candidatesTokenCount": 60,
+            "cachedContentTokenCount": 0
+        }),
     ] {
         let usage = google_usage(Some(&payload));
-        assert!(!usage.measured, "payload should stay unmeasured: {payload}");
+        assert!(
+            usage.measured,
+            "payload with promptTokenCount > 0 should be measured: {payload}"
+        );
         assert_eq!(usage.prompt_tokens, 800);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 800);
+        assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
+    }
+
+    for empty_payload in [
+        json!({}),
+        json!({ "candidatesTokenCount": 60 }),
+        json!({ "promptTokenCount": 0, "candidatesTokenCount": 60 }),
+        json!({ "promptTokenCount": 0, "cachedContentTokenCount": 0 }),
+    ] {
+        let usage = google_usage(Some(&empty_payload));
+        assert!(
+            !usage.measured,
+            "payload without promptTokenCount > 0 must remain unmeasured: {empty_payload}"
+        );
         assert_eq!(usage.cache_read_tokens, 0);
         assert_eq!(usage.cache_miss_tokens, 0);
         assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
     }
+}
 
-    let zero_cached = google_usage(Some(&json!({
-        "promptTokenCount": 800,
-        "candidatesTokenCount": 60,
-        "cachedContentTokenCount": 0
+#[test]
+fn google_two_turn_zero_hit_then_cached_reports_accurate_cumulative_hit_rate() {
+    // Non-streaming two-turn Gemini sequence:
+    // Turn 1: 10,000 prompt tokens, no cachedContentTokenCount (zero-hit miss)
+    // Turn 2: 12,000 prompt tokens, 9,500 cachedContentTokenCount
+    let turn1 = google_usage(Some(&json!({
+        "promptTokenCount": 10_000,
+        "candidatesTokenCount": 200
     })));
-    assert!(zero_cached.measured);
-    assert_eq!(zero_cached.cache_read_tokens, 0);
-    assert_eq!(zero_cached.cache_miss_tokens, 800);
-    assert!((zero_cached.hit_rate - 0.0).abs() < f64::EPSILON);
+    assert!(turn1.measured);
+    assert_eq!(turn1.cache_read_tokens, 0);
+    assert_eq!(turn1.cache_miss_tokens, 10_000);
+    assert!((turn1.hit_rate - 0.0).abs() < f64::EPSILON);
+
+    let turn2 = google_usage(Some(&json!({
+        "promptTokenCount": 12_000,
+        "cachedContentTokenCount": 9_500,
+        "candidatesTokenCount": 250
+    })));
+    assert!(turn2.measured);
+    assert_eq!(turn2.cache_read_tokens, 9_500);
+    assert_eq!(turn2.cache_miss_tokens, 2_500);
+
+    let mut non_stream_total = AgentCacheUsage::default();
+    non_stream_total.add_assign(&turn1);
+    non_stream_total.add_assign(&turn2);
+    assert!(non_stream_total.measured);
+    assert_eq!(non_stream_total.cache_read_tokens, 9_500);
+    assert_eq!(non_stream_total.cache_miss_tokens, 12_500);
+    assert!((non_stream_total.hit_rate - (9_500.0 / 22_000.0)).abs() < 1e-9);
+    assert_eq!(
+        format!("{:.2}%", non_stream_total.hit_rate * 100.0),
+        "43.18%"
+    );
+
+    // Streaming two-turn Gemini sequence via parse_google_events / merge_google_stream_usage
+    let (_, stream_turn1) = parse_google_events(vec![(
+        String::new(),
+        json!({
+            "candidates": [{ "content": { "parts": [{ "text": "Turn 1 answer" }] } }],
+            "usageMetadata": {
+                "promptTokenCount": 10_000,
+                "candidatesTokenCount": 200
+            }
+        }),
+    )])
+    .unwrap();
+    assert!(stream_turn1.measured);
+    assert_eq!(stream_turn1.cache_read_tokens, 0);
+    assert_eq!(stream_turn1.cache_miss_tokens, 10_000);
+
+    let (_, stream_turn2) = parse_google_events(vec![
+        (
+            String::new(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "Turn 2 " }] } }],
+                "usageMetadata": {
+                    "promptTokenCount": 12_000
+                }
+            }),
+        ),
+        (
+            String::new(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "answer" }] } }],
+                "usageMetadata": {
+                    "promptTokenCount": 12_000,
+                    "cachedContentTokenCount": 9_500,
+                    "candidatesTokenCount": 250
+                }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert!(stream_turn2.measured);
+    assert_eq!(stream_turn2.cache_read_tokens, 9_500);
+    assert_eq!(stream_turn2.cache_miss_tokens, 2_500);
+
+    let mut stream_total = AgentCacheUsage::default();
+    stream_total.add_assign(&stream_turn1);
+    stream_total.add_assign(&stream_turn2);
+    assert!(stream_total.measured);
+    assert_eq!(stream_total.cache_read_tokens, 9_500);
+    assert_eq!(stream_total.cache_miss_tokens, 12_500);
+    assert!((stream_total.hit_rate - (9_500.0 / 22_000.0)).abs() < 1e-9);
+    assert_eq!(format!("{:.2}%", stream_total.hit_rate * 100.0), "43.18%");
+
+    // Streaming with empty / zero promptTokenCount must remain unmeasured
+    let (_, empty_stream_usage) = parse_google_events(vec![(
+        String::new(),
+        json!({
+            "candidates": [{ "content": { "parts": [{ "text": "ok" }] } }],
+            "usageMetadata": {
+                "promptTokenCount": 0,
+                "candidatesTokenCount": 5
+            }
+        }),
+    )])
+    .unwrap();
+    assert!(!empty_stream_usage.measured);
+    assert_eq!(empty_stream_usage.cache_read_tokens, 0);
+    assert_eq!(empty_stream_usage.cache_miss_tokens, 0);
 }
 
 #[test]

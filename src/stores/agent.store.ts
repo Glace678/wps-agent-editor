@@ -661,9 +661,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // ConversationMessage has no renderer id; mint one for the session so
     // loaded bubbles have stable keys for as long as they stay in the store.
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(
-      conversation.messages.map(({ attachments, ...message }) => ({
+      conversation.messages.map(({ attachments, cacheUsage, providerId, model, ...message }) => ({
         ...message,
         attachmentPreviews: attachments,
+        ...(cacheUsage !== undefined ? { cacheUsage } : {}),
+        ...(providerId !== undefined ? { providerId } : {}),
+        ...(model !== undefined ? { model } : {}),
         id: crypto.randomUUID(),
       })),
     )

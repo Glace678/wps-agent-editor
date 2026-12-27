@@ -479,6 +479,8 @@ export const pt = {
     cacheWarmedBadge: 'Cache preparado',
     cacheDetails: 'Cache de prompt {rate} · Leitura {read} · Gravação {write} · Ausência {miss} tokens',
     sessionCacheTooltip: 'Cache da conversa: {rate} ({read}/{total} tokens, {requests} solicitações)',
+    cacheUnsupportedBadge: 'Cache N/D',
+    sessionCacheUnsupportedTooltip: 'Este provedor não informa métricas de cache de prompt',
     copyCode: 'Copiar código',
     copiedCode: 'Copiado',
   },

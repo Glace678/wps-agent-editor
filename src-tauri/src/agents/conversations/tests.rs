@@ -143,6 +143,12 @@ fn damaged_index_is_rebuilt_from_valid_records() {
                     role: ChatRole::User,
                     content: "hello".into(),
                     timestamp: None,
+
+                    cache_usage: None,
+
+                    provider_id: None,
+
+                    model: None,
                 }],
             },
         },
@@ -215,6 +221,12 @@ fn delete_removes_record_and_backup_file() {
                 content: "v1".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -228,6 +240,12 @@ fn delete_removes_record_and_backup_file() {
                 content: "v2".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -257,6 +275,12 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
                 content: "v1".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -276,12 +300,24 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
                     content: "v1".into(),
                     attachments: None,
                     timestamp: None,
+
+                    cache_usage: None,
+
+                    provider_id: None,
+
+                    model: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
                     content: "v2".into(),
                     attachments: None,
                     timestamp: None,
+
+                    cache_usage: None,
+
+                    provider_id: None,
+
+                    model: None,
                 },
             ],
         })
@@ -297,6 +333,12 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
                 content: "hello".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap_err();
@@ -343,6 +385,12 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
                         role: ChatRole::User,
                         content: "x".repeat(4096),
                         timestamp: None,
+
+                        cache_usage: None,
+
+                        provider_id: None,
+
+                        model: None,
                     }],
                 },
             },
@@ -402,6 +450,12 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 content: "v1 message".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -415,6 +469,12 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 content: "v2 message".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -463,6 +523,12 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 content: "v1".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -475,6 +541,12 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 content: "v2".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -507,6 +579,12 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 content: "v1".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -519,6 +597,12 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 content: "v2".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -563,6 +647,12 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
                     content: format!("hello {index}"),
                     attachments: None,
                     timestamp: Some(1_700_000_000_000 + index as u64),
+
+                    cache_usage: None,
+
+                    provider_id: None,
+
+                    model: None,
                 }],
             })
             .unwrap();
@@ -736,6 +826,12 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
                 content: "v1".into(),
                 attachments: None,
                 timestamp: Some(1_700_000_000_000),
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -817,6 +913,12 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
                 content: "bye".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -905,6 +1007,12 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
             content: format!("m-{index}"),
             attachments: None,
             timestamp: None,
+
+            cache_usage: None,
+
+            provider_id: None,
+
+            model: None,
         })
         .collect();
     let err = store
@@ -929,6 +1037,12 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 content: "a".repeat(MAX_MESSAGE_CONTENT_BYTES + 1),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap_err();
@@ -950,6 +1064,12 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 content: "with attachments".into(),
                 attachments: Some(too_many_attachments),
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap_err();
@@ -965,6 +1085,12 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                     content: "normal message".into(),
                     attachments: None,
                     timestamp: None,
+
+                    cache_usage: None,
+
+                    provider_id: None,
+
+                    model: None,
                 }],
             })
             .unwrap();
@@ -980,6 +1106,12 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 content: "updated content".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -993,6 +1125,12 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 content: "should fail".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap_err();
@@ -1015,6 +1153,12 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                     content: format!("hello {id}"),
                     attachments: None,
                     timestamp: None,
+
+                    cache_usage: None,
+
+                    provider_id: None,
+
+                    model: None,
                 }],
             })
             .unwrap();
@@ -1040,6 +1184,12 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                 content: "hello gamma".into(),
                 attachments: None,
                 timestamp: None,
+
+                cache_usage: None,
+
+                provider_id: None,
+
+                model: None,
             }],
         })
         .unwrap();
@@ -1059,4 +1209,97 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
         .find(|summary| summary.id == "alpha")
         .unwrap();
     assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
+}
+
+#[test]
+fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let usage = AgentCacheUsage {
+        measured: true,
+        requests: 1,
+        prompt_tokens: 12_000,
+        cache_read_tokens: 9_500,
+        cache_miss_tokens: 2_500,
+        cache_write_tokens: 0,
+        completion_tokens: 250,
+        reasoning_tokens: 0,
+        total_tokens: 12_250,
+        hit_rate: 9_500.0 / 12_000.0,
+    };
+
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-cache-meta".into(),
+            title: Some("Gemini cache test".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Hello Gemini".into(),
+                    attachments: None,
+                    timestamp: Some(1_700_000_000_001),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Cached reply".into(),
+                    attachments: None,
+                    timestamp: Some(1_700_000_000_002),
+                    cache_usage: Some(usage),
+                    provider_id: Some("google".into()),
+                    model: Some("gemini-2.5-pro".into()),
+                },
+            ],
+        })
+        .unwrap();
+
+    let reloaded = store.get("conv-cache-meta").unwrap();
+    assert_eq!(reloaded.messages.len(), 2);
+    assert!(reloaded.messages[0].cache_usage.is_none());
+    assert!(reloaded.messages[0].provider_id.is_none());
+    assert!(reloaded.messages[0].model.is_none());
+
+    let assistant = &reloaded.messages[1];
+    assert_eq!(assistant.provider_id.as_deref(), Some("google"));
+    assert_eq!(assistant.model.as_deref(), Some("gemini-2.5-pro"));
+    let restored_usage = assistant
+        .cache_usage
+        .as_ref()
+        .expect("cache_usage preserved");
+    assert!(restored_usage.measured);
+    assert_eq!(restored_usage.requests, 1);
+    assert_eq!(restored_usage.prompt_tokens, 12_000);
+    assert_eq!(restored_usage.cache_read_tokens, 9_500);
+    assert_eq!(restored_usage.cache_miss_tokens, 2_500);
+    assert_eq!(restored_usage.cache_write_tokens, 0);
+    assert_eq!(restored_usage.completion_tokens, 250);
+    assert_eq!(restored_usage.total_tokens, 12_250);
+
+    // Ensure optional fields are omitted when None in serialized JSON.
+    let on_disk = fs::read_to_string(store.record_path("conv-cache-meta")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+    let user_msg = &parsed["conversation"]["messages"][0];
+    assert!(user_msg.get("cacheUsage").is_none());
+    assert!(user_msg.get("providerId").is_none());
+    assert!(user_msg.get("model").is_none());
+}
+
+#[test]
+fn legacy_conversation_message_without_cache_fields_deserializes_cleanly() {
+    let legacy_json = serde_json::json!({
+        "role": "assistant",
+        "content": "Legacy reply",
+        "timestamp": 1_700_000_000_000u64
+    });
+    let message: ConversationMessage = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(message.role, ChatRole::Assistant);
+    assert_eq!(message.content, "Legacy reply");
+    assert_eq!(message.timestamp, Some(1_700_000_000_000));
+    assert!(message.attachments.is_none());
+    assert!(message.cache_usage.is_none());
+    assert!(message.provider_id.is_none());
+    assert!(message.model.is_none());
 }

@@ -118,12 +118,22 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
     if (message.streamingRunId) return []
     const previews = message.attachments ?? message.attachmentPreviews
     if (!message.content.trim() && !previews?.length) return []
-    return [{
+    const persisted: ConversationMessage = {
       role: message.role,
       content: message.content,
       timestamp: message.timestamp,
       attachments: previews?.map(({ name, path }) => ({ name, path })),
-    }]
+    }
+    if (message.cacheUsage !== undefined) {
+      persisted.cacheUsage = message.cacheUsage
+    }
+    if (message.providerId !== undefined) {
+      persisted.providerId = message.providerId
+    }
+    if (message.model !== undefined) {
+      persisted.model = message.model
+    }
+    return [persisted]
   })
 }
 

@@ -479,6 +479,8 @@ export const ja = {
     cacheWarmedBadge: 'キャッシュ作成済み',
     cacheDetails: 'プロンプトキャッシュ {rate} · 読取 {read} · 書込 {write} · 未命中 {miss} トークン',
     sessionCacheTooltip: 'この会話のプロンプトキャッシュ: {rate}（{read}/{total} トークン、{requests} 回リクエスト）',
+    cacheUnsupportedBadge: 'キャッシュ未対応',
+    sessionCacheUnsupportedTooltip: 'このプロバイダーはプロンプトキャッシュの統計を報告していません',
     copyCode: 'コードをコピー',
     copiedCode: 'コピー済み',
   },

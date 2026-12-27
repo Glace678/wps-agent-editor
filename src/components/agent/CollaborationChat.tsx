@@ -27,6 +27,7 @@ import {
   type SystemTranscriptItem,
 } from '@/lib/collaboration-transcript'
 import { modelDisplayName, type AgentIdentity } from '@/lib/agent-model'
+import { computeSessionCacheMetrics, SESSION_CACHE_TONE_CLASS } from '@/lib/agent-session-cache'
 import type {
   AgentCollaborationEvent,
   AgentConfig,
@@ -301,7 +302,16 @@ export function CollaborationChat({
     () => summarizeCollaborationCacheUsage(events),
     [events],
   )
-  const cacheRateLabel = `${(cacheSummary.hitRate * 100).toFixed(1)}%`
+  const cacheMetrics = useMemo(
+    () => computeSessionCacheMetrics(
+      cacheSummary.cacheReadTokens,
+      cacheSummary.cacheWriteTokens,
+      cacheSummary.cacheMissTokens,
+      cacheSummary.requests,
+    ),
+    [cacheSummary],
+  )
+  const cacheRateLabel = cacheMetrics.tooltipRateText
   const cacheTooltip = [
     t('agentUi.cacheRate', {
       rate: cacheRateLabel,
@@ -392,10 +402,14 @@ export function CollaborationChat({
             {isRunning && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />}
             {cacheSummary.measured && (
               <span
-                className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                className={cn(
+                  'flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums',
+                  SESSION_CACHE_TONE_CLASS[cacheMetrics.tone],
+                )}
                 title={cacheTooltip}
                 aria-label={cacheTooltip}
                 data-testid="collaboration-cache-rate"
+                data-cache-tone={cacheMetrics.tone}
               >
                 <Database className="h-2.5 w-2.5" />
                 {cacheRateLabel}

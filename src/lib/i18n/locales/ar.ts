@@ -479,6 +479,8 @@ export const ar = {
     cacheWarmedBadge: 'تم تجهيز التخزين المؤقت',
     cacheDetails: 'ذاكرة المطالبة {rate} · قراءة {read} · كتابة {write} · إخفاق {miss} رمزًا',
     sessionCacheTooltip: 'ذاكرة التخزين المؤقت للمحادثة: {rate} ({read}/{total} رمزًا، {requests} طلبات)',
+    cacheUnsupportedBadge: 'الذاكرة غير متاحة',
+    sessionCacheUnsupportedTooltip: 'لا يُبلّغ هذا المزوّد عن إحصاءات ذاكرة التخزين المؤقت للمطالبة',
     copyCode: 'نسخ التعليمات البرمجية',
     copiedCode: 'تم النسخ',
   },

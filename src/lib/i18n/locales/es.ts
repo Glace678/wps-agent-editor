@@ -479,6 +479,8 @@ export const es = {
     cacheWarmedBadge: 'Caché preparada',
     cacheDetails: 'Caché de indicaciones {rate} · Lectura {read} · Escritura {write} · Fallo {miss} tokens',
     sessionCacheTooltip: 'Caché de la conversación: {rate} ({read}/{total} tokens, {requests} solicitudes)',
+    cacheUnsupportedBadge: 'Caché N/D',
+    sessionCacheUnsupportedTooltip: 'Este proveedor no informa métricas de caché de indicaciones',
     copyCode: 'Copiar código',
     copiedCode: 'Copiado',
   },

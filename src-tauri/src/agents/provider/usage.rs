@@ -132,7 +132,7 @@ pub(super) fn google_usage(value: Option<&Value>) -> AgentCacheUsage {
     // wps_06 F2: thinking tokens are billed but NOT included in
     // candidatesTokenCount; surface them as the reasoning sub-count.
     let reasoning = uint(value.get("thoughtsTokenCount")).unwrap_or(0);
-    let measured = cached.is_some();
+    let measured = prompt > 0;
     let cached_tokens = cached.unwrap_or(0);
     let mut usage = AgentCacheUsage {
         measured,

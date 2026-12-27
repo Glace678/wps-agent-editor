@@ -68,6 +68,7 @@ class MockResizeObserver {
 }
 Object.defineProperty(globalThis, 'ResizeObserver', { value: MockResizeObserver, configurable: true, writable: true })
 Object.defineProperty(jsdomWindow, 'ResizeObserver', { value: MockResizeObserver, configurable: true, writable: true })
+jsdomWindow.Element.prototype.scrollIntoView = () => {}
 Object.defineProperty(jsdomWindow, 'matchMedia', {
   value: () => ({
     matches: false,
@@ -524,6 +525,172 @@ async function runTests() {
         root.unmount()
       })
       console.log('PASS  SessionCachePill scopes by provider/model and avoids streaming re-renders')
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 4: SessionCachePill distinguishes empty vs unmeasured assistant turns
+    // -------------------------------------------------------------------------
+    {
+      const agentId = 'agent-unmeasured'
+      const ollamaAgent: AgentConfig = {
+        id: agentId,
+        name: 'Local',
+        role: 'Assistant',
+        systemPrompt: 'Help',
+        providerId: 'ollama',
+        model: 'llama3.2',
+        reasoning: { kind: 'auto' },
+        color: '#6366f1',
+        enabled: true,
+      }
+
+      useAgentStore.setState({
+        agents: [ollamaAgent],
+        activeAgentId: agentId,
+        messages: { [agentId]: [] },
+        drafts: {},
+        attachmentDrafts: {},
+        isRunning: false,
+      })
+
+      const root = createRoot(container)
+      const renderChat = () =>
+        React.createElement(
+          TooltipProvider,
+          null,
+          React.createElement(AgentChat, {
+            agentId: ollamaAgent.id,
+            agentName: ollamaAgent.name,
+            providerId: ollamaAgent.providerId,
+            model: ollamaAgent.model,
+            reasoning: ollamaAgent.reasoning,
+            conversations: [],
+            isImportingCodex: false,
+            codexImportResult: null,
+            isRunning: false,
+            onStop: () => {},
+            onSend: () => {},
+            onSelectModel: async () => {},
+            onSelectReasoning: async () => {},
+            onConfigureProviders: () => {},
+            onEditAgent: () => {},
+            onClearHistory: () => {},
+            onNewConversation: () => {},
+            onImportCodex: () => {},
+            onLoadConversation: () => {},
+          }),
+        )
+
+      await act(async () => {
+        root.render(renderChat())
+      })
+      assert.equal(
+        container.querySelector('[data-testid="agent-session-cache-rate"]'),
+        null,
+        'Empty conversation must render no SessionCachePill',
+      )
+
+      await act(async () => {
+        useAgentStore.setState({
+          messages: {
+            [agentId]: [
+              { role: 'user', content: 'hello' },
+              {
+                role: 'assistant',
+                content: 'local reply',
+                providerId: 'ollama',
+                model: 'llama3.2',
+                cacheUsage: makeUsage({ measured: false, promptTokens: 500, requests: 1 }),
+              },
+            ],
+          },
+        })
+      })
+      const pill = container.querySelector('[data-testid="agent-session-cache-rate"]')
+      assert.ok(pill, 'Unmeasured assistant turn must render unsupported SessionCachePill')
+      assert.equal(pill.getAttribute('data-cache-state'), 'unmeasured')
+      assert.ok(
+        pill.className.includes('bg-muted/50') && pill.className.includes('text-muted-foreground'),
+        'Unsupported pill must use neutral tone classes',
+      )
+      assert.ok((pill.getAttribute('title') ?? '').length > 0, 'Unsupported pill must include a tooltip')
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  SessionCachePill distinguishes empty sessions from unmeasured providers')
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 5: CollaborationChat derives cache badge tone from computeSessionCacheMetrics
+    // -------------------------------------------------------------------------
+    {
+      const collaborationChatPath = '../src/components/agent/CollaborationChat'
+      const { CollaborationChat } = await import(collaborationChatPath)
+      const { SESSION_CACHE_TONE_CLASS } = await import('../src/lib/agent-session-cache')
+      const root = createRoot(container)
+      const cases = [
+        {
+          name: 'neutral (0% hit, 0 writes)',
+          usage: makeUsage({ measured: true, cacheReadTokens: 0, cacheWriteTokens: 0, cacheMissTokens: 10_000, requests: 1 }),
+          expectedTone: 'neutral' as const,
+        },
+        {
+          name: 'warmed (0% hit, writes > 0)',
+          usage: makeUsage({ measured: true, cacheReadTokens: 0, cacheWriteTokens: 4_000, cacheMissTokens: 1_000, requests: 1 }),
+          expectedTone: 'warmed' as const,
+        },
+        {
+          name: 'partial (< 50% hit)',
+          usage: makeUsage({ measured: true, cacheReadTokens: 9_500, cacheWriteTokens: 0, cacheMissTokens: 12_500, requests: 2 }),
+          expectedTone: 'partial' as const,
+        },
+        {
+          name: 'high (>= 50% hit)',
+          usage: makeUsage({ measured: true, cacheReadTokens: 6_000, cacheWriteTokens: 0, cacheMissTokens: 4_000, requests: 2 }),
+          expectedTone: 'high' as const,
+        },
+      ]
+
+      for (const testCase of cases) {
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: [
+                {
+                  runId: 'run-tone',
+                  windowLabel: 'main',
+                  type: 'agent-complete',
+                  timestamp: 1,
+                  agentId: 'a1',
+                  cacheUsage: testCase.usage,
+                },
+              ],
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: false,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        const badge = container.querySelector('[data-testid="collaboration-cache-rate"]')
+        assert.ok(badge, `CollaborationChat badge must render for ${testCase.name}`)
+        assert.equal(badge.getAttribute('data-cache-tone'), testCase.expectedTone)
+        for (const cls of SESSION_CACHE_TONE_CLASS[testCase.expectedTone].split(' ')) {
+          assert.ok(
+            badge.className.includes(cls),
+            `CollaborationChat badge for ${testCase.name} must include tone class "${cls}", got "${badge.className}"`,
+          )
+        }
+      }
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  CollaborationChat derives neutral/warmed/partial/high cache badge tones')
     }
   } finally {
     providersApi.list = origProvidersList

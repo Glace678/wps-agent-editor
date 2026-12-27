@@ -4,7 +4,7 @@ mod index_scan;
 use index_scan::*;
 
 use crate::{
-    agents::models::ChatRole,
+    agents::models::{AgentCacheUsage, ChatRole},
     error::{AppError, AppResult},
     state::{
         atomic_write_json, decode_versioned_json, new_recovery_notices, push_recovery_notice,
@@ -68,6 +68,15 @@ pub struct ConversationMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub timestamp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub cache_usage: Option<AgentCacheUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1078,6 +1087,9 @@ mod concurrency_tests {
                         content: format!("hello {index}"),
                         attachments: None,
                         timestamp: Some(1_700_000_000_000 + index as u64),
+                        cache_usage: None,
+                        provider_id: None,
+                        model: None,
                     }],
                 })
                 .unwrap();
@@ -1137,6 +1149,9 @@ mod concurrency_tests {
                     content: "interleaved save".into(),
                     attachments: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -1188,6 +1203,9 @@ mod concurrency_tests {
             content: "Local continuation message".into(),
             attachments: None,
             timestamp: Some(1_700_000_000_999),
+            cache_usage: None,
+            provider_id: None,
+            model: None,
         });
 
         let import_store = store.clone();
@@ -1245,12 +1263,18 @@ mod concurrency_tests {
                         path: "doc.docx".into(),
                     }]),
                     timestamp: Some(1_700_000_000_100),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
                     content: "World".into(),
                     attachments: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 },
             ],
         };

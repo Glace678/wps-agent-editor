@@ -299,11 +299,12 @@ pub(super) fn parse_google_events(
 
 fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
     if let Some(prompt) = uint(value.get("promptTokenCount")) {
-        usage.prompt_tokens = prompt;
+        if prompt > 0 {
+            usage.prompt_tokens = prompt;
+        }
     }
     if let Some(cached) = uint(value.get("cachedContentTokenCount")) {
         usage.cache_read_tokens = cached;
-        usage.measured = true;
     }
     if let Some(completion) = uint(value.get("candidatesTokenCount")) {
         usage.completion_tokens = completion;
@@ -311,7 +312,8 @@ fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
     if let Some(reasoning) = uint(value.get("thoughtsTokenCount")) {
         usage.reasoning_tokens = reasoning;
     }
-    if usage.measured {
+    if usage.prompt_tokens > 0 {
+        usage.measured = true;
         usage.cache_miss_tokens = usage.prompt_tokens.saturating_sub(usage.cache_read_tokens);
     }
     let computed_total = usage

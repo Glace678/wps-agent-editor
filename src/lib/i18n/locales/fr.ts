@@ -479,6 +479,8 @@ export const fr = {
     cacheWarmedBadge: 'Cache amorcé',
     cacheDetails: 'Cache des invites {rate} · Lecture {read} · Écriture {write} · Manqué {miss} jetons',
     sessionCacheTooltip: 'Cache de la conversation : {rate} ({read}/{total} jetons, {requests} requêtes)',
+    cacheUnsupportedBadge: 'Cache N/D',
+    sessionCacheUnsupportedTooltip: 'Ce fournisseur ne rapporte pas les métriques de cache des invites',
     copyCode: 'Copier le code',
     copiedCode: 'Copié',
   },

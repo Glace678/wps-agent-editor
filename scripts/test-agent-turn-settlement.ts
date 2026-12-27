@@ -12,6 +12,7 @@ import {
   type TaskStatusTone,
 } from '../src/lib/agent-turn-settlement'
 import { t } from '../src/lib/i18n/translate'
+import { summarizeSessionCacheKey } from '../src/lib/agent-session-cache'
 import { useAgentStore } from '../src/stores/agent.store'
 import type { ChatMessage } from '../src/types/agent'
 import type { ConversationMessage } from '../src/types/generated'
@@ -502,6 +503,125 @@ function testColonAgentIdStreamKeyParsingAndConcurrentBubbles(): void {
   )
 }
 
+function testPersistedMessagesAndLoadConversationPreserveCacheMetadata(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'gemini-agent'
+  const originalMessages: ChatMessage[] = [
+    {
+      id: 'u1',
+      role: 'user',
+      content: 'First prompt',
+      timestamp: 1_700_000_000_001,
+    },
+    {
+      id: 'a1',
+      role: 'assistant',
+      content: 'First reply (zero-hit miss)',
+      timestamp: 1_700_000_000_002,
+      providerId: 'google',
+      model: 'gemini-2.5-pro',
+      cacheUsage: {
+        measured: true,
+        requests: 1,
+        promptTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheMissTokens: 10_000,
+        cacheWriteTokens: 0,
+        completionTokens: 200,
+        reasoningTokens: 0,
+        totalTokens: 10_200,
+        hitRate: 0,
+      },
+    },
+    {
+      id: 'u2',
+      role: 'user',
+      content: 'Second prompt',
+      timestamp: 1_700_000_000_003,
+    },
+    {
+      id: 'a2',
+      role: 'assistant',
+      content: 'Second reply (cached)',
+      timestamp: 1_700_000_000_004,
+      providerId: 'google',
+      model: 'gemini-2.5-pro',
+      cacheUsage: {
+        measured: true,
+        requests: 1,
+        promptTokens: 12_000,
+        cacheReadTokens: 9_500,
+        cacheMissTokens: 2_500,
+        cacheWriteTokens: 0,
+        completionTokens: 250,
+        reasoningTokens: 0,
+        totalTokens: 12_250,
+        hitRate: 9_500 / 12_000,
+      },
+    },
+  ]
+
+  const scope = { providerId: 'google', model: 'gemini-2.5-pro' }
+  const keyBefore = summarizeSessionCacheKey(originalMessages, scope)
+  assert.equal(keyBefore, '9500|0|12500|2')
+
+  const saved = persistedMessages(originalMessages)
+  assert.equal(saved.length, 4)
+  assert.equal(saved[1].providerId, 'google')
+  assert.equal(saved[1].model, 'gemini-2.5-pro')
+  assert.deepEqual(saved[1].cacheUsage, originalMessages[1].cacheUsage)
+  assert.equal(saved[3].providerId, 'google')
+  assert.equal(saved[3].model, 'gemini-2.5-pro')
+  assert.deepEqual(saved[3].cacheUsage, originalMessages[3].cacheUsage)
+
+  store.loadConversation(agentId, {
+    summary: {
+      id: 'conv-gemini-roundtrip',
+      title: 'Gemini cache roundtrip',
+      source: 'native',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_004,
+      messageCount: saved.length,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+    },
+    messages: saved,
+  })
+
+  const reloaded = useAgentStore.getState().messages[agentId] || []
+  assert.equal(reloaded.length, 4)
+  assert.equal(reloaded[1].providerId, 'google')
+  assert.equal(reloaded[1].model, 'gemini-2.5-pro')
+  assert.deepEqual(reloaded[1].cacheUsage, originalMessages[1].cacheUsage)
+  assert.equal(summarizeSessionCacheKey(reloaded, scope), keyBefore)
+
+  // Legacy conversation without cacheUsage, providerId, model loads cleanly
+  store.loadConversation(agentId, {
+    summary: {
+      id: 'conv-legacy',
+      title: 'Legacy',
+      source: 'native',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_001,
+      messageCount: 1,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+    },
+    messages: [{ role: 'assistant', content: 'Old message', timestamp: 1_700_000_000_001 }],
+  })
+  const legacyLoaded = useAgentStore.getState().messages[agentId] || []
+  assert.equal(legacyLoaded.length, 1)
+  assert.equal(legacyLoaded[0].cacheUsage, undefined)
+  assert.equal(legacyLoaded[0].providerId, undefined)
+  assert.equal(legacyLoaded[0].model, undefined)
+  assert.equal(summarizeSessionCacheKey(legacyLoaded, scope), '')
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
@@ -509,6 +629,7 @@ async function main(): Promise<void> {
   await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
   await testTaskStatusToneRendering()
   testColonAgentIdStreamKeyParsingAndConcurrentBubbles()
+  testPersistedMessagesAndLoadConversationPreserveCacheMetadata()
   console.log('PASS agent turn settlement & stream key parsing tests')
 }
 

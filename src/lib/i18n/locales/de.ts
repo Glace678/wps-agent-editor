@@ -479,6 +479,8 @@ export const de = {
     cacheWarmedBadge: 'Cache gefüllt',
     cacheDetails: 'Prompt-Cache {rate} · Gelesen {read} · Geschrieben {write} · Verfehlt {miss} Token',
     sessionCacheTooltip: 'Prompt-Cache dieser Unterhaltung: {rate} ({read}/{total} Token, {requests} Anfragen)',
+    cacheUnsupportedBadge: 'Cache k. A.',
+    sessionCacheUnsupportedTooltip: 'Dieser Anbieter meldet keine Prompt-Cache-Telemetrie',
     copyCode: 'Code kopieren',
     copiedCode: 'Kopiert',
   },

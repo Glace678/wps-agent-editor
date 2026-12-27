@@ -479,6 +479,8 @@ export const ru = {
     cacheWarmedBadge: 'Кэш прогрет',
     cacheDetails: 'Кэш промпта {rate} · Чтение {read} · Запись {write} · Промах {miss} токенов',
     sessionCacheTooltip: 'Кэш диалога: {rate} ({read}/{total} токенов, {requests} запросов)',
+    cacheUnsupportedBadge: 'Кэш н/д',
+    sessionCacheUnsupportedTooltip: 'Этот поставщик не передаёт статистику кэша промпта',
     copyCode: 'Копировать код',
     copiedCode: 'Скопировано',
   },

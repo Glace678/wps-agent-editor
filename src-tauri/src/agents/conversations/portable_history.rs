@@ -342,6 +342,9 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
                 role,
                 content,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             })
         }
         "agent_message" => {
@@ -351,6 +354,9 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
                 role: ChatRole::Assistant,
                 content,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             })
         }
         _ => None,
@@ -369,6 +375,9 @@ fn event_message(payload: &Value) -> Option<ConversationMessage> {
         role,
         content,
         timestamp: None,
+        cache_usage: None,
+        provider_id: None,
+        model: None,
     })
 }
 
