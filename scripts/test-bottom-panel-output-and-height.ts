@@ -347,7 +347,7 @@ async function main() {
   assert.equal(usePanelStore.getState().height, 350, 'Expected primary click (button=0) to resize panel to 350')
 
   // =========================================================================
-  // (5) Separator ARIA attributes and keyboard resizing (ArrowUp/Down/Home/End)
+  // (5) Separator ARIA attributes and keyboard resizing (ArrowUp, ArrowDown, Home, End)
   // =========================================================================
   assert.equal(handleEl.getAttribute('role'), 'separator', 'Expected role="separator" on resize handle')
   assert.equal(handleEl.getAttribute('aria-orientation'), 'horizontal', 'Expected aria-orientation="horizontal"')
