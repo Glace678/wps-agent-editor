@@ -12,6 +12,8 @@ import {
   invalidateProviderCatalog,
   loadProviderById,
   loadProviderCatalog,
+  subscribeProviderCatalogCleared,
+  type ProviderCatalogClearedReason,
 } from '../src/lib/provider-catalog-cache'
 import type { CustomProviderConfig, ProviderDefinition } from '../src/types/provider'
 
@@ -478,6 +480,73 @@ async function testCacheLifecycleRegistrationAndEviction() {
   assert.equal(getCachedProvider('anthropic'), null)
 }
 
+async function testProviderCatalogClearedSubscription() {
+  invalidateProviderCatalog()
+
+  desktopApi.providers.list = async () => [
+    makeProvider('openai', 'OpenAI'),
+    makeProvider('anthropic', 'Anthropic'),
+  ]
+  desktopApi.providers.get = async (id) => makeProvider(id, `Provider ${id}`)
+
+  const events: ProviderCatalogClearedReason[] = []
+  const secondEvents: ProviderCatalogClearedReason[] = []
+  const unsubscribe = subscribeProviderCatalogCleared((reason) => {
+    events.push(reason)
+  })
+
+  try {
+    // No notification when cachedCatalog is empty and idle sweep evicts nothing.
+    assert.equal(evictIdleProviderCatalogCache(60_000, Date.now() + 120_000), 0)
+    assert.deepEqual(events, [], 'idle sweep without cachedCatalog must not notify listeners')
+
+    // Load catalog and verify non-expired idle sweep does not notify.
+    await loadProviderCatalog()
+    const loadedAt = Date.now()
+    assert.equal(evictIdleProviderCatalogCache(60_000, loadedAt + 10_000), 0)
+    assert.deepEqual(events, [], 'idle sweep before maxAgeMs must not notify listeners')
+
+    // Expired idle sweep evicts cachedCatalog and notifies with 'evict'.
+    const evictedCount = evictIdleProviderCatalogCache(60_000, loadedAt + 120_000)
+    assert.ok(evictedCount >= 1)
+    assert.deepEqual(events, ['evict'], 'evictIdleProviderCatalogCache must notify when cachedCatalog is evicted')
+
+    // Evicting only providerByIdCache when cachedCatalog is already null must not spuriously notify.
+    await loadProviderById('solo-provider')
+    const byIdLoadedAt = Date.now()
+    assert.equal(evictIdleProviderCatalogCache(60_000, byIdLoadedAt + 120_000), 1)
+    assert.deepEqual(events, ['evict'], 'evicting only providerByIdCache must not fire catalog cleared listener')
+
+    // invalidateProviderCatalog notifies with 'invalidate' and isolates listener errors.
+    const originalConsoleError = console.error
+    console.error = () => {}
+    const unsubscribeThrowing = subscribeProviderCatalogCleared(() => {
+      throw new Error('synthetic listener failure')
+    })
+    const unsubscribeSecond = subscribeProviderCatalogCleared((reason) => {
+      secondEvents.push(reason)
+    })
+    try {
+      invalidateProviderCatalog()
+      assert.deepEqual(events, ['evict', 'invalidate'])
+      assert.deepEqual(secondEvents, ['invalidate'], 'subsequent listeners must still run if an earlier listener throws')
+    } finally {
+      unsubscribeThrowing()
+      unsubscribeSecond()
+      console.error = originalConsoleError
+    }
+
+    // Unsubscribed listener receives no further events.
+    unsubscribe()
+    await loadProviderCatalog()
+    evictIdleProviderCatalogCache(0, Date.now() + 1_000)
+    invalidateProviderCatalog()
+    assert.deepEqual(events, ['evict', 'invalidate'], 'unsubscribed listener must not be notified')
+  } finally {
+    unsubscribe()
+  }
+}
+
 async function main() {
   const originalList = desktopApi.providers.list
   const originalGet = desktopApi.providers.get
@@ -494,6 +563,7 @@ async function main() {
     await testSlowListDoesNotOverwriteNewerProviderById()
     await testDesktopProviderMutationsInvalidateCache()
     await testCacheLifecycleRegistrationAndEviction()
+    await testProviderCatalogClearedSubscription()
     console.log('Provider catalog cache regression checks passed')
   } finally {
     desktopApi.providers.list = originalList

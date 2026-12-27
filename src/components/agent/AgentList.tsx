@@ -15,6 +15,7 @@ interface AgentListProps {
   onSelect: (id: string) => void
   onNew: () => void
   onEdit: (agent: AgentConfig) => void
+  onOpenChange?: (open: boolean) => void
   providers?: ProviderDefinition[]
 }
 
@@ -25,15 +26,33 @@ export function AgentList({
   onSelect,
   onNew,
   onEdit,
+  onOpenChange,
   providers = [],
 }: AgentListProps) {
   const { t } = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
+  const onOpenChangeRef = useRef(onOpenChange)
+  onOpenChangeRef.current = onOpenChange
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
     if (disabled) setIsOpen(false)
   }, [disabled])
+
+  useEffect(() => {
+    const effectiveOpen = isOpen && !disabled
+    if (effectiveOpen === wasOpenRef.current) return
+    wasOpenRef.current = effectiveOpen
+    onOpenChangeRef.current?.(effectiveOpen)
+  }, [isOpen, disabled])
+
+  useEffect(() => () => {
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false
+      onOpenChangeRef.current?.(false)
+    }
+  }, [])
 
   const modelLabel = (agent: AgentConfig) =>
     modelDisplayName(agent.providerId, agent.model, providers) || 'Default'

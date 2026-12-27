@@ -16,6 +16,7 @@ import {
   invalidateProviderCatalog,
   loadProviderById,
   loadProviderCatalog,
+  subscribeProviderCatalogCleared,
 } from '@/lib/provider-catalog-cache'
 import {
   DEFAULT_AGENT_REASONING,
@@ -86,6 +87,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const [showProviderSettings, setShowProviderSettings] = useState(false)
   const [resumeAgentConfig, setResumeAgentConfig] = useState(false)
   const [showCollaborationConfig, setShowCollaborationConfig] = useState(false)
+  const showCollaborationConfigRef = useRef(false)
+  showCollaborationConfigRef.current = showCollaborationConfig
+  const agentListOpenRef = useRef(false)
+  const isMountedRef = useRef(true)
+  const catalogSyncSeqRef = useRef(0)
   const [providers, setProviders] = useState<ProviderDefinition[]>(() => getCachedProviderCatalog() ?? [])
   const pendingStreamDeltasRef = useRef<Map<string, {
     agentId: string
@@ -144,12 +150,35 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const ensureProvidersLoaded = useCallback((force = false) => {
     if (!isTauriAvailable()) return
+    const reqSeq = ++catalogSyncSeqRef.current
     void loadProviderCatalog({ force }).then((list) => {
+      if (!isMountedRef.current || catalogSyncSeqRef.current !== reqSeq) return
       setProviders(list)
     }).catch(() => {
       // Keep previously loaded providers on transient IPC failures.
     })
   }, [])
+
+  const hasActiveCatalogConsumer = useCallback(
+    () => Boolean(collaborationModeRef.current || showCollaborationConfigRef.current || agentListOpenRef.current),
+    [],
+  )
+
+  const releaseProvidersIfCacheEmpty = useCallback(() => {
+    if (!hasActiveCatalogConsumer() && !getCachedProviderCatalog()) {
+      catalogSyncSeqRef.current += 1
+      setProviders((prev) => (prev.length === 0 ? prev : []))
+    }
+  }, [hasActiveCatalogConsumer])
+
+  const handleAgentListOpenChange = useCallback((open: boolean) => {
+    agentListOpenRef.current = open
+    if (open) {
+      ensureProvidersLoaded()
+    } else {
+      releaseProvidersIfCacheEmpty()
+    }
+  }, [ensureProvidersLoaded, releaseProvidersIfCacheEmpty])
 
   const refreshConversations = useCallback(async () => {
     conversationsLoadedRef.current = true
@@ -251,42 +280,33 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
   }, [refreshConversations])
 
-  // Defer the full 5,485-model provider catalog IPC off the cold-start critical
-  // path; load lazily on idle or immediately when collaboration/dialogs need it.
+  // Release React's strong reference to the 5,485-model catalog when the global
+  // cache is idle-evicted or invalidated, while keeping/refreshing active views.
   useEffect(() => {
-    if (!isTauriAvailable()) return
-    let cancelled = false
-    const idleWindow = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }
-    const load = () => {
-      if (cancelled) return
-      void loadProviderCatalog().then((list) => {
-        if (!cancelled) setProviders(list)
-      }).catch(() => {
-        if (!cancelled) setProviders([])
-      })
-    }
-    if (typeof idleWindow.requestIdleCallback === 'function') {
-      const id = idleWindow.requestIdleCallback(load, { timeout: 3500 })
-      return () => {
-        cancelled = true
-        idleWindow.cancelIdleCallback?.(id)
+    isMountedRef.current = true
+    const unsubscribe = subscribeProviderCatalogCleared((reason) => {
+      if (!hasActiveCatalogConsumer()) {
+        catalogSyncSeqRef.current += 1
+        setProviders((prev) => (prev.length === 0 ? prev : []))
+        return
       }
-    }
-    const timer = window.setTimeout(load, 2500)
+      if (reason === 'invalidate') {
+        ensureProvidersLoaded()
+      }
+    })
     return () => {
-      cancelled = true
-      window.clearTimeout(timer)
+      isMountedRef.current = false
+      unsubscribe()
     }
-  }, [])
+  }, [ensureProvidersLoaded, hasActiveCatalogConsumer])
 
   useEffect(() => {
     if (showCollaborationConfig || collaborationMode) {
       ensureProvidersLoaded()
+    } else {
+      releaseProvidersIfCacheEmpty()
     }
-  }, [collaborationMode, ensureProvidersLoaded, showCollaborationConfig])
+  }, [collaborationMode, ensureProvidersLoaded, releaseProvidersIfCacheEmpty, showCollaborationConfig])
 
   const handleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
     // Skip storing collaboration timeline frames during single-agent chats.
@@ -777,6 +797,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           onSelect={handleSelectAgent}
           onNew={handleNewAgent}
           onEdit={(agent) => { setEditingAgent(agent); setShowConfig(true) }}
+          onOpenChange={handleAgentListOpenChange}
           providers={providers}
         />
 
@@ -841,7 +862,6 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           <ProviderSettings onClose={() => {
             setShowProviderSettings(false)
             invalidateProviderCatalog()
-            ensureProvidersLoaded(true)
             if (resumeAgentConfig) {
               setResumeAgentConfig(false)
               setShowConfig(true)
