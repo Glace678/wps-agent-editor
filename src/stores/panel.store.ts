@@ -1,5 +1,4 @@
 import { create } from 'zustand'
-import { safeStorage } from '@/lib/safe-storage'
 
 export type BottomPanelTab = 'problems' | 'output' | 'debug-console' | 'terminal' | 'references'
 
@@ -28,14 +27,31 @@ function clampHeight(height: number): number {
 }
 
 function loadHeight(): number {
-  const raw = safeStorage.get(BOTTOM_PANEL_HEIGHT_KEY)
-  return clampHeight(raw ? Number(raw) : 200)
+  try {
+    const raw = localStorage.getItem(BOTTOM_PANEL_HEIGHT_KEY)
+    return clampHeight(raw ? Number(raw) : 200)
+  } catch {
+    return 200
+  }
+}
+
+/** Fault-tolerant write: in-memory state must never depend on storage success. */
+function persist(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    // Storage unavailable (private mode / quota / security policy).
+  }
 }
 
 function loadTab(): BottomPanelTab {
-  const raw = safeStorage.get(BOTTOM_PANEL_TAB_KEY)
-  if (raw === 'problems' || raw === 'output' || raw === 'debug-console' || raw === 'terminal' || raw === 'references') {
-    return raw
+  try {
+    const raw = localStorage.getItem(BOTTOM_PANEL_TAB_KEY)
+    if (raw === 'problems' || raw === 'output' || raw === 'debug-console' || raw === 'terminal' || raw === 'references') {
+      return raw
+    }
+  } catch {
+    // ignore
   }
   return 'output'
 }
@@ -75,11 +91,11 @@ export const usePanelStore = create<PanelState>((set, get) => ({
   toggleOpen: () => set((state) => ({ open: !state.open })),
   setTab: (tab) => {
     set({ tab })
-    safeStorage.set(BOTTOM_PANEL_TAB_KEY, tab)
+    persist(BOTTOM_PANEL_TAB_KEY, tab)
   },
   openTab: (tab) => {
     set({ open: true, tab })
-    safeStorage.set(BOTTOM_PANEL_TAB_KEY, tab)
+    persist(BOTTOM_PANEL_TAB_KEY, tab)
   },
   setHeight: (height) => {
     // Reuse the same finite-check + clamp as the restore path so the current
@@ -87,7 +103,7 @@ export const usePanelStore = create<PanelState>((set, get) => ({
     const clamped = clampHeight(height)
     if (clamped === get().height) return
     set({ height: clamped })
-    safeStorage.set(BOTTOM_PANEL_HEIGHT_KEY, String(clamped))
+    persist(BOTTOM_PANEL_HEIGHT_KEY, String(clamped))
   },
   showRunResult: (output) => {
     set({

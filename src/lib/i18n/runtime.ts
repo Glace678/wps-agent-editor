@@ -2,7 +2,6 @@ import { useCallback, useSyncExternalStore } from 'react'
 import { ensureLocaleLoaded, isLocaleLoaded } from './locale-loader'
 import { t as translate } from './translate'
 import { desktopApi } from '@/platform'
-import { safeStorage } from '@/lib/safe-storage'
 import {
   getLanguage,
   languages,
@@ -31,8 +30,12 @@ function normalizeLanguage(value: string | null | undefined): LanguageCode | nul
 }
 
 function detectInitialLanguage(): LanguageCode {
-  const stored = normalizeLanguage(safeStorage.get(APP_LANGUAGE_STORAGE_KEY))
-  if (stored) return stored
+  try {
+    const stored = normalizeLanguage(localStorage.getItem(APP_LANGUAGE_STORAGE_KEY))
+    if (stored) return stored
+  } catch {
+    // localStorage can be unavailable in restricted renderer contexts.
+  }
 
   if (typeof navigator !== 'undefined') {
     for (const candidate of navigator.languages ?? [navigator.language]) {
@@ -68,7 +71,12 @@ function commitLanguageChange(language: LanguageCode): void {
   const changed = getLanguage() !== language
   setLanguage(language)
   applyDocumentLanguage(language)
-  safeStorage.set(APP_LANGUAGE_STORAGE_KEY, language)
+
+  try {
+    localStorage.setItem(APP_LANGUAGE_STORAGE_KEY, language)
+  } catch {
+    // Keep the in-memory preference even if persistence is unavailable.
+  }
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent<LanguageCode>(APP_LANGUAGE_EVENT, { detail: language }))
