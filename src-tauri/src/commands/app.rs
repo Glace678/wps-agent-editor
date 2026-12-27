@@ -380,6 +380,30 @@ fn derive_window_startup_grant(
     )
 }
 
+pub(crate) fn create_document_window_with_label(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    label: &str,
+) -> AppResult<WebviewWindow> {
+    ensure_new_window_allowed(&state.window_guard)?;
+    let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+    apply_window_defaults(
+        WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())),
+        &window_config,
+    )
+    .build()
+    .map_err(|error| AppError::internal(error.to_string()))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn create_document_window(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> AppResult<WebviewWindow> {
+    let label = format!("document-{}", Uuid::new_v4());
+    create_document_window_with_label(app, state, &label)
+}
+
 #[tauri::command]
 pub fn app_window_new(
     app: tauri::AppHandle,
@@ -399,20 +423,10 @@ pub fn app_window_new(
             grant_id.as_deref(),
         )?;
         state.enqueue_startup_file(&label, child_grant);
-        if let Err(error) = ensure_new_window_allowed(&state.window_guard) {
-            state.revoke_window(&label);
-            return Err(error);
-        }
     }
-    let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
-    let result = apply_window_defaults(
-        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into())),
-        &window_config,
-    )
-    .build();
-    if let Err(error) = result {
+    if let Err(error) = create_document_window_with_label(&app, &state, &label) {
         state.revoke_window(&label);
-        return Err(AppError::internal(error.to_string()));
+        return Err(error);
     }
     Ok(success())
 }
@@ -939,11 +953,15 @@ pub(crate) fn target_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     windows.get(chosen).cloned()
 }
 
+pub(crate) fn focus_window(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(window) = target_window(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        focus_window(&window);
     }
 }
 

@@ -289,8 +289,8 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Office Agentic")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 let Some(state) = app.try_state::<AppState>() else {
                     return;
                 };
@@ -304,6 +304,18 @@ pub fn run() {
                     commands::app::finalize_exit(app, &state, window_guard::ExitMode::Exit);
                 }
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                handle_macos_opened(app, &urls);
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                handle_macos_reopen(app, has_visible_windows);
+            }
+            _ => {}
         });
 }
 
@@ -403,6 +415,102 @@ fn find_second_instance_file_argument(
     find_file_argument(arguments.into_iter().skip(1), cwd)
 }
 
+fn is_openable_document_path(path: &Path) -> bool {
+    path.is_file() && !is_executable_file(path)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_openable_file_paths(urls: &[url::Url]) -> Vec<PathBuf> {
+    urls.iter()
+        .filter(|url| url.scheme() == "file")
+        .filter_map(|url| url.to_file_path().ok())
+        .filter(|path| is_openable_document_path(path))
+        .collect()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn enqueue_opened_files(state: &AppState, window_label: &str, paths: &[PathBuf]) -> usize {
+    let mut granted = 0;
+    for path in paths {
+        match state
+            .files
+            .access
+            .grant_existing(window_label, path, true, GrantSource::Startup)
+        {
+            Ok(grant) => {
+                state.enqueue_startup_file(window_label, grant);
+                granted += 1;
+            }
+            Err(error) => {
+                log::warn!("Cannot grant opened file {}: {error}", path.display());
+            }
+        }
+    }
+    granted
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReopenAction {
+    FocusExisting,
+    CreateWindow,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn decide_reopen_action(has_visible_windows: bool, has_any_window: bool) -> ReopenAction {
+    if has_visible_windows || has_any_window {
+        ReopenAction::FocusExisting
+    } else {
+        ReopenAction::CreateWindow
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_opened(app: &tauri::AppHandle, urls: &[url::Url]) {
+    let paths = extract_openable_file_paths(urls);
+    if paths.is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let window = match commands::app::target_window(app) {
+        Some(window) => window,
+        None => match commands::app::create_document_window(app, &state) {
+            Ok(window) => window,
+            Err(error) => {
+                log::warn!("Cannot create window for macOS opened files: {error}");
+                return;
+            }
+        },
+    };
+    if enqueue_opened_files(&state, window.label(), &paths) > 0 {
+        let _ = window.emit_to(window.label(), "app:open-file", ());
+    }
+    commands::app::focus_window(&window);
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_reopen(app: &tauri::AppHandle, has_visible_windows: bool) {
+    let has_any_window = !app.webview_windows().is_empty();
+    match decide_reopen_action(has_visible_windows, has_any_window) {
+        ReopenAction::FocusExisting => {
+            commands::app::focus_main_window(app);
+        }
+        ReopenAction::CreateWindow => {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            match commands::app::create_document_window(app, &state) {
+                Ok(window) => commands::app::focus_window(&window),
+                Err(error) => {
+                    log::warn!("Cannot create window on macOS reopen: {error}");
+                }
+            }
+        }
+    }
+}
+
 fn find_file_argument<I, S>(arguments: I, cwd: Option<&Path>) -> Option<PathBuf>
 where
     I: IntoIterator<Item = S>,
@@ -418,14 +526,19 @@ where
         } else {
             cwd?.join(argument)
         };
-        (candidate.is_file() && !is_executable_file(&candidate)).then_some(candidate)
+        is_openable_document_path(&candidate).then_some(candidate)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::find_second_instance_file_argument;
+    use super::{
+        decide_reopen_action, enqueue_opened_files, extract_openable_file_paths,
+        find_second_instance_file_argument, ReopenAction,
+    };
+    use crate::state::AppState;
     use std::fs;
+    use url::Url;
 
     #[test]
     fn second_instance_never_opens_argv_zero_as_a_document() {
@@ -483,6 +596,135 @@ mod tests {
         assert_eq!(
             find_second_instance_file_argument(arguments, Some(directory.path())),
             Some(document)
+        );
+    }
+
+    #[test]
+    fn opened_urls_extract_valid_local_documents_in_order_and_skip_non_file_schemes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let first = directory.path().join("first note.md");
+        let second = directory.path().join("report.docx");
+        let subdir = directory.path().join("folder");
+        fs::write(&first, b"# First").expect("write first document");
+        fs::write(&second, b"docx").expect("write second document");
+        fs::create_dir(&subdir).expect("create directory fixture");
+
+        let urls = vec![
+            Url::parse("https://example.com/remote.docx").expect("https url"),
+            Url::parse("mailto:user@example.com").expect("mailto url"),
+            Url::parse("office-agentic://open?path=test").expect("custom scheme url"),
+            Url::from_file_path(&subdir).expect("dir file url"),
+            Url::from_file_path(&first).expect("first file url"),
+            Url::from_file_path(directory.path().join("missing.txt")).expect("missing file url"),
+            Url::from_file_path(&second).expect("second file url"),
+        ];
+
+        assert_eq!(extract_openable_file_paths(&urls), vec![first, second]);
+    }
+
+    #[test]
+    fn opened_urls_filter_executables_and_broken_symlinks_while_allowing_runner_scripts() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let executable = directory.path().join("tool.exe");
+        let script = directory.path().join("run.py");
+        let document = directory.path().join("notes.txt");
+        fs::write(&executable, b"binary").expect("write executable fixture");
+        fs::write(&script, b"print('hi')\n").expect("write script fixture");
+        fs::write(&document, b"notes").expect("write document fixture");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+                .expect("mark binary executable");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+                .expect("mark runner script executable");
+        }
+
+        let mut urls = vec![
+            Url::from_file_path(&executable).expect("executable url"),
+            Url::from_file_path(&script).expect("script url"),
+            Url::from_file_path(&document).expect("document url"),
+        ];
+
+        #[cfg(unix)]
+        {
+            let broken_link = directory.path().join("broken.md");
+            std::os::unix::fs::symlink(directory.path().join("does-not-exist.md"), &broken_link)
+                .expect("create broken symlink");
+            urls.push(Url::from_file_path(&broken_link).expect("broken symlink url"));
+        }
+
+        assert_eq!(extract_openable_file_paths(&urls), vec![script, document]);
+    }
+
+    #[test]
+    fn enqueue_opened_files_preserves_batch_order_and_respects_startup_quota() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        let mut paths = Vec::new();
+        for index in 0..66 {
+            let path = directory.path().join(format!("doc-{index:02}.md"));
+            fs::write(&path, format!("doc {index}")).expect("write batch file");
+            paths.push(path);
+        }
+
+        let granted_count = enqueue_opened_files(&state, "main", &paths);
+        assert_eq!(granted_count, 66);
+
+        let queued = state.take_startup_files("main");
+        assert_eq!(queued.len(), 66);
+        for (index, grant) in queued.iter().enumerate() {
+            assert!(
+                grant.path.ends_with(&format!("doc-{index:02}.md")),
+                "expected doc-{index:02}.md at position {index}, got {}",
+                grant.path
+            );
+            let resolved = state.files.access.resolve_with_source(
+                "main",
+                &grant.path,
+                &grant.grant_id,
+                true,
+                Some(false),
+            );
+            if index < 2 {
+                assert!(
+                    resolved.is_err(),
+                    "oldest startup grant {index} should be evicted once MAX_STARTUP_GRANTS_PER_OWNER (64) is exceeded"
+                );
+            } else {
+                let (_, _, source) =
+                    resolved.expect("latest 64 startup grants must resolve as writable files");
+                assert_eq!(source, super::GrantSource::Startup);
+            }
+        }
+        assert!(
+            state.take_startup_files("main").is_empty(),
+            "startup queue must drain in one shot"
+        );
+    }
+
+    #[test]
+    fn reopen_routing_focuses_existing_or_creates_window_when_none_open() {
+        assert_eq!(
+            decide_reopen_action(true, true),
+            ReopenAction::FocusExisting
+        );
+        assert_eq!(
+            decide_reopen_action(false, true),
+            ReopenAction::FocusExisting
+        );
+        assert_eq!(
+            decide_reopen_action(true, false),
+            ReopenAction::FocusExisting
+        );
+        assert_eq!(
+            decide_reopen_action(false, false),
+            ReopenAction::CreateWindow
         );
     }
 }
