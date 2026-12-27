@@ -52,10 +52,11 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
   )
 }
 
-export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
+export function PdfPageImageLayer({ pageIndex, images, selectedIndex, imageLabel = 'Image', deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
   pageIndex: number
   images: PdfPageImage[]
   selectedIndex: number | null
+  imageLabel?: string
   deleteLabel: string
   replaceLabel?: string
   onSelect: (index: number, rect: PdfPageImage) => void
@@ -70,39 +71,60 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabe
     >
       {images.map((imgRect, imgIndex) => {
         const isSelectedImg = selectedIndex === imgIndex
+        const accessibleImageName = `${imageLabel} ${imgIndex + 1}`
         return (
           <div
             key={`img-${imgIndex}`}
-            data-pdf-page-image={`${pageIndex}-${imgIndex}`}
-            role="button"
-            tabIndex={0}
-            aria-label={deleteLabel}
-            className={cn(
-              'absolute rounded-[2px] border border-transparent transition-colors hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5',
-              isSelectedImg && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
-            )}
+            role="group"
+            aria-label={accessibleImageName}
+            className="absolute"
             style={{
               left: `${imgRect.x * 100}%`,
               top: `${imgRect.y * 100}%`,
               width: `${imgRect.width * 100}%`,
               height: `${imgRect.height * 100}%`,
-              pointerEvents: 'auto',
-              cursor: 'pointer',
-            }}
-            onPointerDown={(event) => {
-              event.preventDefault()
-              event.stopPropagation()
-              onSelect(imgIndex, imgRect)
+              pointerEvents: 'none',
             }}
           >
+            <div
+              data-pdf-page-image={`${pageIndex}-${imgIndex}`}
+              role="button"
+              tabIndex={0}
+              aria-label={accessibleImageName}
+              aria-pressed={isSelectedImg}
+              className={cn(
+                'absolute inset-0 rounded-[2px] border border-transparent transition-colors hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
+                isSelectedImg && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
+              )}
+              style={{
+                pointerEvents: 'auto',
+                cursor: 'pointer',
+              }}
+              onPointerDown={(event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                onSelect(imgIndex, imgRect)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  onSelect(imgIndex, imgRect)
+                }
+              }}
+            />
             {isSelectedImg && (
-              <div className="absolute -right-2 -top-2 z-20 flex items-center gap-1">
+              <div
+                data-pdf-page-image-actions={`${pageIndex}-${imgIndex}`}
+                className="pointer-events-auto absolute -right-2 -top-2 z-20 flex items-center gap-1"
+              >
                 {onReplace && (
                   <button
                     type="button"
                     data-testid="pdf-page-image-replace-btn"
                     title={replaceLabel}
-                    className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90"
+                    aria-label={replaceLabel}
+                    className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
                     onPointerDown={(event) => {
                       event.preventDefault()
                       event.stopPropagation()
@@ -120,7 +142,8 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabe
                   type="button"
                   data-testid="pdf-page-image-delete-btn"
                   title={deleteLabel}
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
+                  aria-label={deleteLabel}
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
                   onPointerDown={(event) => {
                     event.preventDefault()
                     event.stopPropagation()

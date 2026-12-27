@@ -1,10 +1,11 @@
 import { placeCaretAtPoint } from '../pdf/pdf-caret'
 import { usePdfViewport } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 import { cn } from '@/lib/utils'
 import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
@@ -1901,9 +1902,20 @@ export function PdfViewer({
     const pageImgTarget = selectedPageImageRef.current
     if (pageImgTarget) {
       const client = clientRef.current
+      const { pageIndex, index: deletedImgIndex, rect } = pageImgTarget
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+      const focusWasOnImage = activeEl instanceof HTMLElement && Boolean(
+        activeEl.closest(`[data-pdf-page-image="${pageIndex}-${deletedImgIndex}"], [data-pdf-page-image-actions="${pageIndex}-${deletedImgIndex}"]`),
+      )
       selectPageImage(null)
+      if (focusWasOnImage) {
+        const remainingImages = Array.from(
+          rootRef.current?.querySelectorAll<HTMLElement>(`[data-testid="pdf-page-images-layer-${pageIndex}"] [data-pdf-page-image]`) ?? [],
+        ).filter((el) => el.dataset.pdfPageImage !== `${pageIndex}-${deletedImgIndex}`)
+        const nextFocusTarget = remainingImages[Math.min(deletedImgIndex, remainingImages.length - 1)] ?? rootRef.current
+        nextFocusTarget?.focus({ preventScroll: true })
+      }
       if (!client) return
-      const { pageIndex, rect } = pageImgTarget
       bodyEditedPagesRef.current.add(pageIndex)
       const refreshPage = () => {
         forcedRerenderRef.current.add(pageIndex)
@@ -2416,17 +2428,12 @@ export function PdfViewer({
     printControllerRef.current?.cancelPrint()
   }, [])
 
-  useEffect(() => {
-    if (!printProgress) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      cancelPrint()
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [cancelPrint, printProgress])
+  const printDialogTitleId = useId()
+  const printDialogRef = useModalDialog<HTMLDivElement>({
+    open: Boolean(printProgress),
+    onClose: cancelPrint,
+    initialFocus: 'first',
+  })
 
   usePdfBridgeAdapter({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
@@ -2487,7 +2494,7 @@ export function PdfViewer({
     : undefined
 
   return (
-    <div ref={rootRef} data-manages-document-zoom className="pdf-viewer-panel relative flex h-full min-h-0 flex-col">
+    <div ref={rootRef} tabIndex={-1} data-manages-document-zoom className="pdf-viewer-panel relative flex h-full min-h-0 flex-col focus:outline-none">
       <div data-pdf-print-hide className="shrink-0">
         <PdfToolbar
           currentPage={currentPage}
@@ -2766,7 +2773,7 @@ export function PdfViewer({
                           pointerEvents: editMode ? 'auto' : 'none',
                         }}
                         onPointerDown={(event) => {
-                          if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image]')) return
+                          if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image], [data-pdf-page-image-actions]')) return
                           if (currentTool !== 'text') {
                             // 切回选择态：丢弃暂存的空文本框，并将已修改的非聚焦正文草稿落盘
                             discardFreshAnnotations()
@@ -2802,6 +2809,7 @@ export function PdfViewer({
                           {editMode && textLayer && textLayer.images?.length > 0 && (
                             <PdfPageImageLayer pageIndex={pageIndex} images={textLayer.images}
                               selectedIndex={selectedPageImage?.pageIndex === pageIndex ? selectedPageImage.index : null}
+                              imageLabel={t('pdfViewer.toolbarImageTool')}
                               deleteLabel={t('notepad.delete')} replaceLabel={t('pdfViewer.toolbarReplaceImage')}
                               onDelete={removeSelectedAnnotation} onReplace={handleTriggerReplaceImage}
                               onSelect={(index, rect) => {
@@ -2898,45 +2906,58 @@ export function PdfViewer({
         </div>
       </div>
 
-      {printProgress && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-live="polite"
-          data-testid="pdf-print-progress"
-          data-pdf-print-hide
-          className="absolute inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
-        >
-          <div className="flex w-full max-w-xs flex-col gap-3 rounded-xl border border-border bg-background p-4 text-sm shadow-lg">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-foreground">
-                {pdfMessage(language, 'preparingPrint')}
-              </span>
-              <span className="tabular-nums text-xs text-muted-foreground">
-                {printProgress.completed}/{printProgress.total}
-              </span>
-            </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+      {printProgress && (() => {
+        const printPercent = printProgress.total > 0
+          ? Math.min(100, Math.max(0, Math.round((printProgress.completed / printProgress.total) * 100)))
+          : 0
+        return (
+          <div
+            ref={printDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={printDialogTitleId}
+            tabIndex={-1}
+            data-testid="pdf-print-progress"
+            data-pdf-print-hide
+            className="absolute inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px] focus:outline-none"
+          >
+            <div className="flex w-full max-w-xs flex-col gap-3 rounded-xl border border-border bg-background p-4 text-sm shadow-lg">
+              <div className="flex items-center justify-between gap-2">
+                <span id={printDialogTitleId} className="font-medium text-foreground">
+                  {pdfMessage(language, 'preparingPrint')}
+                </span>
+                <span aria-live="polite" className="tabular-nums text-xs text-muted-foreground">
+                  {printProgress.completed}/{printProgress.total}
+                </span>
+              </div>
               <div
-                className="h-full bg-primary transition-[width] duration-150"
-                style={{
-                  width: `${printProgress.total > 0 ? Math.round((printProgress.completed / printProgress.total) * 100) : 0}%`,
-                }}
-              />
-            </div>
-            <div className="flex justify-end">
-              <button
-                type="button"
-                data-testid="pdf-print-cancel"
-                className="rounded-md border border-border bg-background px-3 py-1 text-xs font-medium text-foreground hover:bg-muted"
-                onClick={cancelPrint}
+                role="progressbar"
+                aria-labelledby={printDialogTitleId}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={printPercent}
+                aria-valuetext={`${printProgress.completed}/${printProgress.total}`}
+                className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
               >
-                {pdfMessage(language, 'cancelPrint')}
-              </button>
+                <div
+                  className="h-full bg-primary transition-[width] duration-150"
+                  style={{ width: `${printPercent}%` }}
+                />
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  data-testid="pdf-print-cancel"
+                  className="rounded-md border border-border bg-background px-3 py-1 text-xs font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
+                  onClick={cancelPrint}
+                >
+                  {pdfMessage(language, 'cancelPrint')}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )
+      })()}
     </div>
   )
 }

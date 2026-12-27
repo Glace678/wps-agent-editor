@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -65,6 +65,16 @@ export function PdfPageOrganizer({
   const [visibleIndices, setVisibleIndices] = useState<number[]>([])
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const [focusedIndex, setFocusedIndex] = useState<number>(() => {
+    if (selectedPages.length > 0) return Math.min(Math.max(selectedPages[0]!, 0), Math.max(pages.length - 1, 0))
+    return Math.min(Math.max(currentPage - 1, 0), Math.max(pages.length - 1, 0))
+  })
+  const selectionAnchorRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (pages.length === 0) return
+    setFocusedIndex((prev) => Math.min(Math.max(prev, 0), pages.length - 1))
+  }, [pages.length])
 
   const clearThumbnails = useCallback(() => {
     for (const url of thumbnailsRef.current.values()) {
@@ -199,26 +209,97 @@ export function PdfPageOrganizer({
     : pages.length
   const canDeleteActive = canEdit && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
 
-  const handleCardClick = (pageIndex: number, event: React.MouseEvent) => {
-    if (event.metaKey || event.ctrlKey) {
-      const next = new Set(selectedPages)
-      if (next.has(pageIndex)) {
-        next.delete(pageIndex)
-      } else {
-        next.add(pageIndex)
-      }
-      onSelectPages([...next].sort((a, b) => a - b))
-    } else if (event.shiftKey && selectedPages.length > 0) {
-      const anchor = selectedPages[selectedPages.length - 1]!
-      const start = Math.min(anchor, pageIndex)
-      const end = Math.max(anchor, pageIndex)
-      const range: number[] = []
-      for (let i = start; i <= end; i += 1) range.push(i)
-      onSelectPages(range)
+  const rovingIndex = pages.length > 0 ? Math.min(Math.max(focusedIndex, 0), pages.length - 1) : 0
+
+  const selectRange = (anchor: number, target: number) => {
+    const start = Math.min(anchor, target)
+    const end = Math.max(anchor, target)
+    const range: number[] = []
+    for (let i = start; i <= end; i += 1) range.push(i)
+    onSelectPages(range)
+  }
+
+  const toggleSelection = (pageIndex: number) => {
+    const next = new Set(selectedPages)
+    if (next.has(pageIndex)) {
+      next.delete(pageIndex)
     } else {
+      next.add(pageIndex)
+    }
+    onSelectPages([...next].sort((a, b) => a - b))
+  }
+
+  const focusCard = (targetIndex: number) => {
+    if (pages.length === 0) return
+    const clamped = Math.min(Math.max(targetIndex, 0), pages.length - 1)
+    setFocusedIndex(clamped)
+    const card = cardRefs.current.get(clamped)
+    card?.focus()
+    card?.scrollIntoView({ block: 'nearest' })
+  }
+
+  const handleCardClick = (pageIndex: number, event: React.MouseEvent) => {
+    setFocusedIndex(pageIndex)
+    if (event.metaKey || event.ctrlKey) {
+      toggleSelection(pageIndex)
+      selectionAnchorRef.current = pageIndex
+    } else if (event.shiftKey && (selectionAnchorRef.current !== null || selectedPages.length > 0)) {
+      const anchor = selectionAnchorRef.current ?? selectedPages[selectedPages.length - 1]!
+      selectionAnchorRef.current = anchor
+      selectRange(anchor, pageIndex)
+    } else {
+      selectionAnchorRef.current = pageIndex
       onSelectPages([pageIndex])
     }
     onGoToPage(pageIndex + 1)
+  }
+
+  const handleCardKeyDown = (pageIndex: number, event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || pages.length === 0) return
+    const key = event.key
+    let targetIndex: number | null = null
+    if (key === 'ArrowDown') {
+      targetIndex = Math.min(pageIndex + 1, pages.length - 1)
+    } else if (key === 'ArrowUp') {
+      targetIndex = Math.max(pageIndex - 1, 0)
+    } else if (key === 'Home') {
+      targetIndex = 0
+    } else if (key === 'End') {
+      targetIndex = pages.length - 1
+    }
+
+    if (targetIndex !== null) {
+      event.preventDefault()
+      event.stopPropagation()
+      focusCard(targetIndex)
+      if (event.shiftKey) {
+        const anchor = selectionAnchorRef.current ?? (selectedPages.length > 0 ? selectedPages[0]! : pageIndex)
+        selectionAnchorRef.current = anchor
+        selectRange(anchor, targetIndex)
+      } else if (!(event.ctrlKey || event.metaKey)) {
+        selectionAnchorRef.current = targetIndex
+        onSelectPages([targetIndex])
+        onGoToPage(targetIndex + 1)
+      }
+      return
+    }
+
+    if (key === 'Enter' || key === ' ') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.shiftKey) {
+        const anchor = selectionAnchorRef.current ?? (selectedPages.length > 0 ? selectedPages[selectedPages.length - 1]! : pageIndex)
+        selectionAnchorRef.current = anchor
+        selectRange(anchor, pageIndex)
+      } else if (event.ctrlKey || event.metaKey || key === ' ') {
+        toggleSelection(pageIndex)
+        selectionAnchorRef.current = pageIndex
+      } else {
+        selectionAnchorRef.current = pageIndex
+        onSelectPages([pageIndex])
+      }
+      onGoToPage(pageIndex + 1)
+    }
   }
 
   const movePage = (fromIndex: number, toIndex: number) => {
@@ -226,6 +307,8 @@ export function PdfPageOrganizer({
     const order = pages.map((_, idx) => idx)
     const [moved] = order.splice(fromIndex, 1)
     order.splice(toIndex, 0, moved!)
+    setFocusedIndex(toIndex)
+    selectionAnchorRef.current = toIndex
     onReorderPages(order)
     onSelectPages([toIndex])
   }
@@ -242,8 +325,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-insert-blank"
           title={t('pdfViewer.organizerInsertBlank')}
+          aria-label={t('pdfViewer.organizerInsertBlank')}
           disabled={!canEdit || busy}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onInsertBlankPage(insertAnchor)}
         >
           <FilePlus2 className="h-4 w-4" />
@@ -252,8 +336,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-merge-pdf"
           title={t('pdfViewer.organizerMergePdf')}
+          aria-label={t('pdfViewer.organizerMergePdf')}
           disabled={!canEdit || busy}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onMergePdf(insertAnchor)}
         >
           <FolderPlus className="h-4 w-4" />
@@ -262,8 +347,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-rotate"
           title={t('pdfViewer.organizerRotateSelected')}
+          aria-label={t('pdfViewer.organizerRotateSelected')}
           disabled={!canEdit || busy || activeTargets.length === 0}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onRotatePages(activeTargets, 90)}
         >
           <RotateCw className="h-4 w-4" />
@@ -272,8 +358,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-delete"
           title={t('pdfViewer.organizerDeletePages')}
+          aria-label={t('pdfViewer.organizerDeletePages')}
           disabled={!canDeleteActive}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onDeletePages(activeTargets)}
         >
           <Trash2 className="h-4 w-4" />
@@ -283,8 +370,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-export-pdf"
           title={t('pdfViewer.exportSelectedPdf')}
+          aria-label={t('pdfViewer.exportSelectedPdf')}
           disabled={busy || activeTargets.length === 0}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('pdf', activeTargets)}
         >
           <Download className="h-4 w-4" />
@@ -293,21 +381,29 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-export-png"
           title={t('pdfViewer.exportSelectedPng')}
+          aria-label={t('pdfViewer.exportSelectedPng')}
           disabled={busy || activeTargets.length === 0}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('png', activeTargets)}
         >
           <ImageIcon className="h-4 w-4" />
         </button>
       </div>
 
-      <div ref={listRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
+      <div
+        ref={listRef}
+        role="listbox"
+        aria-label={t('pdfViewer.toolbarOrganizer')}
+        aria-multiselectable="true"
+        className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2"
+      >
         {pages.map((page, index) => {
           const isCurrent = currentPage === index + 1
           const isSelected = selectedSet.has(index)
           const thumbUrl = thumbnails.get(index)
           const view = pdfViewSize(page, rotation)
           const aspectRatio = view.width > 0 && view.height > 0 ? view.width / view.height : 0.75
+          const pageLabel = t('pdfViewer.pageNumber', { number: index + 1 })
           return (
             <div
               key={`thumb-${index}-${pages.length}`}
@@ -315,10 +411,20 @@ export function PdfPageOrganizer({
                 if (el) cardRefs.current.set(index, el)
                 else cardRefs.current.delete(index)
               }}
+              role="option"
+              tabIndex={index === rovingIndex ? 0 : -1}
+              aria-selected={isSelected}
+              aria-label={pageLabel}
               data-organizer-page-index={index}
               data-testid={`pdf-organizer-page-${index + 1}`}
               data-selected={isSelected ? 'true' : 'false'}
               draggable={canEdit && !busy}
+              onFocus={(event) => {
+                if (event.target === event.currentTarget) {
+                  setFocusedIndex(index)
+                }
+              }}
+              onKeyDown={(event) => handleCardKeyDown(index, event)}
               onDragStart={(event) => {
                 if (!canEdit || busy) return
                 setDragSourceIndex(index)
@@ -349,7 +455,7 @@ export function PdfPageOrganizer({
               }}
               onClick={(event) => handleCardClick(index, event)}
               className={cn(
-                'group relative cursor-pointer rounded-md border p-2 transition-colors',
+                'group relative cursor-pointer rounded-md border p-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
                 isSelected
                   ? 'border-[#0f6cbd] bg-[#0f6cbd]/10 dark:border-[#60a5fa] dark:bg-[#60a5fa]/15'
                   : isCurrent
@@ -365,27 +471,28 @@ export function PdfPageOrganizer({
                 {thumbUrl ? (
                   <img
                     src={thumbUrl}
-                    alt={t('pdfViewer.pageNumber', { number: index + 1 })}
+                    alt={pageLabel}
                     className="h-full w-full select-none object-contain"
                     draggable={false}
                   />
                 ) : (
-                  <span className="text-[11px] text-muted-foreground">{index + 1}</span>
+                  <span data-testid={`pdf-organizer-page-placeholder-${index + 1}`} className="text-[11px] font-medium text-slate-600">{index + 1}</span>
                 )}
               </div>
 
               <div className="mt-1.5 flex items-center justify-between gap-1 text-[11px] text-foreground/80">
                 <span className="font-medium tabular-nums">
-                  {t('pdfViewer.pageNumber', { number: index + 1 })}
+                  {pageLabel}
                 </span>
                 {canEdit && (
-                  <div className="flex items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100">
+                  <div className="flex items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     <button
                       type="button"
                       data-testid={`pdf-organizer-move-up-${index + 1}`}
                       title={t('pdfViewer.organizerMoveUp')}
+                      aria-label={t('pdfViewer.organizerMoveUp')}
                       disabled={busy || index === 0}
-                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 disabled:opacity-30 dark:hover:bg-white/10"
+                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30 dark:hover:bg-white/10"
                       onClick={(event) => {
                         event.stopPropagation()
                         movePage(index, index - 1)
@@ -397,8 +504,9 @@ export function PdfPageOrganizer({
                       type="button"
                       data-testid={`pdf-organizer-move-down-${index + 1}`}
                       title={t('pdfViewer.organizerMoveDown')}
+                      aria-label={t('pdfViewer.organizerMoveDown')}
                       disabled={busy || index === pages.length - 1}
-                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 disabled:opacity-30 dark:hover:bg-white/10"
+                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30 dark:hover:bg-white/10"
                       onClick={(event) => {
                         event.stopPropagation()
                         movePage(index, index + 1)
@@ -410,8 +518,9 @@ export function PdfPageOrganizer({
                       type="button"
                       data-testid={`pdf-organizer-rotate-${index + 1}`}
                       title={t('pdfViewer.organizerRotateSelected')}
+                      aria-label={t('pdfViewer.organizerRotateSelected')}
                       disabled={busy}
-                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 disabled:opacity-30 dark:hover:bg-white/10"
+                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30 dark:hover:bg-white/10"
                       onClick={(event) => {
                         event.stopPropagation()
                         onRotatePages([index], 90)
@@ -423,8 +532,9 @@ export function PdfPageOrganizer({
                       type="button"
                       data-testid={`pdf-organizer-delete-${index + 1}`}
                       title={t('pdfViewer.organizerDeletePages')}
+                      aria-label={t('pdfViewer.organizerDeletePages')}
                       disabled={busy || pages.length <= 1}
-                      className="flex h-5 w-5 items-center justify-center rounded text-destructive hover:bg-destructive/10 disabled:opacity-30"
+                      className="flex h-5 w-5 items-center justify-center rounded text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                       onClick={(event) => {
                         event.stopPropagation()
                         onDeletePages([index])

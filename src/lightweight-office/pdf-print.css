@@ -141,6 +141,7 @@
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-page-placeholder],
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-resize-handle],
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-page-image],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-page-image-actions],
   body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-text-line] {
     display: none !important;
     visibility: hidden !important;
