@@ -450,6 +450,18 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     [],
   )
 
+  const handleCustomFormChange = useCallback(
+    (next: Partial<CustomProviderConfig>) => {
+      const baseURLChanged = 'baseURL' in next && next.baseURL !== customForm.baseURL
+      const protocolChanged = 'protocol' in next && next.protocol !== customForm.protocol
+      if (baseURLChanged || protocolChanged) {
+        resetCustomConnectionTest()
+      }
+      patchCustomForm(next)
+    },
+    [customForm.baseURL, customForm.protocol, patchCustomForm, resetCustomConnectionTest],
+  )
+
   const handleAddCustom = useCallback(() => {
     closeCustomForm()
     setShowCustomForm(true)
@@ -567,7 +579,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
                 isTesting={isTestingCustomConnection}
                 isModelMenuOpen={isCustomModelMenuOpen}
                 isCreating={isCreatingCustom}
-                onFormChange={(next) => patchCustomForm(next)}
+                onFormChange={handleCustomFormChange}
                 onApiKeyChange={(value) => {
                   setCustomApiKey(value)
                   resetCustomConnectionTest()
