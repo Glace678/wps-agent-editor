@@ -647,6 +647,9 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
         exportedHyperlinkCoords.add(coordKey)
       } else {
         applyFortuneCellValue(excelCell, entry.v)
+        if (entry.v?.f) {
+          exportedHyperlinkCoords.add(coordKey)
+        }
       }
       applyFortuneCellStyle(excelCell, entry.v)
       // wps_04 F2: cell comments.
