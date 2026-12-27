@@ -40,14 +40,54 @@ pub(super) fn directory_ids_match_index(
 }
 
 enum CappedReadIfPresent {
-    Present(Vec<u8>),
+    Present,
     Missing,
     TooLarge { read_bytes: usize },
 }
 
-fn read_if_present(path: &Path) -> std::io::Result<CappedReadIfPresent> {
-    match read_capped_file(path, MAX_CONVERSATION_RECORD_BYTES) {
-        Ok(data) => Ok(CappedReadIfPresent::Present(data)),
+fn read_capped_into(
+    path: &Path,
+    limit: usize,
+    buffer: &mut Vec<u8>,
+) -> Result<(), CappedReadError> {
+    buffer.clear();
+    let mut file = File::open(path).map_err(CappedReadError::Io)?;
+    let mut chunk = [0u8; 64 * 1024];
+    while buffer.len() < limit {
+        let to_read = (limit - buffer.len()).min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if buffer.capacity() < buffer.len() + n {
+                    let target = (buffer.capacity().saturating_mul(2))
+                        .max(buffer.len() + n)
+                        .min(limit);
+                    buffer.reserve_exact(target - buffer.len());
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CappedReadError::Io(error)),
+        }
+    }
+    let mut probe = [0u8; 1];
+    loop {
+        match file.read(&mut probe) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                return Err(CappedReadError::TooLarge {
+                    read_bytes: limit.saturating_add(n),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CappedReadError::Io(error)),
+        }
+    }
+}
+
+fn read_if_present_into(path: &Path, buffer: &mut Vec<u8>) -> std::io::Result<CappedReadIfPresent> {
+    match read_capped_into(path, MAX_CONVERSATION_RECORD_BYTES, buffer) {
+        Ok(()) => Ok(CappedReadIfPresent::Present),
         Err(CappedReadError::TooLarge { read_bytes }) => {
             Ok(CappedReadIfPresent::TooLarge { read_bytes })
         }
@@ -66,8 +106,8 @@ fn read_if_present(path: &Path) -> std::io::Result<CappedReadIfPresent> {
             // ACL permission errors are still propagated.
             for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
-                match read_capped_file(path, MAX_CONVERSATION_RECORD_BYTES) {
-                    Ok(data) => return Ok(CappedReadIfPresent::Present(data)),
+                match read_capped_into(path, MAX_CONVERSATION_RECORD_BYTES, buffer) {
+                    Ok(()) => return Ok(CappedReadIfPresent::Present),
                     Err(CappedReadError::TooLarge { read_bytes }) => {
                         return Ok(CappedReadIfPresent::TooLarge { read_bytes });
                     }
@@ -98,6 +138,41 @@ fn read_if_present(path: &Path) -> std::io::Result<CappedReadIfPresent> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationSummaryFile {
+    #[serde(default)]
+    version: Option<u64>,
+    conversation: ConversationSummaryRecord,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationSummaryRecord {
+    summary: ConversationSummary,
+    #[serde(rename = "messages")]
+    _messages: serde::de::IgnoredAny,
+}
+
+fn decode_conversation_summary(bytes: &[u8]) -> AppResult<ConversationSummary> {
+    match serde_json::from_slice::<ConversationSummaryFile>(bytes) {
+        Ok(file) if file.version == Some(u64::from(DATA_SCHEMA_VERSION)) => {
+            Ok(file.conversation.summary)
+        }
+        Ok(_) => {
+            decode_versioned_json::<serde::de::IgnoredAny>(bytes, "conversation")?;
+            Err(AppError::new(
+                crate::error::codes::INVALID_DATA,
+                "conversation has no valid version",
+            ))
+        }
+        Err(error) => {
+            decode_versioned_json::<serde::de::IgnoredAny>(bytes, "conversation")?;
+            Err(error.into())
+        }
+    }
+}
+
 pub(super) struct CorruptConversationRecord {
     pub(super) path: PathBuf,
     pub(super) reason: String,
@@ -118,6 +193,7 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
     let mut summaries = Vec::new();
     let mut corrupt = Vec::new();
     let mut oversized = Vec::new();
+    let mut read_buf = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let file_type = match entry.file_type() {
@@ -140,18 +216,16 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
         if validate_conversation_id(id).is_err() {
             continue;
         }
-        let data = match read_if_present(&path)? {
-            CappedReadIfPresent::Present(data) => data,
+        match read_if_present_into(&path, &mut read_buf)? {
+            CappedReadIfPresent::Present => {}
             CappedReadIfPresent::Missing => continue,
             CappedReadIfPresent::TooLarge { read_bytes } => {
                 oversized.push(OversizedConversationRecord { path, read_bytes });
                 continue;
             }
-        };
-        match decode_versioned_json::<ConversationFile>(&data, "conversation") {
-            Ok(file) if file.conversation.summary.id == id => {
-                summaries.push(Arc::new(file.conversation.summary))
-            }
+        }
+        match decode_conversation_summary(&read_buf) {
+            Ok(summary) if summary.id == id => summaries.push(Arc::new(summary)),
             Ok(_) => corrupt.push(CorruptConversationRecord {
                 path,
                 reason: "Conversation id does not match its file name".to_owned(),
@@ -248,4 +322,211 @@ pub(super) fn summaries_match(
     right.iter().all(|summary| {
         left.get(summary.id.as_str()) == Some(&(summary.updated_at, summary.message_count))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_sample_conversation(
+        id: &str,
+        updated_at: u64,
+        message_count: usize,
+        payload_bytes: usize,
+    ) -> ConversationFile {
+        let messages = (0..message_count)
+            .map(|idx| ConversationMessage {
+                role: if idx % 2 == 0 {
+                    ChatRole::User
+                } else {
+                    ChatRole::Assistant
+                },
+                content: format!("msg-{idx}-{}", "x".repeat(payload_bytes)),
+                attachments: if idx == 0 {
+                    Some(vec![ConversationAttachment {
+                        name: "doc.txt".to_owned(),
+                        path: "/tmp/doc.txt".to_owned(),
+                    }])
+                } else {
+                    None
+                },
+                timestamp: Some(1_700_000_000 + idx as u64),
+            })
+            .collect();
+        ConversationFile {
+            version: DATA_SCHEMA_VERSION,
+            conversation: ConversationRecord {
+                summary: ConversationSummary {
+                    id: id.to_owned(),
+                    title: format!("Title for {id}"),
+                    source: ConversationSource::Codex,
+                    created_at: 1_000,
+                    updated_at,
+                    message_count,
+                    imported_message_count: message_count,
+                    source_thread_id: Some("thread-1".to_owned()),
+                    project_path: Some("/workspace/project".to_owned()),
+                    original_provider: Some("openai".to_owned()),
+                    original_model: Some("gpt-5".to_owned()),
+                    archived: false,
+                    source_size: 4096,
+                    source_modified_at: 2_000,
+                },
+                messages,
+            },
+        }
+    }
+
+    #[test]
+    fn decode_conversation_summary_matches_full_conversation_file() {
+        let file = make_sample_conversation("conv-valid", 500, 12, 256);
+        let bytes = serde_json::to_vec(&file).unwrap();
+
+        let full = decode_versioned_json::<ConversationFile>(&bytes, "conversation").unwrap();
+        let fast = decode_conversation_summary(&bytes).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&fast).unwrap(),
+            serde_json::to_value(&full.conversation.summary).unwrap()
+        );
+    }
+
+    #[test]
+    fn scan_classifies_corrupt_json_and_missing_messages_as_corrupt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        fs::write(root.join("corrupt-syntax.json"), b"{ not valid json").unwrap();
+        fs::write(
+            root.join("missing-messages.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": DATA_SCHEMA_VERSION,
+                "conversation": {
+                    "summary": {
+                        "id": "missing-messages",
+                        "title": "No messages field",
+                        "source": "native",
+                        "createdAt": 1,
+                        "updatedAt": 2,
+                        "messageCount": 0
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let outcome = scan_conversation_records_raw(root).unwrap();
+        assert!(outcome.summaries.is_empty());
+        assert!(outcome.oversized.is_empty());
+        assert_eq!(outcome.corrupt.len(), 2);
+    }
+
+    #[test]
+    fn scan_returns_unsupported_data_version_even_when_future_schema_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        // Future version (99) with completely different schema (no `conversation` field).
+        fs::write(
+            root.join("future-conv.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 99,
+                "payload": {
+                    "id": "future-conv",
+                    "entries": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let error = scan_conversation_records_raw(root)
+            .err()
+            .expect("expected UNSUPPORTED_DATA_VERSION error");
+        assert_eq!(error.code, crate::error::codes::UNSUPPORTED_DATA_VERSION);
+    }
+
+    #[test]
+    fn scan_classifies_mismatched_summary_id_as_corrupt() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let record = make_sample_conversation("different-id", 100, 2, 32);
+        fs::write(
+            root.join("expected-id.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let outcome = scan_conversation_records_raw(root).unwrap();
+        assert!(outcome.summaries.is_empty());
+        assert!(outcome.oversized.is_empty());
+        assert_eq!(outcome.corrupt.len(), 1);
+        assert!(outcome.corrupt[0]
+            .reason
+            .contains("Conversation id does not match its file name"));
+    }
+
+    #[test]
+    fn scan_handles_oversized_files_and_reuses_buffer_across_varying_sizes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let large = make_sample_conversation("conv-large", 300, 40, 4096);
+        let medium = make_sample_conversation("conv-medium", 200, 5, 128);
+        let small = make_sample_conversation("conv-small", 100, 1, 4);
+
+        let large_path = root.join("conv-large.json");
+        let medium_path = root.join("conv-medium.json");
+        let small_path = root.join("conv-small.json");
+        let oversized_path = root.join("conv-oversized.json");
+
+        fs::write(&large_path, serde_json::to_vec(&large).unwrap()).unwrap();
+        fs::write(&medium_path, serde_json::to_vec(&medium).unwrap()).unwrap();
+        fs::write(&small_path, serde_json::to_vec(&small).unwrap()).unwrap();
+
+        // Create an oversized file (MAX_CONVERSATION_RECORD_BYTES + 1 bytes).
+        {
+            let mut f = File::create(&oversized_path).unwrap();
+            f.set_len((MAX_CONVERSATION_RECORD_BYTES + 1) as u64)
+                .unwrap();
+            f.flush().unwrap();
+        }
+
+        // Explicitly verify read_capped_into reuses capacity without stale trailing bytes
+        // when reading large -> small -> oversized -> small in sequence.
+        let mut buf = Vec::new();
+        assert!(read_capped_into(&large_path, MAX_CONVERSATION_RECORD_BYTES, &mut buf).is_ok());
+        let large_cap = buf.capacity();
+        let large_len = buf.len();
+        assert!(large_len > 100_000);
+
+        assert!(read_capped_into(&small_path, MAX_CONVERSATION_RECORD_BYTES, &mut buf).is_ok());
+        assert!(buf.len() < large_len);
+        assert_eq!(buf.capacity(), large_cap);
+        assert_eq!(decode_conversation_summary(&buf).unwrap().id, "conv-small");
+
+        assert!(matches!(
+            read_capped_into(&oversized_path, MAX_CONVERSATION_RECORD_BYTES, &mut buf),
+            Err(CappedReadError::TooLarge { read_bytes })
+                if read_bytes == MAX_CONVERSATION_RECORD_BYTES + 1
+        ));
+
+        assert!(read_capped_into(&medium_path, MAX_CONVERSATION_RECORD_BYTES, &mut buf).is_ok());
+        assert_eq!(decode_conversation_summary(&buf).unwrap().id, "conv-medium");
+
+        // End-to-end directory scan.
+        let outcome = scan_conversation_records_raw(root).unwrap();
+        assert!(outcome.corrupt.is_empty());
+        assert_eq!(outcome.oversized.len(), 1);
+        assert_eq!(outcome.oversized[0].path, oversized_path);
+        assert_eq!(
+            outcome.oversized[0].read_bytes,
+            MAX_CONVERSATION_RECORD_BYTES + 1
+        );
+        let ids: Vec<&str> = outcome.summaries.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["conv-large", "conv-medium", "conv-small"]);
+    }
 }
