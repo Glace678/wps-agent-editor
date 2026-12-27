@@ -13,6 +13,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
+function hasStructuredErrorPayload(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.code === 'string'
+    || typeof value.message === 'string'
+    || typeof value.messageKey === 'string'
+  )
+}
+
 function isKnownAppErrorCode(value: unknown): value is AppErrorCode {
   if (typeof value !== 'string' || !value) return false
   if (RENDERER_ERROR_CODES.has(value)) return true
@@ -48,6 +56,27 @@ export class AppError extends Error implements AppErrorData {
     this.cause = cause
   }
 
+  private static fromParsedRecord(
+    parsed: Record<string, unknown>,
+    command: string | undefined,
+    cause: unknown,
+  ): AppError {
+    const code: AppErrorCode = isKnownAppErrorCode(parsed.code)
+      ? parsed.code
+      : 'invoke-failed'
+    const message = typeof parsed.message === 'string'
+      ? parsed.message
+      : `Desktop command${command ? ` ${command}` : ''} failed`
+    return new AppError({
+      code,
+      messageKey: typeof parsed.messageKey === 'string' ? parsed.messageKey : undefined,
+      message,
+      details: parsed.details,
+      retryable: typeof parsed.retryable === 'boolean' ? parsed.retryable : undefined,
+      command: command ?? (typeof parsed.command === 'string' ? parsed.command : undefined),
+    }, cause)
+  }
+
   static from(error: unknown, command?: string): AppError {
     if (error instanceof AppError) {
       if (!command || error.command) return error
@@ -63,38 +92,15 @@ export class AppError extends Error implements AppErrorData {
 
     if (error instanceof Error && !('code' in error) && !('messageKey' in error)) {
       const parsed = parseSerializedError(error.message)
-      if (isRecord(parsed) && isKnownAppErrorCode(parsed.code)) {
-        const message = typeof parsed.message === 'string'
-          ? parsed.message
-          : `Desktop command${command ? ` ${command}` : ''} failed`
-        return new AppError({
-          code: parsed.code,
-          messageKey: typeof parsed.messageKey === 'string' ? parsed.messageKey : undefined,
-          message,
-          details: parsed.details,
-          retryable: typeof parsed.retryable === 'boolean' ? parsed.retryable : undefined,
-          command: command ?? (typeof parsed.command === 'string' ? parsed.command : undefined),
-        }, error)
+      if (isRecord(parsed) && hasStructuredErrorPayload(parsed)) {
+        return AppError.fromParsedRecord(parsed, command, error)
       }
       return new AppError({ code: 'invoke-failed', message: error.message, command }, error)
     }
 
     const parsed = typeof error === 'string' ? parseSerializedError(error) : error
     if (isRecord(parsed)) {
-      const code: AppErrorCode = isKnownAppErrorCode(parsed.code)
-        ? parsed.code
-        : 'invoke-failed'
-      const message = typeof parsed.message === 'string'
-        ? parsed.message
-        : `Desktop command${command ? ` ${command}` : ''} failed`
-      return new AppError({
-        code,
-        messageKey: typeof parsed.messageKey === 'string' ? parsed.messageKey : undefined,
-        message,
-        details: parsed.details,
-        retryable: typeof parsed.retryable === 'boolean' ? parsed.retryable : undefined,
-        command: command ?? (typeof parsed.command === 'string' ? parsed.command : undefined),
-      }, error)
+      return AppError.fromParsedRecord(parsed, command, error)
     }
 
 

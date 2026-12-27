@@ -50,12 +50,66 @@ function main(): void {
     assert.equal(parsedRenderer.message, `renderer ${rendererCode}`)
   }
 
-  // 4. Unknown error codes, prototype keys, empty JSON objects, and non-JSON brace messages
+  // 4a. Structured backend JSON with unknown codes or prototype keys wrapped in Error
+  // must match the raw string branch: fall back code to 'invoke-failed' while preserving
+  // message, messageKey, retryable, details, command, and cause.
+  const unknownStructuredJson = JSON.stringify({
+    code: 'future-backend-code',
+    message: 'backend msg',
+    messageKey: 'errors.futureCode',
+    retryable: true,
+    details: { step: 1 },
+    command: 'backend_cmd',
+  })
+  const wrappedUnknown = new Error(unknownStructuredJson)
+  const fromWrappedUnknown = AppError.from(wrappedUnknown, 'test_cmd')
+  const fromRawUnknown = AppError.from(unknownStructuredJson, 'test_cmd')
+  assert.equal(fromWrappedUnknown.code, 'invoke-failed')
+  assert.equal(fromWrappedUnknown.message, 'backend msg')
+  assert.equal(fromWrappedUnknown.messageKey, 'errors.futureCode')
+  assert.equal(fromWrappedUnknown.retryable, true)
+  assert.deepEqual(fromWrappedUnknown.details, { step: 1 })
+  assert.equal(fromWrappedUnknown.command, 'test_cmd')
+  assert.equal(fromWrappedUnknown.cause, wrappedUnknown)
+  assert.deepEqual(fromWrappedUnknown.toJSON(), fromRawUnknown.toJSON())
+
+  const fromWrappedUnknownDefaultCmd = AppError.from(wrappedUnknown)
+  const fromRawUnknownDefaultCmd = AppError.from(unknownStructuredJson)
+  assert.equal(fromWrappedUnknownDefaultCmd.command, 'backend_cmd')
+  assert.deepEqual(fromWrappedUnknownDefaultCmd.toJSON(), fromRawUnknownDefaultCmd.toJSON())
+
+  for (const protoKey of ['toString', 'constructor', '__proto__']) {
+    const protoJson = `{"code":"${protoKey}","message":"x","retryable":false}`
+    const protoErr = new Error(protoJson)
+    const fromWrappedProto = AppError.from(protoErr, 'test_cmd')
+    const fromRawProto = AppError.from(protoJson, 'test_cmd')
+    assert.equal(fromWrappedProto.code, 'invoke-failed', `expected invoke-failed for ${protoKey}`)
+    assert.equal(fromWrappedProto.message, 'x', `expected parsed message for ${protoKey}`)
+    assert.equal(fromWrappedProto.retryable, false)
+    assert.equal(fromWrappedProto.command, 'test_cmd')
+    assert.equal(fromWrappedProto.cause, protoErr)
+    assert.deepEqual(fromWrappedProto.toJSON(), fromRawProto.toJSON())
+  }
+
+  // Non-string messageKey, non-boolean retryable, and missing message inside a structured payload
+  // fall back safely without throwing.
+  const malformedFieldsJson = JSON.stringify({
+    code: 'future-backend-code',
+    messageKey: 123,
+    retryable: 'yes',
+  })
+  const malformedFieldsErr = new Error(malformedFieldsJson)
+  const fromMalformedFields = AppError.from(malformedFieldsErr, 'test_cmd')
+  assert.equal(fromMalformedFields.code, 'invoke-failed')
+  assert.equal(fromMalformedFields.message, 'Desktop command test_cmd failed')
+  assert.equal(fromMalformedFields.messageKey, undefined)
+  assert.equal(fromMalformedFields.retryable, undefined)
+  assert.equal(fromMalformedFields.command, 'test_cmd')
+  assert.equal(fromMalformedFields.cause, malformedFieldsErr)
+
+  // 4b. Empty JSON objects, non-JSON brace messages, and plain error strings
   // must fall back to 'invoke-failed' and preserve the original error.message without throwing.
   const fallbackCases = [
-    '{"code":"unknown-future-code","message":"x"}',
-    '{"code":"toString","message":"x"}',
-    '{"code":"constructor","message":"x"}',
     '{}',
     '{not-json}',
     'plain local failure',
@@ -67,6 +121,7 @@ function main(): void {
     assert.equal(result.message, rawMessage, `expected original message preserved for ${rawMessage}`)
     assert.equal(result.messageKey, undefined)
     assert.equal(result.retryable, undefined)
+    assert.equal(result.details, undefined)
     assert.equal(result.command, 'test_cmd')
     assert.equal(result.cause, err)
   }
