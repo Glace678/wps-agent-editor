@@ -102,6 +102,7 @@ export const STRUCTURAL_TESTS = [
   'test-panel-resize-drag-session.mjs',
   'test-pdf-annotation-incremental-index.ts',
   'test-pdf-appearance-wrap.ts',
+  'test-pdf-edited-text-search-select.ts',
   'test-pdf-find-search.ts',
   'test-pdf-font-lru-and-journal-checkpoint.ts',
   'test-pdf-font-normalization.ts',

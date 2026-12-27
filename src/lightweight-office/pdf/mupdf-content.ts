@@ -318,6 +318,7 @@ export function searchDocumentText(
       MAX_PDF_SEARCH_MAX_HITS,
     ),
   )
+  const needleLower = needle.toLowerCase()
   const matches: PdfSearchMatch[] = []
   let truncated = false
   let hasSelectableText = false
@@ -342,7 +343,30 @@ export function searchDocumentText(
           }
           matches.push({ pageIndex, rects })
         }
-      } else if (!hasSelectableText) {
+      }
+      if (!truncated) {
+        const annotations = pageTextAnnotations(page, pageIndex)
+        if (annotations.length > 0) {
+          hasSelectableText = true
+          for (const annotation of annotations) {
+            if (annotation.rect.width <= 0 || annotation.rect.height <= 0) continue
+            const haystack = annotation.text.toLowerCase()
+            let offset = 0
+            while (offset <= haystack.length - needleLower.length) {
+              const found = haystack.indexOf(needleLower, offset)
+              if (found < 0) break
+              if (matches.length >= maxHits) {
+                truncated = true
+                break
+              }
+              matches.push({ pageIndex, rects: [{ ...annotation.rect }] })
+              offset = found + needleLower.length
+            }
+            if (truncated) break
+          }
+        }
+      }
+      if (!truncated && !hasSelectableText) {
         const structuredText = page.toStructuredText('')
         try {
           if (structuredText.asText().trim().length > 0) {

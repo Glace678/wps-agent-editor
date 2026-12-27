@@ -2833,7 +2833,13 @@ export function PdfViewer({
                                 data-pdf-body-draft={isBodyDraft ? 'true' : undefined}
                                 className={cn(
                                   'absolute',
-                                  isBodyDraft ? 'z-10 cursor-text' : 'cursor-move',
+                                  isBodyDraft
+                                    ? 'z-10 cursor-text'
+                                    : editMode
+                                      ? 'cursor-move'
+                                      : annotation.type === 'text'
+                                        ? 'cursor-text'
+                                        : undefined,
                                   selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
                                 )}
                                 style={{
@@ -2841,14 +2847,17 @@ export function PdfViewer({
                                   top: `${annotation.rect.y * 100}%`,
                                   width: `${annotation.rect.width * 100}%`,
                                   height: `${annotation.rect.height * 100}%`,
-                                  // 浏览模式让指针穿透到文字层，编辑模式才能拖动/缩放注释
-                                  pointerEvents: editMode ? 'auto' : 'none',
+                                  // 浏览模式：文本注释允许划选复制，图片注释保持穿透以免遮挡底层文字；编辑模式允许拖动/缩放
+                                  pointerEvents: editMode || annotation.type === 'text' ? 'auto' : 'none',
+                                  cursor: !editMode && annotation.type === 'text' ? 'text' : undefined,
                                 }}
-                                onPointerDown={(event) => startAnnotationDrag(event, annotation)}
+                                onPointerDown={(event) => {
+                                  if (!editMode) return
+                                  startAnnotationDrag(event, annotation)
+                                }}
                                 onDoubleClick={() => {
-                                  if (editMode && annotation.type === 'text') {
-                                    enterTextAnnotationEdit(annotation.id, true)
-                                  }
+                                  if (!editMode || annotation.type !== 'text') return
+                                  enterTextAnnotationEdit(annotation.id, true)
                                 }}
                               >
                                 {annotation.type === 'text' ? (
