@@ -1,0 +1,3 @@
+# Keep patch-package diff files LF-only so Windows runners with core.autocrlf=true
+# do not inject trailing CR bytes into patched node_modules bundles.
+patches/*.patch text eol=lf
