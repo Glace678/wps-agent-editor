@@ -282,7 +282,8 @@ const englishKeys = [...english.keys()].sort()
 // 910 -> 911: #317 added appShell.saveHistoryWarning for local history snapshot failures.
 // 911 -> 914: #319 added excelEditor unsupported-chart warning banner, save confirmation, and dismiss label.
 // 914 -> 930: #322 added pdfViewer page organizer, image replacement, Save As, and Export controls.
-assert(englishKeys.length === 930, `Expected 930 translation keys, received ${englishKeys.length}.`)
+// 930 -> 949: added agentUi pre-apply confirmation gate toggle, proposal status/diff card, and approval/pause transcript strings.
+assert(englishKeys.length === 949, `Expected 949 translation keys, received ${englishKeys.length}.`)
 
 for (const [code, translation] of localeEntries) {
   const current = flatten(translation)

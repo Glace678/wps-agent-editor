@@ -806,11 +806,15 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
       if (event.engine !== 'superdoc' || !event.operationId) return
-      if (event.type !== 'operation-prepared' && event.type !== 'operation-applied') return
+      if (
+        event.type !== 'operation-prepared'
+        && event.type !== 'operation-applied'
+        && event.type !== 'cursor-moved'
+      ) return
 
       const hasOffset = typeof event.position?.offset === 'number' && Number.isFinite(event.position.offset)
       if (event.type === 'operation-prepared' && !hasOffset) return
-      if (event.type === 'operation-applied' && !hasOffset && !event.text) return
+      if ((event.type === 'operation-applied' || event.type === 'cursor-moved') && !hasOffset && !event.text) return
 
       const token = ++locateToken
       const isStale = () => disposed || locateToken !== token

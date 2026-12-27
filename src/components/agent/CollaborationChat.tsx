@@ -8,15 +8,19 @@ import {
   Layers,
   Loader2,
   Network,
+  ShieldCheck,
   Square,
   Users,
   X,
+  Zap,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { AnimatedEllipsis } from '@/components/ui/animated-ellipsis'
 import { ProviderLogo } from './ProviderLogo'
+import { DocumentProposalCard } from './DocumentProposalCard'
+import { useAgentStore } from '@/stores/agent.store'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import {
@@ -293,6 +297,21 @@ export function CollaborationChat({
     () => transcriptBuilderRef.current!.update(events, agents, mode),
     [events, agents, mode],
   )
+  const editPolicy = useAgentStore((s) => s.editPolicy)
+  const setEditPolicy = useAgentStore((s) => s.setEditPolicy)
+  const documentProposals = useAgentStore((s) => s.documentProposals)
+  const activeCollabRunId = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.runId) return events[i]!.runId
+    }
+    return undefined
+  }, [events])
+  const visibleProposals = useMemo(
+    () => (activeCollabRunId
+      ? documentProposals.filter((proposal) => !proposal.runId || proposal.runId === activeCollabRunId)
+      : documentProposals),
+    [activeCollabRunId, documentProposals],
+  )
 
   // Prompt-cache readout for the whole run: the backend caches the system
   // prefix plus a rolling window over the conversation tail, so a healthy run
@@ -354,6 +373,10 @@ export function CollaborationChat({
         return t('agentUi.lineDocumentApplied', { agent: p.agent, action: p.action })
       case 'documentRejected':
         return t('agentUi.lineDocumentRejected', { agent: p.agent, action: p.action })
+      case 'approvalRequired':
+        return t('agentUi.lineApprovalRequired', { agent: p.agent || t('agents.agent'), detail: p.detail })
+      case 'runPaused':
+        return t('agentUi.lineRunPaused', { agent: p.agent || t('agents.agent') })
       case 'runComplete':
         return t('agentUi.lineRunComplete')
       case 'runCancelled':
@@ -403,6 +426,34 @@ export function CollaborationChat({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant={editPolicy === 'confirm' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className={
+                    editPolicy === 'confirm'
+                      ? 'h-6 gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
+                      : 'h-6 gap-1 rounded-md px-1.5 text-[10px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }
+                  onClick={() => setEditPolicy(editPolicy === 'confirm' ? 'auto-apply' : 'confirm')}
+                  aria-pressed={editPolicy === 'confirm'}
+                  data-testid="collaboration-edit-policy-toggle"
+                  data-edit-policy={editPolicy}
+                >
+                  {editPolicy === 'confirm' ? (
+                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <Zap className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>{editPolicy === 'confirm' ? t('agentUi.editPolicyConfirm') : t('agentUi.editPolicyAuto')}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-[220px] rounded-xl border bg-popover px-3 py-1.5 text-center text-[11px] font-medium text-popover-foreground shadow-md">
+                {editPolicy === 'confirm' ? t('agentUi.editPolicyTooltipConfirm') : t('agentUi.editPolicyTooltipAuto')}
+              </TooltipContent>
+            </Tooltip>
             {isRunning && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -502,6 +553,9 @@ export function CollaborationChat({
                 />
               )
             })}
+            {visibleProposals.map((proposal) => (
+              <DocumentProposalCard key={proposal.operationId} proposal={proposal} />
+            ))}
             <div ref={bottomRef} />
           </div>
         </ScrollArea>

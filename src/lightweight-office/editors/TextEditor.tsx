@@ -394,6 +394,52 @@ export function TextEditor({
     applyText(value, cursor, cursor, true, false)
   }), [applyText])
 
+  useEffect(() => {
+    documentBridge.setPlainTextLocateHandler(({ line, column, offset, searchText }) => {
+      const content = textRef.current
+      let start = 0
+      let end = 0
+
+      if (typeof line === 'number' && Number.isFinite(line) && line >= 1) {
+        const lines = content.split('\n')
+        const targetLineIdx = Math.min(Math.max(0, Math.floor(line) - 1), Math.max(0, lines.length - 1))
+        let pos = 0
+        for (let i = 0; i < targetLineIdx; i += 1) {
+          pos += (lines[i]?.length ?? 0) + 1
+        }
+        const colOffset = typeof column === 'number' && Number.isFinite(column) && column >= 1
+          ? Math.min(Math.floor(column) - 1, lines[targetLineIdx]?.length ?? 0)
+          : 0
+        start = Math.min(content.length, pos + colOffset)
+        end = Math.min(content.length, pos + (lines[targetLineIdx]?.length ?? 0))
+      } else if (typeof offset === 'number' && Number.isFinite(offset)) {
+        start = Math.max(0, Math.min(Math.floor(offset), content.length))
+        end = searchText
+          ? Math.min(content.length, start + searchText.length)
+          : start
+      } else if (searchText) {
+        const idx = content.indexOf(searchText)
+        if (idx < 0) return false
+        start = idx
+        end = idx + searchText.length
+      } else {
+        return false
+      }
+
+      focusSelection(start, end)
+      requestAnimationFrame(() => {
+        const editor = textareaRef.current
+        if (!editor) return
+        const totalLines = Math.max(1, content.split('\n').length)
+        const linesBefore = content.slice(0, start).split('\n').length - 1
+        const ratio = linesBefore / totalLines
+        editor.scrollTop = Math.max(0, Math.floor(editor.scrollHeight * ratio - editor.clientHeight / 3))
+      })
+      return true
+    })
+    return () => documentBridge.setPlainTextLocateHandler(null)
+  }, [focusSelection])
+
   const resetDocument = useCallback(
     (
       value: string,

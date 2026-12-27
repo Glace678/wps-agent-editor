@@ -48,8 +48,8 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
   }, [agentId, conversationId])
 
   return (
-    <ScrollArea ref={areaRef} data-testid="agent-transcript" className="min-h-0 flex-1 px-3 py-2">
-      <div ref={contentRef} className="space-y-4 py-2">
+    <ScrollArea ref={areaRef} data-testid="agent-transcript" className="min-h-0 flex-1 px-3 py-2 [&_[data-radix-scroll-area-viewport]>div]:!block [&_[data-radix-scroll-area-viewport]>div]:!min-w-0">
+      <div ref={contentRef} className="w-full min-w-0 space-y-4 py-2">
         {/* Empty State Welcome Card with Starter Prompts */}
         {messages.length === 0 && (
           <AgentWelcomeCard
@@ -63,6 +63,7 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
 
         {/* Chat Message List */}
         <AgentMessageList
+          agentId={agentId}
           messages={messages}
           agentName={agentName}
           agentColor={agentColor}

@@ -285,12 +285,18 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
     let (tx_other, mut rx_other) = oneshot::channel();
     {
         let mut pending = runtime.pending_documents.lock();
+        let (wait_tx_target, _wait_rx_target) =
+            watch::channel(document_tools::ApprovalWaitSignal::Resumed);
+        let (wait_tx_other, _wait_rx_other) =
+            watch::channel(document_tools::ApprovalWaitSignal::Resumed);
         pending.insert(
             "req-target".to_owned(),
             PendingDocumentCommand {
                 run_id: run_id.clone(),
                 window_label: "main".to_owned(),
+                operation_id: "op-target".to_owned(),
                 sender: tx_target,
+                approval_wait_tx: wait_tx_target,
             },
         );
         pending.insert(
@@ -298,7 +304,9 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
             PendingDocumentCommand {
                 run_id: "run-other".to_owned(),
                 window_label: "main".to_owned(),
+                operation_id: "op-other".to_owned(),
                 sender: tx_other,
+                approval_wait_tx: wait_tx_other,
             },
         );
     }
@@ -1367,12 +1375,15 @@ async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_documen
         .unwrap();
 
     let (tx, rx) = oneshot::channel();
+    let (wait_tx, wait_rx) = watch::channel(document_tools::ApprovalWaitSignal::Resumed);
     runtime.pending_documents.lock().insert(
         "req-reload-1".to_owned(),
         PendingDocumentCommand {
             run_id: run_id.clone(),
             window_label: "main".to_owned(),
+            operation_id: "op-reload-1".to_owned(),
             sender: tx,
+            approval_wait_tx: wait_tx,
         },
     );
 
@@ -1383,7 +1394,7 @@ async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_documen
     let tool_cancel = cancellation.clone();
     let tool_task = tokio::spawn(async move {
         let _guard = doc_guard;
-        document_tools::await_document_result(rx, &tool_cancel).await
+        document_tools::await_document_result(rx, wait_rx, &tool_cancel).await
     });
 
     // Trigger reload cancellation for "main".

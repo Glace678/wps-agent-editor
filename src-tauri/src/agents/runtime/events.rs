@@ -25,6 +25,8 @@ pub(super) fn map_document_event_type(value: &str) -> Option<&'static str> {
         "operation-undone" => Some("document-operation-undone"),
         "revision-changed" => Some("document-revision-changed"),
         "conflict" => Some("conflict"),
+        "approval-required" => Some("approval-required"),
+        "run-paused" => Some("run-paused"),
         "run-cancelled" => Some("run-cancelled"),
         _ => None,
     }
@@ -336,6 +338,11 @@ mod tests {
             map_document_event_type("operation-applied"),
             Some("document-operation-applied")
         );
+        assert_eq!(
+            map_document_event_type("approval-required"),
+            Some("approval-required")
+        );
+        assert_eq!(map_document_event_type("run-paused"), Some("run-paused"));
         assert_eq!(map_document_event_type("unexpected"), None);
     }
 

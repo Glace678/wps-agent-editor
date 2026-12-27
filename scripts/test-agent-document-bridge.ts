@@ -3500,6 +3500,277 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyPreviewLocateAndConfirmGate(): Promise<void> {
+  // 1. Plain text / Notepad preview + locate (non-destructive)
+  documentBridge.clear()
+  documentBridge.setPlainText('alpha line\nbeta target line\ngamma line', '/mock/notes.txt', 'system')
+  const revBeforeText = documentBridge.getState().revision
+  const textPreview = await documentBridge.preview({
+    action: 'replaceText',
+    search: 'beta target',
+    replace: 'beta updated',
+  })
+  assert.equal(textPreview.canApply, true, 'plain text preview should be applicable')
+  assert.equal(textPreview.filePath, '/mock/notes.txt')
+  assert.equal(textPreview.baseRevision, revBeforeText)
+  assert.ok(textPreview.hunks.length >= 1, 'plain text preview should include diff hunk')
+  assert.ok(textPreview.hunks[0]!.before.includes('beta target'))
+  assert.ok(textPreview.hunks[0]!.after.includes('beta updated'))
+  assert.equal(documentBridge.getState().revision, revBeforeText, 'preview must not bump revision')
+  assert.equal(
+    documentBridge.getState().plainText,
+    'alpha line\nbeta target line\ngamma line',
+    'preview must not mutate plain text',
+  )
+
+  let locatedPlainText: { line?: number; column?: number; offset?: number; searchText?: string } | null = null
+  documentBridge.setPlainTextLocateHandler((target) => {
+    locatedPlainText = target
+    return true
+  })
+  const locatedTextOk = await documentBridge.locate(textPreview.target!)
+  assert.equal(locatedTextOk, true, 'plain text locate should succeed')
+  assert.ok(locatedPlainText !== null, 'plain text locate handler should be invoked')
+  assert.equal(documentBridge.getState().revision, revBeforeText, 'locate must not bump revision')
+  const wrongFileLocate = await documentBridge.locate({
+    filePath: '/mock/other.txt',
+    position: { line: 1, column: 1 },
+  })
+  assert.equal(wrongFileLocate, false, 'locate must reject mismatched filePath')
+  documentBridge.setPlainTextLocateHandler(null)
+
+  // 2. Code / Monaco preview + locate (non-destructive)
+  let codePos = { lineNumber: 1, column: 1 }
+  let revealedPos: { lineNumber: number; column: number } | null = null
+  const codeLines = ['const a = 1;', 'const b = 2;', 'const c = 3;']
+  documentBridge.setCodeEditor({
+    getValue: () => codeLines.join('\n'),
+    getPosition: () => codePos,
+    getLineCount: () => codeLines.length,
+    getLineMaxColumn: (line) => (codeLines[line - 1]?.length ?? 0) + 1,
+    executeEdits: () => {
+      throw new Error('preview/locate must never call executeEdits')
+    },
+    setPosition: (p) => { codePos = p },
+    revealPositionInCenter: (p) => { revealedPos = p },
+  }, '/mock/app.ts')
+  const revBeforeCode = documentBridge.getState().revision
+  const codePreview = await documentBridge.preview({
+    action: 'replaceCodeRange',
+    line: 2,
+    column: 1,
+    endLine: 2,
+    endColumn: 13,
+    text: 'const b = 42;',
+  })
+  assert.equal(codePreview.canApply, true)
+  assert.equal(codePreview.hunks[0]?.before, 'const b = 2;')
+  assert.equal(codePreview.hunks[0]?.after, 'const b = 42;')
+  assert.equal(documentBridge.getState().revision, revBeforeCode)
+  const locatedCodeOk = await documentBridge.locate(codePreview.target!)
+  assert.equal(locatedCodeOk, true)
+  assert.equal(codePos.lineNumber, 2)
+  assert.deepEqual(revealedPos, { lineNumber: 2, column: 1 })
+  assert.equal(documentBridge.getState().revision, revBeforeCode)
+
+  // 3. Excel preview + locate (non-destructive, including batchEdits)
+  const excelSheets = [{
+    id: 'sheet-1',
+    name: 'Sheet1',
+    status: 1,
+    data: [
+      [{ v: 'Item', m: 'Item' }, { v: 'Price', m: 'Price' }],
+      [{ v: 'Apple', m: 'Apple' }, { v: 10, m: '10' }],
+    ],
+  }]
+  let selectedRanges: unknown = null
+  let scrolledTo: unknown = null
+  documentBridge.setExcel({
+    getAllSheets: () => excelSheets,
+    getCellValue: (r: number, c: number) => excelSheets[0].data[r]?.[c]?.v,
+    setCellValue: () => {
+      throw new Error('preview/locate must never mutate Excel')
+    },
+    setSelection: (ranges: unknown) => { selectedRanges = ranges },
+    scroll: (opts: unknown) => { scrolledTo = opts },
+  } as unknown as Parameters<typeof documentBridge.setExcel>[0], '/mock/budget.xlsx')
+  const revBeforeExcel = documentBridge.getState().revision
+  const excelPreview = await documentBridge.preview({
+    action: 'setCellValue',
+    sheet: 'Sheet1',
+    ref: 'B2',
+    value: '25',
+  })
+  assert.equal(excelPreview.canApply, true)
+  assert.equal(excelPreview.hunks[0]?.before, '10')
+  assert.equal(excelPreview.hunks[0]?.after, '25')
+  assert.equal(documentBridge.getState().revision, revBeforeExcel)
+  const locatedExcelOk = await documentBridge.locate(excelPreview.target!)
+  assert.equal(locatedExcelOk, true)
+  assert.ok(selectedRanges !== null, 'Excel locate should select target cell')
+  assert.ok(scrolledTo !== null, 'Excel locate should scroll to target cell')
+  assert.equal(documentBridge.getState().revision, revBeforeExcel)
+
+  // 4. PDF preview + locate (non-destructive)
+  let pdfWentToPage = 0
+  documentBridge.setPdfAdapter({
+    readDocument: async () => '[Page 1]\nCover\n\n[Page 2]\nOld Contract Clause',
+    canEdit: () => true,
+    isReady: () => true,
+    goToPage: (page: number) => { pdfWentToPage = page },
+  }, '/mock/contract.pdf')
+  const revBeforePdf = documentBridge.getState().revision
+  const pdfPreview = await documentBridge.preview({
+    action: 'replaceText',
+    search: 'Old Contract Clause',
+    replace: 'Updated Contract Clause',
+  })
+  assert.equal(pdfPreview.canApply, true)
+  assert.equal(pdfPreview.target?.position?.page, 2)
+  assert.equal(documentBridge.getState().revision, revBeforePdf)
+  const locatedPdfOk = await documentBridge.locate(pdfPreview.target!)
+  assert.equal(locatedPdfOk, true)
+  assert.equal(pdfWentToPage, 2, 'PDF locate must call adapter.goToPage(2)')
+  assert.equal(documentBridge.getState().revision, revBeforePdf)
+
+  // 5. Word preview + locate (non-destructive)
+  const wordEvents: DocumentEvent[] = []
+  const unsubWord = documentBridge.subscribeDocumentEvents((ev) => wordEvents.push(ev))
+  try {
+    const fakeWordDoc = {
+      textContent: 'First paragraph\nSecond target paragraph',
+      content: { size: 40 },
+      descendants: (cb: (node: { isText: boolean; text: string }, pos: number) => void) => {
+        cb({ isText: true, text: 'First paragraph' }, 1)
+        cb({ isText: true, text: 'Second target paragraph' }, 18)
+      },
+    }
+    documentBridge.setWord({
+      activeEditor: {
+        state: { doc: fakeWordDoc, selection: { from: 1, to: 1 } },
+        view: { dispatch: () => { throw new Error('preview/locate must not dispatch') } },
+        commands: {},
+      },
+    } as unknown as Parameters<typeof documentBridge.setWord>[0], '/mock/report.docx')
+    const revBeforeWord = documentBridge.getState().revision
+    const wordPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Second target',
+      replace: 'Second revised',
+    })
+    assert.equal(wordPreview.canApply, true)
+    assert.ok(wordPreview.hunks[0]?.before.includes('Second target'))
+    assert.ok(wordPreview.hunks[0]?.after.includes('Second revised'))
+    assert.equal(documentBridge.getState().revision, revBeforeWord)
+    const locatedWordOk = await documentBridge.locate(wordPreview.target!)
+    assert.equal(locatedWordOk, true)
+    assert.ok(wordEvents.some((ev) => ev.type === 'cursor-moved' && ev.engine === 'superdoc'))
+    assert.equal(documentBridge.getState().revision, revBeforeWord)
+  } finally {
+    unsubWord()
+  }
+
+  // 6. Confirmation gate tests via createAgentCommandHandler
+  documentBridge.clear()
+  documentBridge.setPlainText('Hello World', '/mock/gate.txt', 'system')
+  documentBridge.beginRun('run-gate', '/mock/gate.txt')
+
+  // 6a. Auto-apply default: executes immediately and records compact summary proposal
+  const recordedProposals: Array<{ operationId: string; status: string; policy: string }> = []
+  const sentResults: Array<{ requestId: string; result: unknown }> = []
+  const autoHandler = createAgentCommandHandler({
+    execute: (cmd) => documentBridge.execute(cmd),
+    sendDocumentResult: async (requestId, result) => { sentResults.push({ requestId, result }) },
+    getEditPolicy: () => 'auto-apply',
+    preview: (cmd) => documentBridge.preview(cmd),
+    onProposalUpsert: (p) => recordedProposals.push({ operationId: p.operationId, status: p.status, policy: p.policy }),
+  })
+  await autoHandler({
+    requestId: 'req-auto-1',
+    command: { action: 'replaceText', search: 'World', replace: 'Auto', runId: 'run-gate', operationId: 'op-auto-1' },
+  })
+  assert.equal(documentBridge.getState().plainText, 'Hello Auto')
+  assert.equal(recordedProposals.length, 1)
+  assert.equal(recordedProposals[0]!.status, 'applied')
+  assert.equal(recordedProposals[0]!.policy, 'auto-apply')
+
+  // 6b. Confirm mode: readDocument is ALWAYS exempt; mutating command pauses until Approve/Reject
+  const gateEvents: Array<{ type: string; phase?: string }> = []
+  const proposalStatuses = new Map<string, string>()
+  const pendingWaiters = new Map<string, (decision: 'approved' | 'rejected' | 'cancelled' | 'stale') => void>()
+  const confirmResults = new Map<string, unknown>()
+  const confirmHandler = createAgentCommandHandler({
+    execute: (cmd) => documentBridge.execute(cmd),
+    sendDocumentResult: async (requestId, result) => { confirmResults.set(requestId, result) },
+    getEditPolicy: () => 'confirm',
+    preview: (cmd) => documentBridge.preview(cmd),
+    onProposalUpsert: (p) => { proposalStatuses.set(p.operationId, p.status) },
+    onProposalStatusChange: (id, status) => { proposalStatuses.set(id, status) },
+    waitForProposalDecision: (id) => new Promise((resolve) => { pendingWaiters.set(id, resolve) }),
+    emitDocumentEvent: (type, _cmd, extra) => { gateEvents.push({ type, phase: extra?.phase }) },
+    getDocumentRevision: () => documentBridge.getState().revision,
+    getCurrentFilePath: () => documentBridge.getState().filePath,
+    isTargetSelected: () => true,
+  })
+
+  // readDocument must bypass confirmation gate
+  await confirmHandler({
+    requestId: 'req-read-1',
+    command: { action: 'readDocument', runId: 'run-gate', operationId: 'op-read-1' },
+  })
+  assert.equal((confirmResults.get('req-read-1') as { success?: boolean })?.success, true)
+  assert.equal(pendingWaiters.size, 0, 'readDocument must never pause for confirmation')
+
+  // Reject path returns { success: false, changed: false, rejectedByUser: true }
+  const rejectPromise = confirmHandler({
+    requestId: 'req-reject-1',
+    command: { action: 'replaceText', search: 'Auto', replace: 'Rejected', runId: 'run-gate', operationId: 'op-reject-1' },
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(proposalStatuses.get('op-reject-1'), 'pending')
+  assert.ok(gateEvents.some((e) => e.type === 'approval-required'))
+  assert.ok(gateEvents.some((e) => e.type === 'run-paused' && e.phase === 'paused'))
+  pendingWaiters.get('op-reject-1')!('rejected')
+  await rejectPromise
+  assert.equal(documentBridge.getState().plainText, 'Hello Auto', 'rejected edit must not mutate document')
+  assert.equal(proposalStatuses.get('op-reject-1'), 'rejected')
+  assert.deepEqual(confirmResults.get('req-reject-1'), {
+    success: false,
+    changed: false,
+    rejectedByUser: true,
+    operationId: 'op-reject-1',
+  })
+  assert.ok(gateEvents.some((e) => e.type === 'run-paused' && e.phase === 'resumed'))
+
+  // Approve path applies the edit and marks proposal applied
+  const approvePromise = confirmHandler({
+    requestId: 'req-approve-1',
+    command: { action: 'replaceText', search: 'Auto', replace: 'Approved', runId: 'run-gate', operationId: 'op-approve-1' },
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(proposalStatuses.get('op-approve-1'), 'pending')
+  pendingWaiters.get('op-approve-1')!('approved')
+  await approvePromise
+  assert.equal(documentBridge.getState().plainText, 'Hello Approved', 'approved edit must apply')
+  assert.equal(proposalStatuses.get('op-approve-1'), 'applied')
+
+  // Revision conflict while pending prevents mutation
+  const conflictPromise = confirmHandler({
+    requestId: 'req-conflict-1',
+    command: { action: 'replaceText', search: 'Approved', replace: 'Conflict', runId: 'run-gate', operationId: 'op-conflict-1' },
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  documentBridge.markUserEdit()
+  pendingWaiters.get('op-conflict-1')!('approved')
+  await conflictPromise
+  assert.equal(documentBridge.getState().plainText, 'Hello Approved', 'conflicted edit must not mutate')
+  assert.equal(proposalStatuses.get('op-conflict-1'), 'conflict')
+  assert.equal((confirmResults.get('req-conflict-1') as { success?: boolean })?.success, false)
+
+  documentBridge.endRun('run-gate')
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3519,6 +3790,7 @@ async function main(): Promise<void> {
   await verifyBatchPrevalidationAndPerFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
+  await verifyPreviewLocateAndConfirmGate()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

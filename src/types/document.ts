@@ -133,6 +133,8 @@ export type DocumentEventType =
   | 'operation-undone'
   | 'revision-changed'
   | 'conflict'
+  | 'approval-required'
+  | 'run-paused'
   | 'run-cancelled'
 
 export interface DocumentEvent {
@@ -150,7 +152,37 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  phase?: string
   message?: string
+}
+
+export interface DocumentLocateTarget {
+  filePath?: string
+  engine?: DocumentEngine
+  position?: DocumentPosition
+  range?: DocumentRange
+  searchText?: string
+  blockIndex?: number
+}
+
+export interface DocumentDiffHunk {
+  label?: string
+  before: string
+  after: string
+  target?: DocumentLocateTarget
+}
+
+export interface DocumentOperationPreview {
+  canApply: boolean
+  action: AgentEditCommand['action']
+  filePath: string | null
+  engine?: DocumentEngine
+  baseRevision: number
+  locationLabel: string
+  summary: string
+  hunks: DocumentDiffHunk[]
+  target?: DocumentLocateTarget
+  error?: string
 }
 
 export interface DocumentOperationResult {
@@ -194,4 +226,5 @@ export interface PdfDocumentBridgeAdapter {
     count: number,
     mutatedBodyPages?: number[],
   ) => Promise<boolean> | boolean
+  goToPage?: (page: number) => void
 }

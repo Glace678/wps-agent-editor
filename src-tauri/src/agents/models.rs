@@ -423,6 +423,9 @@ pub struct AgentDocumentEvent {
     pub range: Option<Value>,
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
+    pub phase: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
     pub message: Option<String>,
 }
 

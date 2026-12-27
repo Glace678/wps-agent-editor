@@ -1,5 +1,13 @@
 import { create } from 'zustand'
-import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, ChatMessage } from '@/types/agent'
+import type {
+  AgentAttachment,
+  AgentCollaborationEvent,
+  AgentConfig,
+  AgentEditPolicy,
+  ChatMessage,
+  DocumentEditProposal,
+  DocumentProposalStatus,
+} from '@/types/agent'
 import type {
   CodexImportResult,
   ConversationMessage,
@@ -12,6 +20,49 @@ import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
 
 export const MAX_MESSAGES_PER_AGENT = 200
+export const MAX_DOCUMENT_PROPOSALS = 50
+export const AGENT_EDIT_POLICY_STORAGE_KEY = 'wae:agent-edit-policy'
+
+export type DocumentProposalDecision = 'approved' | 'rejected' | 'cancelled' | 'stale'
+
+const pendingProposalResolvers = new Map<string, (decision: DocumentProposalDecision) => void>()
+
+export function registerDocumentProposalWaiter(proposalId: string): Promise<DocumentProposalDecision> {
+  return new Promise<DocumentProposalDecision>((resolve) => {
+    const existing = pendingProposalResolvers.get(proposalId)
+    if (existing) {
+      existing('cancelled')
+    }
+    pendingProposalResolvers.set(proposalId, resolve)
+  })
+}
+
+function settleProposalResolver(proposalId: string, decision: DocumentProposalDecision): boolean {
+  const resolver = pendingProposalResolvers.get(proposalId)
+  if (!resolver) return false
+  pendingProposalResolvers.delete(proposalId)
+  resolver(decision)
+  return true
+}
+
+function loadPersistedEditPolicy(): AgentEditPolicy {
+  try {
+    if (typeof localStorage === 'undefined') return 'auto-apply'
+    const stored = localStorage.getItem(AGENT_EDIT_POLICY_STORAGE_KEY)
+    return stored === 'confirm' ? 'confirm' : 'auto-apply'
+  } catch {
+    return 'auto-apply'
+  }
+}
+
+function persistEditPolicy(policy: AgentEditPolicy): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(AGENT_EDIT_POLICY_STORAGE_KEY, policy)
+  } catch {
+    /* Best-effort persistence must not throw. */
+  }
+}
 
 const MAX_CLOSED_RUN_IDS = 64
 const closedRunIds = new Set<string>()
@@ -251,6 +302,8 @@ interface AgentState {
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
+  editPolicy: AgentEditPolicy
+  documentProposals: DocumentEditProposal[]
 
   setAgents: (agents: AgentConfig[]) => void
   setActiveAgentId: (id: string | null) => void
@@ -286,6 +339,19 @@ interface AgentState {
   addCollaborationEvent: (event: AgentCollaborationEvent) => void
   addCollaborationEventBatch: (events: ReadonlyArray<AgentCollaborationEvent>) => void
   clearCollaborationEvents: () => void
+  setEditPolicy: (policy: AgentEditPolicy) => void
+  upsertDocumentProposal: (proposal: DocumentEditProposal) => void
+  updateDocumentProposalStatus: (
+    operationId: string,
+    status: DocumentProposalStatus,
+    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt'>>,
+  ) => void
+  approveDocumentProposal: (id: string) => void
+  rejectDocumentProposal: (id: string) => void
+  cancelDocumentProposalsForRun: (runId: string) => void
+  cancelDocumentProposalByOperationId: (operationId: string) => void
+  invalidatePendingDocumentProposals: (reason?: 'stale' | 'cancelled', keepFilePath?: string | null) => void
+  clearDocumentProposals: () => void
 }
 
 function recordTruncationForAgent(
@@ -424,6 +490,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
+  editPolicy: loadPersistedEditPolicy(),
+  documentProposals: [],
 
   setAgents: (agents) => set((state) => {
     const validIds = new Set(agents.map((agent) => agent.id))
@@ -769,4 +837,86 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, events) }
   )),
   clearCollaborationEvents: () => set({ collaborationEvents: [] }),
+  setEditPolicy: (policy) => {
+    const normalized: AgentEditPolicy = policy === 'confirm' ? 'confirm' : 'auto-apply'
+    persistEditPolicy(normalized)
+    set({ editPolicy: normalized })
+  },
+  upsertDocumentProposal: (proposal) => set((state) => {
+    const idx = state.documentProposals.findIndex((item) => item.operationId === proposal.operationId)
+    const next = idx >= 0
+      ? state.documentProposals.map((item, i) => (i === idx ? proposal : item))
+      : [...state.documentProposals, proposal]
+    const trimmed = next.length > MAX_DOCUMENT_PROPOSALS
+      ? next.slice(next.length - MAX_DOCUMENT_PROPOSALS)
+      : next
+    return { documentProposals: trimmed }
+  }),
+  updateDocumentProposalStatus: (operationId, status, extra) => set((state) => {
+    const idx = state.documentProposals.findIndex((item) => item.operationId === operationId)
+    if (idx < 0) return state
+    const existing = state.documentProposals[idx]!
+    const next = [...state.documentProposals]
+    next[idx] = {
+      ...existing,
+      status,
+      updatedAt: extra?.updatedAt ?? Date.now(),
+      ...(extra?.error !== undefined ? { error: extra.error } : {}),
+    }
+    return { documentProposals: next }
+  }),
+  approveDocumentProposal: (operationId) => {
+    settleProposalResolver(operationId, 'approved')
+  },
+  rejectDocumentProposal: (operationId) => {
+    const settled = settleProposalResolver(operationId, 'rejected')
+    if (!settled) {
+      get().updateDocumentProposalStatus(operationId, 'rejected', { updatedAt: Date.now() })
+    }
+  },
+  cancelDocumentProposalsForRun: (runId) => {
+    const now = Date.now()
+    const matching = get().documentProposals.filter(
+      (proposal) => proposal.status === 'pending' && proposal.runId === runId,
+    )
+    for (const proposal of matching) {
+      if (!settleProposalResolver(proposal.operationId, 'cancelled')) {
+        get().updateDocumentProposalStatus(proposal.operationId, 'cancelled', { updatedAt: now })
+      }
+    }
+  },
+  cancelDocumentProposalByOperationId: (operationId) => {
+    const now = Date.now()
+    const matching = get().documentProposals.filter(
+      (proposal) => proposal.status === 'pending' && proposal.operationId === operationId,
+    )
+    for (const proposal of matching) {
+      if (!settleProposalResolver(proposal.operationId, 'cancelled')) {
+        get().updateDocumentProposalStatus(proposal.operationId, 'cancelled', { updatedAt: now })
+      }
+    }
+  },
+  invalidatePendingDocumentProposals: (reason = 'stale', keepFilePath = null) => {
+    const now = Date.now()
+    const keepKey = keepFilePath ? pathKey(keepFilePath) : null
+    const pending = get().documentProposals.filter((proposal) => {
+      if (proposal.status !== 'pending') return false
+      if (!keepKey) return true
+      const proposalPath = proposal.preview.filePath
+      if (!proposalPath) return true
+      return pathKey(proposalPath) !== keepKey
+    })
+    for (const proposal of pending) {
+      if (!settleProposalResolver(proposal.operationId, reason)) {
+        get().updateDocumentProposalStatus(proposal.operationId, reason, { updatedAt: now })
+      }
+    }
+  },
+  clearDocumentProposals: () => {
+    for (const [id, resolver] of [...pendingProposalResolvers.entries()]) {
+      pendingProposalResolvers.delete(id)
+      resolver('cancelled')
+    }
+    set({ documentProposals: [] })
+  },
 }))

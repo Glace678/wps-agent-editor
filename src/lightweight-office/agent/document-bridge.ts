@@ -5,12 +5,15 @@ import type {
   DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
+  DocumentLocateTarget,
+  DocumentOperationPreview,
   DocumentOperationResult,
   DocumentPosition,
   DocumentRange,
   PdfDocumentBridgeAdapter,
   PdfReplaceTextOptions,
 } from '@/types/document'
+import { generateDocumentPreview } from './document-preview'
 import { LiveOperationQueue } from './live-operation-queue'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
@@ -52,6 +55,12 @@ export type WordEditActionHandler = (
   action: WordEditMenuAction,
   options?: WordEditActionOptions,
 ) => boolean
+export type PlainTextLocateHandler = (target: {
+  line?: number
+  column?: number
+  offset?: number
+  searchText?: string
+}) => boolean
 export interface CodeEditorAdapter {
   getValue: () => string
   getPosition: () => { lineNumber: number; column: number } | null
@@ -100,6 +109,7 @@ const documentEventListeners = new Set<DocumentEventListener>()
 const identityResetListeners = new Set<IdentityResetListener>()
 const operationQueue = new LiveOperationQueue()
 let wordEditHandler: WordEditActionHandler | null = null
+let plainTextLocateHandler: PlainTextLocateHandler | null = null
 
 registerCacheEvictionParticipant({
   id: 'agentDocumentBridgeOperationQueue',
@@ -481,6 +491,199 @@ export const documentBridge = {
     return operationQueue.getSettledStats()
   },
 
+  setPlainTextLocateHandler(handler: PlainTextLocateHandler | null) {
+    plainTextLocateHandler = handler
+  },
+
+  emitEvent(
+    type: DocumentEvent['type'],
+    command: AgentEditCommand,
+    extra: Partial<DocumentEvent> = {},
+  ): DocumentEvent {
+    return emitDocumentEvent(type, command, extra)
+  },
+
+  async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
+    return generateDocumentPreview(
+      {
+        kind: state.kind,
+        filePath: state.filePath,
+        engine: engineForKind(state.kind),
+        revision: state.revision,
+        superdoc: state.superdoc,
+        workbook: state.workbook,
+        codeEditor: state.codeEditor,
+        pdfAdapter: state.pdfAdapter,
+        pdfText: state.pdfText,
+        plainText: state.plainText,
+      },
+      command,
+      normalizeBatchSubCommand,
+    )
+  },
+
+  async locate(target: DocumentLocateTarget): Promise<boolean> {
+    if (
+      target.filePath
+      && state.filePath
+      && !isSamePath(target.filePath, state.filePath)
+    ) {
+      return false
+    }
+
+    const locateCommand: AgentEditCommand = {
+      action: 'readDocument',
+      operationId: crypto.randomUUID(),
+      ...(target.searchText ? { text: target.searchText } : {}),
+    }
+
+    if (state.kind === 'word') {
+      const position = target.position
+      if (!position && !target.searchText) return false
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position,
+        text: target.searchText,
+      })
+      return true
+    }
+
+    if (state.kind === 'excel') {
+      const parsedRef = typeof target.position?.ref === 'string'
+        ? parseA1Ref(target.position.ref)
+        : null
+      const sheetName = target.position?.sheet ?? target.range?.start.sheet ?? parsedRef?.sheet
+      const startRow = target.range?.start.row ?? target.position?.row ?? parsedRef?.row
+      const startCol = target.range?.start.col ?? target.position?.col ?? parsedRef?.col
+      const endRow = target.range?.end?.row ?? startRow
+      const endCol = target.range?.end?.col ?? startCol
+      if (sheetName === undefined && (startRow === undefined || startCol === undefined)) {
+        return false
+      }
+
+      const position: DocumentPosition = {
+        ...(sheetName !== undefined ? { sheet: sheetName } : {}),
+        ...(startRow !== undefined ? { row: startRow } : {}),
+        ...(startCol !== undefined ? { col: startCol } : {}),
+        ...(startRow !== undefined && startCol !== undefined
+          ? { ref: target.position?.ref ?? formatA1Ref(startRow, startCol) }
+          : target.position?.ref
+            ? { ref: target.position.ref }
+            : {}),
+      }
+
+      if (state.workbook) {
+        try {
+          const allSheets = state.workbook.getAllSheets?.() ?? []
+          const targetSheet = sheetName
+            ? (allSheets.find((s) => s.name === sheetName)
+              ?? allSheets.find((s) => s.name?.toLowerCase() === sheetName.toLowerCase()))
+            : (allSheets.find((s) => Number(s.status) === 1) ?? allSheets[0])
+
+          if (targetSheet?.id && Number(targetSheet.status) !== 1 && typeof state.workbook.activateSheet === 'function') {
+            state.workbook.activateSheet({ id: targetSheet.id })
+          }
+
+          if (typeof startRow === 'number' && typeof startCol === 'number') {
+            const r0 = Math.max(0, Math.min(startRow, endRow ?? startRow))
+            const r1 = Math.max(r0, endRow ?? startRow)
+            const c0 = Math.max(0, Math.min(startCol, endCol ?? startCol))
+            const c1 = Math.max(c0, endCol ?? startCol)
+            const sheetOpts = targetSheet?.id ? { id: targetSheet.id } : undefined
+            if (typeof state.workbook.setSelection === 'function') {
+              state.workbook.setSelection([{ row: [r0, r1], column: [c0, c1] }], sheetOpts)
+            }
+            if (typeof state.workbook.scroll === 'function') {
+              state.workbook.scroll({
+                targetRow: Math.max(0, r0 - 2),
+                targetColumn: Math.max(0, c0 - 1),
+              })
+            }
+          }
+        } catch {
+          /* Best-effort direct workbook locate must not throw. */
+        }
+      }
+
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position,
+        ...(target.range ? { range: target.range } : {}),
+      })
+      return true
+    }
+
+    if (state.kind === 'pdf') {
+      const page = target.position?.page
+      if (typeof page !== 'number' || !Number.isFinite(page) || page < 1) return false
+      try {
+        state.pdfAdapter?.goToPage?.(page)
+      } catch {
+        /* Best-effort PDF page locate must not throw. */
+      }
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position: { page },
+        text: target.searchText,
+      })
+      return true
+    }
+
+    if (state.kind === 'text' && state.codeEditor) {
+      let lineNumber = target.position?.line
+      let column = target.position?.column ?? 1
+
+      if (lineNumber === undefined) {
+        const content = state.codeEditor.getValue()
+        let offset = target.position?.offset
+        if (offset === undefined && target.searchText) {
+          const idx = content.indexOf(target.searchText)
+          if (idx >= 0) offset = idx
+        }
+        if (typeof offset === 'number' && Number.isFinite(offset)) {
+          const clamped = Math.max(0, Math.min(offset, content.length))
+          const before = content.slice(0, clamped)
+          const parts = before.split('\n')
+          lineNumber = parts.length
+          column = (parts[parts.length - 1]?.length ?? 0) + 1
+        }
+      }
+
+      if (typeof lineNumber !== 'number' || !Number.isFinite(lineNumber)) return false
+      const maxLine = Math.max(1, state.codeEditor.getLineCount())
+      const clampedLine = Math.max(1, Math.min(Math.floor(lineNumber), maxLine))
+      const maxCol = Math.max(1, state.codeEditor.getLineMaxColumn(clampedLine))
+      const clampedCol = Math.max(1, Math.min(Math.floor(column), maxCol))
+      state.codeEditor.setPosition({ lineNumber: clampedLine, column: clampedCol })
+      state.codeEditor.revealPositionInCenter({ lineNumber: clampedLine, column: clampedCol })
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position: { line: clampedLine, column: clampedCol },
+        text: target.searchText,
+      })
+      return true
+    }
+
+    if (state.kind === 'text') {
+      const line = target.position?.line
+      const column = target.position?.column
+      const offset = target.position?.offset
+      const searchText = target.searchText
+      if (line === undefined && offset === undefined && !searchText) return false
+
+      const handled = plainTextLocateHandler
+        ? plainTextLocateHandler({ line, column, offset, searchText })
+        : true
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position: {
+          ...(line !== undefined ? { line } : {}),
+          ...(column !== undefined ? { column } : {}),
+          ...(offset !== undefined ? { offset } : {}),
+        },
+        text: searchText,
+      })
+      return handled
+    }
+
+    return false
+  },
+
   clear() {
     const wasNone = state.kind === 'none' && state.filePath === null
     changeIdentity('none', null)
@@ -498,6 +701,7 @@ export const documentBridge = {
     state.presentationText = ''
     state.plainText = ''
     wordEditHandler = null
+    plainTextLocateHandler = null
   },
 
   isAgentMutating(): boolean {

@@ -156,7 +156,9 @@ struct ActiveRun {
 struct PendingDocumentCommand {
     run_id: String,
     window_label: String,
+    operation_id: String,
     sender: oneshot::Sender<AppResult<Value>>,
+    approval_wait_tx: watch::Sender<document_tools::ApprovalWaitSignal>,
 }
 
 /// One cached rendered attachment result, tracked with a last-used timestamp so
@@ -486,6 +488,17 @@ impl AgentRuntime {
         let Some(event_type) = map_document_event_type(&event.event_type) else {
             return Err(AppError::invalid("Unknown Agent document event type"));
         };
+        if let Some(signal) = document_tools::approval_wait_signal_for_document_event(
+            &event.event_type,
+            event.phase.as_deref(),
+        ) {
+            self.set_pending_approval_wait(
+                &event.run_id,
+                window.label(),
+                event.operation_id.as_deref(),
+                signal,
+            );
+        }
         let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
         collaboration.timestamp = event.timestamp.unwrap_or_else(unix_millis);
         collaboration.operation_id = event.operation_id;
@@ -497,6 +510,7 @@ impl AgentRuntime {
         collaboration.base_revision = event.base_revision;
         collaboration.position = event.position;
         collaboration.range = event.range;
+        collaboration.phase = event.phase;
         collaboration.message = event.message;
         self.emit_event(window, &collaboration)
     }

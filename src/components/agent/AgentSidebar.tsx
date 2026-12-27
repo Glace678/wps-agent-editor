@@ -3,7 +3,7 @@ import { useEditorStore } from '@/stores/editor.store'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { Key, PanelRightClose, Users } from 'lucide-react'
+import { Key, PanelRightClose, ShieldCheck, Users, Zap } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { resolveMessagesForConversationSave, useAgentStore } from '@/stores/agent.store'
@@ -67,18 +67,19 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
     addCollaborationEvent, addCollaborationEventBatch, clearCollaborationEvents,
+    setEditPolicy,
   } = useAgentStore.getState()
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
     codexImportResult, isImportingCodex, isRunning, taskStatus, taskStatusTone, taskStatusRetryable,
-    activeRunId, isStopping,
+    activeRunId, isStopping, editPolicy,
   } = useAgentStore(useShallow((state) => ({
     agents: state.agents, activeAgentId: state.activeAgentId,
     activeConversationId: state.activeAgentId ? state.conversationIds[state.activeAgentId] : undefined,
     conversationSummaries: state.conversationSummaries, codexImportResult: state.codexImportResult,
     isImportingCodex: state.isImportingCodex, isRunning: state.isRunning, taskStatus: state.taskStatus,
     taskStatusTone: state.taskStatusTone, taskStatusRetryable: state.taskStatusRetryable,
-    activeRunId: state.activeRunId, isStopping: state.isStopping,
+    activeRunId: state.activeRunId, isStopping: state.isStopping, editPolicy: state.editPolicy,
   })))
   const collaborationEvents = useAgentStore((state) => collaborationMode ? state.collaborationEvents : emptyEvents)
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null)
@@ -736,6 +737,40 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant={editPolicy === 'confirm' ? 'secondary' : 'ghost'}
+                  size="icon"
+                  className={
+                    editPolicy === 'confirm'
+                      ? 'h-6 w-6 rounded-md border border-amber-500/40 bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300'
+                      : 'h-6 w-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }
+                  onClick={() => setEditPolicy(editPolicy === 'confirm' ? 'auto-apply' : 'confirm')}
+                  aria-pressed={editPolicy === 'confirm'}
+                  aria-label={editPolicy === 'confirm' ? t('agentUi.editPolicyConfirm') : t('agentUi.editPolicyAuto')}
+                  data-testid="agent-edit-policy-toggle"
+                  data-edit-policy={editPolicy}
+                >
+                  {editPolicy === 'confirm' ? (
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-[220px] rounded-xl border bg-popover px-3 py-1.5 text-center text-[11px] font-medium text-popover-foreground shadow-md">
+                <div className="font-semibold">
+                  {editPolicy === 'confirm' ? t('agentUi.editPolicyConfirm') : t('agentUi.editPolicyAuto')}
+                </div>
+                <div className="mt-0.5 text-[10px] font-normal text-muted-foreground">
+                  {editPolicy === 'confirm' ? t('agentUi.editPolicyTooltipConfirm') : t('agentUi.editPolicyTooltipAuto')}
+                </div>
+              </TooltipContent>
+            </Tooltip>
+
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button

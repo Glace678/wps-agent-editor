@@ -2432,7 +2432,7 @@ export function PdfViewer({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
-    selectFontFace, upsertText, withWorkerTextFonts,
+    selectFontFace, upsertText, withWorkerTextFonts, goToPage,
   })
 
   useEffect(() => {

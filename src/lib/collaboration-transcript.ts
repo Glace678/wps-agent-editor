@@ -50,6 +50,8 @@ export type SystemLineKey =
   | 'toolInvoked'
   | 'documentApplied'
   | 'documentRejected'
+  | 'approvalRequired'
+  | 'runPaused'
   | 'runComplete'
   | 'runCancelled'
   | 'conflict'
@@ -73,6 +75,8 @@ const SYSTEM_LINE_KEYS: readonly SystemLineKey[] = [
   'toolInvoked',
   'documentApplied',
   'documentRejected',
+  'approvalRequired',
+  'runPaused',
   'runComplete',
   'runCancelled',
   'conflict',
@@ -745,6 +749,16 @@ const TRANSCRIPT_HANDLERS: Partial<
   'agent-tool': onAgentTool,
   'document-operation-applied': onDocumentOperationApplied,
   'document-operation-rejected': onDocumentOperationRejected,
+  'approval-required': (event, ctx) => {
+    const agent = event.agentName || event.agentId || ''
+    const detail = event.content?.trim() || event.operationId || ''
+    ctx.pushSystem('approvalRequired', 'warning', { agent, detail })
+  },
+  'run-paused': (event, ctx) => {
+    if (event.phase === 'resumed') return
+    const agent = event.agentName || event.agentId || ''
+    ctx.pushSystem('runPaused', 'info', { agent })
+  },
   handoff: onHandoff,
   conflict: onConflict,
   'run-complete': onRunComplete,

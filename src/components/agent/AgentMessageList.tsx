@@ -3,14 +3,20 @@ import { Bot, Brain, Database, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { FileIcon } from '@/components/file-manager/FileIcon'
+import { useAgentStore } from '@/stores/agent.store'
 import type { ChatMessage } from '@/types/agent'
 import { AgentMarkdown } from './AgentMarkdown'
+import { DocumentProposalCard } from './DocumentProposalCard'
 
-type ListProps = { messages: ChatMessage[]; agentName: string; agentColor: string }
-type BubbleProps = Omit<ListProps, 'messages'> & { msg: ChatMessage; t: TranslationApi['t'] }
+type ListProps = { agentId?: string | null; messages: ChatMessage[]; agentName: string; agentColor: string }
+type BubbleProps = { agentName: string; agentColor: string; msg: ChatMessage; t: TranslationApi['t'] }
 
-export const AgentMessageList = memo(function AgentMessageList({ messages, agentName, agentColor }: ListProps) {
+export const AgentMessageList = memo(function AgentMessageList({ agentId, messages, agentName, agentColor }: ListProps) {
   const { t } = useTranslation()
+  const documentProposals = useAgentStore((state) => state.documentProposals)
+  const visibleProposals = agentId
+    ? documentProposals.filter((proposal) => !proposal.agentId || proposal.agentId === agentId)
+    : documentProposals
   return (
     <>
       {messages.map((msg, index) => (
@@ -21,6 +27,9 @@ export const AgentMessageList = memo(function AgentMessageList({ messages, agent
           agentColor={agentColor}
           t={t}
         />
+      ))}
+      {visibleProposals.map((proposal) => (
+        <DocumentProposalCard key={proposal.operationId} proposal={proposal} />
       ))}
     </>
   )

@@ -53,6 +53,7 @@ export interface UsePdfBridgeAdapterOptions {
     record: PdfTextAnnotationRecord,
     apply: (primaryBytes?: ArrayBuffer, auxFonts?: PdfAuxFontPayload[]) => Promise<T>,
   ) => Promise<T>
+  goToPage?: (page: number) => void
 }
 
 function normalizeFuzzyChar(ch: string): string {
@@ -1033,6 +1034,10 @@ export function createPdfBridgeAdapter(
         cachedExtractRef.current = null
         return { success: true, changed: true, page: pageIndex + 1, appliedSteps: 1 }
       })
+    },
+
+    goToPage(page: number) {
+      getOptions().goToPage?.(page)
     },
   }
 }

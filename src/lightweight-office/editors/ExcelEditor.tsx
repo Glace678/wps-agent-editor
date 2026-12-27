@@ -700,7 +700,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
 
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
-      if (event.engine !== 'excel' || event.type !== 'operation-applied') return
+      if (event.engine !== 'excel' || (event.type !== 'operation-applied' && event.type !== 'cursor-moved')) return
       const workbook = workbookRef.current
       if (!workbook) return
 
