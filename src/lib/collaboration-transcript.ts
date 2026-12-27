@@ -106,34 +106,79 @@ const OPERATION_FINALIZE_SUFFIX = /:(?:stripped|limit)$/
 const OPERATION_ROUND_OR_FINALIZE_SUFFIX = /:(?:\d+|stripped|limit)$/
 
 const MAX_SANITIZE_CACHE_ENTRIES = 256
+const MAX_SANITIZE_CACHE_BYTES = 512 * 1024
+const MAX_LIVE_SANITIZE_CACHE_BYTES = 256 * 1024
+
+interface StringCacheEntry {
+  value: string
+  bytes: number
+  lastAccessedAt: number
+}
 
 interface StringCache {
-  get(key: string): string | undefined
-  set(key: string, value: string): void
+  get(key: string, now?: number): string | undefined
+  set(key: string, value: string, now?: number): void
+  evictIdle(maxAgeMs: number, now?: number): number
   clear(): void
 }
 
-function createBoundedStringCache(maxEntries = MAX_SANITIZE_CACHE_ENTRIES): StringCache {
-  const cache = new Map<string, string>()
+function estimateStringCacheEntryBytes(key: string, value: string): number {
+  return (key.length + value.length) * 2
+}
+
+function createBoundedStringCache(
+  maxEntries = MAX_SANITIZE_CACHE_ENTRIES,
+  maxBytes = MAX_SANITIZE_CACHE_BYTES,
+): StringCache {
+  const entryCap = Math.max(0, Math.floor(maxEntries))
+  const byteCap = Math.max(0, Math.floor(maxBytes))
+  const cache = new Map<string, StringCacheEntry>()
+  let totalBytes = 0
+
   return {
-    get(key) {
+    get(key, now = Date.now()) {
       const hit = cache.get(key)
       if (hit === undefined) return undefined
+      hit.lastAccessedAt = now
       cache.delete(key)
       cache.set(key, hit)
-      return hit
+      return hit.value
     },
-    set(key, value) {
-      if (cache.has(key)) {
+    set(key, value, now = Date.now()) {
+      const entryBytes = estimateStringCacheEntryBytes(key, value)
+      const existing = cache.get(key)
+      if (existing !== undefined) {
         cache.delete(key)
-      } else if (cache.size >= maxEntries) {
-        const oldest = cache.keys().next().value
-        if (oldest !== undefined) cache.delete(oldest)
+        totalBytes -= existing.bytes
       }
-      cache.set(key, value)
+      if (entryCap <= 0 || byteCap <= 0 || entryBytes > byteCap) {
+        return
+      }
+      while (cache.size >= entryCap || totalBytes + entryBytes > byteCap) {
+        const oldest = cache.entries().next().value
+        if (oldest === undefined) break
+        const [oldestKey, oldestEntry] = oldest
+        cache.delete(oldestKey)
+        totalBytes -= oldestEntry.bytes
+      }
+      cache.set(key, { value, bytes: entryBytes, lastAccessedAt: now })
+      totalBytes += entryBytes
+    },
+    evictIdle(maxAgeMs, now = Date.now()) {
+      let evicted = 0
+      for (const [key, entry] of cache) {
+        if (now - entry.lastAccessedAt >= maxAgeMs) {
+          cache.delete(key)
+          totalBytes -= entry.bytes
+          evicted += 1
+        }
+      }
+      if (cache.size === 0) totalBytes = 0
+      return evicted
     },
     clear() {
       cache.clear()
+      totalBytes = 0
     },
   }
 }
@@ -792,12 +837,20 @@ export function buildCollaborationTranscript(
   return materializeVisibleTranscript(ctx.items, false)
 }
 
+export interface CollaborationTranscriptBuilderOptions {
+  maxSanitizeCacheEntries?: number
+  maxSanitizeCacheBytes?: number
+  maxLiveSanitizeCacheBytes?: number
+}
+
 export interface CollaborationTranscriptBuilder {
   update(
     events: AgentCollaborationEvent[],
     agents: AgentConfig[],
     mode: CollaborationMode,
   ): TranscriptItem[]
+  evictIdleCaches(maxAgeMs: number, now?: number): number
+  clearCaches(): void
   reset(): void
 }
 
@@ -836,10 +889,17 @@ function canUpdateStreamInPlace(
  * back to a full rebuild on truncation (`events-truncated`) or prefix reset.
  */
 export function createCollaborationTranscriptBuilder(
-  maxSanitizeCacheEntries = MAX_SANITIZE_CACHE_ENTRIES,
+  optionsOrMaxEntries: number | CollaborationTranscriptBuilderOptions = MAX_SANITIZE_CACHE_ENTRIES,
 ): CollaborationTranscriptBuilder {
-  const fenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
-  const liveFenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
+  const options = typeof optionsOrMaxEntries === 'number'
+    ? { maxSanitizeCacheEntries: optionsOrMaxEntries }
+    : optionsOrMaxEntries
+  const maxEntries = options.maxSanitizeCacheEntries ?? MAX_SANITIZE_CACHE_ENTRIES
+  const maxBytes = options.maxSanitizeCacheBytes ?? MAX_SANITIZE_CACHE_BYTES
+  const maxLiveBytes = options.maxLiveSanitizeCacheBytes ?? MAX_LIVE_SANITIZE_CACHE_BYTES
+
+  const fenceCache = createBoundedStringCache(maxEntries, maxBytes)
+  const liveFenceCache = createBoundedStringCache(maxEntries, maxLiveBytes)
 
   const sanitizers: TextSanitizers = {
     stripToolFences(text) {
@@ -879,6 +939,7 @@ export function createCollaborationTranscriptBuilder(
     agents: AgentConfig[],
     mode: CollaborationMode,
   ): TranscriptItem[] => {
+    liveFenceCache.clear()
     const nextCtx = createTranscriptContext(agents, mode, sanitizers)
     for (const event of events) {
       TRANSCRIPT_HANDLERS[event.type]?.(event, nextCtx)
@@ -893,8 +954,25 @@ export function createCollaborationTranscriptBuilder(
     return prevVisible
   }
 
+  const reset = () => {
+    ctx = null
+    prevEventsRef = null
+    prevEventsSnapshot = []
+    prevAgents = null
+    prevMode = null
+    prevVisible = []
+    visibleIndexByKey = new Map()
+    fenceCache.clear()
+    liveFenceCache.clear()
+  }
+
   return {
     update(events, agents, mode) {
+      if (events.length === 0) {
+        reset()
+        return prevVisible
+      }
+
       if (
         ctx !== null
         && events === prevEventsRef
@@ -971,16 +1049,13 @@ export function createCollaborationTranscriptBuilder(
       rebuildVisibleIndex(prevVisible)
       return prevVisible
     },
-    reset() {
-      ctx = null
-      prevEventsRef = null
-      prevEventsSnapshot = []
-      prevAgents = null
-      prevMode = null
-      prevVisible = []
-      visibleIndexByKey = new Map()
+    evictIdleCaches(maxAgeMs, now) {
+      return fenceCache.evictIdle(maxAgeMs, now) + liveFenceCache.evictIdle(maxAgeMs, now)
+    },
+    clearCaches() {
       fenceCache.clear()
       liveFenceCache.clear()
     },
+    reset,
   }
 }

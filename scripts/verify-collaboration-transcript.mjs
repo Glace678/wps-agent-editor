@@ -857,5 +857,147 @@ for (const testCase of CASES) {
   console.log('PASS: incremental builder parity across all golden cases, in-place stream updates, truncation, and reset')
 }
 
+// ---- cache byte budget, oversized skip, empty reset, and idle eviction ------
+{
+  const runStart = { type: 'run-start', runId: 'cache-r', content: 'cache test' }
+  const agentStart = {
+    type: 'agent-start',
+    runId: 'cache-r',
+    operationId: 'start:gpt:c1:0',
+    agentId: 'gpt',
+    agentName: 'GPT助手',
+  }
+
+  // 1. Byte budget enforces UTF-16 byte cap ((key.length + value.length) * 2) via LRU eviction.
+  // Each plain 20-char message occupies (20 + 20) * 2 = 80 bytes; a 160-byte cap retains at most 2 entries.
+  const byteBounded = createCollaborationTranscriptBuilder({
+    maxSanitizeCacheEntries: 32,
+    maxSanitizeCacheBytes: 160,
+    maxLiveSanitizeCacheBytes: 160,
+  })
+  const msgA = 'A'.repeat(20) // 80 bytes
+  const msgB = 'B'.repeat(20) // 80 bytes
+  const msgC = 'C'.repeat(20) // 80 bytes
+  const msgD = 'D'.repeat(20) // 80 bytes
+  byteBounded.update([
+    runStart,
+    agentStart,
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgA },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgB },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgC },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgD },
+  ], AGENTS, 'directed')
+  const retainedAfterByteCap = byteBounded.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions++
+  if (retainedAfterByteCap !== 2) {
+    fail(`cache byte budget :: expected 2 retained entries under 160-byte cap, got ${retainedAfterByteCap}`)
+  }
+
+  // 2. Oversized single entry skips cache write without evicting existing entries or looping.
+  const oversizeBuilder = createCollaborationTranscriptBuilder({
+    maxSanitizeCacheEntries: 32,
+    maxSanitizeCacheBytes: 160,
+    maxLiveSanitizeCacheBytes: 160,
+  })
+  const small1 = 'S'.repeat(15) // 60 bytes
+  const small2 = 'T'.repeat(15) // 60 bytes
+  const oversized = `${'X'.repeat(80)}\n\`\`\`tool {"tool":"web_search"}\n\`\`\`` // > 160 bytes
+  const oversizeItems = oversizeBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: small1 },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: small2 },
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: oversized },
+  ], AGENTS, 'directed')
+  const oversizeBubbles = speechOf(oversizeItems, 'gpt')
+  const retainedAfterOversize = oversizeBuilder.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions += 2
+  if (oversizeBubbles.at(-1)?.text !== 'X'.repeat(80)) {
+    fail('cache oversized skip :: oversized entry must still return sanitized output accurately')
+  }
+  if (retainedAfterOversize !== 2) {
+    fail(`cache oversized skip :: oversized live entry must not evict existing 2 entries, got ${retainedAfterOversize}`)
+  }
+
+  // 3. update([], agents, mode) automatically resets and clears both caches.
+  const emptyResetBuilder = createCollaborationTranscriptBuilder()
+  emptyResetBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '流式前缀1' },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: '完成消息1' },
+  ], AGENTS, 'directed')
+  const emptyOut = emptyResetBuilder.update([], AGENTS, 'directed')
+  const remainingAfterEmpty = emptyResetBuilder.evictIdleCaches(0, Date.now() + 10)
+  const rebuiltAfterEmpty = emptyResetBuilder.update([runStart], AGENTS, 'directed')
+  totalAssertions += 3
+  if (emptyOut.length !== 0) {
+    fail('cache empty reset :: update([], agents, mode) must return an empty array')
+  }
+  if (remainingAfterEmpty !== 0) {
+    fail(`cache empty reset :: update([], agents, mode) must clear all caches, got ${remainingAfterEmpty} remaining`)
+  }
+  if (rebuiltAfterEmpty.length !== 1 || rebuiltAfterEmpty[0].kind !== 'task') {
+    fail('cache empty reset :: builder must rebuild cleanly after empty reset')
+  }
+
+  // 4. fullRebuild clears liveFenceCache while preserving correct output.
+  const rebuildBuilder = createCollaborationTranscriptBuilder()
+  const streamBase = [
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '流式帧1' },
+  ]
+  rebuildBuilder.update(streamBase, AGENTS, 'directed')
+  rebuildBuilder.update([
+    streamBase[0],
+    streamBase[1],
+    { ...streamBase[2], content: '流式帧1+2' },
+  ], AGENTS, 'directed')
+  // Trigger fullRebuild via mode change without any stream events.
+  rebuildBuilder.update([runStart], AGENTS, 'parallel')
+  const remainingAfterFullRebuild = rebuildBuilder.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions++
+  if (remainingAfterFullRebuild !== 0) {
+    fail(`cache fullRebuild :: liveFenceCache must be cleared on fullRebuild, got ${remainingAfterFullRebuild} remaining`)
+  }
+
+  // 5. evictIdleCaches respects maxAgeMs and clearCaches clears all entries.
+  const idleBuilder = createCollaborationTranscriptBuilder()
+  const nowBefore = Date.now()
+  idleBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '活跃流式内容' },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: '活跃完成内容' },
+  ], AGENTS, 'directed')
+  const evictedFresh = idleBuilder.evictIdleCaches(60_000, nowBefore + 1_000)
+  const evictedStale = idleBuilder.evictIdleCaches(60_000, Date.now() + 120_000)
+  const evictedAfterStale = idleBuilder.evictIdleCaches(0, Date.now() + 120_000)
+  totalAssertions += 3
+  if (evictedFresh !== 0) {
+    fail(`cache idle eviction :: fresh entries should not be evicted, got ${evictedFresh}`)
+  }
+  if (evictedStale !== 2) {
+    fail(`cache idle eviction :: expected 2 stale entries evicted, got ${evictedStale}`)
+  }
+  if (evictedAfterStale !== 0) {
+    fail(`cache idle eviction :: expected 0 entries after stale eviction, got ${evictedAfterStale}`)
+  }
+
+  idleBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '待清空流式内容' },
+  ], AGENTS, 'directed')
+  idleBuilder.clearCaches()
+  const remainingAfterClear = idleBuilder.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions++
+  if (remainingAfterClear !== 0) {
+    fail(`cache clearCaches :: expected 0 entries after clearCaches(), got ${remainingAfterClear}`)
+  }
+  console.log('PASS: cache byte budget, oversized skip, empty reset, fullRebuild live clear, and idle eviction')
+}
+
 console.log(`\n${CASES.length} golden cases, ${totalAssertions} assertions, ${failures} failure(s)`)
 process.exit(failures ? 1 : 0)

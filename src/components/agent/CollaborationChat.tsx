@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef } from 'react'
+import { memo, useEffect, useId, useMemo, useRef } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -19,6 +19,7 @@ import { AnimatedEllipsis } from '@/components/ui/animated-ellipsis'
 import { ProviderLogo } from './ProviderLogo'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import {
   createCollaborationTranscriptBuilder,
   isSystemLineKey,
@@ -284,10 +285,26 @@ export function CollaborationChat({
     [providers],
   )
 
+  const cacheParticipantId = `collaborationTranscript:${useId()}`
   const transcriptBuilderRef = useRef<CollaborationTranscriptBuilder | null>(null)
   if (!transcriptBuilderRef.current) {
     transcriptBuilderRef.current = createCollaborationTranscriptBuilder()
   }
+
+  useEffect(() => {
+    const unregisterCache = registerCacheEvictionParticipant({
+      id: cacheParticipantId,
+      evictIdle: (maxAgeMs, now) =>
+        transcriptBuilderRef.current?.evictIdleCaches(maxAgeMs, now) ?? 0,
+      clear: () => {
+        transcriptBuilderRef.current?.clearCaches()
+      },
+    })
+    return () => {
+      unregisterCache()
+      transcriptBuilderRef.current?.reset()
+    }
+  }, [cacheParticipantId])
 
   const items = useMemo(
     () => transcriptBuilderRef.current!.update(events, agents, mode),
