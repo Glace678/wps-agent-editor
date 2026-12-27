@@ -2668,17 +2668,12 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
         if (failOnWriteCall !== null && setCalls === failOnWriteCall) {
           throw new Error('SIMULATED_WRITE_ERROR')
         }
-        if (
-          failOnRollbackWrite
-          && (v === 'orig-A1' || (typeof v === 'object' && v !== null && (v as { v?: unknown }).v === 'orig-A1'))
-        ) {
+        if (failOnRollbackWrite && v === 'orig-A1') {
           throw new Error('SIMULATED_ROLLBACK_ERROR')
         }
         while (sheetData.length <= r) sheetData.push([])
         if (v === null) {
           sheetData[r][c] = null
-        } else if (typeof v === 'object') {
-          sheetData[r][c] = { ...(v as Record<string, unknown>) }
         } else if (typeof v === 'string' && v.startsWith('=')) {
           sheetData[r][c] = { f: v, v: 42, m: '42' }
         } else {

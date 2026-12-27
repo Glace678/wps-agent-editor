@@ -391,6 +391,31 @@ function cloneCellSnapshot(value: unknown): unknown {
   return out
 }
 
+const PLAIN_CELL_KEYS = new Set(['v', 'm', 'f'])
+
+function readRawCell(sheetObj: any, row: number, col: number): unknown {
+  const hasMatrixData = Array.isArray(sheetObj?.data) && sheetObj.data.length > 0
+  if (hasMatrixData) {
+    const fromData = sheetObj.data[row]?.[col]
+    if (fromData != null) return fromData
+  } else if (Array.isArray(sheetObj?.celldata)) {
+    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
+    if (entry?.v != null) return entry.v
+  }
+  return null
+}
+
+function shouldPreserveCellObject(cell: unknown): boolean {
+  if (!cell || typeof cell !== 'object') return false
+  const record = cell as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!PLAIN_CELL_KEYS.has(key) && record[key] !== undefined) {
+      return true
+    }
+  }
+  return false
+}
+
 function snapshotCellValue(
   workbook: WorkbookInstance,
   sheetObj: any,
@@ -398,17 +423,9 @@ function snapshotCellValue(
   row: number,
   col: number,
 ): unknown {
-  const hasMatrixData = Array.isArray(sheetObj?.data) && sheetObj.data.length > 0
-  if (hasMatrixData) {
-    const fromData = sheetObj.data[row]?.[col]
-    if (fromData != null) {
-      return cloneCellSnapshot(fromData)
-    }
-  } else if (Array.isArray(sheetObj?.celldata)) {
-    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
-    if (entry?.v != null) {
-      return cloneCellSnapshot(entry.v)
-    }
+  const rawCell = readRawCell(sheetObj, row, col)
+  if (shouldPreserveCellObject(rawCell)) {
+    return cloneCellSnapshot(rawCell)
   }
   const existingFormula = readExistingFormula(workbook, sheetObj, sheetId, row, col)
   if (existingFormula) {
@@ -419,8 +436,15 @@ function snapshotCellValue(
       const v = workbook.getCellValue(row, col, sheetId ? { id: sheetId, type: 'v' } : { type: 'v' })
       if (v !== undefined && v !== null) return v
     } catch {
-      // fall back to null when cell cannot be read
+      // fall back to matrix inspection
     }
+  }
+  if (rawCell != null) {
+    if (typeof rawCell !== 'object') return rawCell
+    const inlineStr = extractInlineStringText(rawCell)
+    if (inlineStr !== null) return inlineStr
+    const v = (rawCell as { v?: unknown }).v
+    if (v !== undefined && v !== null) return v
   }
   return null
 }
