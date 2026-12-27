@@ -1,5 +1,6 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -663,25 +664,39 @@ function useFormattingTier(ref: RefObject<HTMLDivElement>, layoutKey?: string | 
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
+    let rafId: number | null = null
     const update = () => {
       const next = formattingTierFromWidth(element.clientWidth)
       // Detached nodes / remount frames report 0 — keep last good tier (icons stay visible).
       if (next === null) return
       setTier(next)
     }
+    const scheduleUpdate = () => {
+      if (rafId !== null) return
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null
+        update()
+      })
+    }
     update()
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    window.addEventListener('resize', update)
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(scheduleUpdate)
+      observer.observe(element)
+      return () => {
+        if (rafId !== null) window.cancelAnimationFrame(rafId)
+        observer.disconnect()
+      }
+    }
+    window.addEventListener('resize', scheduleUpdate)
     return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', update)
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
+      window.removeEventListener('resize', scheduleUpdate)
     }
   }, [ref, layoutKey])
   return tier
 }
 
-export function NotepadCommandBar(props: NotepadCommandBarProps) {
+export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadCommandBarProps) {
   const { t, language } = useTranslation()
   const barRef = useRef<HTMLDivElement>(null)
   // Re-measure when language changes (menu label widths change); do not remount the bar.
@@ -1032,4 +1047,5 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
       )}
     </TooltipProvider>
   )
-}
+})
+NotepadCommandBar.displayName = 'NotepadCommandBar'

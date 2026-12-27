@@ -1853,6 +1853,56 @@ export function TextEditor({
     () => getCursorPosition(text, selection.start),
     [selection.start, text],
   )
+  const cursorLineRef = useRef(cursor.line)
+  cursorLineRef.current = cursor.line
+
+  const handleNewWindow = useCallback(() => {
+    void desktopApi.app.newWindow()
+  }, [])
+  const handleOpen = useCallback(() => {
+    void openDocument()
+  }, [openDocument])
+  const handleOpenRecent = useCallback((path: string) => {
+    void openRecentDocument(path)
+  }, [openRecentDocument])
+  const handleSave = useCallback(() => {
+    void userSave(() => saveDocument(false))
+  }, [saveDocument, userSave])
+  const handleSaveAll = useCallback(() => {
+    void userSave(saveAllDocuments)
+  }, [saveAllDocuments, userSave])
+  const handlePageSetup = useCallback(() => setPageSetupOpen(true), [])
+  const handleCut = useCallback(() => {
+    void cutSelection()
+  }, [cutSelection])
+  const handleCopy = useCallback(() => {
+    void copySelection()
+  }, [copySelection])
+  const handlePaste = useCallback(() => {
+    void paste()
+  }, [paste])
+  const handleFind = useCallback(() => openFind(false), [openFind])
+  const handleFindNext = useCallback(() => navigateFind(1), [navigateFind])
+  const handleFindPrevious = useCallback(() => navigateFind(-1), [navigateFind])
+  const handleReplace = useCallback(() => openFind(true), [openFind])
+  const handleGoTo = useCallback(() => {
+    setGoToLine(String(cursorLineRef.current))
+    setGoToOpen(true)
+  }, [])
+  const handleSelectAll = useCallback(() => {
+    focusSelection(0, textRef.current.length)
+  }, [focusSelection])
+  const handleClearFormat = useCallback(() => {
+    formatText('clear-format')
+  }, [formatText])
+  const handleFont = useCallback(() => {
+    setSettingsInitialSection('font')
+    setSettingsOpen(true)
+  }, [setSettingsOpen])
+  const handleSettings = useCallback(() => {
+    setSettingsInitialSection(undefined)
+    setSettingsOpen(true)
+  }, [setSettingsOpen])
 
   if (error) {
     return (
@@ -1948,39 +1998,33 @@ export function TextEditor({
         markdownView={markdownView}
         onNew={newDocument}
         onNewMarkdown={newMarkdownDocument}
-        onNewWindow={() => void desktopApi.app.newWindow()}
-        onOpen={() => void openDocument()}
-        onOpenRecent={(path) => void openRecentDocument(path)}
-        onSave={() => void userSave(() => saveDocument(false))}
+        onNewWindow={handleNewWindow}
+        onOpen={handleOpen}
+        onOpenRecent={handleOpenRecent}
+        onSave={handleSave}
         onSaveAs={requestSaveAs}
-        onSaveAll={() => void userSave(saveAllDocuments)}
-        onPageSetup={() => setPageSetupOpen(true)}
+        onSaveAll={handleSaveAll}
+        onPageSetup={handlePageSetup}
         onPrint={printDocument}
         onClose={onShellCloseTab ?? closeDocument}
         onCloseWindow={closeWindow}
         onExit={exitApplication}
         onUndo={undo}
         onRedo={redo}
-        onCut={() => void cutSelection()}
-        onCopy={() => void copySelection()}
-        onPaste={() => void paste()}
+        onCut={handleCut}
+        onCopy={handleCopy}
+        onPaste={handlePaste}
         onDelete={deleteSelection}
-        onFind={() => openFind(false)}
-        onFindNext={() => navigateFind(1)}
-        onFindPrevious={() => navigateFind(-1)}
-        onReplace={() => openFind(true)}
-        onGoTo={() => {
-          setGoToLine(String(cursor.line))
-          setGoToOpen(true)
-        }}
-        onSelectAll={() => focusSelection(0, textRef.current.length)}
+        onFind={handleFind}
+        onFindNext={handleFindNext}
+        onFindPrevious={handleFindPrevious}
+        onReplace={handleReplace}
+        onGoTo={handleGoTo}
+        onSelectAll={handleSelectAll}
         onTimeDate={insertTimeDate}
-        onClearFormat={() => formatText('clear-format')}
+        onClearFormat={handleClearFormat}
         onSearchWeb={openBing}
-        onFont={() => {
-          setSettingsInitialSection('font')
-          setSettingsOpen(true)
-        }}
+        onFont={handleFont}
         onToggleWrap={preferences.onWordWrapChange}
         onToggleStatusBar={toggleStatusBar}
         onZoomIn={zoomIn}
@@ -1989,10 +2033,7 @@ export function TextEditor({
         onMarkdownView={setMarkdownView}
         onFormat={formatText}
         onInsertTable={insertTable}
-        onSettings={() => {
-          setSettingsInitialSection(undefined)
-          setSettingsOpen(true)
-        }}
+        onSettings={handleSettings}
       />
 
       {findOpen && (
