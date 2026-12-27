@@ -578,20 +578,13 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     [getLimits, persistCollapse, persistSizes],
   )
 
-  const setLeftCompactSize = useCallback(() => {
-    const { maxLeft } = getLimits()
-    const compactWidth = clamp(LEFT_COMPACT_RESTORE_WIDTH, MIN_LEFT_WIDTH, maxLeft)
-    const nextSizes = { ...sizesRef.current, left: compactWidth }
-
-    sizesRef.current = nextSizes
-    setSizes(nextSizes)
-    persistSizes(nextSizes)
-  }, [getLimits, persistSizes])
-
-  const setRightCompactSize = useCallback(() => {
-    const { maxRight } = getLimits()
-    const compactWidth = clamp(RIGHT_COMPACT_RESTORE_WIDTH, MIN_RIGHT_WIDTH, maxRight)
-    const nextSizes = { ...sizesRef.current, right: compactWidth }
+  const setCompactSize = useCallback((side: 'left' | 'right') => {
+    const { maxLeft, maxRight } = getLimits()
+    const targetWidth = side === 'left' ? LEFT_COMPACT_RESTORE_WIDTH : RIGHT_COMPACT_RESTORE_WIDTH
+    const minWidth = side === 'left' ? MIN_LEFT_WIDTH : MIN_RIGHT_WIDTH
+    const maxWidth = side === 'left' ? maxLeft : maxRight
+    const compactWidth = clamp(targetWidth, minWidth, maxWidth)
+    const nextSizes = { ...sizesRef.current, [side]: compactWidth }
 
     sizesRef.current = nextSizes
     setSizes(nextSizes)
@@ -599,14 +592,14 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
   }, [getLimits, persistSizes])
 
   const expandLeftCompact = useCallback(() => {
-    setLeftCompactSize()
+    setCompactSize('left')
     expandLeft()
-  }, [expandLeft, setLeftCompactSize])
+  }, [expandLeft, setCompactSize])
 
   const expandRightCompact = useCallback(() => {
-    setRightCompactSize()
+    setCompactSize('right')
     expandRight()
-  }, [expandRight, setRightCompactSize])
+  }, [expandRight, setCompactSize])
 
   /** 键盘微调面板宽度：delta 为像素增量（Home/End 传 ±Infinity 夹到边界）。 */
   const nudgePanelWidth = useCallback((side: 'left' | 'right', delta: number) => {
@@ -639,9 +632,9 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
       case 'ArrowRight': {
         event.preventDefault()
         // 左栏：右键加宽、左键收窄；右栏相反。
-        const direction = side === 'left'
-          ? (event.key === 'ArrowRight' ? 1 : -1)
-          : (event.key === 'ArrowLeft' ? 1 : -1)
+        const isExpanding = (side === 'left' && event.key === 'ArrowRight')
+          || (side === 'right' && event.key === 'ArrowLeft')
+        const direction = isExpanding ? 1 : -1
         nudgePanelWidth(side, direction * step)
         break
       }
