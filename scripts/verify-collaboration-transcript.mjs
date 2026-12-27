@@ -7,6 +7,7 @@
 // out of the return value, so hiding is pinned by asserting the item key was
 // consumed (a gap in the `item-<n>` sequence) while later items still exist --
 // that distinguishes "created then hidden" from "never created".
+import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
 
@@ -596,6 +597,76 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'empty agent-message and agent-complete settle typing with no zombie rows',
+    events: [
+      { type: 'run-start', runId: 't3a', content: '执行工具' },
+      { type: 'agent-start', runId: 't3a', operationId: 'start:gpt:tok1:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-message', runId: 't3a', operationId: 'message:gpt:tok1:0', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+      { type: 'agent-complete', runId: 't3a', operationId: 'complete:gpt:tok1', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ],
+    expect: (items) => [
+      [!items.some((i) => i.kind === 'typing'), 'typing row is settled by empty agent-message / agent-complete'],
+      [!items.some((i) => i.kind === 'speech'), 'no empty speech bubble is created'],
+      [kinds(items).join() === 'task', 'only task row remains'],
+    ],
+  },
+
+  {
+    name: 'streamed prose followed by empty agent-message and agent-complete leaves no streaming or typing residue',
+    events: [
+      { type: 'run-start', runId: 't3b', content: '流式空结算' },
+      { type: 'agent-start', runId: 't3b', operationId: 'start:gpt:tok2:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-stream', runId: 't3b', operationId: 'stream:gpt:tok2:0', agentId: 'gpt', agentName: 'GPT助手', content: '临时流式草稿' },
+      { type: 'agent-message', runId: 't3b', operationId: 'message:gpt:tok2:0', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+      { type: 'agent-complete', runId: 't3b', operationId: 'complete:gpt:tok2', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ],
+    expect: (items) => [
+      [!items.some((i) => i.kind === 'typing'), 'no typing row survives empty agent-message + agent-complete'],
+      [!items.some((i) => i.kind === 'speech' && i.streaming), 'no streaming: true bubble survives'],
+      [!items.some((i) => i.kind === 'speech'), 'streamed bubble is hidden when finalized with empty message'],
+    ],
+  },
+
+  {
+    name: 'agent-complete settles still-streaming bubble and per-invocation typing without affecting concurrent invocation',
+    events: [
+      { type: 'agent-start', runId: 't3c', operationId: 'start:gpt:tokA:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-stream', runId: 't3c', operationId: 'stream:gpt:tokA:0', agentId: 'gpt', agentName: 'GPT助手', content: '已完成草稿' },
+      { type: 'agent-start', runId: 't3c', operationId: 'start:gpt:tokB:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-stream', runId: 't3c', operationId: 'stream:gpt:tokB:0', agentId: 'gpt', agentName: 'GPT助手', content: '并发进行中' },
+      { type: 'agent-complete', runId: 't3c', operationId: 'complete:gpt:tokA', agentId: 'gpt', agentName: 'GPT助手', content: '已完成草稿' },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'gpt')
+      return [
+        [bubbles.length === 2, 'both invocations retain their bubbles'],
+        [bubbles[0].text === '已完成草稿' && bubbles[0].streaming === false, 'tokA streaming bubble is settled by agent-complete'],
+        [bubbles[1].text === '并发进行中' && bubbles[1].streaming === true, 'concurrent tokB streaming bubble stays untouched'],
+        [!items.some((i) => i.kind === 'typing'), 'no typing rows remain'],
+      ]
+    },
+  },
+
+  {
+    name: 'agent-complete after an earlier finalized turn preserves prior speech and clears new turn typing',
+    events: [
+      { type: 'run-start', runId: 't3d', content: '多轮对话' },
+      { type: 'agent-start', runId: 't3d', operationId: 'start:gpt:tokPrev:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-message', runId: 't3d', operationId: 'message:gpt:tokPrev:0', agentId: 'gpt', agentName: 'GPT助手', content: '第一轮正常回复' },
+      { type: 'agent-complete', runId: 't3d', operationId: 'complete:gpt:tokPrev', agentId: 'gpt', agentName: 'GPT助手', content: '第一轮正常回复' },
+      { type: 'agent-start', runId: 't3d', operationId: 'start:gpt:tokNext:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-complete', runId: 't3d', operationId: 'complete:gpt:tokNext', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'gpt')
+      return [
+        [bubbles.length === 1 && bubbles[0].text === '第一轮正常回复' && bubbles[0].streaming === false, 'earlier finalized speech bubble is preserved'],
+        [!items.some((i) => i.kind === 'typing'), 'subsequent empty-turn typing row is settled by agent-complete'],
+      ]
+    },
+  },
 ]
 
 let failures = 0
@@ -682,6 +753,7 @@ const unitAssertions = [
   [normalizeInvocationKey('start:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips start: prefix'],
   [normalizeInvocationKey('question:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips question: prefix'],
   [normalizeInvocationKey('answer:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips answer: prefix'],
+  [normalizeInvocationKey('complete:writer:tokA') === 'writer:tokA', 'normalizeInvocationKey strips complete: prefix'],
   [normalizeInvocationKey('op-1') === 'op-1', 'normalizeInvocationKey preserves unprefixed operationId'],
   [normalizeInvocationKey('') === undefined && normalizeInvocationKey(undefined) === undefined, 'normalizeInvocationKey returns undefined for empty or absent input'],
   [Math.abs(cacheSummaryWithWrite.hitRate - (100 / 600)) < 1e-9, 'summarizeCollaborationCacheUsage includes cacheWriteTokens in hitRate denominator'],
@@ -854,7 +926,65 @@ for (const testCase of CASES) {
   if (normalizeForCompare(afterReset) !== normalizeForCompare(pureReset)) {
     fail('incremental parity :: reset to new run must match buildCollaborationTranscript')
   }
-  console.log('PASS: incremental builder parity across all golden cases, in-place stream updates, truncation, and reset')
+  // Verify pure-tool invisible agent-stream fast path parity (deepStrictEqual)
+  // and cached output reuse without triggering fullRebuild.
+  {
+    const toolBuilder = createCollaborationTranscriptBuilder()
+    const baseEvents = [
+      { type: 'run-start', runId: 'r-tool', content: '纯工具流式' },
+      { type: 'agent-start', runId: 'r-tool', operationId: 'start:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手' },
+    ]
+    const chunks = [
+      '```tool',
+      '```tool\n{"tool":"doc_edit",',
+      '```tool\n{"tool":"doc_edit","args":{"text":"chunk-1"}}',
+      '```tool\n{"tool":"doc_edit","args":{"text":"chunk-1-chunk-2"}}\n```',
+    ]
+    let events = [
+      ...baseEvents,
+      { type: 'agent-stream', runId: 'r-tool', operationId: 'stream:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: chunks[0] },
+    ]
+    let prevOut = toolBuilder.update(events, AGENTS, 'directed')
+    totalAssertions++
+    assert.deepStrictEqual(prevOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+
+    for (let c = 1; c < chunks.length; c++) {
+      events = [
+        ...baseEvents,
+        { type: 'agent-stream', runId: 'r-tool', operationId: 'stream:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: chunks[c] },
+      ]
+      const nextOut = toolBuilder.update(events, AGENTS, 'directed')
+      totalAssertions += 2
+      if (nextOut !== prevOut) {
+        fail(`incremental parity :: invisible pure-tool stream chunk ${c} should reuse cached transcript without fullRebuild`)
+      }
+      assert.deepStrictEqual(nextOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+      prevOut = nextOut
+    }
+
+    // Transition from invisible tool fence to visible trailing prose must fall back cleanly.
+    events = [
+      ...baseEvents,
+      { type: 'agent-stream', runId: 'r-tool', operationId: 'stream:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: `${chunks.at(-1)}\n已完成编辑` },
+    ]
+    const visibleOut = toolBuilder.update(events, AGENTS, 'directed')
+    totalAssertions += 2
+    assert.deepStrictEqual(visibleOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+    if (speechOf(visibleOut, 'gpt')[0]?.text !== '已完成编辑') {
+      fail('incremental parity :: pure-tool stream transitioning to visible prose must materialize speech bubble')
+    }
+
+    // Finalize with empty agent-message + agent-complete and verify parity.
+    events = [
+      ...events,
+      { type: 'agent-message', runId: 'r-tool', operationId: 'message:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+      { type: 'agent-complete', runId: 'r-tool', operationId: 'complete:gpt:tokT', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ]
+    const settledOut = toolBuilder.update(events, AGENTS, 'directed')
+    totalAssertions++
+    assert.deepStrictEqual(settledOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+  }
+  console.log('PASS: incremental builder parity across all golden cases, in-place stream updates, pure-tool fast path, truncation, and reset')
 }
 
 console.log(`\n${CASES.length} golden cases, ${totalAssertions} assertions, ${failures} failure(s)`)

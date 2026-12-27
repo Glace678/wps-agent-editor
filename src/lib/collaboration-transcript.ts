@@ -101,11 +101,11 @@ type InternalItem =
   | (SystemTranscriptItem & { hidden?: boolean })
 
 const TOOL_BLOCK = /```tool[\s\S]*?```/gi
-const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer):/
+const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer|complete):/
 const OPERATION_FINALIZE_SUFFIX = /:(?:stripped|limit)$/
 const OPERATION_ROUND_OR_FINALIZE_SUFFIX = /:(?:\d+|stripped|limit)$/
 
-const MAX_SANITIZE_CACHE_ENTRIES = 256
+const MAX_SANITIZE_CACHE_ENTRIES = 2048
 
 interface StringCache {
   get(key: string): string | undefined
@@ -150,8 +150,9 @@ const DEFAULT_SANITIZERS: TextSanitizers = {
 
 /**
  * Strips known event-phase prefixes (`start:`, `stream:`, `message:`,
- * `question:`, `answer:`) from an `operationId` so events belonging to the
- * same agent invocation and round share a single correlation key.
+ * `question:`, `answer:`, `complete:`) from an `operationId` so events
+ * belonging to the same agent invocation and round share a single correlation
+ * key.
  */
 export function normalizeInvocationKey(operationId?: string): string | undefined {
   if (!operationId) return undefined
@@ -366,9 +367,14 @@ function createTranscriptContext(
       (normalizedKey ? speechByOperation.get(normalizedKey) : undefined)
       ?? speechByOperation.get(operationId)
     if (direct !== undefined) return direct
-    if (normalizedKey && isFoldedRoundSuffix(normalizedKey)) {
-      const baseKey = getInvocationBaseKey(normalizedKey)
-      if (baseKey) return lastSpeechByInvocation.get(baseKey)
+    if (normalizedKey) {
+      if (isFoldedRoundSuffix(normalizedKey)) {
+        const baseKey = getInvocationBaseKey(normalizedKey)
+        if (baseKey) return lastSpeechByInvocation.get(baseKey)
+      }
+      if (operationId.startsWith('complete:')) {
+        return lastSpeechByInvocation.get(normalizedKey)
+      }
     }
     return undefined
   }
@@ -385,6 +391,19 @@ function createTranscriptContext(
         if (item) item.hidden = true
         typingByInvocation.delete(invocationKey)
         return
+      }
+      if (typingByInvocation.size > 0) {
+        const prefix = `${invocationKey}:`
+        let settledByPrefix = false
+        for (const [invKey, itemKey] of typingByInvocation.entries()) {
+          if (invKey.startsWith(prefix)) {
+            const item = itemsByKey.get(itemKey)
+            if (item) item.hidden = true
+            typingByInvocation.delete(invKey)
+            settledByPrefix = true
+          }
+        }
+        if (settledByPrefix) return
       }
     }
     if (!agentId) return
@@ -599,8 +618,7 @@ const onAgentStream: TranscriptEventHandler = (event, ctx) => {
 }
 
 const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
-  if (!event.content) return
-  const visible = ctx.sanitizers.stripToolFences(event.content)
+  const visible = event.content ? ctx.sanitizers.stripToolFences(event.content) : ''
   const agentId = event.agentId
   const normalizedKey = normalizeInvocationKey(event.operationId)
   const isFoldedSuffix = normalizedKey !== undefined && isFoldedRoundSuffix(normalizedKey)
@@ -632,6 +650,7 @@ const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
         || activeSpeech.streaming === true
       if (belongsToCurrentTurn) {
         activeSpeech.hidden = true
+        activeSpeech.streaming = false
         ctx.bindSpeechOperation(event.operationId, lastKey)
         ctx.markSpeechSettled(lastKey)
       }
@@ -730,6 +749,19 @@ const onError: TranscriptEventHandler = (event, ctx) => {
   ctx.pushSystem('error', 'error', { error: event.error || '' })
 }
 
+const onAgentComplete: TranscriptEventHandler = (event, ctx) => {
+  const agentId = event.agentId
+  const activeSpeech = agentId ? ctx.findSpeechForEvent(event) : undefined
+  if (activeSpeech && (activeSpeech.streaming || !ctx.isSpeechSettled(activeSpeech.key))) {
+    activeSpeech.streaming = false
+    if (!activeSpeech.text.trim()) {
+      activeSpeech.hidden = true
+    }
+    ctx.markSpeechSettled(activeSpeech.key)
+  }
+  ctx.settleTyping(agentId, event.operationId)
+}
+
 const TRANSCRIPT_HANDLERS: Partial<
   Record<AgentCollaborationEventType, TranscriptEventHandler>
 > = {
@@ -741,6 +773,7 @@ const TRANSCRIPT_HANDLERS: Partial<
   'agent-message': onAgentMessage,
   'agent-question': onAgentMessage,
   'agent-answer': onAgentMessage,
+  'agent-complete': onAgentComplete,
   'agent-delegated': onAgentDelegated,
   'agent-tool': onAgentTool,
   'document-operation-applied': onDocumentOperationApplied,
@@ -801,12 +834,16 @@ export interface CollaborationTranscriptBuilder {
   reset(): void
 }
 
+type StreamInPlaceUpdate =
+  | { kind: 'noop' }
+  | { kind: 'update'; item: HiddenSpeech; visible: string }
+
 function canUpdateStreamInPlace(
   prevEvent: AgentCollaborationEvent,
   nextEvent: AgentCollaborationEvent,
   ctx: TranscriptContext,
   sanitizers: TextSanitizers,
-): { item: HiddenSpeech; visible: string } | null {
+): StreamInPlaceUpdate | null {
   if (
     prevEvent.type !== 'agent-stream'
     || nextEvent.type !== 'agent-stream'
@@ -820,12 +857,17 @@ function canUpdateStreamInPlace(
     return null
   }
   const key = ctx.speechKeyForOperation(nextEvent.operationId)
-  if (key === undefined || ctx.isSpeechSettled(key)) return null
+  if (key === undefined) {
+    const prevVisible = prevEvent.content ? sanitizers.stripToolFencesLive(prevEvent.content) : ''
+    const nextVisible = nextEvent.content ? sanitizers.stripToolFencesLive(nextEvent.content) : ''
+    return !prevVisible && !nextVisible ? { kind: 'noop' } : null
+  }
+  if (ctx.isSpeechSettled(key)) return null
   const item = ctx.getItemByKey(key)
   if (!item || item.kind !== 'speech' || item.hidden || !item.streaming) return null
   const visible = nextEvent.content ? sanitizers.stripToolFencesLive(nextEvent.content) : ''
   if (!visible) return null
-  return { item, visible }
+  return { kind: 'update', item, visible }
 }
 
 /**
@@ -839,7 +881,8 @@ export function createCollaborationTranscriptBuilder(
   maxSanitizeCacheEntries = MAX_SANITIZE_CACHE_ENTRIES,
 ): CollaborationTranscriptBuilder {
   const fenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
-  const liveFenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
+  let lastLiveInput: string | undefined
+  let lastLiveOutput = ''
 
   const sanitizers: TextSanitizers = {
     stripToolFences(text) {
@@ -850,10 +893,10 @@ export function createCollaborationTranscriptBuilder(
       return result
     },
     stripToolFencesLive(text) {
-      const cached = liveFenceCache.get(text)
-      if (cached !== undefined) return cached
+      if (text === lastLiveInput) return lastLiveOutput
       const result = stripToolFencesLive(text)
-      liveFenceCache.set(text, result)
+      lastLiveInput = text
+      lastLiveOutput = result
       return result
     },
   }
@@ -924,6 +967,7 @@ export function createCollaborationTranscriptBuilder(
       }
 
       const streamUpdates: Array<{ item: HiddenSpeech; visible: string }> = []
+      const noopIndexes: number[] = []
       if (firstDiff < prevLen) {
         for (let i = firstDiff; i < prevLen; i++) {
           const nextEvent = events[i]
@@ -933,7 +977,11 @@ export function createCollaborationTranscriptBuilder(
           if (!update) {
             return fullRebuild(events, agents, mode)
           }
-          streamUpdates.push(update)
+          if (update.kind === 'noop') {
+            noopIndexes.push(i)
+          } else {
+            streamUpdates.push(update)
+          }
         }
       }
 
@@ -941,6 +989,9 @@ export function createCollaborationTranscriptBuilder(
       if (!hasAppends) {
         if (streamUpdates.length === 0) {
           prevEventsRef = events
+          for (const idx of noopIndexes) {
+            prevEventsSnapshot[idx] = events[idx]
+          }
           return prevVisible
         }
         const nextVisible = prevVisible.slice()
@@ -980,7 +1031,8 @@ export function createCollaborationTranscriptBuilder(
       prevVisible = []
       visibleIndexByKey = new Map()
       fenceCache.clear()
-      liveFenceCache.clear()
+      lastLiveInput = undefined
+      lastLiveOutput = ''
     },
   }
 }
