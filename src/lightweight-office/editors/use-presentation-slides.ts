@@ -65,7 +65,7 @@ export function usePresentationSlides({
   const viewerRef = useRef<PptxViewer | null>(null)
   const animationFrameRef = useRef<number | null>(null)
   const hasAnimatedSlideRef = useRef(false)
-  const presentationSlideXmlRef = useRef<string[]>([])
+  const presentationSlideXmlRef = useRef<(string | undefined)[]>([])
   const openedBufferRef = useRef<ArrayBuffer | null>(null)
   const extractingSlidesRef = useRef<Set<number>>(new Set())
   const desiredSlideIndexRef = useRef(0)
@@ -91,7 +91,7 @@ export function usePresentationSlides({
     slideIndex: number,
   ) => {
     if (slideIndex < 0) return
-    if (presentationSlideXmlRef.current[slideIndex]) return
+    if (presentationSlideXmlRef.current[slideIndex] !== undefined) return
     if (extractingSlidesRef.current.has(slideIndex)) return
     const openedBuffer = openedBufferRef.current
     if (!openedBuffer) return
@@ -101,7 +101,7 @@ export function usePresentationSlides({
       .then((sources) => {
         if (viewerRef.current !== activeViewer) return
         const source = sources[slideIndex]
-        if (!source) return
+        if (source === undefined) return
         presentationSlideXmlRef.current[slideIndex] = source
         if (activeViewer.currentSlideIndex === slideIndex) {
           motion.prepare(
@@ -129,7 +129,7 @@ export function usePresentationSlides({
     repainted = false,
   ) => {
     const slideXml = presentationSlideXmlRef.current[slideIndex]
-    if (active && !slideXml) {
+    if (active && slideXml === undefined) {
       ensureSlideXmlLoaded(activeViewer, slideIndex)
     }
     motion.prepare(
@@ -201,6 +201,8 @@ export function usePresentationSlides({
     let cancelled = false
     let animationIdleHandle: number | null = null
     let animationIdleUsesRic = false
+    let bridgeIdleHandle: number | null = null
+    let bridgeIdleUsesRic = false
     const abortController = new AbortController()
     navigationTokenRef.current += 1
     hasAnimatedSlideRef.current = false
@@ -252,11 +254,20 @@ export function usePresentationSlides({
               (path) => desktopApi.files.stat(path),
             )
             : Promise.resolve(null)
+          let preparedBytes: ArrayBuffer | null = null
           buffer = await prepareCurrentPresentation(filePath, abortController.signal, (bytes) => {
-            file.bytes = bytes
+            preparedBytes = bytes
           })
           if (!buffer || cancelled) return
           const openStat = await statPromise
+          if (cancelled) return
+          file.bytes = preparedBytes ?? buffer
+          file.baselineStat = openStat
+        } else if (file.baselineStat === null && isSamePath(file.targetPath, filePath)) {
+          const openStat = await readFileBaselineStat(
+            file.targetPath,
+            (path) => desktopApi.files.stat(path),
+          )
           if (cancelled) return
           file.baselineStat = openStat
         }
@@ -272,7 +283,7 @@ export function usePresentationSlides({
         const count = nextViewer.slideCount
         if (count === 0) throw new Error('The presentation contains no slides')
         presentationSlideXmlRef.current = nextViewer.presentationData?.slides.map(
-          (slide) => slide.sourceXml ?? '',
+          (slide) => slide.sourceXml,
         ) ?? []
         const desiredSlide = clamp(desiredSlideIndexRef.current, 0, count - 1)
         if (desiredSlide !== nextViewer.currentSlideIndex) {
@@ -289,25 +300,42 @@ export function usePresentationSlides({
         )
         prepareSlideRuntime(nextViewer, desiredSlide)
         documentBridge.setPresentation(
-          formatPresentationBridgeText(nextViewer.presentationData),
+          `[Presentation: ${count} ${count === 1 ? 'slide' : 'slides'}]`,
           filePath,
         )
         setViewer(nextViewer)
         setLoading(false)
         onReady?.()
 
+        const idleWindow = window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+        }
+        const scheduleBridgeText = () => {
+          bridgeIdleHandle = null
+          if (cancelled || viewerRef.current !== nextViewer) return
+          documentBridge.setPresentation(
+            formatPresentationBridgeText(nextViewer.presentationData),
+            filePath,
+          )
+        }
+        if (typeof idleWindow.requestIdleCallback === 'function') {
+          bridgeIdleUsesRic = true
+          bridgeIdleHandle = idleWindow.requestIdleCallback(scheduleBridgeText, {
+            timeout: 500,
+          })
+        } else {
+          bridgeIdleHandle = window.setTimeout(scheduleBridgeText, 150)
+        }
+
         openedBufferRef.current = buffer
         // Extract XML metadata only for the active slide lazily during idle
         // (other slides load on demand during goToSlide or presentation mode)
         // instead of unzipping every slide in large decks on initial open.
-        if (!presentationSlideXmlRef.current[desiredSlide]) {
+        if (presentationSlideXmlRef.current[desiredSlide] === undefined) {
           const scheduleCurrentSlideXml = () => {
             animationIdleHandle = null
             if (cancelled || viewerRef.current !== nextViewer) return
             ensureSlideXmlLoaded(nextViewer, desiredSlide)
-          }
-          const idleWindow = window as Window & {
-            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
           }
           if (typeof idleWindow.requestIdleCallback === 'function') {
             animationIdleUsesRic = true
@@ -333,13 +361,23 @@ export function usePresentationSlides({
     return () => {
       cancelled = true
       navigationTokenRef.current += 1
+      const cancelIdle = (window as Window & { cancelIdleCallback?: (id: number) => void })
+        .cancelIdleCallback
+      if (bridgeIdleHandle !== null) {
+        if (bridgeIdleUsesRic) {
+          cancelIdle?.(bridgeIdleHandle)
+        } else {
+          window.clearTimeout(bridgeIdleHandle)
+        }
+        bridgeIdleHandle = null
+      }
       if (animationIdleHandle !== null) {
         if (animationIdleUsesRic) {
-          (window as Window & { cancelIdleCallback?: (id: number) => void })
-            .cancelIdleCallback?.(animationIdleHandle)
+          cancelIdle?.(animationIdleHandle)
         } else {
           window.clearTimeout(animationIdleHandle)
         }
+        animationIdleHandle = null
       }
       openedBufferRef.current = null
       extractingSlidesRef.current.clear()
