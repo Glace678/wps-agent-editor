@@ -889,6 +889,55 @@ async function verifyReadOnlyPresentationAdapter(): Promise<void> {
   assert.equal(staleAfterClose.error, 'STALE_DOCUMENT_TARGET')
 
   documentBridge.endRun('pptx-run')
+
+  // Lazy presentation text provider: must not resolve until readDocument is executed.
+  let lazyResolveCount = 0
+  documentBridge.setPresentationProvider(() => {
+    lazyResolveCount += 1
+    return slideSummaryText
+  }, 'lazy-deck.pptx')
+  assert.equal(documentBridge.getState().kind, 'presentation')
+  assert.equal(documentBridge.getState().filePath, 'lazy-deck.pptx')
+  assert.equal(documentBridge.getState().presentationText, '')
+  assert.equal(lazyResolveCount, 0)
+
+  documentBridge.beginRun('pptx-lazy-run', 'lazy-deck.pptx')
+  const lazyMutation = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'pptx-lazy-run',
+    text: 'Must stay read-only',
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(lazyMutation.success, false)
+  assert.equal(lazyMutation.error, 'READ_ONLY_PRESENTATION')
+  assert.equal(lazyResolveCount, 0)
+
+  const lazyRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'pptx-lazy-run',
+  }) as { success: boolean; content?: string }
+  assert.equal(lazyRead.success, true)
+  assert.equal(lazyRead.content, slideSummaryText)
+  assert.equal(lazyResolveCount, 1)
+
+  // Async provider that resolves after clear() must be discarded as stale.
+  let releasePendingRead!: (value: string) => void
+  const pendingReadPromise = new Promise<string>((resolve) => {
+    releasePendingRead = resolve
+  })
+  documentBridge.setPresentationProvider(() => pendingReadPromise, 'async-lazy-deck.pptx')
+  documentBridge.beginRun('pptx-async-stale', 'async-lazy-deck.pptx')
+  const inFlightRead = documentBridge.execute({
+    action: 'readDocument',
+    runId: 'pptx-async-stale',
+  })
+  documentBridge.clear()
+  releasePendingRead('Late stale outline')
+  const staleLazyRead = await inFlightRead as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleLazyRead.success, false)
+  assert.equal(staleLazyRead.stale, true)
+
+  documentBridge.endRun('pptx-lazy-run')
+  documentBridge.endRun('pptx-async-stale')
 }
 
 async function verifyPlainTextSystemSourceAndRevisionConflicts(): Promise<void> {

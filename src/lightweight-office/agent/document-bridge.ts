@@ -44,6 +44,7 @@ import {
 export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
+export type PresentationTextProvider = () => string | Promise<string>
 export type WordEditMenuAction = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
 export interface WordEditActionOptions {
   pasteHint?: string
@@ -100,6 +101,7 @@ const documentEventListeners = new Set<DocumentEventListener>()
 const identityResetListeners = new Set<IdentityResetListener>()
 const operationQueue = new LiveOperationQueue()
 let wordEditHandler: WordEditActionHandler | null = null
+let presentationTextProvider: PresentationTextProvider | null = null
 
 registerCacheEvictionParticipant({
   id: 'agentDocumentBridgeOperationQueue',
@@ -342,6 +344,7 @@ export const documentBridge = {
     state.pdfAdapter = null
     state.pdfText = ''
     state.presentationText = ''
+    presentationTextProvider = null
     state.plainText = ''
   },
 
@@ -367,6 +370,7 @@ export const documentBridge = {
     state.pdfAdapter = null
     state.pdfText = ''
     state.presentationText = ''
+    presentationTextProvider = null
     state.plainText = ''
     wordEditHandler = null
   },
@@ -378,6 +382,7 @@ export const documentBridge = {
     state.filePath = filePath
     state.pdfText = text
     state.presentationText = ''
+    presentationTextProvider = null
     state.plainText = ''
     if (!sameDoc) state.pdfAdapter = null
     state.superdoc = null
@@ -391,6 +396,22 @@ export const documentBridge = {
     state.kind = 'presentation'
     state.filePath = filePath
     state.presentationText = text
+    presentationTextProvider = null
+    state.pdfText = ''
+    state.plainText = ''
+    state.superdoc = null
+    state.workbook = null
+    state.codeEditor = null
+    state.pdfAdapter = null
+    wordEditHandler = null
+  },
+
+  setPresentationProvider(resolveText: PresentationTextProvider | null, filePath: string) {
+    changeIdentity('presentation', filePath)
+    state.kind = 'presentation'
+    state.filePath = filePath
+    state.presentationText = ''
+    presentationTextProvider = resolveText
     state.pdfText = ''
     state.plainText = ''
     state.superdoc = null
@@ -415,6 +436,7 @@ export const documentBridge = {
       state.filePath = targetPath
       if (!sameDoc) state.pdfText = ''
       state.presentationText = ''
+      presentationTextProvider = null
       state.plainText = ''
       state.superdoc = null
       state.workbook = null
@@ -432,6 +454,7 @@ export const documentBridge = {
     state.plainText = text
     state.pdfText = ''
     state.presentationText = ''
+    presentationTextProvider = null
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
@@ -457,6 +480,7 @@ export const documentBridge = {
     state.pdfAdapter = null
     state.pdfText = ''
     state.presentationText = ''
+    presentationTextProvider = null
     wordEditHandler = null
     state.plainText = editor.getValue()
     notifyPlainTextListeners()
@@ -496,6 +520,7 @@ export const documentBridge = {
     state.pdfAdapter = null
     state.pdfText = ''
     state.presentationText = ''
+    presentationTextProvider = null
     state.plainText = ''
     wordEditHandler = null
   },
@@ -1373,6 +1398,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     superdoc: state.superdoc,
     workbook: state.workbook,
     pdfAdapter: state.pdfAdapter,
+    presentationTextProvider,
     revision: state.revision,
   }
   const identityStale = () =>
@@ -1380,7 +1406,8 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.filePath !== snapshot.filePath ||
     state.superdoc !== snapshot.superdoc ||
     state.workbook !== snapshot.workbook ||
-    state.pdfAdapter !== snapshot.pdfAdapter
+    state.pdfAdapter !== snapshot.pdfAdapter ||
+    presentationTextProvider !== snapshot.presentationTextProvider
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
     const editor = snapshot.superdoc?.activeEditor as any
@@ -1421,7 +1448,16 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     }
     return { success: true, content: state.pdfText }
   }
-  if (state.kind === 'presentation') return { success: true, content: state.presentationText }
+  if (snapshot.kind === 'presentation') {
+    if (snapshot.presentationTextProvider) {
+      const content = await snapshot.presentationTextProvider()
+      if (identityStale()) {
+        return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+      }
+      return { success: true, content }
+    }
+    return { success: true, content: state.presentationText }
+  }
   if (state.kind === 'text') return { success: true, content: state.plainText }
   return { success: false, error: 'No document open' }
 }
