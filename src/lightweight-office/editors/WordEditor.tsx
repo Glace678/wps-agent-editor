@@ -25,6 +25,12 @@ import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState } from './word-dirty-state'
+import {
+  dispatchWordRichPasteEvent,
+  executeWordMenuCutFallback,
+  pastePlainTextIntoWordEditor,
+  type WordClipboardEditorLike,
+} from './word-clipboard'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../utils/save-conflict'
@@ -1492,20 +1498,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           /* fall through to direct ProseMirror deletion */
         }
         if (activeEditor.state?.doc === beforeDoc) {
-          if (selectedText) {
-            void navigator.clipboard?.writeText?.(selectedText).catch(() => {})
-          }
-          if (typeof cmds?.deleteSelection === 'function') {
-            try {
-              cmds.deleteSelection()
-            } catch {
-              if (activeEditor.state?.tr && activeEditor.view?.dispatch) {
-                activeEditor.view.dispatch(activeEditor.state.tr.deleteSelection().scrollIntoView())
-              }
-            }
-          } else if (activeEditor.state?.tr && activeEditor.view?.dispatch) {
-            activeEditor.view.dispatch(activeEditor.state.tr.deleteSelection().scrollIntoView())
-          }
+          const capturedLoadKey = activeLoadKeyRef.current
+          void executeWordMenuCutFallback({
+            selectedText,
+            isCurrent: () => activeLoadKeyRef.current === capturedLoadKey,
+            getEditor: () => resolveWordEditor(
+              editorRef.current ?? editorInstance,
+              instanceRef.current ?? superdocInstance,
+            ) as WordClipboardEditorLike | null,
+            armDirtyTracking,
+            focusEditor: (editor) => focusWordEditor(editor as WordCommandEditor),
+            onError: showPasteHint,
+            errorMessage: t('errors.clipboard-write-failed'),
+          })
+          return true
         }
         focusWordEditor(activeEditor)
         return true
@@ -1527,8 +1533,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         }
 
         const capturedLoadKey = activeLoadKeyRef.current
-        const hint = options?.pasteHint ?? 'Press Ctrl+V to paste'
+        const hint = options?.pasteHint ?? t('menu.pasteHint')
         void (async () => {
+          let clipboardHadNonTextContent = false
           // Prefer rich HTML/image clipboard via synthetic ClipboardEvent('paste')
           // so ProseMirror/SuperDoc preserves formatting and inline images (#297).
           if (
@@ -1563,7 +1570,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                 }
               }
               if (activeLoadKeyRef.current !== capturedLoadKey) return
-              if (html || images.length > 0) {
+              clipboardHadNonTextContent = Boolean(html || images.length > 0)
+              if (clipboardHadNonTextContent) {
                 const currentEditor = resolveWordEditor(
                   editorRef.current ?? editorInstance,
                   instanceRef.current ?? superdocInstance,
@@ -1572,19 +1580,21 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
                 if (currentEditor && dom) {
                   focusWordEditor(currentEditor)
                   armDirtyTracking()
-                  const docBeforeRich = currentEditor.state?.doc
-                  const dataTransfer = new DataTransfer()
-                  if (html) dataTransfer.setData('text/html', html)
-                  if (text) dataTransfer.setData('text/plain', text)
-                  for (const image of images) dataTransfer.items.add(image)
-                  const pasteEvent = new ClipboardEvent('paste', {
-                    bubbles: true,
-                    cancelable: true,
-                    clipboardData: dataTransfer,
+                  const outcome = await dispatchWordRichPasteEvent({
+                    editor: currentEditor as unknown as WordClipboardEditorLike,
+                    dom,
+                    html,
+                    text,
+                    images,
+                    isCurrent: () => activeLoadKeyRef.current === capturedLoadKey,
                   })
-                  const notCanceled = dom.dispatchEvent(pasteEvent)
-                  if ((!notCanceled || pasteEvent.defaultPrevented) && currentEditor.state?.doc !== docBeforeRich) {
+                  if (activeLoadKeyRef.current !== capturedLoadKey) return
+                  if (outcome === 'inserted') {
                     focusWordEditor(currentEditor)
+                    return
+                  }
+                  if (!text) {
+                    showPasteHint(hint)
                     return
                   }
                 }
@@ -1600,7 +1610,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
             showPasteHint(hint)
             return
           }
-          if (!read.text) return
+          if (!read.text) {
+            if (clipboardHadNonTextContent) {
+              showPasteHint(hint)
+            }
+            return
+          }
 
           const currentEditor = resolveWordEditor(
             editorRef.current ?? editorInstance,
@@ -1654,7 +1669,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return () => {
       documentBridge.setWordEditHandler(null)
     }
-  }, [armDirtyTracking, editorInstance, superdocInstance])
+  }, [armDirtyTracking, editorInstance, superdocInstance, t])
 
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
     const instance = instanceRef.current
@@ -1897,50 +1912,15 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       return true
     }
 
-    const pastePlainText = async (): Promise<void> => {
+    const pastePlainText = async (pasteHint?: string): Promise<void> => {
       if (!canRunEditingCommand()) return
-      const activeEditor = getActiveEditor()
-      const view = (activeEditor as {
-        view?: {
-          state?: {
-            selection?: { from: number; to: number }
-            tr?: {
-              insertText: (text: string, from?: number, to?: number) => { scrollIntoView: () => unknown }
-            }
-          }
-          dispatch?: (tr: unknown) => void
-          focus?: () => void
-        }
-      } | null)?.view
-      if (!activeEditor || !view?.state?.tr || !view.dispatch) return
-
-      let rawText = ''
-      try {
-        if (!navigator.clipboard?.readText) return
-        rawText = await navigator.clipboard.readText()
-      } catch {
-        return
-      }
-      if (!rawText) return
-
-      armDirtyTracking()
-      view.focus?.()
-      const lines = rawText.replace(/\r\n?/g, '\n').split('\n')
-      const cmds = (activeEditor as { commands?: Record<string, (...args: unknown[]) => unknown> }).commands
-
-      for (let i = 0; i < lines.length; i += 1) {
-        if (i > 0 && typeof cmds?.splitBlock === 'function') {
-          cmds.splitBlock()
-        }
-        const line = lines[i]
-        const currentView = (getActiveEditor() as typeof activeEditor & { view?: typeof view } | null)?.view ?? view
-        const state = currentView?.state
-        if (!state?.tr || !state.selection || !currentView?.dispatch) break
-        if (line.length > 0 || (i === 0 && state.selection.from !== state.selection.to)) {
-          const tr = state.tr.insertText(line, state.selection.from, state.selection.to).scrollIntoView()
-          currentView.dispatch(tr)
-        }
-      }
+      const capturedLoadKey = activeLoadKeyRef.current
+      await pastePlainTextIntoWordEditor({
+        hint: pasteHint ?? t('menu.pasteHint'),
+        isCurrent: () => activeLoadKeyRef.current === capturedLoadKey,
+        getEditor: () => getActiveEditor() as WordClipboardEditorLike | null,
+        armDirtyTracking,
+      })
     }
 
     const saveAs = (): Promise<void> => enqueueWordSave('save-as')
@@ -2018,7 +1998,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       findNext: () => navigateFindMatch('next'),
       findPrevious: () => navigateFindMatch('prev'),
       hyperlink: () => openLinkPopover(),
-      pasteTextOnly: () => pastePlainText(),
+      pasteTextOnly: (invocation) => pastePlainText(invocation?.pasteHint),
       alignLeft: () => setAlignment('left'),
       alignCenter: () => setAlignment('center'),
       alignRight: () => setAlignment('right'),
@@ -2053,6 +2033,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     enqueueWordSave,
     onRegisterShortcuts,
     superdocInstance,
+    t,
   ])
 
   if (error) {
