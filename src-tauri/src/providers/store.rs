@@ -10,7 +10,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -301,6 +301,20 @@ impl CredentialBackend for OsKeyringBackend {
     }
 }
 
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str();
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+            let validated = validate_resolved_ips(host, addrs)?;
+            let iter: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 pub struct ProviderStore {
     pub client: Client,
     custom_path: PathBuf,
@@ -425,6 +439,7 @@ impl ProviderStore {
             // Provider endpoints must never redirect: following one would resend
             // the bearer credential to the new target (wps_06 N-3).
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeDnsResolver))
             .user_agent("Office-Agentic/2.0")
             .build()?;
         Ok(Self {
@@ -980,6 +995,41 @@ pub(crate) fn is_blocked_literal_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
     }
+}
+
+/// Validates DNS resolution results right before TCP connection establishment
+/// using the same IP policy as `is_blocked_literal_ip`. Rejects the entire
+/// resolution if any returned address violates the policy (all-or-nothing),
+/// closing DNS aliasing and DNS rebinding bypasses without breaking RFC1918
+/// LAN, Tailscale, TUN fake-IP, or `localhost` deployments.
+fn validate_resolved_ips(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolution for '{host}' returned no addresses"),
+        ));
+    }
+    let is_localhost = host.eq_ignore_ascii_case("localhost");
+    for addr in &addrs {
+        let ip = addr.ip();
+        if is_localhost {
+            if !ip.is_loopback() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("DNS resolution for '{host}' returned non-loopback IP address {ip}"),
+                ));
+            }
+        } else if is_blocked_literal_ip(ip) || ip.is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("DNS resolution for '{host}' returned blocked IP address {ip}"),
+            ));
+        }
+    }
+    Ok(addrs)
 }
 
 pub fn validate_base_url(value: &str) -> AppResult<String> {
@@ -2072,5 +2122,236 @@ mod tests {
         backend.clear_write_hook();
         task_a.await.unwrap().unwrap();
         assert_eq!(store.api_key("provider-a").await.unwrap(), "placeholder-a");
+    }
+
+    #[test]
+    fn validate_resolved_ips_rejects_blocked_loopback_mixed_and_empty_results() {
+        let blocked_ips = [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+            IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+        ];
+
+        for ip in blocked_ips {
+            let err = validate_resolved_ips("api.example.com", vec![SocketAddr::new(ip, 443)])
+                .expect_err(&format!("expected {ip} to be rejected for non-localhost"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {ip}"
+            );
+        }
+
+        // All-or-nothing policy: a mixed record containing any blocked IP must fail.
+        let mixed_metadata = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443),
+        ];
+        assert_eq!(
+            validate_resolved_ips("rebind.example.com", mixed_metadata)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mixed_loopback = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+        ];
+        assert_eq!(
+            validate_resolved_ips("127.0.0.1.nip.io", mixed_loopback)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Empty DNS resolution result must be rejected.
+        assert!(validate_resolved_ips("empty.example.com", Vec::new()).is_err());
+        assert!(validate_resolved_ips("localhost", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn validate_resolved_ips_allows_public_lan_tun_and_loopback_localhost() {
+        let allowed_for_domain = [
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+            IpAddr::V6("fd12:3456::1".parse().unwrap()),
+        ];
+
+        for ip in allowed_for_domain {
+            let addrs = vec![SocketAddr::new(ip, 443)];
+            let validated = validate_resolved_ips("api.example.com", addrs.clone())
+                .unwrap_or_else(|err| panic!("expected {ip} to be allowed, got: {err}"));
+            assert_eq!(validated, addrs);
+        }
+
+        // `localhost` is allowed only when every resolved address is loopback.
+        for host in ["localhost", "LOCALHOST"] {
+            let v4 = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434)];
+            assert_eq!(validate_resolved_ips(host, v4.clone()).unwrap(), v4);
+
+            let v6 = vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 11434)];
+            assert_eq!(validate_resolved_ips(host, v6.clone()).unwrap(), v6);
+
+            let dual = vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 11434),
+            ];
+            assert_eq!(validate_resolved_ips(host, dual.clone()).unwrap(), dual);
+        }
+
+        // Tampered `localhost` resolving to metadata, link-local, or non-loopback must fail.
+        for disallowed in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        ] {
+            let err = validate_resolved_ips("localhost", vec![SocketAddr::new(disallowed, 80)])
+                .expect_err(&format!(
+                    "expected localhost -> {disallowed} to be rejected"
+                ));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let mixed_localhost = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+        ];
+        assert_eq!(
+            validate_resolved_ips("localhost", mixed_localhost)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    struct StaticValidatingDnsResolver {
+        addrs: Vec<SocketAddr>,
+    }
+
+    impl reqwest::dns::Resolve for StaticValidatingDnsResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addrs = self.addrs.clone();
+            Box::pin(async move {
+                let validated = validate_resolved_ips(name.as_str(), addrs)?;
+                let iter: reqwest::dns::Addrs = Box::new(validated.into_iter());
+                Ok(iter)
+            })
+        }
+    }
+
+    fn error_chain_has_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = current {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return true;
+                }
+            }
+            current = err.source();
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_allows_localhost_and_blocks_restricted_ips_before_connect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        // 1. Verify ProviderStore::new's shared client with SafeDnsResolver allows localhost.
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+        let response = store
+            .client
+            .get(format!("http://localhost:{}/", addr.port()))
+            .send()
+            .await
+            .expect("ProviderStore::new client should reach local listener via localhost");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // 2. Verify a non-localhost domain resolving to our live 127.0.0.1 listener is rejected
+        // during DNS resolution before any TCP connection is established.
+        accepted.store(0, Ordering::SeqCst);
+        let rebind_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(StaticValidatingDnsResolver {
+                addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+            }))
+            .user_agent("Office-Agentic/2.0")
+            .build()
+            .unwrap();
+        let err = rebind_client
+            .get(format!("http://rebind.example.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect_err("non-localhost domain resolving to loopback must be blocked");
+        assert!(
+            error_chain_has_permission_denied(&err),
+            "expected PermissionDenied in error chain, got: {err:?}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "blocked DNS resolution must not establish an outbound TCP connection"
+        );
+
+        // 3. Verify a domain resolving to cloud metadata IP fails before connecting.
+        let metadata_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(StaticValidatingDnsResolver {
+                addrs: vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                    0,
+                )],
+            }))
+            .user_agent("Office-Agentic/2.0")
+            .build()
+            .unwrap();
+        let err = metadata_client
+            .get("http://metadata.example.test/latest/meta-data/")
+            .send()
+            .await
+            .expect_err("domain resolving to cloud metadata IP must be blocked");
+        assert!(
+            error_chain_has_permission_denied(&err),
+            "expected PermissionDenied in error chain, got: {err:?}"
+        );
+
+        server.abort();
     }
 }
