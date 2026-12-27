@@ -955,13 +955,13 @@ async function verifyPlainTextSystemSourceAndRevisionConflicts(): Promise<void> 
     )
     assert.match(
       textEditorSource,
-      /documentBridge\.setPlainText\(tab\.text,\s*tab\.path \|\| tab\.name,\s*'system'\)/,
+      /documentBridge\.setPlainText\(tab\.text,\s*resolveTextEditorBridgePath\(tab\.path,\s*tab\.name\),\s*'system'\)/,
       'restoreTab must pass system source to documentBridge.setPlainText',
     )
     assert.match(
       textEditorSource,
-      /documentBridge\.setPlainText\(value,\s*path \|\| 'Untitled\.txt',\s*'system'\)/,
-      'resetDocument must pass system source to documentBridge.setPlainText',
+      /bridgeSource:\s*'system'\s*\|\s*'user'\s*=\s*'system'[\s\S]*?documentBridge\.setPlainText\(value,\s*resolveTextEditorBridgePath\(path,\s*name\),\s*bridgeSource\)/,
+      'resetDocument must default bridgeSource to system when calling documentBridge.setPlainText',
     )
     assert.match(
       textEditorSource,

@@ -94,6 +94,10 @@ function createTabId(): string {
   return `notepad-tab-${crypto.randomUUID()}`
 }
 
+export function resolveTextEditorBridgePath(path: string | null, name: string): string {
+  return path || name || 'Untitled.txt'
+}
+
 export function TextEditor({
   filePath,
   onReady,
@@ -350,12 +354,22 @@ export function TextEditor({
     setDocumentType(tab.name.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain')
     setSelection({ ...tab.selection })
     syncHistoryState()
-    documentBridge.setPlainText(tab.text, tab.path || tab.name, 'system')
+    documentBridge.setPlainText(tab.text, resolveTextEditorBridgePath(tab.path, tab.name), 'system')
     requestAnimationFrame(() => focusSelection(tab.selection.start, tab.selection.end))
   }, [focusSelection, setIsDirty, syncHistoryState])
 
   const syncBridge = useCallback((value: string) => {
-    documentBridge.setPlainText(value, currentPathRef.current || 'Untitled.txt', 'user')
+    const bridgePath = resolveTextEditorBridgePath(currentPathRef.current, displayNameRef.current)
+    const current = documentBridge.getState()
+    if (
+      current.kind === 'text'
+      && current.filePath !== null
+      && isSamePath(current.filePath, bridgePath)
+      && current.plainText === value
+    ) {
+      return
+    }
+    documentBridge.setPlainText(value, bridgePath, 'user')
   }, [])
 
   const applyText = useCallback(
@@ -402,6 +416,7 @@ export function TextEditor({
       nextEncoding: TextEncoding,
       nextEnding: LineEnding,
       baselineStat: FileBaselineStat | null = null,
+      bridgeSource: 'system' | 'user' = 'system',
     ) => {
       textRef.current = value
       savedTextRef.current = value
@@ -428,7 +443,7 @@ export function TextEditor({
       setSelection({ start: 0, end: 0 })
       setIsDirty(false)
       syncHistoryState()
-      documentBridge.setPlainText(value, path || 'Untitled.txt', 'system')
+      documentBridge.setPlainText(value, resolveTextEditorBridgePath(path, name), bridgeSource)
       registerLoadedTab(value, path, name, nextEncoding, nextEnding, baselineStat)
     },
     [registerLoadedTab, setIsDirty, syncHistoryState],
@@ -480,7 +495,7 @@ export function TextEditor({
             const decoded = decodeTextFile(buffer)
             const name = baseName(target)
             if (activeTabIdRef.current === tabId) {
-              resetDocument(decoded.text, target, name, decoded.encoding, decoded.lineEnding, reloadedStat)
+              resetDocument(decoded.text, target, name, decoded.encoding, decoded.lineEnding, reloadedStat, 'user')
               onSaveSuccess()
             } else {
               replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
@@ -1463,7 +1478,7 @@ export function TextEditor({
     if (last && last.text === textRef.current) return
     const caret = selectionRef.current
     lastPreviewShellRef.current = stripTableRegions(textRef.current)
-    applyText(textRef.current, caret.start, caret.end, true)
+    applyText(textRef.current, caret.start, caret.end, true, false)
   }, [applyText])
 
   const scheduleTableHistoryCommit = useCallback(() => {
