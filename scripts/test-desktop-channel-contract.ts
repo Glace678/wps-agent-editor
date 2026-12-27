@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
-import { invalidatePreparedFileCache, readWordBuffer, toArrayBuffer } from '../src/lightweight-office/utils/file-io'
+import {
+  invalidatePreparedFileCache,
+  readFileBytes,
+  readWordBuffer,
+  readWordBytes,
+  toArrayBuffer,
+} from '../src/lightweight-office/utils/file-io'
 import { base64ToBytes, decodeWae1, encodeWae1 } from '../src/platform/binary'
 import { desktopApi } from '../src/platform/desktop'
 import { subscribeDesktopEvent } from '../src/platform/subscription'
@@ -802,21 +808,56 @@ async function main(): Promise<void> {
     }
   }
 
-  // WAE1 decode must return a standalone payload buffer so toArrayBuffer is zero-copy.
-  const wae1NonEmpty = decodeWae1<{ ok: boolean }>(encodeWae1({ ok: true }, new Uint8Array([0x50, 0x4b, 0x03, 0x04])))
+  // WAE1 decode returns a zero-copy subarray view by default, and supports opt-in copy.
+  const rawWae1NonEmpty = encodeWae1({ ok: true }, new Uint8Array([0x50, 0x4b, 0x03, 0x04]))
+  const nonEmptyMetaLen = new DataView(
+    rawWae1NonEmpty.buffer,
+    rawWae1NonEmpty.byteOffset,
+    rawWae1NonEmpty.byteLength,
+  ).getUint32(4, true)
+  const wae1NonEmpty = decodeWae1<{ ok: boolean }>(rawWae1NonEmpty)
   assert.equal(wae1NonEmpty.metadata.ok, true)
   assert.deepEqual([...wae1NonEmpty.payload], [0x50, 0x4b, 0x03, 0x04])
-  assert.equal(wae1NonEmpty.payload.byteOffset, 0)
-  assert.equal(wae1NonEmpty.payload.byteLength, wae1NonEmpty.payload.buffer.byteLength)
+  assert.equal(wae1NonEmpty.payload.buffer, rawWae1NonEmpty.buffer)
+  assert.equal(wae1NonEmpty.payload.byteOffset, 8 + nonEmptyMetaLen)
+  assert.equal(wae1NonEmpty.payload.byteLength, 4)
   assert.equal(wae1NonEmpty.payload.buffer instanceof ArrayBuffer, true)
-  assert.equal(toArrayBuffer(wae1NonEmpty.payload), wae1NonEmpty.payload.buffer)
+  const nonEmptyStandalone = toArrayBuffer(wae1NonEmpty.payload)
+  assert.notEqual(nonEmptyStandalone, rawWae1NonEmpty.buffer)
+  assert.deepEqual([...new Uint8Array(nonEmptyStandalone)], [0x50, 0x4b, 0x03, 0x04])
 
-  const wae1Empty = decodeWae1<{ empty: boolean }>(encodeWae1({ empty: true }, new Uint8Array(0)))
+  const wae1Copied = decodeWae1<{ ok: boolean }>(rawWae1NonEmpty, { copy: true })
+  assert.equal(wae1Copied.metadata.ok, true)
+  assert.deepEqual([...wae1Copied.payload], [0x50, 0x4b, 0x03, 0x04])
+  assert.notEqual(wae1Copied.payload.buffer, rawWae1NonEmpty.buffer)
+  assert.equal(wae1Copied.payload.byteOffset, 0)
+  assert.equal(wae1Copied.payload.byteLength, wae1Copied.payload.buffer.byteLength)
+  assert.equal(toArrayBuffer(wae1Copied.payload), wae1Copied.payload.buffer)
+  wae1Copied.payload[0] = 0xff
+  assert.equal(wae1NonEmpty.payload[0], 0x50)
+  assert.equal(rawWae1NonEmpty[8 + nonEmptyMetaLen], 0x50)
+
+  const rawWae1Empty = encodeWae1({ empty: true }, new Uint8Array(0))
+  const emptyMetaLen = new DataView(
+    rawWae1Empty.buffer,
+    rawWae1Empty.byteOffset,
+    rawWae1Empty.byteLength,
+  ).getUint32(4, true)
+  const wae1Empty = decodeWae1<{ empty: boolean }>(rawWae1Empty)
   assert.equal(wae1Empty.metadata.empty, true)
-  assert.equal(wae1Empty.payload.byteOffset, 0)
+  assert.equal(wae1Empty.payload.buffer, rawWae1Empty.buffer)
+  assert.equal(wae1Empty.payload.byteOffset, 8 + emptyMetaLen)
   assert.equal(wae1Empty.payload.byteLength, 0)
-  assert.equal(wae1Empty.payload.buffer.byteLength, 0)
-  assert.equal(toArrayBuffer(wae1Empty.payload), wae1Empty.payload.buffer)
+  const emptyStandalone = toArrayBuffer(wae1Empty.payload)
+  assert.equal(emptyStandalone instanceof ArrayBuffer, true)
+  assert.equal(emptyStandalone.byteLength, 0)
+  assert.notEqual(emptyStandalone, rawWae1Empty.buffer)
+
+  const wae1EmptyCopied = decodeWae1<{ empty: boolean }>(rawWae1Empty, { copy: true })
+  assert.equal(wae1EmptyCopied.payload.byteOffset, 0)
+  assert.equal(wae1EmptyCopied.payload.byteLength, 0)
+  assert.equal(wae1EmptyCopied.payload.buffer.byteLength, 0)
+  assert.equal(toArrayBuffer(wae1EmptyCopied.payload), wae1EmptyCopied.payload.buffer)
 
   const shared = new SharedArrayBuffer(4)
   const sharedView = new Uint8Array(shared)
@@ -834,24 +875,73 @@ async function main(): Promise<void> {
   desktopApi.files.registerGrant({ path: 'C:\\workspace\\example.docx', grantId: 'word-grant' })
   const preparedWord = await desktopApi.documents.prepareWord('C:\\workspace\\example.docx')
   assert.deepEqual([...preparedWord.data], [0x50, 0x4b])
-  assert.equal(preparedWord.data.byteOffset, 0)
-  assert.equal(preparedWord.data.byteLength, preparedWord.data.buffer.byteLength)
+  assert.ok(preparedWord.data.byteOffset > 8, 'prepareWord payload must be a zero-copy WAE1 subarray')
+  assert.equal(preparedWord.data.byteLength, 2)
+  assert.equal(
+    preparedWord.data.byteOffset + preparedWord.data.byteLength,
+    preparedWord.data.buffer.byteLength,
+  )
   assert.equal(preparedWord.normalizedLegacyImageCount, 2)
   assert.equal(preparedWord.normalizedTableCount, 3)
   assert.equal(preparedWord.removedUnderlineRunCount, 4)
 
-  // Default readWordBuffer shares the cached buffer zero-copy; { clone: true }
-  // preserves cache isolation for callers that mutate or transfer the buffer.
+  // Default readWordBuffer / readWordBytes share the cached zero-copy WAE1 view;
+  // { clone: true } preserves cache and WAE1 header isolation for mutating callers.
   invalidatePreparedFileCache()
   const sharedWordRead = await readWordBuffer('C:\\workspace\\example.docx')
-  assert.deepEqual([...new Uint8Array(sharedWordRead.buffer)], [0x50, 0x4b])
+  assert.deepEqual([...sharedWordRead.bytes], [0x50, 0x4b])
+  assert.ok(sharedWordRead.bytes.byteOffset > 8)
+  const sharedWordHeaderBefore = [...new Uint8Array(sharedWordRead.bytes.buffer, 0, 4)]
+  assert.deepEqual(sharedWordHeaderBefore, [0x57, 0x41, 0x45, 0x31])
   const secondSharedWordRead = await readWordBuffer('C:\\workspace\\example.docx')
-  assert.equal(secondSharedWordRead.buffer, sharedWordRead.buffer)
+  assert.equal(secondSharedWordRead.bytes.buffer, sharedWordRead.bytes.buffer)
+  assert.equal(secondSharedWordRead.bytes.byteOffset, sharedWordRead.bytes.byteOffset)
+  const sharedWordBytes = await readWordBytes('C:\\workspace\\example.docx')
+  assert.equal(sharedWordBytes.buffer, sharedWordRead.bytes.buffer)
+  assert.equal(sharedWordBytes.byteOffset, sharedWordRead.bytes.byteOffset)
+
+  // Clone before touching lazy .buffer to verify clone path isolates without copying cached buffer.
   const clonedWordRead = await readWordBuffer('C:\\workspace\\example.docx', { clone: true })
-  assert.notEqual(clonedWordRead.buffer, sharedWordRead.buffer)
+  assert.equal(clonedWordRead.bytes.byteOffset, 0)
+  assert.notEqual(clonedWordRead.bytes.buffer, sharedWordRead.bytes.buffer)
+  assert.equal(clonedWordRead.buffer, clonedWordRead.bytes.buffer)
   new Uint8Array(clonedWordRead.buffer)[0] = 0xff
+  assert.deepEqual([...sharedWordRead.bytes], [0x50, 0x4b])
+  assert.deepEqual([...new Uint8Array(sharedWordRead.bytes.buffer, 0, 4)], [0x57, 0x41, 0x45, 0x31])
+
+  // Lazy .buffer compatibility property materializes once and shares across cache hits.
+  assert.deepEqual([...new Uint8Array(sharedWordRead.buffer)], [0x50, 0x4b])
+  assert.equal(secondSharedWordRead.buffer, sharedWordRead.buffer)
+  assert.notEqual(clonedWordRead.buffer, sharedWordRead.buffer)
   const verifiedWordRead = await readWordBuffer('C:\\workspace\\example.docx')
   assert.deepEqual([...new Uint8Array(verifiedWordRead.buffer)], [0x50, 0x4b])
+
+  // Verify readFileBytes caches zero-copy subarray views without copying and isolates { clone: true }.
+  const prevReadFile = desktopApi.documents.readFile
+  try {
+    const rawFileEnvelope = encodeWae1({ kind: 'raw' }, new Uint8Array([0x25, 0x50]))
+    const rawFileView = decodeWae1<{ kind: string }>(rawFileEnvelope).payload
+    let rawFileReads = 0
+    desktopApi.documents.readFile = async () => {
+      rawFileReads += 1
+      return rawFileView
+    }
+    const firstFileBytes = await readFileBytes('C:\\workspace\\example.docx')
+    const secondFileBytes = await readFileBytes('C:\\workspace\\example.docx')
+    assert.equal(rawFileReads, 1)
+    assert.equal(firstFileBytes.buffer, rawFileEnvelope.buffer)
+    assert.equal(firstFileBytes.byteOffset, rawFileView.byteOffset)
+    assert.equal(secondFileBytes.buffer, rawFileEnvelope.buffer)
+    assert.equal(secondFileBytes.byteOffset, rawFileView.byteOffset)
+    const clonedFileBytes = await readFileBytes('C:\\workspace\\example.docx', { clone: true })
+    assert.equal(clonedFileBytes.byteOffset, 0)
+    assert.notEqual(clonedFileBytes.buffer, rawFileEnvelope.buffer)
+    clonedFileBytes[0] = 0x00
+    assert.equal(firstFileBytes[0], 0x25)
+    assert.deepEqual([...rawFileEnvelope.subarray(0, 4)], [0x57, 0x41, 0x45, 0x31])
+  } finally {
+    desktopApi.documents.readFile = prevReadFile
+  }
   invalidatePreparedFileCache()
 
   const delivered: string[] = []
