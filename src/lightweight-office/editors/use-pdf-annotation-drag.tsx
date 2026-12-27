@@ -68,6 +68,7 @@ export function usePdfAnnotationDrag({
     const rawCorner = target.classList.contains('pdf-annot-resize-handle')
       ? target.dataset.corner ?? null
       : null
+    const originalCanonicalRect: PdfNormalizedRect = { ...annotation.rect }
     dragStateRef.current = {
       annotationId: annotation.id,
       startX: event.clientX,
@@ -158,12 +159,30 @@ export function usePdfAnnotationDrag({
             return committed.type === 'text'
               ? await upsertText(client, committed)
               : await client.updateGeometry(committed)
+          } catch (error) {
+            if (
+              clientRef.current === client
+              && pendingGeometryRef.current.get(annotation.id)?.token === token
+            ) {
+              const reverted = annotationsRef.current.map((record) => (
+                record.id === annotation.id ? { ...record, rect: originalCanonicalRect } : record
+              ))
+              annotationsRef.current = reverted
+              setAnnotations(reverted)
+            }
+            throw error
           } finally {
             if (pendingGeometryRef.current.get(annotation.id)?.token === token) {
               pendingGeometryRef.current.delete(annotation.id)
             }
           }
         }, 'move or resize annotation')
+      } else if (currentAnnotation) {
+        const reverted = annotationsRef.current.map((record) => (
+          record.id === annotation.id ? { ...record, rect: originalCanonicalRect } : record
+        ))
+        annotationsRef.current = reverted
+        setAnnotations(reverted)
       }
     }
 

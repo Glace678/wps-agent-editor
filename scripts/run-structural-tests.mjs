@@ -100,6 +100,7 @@ export const STRUCTURAL_TESTS = [
   'test-office-shortcuts-listener.mjs',
   'test-panel-collapse-icons.mjs',
   'test-panel-resize-drag-session.mjs',
+  'test-pdf-annotation-drag-rollback.ts',
   'test-pdf-annotation-incremental-index.ts',
   'test-pdf-appearance-wrap.ts',
   'test-pdf-find-search.ts',
