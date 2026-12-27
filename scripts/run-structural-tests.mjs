@@ -126,6 +126,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-worker-lifecycle.ts',
   'test-pointer-drag-raf.mjs',
   'test-presentation-inline-field.mjs',
+  'test-presentation-media-lru-and-abort.ts',
   'test-presentation-prepare-race.ts',
   'test-presentation-print-controller.ts',
   'test-presentation-rendering-perf.ts',

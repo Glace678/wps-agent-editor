@@ -6,7 +6,7 @@ import { isSamePath } from '@/lib/path'
 import { documentBridge } from '../agent/document-bridge'
 import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
 import { readFileBaselineStat } from '../utils/save-conflict'
-import { DEFAULT_ASPECT_RATIO, clamp } from '../utils/presentation-viewer-constants'
+import { DEFAULT_ASPECT_RATIO, PRESENTATION_MEDIA_CACHE_BUDGET_BYTES, clamp } from '../utils/presentation-viewer-constants'
 import { formatPresentationBridgeText, mainSlideElement } from '../utils/presentation-outline'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { normalizeRenderedPresentationSpaces } from '../utils/presentation-spaces'
@@ -221,6 +221,7 @@ export function usePresentationSlides({
       zipLimits: RECOMMENDED_ZIP_LIMITS,
       lazyMedia: true,
       lazySlides: true,
+      maxMediaCacheBytes: PRESENTATION_MEDIA_CACHE_BUDGET_BYTES,
       pdfjs: false,
       onSlideChange: (index) => {
         if (!cancelled) setCurrentSlide(index)
