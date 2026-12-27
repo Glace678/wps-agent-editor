@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..7d877dc 100644
+index c4486a2..90a6e99 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -371,6 +371,15 @@ index c4486a2..7d877dc 100644
    useEffect(function () {
      if (!editable.current) return;
      if (editing) {
+@@ -7492,7 +7613,7 @@ var CustomSort = function CustomSort() {
+     className: "button-basic button-primary",
+     onClick: function onClick() {
+       setContext(function (draftCtx) {
+-        sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10));
++        sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange);
+         draftCtx.contextMenu = {};
+       });
+       hideDialog();
 @@ -10680,24 +10801,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
@@ -699,7 +708,7 @@ index c4486a2..7d877dc 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..20b77ac 100644
+index e404551..f4cdc22 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -1071,6 +1080,15 @@ index e404551..20b77ac 100644
    React.useEffect(function () {
      if (!editable.current) return;
      if (editing) {
+@@ -7503,7 +7624,7 @@ var CustomSort = function CustomSort() {
+     className: "button-basic button-primary",
+     onClick: function onClick() {
+       setContext(function (draftCtx) {
+-        core.sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10));
++        core.sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange);
+         draftCtx.contextMenu = {};
+       });
+       hideDialog();
 @@ -10691,24 +10812,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;

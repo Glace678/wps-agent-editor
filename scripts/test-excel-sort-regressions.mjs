@@ -358,9 +358,85 @@ function runSuite(label, core) {
     )
     assert.equal(data[0][2].v, 10, `${label}: external dependent formula updated after sort`)
   }
+
+  // 12. Explicit hasHeader parameter overrides auto-detection in sortSelection
+  {
+    // hasHeader === true preserves row 0 even on all-text rows that look headerless
+    const allTextForceHeader = [
+      [{ v: 'Charlie' }],
+      [{ v: 'Bob' }],
+      [{ v: 'Alice' }],
+    ]
+    const ctxForceHeader = makeCtx(allTextForceHeader, { row: [0, 2], column: [0, 0] })
+    sortSelection(ctxForceHeader, true, 0, true)
+    assert.deepEqual(
+      allTextForceHeader.map((r) => r[0].v),
+      ['Charlie', 'Alice', 'Bob'],
+      `${label}: hasHeader=true preserves row 0 even on headerless all-text data`,
+    )
+
+    // hasHeader === false sorts row 0 even when row 0 looks like a text header above numbers
+    const headerLikeForceNoHeader = [
+      [{ v: 'Score' }, { v: 'Label' }],
+      [{ v: 30 }, { v: 'thirty' }],
+      [{ v: 10 }, { v: 'ten' }],
+    ]
+    const ctxForceNoHeader = makeCtx(headerLikeForceNoHeader, { row: [0, 2], column: [0, 1] })
+    sortSelection(ctxForceNoHeader, true, 0, false)
+    assert.deepEqual(
+      headerLikeForceNoHeader.map((r) => [r[0].v, r[1].v]),
+      [
+        [10, 'ten'],
+        [30, 'thirty'],
+        ['Score', 'Label'],
+      ],
+      `${label}: hasHeader=false includes row 0 in sort even when row 0 looks like a header`,
+    )
+
+    // hasHeader === undefined retains auto-detection
+    const autoDetectData = [
+      [{ v: 'Score' }, { v: 'Label' }],
+      [{ v: 30 }, { v: 'thirty' }],
+      [{ v: 10 }, { v: 'ten' }],
+    ]
+    const ctxAuto = makeCtx(autoDetectData, { row: [0, 2], column: [0, 1] })
+    sortSelection(ctxAuto, true, 0, undefined)
+    assert.deepEqual(
+      autoDetectData.map((r) => [r[0].v, r[1].v]),
+      [
+        ['Score', 'Label'],
+        [10, 'ten'],
+        [30, 'thirty'],
+      ],
+      `${label}: hasHeader=undefined retains isSortHeaderRow auto-detection`,
+    )
+  }
 }
 
 runSuite('ESM', coreEsm)
 runSuite('CJS', coreCjs)
+
+// 13. Verify @fortune-sheet/react CustomSort forwards isTitleChange in both ESM and CJS builds
+//     while quick sort (orderAZ / orderZA) omits hasHeader to keep auto-detection.
+{
+  const { readFileSync } = await import('node:fs')
+  const path = await import('node:path')
+  const { fileURLToPath } = await import('node:url')
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  for (const file of ['index.esm.js', 'index.js']) {
+    const src = readFileSync(
+      path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', file),
+      'utf8',
+    )
+    assert.ok(
+      src.includes('sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange)'),
+      `@fortune-sheet/react dist/${file}: CustomSort must forward isTitleChange to sortSelection`,
+    )
+    assert.ok(
+      src.includes('sortSelection(draftCtx, true);') && src.includes('sortSelection(draftCtx, false);'),
+      `@fortune-sheet/react dist/${file}: context-menu quick sort must omit hasHeader`,
+    )
+  }
+}
 
 console.log('PASS test-excel-sort-regressions (ESM + CJS)')

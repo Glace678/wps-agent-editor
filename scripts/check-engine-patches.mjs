@@ -206,7 +206,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined)')
       && content.includes('hasSheetData, dataRowCount, dataColCount, sheet.id')
       && content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;')
-      && content.includes('runToolbarCommand: function runToolbarCommand'),
+      && content.includes('runToolbarCommand: function runToolbarCommand')
+      && content.includes('sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange)'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -241,7 +242,10 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('_dateResultSerials')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
-      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
+      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content)
+      && content.includes('function rewriteFormulaForCutPaste(')
+      && content.includes('if (row[0] < 1 || row[1] < 1 || col[0] < 0 || col[1] < 0)')
+      && content.includes('var hasHeader = arguments.length > 3 ? arguments[3] : undefined;'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
