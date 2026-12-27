@@ -41,6 +41,8 @@ const CONTENT_REFERENCE_KEYS = [
   'frozen',
   'luckysheet_conditionformat_save',
   'pivotTable',
+  'pageSetup',
+  'headerFooter',
 ] as const
 
 const CONTENT_SCALAR_KEYS = [
@@ -65,10 +67,12 @@ const EXTRA_CONTENT_KEYS = [
   'filter',
   'filter_select',
   'frozen',
+  'headerFooter',
   'hyperlink',
   'images',
   'isPivotTable',
   'luckysheet_conditionformat_save',
+  'pageSetup',
   'pivotTable',
   'showGridLines',
 ] as const

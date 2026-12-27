@@ -826,6 +826,12 @@
     color: #000;
   }
 
+  .excel-print-sheet-stage {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+  }
+
   .excel-print-table {
     border-collapse: collapse;
     border-spacing: 0;
@@ -833,6 +839,10 @@
     max-width: 100%;
     background: #fff;
     color: #000;
+  }
+
+  .excel-print-table thead {
+    display: table-header-group;
   }
 
   .excel-print-table tr {
@@ -850,6 +860,20 @@
 
   .excel-print-gridlines td {
     border: 1px solid #d1d5db;
+  }
+
+  .excel-print-images {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .excel-print-image {
+    position: absolute;
+    display: block;
+    max-width: none;
+    object-fit: fill;
   }
 
   .excel-print-truncation-notice {

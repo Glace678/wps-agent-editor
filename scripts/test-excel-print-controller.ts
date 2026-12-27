@@ -12,7 +12,11 @@ import {
   escapeHtml,
   sanitizeCssColor,
   sanitizeCssFontFamily,
+  sanitizeRasterImageDataUri,
 } from '../src/lightweight-office/excel-print'
+
+const PNG_1X1_DATA_URI =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -335,6 +339,237 @@ async function main() {
       /\.excel-print-document[\s\S]*?visibility:\s*visible\s*!important/,
       '.excel-print-document must explicitly override body * visibility: hidden',
     )
+    assert.match(
+      mediaPrintBlock,
+      /\.excel-print-table\s+thead[\s\S]*?display:\s*table-header-group/,
+      '@media print must repeat .excel-print-table thead across pages',
+    )
+    assert.ok(
+      mediaPrintBlock.includes('.excel-print-images'),
+      '@media print must style .excel-print-images overlay layer',
+    )
+    assert.ok(
+      mediaPrintBlock.includes('.excel-print-image'),
+      '@media print must style .excel-print-image elements',
+    )
+  }
+
+  // 7. Filter-only hidden rows (`sheet.filter[*].rowhidden`) and cell-level null border clearing.
+  {
+    const sheet: Sheet = {
+      name: 'FilterAndBorders',
+      celldata: [
+        { r: 0, c: 0, v: { v: 'Dept', m: 'Dept' } },
+        { r: 1, c: 0, v: { v: 'HiddenByActiveFilter', m: 'HiddenByActiveFilter' } },
+        { r: 2, c: 0, v: { v: 'VisibleRowClearedBorder', m: 'VisibleRowClearedBorder' } },
+        { r: 3, c: 0, v: { v: 'VisibleBecauseInactiveFilter', m: 'VisibleBecauseInactiveFilter' } },
+      ],
+      filter: {
+        '0': {
+          optionstate: true,
+          rowhidden: { '1': 0 },
+        },
+        '1': {
+          optionstate: false,
+          rowhidden: { '3': 0 },
+        },
+      } as unknown as Sheet['filter'],
+      config: {
+        borderInfo: [
+          {
+            rangeType: 'range',
+            borderType: 'border-all',
+            style: 1,
+            color: '#111827',
+            range: [{ row: [0, 3], column: [0, 0] }],
+          },
+          // Full 4-side null clear on (2, 0) must erase all borders from the range entry.
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 2,
+              col_index: 0,
+              t: null,
+              r: null,
+              b: null,
+              l: null,
+            },
+          },
+          // Partial null clear on (3, 0) must erase only bottom border while keeping top/left/right.
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 3,
+              col_index: 0,
+              b: null,
+            },
+          },
+        ],
+      },
+    }
+
+    const { html, model } = buildExcelPrintHtml(sheet)
+    assert.equal(model.renderedRows, 3, 'row 1 hidden only in active sheet.filter must be excluded')
+    assert.ok(!html.includes('HiddenByActiveFilter'))
+    assert.ok(html.includes('VisibleRowClearedBorder'))
+    assert.ok(html.includes('VisibleBecauseInactiveFilter'), 'inactive filter (optionstate: false) must not hide rows')
+
+    const clearedCell = model.rows[1].cells[0]
+    assert.equal(clearedCell.row, 2)
+    assert.equal(clearedCell.style.borders, undefined, 'all-null cell border entry must clear prior range borders')
+
+    const partialCell = model.rows[2].cells[0]
+    assert.equal(partialCell.row, 3)
+    assert.equal(partialCell.style.borders?.bottom, undefined, 'explicit null side must clear bottom border')
+    assert.ok(partialCell.style.borders?.top, 'non-null sides must remain intact')
+
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const { element } = createExcelPrintElement(sheet, dom.window.document)
+    const tds = Array.from(element.querySelectorAll('td'))
+    assert.equal(tds.length, 3)
+    assert.equal(tds[1].textContent, 'VisibleRowClearedBorder')
+    assert.equal(tds[1].style.borderTop, '')
+    assert.equal(tds[1].style.borderRight, '')
+    assert.equal(tds[1].style.borderBottom, '')
+    assert.equal(tds[1].style.borderLeft, '')
+    assert.equal(tds[2].style.borderBottom, '')
+    assert.ok(tds[2].style.borderTop.length > 0)
+    dom.window.close()
+  }
+
+  // 8. Rich text inline spans (`cell.ct.s`), frozen header `<thead>`, floating raster `<img>`, merges & number formats.
+  {
+    assert.equal(sanitizeRasterImageDataUri(PNG_1X1_DATA_URI), PNG_1X1_DATA_URI)
+    assert.equal(sanitizeRasterImageDataUri('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), undefined)
+    assert.equal(sanitizeRasterImageDataUri('javascript:alert(1)'), undefined)
+
+    const sheet: Sheet = {
+      name: 'ExecutiveReport',
+      frozen: { type: 'both', range: { row_focus: 0, column_focus: 0 } },
+      celldata: [
+        { r: 0, c: 0, v: { v: 'Region', m: 'Region', bl: 1, bg: '#F1F5F9' } },
+        { r: 0, c: 1, v: { v: 'Highlights', m: 'Highlights', bl: 1, bg: '#F1F5F9' } },
+        { r: 0, c: 2, v: { v: 'Total', m: 'Total', bl: 1, bg: '#F1F5F9' } },
+        { r: 1, c: 0, v: { v: 'APAC', m: 'APAC', mc: { r: 1, c: 0, rs: 2, cs: 1 } } },
+        {
+          r: 1,
+          c: 1,
+          v: {
+            v: 'Q1 <Alert> OK',
+            m: 'Q1 <Alert> OK',
+            ct: {
+              fa: 'General',
+              t: 'inlineStr',
+              s: [
+                { v: 'Q1 ', bl: 1, fc: '#1D4ED8', fs: 11, ff: 'Calibri' },
+                { v: '<Alert>', it: 1, un: 1, fc: '#DC2626' },
+                { v: ' OK', fc: 'red; background:url(javascript:alert(1))' },
+              ],
+            },
+          },
+        },
+        { r: 1, c: 2, v: { v: 1234.5, m: '$1,234.50', ct: { fa: '$#,##0.00', t: 'n' } } },
+        { r: 2, c: 1, v: { v: 'Follow-up', m: 'Follow-up' } },
+        { r: 2, c: 2, v: { v: 980, m: '$980.00', ct: { fa: '$#,##0.00', t: 'n' } } },
+      ],
+      config: {
+        merge: { '1_0': { r: 1, c: 0, rs: 2, cs: 1 } },
+        columnlen: { '0': 100, '1': 160, '2': 100 },
+        rowlen: { '0': 28, '1': 24, '2': 24 },
+      },
+      images: [
+        {
+          id: 'logo_ok',
+          left: 100,
+          top: 28,
+          width: 80,
+          height: 24,
+          src: PNG_1X1_DATA_URI,
+        },
+        {
+          id: 'svg_blocked',
+          left: 10,
+          top: 10,
+          width: 40,
+          height: 40,
+          src: 'data:image/svg+xml;base64,PHN2Zy8+',
+        },
+      ],
+    }
+
+    const { html, model } = buildExcelPrintHtml(sheet)
+    assert.equal(model.frozenHeaderRowCount, 1, 'frozen row 0 must be placed in <thead>')
+    assert.equal(model.images.length, 1, 'only valid raster data:image/ URI should be rendered')
+    assert.deepEqual(
+      {
+        leftPx: model.images[0].leftPx,
+        topPx: model.images[0].topPx,
+        widthPx: model.images[0].widthPx,
+        heightPx: model.images[0].heightPx,
+      },
+      { leftPx: 100, topPx: 28, widthPx: 80, heightPx: 24 },
+    )
+    assert.ok(html.includes('<thead><tr style="height:28px">'), 'HTML must emit <thead> for frozen header row')
+    assert.ok(html.includes('<tbody><tr style="height:24px">'), 'HTML must emit <tbody> for body rows')
+    assert.ok(html.includes('rowspan="2"'), 'merged cells must be preserved alongside <thead>')
+    assert.ok(html.includes('$1,234.50'), 'formatted numbers must be preserved')
+    assert.ok(html.includes('color:#1D4ED8'), 'rich text run color must be rendered on <span>')
+    assert.ok(html.includes('color:#DC2626'), 'second rich text run color must be rendered on <span>')
+    assert.ok(html.includes('&lt;Alert&gt;'), 'rich text run content must be HTML-escaped')
+    assert.ok(!html.includes('javascript:'), 'malicious rich text color must be stripped')
+    assert.ok(html.includes('<img class="excel-print-image"'), 'HTML must render safe <img> element')
+    assert.ok(!html.includes('image/svg+xml'), 'SVG data URIs must be rejected')
+
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const { element } = createExcelPrintElement(sheet, dom.window.document)
+    assert.equal(element.querySelectorAll('thead tr').length, 1)
+    assert.equal(element.querySelectorAll('tbody tr').length, 2)
+    const richSpans = element.querySelectorAll('tbody tr:first-child td:nth-child(2) span')
+    assert.equal(richSpans.length, 3)
+    assert.equal(richSpans[0].textContent, 'Q1 ')
+    assert.equal(richSpans[1].textContent, '<Alert>')
+    assert.equal(richSpans[2].textContent, ' OK')
+    assert.equal((richSpans[2] as HTMLElement).style.color, '', 'invalid CSS color must not be applied on DOM span')
+    const imgs = element.querySelectorAll('img.excel-print-image')
+    assert.equal(imgs.length, 1)
+    assert.equal(imgs[0].getAttribute('src'), PNG_1X1_DATA_URI)
+    assert.equal((imgs[0] as HTMLElement).style.left, '100px')
+    assert.equal((imgs[0] as HTMLElement).style.top, '28px')
+    dom.window.close()
+
+    // Cross-boundary merge guard: a rowspan crossing the frozen boundary falls back to <tbody>.
+    const crossMergeModel = buildExcelPrintModel({
+      name: 'CrossBoundaryMerge',
+      frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } },
+      celldata: [
+        { r: 0, c: 0, v: { v: 'SpanningHeader', m: 'SpanningHeader', mc: { r: 0, c: 0, rs: 2, cs: 1 } } },
+        { r: 0, c: 1, v: { v: 'ColB', m: 'ColB' } },
+        { r: 1, c: 1, v: { v: 'ValB', m: 'ValB' } },
+      ],
+      config: {
+        merge: { '0_0': { r: 0, c: 0, rs: 2, cs: 1 } },
+      },
+    })
+    assert.equal(crossMergeModel.frozenHeaderRowCount, 0, 'cross-boundary rowspan must not split into <thead>')
+
+    // Truncation safety: images completely beyond truncated bounds are skipped cleanly.
+    const truncatedModel = buildExcelPrintModel(
+      {
+        name: 'TruncatedImages',
+        data: Array.from({ length: 10 }, (_, r) =>
+          Array.from({ length: 4 }, (_, c) => ({ v: `R${r}C${c}`, m: `R${r}C${c}` })),
+        ),
+        images: [
+          { id: 'in_range', left: 0, top: 0, width: 50, height: 19, src: PNG_1X1_DATA_URI },
+          { id: 'out_of_range', left: 0, top: 150, width: 50, height: 20, src: PNG_1X1_DATA_URI },
+        ],
+      },
+      { maxCells: 8 },
+    )
+    assert.equal(truncatedModel.truncated, true)
+    assert.equal(truncatedModel.renderedRows, 2)
+    assert.equal(truncatedModel.images.length, 1)
+    assert.equal(truncatedModel.images[0].id, 'in_range')
   }
 
   console.log('excel print controller & table generator: ok')

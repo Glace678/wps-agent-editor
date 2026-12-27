@@ -271,6 +271,321 @@ function formatImportedNumericDisplayText(
   }
 }
 
+export interface XlsxPageMargins {
+  left?: number
+  right?: number
+  top?: number
+  bottom?: number
+  header?: number
+  footer?: number
+}
+
+export interface XlsxPageSetupMetadata {
+  orientation?: 'portrait' | 'landscape'
+  paperSize?: number
+  fitToPage?: boolean
+  fitToWidth?: number
+  fitToHeight?: number
+  scale?: number
+  margins?: XlsxPageMargins
+  printArea?: string
+  printTitlesRow?: string
+  printTitlesColumn?: string
+  pageOrder?: 'downThenOver' | 'overThenDown'
+  blackAndWhite?: boolean
+  draft?: boolean
+  cellComments?: 'atEnd' | 'asDisplayed' | 'None'
+  errors?: 'dash' | 'blank' | 'NA' | 'displayed'
+  showRowColHeaders?: boolean
+  showGridLines?: boolean
+  firstPageNumber?: number
+  useFirstPageNumber?: boolean
+  usePrinterDefaults?: boolean
+  copies?: number
+  horizontalCentered?: boolean
+  verticalCentered?: boolean
+  horizontalDpi?: number
+  verticalDpi?: number
+}
+
+export interface XlsxHeaderFooterMetadata {
+  differentFirst?: boolean
+  differentOddEven?: boolean
+  oddHeader?: string
+  oddFooter?: string
+  evenHeader?: string
+  evenFooter?: string
+  firstHeader?: string
+  firstFooter?: string
+}
+
+export type SheetWithPrintMetadata = Sheet & {
+  pageSetup?: XlsxPageSetupMetadata
+  headerFooter?: XlsxHeaderFooterMetadata
+}
+
+function sanitizeFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function sanitizeNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  return value.length > 0 ? value : undefined
+}
+
+function sanitizePageMargins(raw: unknown): XlsxPageMargins | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const margins: XlsxPageMargins = {}
+  const keys = ['left', 'right', 'top', 'bottom', 'header', 'footer'] as const
+  for (const key of keys) {
+    const val = sanitizeFiniteNumber(src[key])
+    if (val !== undefined && val >= 0) margins[key] = val
+  }
+  return Object.keys(margins).length > 0 ? margins : undefined
+}
+
+function collectWorksheetPageSetup(worksheet: ExcelJS.Worksheet): XlsxPageSetupMetadata | undefined {
+  const raw = worksheet.pageSetup as (Partial<ExcelJS.PageSetup> & Record<string, unknown>) | null | undefined
+  if (!raw || typeof raw !== 'object') return undefined
+
+  const setup: XlsxPageSetupMetadata = {}
+  if (raw.orientation === 'portrait' || raw.orientation === 'landscape') {
+    setup.orientation = raw.orientation
+  }
+  const paperSize = sanitizeFiniteNumber(raw.paperSize)
+  if (paperSize !== undefined && Number.isInteger(paperSize) && paperSize > 0) {
+    setup.paperSize = paperSize
+  }
+  if (typeof raw.fitToPage === 'boolean') setup.fitToPage = raw.fitToPage
+  const fitToWidth = sanitizeFiniteNumber(raw.fitToWidth)
+  if (fitToWidth !== undefined && fitToWidth >= 0) setup.fitToWidth = fitToWidth
+  const fitToHeight = sanitizeFiniteNumber(raw.fitToHeight)
+  if (fitToHeight !== undefined && fitToHeight >= 0) setup.fitToHeight = fitToHeight
+  const scale = sanitizeFiniteNumber(raw.scale)
+  if (scale !== undefined && scale > 0) setup.scale = scale
+
+  const margins = sanitizePageMargins(raw.margins)
+  if (margins) setup.margins = margins
+
+  const printArea = sanitizeNonEmptyString(raw.printArea)
+  if (printArea) setup.printArea = printArea
+  const printTitlesRow = sanitizeNonEmptyString(raw.printTitlesRow)
+  if (printTitlesRow) setup.printTitlesRow = printTitlesRow
+  const printTitlesColumn = sanitizeNonEmptyString(raw.printTitlesColumn)
+  if (printTitlesColumn) setup.printTitlesColumn = printTitlesColumn
+
+  if (raw.pageOrder === 'downThenOver' || raw.pageOrder === 'overThenDown') {
+    setup.pageOrder = raw.pageOrder
+  }
+  if (typeof raw.blackAndWhite === 'boolean') setup.blackAndWhite = raw.blackAndWhite
+  if (typeof raw.draft === 'boolean') setup.draft = raw.draft
+  if (raw.cellComments === 'atEnd' || raw.cellComments === 'asDisplayed' || raw.cellComments === 'None') {
+    setup.cellComments = raw.cellComments
+  }
+  if (raw.errors === 'dash' || raw.errors === 'blank' || raw.errors === 'NA' || raw.errors === 'displayed') {
+    setup.errors = raw.errors
+  }
+  if (typeof raw.showRowColHeaders === 'boolean') setup.showRowColHeaders = raw.showRowColHeaders
+  if (typeof raw.showGridLines === 'boolean') setup.showGridLines = raw.showGridLines
+  const firstPageNumber = sanitizeFiniteNumber(raw.firstPageNumber)
+  if (firstPageNumber !== undefined && Number.isInteger(firstPageNumber)) {
+    setup.firstPageNumber = firstPageNumber
+  }
+  if (typeof raw.useFirstPageNumber === 'boolean') setup.useFirstPageNumber = raw.useFirstPageNumber
+  if (typeof raw.usePrinterDefaults === 'boolean') setup.usePrinterDefaults = raw.usePrinterDefaults
+  const copies = sanitizeFiniteNumber(raw.copies)
+  if (copies !== undefined && Number.isInteger(copies) && copies > 0) setup.copies = copies
+  if (typeof raw.horizontalCentered === 'boolean') setup.horizontalCentered = raw.horizontalCentered
+  if (typeof raw.verticalCentered === 'boolean') setup.verticalCentered = raw.verticalCentered
+  const horizontalDpi = sanitizeFiniteNumber(raw.horizontalDpi)
+  if (horizontalDpi !== undefined && horizontalDpi > 0) setup.horizontalDpi = horizontalDpi
+  const verticalDpi = sanitizeFiniteNumber(raw.verticalDpi)
+  if (verticalDpi !== undefined && verticalDpi > 0) setup.verticalDpi = verticalDpi
+
+  return Object.keys(setup).length > 0 ? setup : undefined
+}
+
+function collectWorksheetHeaderFooter(worksheet: ExcelJS.Worksheet): XlsxHeaderFooterMetadata | undefined {
+  const raw = worksheet.headerFooter as Partial<ExcelJS.HeaderFooter> | null | undefined
+  if (!raw || typeof raw !== 'object') return undefined
+
+  const hf: XlsxHeaderFooterMetadata = {}
+  if (typeof raw.differentFirst === 'boolean' && raw.differentFirst) hf.differentFirst = true
+  if (typeof raw.differentOddEven === 'boolean' && raw.differentOddEven) hf.differentOddEven = true
+
+  const stringKeys = [
+    'oddHeader',
+    'oddFooter',
+    'evenHeader',
+    'evenFooter',
+    'firstHeader',
+    'firstFooter',
+  ] as const
+  for (const key of stringKeys) {
+    const val = sanitizeNonEmptyString(raw[key])
+    if (val !== undefined) hf[key] = val
+  }
+
+  return Object.keys(hf).length > 0 ? hf : undefined
+}
+
+function applyWorksheetPageSetup(worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
+  const raw = (sheet as SheetWithPrintMetadata).pageSetup
+  if (!raw || typeof raw !== 'object') return
+
+  const target = {
+    ...(worksheet.pageSetup as Partial<ExcelJS.PageSetup> & Record<string, unknown>),
+  }
+  let changed = false
+
+  if (raw.orientation === 'portrait' || raw.orientation === 'landscape') {
+    target.orientation = raw.orientation
+    changed = true
+  }
+  if (typeof raw.paperSize === 'number' && Number.isInteger(raw.paperSize) && raw.paperSize > 0) {
+    target.paperSize = raw.paperSize as ExcelJS.PaperSize
+    changed = true
+  }
+  if (typeof raw.fitToPage === 'boolean') {
+    target.fitToPage = raw.fitToPage
+    changed = true
+  }
+  if (typeof raw.fitToWidth === 'number' && Number.isFinite(raw.fitToWidth) && raw.fitToWidth >= 0) {
+    target.fitToWidth = raw.fitToWidth
+    changed = true
+  }
+  if (typeof raw.fitToHeight === 'number' && Number.isFinite(raw.fitToHeight) && raw.fitToHeight >= 0) {
+    target.fitToHeight = raw.fitToHeight
+    changed = true
+  }
+  if (typeof raw.scale === 'number' && Number.isFinite(raw.scale) && raw.scale > 0) {
+    target.scale = raw.scale
+    changed = true
+  }
+  const margins = sanitizePageMargins(raw.margins)
+  if (margins) {
+    target.margins = {
+      ...(target.margins ?? {}),
+      ...margins,
+    } as ExcelJS.Margins
+    changed = true
+  }
+  if (typeof raw.printArea === 'string' && raw.printArea.length > 0) {
+    target.printArea = raw.printArea
+    changed = true
+  }
+  if (typeof raw.printTitlesRow === 'string' && raw.printTitlesRow.length > 0) {
+    target.printTitlesRow = raw.printTitlesRow
+    changed = true
+  }
+  if (typeof raw.printTitlesColumn === 'string' && raw.printTitlesColumn.length > 0) {
+    target.printTitlesColumn = raw.printTitlesColumn
+    changed = true
+  }
+  if (raw.pageOrder === 'downThenOver' || raw.pageOrder === 'overThenDown') {
+    target.pageOrder = raw.pageOrder
+    changed = true
+  }
+  if (typeof raw.blackAndWhite === 'boolean') {
+    target.blackAndWhite = raw.blackAndWhite
+    changed = true
+  }
+  if (typeof raw.draft === 'boolean') {
+    target.draft = raw.draft
+    changed = true
+  }
+  if (raw.cellComments === 'atEnd' || raw.cellComments === 'asDisplayed' || raw.cellComments === 'None') {
+    target.cellComments = raw.cellComments
+    changed = true
+  }
+  if (raw.errors === 'dash' || raw.errors === 'blank' || raw.errors === 'NA' || raw.errors === 'displayed') {
+    target.errors = raw.errors
+    changed = true
+  }
+  if (typeof raw.showRowColHeaders === 'boolean') {
+    target.showRowColHeaders = raw.showRowColHeaders
+    changed = true
+  }
+  if (typeof raw.showGridLines === 'boolean') {
+    target.showGridLines = raw.showGridLines
+    changed = true
+  }
+  if (typeof raw.firstPageNumber === 'number' && Number.isInteger(raw.firstPageNumber)) {
+    target.firstPageNumber = raw.firstPageNumber
+    changed = true
+  }
+  if (typeof raw.useFirstPageNumber === 'boolean') {
+    target.useFirstPageNumber = raw.useFirstPageNumber
+    changed = true
+  }
+  if (typeof raw.usePrinterDefaults === 'boolean') {
+    target.usePrinterDefaults = raw.usePrinterDefaults
+    changed = true
+  }
+  if (typeof raw.copies === 'number' && Number.isInteger(raw.copies) && raw.copies > 0) {
+    target.copies = raw.copies
+    changed = true
+  }
+  if (typeof raw.horizontalCentered === 'boolean') {
+    target.horizontalCentered = raw.horizontalCentered
+    changed = true
+  }
+  if (typeof raw.verticalCentered === 'boolean') {
+    target.verticalCentered = raw.verticalCentered
+    changed = true
+  }
+  if (typeof raw.horizontalDpi === 'number' && Number.isFinite(raw.horizontalDpi) && raw.horizontalDpi > 0) {
+    target.horizontalDpi = raw.horizontalDpi
+    changed = true
+  }
+  if (typeof raw.verticalDpi === 'number' && Number.isFinite(raw.verticalDpi) && raw.verticalDpi > 0) {
+    target.verticalDpi = raw.verticalDpi
+    changed = true
+  }
+
+  if (changed) {
+    worksheet.pageSetup = target as Partial<ExcelJS.PageSetup>
+  }
+}
+
+function applyWorksheetHeaderFooter(worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
+  const raw = (sheet as SheetWithPrintMetadata).headerFooter
+  if (!raw || typeof raw !== 'object') return
+
+  const target: Partial<ExcelJS.HeaderFooter> = {
+    ...(worksheet.headerFooter ?? {}),
+  }
+  let changed = false
+
+  if (typeof raw.differentFirst === 'boolean') {
+    target.differentFirst = raw.differentFirst
+    changed = true
+  }
+  if (typeof raw.differentOddEven === 'boolean') {
+    target.differentOddEven = raw.differentOddEven
+    changed = true
+  }
+  const stringKeys = [
+    'oddHeader',
+    'oddFooter',
+    'evenHeader',
+    'evenFooter',
+    'firstHeader',
+    'firstFooter',
+  ] as const
+  for (const key of stringKeys) {
+    if (typeof raw[key] === 'string' && raw[key].length > 0) {
+      target[key] = raw[key]
+      changed = true
+    }
+  }
+
+  if (changed) {
+    worksheet.headerFooter = target
+  }
+}
+
 export interface XlsxImportResult extends XlsxChartDetectionResult {
   sheets: Sheet[]
 }
@@ -535,6 +850,8 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       themeColors,
     )
     const hideGridLines = styledSheet.views?.[0]?.showGridLines === false
+    const pageSetup = collectWorksheetPageSetup(styledSheet)
+    const headerFooter = collectWorksheetHeaderFooter(styledSheet)
 
     return {
       name: sheetNames[order],
@@ -555,12 +872,14 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
       ...(tabColor ? { color: tabColor } : {}),
       ...(hideGridLines ? { showGridLines: 0 } : {}),
+      ...(pageSetup ? { pageSetup } : {}),
+      ...(headerFooter ? { headerFooter } : {}),
       order,
       status: order === activeSheetIndex ? 1 : 0,
       hide: isHiddenWorksheet(styledSheet) ? 1 : 0,
       row: sheetRows,
       column: sheetCols,
-    } satisfies Sheet
+    } satisfies SheetWithPrintMetadata
   })
 }
 
@@ -615,6 +934,8 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       }
     }
     exportSheetLayout(worksheet, sheet)
+    applyWorksheetPageSetup(worksheet, sheet)
+    applyWorksheetHeaderFooter(worksheet, sheet)
     if (sheet.showGridLines === 0 || sheet.showGridLines === false) {
       if (Array.isArray(worksheet.views) && worksheet.views.length > 0) {
         worksheet.views = worksheet.views.map((view, viewIndex) => (

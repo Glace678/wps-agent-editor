@@ -36,10 +36,34 @@ export interface ExcelPrintCellStyle {
   borders?: ExcelPrintCellBorders
 }
 
+export interface ExcelPrintRichTextRunStyle {
+  fontWeight?: string
+  fontStyle?: string
+  textDecoration?: string
+  fontSize?: string
+  fontFamily?: string
+  color?: string
+}
+
+export interface ExcelPrintRichTextRun {
+  text: string
+  style: ExcelPrintRichTextRunStyle
+}
+
+export interface ExcelPrintImageModel {
+  id: string
+  src: string
+  leftPx: number
+  topPx: number
+  widthPx: number
+  heightPx: number
+}
+
 export interface ExcelPrintCellModel {
   row: number
   col: number
   text: string
+  richTextRuns?: ExcelPrintRichTextRun[]
   rowSpan: number
   colSpan: number
   style: ExcelPrintCellStyle
@@ -57,6 +81,8 @@ export interface ExcelPrintModel {
   includeSheetTitle: boolean
   columnWidthsPx: Array<number | undefined>
   rows: ExcelPrintRowModel[]
+  frozenHeaderRowCount: number
+  images: ExcelPrintImageModel[]
   totalVisibleRows: number
   totalVisibleCols: number
   renderedRows: number
@@ -80,15 +106,21 @@ export interface ExcelPrintController {
 }
 
 export const DEFAULT_MAX_PRINT_CELLS = 20_000
+export const MAX_PRINT_IMAGES = 100
 const FALLBACK_RESTORE_MS = 1000
+const DEFAULT_PRINT_COL_WIDTH_PX = 73
+const DEFAULT_PRINT_ROW_HEIGHT_PX = 19
 const MIN_COL_WIDTH_PX = 24
 const MAX_COL_WIDTH_PX = 480
 const MIN_ROW_HEIGHT_PX = 16
 const MAX_ROW_HEIGHT_PX = 400
+const MAX_SHEET_IMAGE_COLS = 16_384
+const MAX_SHEET_IMAGE_ROWS = 1_048_576
 
 const SAFE_NAMED_COLOR_RE = /^[a-zA-Z]{3,24}$/
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
 const RGB_COLOR_RE = /^rgba?\(\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i
+const SAFE_RASTER_DATA_URI_RE = /^data:image\/(png|jpe?g|gif);base64,([A-Za-z0-9+/=\s]+)$/i
 
 interface MergeRect {
   r: number
@@ -149,6 +181,17 @@ export function sanitizeCssFontFamily(value: unknown): string | undefined {
   return cleaned
 }
 
+/** Validate a raster image data URI (png/jpeg/gif base64 only) to block SVG/script injection. */
+export function sanitizeRasterImageDataUri(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const match = SAFE_RASTER_DATA_URI_RE.exec(value.trim())
+  if (!match) return undefined
+  const format = match[1].toLowerCase() === 'jpg' ? 'jpeg' : match[1].toLowerCase()
+  const payload = match[2].replace(/\s+/g, '')
+  if (!payload) return undefined
+  return `data:image/${format};base64,${payload}`
+}
+
 function isFlagOn(value: unknown): boolean {
   return value === 1 || value === '1' || value === true
 }
@@ -197,6 +240,76 @@ function mapBorderCodeToCss(side: RawBorderSide | null | undefined): ExcelPrintB
 
 function formatBorderCss(side: ExcelPrintBorderSide): string {
   return `${side.width} ${side.style} ${side.color}`
+}
+
+function isFlagOff(value: unknown): boolean {
+  return value === 0 || value === '0' || value === false
+}
+
+function extractRichTextRuns(
+  cell: Cell | null | undefined,
+  cellStyle: ExcelPrintCellStyle,
+): ExcelPrintRichTextRun[] | undefined {
+  const rawRuns = cell?.ct?.s
+  if (!Array.isArray(rawRuns) || rawRuns.length === 0) return undefined
+
+  const runs: ExcelPrintRichTextRun[] = []
+  let hasAnyStyle = false
+
+  for (const raw of rawRuns as Array<Record<string, unknown> | null | undefined>) {
+    if (!raw || typeof raw !== 'object') continue
+    const text = raw.v != null ? String(raw.v) : ''
+    if (text.length === 0) continue
+
+    const style: ExcelPrintRichTextRunStyle = {}
+    if (isFlagOn(raw.bl)) {
+      style.fontWeight = '700'
+    } else if (isFlagOff(raw.bl) && cellStyle.fontWeight === '700') {
+      style.fontWeight = '400'
+    }
+
+    if (isFlagOn(raw.it)) {
+      style.fontStyle = 'italic'
+    } else if (isFlagOff(raw.it) && cellStyle.fontStyle === 'italic') {
+      style.fontStyle = 'normal'
+    }
+
+    const decorations: string[] = []
+    if (isFlagOn(raw.un)) decorations.push('underline')
+    if (isFlagOn(raw.cl)) decorations.push('line-through')
+    if (decorations.length > 0) {
+      style.textDecoration = decorations.join(' ')
+    } else if (cellStyle.textDecoration && (isFlagOff(raw.un) || isFlagOff(raw.cl))) {
+      style.textDecoration = 'none'
+    }
+
+    const rawFs = typeof raw.fs === 'number' ? raw.fs : Number(raw.fs)
+    if (Number.isFinite(rawFs) && rawFs >= 6 && rawFs <= 72) {
+      style.fontSize = `${rawFs}pt`
+    }
+
+    const fontFamily = sanitizeCssFontFamily(raw.ff)
+    if (fontFamily) style.fontFamily = fontFamily
+
+    const color = sanitizeCssColor(raw.fc)
+    if (color) style.color = color
+
+    if (Object.keys(style).length > 0) hasAnyStyle = true
+    runs.push({ text, style })
+  }
+
+  return hasAnyStyle && runs.length > 0 ? runs : undefined
+}
+
+function richTextRunStyleToInlineCss(style: ExcelPrintRichTextRunStyle): string {
+  const parts: string[] = []
+  if (style.fontWeight) parts.push(`font-weight:${style.fontWeight}`)
+  if (style.fontStyle) parts.push(`font-style:${style.fontStyle}`)
+  if (style.textDecoration) parts.push(`text-decoration:${style.textDecoration}`)
+  if (style.fontSize) parts.push(`font-size:${style.fontSize}`)
+  if (style.fontFamily) parts.push(`font-family:${style.fontFamily}`)
+  if (style.color) parts.push(`color:${style.color}`)
+  return parts.join(';')
 }
 
 function cellDisplayText(cell: Cell | null | undefined): string {
@@ -307,16 +420,28 @@ function collectBorders(sheet: Sheet): Map<string, ExcelPrintCellBorders> {
       const r = Number(item.value.row_index)
       const c = Number(item.value.col_index)
       if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) continue
-      const top = mapBorderCodeToCss(item.value.t)
-      const right = mapBorderCodeToCss(item.value.r)
-      const bottom = mapBorderCodeToCss(item.value.b)
-      const left = mapBorderCodeToCss(item.value.l)
-      if (!top && !right && !bottom && !left) continue
-      const target = ensureSides(r, c)
-      if (top) target.top = top
-      if (right) target.right = right
-      if (bottom) target.bottom = bottom
-      if (left) target.left = left
+      const key = `${r}_${c}`
+      const applySide = (
+        rawSide: RawBorderSide | null | undefined,
+        prop: keyof ExcelPrintCellBorders,
+      ) => {
+        const mapped = mapBorderCodeToCss(rawSide)
+        if (mapped) {
+          ensureSides(r, c)[prop] = mapped
+        } else if (rawSide === null) {
+          const existing = borderMap.get(key)
+          if (existing) delete existing[prop]
+        }
+      }
+      applySide(item.value.t, 'top')
+      applySide(item.value.r, 'right')
+      applySide(item.value.b, 'bottom')
+      applySide(item.value.l, 'left')
+
+      const updated = borderMap.get(key)
+      if (updated && !updated.top && !updated.right && !updated.bottom && !updated.left) {
+        borderMap.delete(key)
+      }
       continue
     }
 
@@ -425,6 +550,201 @@ function isRowOrColHidden(hiddenMap: Record<string, number> | undefined, index: 
   return hiddenMap[String(index)] != null
 }
 
+function collectHiddenRows(sheet: Sheet): Record<string, number> | undefined {
+  const merged: Record<string, number> = {}
+  const configHidden = sheet.config?.rowhidden
+  if (configHidden && typeof configHidden === 'object') {
+    for (const [key, flag] of Object.entries(configHidden)) {
+      if (flag != null) merged[key] = flag
+    }
+  }
+  const rawFilter = sheet.filter as Record<string, unknown> | undefined
+  if (rawFilter && typeof rawFilter === 'object') {
+    for (const rawEntry of Object.values(rawFilter)) {
+      const entry = rawEntry as {
+        optionstate?: unknown
+        rowhidden?: Record<string, number> | null
+      } | null | undefined
+      if (!entry || typeof entry !== 'object' || entry.optionstate === false) continue
+      if (entry.rowhidden && typeof entry.rowhidden === 'object') {
+        for (const [key, flag] of Object.entries(entry.rowhidden)) {
+          if (flag != null) merged[key] = flag
+        }
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
+function resolveFrozenLastRow(sheet: Sheet): number | undefined {
+  const frozen = sheet.frozen
+  if (!frozen?.type) return undefined
+  if (
+    frozen.type !== 'row'
+    && frozen.type !== 'rangeRow'
+    && frozen.type !== 'both'
+    && frozen.type !== 'rangeBoth'
+  ) {
+    return undefined
+  }
+  const focus = toOptionalInt(frozen.range?.row_focus) ?? 0
+  return focus >= 0 ? focus : undefined
+}
+
+interface SheetAxisGeometry {
+  start: (index: number) => number
+  size: (index: number) => number
+  locate: (pixel: number) => { index: number; fraction: number }
+}
+
+function createSheetAxisGeometry(
+  lengths: Record<string, number> | undefined,
+  defaultPx: number,
+  maxCount: number,
+): SheetAxisGeometry {
+  const sizeOverrides = new Map<number, number>()
+  let delta = 0
+  const prefix = Object.entries(lengths ?? {})
+    .map(([key, size]) => ({ index: Number(key), size: Number(size) }))
+    .filter(({ index, size }) => (
+      Number.isInteger(index)
+      && index >= 0
+      && index < maxCount
+      && Number.isFinite(size)
+      && size > 0
+      && size !== defaultPx
+    ))
+    .sort((a, b) => a.index - b.index)
+    .map(({ index, size }) => {
+      sizeOverrides.set(index, size)
+      delta += size - defaultPx
+      return { index, delta }
+    })
+
+  const size = (index: number): number => sizeOverrides.get(index) ?? defaultPx
+
+  const start = (index: number): number => {
+    const clamped = Math.max(0, Math.min(maxCount, index))
+    let lo = 0
+    let hi = prefix.length
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      if (prefix[mid].index < clamped) lo = mid + 1
+      else hi = mid
+    }
+    return clamped * defaultPx + (lo > 0 ? prefix[lo - 1].delta : 0)
+  }
+
+  const locate = (pixel: number): { index: number; fraction: number } => {
+    if (pixel <= 0) return { index: 0, fraction: 0 }
+    let lo = 0
+    let hi = maxCount
+    while (lo + 1 < hi) {
+      const mid = Math.floor((lo + hi) / 2)
+      if (start(mid) <= pixel) lo = mid
+      else hi = mid
+    }
+    const cellSize = size(lo)
+    const offset = pixel - start(lo)
+    return {
+      index: lo,
+      fraction: cellSize > 0 ? Math.max(0, Math.min(1, offset / cellSize)) : 0,
+    }
+  }
+
+  return { start, size, locate }
+}
+
+interface ValidatedRawPrintImage {
+  id: string
+  src: string
+  left: number
+  top: number
+  width: number
+  height: number
+  startCol: number
+  endCol: number
+  startRow: number
+  endRow: number
+}
+
+function collectValidatedSheetImages(
+  sheet: Sheet,
+  xAxis: SheetAxisGeometry,
+  yAxis: SheetAxisGeometry,
+): ValidatedRawPrintImage[] {
+  if (!Array.isArray(sheet.images) || sheet.images.length === 0) return []
+  const validated: ValidatedRawPrintImage[] = []
+  for (let i = 0; i < sheet.images.length && validated.length < MAX_PRINT_IMAGES; i += 1) {
+    const raw = sheet.images[i]
+    if (!raw || typeof raw !== 'object') continue
+    const src = sanitizeRasterImageDataUri(raw.src)
+    if (!src) continue
+    const left = Number(raw.left)
+    const top = Number(raw.top)
+    const width = Number(raw.width)
+    const height = Number(raw.height)
+    if (
+      !Number.isFinite(left)
+      || !Number.isFinite(top)
+      || !Number.isFinite(width)
+      || !Number.isFinite(height)
+      || left < 0
+      || top < 0
+      || width <= 0
+      || height <= 0
+    ) {
+      continue
+    }
+    const startCol = xAxis.locate(left).index
+    const endCol = xAxis.locate(Math.max(left, left + width - 0.01)).index
+    const startRow = yAxis.locate(top).index
+    const endRow = yAxis.locate(Math.max(top, top + height - 0.01)).index
+    validated.push({
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `img_${i}`,
+      src,
+      left,
+      top,
+      width,
+      height,
+      startCol,
+      endCol,
+      startRow,
+      endRow,
+    })
+  }
+  return validated
+}
+
+function mapSheetCoordToPrintPx(
+  sheetCoordPx: number,
+  axis: SheetAxisGeometry,
+  sliceIndices: number[],
+  printStarts: number[],
+  printSizes: number[],
+  totalPrintSize: number,
+): number {
+  if (sliceIndices.length === 0 || totalPrintSize <= 0) return 0
+  const { index, fraction } = axis.locate(sheetCoordPx)
+  if (index < sliceIndices[0]) return 0
+  if (index > sliceIndices[sliceIndices.length - 1]) return totalPrintSize
+
+  // Binary search sliceIndices (strictly ascending) for first entry >= index.
+  let lo = 0
+  let hi = sliceIndices.length
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (sliceIndices[mid] < index) lo = mid + 1
+    else hi = mid
+  }
+  if (lo >= sliceIndices.length) return totalPrintSize
+  if (sliceIndices[lo] === index) {
+    return printStarts[lo] + fraction * printSizes[lo]
+  }
+  // Hidden row/column between visible entries collapses to the boundary before sliceIndices[lo].
+  return printStarts[lo]
+}
+
 function resolveCellStyle(
   cell: Cell | undefined,
   borders: ExcelPrintCellBorders | undefined,
@@ -510,6 +830,9 @@ export function buildExcelPrintModel(
   const cells = buildCellMap(sheet)
   const merges = collectMerges(sheet, cells)
   const borders = collectBorders(sheet)
+  const xAxis = createSheetAxisGeometry(sheet.config?.columnlen, DEFAULT_PRINT_COL_WIDTH_PX, MAX_SHEET_IMAGE_COLS)
+  const yAxis = createSheetAxisGeometry(sheet.config?.rowlen, DEFAULT_PRINT_ROW_HEIGHT_PX, MAX_SHEET_IMAGE_ROWS)
+  const validImages = collectValidatedSheetImages(sheet, xAxis, yAxis)
 
   let minRow = Number.POSITIVE_INFINITY
   let maxRow = -1
@@ -543,6 +866,23 @@ export function buildExcelPrintModel(
     includePoint(r, c)
   }
 
+  // Expand used range to cover anchored floating images only if doing so stays
+  // within maxCells so an out-of-bounds image never truncates real cell data.
+  for (const img of validImages) {
+    const nextMinRow = Math.min(minRow, img.startRow)
+    const nextMaxRow = Math.max(maxRow, img.endRow)
+    const nextMinCol = Math.min(minCol, img.startCol)
+    const nextMaxCol = Math.max(maxCol, img.endCol)
+    const spanRows = nextMaxRow - nextMinRow + 1
+    const spanCols = nextMaxCol - nextMinCol + 1
+    if (spanRows > 0 && spanCols > 0 && spanRows * spanCols <= maxCells) {
+      minRow = nextMinRow
+      maxRow = nextMaxRow
+      minCol = nextMinCol
+      maxCol = nextMaxCol
+    }
+  }
+
   if (maxRow < 0 || maxCol < 0) {
     return {
       sheetName,
@@ -550,6 +890,8 @@ export function buildExcelPrintModel(
       includeSheetTitle,
       columnWidthsPx: [],
       rows: [],
+      frozenHeaderRowCount: 0,
+      images: [],
       totalVisibleRows: 0,
       totalVisibleCols: 0,
       renderedRows: 0,
@@ -561,7 +903,7 @@ export function buildExcelPrintModel(
     }
   }
 
-  const rowHidden = sheet.config?.rowhidden
+  const rowHidden = collectHiddenRows(sheet)
   const colHidden = sheet.config?.colhidden
 
   const visibleRows: number[] = []
@@ -585,6 +927,8 @@ export function buildExcelPrintModel(
       includeSheetTitle,
       columnWidthsPx: [],
       rows: [],
+      frozenHeaderRowCount: 0,
+      images: [],
       totalVisibleRows,
       totalVisibleCols,
       renderedRows: 0,
@@ -749,14 +1093,17 @@ export function buildExcelPrintModel(
       const cellBorders = mergeAnchor
         ? resolveMergedBorders(mergeAnchor.visibleRows, mergeAnchor.visibleCols)
         : borders.get(`${dataRow}_${dataCol}`)
+      const cellStyle = resolveCellStyle(cell, cellBorders)
+      const richTextRuns = extractRichTextRuns(cell, cellStyle)
 
       rowCells.push({
         row: dataRow,
         col: dataCol,
         text: cellDisplayText(cell),
+        ...(richTextRuns ? { richTextRuns } : {}),
         rowSpan: mergeAnchor?.rowSpan ?? 1,
         colSpan: mergeAnchor?.colSpan ?? 1,
-        style: resolveCellStyle(cell, cellBorders),
+        style: cellStyle,
       })
     }
 
@@ -767,12 +1114,110 @@ export function buildExcelPrintModel(
     })
   }
 
+  const frozenLastRow = resolveFrozenLastRow(sheet)
+  let frozenHeaderRowCount = 0
+  if (frozenLastRow !== undefined) {
+    while (
+      frozenHeaderRowCount < rows.length
+      && rows[frozenHeaderRowCount].rowIndex <= frozenLastRow
+    ) {
+      frozenHeaderRowCount += 1
+    }
+    // HTML table rowSpan cannot legally span across <thead> into <tbody>.
+    for (let rPos = 0; rPos < frozenHeaderRowCount; rPos += 1) {
+      for (const cell of rows[rPos].cells) {
+        if (rPos + cell.rowSpan > frozenHeaderRowCount) {
+          frozenHeaderRowCount = 0
+          break
+        }
+      }
+      if (frozenHeaderRowCount === 0) break
+    }
+  }
+
+  const images: ExcelPrintImageModel[] = []
+  if (validImages.length > 0 && sliceRows.length > 0 && sliceCols.length > 0) {
+    const printColSizes: number[] = []
+    const printColStarts: number[] = []
+    let totalPrintWidth = 0
+    for (let cPos = 0; cPos < sliceCols.length; cPos += 1) {
+      printColStarts.push(totalPrintWidth)
+      const w = columnWidthsPx[cPos] ?? DEFAULT_PRINT_COL_WIDTH_PX
+      printColSizes.push(w)
+      totalPrintWidth += w
+    }
+
+    const printRowSizes: number[] = []
+    const printRowStarts: number[] = []
+    let totalPrintHeight = 0
+    for (let rPos = 0; rPos < rows.length; rPos += 1) {
+      printRowStarts.push(totalPrintHeight)
+      const h = rows[rPos].heightPx ?? DEFAULT_PRINT_ROW_HEIGHT_PX
+      printRowSizes.push(h)
+      totalPrintHeight += h
+    }
+
+    for (const img of validImages) {
+      const rawLeft = mapSheetCoordToPrintPx(
+        img.left,
+        xAxis,
+        sliceCols,
+        printColStarts,
+        printColSizes,
+        totalPrintWidth,
+      )
+      const rawRight = mapSheetCoordToPrintPx(
+        img.left + img.width,
+        xAxis,
+        sliceCols,
+        printColStarts,
+        printColSizes,
+        totalPrintWidth,
+      )
+      const rawTop = mapSheetCoordToPrintPx(
+        img.top,
+        yAxis,
+        sliceRows,
+        printRowStarts,
+        printRowSizes,
+        totalPrintHeight,
+      )
+      const rawBottom = mapSheetCoordToPrintPx(
+        img.top + img.height,
+        yAxis,
+        sliceRows,
+        printRowStarts,
+        printRowSizes,
+        totalPrintHeight,
+      )
+
+      const clampedLeft = Math.max(0, Math.min(totalPrintWidth, rawLeft))
+      const clampedRight = Math.max(0, Math.min(totalPrintWidth, rawRight))
+      const clampedTop = Math.max(0, Math.min(totalPrintHeight, rawTop))
+      const clampedBottom = Math.max(0, Math.min(totalPrintHeight, rawBottom))
+      const widthPx = Math.round(clampedRight - clampedLeft)
+      const heightPx = Math.round(clampedBottom - clampedTop)
+      if (widthPx < 1 || heightPx < 1) continue
+
+      images.push({
+        id: img.id,
+        src: img.src,
+        leftPx: Math.round(clampedLeft),
+        topPx: Math.round(clampedTop),
+        widthPx,
+        heightPx,
+      })
+    }
+  }
+
   return {
     sheetName,
     showGridLines,
     includeSheetTitle,
     columnWidthsPx,
     rows,
+    frozenHeaderRowCount,
+    images,
     totalVisibleRows,
     totalVisibleCols,
     renderedRows,
@@ -786,6 +1231,88 @@ export function buildExcelPrintModel(
 
 function formatTruncationNotice(model: ExcelPrintModel): string {
   return `Sheet truncated for printing: showing ${model.renderedRows} of ${model.totalVisibleRows} rows and ${model.renderedCols} of ${model.totalVisibleCols} columns (${model.renderedCells}/${model.totalCells} cells, limit ${model.maxCells}).`
+}
+
+function appendPrintRowsHtml(parts: string[], rows: ExcelPrintRowModel[]): void {
+  for (const row of rows) {
+    const trStyle = row.heightPx !== undefined ? ` style="height:${row.heightPx}px"` : ''
+    parts.push(`<tr${trStyle}>`)
+    for (const cell of row.cells) {
+      const attrs: string[] = []
+      if (cell.rowSpan > 1) attrs.push(`rowspan="${cell.rowSpan}"`)
+      if (cell.colSpan > 1) attrs.push(`colspan="${cell.colSpan}"`)
+      const inlineCss = cellStyleToInlineCss(cell.style)
+      if (inlineCss) attrs.push(`style="${escapeHtml(inlineCss)}"`)
+      const attrSuffix = attrs.length > 0 ? ` ${attrs.join(' ')}` : ''
+      if (cell.richTextRuns && cell.richTextRuns.length > 0) {
+        parts.push(`<td${attrSuffix}>`)
+        for (const run of cell.richTextRuns) {
+          const runCss = richTextRunStyleToInlineCss(run.style)
+          if (runCss) {
+            parts.push(`<span style="${escapeHtml(runCss)}">${escapeHtml(run.text)}</span>`)
+          } else {
+            parts.push(`<span>${escapeHtml(run.text)}</span>`)
+          }
+        }
+        parts.push('</td>')
+      } else {
+        parts.push(`<td${attrSuffix}>${escapeHtml(cell.text)}</td>`)
+      }
+    }
+    parts.push('</tr>')
+  }
+}
+
+function appendPrintRowsDom(
+  section: HTMLTableSectionElement,
+  rows: ExcelPrintRowModel[],
+  doc: Document,
+): void {
+  for (const row of rows) {
+    const tr = doc.createElement('tr')
+    if (row.heightPx !== undefined) tr.style.height = `${row.heightPx}px`
+
+    for (const cell of row.cells) {
+      const td = doc.createElement('td')
+      if (cell.rowSpan > 1) td.rowSpan = cell.rowSpan
+      if (cell.colSpan > 1) td.colSpan = cell.colSpan
+
+      const st = cell.style
+      if (st.fontWeight) td.style.fontWeight = st.fontWeight
+      if (st.fontStyle) td.style.fontStyle = st.fontStyle
+      if (st.textDecoration) td.style.textDecoration = st.textDecoration
+      if (st.fontSize) td.style.fontSize = st.fontSize
+      if (st.fontFamily) td.style.fontFamily = st.fontFamily
+      if (st.color) td.style.color = st.color
+      if (st.backgroundColor) td.style.backgroundColor = st.backgroundColor
+      if (st.textAlign) td.style.textAlign = st.textAlign
+      if (st.verticalAlign) td.style.verticalAlign = st.verticalAlign
+      if (st.whiteSpace) td.style.whiteSpace = st.whiteSpace
+      if (st.borders?.top) td.style.borderTop = formatBorderCss(st.borders.top)
+      if (st.borders?.right) td.style.borderRight = formatBorderCss(st.borders.right)
+      if (st.borders?.bottom) td.style.borderBottom = formatBorderCss(st.borders.bottom)
+      if (st.borders?.left) td.style.borderLeft = formatBorderCss(st.borders.left)
+
+      if (cell.richTextRuns && cell.richTextRuns.length > 0) {
+        for (const run of cell.richTextRuns) {
+          const span = doc.createElement('span')
+          if (run.style.fontWeight) span.style.fontWeight = run.style.fontWeight
+          if (run.style.fontStyle) span.style.fontStyle = run.style.fontStyle
+          if (run.style.textDecoration) span.style.textDecoration = run.style.textDecoration
+          if (run.style.fontSize) span.style.fontSize = run.style.fontSize
+          if (run.style.fontFamily) span.style.fontFamily = run.style.fontFamily
+          if (run.style.color) span.style.color = run.style.color
+          span.textContent = run.text
+          td.appendChild(span)
+        }
+      } else {
+        td.textContent = cell.text
+      }
+      tr.appendChild(td)
+    }
+
+    section.appendChild(tr)
+  }
 }
 
 /**
@@ -804,6 +1331,8 @@ export function buildExcelPrintHtml(
     parts.push(`<div class="excel-print-title">${escapeHtml(model.sheetName)}</div>`)
   }
 
+  parts.push('<div class="excel-print-sheet-stage">')
+
   const tableClasses = model.showGridLines
     ? 'excel-print-table excel-print-gridlines'
     : 'excel-print-table'
@@ -821,22 +1350,34 @@ export function buildExcelPrintHtml(
     parts.push('</colgroup>')
   }
 
-  parts.push('<tbody>')
-  for (const row of model.rows) {
-    const trStyle = row.heightPx !== undefined ? ` style="height:${row.heightPx}px"` : ''
-    parts.push(`<tr${trStyle}>`)
-    for (const cell of row.cells) {
-      const attrs: string[] = []
-      if (cell.rowSpan > 1) attrs.push(`rowspan="${cell.rowSpan}"`)
-      if (cell.colSpan > 1) attrs.push(`colspan="${cell.colSpan}"`)
-      const inlineCss = cellStyleToInlineCss(cell.style)
-      if (inlineCss) attrs.push(`style="${escapeHtml(inlineCss)}"`)
-      const attrSuffix = attrs.length > 0 ? ` ${attrs.join(' ')}` : ''
-      parts.push(`<td${attrSuffix}>${escapeHtml(cell.text)}</td>`)
+  if (model.frozenHeaderRowCount > 0) {
+    parts.push('<thead>')
+    appendPrintRowsHtml(parts, model.rows.slice(0, model.frozenHeaderRowCount))
+    parts.push('</thead>')
+    const bodyRows = model.rows.slice(model.frozenHeaderRowCount)
+    if (bodyRows.length > 0) {
+      parts.push('<tbody>')
+      appendPrintRowsHtml(parts, bodyRows)
+      parts.push('</tbody>')
     }
-    parts.push('</tr>')
+  } else {
+    parts.push('<tbody>')
+    appendPrintRowsHtml(parts, model.rows)
+    parts.push('</tbody>')
   }
-  parts.push('</tbody></table>')
+  parts.push('</table>')
+
+  if (model.images.length > 0) {
+    parts.push('<div class="excel-print-images">')
+    for (const img of model.images) {
+      parts.push(
+        `<img class="excel-print-image" src="${escapeHtml(img.src)}" alt="" style="left:${img.leftPx}px;top:${img.topPx}px;width:${img.widthPx}px;height:${img.heightPx}px">`,
+      )
+    }
+    parts.push('</div>')
+  }
+
+  parts.push('</div>')
 
   if (model.truncated) {
     parts.push(`<div class="excel-print-truncation-notice">${escapeHtml(formatTruncationNotice(model))}</div>`)
@@ -868,6 +1409,9 @@ export function createExcelPrintElement(
     container.appendChild(titleEl)
   }
 
+  const stage = doc.createElement('div')
+  stage.className = 'excel-print-sheet-stage'
+
   const table = doc.createElement('table')
   table.className = model.showGridLines
     ? 'excel-print-table excel-print-gridlines'
@@ -883,40 +1427,41 @@ export function createExcelPrintElement(
     table.appendChild(colgroup)
   }
 
-  const tbody = doc.createElement('tbody')
-  for (const row of model.rows) {
-    const tr = doc.createElement('tr')
-    if (row.heightPx !== undefined) tr.style.height = `${row.heightPx}px`
-
-    for (const cell of row.cells) {
-      const td = doc.createElement('td')
-      if (cell.rowSpan > 1) td.rowSpan = cell.rowSpan
-      if (cell.colSpan > 1) td.colSpan = cell.colSpan
-
-      const st = cell.style
-      if (st.fontWeight) td.style.fontWeight = st.fontWeight
-      if (st.fontStyle) td.style.fontStyle = st.fontStyle
-      if (st.textDecoration) td.style.textDecoration = st.textDecoration
-      if (st.fontSize) td.style.fontSize = st.fontSize
-      if (st.fontFamily) td.style.fontFamily = st.fontFamily
-      if (st.color) td.style.color = st.color
-      if (st.backgroundColor) td.style.backgroundColor = st.backgroundColor
-      if (st.textAlign) td.style.textAlign = st.textAlign
-      if (st.verticalAlign) td.style.verticalAlign = st.verticalAlign
-      if (st.whiteSpace) td.style.whiteSpace = st.whiteSpace
-      if (st.borders?.top) td.style.borderTop = formatBorderCss(st.borders.top)
-      if (st.borders?.right) td.style.borderRight = formatBorderCss(st.borders.right)
-      if (st.borders?.bottom) td.style.borderBottom = formatBorderCss(st.borders.bottom)
-      if (st.borders?.left) td.style.borderLeft = formatBorderCss(st.borders.left)
-
-      td.textContent = cell.text
-      tr.appendChild(td)
+  if (model.frozenHeaderRowCount > 0) {
+    const thead = doc.createElement('thead')
+    appendPrintRowsDom(thead, model.rows.slice(0, model.frozenHeaderRowCount), doc)
+    table.appendChild(thead)
+    const bodyRows = model.rows.slice(model.frozenHeaderRowCount)
+    if (bodyRows.length > 0) {
+      const tbody = doc.createElement('tbody')
+      appendPrintRowsDom(tbody, bodyRows, doc)
+      table.appendChild(tbody)
     }
-
-    tbody.appendChild(tr)
+  } else {
+    const tbody = doc.createElement('tbody')
+    appendPrintRowsDom(tbody, model.rows, doc)
+    table.appendChild(tbody)
   }
-  table.appendChild(tbody)
-  container.appendChild(table)
+  stage.appendChild(table)
+
+  if (model.images.length > 0) {
+    const imageLayer = doc.createElement('div')
+    imageLayer.className = 'excel-print-images'
+    for (const img of model.images) {
+      const imgEl = doc.createElement('img')
+      imgEl.className = 'excel-print-image'
+      imgEl.src = img.src
+      imgEl.alt = ''
+      imgEl.style.left = `${img.leftPx}px`
+      imgEl.style.top = `${img.topPx}px`
+      imgEl.style.width = `${img.widthPx}px`
+      imgEl.style.height = `${img.heightPx}px`
+      imageLayer.appendChild(imgEl)
+    }
+    stage.appendChild(imageLayer)
+  }
+
+  container.appendChild(stage)
 
   if (model.truncated) {
     const notice = doc.createElement('div')

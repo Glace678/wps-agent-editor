@@ -2657,6 +2657,113 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertPageSetupAndHeaderFooterRoundtrip(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('PrintReport')
+  ws.getCell('A1').value = 'Quarter'
+  ws.getCell('B1').value = 'Revenue'
+  ws.getCell('C1').value = 'Margin'
+  ws.getCell('A2').value = 'Q1'
+  ws.getCell('B2').value = 125000
+  ws.getCell('C2').value = 0.24
+
+  ws.pageSetup = {
+    orientation: 'landscape',
+    paperSize: 9,
+    fitToPage: true,
+    fitToWidth: 1,
+    fitToHeight: 2,
+    scale: 85,
+    margins: {
+      left: 0.5,
+      right: 0.5,
+      top: 0.75,
+      bottom: 0.75,
+      header: 0.3,
+      footer: 0.3,
+    },
+    printArea: 'A1:C5',
+    printTitlesRow: '1:1',
+    printTitlesColumn: 'A:A',
+    pageOrder: 'overThenDown',
+    blackAndWhite: true,
+    horizontalCentered: true,
+    verticalCentered: false,
+    showGridLines: true,
+    showRowColHeaders: true,
+  }
+  ws.headerFooter = {
+    differentFirst: true,
+    differentOddEven: true,
+    oddHeader: '&CQuarterly Financial Summary',
+    oddFooter: '&LConfidential&RPage &P of &N',
+    evenHeader: '&CEven Page Header',
+    evenFooter: '&REven Footer',
+    firstHeader: '&CCover Header',
+    firstFooter: '&LFirst Page Footer',
+  }
+
+  const initialBuf = Uint8Array.from(new Uint8Array(await wb.xlsx.writeBuffer())).buffer
+  const imported = await xlsxBufferToSheets(initialBuf)
+  assert.equal(imported.length, 1)
+
+  const sheetMeta = imported[0] as Sheet & {
+    pageSetup?: Record<string, unknown>
+    headerFooter?: Record<string, unknown>
+  }
+  assert.equal(sheetMeta.pageSetup?.orientation, 'landscape')
+  assert.equal(sheetMeta.pageSetup?.paperSize, 9)
+  assert.equal(sheetMeta.pageSetup?.fitToPage, true)
+  assert.equal(sheetMeta.pageSetup?.fitToWidth, 1)
+  assert.equal(sheetMeta.pageSetup?.fitToHeight, 2)
+  assert.equal(sheetMeta.pageSetup?.printArea, 'A1:C5')
+  assert.equal(sheetMeta.pageSetup?.printTitlesRow, '1:1')
+  assert.equal(sheetMeta.pageSetup?.printTitlesColumn, 'A:A')
+  assert.equal(sheetMeta.headerFooter?.oddHeader, '&CQuarterly Financial Summary')
+  assert.equal(sheetMeta.headerFooter?.oddFooter, '&LConfidential&RPage &P of &N')
+  assert.equal(sheetMeta.headerFooter?.differentFirst, true)
+  assert.equal(sheetMeta.headerFooter?.differentOddEven, true)
+
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const reopenedWb = new ExcelJS.Workbook()
+  await reopenedWb.xlsx.load(exportedBuf)
+  const reopenedWs = reopenedWb.getWorksheet('PrintReport')
+  assert.ok(reopenedWs)
+
+  assert.equal(reopenedWs.pageSetup.orientation, 'landscape')
+  assert.equal(reopenedWs.pageSetup.paperSize, 9)
+  assert.equal(reopenedWs.pageSetup.fitToPage, true)
+  assert.equal(reopenedWs.pageSetup.fitToWidth, 1)
+  assert.equal(reopenedWs.pageSetup.fitToHeight, 2)
+  assert.equal(reopenedWs.pageSetup.scale, 85)
+  assert.deepEqual(reopenedWs.pageSetup.margins, {
+    left: 0.5,
+    right: 0.5,
+    top: 0.75,
+    bottom: 0.75,
+    header: 0.3,
+    footer: 0.3,
+  })
+  assert.equal(reopenedWs.pageSetup.printArea, 'A1:C5')
+  assert.equal(reopenedWs.pageSetup.printTitlesRow, '1:1')
+  assert.equal(reopenedWs.pageSetup.printTitlesColumn, 'A:A')
+  assert.equal(reopenedWs.pageSetup.pageOrder, 'overThenDown')
+  assert.equal(reopenedWs.pageSetup.blackAndWhite, true)
+  assert.equal(reopenedWs.pageSetup.horizontalCentered, true)
+  assert.equal(reopenedWs.pageSetup.verticalCentered, false)
+  assert.equal(reopenedWs.pageSetup.showGridLines, true)
+  assert.equal(reopenedWs.pageSetup.showRowColHeaders, true)
+
+  assert.equal(reopenedWs.headerFooter.differentFirst, true)
+  assert.equal(reopenedWs.headerFooter.differentOddEven, true)
+  assert.equal(reopenedWs.headerFooter.oddHeader, '&CQuarterly Financial Summary')
+  assert.equal(reopenedWs.headerFooter.oddFooter, '&LConfidential&RPage &P of &N')
+  assert.equal(reopenedWs.headerFooter.evenHeader, '&CEven Page Header')
+  assert.equal(reopenedWs.headerFooter.evenFooter, '&REven Footer')
+  assert.equal(reopenedWs.headerFooter.firstHeader, '&CCover Header')
+  assert.equal(reopenedWs.headerFooter.firstFooter, '&LFirst Page Footer')
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2679,6 +2786,7 @@ async function main() {
   await assertWorksheetMetadataRoundtrip()
   await assertAutoFilterHardeningAndUnsupportedFilters()
   await assertDateFormulaSerialsEdateAndXlsxRoundtrip()
+  await assertPageSetupAndHeaderFooterRoundtrip()
   console.log('Excel features round-trip passed')
 }
 
