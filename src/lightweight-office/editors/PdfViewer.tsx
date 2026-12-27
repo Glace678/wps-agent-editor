@@ -32,7 +32,7 @@ import {
   pdfViewStateCache,
   type PdfViewStateSnapshot,
 } from './pdf-view-state-cache'
-import { usePdfPageVisibility } from './use-pdf-page-visibility'
+import { computePagesGeometryKey, usePdfPageVisibility } from './use-pdf-page-visibility'
 import { releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
@@ -346,6 +346,7 @@ export function PdfViewer({
   const [findActiveIndex, setFindActiveIndex] = useState(-1)
   const [findTruncated, setFindTruncated] = useState(false)
   const [findHasSelectableText, setFindHasSelectableText] = useState(true)
+  const [searchRevision, setSearchRevision] = useState(0)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -359,6 +360,7 @@ export function PdfViewer({
   const findInputRef = useRef<HTMLInputElement>(null)
   const findOpenRef = useRef(false)
   const findEpochRef = useRef(0)
+  const lastSearchQueryKeyRef = useRef<string | null>(null)
   const pageBandsRef = useRef<Array<{ top: number; height: number }>>([])
   const printControllerRef = useRef<PdfPrintController | null>(null)
   const clientRef = useRef<MuPdfWorkerClient | null>(null)
@@ -703,6 +705,7 @@ export function PdfViewer({
     setTextLayerVersion((value) => value + 1)
     setThumbnailVersion((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
+    setSearchRevision((value) => value + 1)
   }, [clearRenderedPages])
 
   /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转：重拉相关页的位图与文字层。 */
@@ -711,6 +714,7 @@ export function PdfViewer({
       invalidatePagesAfterStructureChange(client)
       return
     }
+    setSearchRevision((value) => value + 1)
     if (bodyEditedPagesRef.current.size === 0) return
     for (const pageIndex of bodyEditedPagesRef.current) {
       forcedRerenderRef.current.add(pageIndex)
@@ -909,6 +913,7 @@ export function PdfViewer({
       setCurrentPage(1)
       currentPageRef.current = 1
       findEpochRef.current += 1
+      lastSearchQueryKeyRef.current = null
       setFindOpen(false)
       findOpenRef.current = false
       setFindQuery('')
@@ -974,8 +979,10 @@ export function PdfViewer({
     dragDetachRef.current = null
   }, [])
 
+  const pagesGeometryKey = useMemo(() => computePagesGeometryKey(pages), [pages])
+
   usePdfPageVisibility({
-    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
+    scrollRef, pages, pagesGeometryKey, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
     viewportHeight, layout, rotation
   })
 
@@ -1248,7 +1255,9 @@ export function PdfViewer({
         }
         throw cause
       }
-    }, 'edit text')
+    }, 'edit text', false, () => {
+      setSearchRevision((value) => value + 1)
+    })
   }, [queueMutation, upsertText])
 
   /** 就地编辑草稿失焦：有改动（文字、行内样式或字体/字号/颜色/下划线）则「涂白原文 + 原位写新字」；无改动/Esc 则丢弃草稿。 */
@@ -1300,6 +1309,7 @@ export function PdfViewer({
       forcedRerenderRef.current.add(pageIndex)
       setThumbnailVersion((value) => value + 1)
       setRenderDispatchTick((value) => value + 1)
+      setSearchRevision((value) => value + 1)
       // 原文已被涂除：丢弃本地与 client 的文字层缓存并重新提取
       textLayersRef.current.delete(pageIndex)
       client.invalidateTextLayer(pageIndex)
@@ -1937,7 +1947,9 @@ export function PdfViewer({
     const client = clientRef.current
     if (!client) return
     setSelectedAnnotationId(null)
-    queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation')
+    queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation', false, () => {
+      setSearchRevision((value) => value + 1)
+    })
   }, [queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const undoEdit = useCallback(() => {
@@ -2046,6 +2058,7 @@ export function PdfViewer({
 
   const closeFind = useCallback(() => {
     findEpochRef.current += 1
+    lastSearchQueryKeyRef.current = null
     clientRef.current?.cancelSearch?.()
     setFindOpen(false)
     findOpenRef.current = false
@@ -2081,14 +2094,20 @@ export function PdfViewer({
     const epoch = findEpochRef.current
 
     if (!findOpen || !trimmed || !client || pages.length === 0) {
-      client?.cancelSearch?.()
+      if (lastSearchQueryKeyRef.current !== null) {
+        lastSearchQueryKeyRef.current = null
+        client?.cancelSearch?.()
+      }
       setFindSearching(false)
-      setFindMatches([])
+      setFindMatches((prev) => (prev.length === 0 ? prev : []))
       setFindActiveIndex(-1)
       setFindTruncated(false)
       setFindHasSelectableText(true)
       return
     }
+
+    const queryKey = `${filePath}\0${trimmed}`
+    const shouldScrollToMatch = lastSearchQueryKeyRef.current !== queryKey
 
     setFindSearching(true)
     const timer = window.setTimeout(() => {
@@ -2097,13 +2116,14 @@ export function PdfViewer({
       void client.searchText(trimmed, { maxHits: DEFAULT_PDF_SEARCH_MAX_HITS, epoch })
         .then((result) => {
           if (epoch !== findEpochRef.current || clientRef.current !== client) return
+          lastSearchQueryKeyRef.current = queryKey
           const initialIndex = findInitialMatchIndex(result.matches, Math.max(0, currentPageRef.current - 1))
           setFindMatches(result.matches)
           setFindActiveIndex(initialIndex)
           setFindTruncated(result.truncated)
           setFindHasSelectableText(result.hasSelectableText)
           setFindSearching(false)
-          if (initialIndex >= 0) {
+          if (shouldScrollToMatch && initialIndex >= 0) {
             scrollToSearchMatch(result.matches[initialIndex])
           }
         })
@@ -2121,7 +2141,7 @@ export function PdfViewer({
         client.cancelSearch?.({ minEpoch: epoch + 1 })
       }
     }
-  }, [findOpen, findQuery, pages.length, scrollToSearchMatch])
+  }, [filePath, findOpen, findQuery, pages.length, pagesGeometryKey, scrollToSearchMatch, searchRevision])
 
   usePdfEditShortcuts({
     rootRef,
