@@ -499,3 +499,291 @@ for (const mode of ['directed', 'parallel'] as const) {
     expect(pageErrors).toEqual([])
   })
 }
+
+function buildLongTranscriptEvents(
+  messageCount: number,
+  options?: { pauseAtIndex?: number; trailingStreamChunks?: number; pauseTrailingChunks?: boolean },
+): ScriptedEvent[] {
+  const events: ScriptedEvent[] = [
+    { type: 'run-start', timestamp: 1, content: 'Audit all sections of the agreement' },
+    { type: 'task-created', timestamp: 2, agentId: 'director', agentName: 'Director' },
+  ]
+  let ts = 3
+  for (let i = 0; i < messageCount; i++) {
+    const isDirector = i % 2 === 0
+    const agentId = isDirector ? 'director' : 'peer'
+    const agentName = isDirector ? 'Director' : 'Peer'
+    const opId = `op-${i}`
+    events.push({
+      type: 'agent-stream',
+      timestamp: ts++,
+      agentId,
+      agentName,
+      operationId: opId,
+      content: `Message #${i + 1}: Detailed review notes covering clause ${i + 1}, liability caps, termination windows, and compliance obligations across jurisdictions.`,
+    })
+    events.push({
+      type: 'agent-message',
+      timestamp: ts++,
+      agentId,
+      agentName,
+      operationId: opId,
+      content: `Message #${i + 1}: Detailed review notes covering clause ${i + 1}, liability caps, termination windows, and compliance obligations across jurisdictions.`,
+      pauseAfter: options?.pauseAtIndex === i,
+    })
+  }
+  const trailingChunks = options?.trailingStreamChunks ?? 0
+  const pauseTrailingChunks = options?.pauseTrailingChunks ?? true
+  if (trailingChunks > 0) {
+    const tailOpId = `op-tail`
+    for (let c = 0; c < trailingChunks; c++) {
+      events.push({
+        type: 'agent-stream',
+        timestamp: ts++,
+        agentId: 'director',
+        agentName: 'Director',
+        operationId: tailOpId,
+        content: `\nStreaming paragraph ${c + 1}: Additional clause analysis and recommendations for section ${c + 1} with extra detail to grow the final bubble height.`,
+        pauseAfter: pauseTrailingChunks && c < trailingChunks - 1,
+      })
+    }
+    events.push({
+      type: 'agent-message',
+      timestamp: ts++,
+      agentId: 'director',
+      agentName: 'Director',
+      operationId: tailOpId,
+      content: Array.from(
+        { length: trailingChunks },
+        (_, c) => `Streaming paragraph ${c + 1}: Additional clause analysis and recommendations for section ${c + 1} with extra detail to grow the final bubble height.`,
+      ).join('\n'),
+    })
+  }
+  events.push({ type: 'run-complete', timestamp: ts++ })
+  return events
+}
+
+async function openAndStartCollaboration(page: Page, task: string): Promise<void> {
+  await page.goto('/')
+  await page.getByTestId('collaboration-open').click()
+  await page.getByTestId('collaboration-task-input').fill(task)
+  await page.getByTestId('collaboration-start').click()
+  await expect(page.getByTestId('collaboration-chat')).toBeVisible()
+}
+
+function gateCall(page: Page, method: 'holdCount' | 'releaseOne' | 'releaseAll') {
+  return page.evaluate(
+    (m) =>
+      (
+        window as unknown as {
+          __WAE_STREAM_GATE__: Record<'holdCount' | 'releaseOne' | 'releaseAll', () => number>
+        }
+      ).__WAE_STREAM_GATE__[m](),
+    method,
+  )
+}
+
+async function getTranscriptScrollMetrics(page: Page) {
+  return page.evaluate(() => {
+    const viewport = document.querySelector<HTMLElement>(
+      '[data-testid="collaboration-transcript"] [data-radix-scroll-area-viewport]',
+    )
+    if (!viewport) return null
+    return {
+      scrollTop: viewport.scrollTop,
+      scrollHeight: viewport.scrollHeight,
+      clientHeight: viewport.clientHeight,
+      distanceFromBottom: viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
+    }
+  })
+}
+
+test('keeps upward scroll position stable during streaming and re-pins within 32px of bottom', async ({ page }) => {
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  // Emit 18 messages first (overflowing the viewport), pause, then stream 3 more chunks.
+  await installStreamingCollaborationMock(
+    page,
+    buildLongTranscriptEvents(18, { pauseAtIndex: 17, trailingStreamChunks: 3 }),
+  )
+
+  await openAndStartCollaboration(page, 'Audit all sections of the agreement')
+  await expect.poll(() => gateCall(page, 'holdCount')).toBe(1)
+
+  // Wait until initially pinned near the bottom with real overflow.
+  await expect.poll(async () => {
+    const m = await getTranscriptScrollMetrics(page)
+    return m !== null && m.scrollHeight > m.clientHeight + 200 && m.distanceFromBottom <= 32
+  }).toBe(true)
+
+  // Scroll upward well away from the bottom edge via user wheel + scroll position.
+  const targetUpwardTop = await page.evaluate(() => {
+    const viewport = document.querySelector<HTMLElement>(
+      '[data-testid="collaboration-transcript"] [data-radix-scroll-area-viewport]',
+    )!
+    viewport.dispatchEvent(new WheelEvent('wheel', { deltaY: -240, bubbles: true, cancelable: true }))
+    viewport.scrollTop = 120
+    return viewport.scrollTop
+  })
+  expect(targetUpwardTop).toBe(120)
+
+  // Wait a frame so scroll listeners process the upward move.
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+  // Release first streaming chunk; scrollTop must NOT jump back to bottom.
+  await gateCall(page, 'releaseOne')
+  await expect.poll(() => gateCall(page, 'holdCount')).toBe(1)
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+  const afterChunk1 = await getTranscriptScrollMetrics(page)
+  expect(afterChunk1).not.toBeNull()
+  expect(Math.abs(afterChunk1!.scrollTop - targetUpwardTop)).toBeLessThanOrEqual(4)
+  expect(afterChunk1!.distanceFromBottom).toBeGreaterThan(100)
+
+  // Scroll back within 32px of the bottom edge to re-pin auto-scroll.
+  await page.evaluate(() => {
+    const viewport = document.querySelector<HTMLElement>(
+      '[data-testid="collaboration-transcript"] [data-radix-scroll-area-viewport]',
+    )!
+    viewport.scrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight - 16)
+  })
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+
+  // Release remaining streaming chunks; pinned user must follow to the new bottom.
+  await gateCall(page, 'releaseAll')
+  // Chunk 2 had a pauseAfter; release it if acquired so the run completes.
+  await expect.poll(async () => {
+    const holds = await gateCall(page, 'holdCount')
+    if (holds > 0) await gateCall(page, 'releaseAll')
+    return gateCall(page, 'holdCount')
+  }).toBe(0)
+  await expect.poll(async () => {
+    const m = await getTranscriptScrollMetrics(page)
+    return m !== null && m.distanceFromBottom <= 32
+  }).toBe(true)
+
+  expect(pageErrors).toEqual([])
+})
+
+test('defers auto-scroll while data-panel-resizing is active and syncs once drag ends', async ({ page }) => {
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  await installStreamingCollaborationMock(
+    page,
+    buildLongTranscriptEvents(16, { pauseAtIndex: 15, trailingStreamChunks: 2, pauseTrailingChunks: false }),
+  )
+
+  await openAndStartCollaboration(page, 'Audit all sections of the agreement')
+  await expect.poll(() => gateCall(page, 'holdCount')).toBe(1)
+
+  await expect.poll(async () => {
+    const m = await getTranscriptScrollMetrics(page)
+    return m !== null && m.scrollHeight > m.clientHeight + 150 && m.distanceFromBottom <= 32
+  }).toBe(true)
+
+  const beforeResize = await getTranscriptScrollMetrics(page)
+  expect(beforeResize).not.toBeNull()
+
+  // Simulate ResizableThreeColumnLayout setting data-panel-resizing="true" on the layout container.
+  await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>('[data-panel="agent-assistant"]')
+    const layoutContainer = panel?.parentElement ?? document.documentElement
+    layoutContainer.setAttribute('data-panel-resizing', 'true')
+  })
+
+  // Release remaining streaming chunks while resizing is active.
+  await gateCall(page, 'releaseAll')
+  await expect.poll(() => gateCall(page, 'holdCount')).toBe(0)
+
+  // Wait for new content to increase scrollHeight.
+  await expect.poll(async () => {
+    const m = await getTranscriptScrollMetrics(page)
+    return m !== null && m.scrollHeight > beforeResize!.scrollHeight + 40
+  }).toBe(true)
+
+  // Allow animation frames to pass — scrollTop must remain deferred during panel drag.
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+  const duringResize = await getTranscriptScrollMetrics(page)
+  expect(duringResize).not.toBeNull()
+  expect(duringResize!.scrollTop).toBe(beforeResize!.scrollTop)
+  expect(duringResize!.distanceFromBottom).toBeGreaterThan(32)
+
+  // End the panel drag: CollaborationChat must run one scroll sync to bottom.
+  await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>('[data-panel="agent-assistant"]')
+    const layoutContainer = panel?.parentElement ?? document.documentElement
+    layoutContainer.removeAttribute('data-panel-resizing')
+  })
+
+  await expect.poll(async () => {
+    const m = await getTranscriptScrollMetrics(page)
+    return m !== null && m.distanceFromBottom <= 32
+  }).toBe(true)
+
+  expect(pageErrors).toEqual([])
+})
+
+test('bounds mounted DOM rows on long runs with accurate top and bottom spacers', async ({ page }) => {
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  await installStreamingCollaborationMock(page, buildLongTranscriptEvents(80))
+
+  await openAndStartCollaboration(page, 'Audit all sections of the agreement')
+
+  // Wait for run completion and bottom pin.
+  await expect.poll(async () => {
+    const m = await getTranscriptScrollMetrics(page)
+    return m !== null && m.scrollHeight > m.clientHeight + 1000 && m.distanceFromBottom <= 32
+  }).toBe(true)
+
+  // At the bottom of an 80-message transcript, mounted speech rows must be strictly bounded
+  // and a non-zero top spacer must preserve scrollbar height.
+  const bottomSnapshot = await page.evaluate(() => {
+    const speeches = document.querySelectorAll('[data-testid="collaboration-speech"]')
+    const topSpacer = document.querySelector<HTMLElement>('[data-testid="collaboration-window-top-spacer"]')
+    return {
+      mountedSpeeches: speeches.length,
+      topSpacerHeight: topSpacer ? parseFloat(topSpacer.style.height || '0') : 0,
+      lastSpeechText: speeches[speeches.length - 1]?.textContent ?? '',
+    }
+  })
+
+  expect(bottomSnapshot.mountedSpeeches).toBeGreaterThan(0)
+  expect(bottomSnapshot.mountedSpeeches).toBeLessThan(35)
+  expect(bottomSnapshot.topSpacerHeight).toBeGreaterThan(500)
+  expect(bottomSnapshot.lastSpeechText).toContain('Message #80:')
+
+  // Scroll to the top of the transcript: early messages must mount, row count stays bounded,
+  // and bottom spacer must be non-zero.
+  await page.evaluate(() => {
+    const viewport = document.querySelector<HTMLElement>(
+      '[data-testid="collaboration-transcript"] [data-radix-scroll-area-viewport]',
+    )!
+    viewport.scrollTop = 0
+  })
+
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const speeches = document.querySelectorAll('[data-testid="collaboration-speech"]')
+      return speeches[0]?.textContent?.includes('Message #1:') ?? false
+    })
+  }).toBe(true)
+
+  const topSnapshot = await page.evaluate(() => {
+    const speeches = document.querySelectorAll('[data-testid="collaboration-speech"]')
+    const bottomSpacer = document.querySelector<HTMLElement>('[data-testid="collaboration-window-bottom-spacer"]')
+    return {
+      mountedSpeeches: speeches.length,
+      bottomSpacerHeight: bottomSpacer ? parseFloat(bottomSpacer.style.height || '0') : 0,
+    }
+  })
+
+  expect(topSnapshot.mountedSpeeches).toBeGreaterThan(0)
+  expect(topSnapshot.mountedSpeeches).toBeLessThan(35)
+  expect(topSnapshot.bottomSpacerHeight).toBeGreaterThan(500)
+
+  expect(pageErrors).toEqual([])
+})

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -25,6 +25,7 @@ import {
   summarizeCollaborationCacheUsage,
   type CollaborationTranscriptBuilder,
   type SystemTranscriptItem,
+  type TranscriptItem,
 } from '@/lib/collaboration-transcript'
 import { modelDisplayName, type AgentIdentity } from '@/lib/agent-model'
 import type {
@@ -33,6 +34,121 @@ import type {
   CollaborationMode,
 } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
+
+export const BOTTOM_PIN_THRESHOLD_PX = 32
+export const COLLABORATION_WINDOW_THRESHOLD = 24
+export const COLLABORATION_OVERSCAN_ROWS = 6
+export const COLLABORATION_ROW_GAP_PX = 12
+const INITIAL_VIEWPORT_HEIGHT_PX = 480
+const TRANSCRIPT_VERTICAL_PADDING_PX = 12
+
+export interface TranscriptWindow {
+  startIndex: number
+  endIndex: number
+  topSpacerPx: number
+  bottomSpacerPx: number
+  totalHeightPx: number
+  isWindowed: boolean
+}
+
+export function estimateTranscriptItemHeight(item: TranscriptItem): number {
+  switch (item.kind) {
+    case 'system':
+      return 28
+    case 'typing':
+      return item.clusterHead ? 56 : 40
+    case 'task':
+      return Math.min(240, 32 + Math.ceil(Math.max(1, item.text.length) / 36) * 18)
+    case 'delegation':
+      return Math.min(260, 56 + Math.ceil(Math.max(1, item.text.length) / 40) * 18)
+    case 'speech':
+      return Math.min(
+        360,
+        (item.clusterHead ? 48 : 32) + Math.ceil(Math.max(1, item.text.length) / 38) * 18,
+      )
+  }
+}
+
+export function computeTranscriptWindow(
+  items: readonly TranscriptItem[],
+  measuredHeights: ReadonlyMap<string, number>,
+  scrollTop: number,
+  viewportHeight: number,
+  pinnedToBottom: boolean,
+): TranscriptWindow {
+  const count = items.length
+  if (count === 0 || count <= COLLABORATION_WINDOW_THRESHOLD) {
+    return {
+      startIndex: 0,
+      endIndex: count,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      totalHeightPx: 0,
+      isWindowed: false,
+    }
+  }
+
+  const effectiveViewportHeight = viewportHeight > 0 ? viewportHeight : INITIAL_VIEWPORT_HEIGHT_PX
+  const offsets = new Array<number>(count + 1)
+  offsets[0] = 0
+  for (let i = 0; i < count; i++) {
+    const item = items[i]
+    const height = measuredHeights.get(item.key) ?? estimateTranscriptItemHeight(item)
+    const gap = i < count - 1 ? COLLABORATION_ROW_GAP_PX : 0
+    offsets[i + 1] = offsets[i] + height + gap
+  }
+  const totalHeightPx = offsets[count]
+
+  const contentScrollTop = Math.max(0, scrollTop - TRANSCRIPT_VERTICAL_PADDING_PX)
+  const effectiveScrollTop = pinnedToBottom
+    ? Math.max(contentScrollTop, Math.max(0, totalHeightPx - effectiveViewportHeight))
+    : contentScrollTop
+
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= effectiveScrollTop) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const visibleStart = lo
+
+  const viewBottom = effectiveScrollTop + effectiveViewportHeight
+  lo = visibleStart
+  hi = count
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid] < viewBottom) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const visibleEnd = lo
+
+  const startIndex = Math.max(0, visibleStart - COLLABORATION_OVERSCAN_ROWS)
+  const endIndex = Math.min(count, visibleEnd + COLLABORATION_OVERSCAN_ROWS)
+  const topSpacerPx = startIndex > 0 ? offsets[startIndex] : 0
+  const bottomSpacerPx = endIndex < count
+    ? Math.max(0, totalHeightPx - offsets[endIndex] + COLLABORATION_ROW_GAP_PX)
+    : 0
+
+  return {
+    startIndex,
+    endIndex,
+    topSpacerPx,
+    bottomSpacerPx,
+    totalHeightPx,
+    isWindowed: true,
+  }
+}
+
+function isPanelResizing(element: HTMLElement | null): boolean {
+  return Boolean(element?.closest('[data-panel-resizing="true"]'))
+}
 
 interface CollaborationChatProps {
   events: AgentCollaborationEvent[]
@@ -276,8 +392,25 @@ export function CollaborationChat({
   onClose,
 }: CollaborationChatProps) {
   const { t } = useTranslation()
-  const bottomRef = useRef<HTMLDivElement>(null)
+  const scrollAreaRef = useRef<HTMLDivElement>(null)
+  const viewportRef = useRef<HTMLElement | null>(null)
   const scrollRafRef = useRef<number | null>(null)
+  const windowRafRef = useRef<number | null>(null)
+  const pinnedToBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
+  const pendingScrollAfterResizeRef = useRef(false)
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const rowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const rowResizeObserverRef = useRef<ResizeObserver | null>(null)
+  const firstItemKeyRef = useRef<string | undefined>(undefined)
+  const itemsLengthRef = useRef(0)
+
+  const [scrollMetrics, setScrollMetrics] = useState({
+    scrollTop: 0,
+    viewportHeight: INITIAL_VIEWPORT_HEIGHT_PX,
+    pinnedToBottom: true,
+    heightVersion: 0,
+  })
 
   const providersById = useMemo(
     () => new Map(providers.map((provider) => [provider.id, provider])),
@@ -293,6 +426,18 @@ export function CollaborationChat({
     () => transcriptBuilderRef.current!.update(events, agents, mode),
     [events, agents, mode],
   )
+  itemsLengthRef.current = items.length
+
+  // Reset cached measurements and re-pin when a fresh run starts.
+  const firstItemKey = items[0]?.key
+  const isAboveWindowThreshold = items.length > COLLABORATION_WINDOW_THRESHOLD
+  if (items.length === 0 || firstItemKey !== firstItemKeyRef.current) {
+    firstItemKeyRef.current = firstItemKey
+    measuredHeightsRef.current.clear()
+    pinnedToBottomRef.current = true
+    lastScrollTopRef.current = 0
+    pendingScrollAfterResizeRef.current = false
+  }
 
   // Prompt-cache readout for the whole run: the backend caches the system
   // prefix plus a rolling window over the conversation tail, so a healthy run
@@ -316,24 +461,282 @@ export function CollaborationChat({
       : '',
   ].filter(Boolean).join('\n')
 
-  useEffect(() => {
+  const syncScrollToBottom = useCallback(() => {
+    const viewport = viewportRef.current
+    if (!viewport || !pinnedToBottomRef.current) return
+    if (isPanelResizing(viewport)) {
+      pendingScrollAfterResizeRef.current = true
+      return
+    }
+    const targetTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight)
+    if (Math.abs(viewport.scrollTop - targetTop) > 0.5) {
+      viewport.scrollTop = targetTop
+    }
+    lastScrollTopRef.current = viewport.scrollTop
+  }, [])
+
+  const scheduleScrollToBottom = useCallback(() => {
+    const viewport = viewportRef.current
+    if (!viewport || !pinnedToBottomRef.current) return
+    if (isPanelResizing(viewport)) {
+      pendingScrollAfterResizeRef.current = true
+      return
+    }
     if (typeof requestAnimationFrame !== 'function') {
-      bottomRef.current?.scrollIntoView({ block: 'end' })
+      syncScrollToBottom()
       return
     }
     if (scrollRafRef.current !== null) return
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null
-      bottomRef.current?.scrollIntoView({ block: 'end' })
+      syncScrollToBottom()
     })
-  }, [items, isRunning])
+  }, [syncScrollToBottom])
 
-  useEffect(() => () => {
-    if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(scrollRafRef.current)
-      scrollRafRef.current = null
+  const scheduleWindowSync = useCallback((bumpHeightVersion = false) => {
+    const apply = () => {
+      const viewport = viewportRef.current
+      if (!viewport) return
+      const nextScrollTop = viewport.scrollTop
+      const nextViewportHeight = viewport.clientHeight || INITIAL_VIEWPORT_HEIGHT_PX
+      const nextPinned = pinnedToBottomRef.current
+      setScrollMetrics((prev) => {
+        const nextVersion = bumpHeightVersion ? prev.heightVersion + 1 : prev.heightVersion
+        if (
+          Math.abs(prev.scrollTop - nextScrollTop) < 1
+          && prev.viewportHeight === nextViewportHeight
+          && prev.pinnedToBottom === nextPinned
+          && prev.heightVersion === nextVersion
+        ) {
+          return prev
+        }
+        return {
+          scrollTop: nextScrollTop,
+          viewportHeight: nextViewportHeight,
+          pinnedToBottom: nextPinned,
+          heightVersion: nextVersion,
+        }
+      })
     }
+
+    if (typeof requestAnimationFrame !== 'function') {
+      apply()
+      return
+    }
+    if (windowRafRef.current !== null) {
+      if (!bumpHeightVersion) return
+      cancelAnimationFrame(windowRafRef.current)
+    }
+    windowRafRef.current = requestAnimationFrame(() => {
+      windowRafRef.current = null
+      apply()
+    })
   }, [])
+
+  const bindRowRef = useCallback((key: string, node: HTMLDivElement | null) => {
+    const observer = rowResizeObserverRef.current
+    const prevNode = rowElementsRef.current.get(key)
+    if (prevNode && prevNode !== node) {
+      observer?.unobserve(prevNode)
+      rowElementsRef.current.delete(key)
+    }
+    if (!node) return
+    rowElementsRef.current.set(key, node)
+    const measuredHeight = node.getBoundingClientRect().height
+    if (measuredHeight > 0) {
+      measuredHeightsRef.current.set(key, measuredHeight)
+    }
+    observer?.observe(node)
+  }, [])
+
+  useLayoutEffect(() => {
+    const viewport = scrollAreaRef.current?.querySelector<HTMLElement>(
+      '[data-radix-scroll-area-viewport]',
+    ) ?? null
+    viewportRef.current = viewport
+    if (!viewport) return
+
+    lastScrollTopRef.current = viewport.scrollTop
+    scheduleWindowSync(false)
+
+    const updatePinFromDistance = (): boolean => {
+      const prevPinned = pinnedToBottomRef.current
+      const distanceFromBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
+      if (distanceFromBottom <= BOTTOM_PIN_THRESHOLD_PX) {
+        pinnedToBottomRef.current = true
+      } else if (viewport.scrollTop < lastScrollTopRef.current - 1) {
+        pinnedToBottomRef.current = false
+      }
+      lastScrollTopRef.current = viewport.scrollTop
+      return pinnedToBottomRef.current !== prevPinned
+    }
+
+    const onScroll = () => {
+      const pinChanged = updatePinFromDistance()
+      if (pinChanged || itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
+        scheduleWindowSync(false)
+      }
+    }
+
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0 && viewport.scrollHeight > viewport.clientHeight + BOTTOM_PIN_THRESHOLD_PX) {
+        const wasPinned = pinnedToBottomRef.current
+        pinnedToBottomRef.current = false
+        if (wasPinned || itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
+          scheduleWindowSync(false)
+        }
+      }
+    }
+
+    const onUserPointerOrTouch = () => {
+      const distanceFromBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
+      if (distanceFromBottom > BOTTOM_PIN_THRESHOLD_PX && pinnedToBottomRef.current) {
+        pinnedToBottomRef.current = false
+        scheduleWindowSync(false)
+      }
+    }
+
+    viewport.addEventListener('scroll', onScroll, { passive: true })
+    viewport.addEventListener('wheel', onWheel, { passive: true })
+    viewport.addEventListener('pointerdown', onUserPointerOrTouch, { passive: true })
+    viewport.addEventListener('touchstart', onUserPointerOrTouch, { passive: true })
+
+    // Observe ResizeObserver on viewport + mounted transcript rows so streaming
+    // height growth keeps pinned users at the bottom and keeps spacers accurate.
+    const rowObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver((entries) => {
+          let heightsChanged = false
+          for (const entry of entries) {
+            const target = entry.target as HTMLElement
+            const rowKey = target.dataset.transcriptRowKey
+            if (!rowKey) continue
+            const nextHeight = entry.contentRect.height
+            if (nextHeight <= 0) continue
+            const prevHeight = measuredHeightsRef.current.get(rowKey)
+            if (prevHeight === undefined || Math.abs(prevHeight - nextHeight) >= 1) {
+              measuredHeightsRef.current.set(rowKey, nextHeight)
+              heightsChanged = true
+            }
+          }
+          if (!heightsChanged) return
+          if (pinnedToBottomRef.current) {
+            scheduleScrollToBottom()
+          }
+          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD && !isPanelResizing(viewport)) {
+            scheduleWindowSync(true)
+          }
+        })
+      : null
+    rowResizeObserverRef.current = rowObserver
+    if (rowObserver) {
+      for (const node of rowElementsRef.current.values()) {
+        rowObserver.observe(node)
+      }
+    }
+
+    const viewportResizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => {
+          if (isPanelResizing(viewport)) {
+            if (pinnedToBottomRef.current) {
+              pendingScrollAfterResizeRef.current = true
+            }
+            return
+          }
+          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
+            scheduleWindowSync(false)
+          }
+          if (pinnedToBottomRef.current) {
+            scheduleScrollToBottom()
+          }
+        })
+      : null
+    viewportResizeObserver?.observe(viewport)
+
+    // Observe ancestor `data-panel-resizing` attribute removal so a single scroll
+    // sync runs immediately after ResizableThreeColumnLayout finishes a panel drag.
+    let resizeMutationObserver: MutationObserver | null = null
+    if (typeof MutationObserver === 'function') {
+      resizeMutationObserver = new MutationObserver(() => {
+        if (isPanelResizing(viewport)) return
+        if (pendingScrollAfterResizeRef.current || pinnedToBottomRef.current) {
+          pendingScrollAfterResizeRef.current = false
+          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
+            scheduleWindowSync(false)
+          }
+          if (pinnedToBottomRef.current) {
+            scheduleScrollToBottom()
+          }
+        }
+      })
+      let ancestor: HTMLElement | null = viewport.parentElement
+      while (ancestor) {
+        resizeMutationObserver.observe(ancestor, {
+          attributes: true,
+          attributeFilter: ['data-panel-resizing'],
+        })
+        ancestor = ancestor.parentElement
+      }
+    }
+
+    return () => {
+      viewport.removeEventListener('scroll', onScroll)
+      viewport.removeEventListener('wheel', onWheel)
+      viewport.removeEventListener('pointerdown', onUserPointerOrTouch)
+      viewport.removeEventListener('touchstart', onUserPointerOrTouch)
+      rowObserver?.disconnect()
+      rowResizeObserverRef.current = null
+      viewportResizeObserver?.disconnect()
+      resizeMutationObserver?.disconnect()
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+      if (windowRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(windowRafRef.current)
+        windowRafRef.current = null
+      }
+    }
+  }, [scheduleScrollToBottom, scheduleWindowSync])
+
+  useLayoutEffect(() => {
+    if (isAboveWindowThreshold) {
+      scheduleWindowSync(false)
+    }
+  }, [isAboveWindowThreshold, scheduleWindowSync])
+
+  useEffect(() => {
+    setScrollMetrics((prev) => ({
+      ...prev,
+      scrollTop: 0,
+      pinnedToBottom: true,
+      heightVersion: prev.heightVersion + 1,
+    }))
+  }, [firstItemKey])
+
+  useEffect(() => {
+    scheduleScrollToBottom()
+  }, [items, isRunning, scheduleScrollToBottom])
+
+  const windowState = useMemo(
+    () => computeTranscriptWindow(
+      items,
+      measuredHeightsRef.current,
+      scrollMetrics.scrollTop,
+      scrollMetrics.viewportHeight,
+      scrollMetrics.pinnedToBottom,
+    ),
+    [
+      items,
+      scrollMetrics.scrollTop,
+      scrollMetrics.viewportHeight,
+      scrollMetrics.pinnedToBottom,
+      scrollMetrics.heightVersion,
+    ],
+  )
+
+  const visibleItems = windowState.isWindowed
+    ? items.slice(windowState.startIndex, windowState.endIndex)
+    : items
 
   const systemText = (item: SystemTranscriptItem): string => {
     const p = item.params
@@ -447,62 +850,77 @@ export function CollaborationChat({
         </header>
 
         {/* WeChat-style transcript */}
-        <ScrollArea className="min-h-0 flex-1" data-testid="collaboration-transcript">
-          <div className="space-y-3 px-3 py-3">
-            {items.map((item) => {
-              if (item.kind === 'task') {
-                return <TaskTranscriptRow key={item.key} text={item.text} />
-              }
+        <ScrollArea ref={scrollAreaRef} className="min-h-0 flex-1" data-testid="collaboration-transcript">
+          <div className="px-3 py-3">
+            {windowState.isWindowed && windowState.topSpacerPx > 0 && (
+              <div
+                aria-hidden="true"
+                data-testid="collaboration-window-top-spacer"
+                style={{ height: windowState.topSpacerPx }}
+              />
+            )}
+            <div className="space-y-3">
+              {visibleItems.map((item) => {
+                let row: React.ReactNode
+                if (item.kind === 'task') {
+                  row = <TaskTranscriptRow text={item.text} />
+                } else if (item.kind === 'system') {
+                  row = (
+                    <SystemTranscriptRow
+                      tone={item.tone}
+                      text={systemText(item)}
+                    />
+                  )
+                } else if (item.kind === 'delegation') {
+                  row = (
+                    <DelegationTranscriptRow
+                      from={item.from}
+                      to={item.to}
+                      text={item.text}
+                      delegationTag={t('agentUi.delegationTag')}
+                      providersById={providersById}
+                    />
+                  )
+                } else if (item.kind === 'typing') {
+                  row = (
+                    <TypingTranscriptRow
+                      agent={item.agent}
+                      clusterHead={item.clusterHead}
+                      providers={providers}
+                      providersById={providersById}
+                    />
+                  )
+                } else {
+                  row = (
+                    <SpeechTranscriptRow
+                      agent={item.agent}
+                      text={item.text}
+                      streaming={item.streaming}
+                      clusterHead={item.clusterHead}
+                      providers={providers}
+                      providersById={providersById}
+                    />
+                  )
+                }
 
-              if (item.kind === 'system') {
                 return (
-                  <SystemTranscriptRow
+                  <div
                     key={item.key}
-                    tone={item.tone}
-                    text={systemText(item)}
-                  />
+                    data-transcript-row-key={item.key}
+                    ref={(node) => bindRowRef(item.key, node)}
+                  >
+                    {row}
+                  </div>
                 )
-              }
-
-              if (item.kind === 'delegation') {
-                return (
-                  <DelegationTranscriptRow
-                    key={item.key}
-                    from={item.from}
-                    to={item.to}
-                    text={item.text}
-                    delegationTag={t('agentUi.delegationTag')}
-                    providersById={providersById}
-                  />
-                )
-              }
-
-              if (item.kind === 'typing') {
-                return (
-                  <TypingTranscriptRow
-                    key={item.key}
-                    agent={item.agent}
-                    clusterHead={item.clusterHead}
-                    providers={providers}
-                    providersById={providersById}
-                  />
-                )
-              }
-
-              // speech
-              return (
-                <SpeechTranscriptRow
-                  key={item.key}
-                  agent={item.agent}
-                  text={item.text}
-                  streaming={item.streaming}
-                  clusterHead={item.clusterHead}
-                  providers={providers}
-                  providersById={providersById}
-                />
-              )
-            })}
-            <div ref={bottomRef} />
+              })}
+            </div>
+            {windowState.isWindowed && windowState.bottomSpacerPx > 0 && (
+              <div
+                aria-hidden="true"
+                data-testid="collaboration-window-bottom-spacer"
+                style={{ height: windowState.bottomSpacerPx }}
+              />
+            )}
           </div>
         </ScrollArea>
       </section>
