@@ -168,6 +168,19 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     event: ReactKeyboardEvent<HTMLInputElement>,
     binding: ShortcutBinding,
   ) => {
+    const hasCommandModifier =
+      event.ctrlKey
+      || event.metaKey
+      || event.altKey
+      || latchedModifiers.current.includes('Ctrl')
+      || latchedModifiers.current.includes('Alt')
+
+    // Release Tab / Shift+Tab so keyboard focus moves normally and modal focus trap works.
+    if (event.key === 'Tab' && !hasCommandModifier) {
+      stopRecording(binding.id)
+      return
+    }
+
     // #9: Escape cancels recording instead of being captured as a binding.
     if (event.key === 'Escape') {
       event.preventDefault()

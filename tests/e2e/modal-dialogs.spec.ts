@@ -261,3 +261,71 @@ test('WordInsertTableDialog traps focus and Enter on Cancel closes without inser
   const tablesAfter = await page.locator('.superdoc-page table').count()
   expect(tablesAfter).toBe(tablesBefore)
 })
+
+test('ShortcutSettingsModal releases Tab and Shift+Tab navigation across recorder inputs without mutating overrides', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page)
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const openShortcutsBtn = page.getByTestId('open-shortcut-settings-empty')
+  await openShortcutsBtn.waitFor({ timeout: 20_000 })
+  await openShortcutsBtn.click()
+
+  const panel = page.getByTestId('shortcut-settings-panel')
+  await expect(panel).toBeVisible({ timeout: 10_000 })
+  const dialog = page.locator('section[role="dialog"][aria-modal="true"]')
+  await expect(dialog).toHaveCount(1)
+
+  const recorders = panel.locator('input[data-shortcut-recorder]')
+  await expect(recorders.first()).toBeVisible()
+  const firstRecorder = recorders.nth(0)
+  const secondRecorder = recorders.nth(1)
+  const firstDefaultValue = await firstRecorder.inputValue()
+  const secondDefaultValue = await secondRecorder.inputValue()
+
+  // 1. Focus first recorder input -> enters recording mode; Tab moves focus to second recorder without writing overrides.
+  await firstRecorder.focus()
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'true')
+  await page.keyboard.press('Tab')
+  await expect(secondRecorder).toBeFocused()
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'false')
+  await expect(firstRecorder).toHaveValue(firstDefaultValue)
+  const overridesAfterTab = await page.evaluate(() => localStorage.getItem('office-shortcut-overrides'))
+  expect(overridesAfterTab).toBeNull()
+
+  // 2. Hold Shift first (latching Shift) then press Tab -> moves focus back to first recorder without mutating overrides.
+  await page.keyboard.down('Shift')
+  await page.keyboard.press('Tab')
+  await page.keyboard.up('Shift')
+  await expect(firstRecorder).toBeFocused()
+  await expect(secondRecorder).toHaveAttribute('data-recording', 'false')
+  await expect(secondRecorder).toHaveValue(secondDefaultValue)
+  const overridesAfterShiftTab = await page.evaluate(() => localStorage.getItem('office-shortcut-overrides'))
+  expect(overridesAfterShiftTab).toBeNull()
+
+  // 3. Modal focus trap wraps Tab from the last control back inside the dialog.
+  const doneButton = panel.locator('button').last()
+  await doneButton.focus()
+  await page.keyboard.press('Tab')
+  const wrappedInsideDialog = await dialog.evaluate((el) => el.contains(document.activeElement))
+  expect(wrappedInsideDialog).toBe(true)
+
+  // 4. Escape cancels recording on a focused recorder input without closing ShortcutSettingsModal.
+  await firstRecorder.focus()
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'true')
+  await page.keyboard.press('Escape')
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'false')
+  await expect(panel).toBeVisible()
+
+  // 5. Valid chord (Ctrl+Shift+K) still records and persists cleanly.
+  await firstRecorder.focus()
+  await page.keyboard.press('Control+Shift+K')
+  await expect(firstRecorder).toHaveValue('Ctrl+Shift+K')
+  const overridesAfterValidChord = await page.evaluate(() => localStorage.getItem('office-shortcut-overrides'))
+  expect(overridesAfterValidChord).toContain('Ctrl+Shift+K')
+
+  if (process.env.WAE_SHORTCUT_TAB_SCREENSHOT_PATH) {
+    await page.screenshot({ path: process.env.WAE_SHORTCUT_TAB_SCREENSHOT_PATH })
+  }
+})

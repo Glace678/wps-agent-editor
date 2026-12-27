@@ -144,6 +144,38 @@ test('shortcut recorder shows a modifier before completing the chord', () => {
   })
 })
 
+test('captureShortcutChord rejects bare Tab and Shift+Tab while keeping modified Tab chords', () => {
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab' })), null)
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', shiftKey: true })), null)
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab' }), ['Shift']), null)
+
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', ctrlKey: true })), {
+    chord: 'Ctrl+Tab',
+    complete: true,
+    modifiers: ['Ctrl'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', ctrlKey: true, shiftKey: true })), {
+    chord: 'Ctrl+Shift+Tab',
+    complete: true,
+    modifiers: ['Ctrl', 'Shift'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true })), {
+    chord: 'Ctrl+Tab',
+    complete: true,
+    modifiers: ['Ctrl'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', altKey: true })), {
+    chord: 'Alt+Tab',
+    complete: true,
+    modifiers: ['Alt'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab' }), ['Ctrl']), {
+    chord: 'Ctrl+Tab',
+    complete: true,
+    modifiers: ['Ctrl'],
+  })
+})
+
 test('custom chord resolves through the same runtime path', () => {
   const overrides = { 'file.new': 'Ctrl+M' }
   const custom = resolveOfficeShortcut(keyEvent({ key: 'm', ctrlKey: true }), 'text', overrides)

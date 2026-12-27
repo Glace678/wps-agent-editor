@@ -185,6 +185,11 @@ export function captureShortcutChord(
   const key = capturedKeyLabel(event)
   if (!key) return null
 
+  // Reject bare Tab and Shift+Tab so focus navigation is never captured as a chord.
+  if (key === 'Tab' && !modifiers.has('Ctrl') && !modifiers.has('Alt')) {
+    return null
+  }
+
   // On common layouts the Shift used to type "+" belongs to the key itself.
   if (key === '+' && event.code === 'Equal') modifiers.delete('Shift')
 
