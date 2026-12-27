@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react'
+import { isNodeInsideOwnedPopover } from '../hooks/use-popover'
 import { isImeComposing } from './ime'
 
 // Reusable modal-dialog behavior (wps_05 #10): initial focus, Escape to close
@@ -103,11 +104,13 @@ export function useModalDialog<T extends HTMLElement>(
     }
     activeDialogStack.push(container)
 
-    if (initialFocusRef.current === 'first') {
-      const focusables = getFocusableElements(container)
-      ;(focusables[0] ?? container).focus({ preventScroll: true })
-    } else {
-      container.focus({ preventScroll: true })
+    if (!container.contains(document.activeElement)) {
+      if (initialFocusRef.current === 'first') {
+        const focusables = getFocusableElements(container)
+        ;(focusables[0] ?? container).focus({ preventScroll: true })
+      } else {
+        container.focus({ preventScroll: true })
+      }
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -127,6 +130,7 @@ export function useModalDialog<T extends HTMLElement>(
       }
 
       if (event.key !== 'Tab') return
+      if (isNodeInsideOwnedPopover(container, document.activeElement)) return
       const focusables = getFocusableElements(container)
       if (focusables.length === 0) {
         event.preventDefault()

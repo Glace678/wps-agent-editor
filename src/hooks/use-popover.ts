@@ -5,8 +5,37 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
 } from 'react'
 import { isImeComposing } from '@/lib/ime'
+
+interface ActivePopoverEntry {
+  popoverRef: MutableRefObject<HTMLElement | null>
+  triggerRef: MutableRefObject<HTMLElement | null>
+}
+
+const activePopoverRegistry = new Set<ActivePopoverEntry>()
+
+/**
+ * Read-only ownership check for modal focus traps: returns true when `node`
+ * resides inside an open popover whose trigger element belongs to `container`.
+ */
+export function isNodeInsideOwnedPopover(
+  container: Node | null,
+  node: Node | null,
+): boolean {
+  if (!container || !node) return false
+  for (const entry of activePopoverRegistry) {
+    const popover = entry.popoverRef.current
+    const trigger = entry.triggerRef.current
+    if (!popover || !trigger) continue
+    if (!popover.isConnected || !trigger.isConnected) continue
+    if (popover.contains(node) && container.contains(trigger)) {
+      return true
+    }
+  }
+  return false
+}
 
 export interface PopoverRect {
   left: number
@@ -141,6 +170,9 @@ export function usePopover({
   const optionsRef = useRef<HTMLElement | null>(null)
   const repositionFrameRef = useRef<number | null>(null)
   const restoreFocusFrameRef = useRef<number | null>(null)
+  const wasClampedRef = useRef(false)
+  const onContentReadyRef = useRef(onContentReady)
+  onContentReadyRef.current = onContentReady
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<PopoverPosition | null>(null)
 
@@ -161,6 +193,7 @@ export function usePopover({
   const close = useCallback((restoreFocus = false) => {
     cancelPendingReposition()
     cancelPendingFocusRestore()
+    wasClampedRef.current = false
     setOpen(false)
     setPosition(null)
     if (restoreFocus) {
@@ -204,7 +237,9 @@ export function usePopover({
       viewportHeight: window.innerHeight,
       minWidth,
     })
-    let unclampedFromTight = false
+    const wasClamped = wasClampedRef.current
+    const isClamped = next.maxHeight !== undefined
+    wasClampedRef.current = isClamped
     setPosition((prev) => {
       if (
         prev
@@ -215,12 +250,9 @@ export function usePopover({
       ) {
         return prev
       }
-      if (prev?.maxHeight !== undefined && next.maxHeight === undefined) {
-        unclampedFromTight = true
-      }
       return next
     })
-    if (unclampedFromTight && repositionFrameRef.current === null) {
+    if (wasClamped && !isClamped && repositionFrameRef.current === null) {
       repositionFrameRef.current = requestAnimationFrame(() => {
         repositionFrameRef.current = null
         repositionRef.current()
@@ -241,6 +273,7 @@ export function usePopover({
   const show = useCallback(() => {
     if (blocked?.()) return
     cancelPendingFocusRestore()
+    wasClampedRef.current = false
     setPosition(null)
     setOpen(true)
   }, [blocked, cancelPendingFocusRestore])
@@ -260,16 +293,32 @@ export function usePopover({
 
   useLayoutEffect(() => {
     if (!open) return
+    const entry: ActivePopoverEntry = { popoverRef, triggerRef }
+    activePopoverRegistry.add(entry)
+    return () => {
+      activePopoverRegistry.delete(entry)
+    }
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (!open) return
     reposition()
     const frame = requestAnimationFrame(() => {
       reposition()
-      if (onContentReady) onContentReady()
+    })
+    return () => cancelAnimationFrame(frame)
+    // contentKey intentionally re-runs repositioning so the open popover tracks
+    // changes to its option set without stealing keyboard focus.
+  }, [open, reposition, contentKey])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const frame = requestAnimationFrame(() => {
+      if (onContentReadyRef.current) onContentReadyRef.current()
       else initialFocusRef.current?.focus()
     })
     return () => cancelAnimationFrame(frame)
-    // contentKey intentionally re-runs the effect so the open popover tracks
-    // changes to its option set.
-  }, [open, reposition, contentKey, onContentReady])
+  }, [open])
 
   useEffect(() => {
     if (!open) return
