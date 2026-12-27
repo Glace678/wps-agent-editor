@@ -3500,6 +3500,380 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyCase01RevisionAndRollbackGuards(): Promise<void> {
+  // CASE-01A (Excel step-0 throw): partial cell write inside step 0 followed by throw must roll back.
+  {
+    const sheetData: any[][] = [
+      [{ v: 'orig-A1', m: 'orig-A1' }, { v: 'orig-B1', m: 'orig-B1' }],
+    ]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    let writeCount = 0
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        writeCount += 1
+        if (writeCount === 2) {
+          throw new Error('STEP0_PARTIAL_THROW')
+        }
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = v === null ? null : { v, m: String(v) }
+      },
+      batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
+        for (const call of calls) {
+          if (call.name === 'setCellValue') {
+            workbook.setCellValue(call.args[0], call.args[1], call.args[2])
+          }
+        }
+      },
+      calculateFormula: () => {},
+    }
+    documentBridge.setExcel(workbook as never, 'case-01a-excel.xlsx')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        {
+          tool: 'set_cells',
+          args: {
+            cells: [
+              { ref: 'A1', value: 'MUTATED_A1' },
+              { ref: 'B1', value: 'THROWS_B1' },
+            ],
+          },
+        },
+      ],
+    }) as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, true, '1A: step-0 Excel throw after partial write must roll back')
+    assert.equal(res.changed, false)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(res.failedIndex, 0)
+    assert.match(res.error ?? '', /STEP0_PARTIAL_THROW/)
+    assert.equal(sheetData[0][0].v, 'orig-A1', '1A: A1 must be restored to orig-A1')
+    assert.equal(sheetData[0][1].v, 'orig-B1', '1A: B1 must remain orig-B1')
+    assert.equal(documentBridge.getState().revision, 0)
+    documentBridge.clear()
+  }
+
+  // CASE-01A (Word !normalized.success with wordTracker.appliedSteps > 0):
+  // Direct format_text applies setBold (incrementing wordTracker.appliedSteps) then setTextAlign returns false.
+  {
+    let boldApplied = false
+    let undoCalls = 0
+    const doc = {
+      childCount: 1,
+      content: { size: 12 },
+      textContent: 'Hello Word',
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        fn({
+          type: { name: 'paragraph' },
+          attrs: {},
+          isTextblock: true,
+          nodeSize: 12,
+          childCount: 1,
+          forEach(inner: (child: any, offset: number, idx: number) => void) {
+            inner({ isText: true, text: 'Hello Word', marks: [], nodeSize: 10 }, 0, 0)
+          },
+        }, 0, 0)
+      },
+    }
+    const wordEditor = {
+      state: {
+        doc,
+        selection: { from: 1, to: 1 },
+        tr: { setMeta() { return this } },
+      },
+      view: { dispatch() {} },
+      commands: {
+        setTextSelection() { return true },
+        setBold() {
+          boldApplied = true
+          return true
+        },
+        setTextAlign() {
+          return false
+        },
+        undo() {
+          undoCalls += 1
+          boldApplied = false
+          return true
+        },
+      },
+    }
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'case-01a-word.docx')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'format_text', args: { blockIndex: 1, bold: true, align: 'center' } },
+      ],
+    }) as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, true, '1A: Word !normalized.success with appliedSteps > 0 must roll back')
+    assert.equal(res.changed, false)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(res.failedIndex, 0)
+    assert.equal(undoCalls, 1, '1A: undo() must be called to revert partial Word format step')
+    assert.equal(boldApplied, false)
+    assert.equal(documentBridge.getState().revision, 0)
+    documentBridge.clear()
+  }
+
+  // CASE-01B (Tab switch during failing text/code batch): restoreSnapshot must abort and leave new tab untouched.
+  {
+    const initialA = 'tab A line 1\ntab A line 2'
+    const codeA = createMultilineCodeAdapter(initialA)
+    let switchedDuringEdit = false
+    const switchingAdapter: CodeEditorAdapter = {
+      ...codeA.adapter,
+      executeEdits: (source, edits) => {
+        codeA.adapter.executeEdits(source, edits)
+        if (!switchedDuringEdit) {
+          switchedDuringEdit = true
+          documentBridge.setPlainText('tab B pristine content', 'case-01b-tab-b.txt', 'system')
+        }
+      },
+    }
+    documentBridge.setPlainText(initialA, 'case-01b-tab-a.ts', 'system')
+    documentBridge.setCodeEditor(switchingAdapter, 'case-01b-tab-a.ts')
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'tab A line 1', replace: 'MUTATED_A' } },
+        { tool: 'replace_text', args: { search: 'DOES_NOT_EXIST', replace: 'X' } },
+      ],
+    }) as { success: boolean; stale?: boolean; rolledBack?: boolean; error?: string }
+
+    assert.equal(res.success, false)
+    assert.equal(documentBridge.getState().filePath, 'case-01b-tab-b.txt')
+    assert.equal(
+      documentBridge.getState().plainText,
+      'tab B pristine content',
+      '1B: rollback after tab switch must not overwrite newly active tab plainText',
+    )
+    assert.equal(
+      codeA.getEditCount(),
+      1,
+      '1B: restoreSnapshot must abort and not issue a rollback executeEdits on detached codeEditor',
+    )
+    documentBridge.clear()
+  }
+
+  // CASE-01C (Async readDocument revision staleness): concurrent user edit during async read must return STALE_READ_DOCUMENT
+  // and must not fast-forward runRevisions.
+  {
+    let releaseRead!: () => void
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve })
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        await readGate
+        return 'PDF snapshot before user edit'
+      },
+      async replaceText(search, replace) {
+        return { success: true, changed: true, replaced: 1, content: `${search}->${replace}` }
+      },
+    }
+    documentBridge.setPdfAdapter(pdfAdapter, 'case-01c.pdf')
+    documentBridge.beginRun('case-01c-run', 'case-01c.pdf')
+
+    const readPromise = documentBridge.execute({
+      action: 'readDocument',
+      runId: 'case-01c-run',
+      operationId: 'case-01c-read',
+    })
+    // Wait a microtask so readDocument enters the awaited adapter call, then simulate a user edit.
+    await Promise.resolve()
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+    releaseRead()
+
+    const readRes = await readPromise as { success: boolean; stale?: boolean; error?: string }
+    assert.equal(readRes.success, false, '1C: async read must fail when revision changed in flight')
+    assert.equal(readRes.stale, true)
+    assert.equal(readRes.error, 'STALE_READ_DOCUMENT')
+
+    // Because the stale read failed, runRevisions must NOT have fast-forwarded to revision 1.
+    const writeAfterStaleRead = await documentBridge.execute({
+      action: 'replaceText',
+      runId: 'case-01c-run',
+      operationId: 'case-01c-write',
+      search: 'a',
+      replace: 'b',
+    }) as { success: boolean; error?: string }
+    assert.equal(writeAfterStaleRead.success, false)
+    assert.match(writeAfterStaleRead.error ?? '', /Document revision conflict: expected 0, current 1/)
+
+    documentBridge.endRun('case-01c-run')
+    documentBridge.clear()
+  }
+
+  // CASE-01D (Explicit caller baseRevision): must not be overridden by runRevisions.
+  {
+    const events: DocumentEvent[] = []
+    const unsub = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+    try {
+      documentBridge.setPlainText('v0 text', 'case-01d.txt', 'system')
+      documentBridge.beginRun('case-01d-run', 'case-01d.txt')
+
+      const firstWrite = await documentBridge.execute({
+        action: 'replaceText',
+        runId: 'case-01d-run',
+        operationId: 'case-01d-w1',
+        search: 'v0',
+        replace: 'v1',
+      }) as { success: boolean; revision?: number }
+      assert.equal(firstWrite.success, true)
+      assert.equal(firstWrite.revision, 1)
+
+      // runRevisions['case-01d-run'] is now 1 (matching state.revision),
+      // but caller explicitly passes stale baseRevision: 0.
+      const staleExplicitWrite = await documentBridge.execute({
+        action: 'replaceText',
+        runId: 'case-01d-run',
+        operationId: 'case-01d-w2-stale',
+        baseRevision: 0,
+        search: 'v1',
+        replace: 'CORRUPTED',
+      }) as { success: boolean; revision?: number; error?: string }
+      assert.equal(staleExplicitWrite.success, false, '1D: explicit stale baseRevision must be rejected')
+      assert.equal(staleExplicitWrite.revision, 1)
+      assert.match(staleExplicitWrite.error ?? '', /Document revision conflict: expected 0, current 1/)
+      assert.equal(documentBridge.getState().plainText, 'v1 text')
+      assert.ok(events.some((e) => e.type === 'conflict' && e.operationId === 'case-01d-w2-stale'))
+
+      documentBridge.endRun('case-01d-run')
+    } finally {
+      unsub()
+      documentBridge.clear()
+    }
+  }
+
+  // CASE-01E (Code appendParagraph + CRLF offsetToCodePosition):
+  {
+    const createCrlfCodeAdapter = (initial: string) => {
+      let value = initial
+      let cursor = { lineNumber: 1, column: 1 }
+      const recordedRanges: Array<{
+        startLineNumber: number
+        startColumn: number
+        endLineNumber: number
+        endColumn: number
+      }> = []
+
+      const splitLines = (text: string) => text.split('\n').map((l) => l.replace(/\r$/, ''))
+      const positionToOffset = (text: string, lineNumber: number, column: number): number => {
+        const rawLines = text.split('\n')
+        let offset = 0
+        for (let i = 0; i < lineNumber - 1 && i < rawLines.length; i++) {
+          offset += rawLines[i].length + 1
+        }
+        return offset + (column - 1)
+      }
+
+      const adapter: CodeEditorAdapter = {
+        getValue: () => value,
+        getPosition: () => ({ ...cursor }),
+        getLineCount: () => splitLines(value).length,
+        getLineMaxColumn: (lineNumber: number) => (splitLines(value)[lineNumber - 1]?.length ?? 0) + 1,
+        executeEdits: (_source, nextEdits) => {
+          for (const edit of nextEdits) {
+            const maxStart = adapter.getLineMaxColumn(edit.range.startLineNumber)
+            const maxEnd = adapter.getLineMaxColumn(edit.range.endLineNumber)
+            if (edit.range.startColumn > maxStart || edit.range.endColumn > maxEnd) {
+              throw new Error(
+                `COLUMN_OVERFLOW: start(${edit.range.startLineNumber}:${edit.range.startColumn} > ${maxStart}) `
+                + `end(${edit.range.endLineNumber}:${edit.range.endColumn} > ${maxEnd})`,
+              )
+            }
+            recordedRanges.push(edit.range)
+          }
+          const ordered = [...nextEdits].sort((a, b) => {
+            if (b.range.startLineNumber !== a.range.startLineNumber) {
+              return b.range.startLineNumber - a.range.startLineNumber
+            }
+            return b.range.startColumn - a.range.startColumn
+          })
+          for (const edit of ordered) {
+            const start = positionToOffset(value, edit.range.startLineNumber, edit.range.startColumn)
+            const end = positionToOffset(value, edit.range.endLineNumber, edit.range.endColumn)
+            value = value.slice(0, start) + edit.text + value.slice(end)
+          }
+        },
+        setPosition: (position) => { cursor = { ...position } },
+        revealPositionInCenter: () => {},
+      }
+
+      return { adapter, getValue: () => value, recordedRanges }
+    }
+
+    // (a) appendParagraph targets document end and prepends newline when missing.
+    const appendMock = createCrlfCodeAdapter('const a = 1\r\nconst b = 2')
+    appendMock.adapter.setPosition({ lineNumber: 1, column: 1 })
+    documentBridge.setPlainText(appendMock.getValue(), 'case-01e-append.ts', 'system')
+    documentBridge.setCodeEditor(appendMock.adapter, 'case-01e-append.ts')
+
+    const appendRes = await documentBridge.execute({
+      action: 'appendParagraph',
+      text: 'const c = 3',
+    }) as { success: boolean; content?: string }
+    assert.equal(appendRes.success, true)
+    assert.equal(
+      appendMock.getValue(),
+      'const a = 1\r\nconst b = 2\nconst c = 3',
+      '1E: Code appendParagraph must append at document end with a leading newline',
+    )
+
+    // When buffer already ends with a newline, appendParagraph must not insert an extra blank line.
+    const trailingNlMock = createCrlfCodeAdapter('line 1\n')
+    trailingNlMock.adapter.setPosition({ lineNumber: 1, column: 1 })
+    documentBridge.setPlainText(trailingNlMock.getValue(), 'case-01e-trailing.ts', 'system')
+    documentBridge.setCodeEditor(trailingNlMock.adapter, 'case-01e-trailing.ts')
+    const trailingRes = await documentBridge.execute({
+      action: 'appendParagraph',
+      text: 'line 2',
+    }) as { success: boolean }
+    assert.equal(trailingRes.success, true)
+    assert.equal(trailingNlMock.getValue(), 'line 1\nline 2')
+
+    // (b) CRLF replaceText with match ending right before \n (after \r) must not overflow column.
+    const crlfMock = createCrlfCodeAdapter('alpha\r\nbeta\r\n')
+    documentBridge.setPlainText(crlfMock.getValue(), 'case-01e-crlf.ts', 'system')
+    documentBridge.setCodeEditor(crlfMock.adapter, 'case-01e-crlf.ts')
+
+    const crlfReplace = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'alpha\r',
+      replace: 'ALPHA',
+    }) as { success: boolean; error?: string }
+    assert.equal(crlfReplace.success, true, `1E: CRLF replaceText must not overflow column (${crlfReplace.error ?? ''})`)
+    assert.equal(crlfMock.recordedRanges[0].endLineNumber, 1)
+    assert.equal(crlfMock.recordedRanges[0].endColumn, 6)
+
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3519,6 +3893,7 @@ async function main(): Promise<void> {
   await verifyBatchPrevalidationAndPerFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
+  await verifyCase01RevisionAndRollbackGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

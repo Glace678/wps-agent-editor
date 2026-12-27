@@ -569,9 +569,11 @@ export const documentBridge = {
       { operationId, runId: command.runId },
       async () => {
         if (!stillCurrent()) return stale()
-        const expectedRevision = operation.runId
-          ? runRevisions.get(operation.runId) ?? operation.baseRevision
-          : operation.baseRevision
+        const expectedRevision = operation.baseRevision !== undefined
+          ? operation.baseRevision
+          : operation.runId
+            ? runRevisions.get(operation.runId)
+            : undefined
         if (
           operation.action !== 'readDocument'
           && expectedRevision !== undefined
@@ -874,6 +876,8 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   }
 
   const batchKind = state.kind
+  const batchFilePath = state.filePath
+  const batchGeneration = documentGeneration
   const codeEditorSnapshot = batchKind === 'text' ? state.codeEditor : null
   const plainTextSnapshot = batchKind === 'text' ? state.plainText : null
   const codeValueSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getValue() : null
@@ -902,8 +906,17 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   }
 
   const restoreSnapshot = async (): Promise<boolean> => {
+    const sameFilePath = state.filePath === batchFilePath
+      || (state.filePath !== null && batchFilePath !== null && isSamePath(state.filePath, batchFilePath))
+    if (state.kind !== batchKind || !sameFilePath || documentGeneration !== batchGeneration) {
+      return false
+    }
+
     if (batchKind === 'text') {
       if (codeEditorSnapshot && codeValueSnapshot !== null) {
+        if (state.codeEditor !== codeEditorSnapshot) {
+          return false
+        }
         if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
           const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
           const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
@@ -993,6 +1006,7 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
           excelRollbackEntries.push(...stepExcelEntries)
         }
         const hasMutated = anyChanged
+          || excelRollbackEntries.length > 0
           || (wordTracker !== null && wordTracker.appliedSteps > 0)
         const rolledBack = hasMutated ? await restoreSnapshot() : false
         return {
@@ -1019,10 +1033,13 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
             pdfRollbackDegraded = true
           }
         }
-        const rolledBack = anyChanged ? await restoreSnapshot() : false
+        const hasMutated = anyChanged
+          || excelRollbackEntries.length > 0
+          || (wordTracker !== null && wordTracker.appliedSteps > 0)
+        const rolledBack = hasMutated ? await restoreSnapshot() : false
         return {
           success: false,
-          changed: rolledBack ? false : anyChanged,
+          changed: rolledBack ? false : hasMutated,
           rolledBack,
           appliedCount: rolledBack ? 0 : appliedCount,
           failedIndex: i,
@@ -1057,7 +1074,7 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
       }
     }
 
-    if (bufferPlainTextNotifications) {
+    if (bufferPlainTextNotifications && documentGeneration === batchGeneration) {
       suppressPlainTextNotifications = false
       const shouldNotify = plainTextNotificationPending && state.plainText !== plainTextSnapshot
       plainTextNotificationPending = false
@@ -1077,7 +1094,7 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
     if (wordTracker) {
       endWordBatchTracking(wordTracker)
     }
-    if (bufferPlainTextNotifications) {
+    if (bufferPlainTextNotifications && documentGeneration === batchGeneration) {
       suppressPlainTextNotifications = false
       plainTextNotificationPending = false
     }
@@ -1129,11 +1146,11 @@ async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown
 function codePosition(command: AgentEditCommand): { lineNumber: number; column: number } {
   const editor = state.codeEditor
   if (!editor) return { lineNumber: 1, column: 1 }
-  if (command.position === 'start') return { lineNumber: 1, column: 1 }
-  if (command.position === 'end') {
-    const lineNumber = editor.getLineCount()
-    return { lineNumber, column: editor.getLineMaxColumn(lineNumber) }
+  if (command.action === 'appendParagraph' || command.position === 'end') {
+    const lineNumber = Math.max(1, editor.getLineCount())
+    return { lineNumber, column: Math.max(1, editor.getLineMaxColumn(lineNumber)) }
   }
+  if (command.position === 'start') return { lineNumber: 1, column: 1 }
   return editor.getPosition() ?? { lineNumber: 1, column: 1 }
 }
 
@@ -1197,11 +1214,18 @@ function executeCodeCommand(command: AgentEditCommand): DocumentOperationResult 
   } else {
     end = { ...start }
   }
-  const text = command.action === 'deleteCodeRange'
+  const rawText = command.action === 'deleteCodeRange'
     ? ''
     : command.action === 'replaceCodeRange'
       ? command.replace ?? command.text ?? ''
       : command.text ?? ''
+  let text = rawText
+  if (command.action === 'appendParagraph') {
+    const before = editor.getValue()
+    if (before.length > 0 && !before.endsWith('\n') && !before.endsWith('\r')) {
+      text = `\n${rawText}`
+    }
+  }
   editor.setPosition(start)
   editor.revealPositionInCenter(start)
   emitDocumentEvent('cursor-moved', command, { position: { line: start.lineNumber, column: start.column } })
@@ -1214,15 +1238,18 @@ function executeCodeCommand(command: AgentEditCommand): DocumentOperationResult 
     },
     text,
   }])
-  state.plainText = editor.getValue()
-  notifyPlainTextListeners()
-  return { success: true, changed: true, content: state.plainText }
+  if (state.codeEditor === editor) {
+    state.plainText = editor.getValue()
+    notifyPlainTextListeners()
+  }
+  return { success: true, changed: true, content: editor.getValue() }
 }
 
 function offsetToCodePosition(value: string, offset: number): { lineNumber: number; column: number } {
   const before = value.slice(0, Math.max(0, offset))
   const lines = before.split('\n')
-  return { lineNumber: lines.length, column: (lines[lines.length - 1]?.length ?? 0) + 1 }
+  const lastLine = (lines[lines.length - 1] ?? '').replace(/\r$/, '')
+  return { lineNumber: lines.length, column: lastLine.length + 1 }
 }
 
 function executeCodeReplaceSearch(command: AgentEditCommand): DocumentOperationResult {
@@ -1259,9 +1286,11 @@ function executeCodeReplaceSearch(command: AgentEditCommand): DocumentOperationR
   editor.revealPositionInCenter(first)
   emitDocumentEvent('cursor-moved', command, { position: { line: first.lineNumber, column: first.column } })
   editor.executeEdits('agent', edits)
-  state.plainText = editor.getValue()
-  notifyPlainTextListeners()
-  return { success: true, changed: true, replaced: matches.length, content: state.plainText }
+  if (state.codeEditor === editor) {
+    state.plainText = editor.getValue()
+    notifyPlainTextListeners()
+  }
+  return { success: true, changed: true, replaced: matches.length, content: editor.getValue() }
 }
 
 async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
@@ -1380,7 +1409,8 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.filePath !== snapshot.filePath ||
     state.superdoc !== snapshot.superdoc ||
     state.workbook !== snapshot.workbook ||
-    state.pdfAdapter !== snapshot.pdfAdapter
+    state.pdfAdapter !== snapshot.pdfAdapter ||
+    state.revision !== snapshot.revision
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
     const editor = snapshot.superdoc?.activeEditor as any
