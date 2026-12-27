@@ -48,6 +48,7 @@ import {
 import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
+  extractRawWorksheetCfDataBarShowValue,
   patchDuplicateValueRulesInXlsxBuffer,
 } from './xlsx-conditional-format'
 import { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
@@ -322,6 +323,15 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   const rawAutoFilters = hasAnyAutoFilter
     ? await extractRawWorksheetAutoFilters(buffer)
     : undefined
+  const hasAnyDataBarCf = styledWorkbook.worksheets.some((styledSheet) => {
+    const entries = (styledSheet as unknown as {
+      conditionalFormattings?: Array<{ rules?: Array<{ type?: string }> }>
+    }).conditionalFormattings
+    return Boolean(entries?.some((entry) => entry.rules?.some((rule) => rule.type === 'dataBar')))
+  })
+  const rawCfDataBarShowValue = hasAnyDataBarCf
+    ? await extractRawWorksheetCfDataBarShowValue(buffer)
+    : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
@@ -552,7 +562,11 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
         styledSheet,
         rawValidationOverrides?.get(order),
       ),
-      luckysheet_conditionformat_save: collectFortuneConditionalFormats(styledSheet, themeColors),
+      luckysheet_conditionformat_save: collectFortuneConditionalFormats(
+        styledSheet,
+        themeColors,
+        rawCfDataBarShowValue?.get(order),
+      ),
       ...(tabColor ? { color: tabColor } : {}),
       ...(hideGridLines ? { showGridLines: 0 } : {}),
       order,

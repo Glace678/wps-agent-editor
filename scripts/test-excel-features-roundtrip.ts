@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import { defaultContext, execfunction, setCellValue, validateCellData } from '@fortune-sheet/core'
+import { defaultContext, execfunction, getComputeMap, setCellValue, validateCellData } from '@fortune-sheet/core'
 import type { Cell, Context, Sheet } from '@fortune-sheet/core'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
@@ -1607,7 +1607,7 @@ async function assertConditionalFormatDxfAndRulesRoundtrip(): Promise<void> {
     ],
   } as unknown as ExcelJS.Worksheet, themeColors) as Array<{ type?: string; format?: string[] }> | undefined
   assert.equal(themeRules?.length, 3)
-  assert.deepEqual(themeRules?.[0].format, ['rgb(248,105,107)', 'rgb(79,129,189)', 'rgb(0,255,0)'])
+  assert.deepEqual(themeRules?.[0].format, ['rgb(0,255,0)', 'rgb(79,129,189)', 'rgb(248,105,107)'])
   assert.deepEqual(themeRules?.[1].format, ['rgb(192,80,77)'])
   assert.deepEqual(themeRules?.[2].format, ['rgb(255,0,0)'])
 
@@ -2657,6 +2657,313 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertConditionalFormatColorScaleRulesAndStylesRoundtrip(): Promise<void> {
+  // 1. 2-color and 3-color scale min/max rendering orientation via Fortune Sheet getComputeMap() + custom cfvo round-trip.
+  const csWb = new ExcelJS.Workbook()
+  const csWs = csWb.addWorksheet('ColorScale')
+  csWs.getCell('A1').value = 10
+  csWs.getCell('A2').value = 55
+  csWs.getCell('A3').value = 100
+  csWs.getCell('B1').value = 10
+  csWs.getCell('B2').value = 50
+  csWs.getCell('B3').value = 90
+  csWs.addConditionalFormatting({
+    ref: 'A1:A3',
+    rules: [{
+      type: 'colorScale',
+      priority: 1,
+      cfvo: [{ type: 'num', value: 10 }, { type: 'num', value: 100 }],
+      color: [{ argb: 'FFFF0000' }, { argb: 'FF00FF00' }],
+    }],
+  })
+  csWs.addConditionalFormatting({
+    ref: 'B1:B3',
+    rules: [{
+      type: 'colorScale',
+      priority: 2,
+      cfvo: [{ type: 'min' }, { type: 'percentile', value: 50 }, { type: 'max' }],
+      color: [{ argb: 'FFFF0000' }, { argb: 'FFFFFF00' }, { argb: 'FF00FF00' }],
+    }],
+  })
+  const csBuf = (await csWb.xlsx.writeBuffer()) as unknown as ArrayBuffer
+  const csSheets = await xlsxBufferToSheets(csBuf)
+  const csSheet = csSheets[0]
+  const csRules = (csSheet.luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    format?: string[]
+    _xlsxCfvo?: Array<{ type: string; value?: number }>
+  }>
+  assert.equal(csRules.length, 2)
+  assert.deepEqual(csRules[0].format, ['rgb(0,255,0)', 'rgb(255,0,0)'])
+  assert.deepEqual(csRules[0]._xlsxCfvo, [{ type: 'num', value: 10 }, { type: 'num', value: 100 }])
+  assert.deepEqual(csRules[1].format, ['rgb(0,255,0)', 'rgb(255,255,0)', 'rgb(255,0,0)'])
+
+  // Verify Fortune Sheet's getComputeMap() assigns min=red and max=green.
+  const grid: Array<Array<Cell | null>> = Array.from({ length: 5 }, () => Array.from({ length: 5 }, () => null))
+  for (const cd of csSheet.celldata ?? []) {
+    if (cd.r < 5 && cd.c < 5) grid[cd.r][cd.c] = cd.v ?? null
+  }
+  const ctx = {
+    ...defaultContext(null as never),
+    currentSheetId: csSheet.id!,
+    luckysheetfile: [{ ...csSheet, data: grid }],
+  } as unknown as Context
+  const computeMap = getComputeMap(ctx) as Record<string, { cellColor?: string }> | null
+  assert.ok(computeMap)
+  // 2-color scale on A1:A3: A1=10 (min) -> red, A3=100 (max) -> green.
+  assert.equal(computeMap['0_0']?.cellColor, 'rgb(255,0,0)')
+  assert.equal(computeMap['2_0']?.cellColor, 'rgb(0,255,0)')
+  // 3-color scale on B1:B3: B2=50 (mid) -> yellow, B3=90 (max) -> green.
+  assert.equal(computeMap['1_1']?.cellColor, 'rgb(255,255,0)')
+  assert.equal(computeMap['2_1']?.cellColor, 'rgb(0,255,0)')
+
+  // Re-export colorScale and confirm OOXML order is [min, ..., max] with custom cfvo preserved.
+  const csExported = await sheetsToXlsxBuffer(csSheets)
+  const csReopened = new ExcelJS.Workbook()
+  await csReopened.xlsx.load(csExported)
+  const csReCf = (csReopened.worksheets[0] as unknown as {
+    conditionalFormattings?: Array<{
+      ref?: string
+      rules?: Array<{ type?: string; color?: Array<{ argb?: string }>; cfvo?: Array<{ type?: string; value?: number }> }>
+    }>
+  }).conditionalFormattings ?? []
+  assert.equal(csReCf.length, 2)
+  assert.deepEqual(
+    csReCf[0].rules?.[0]?.color?.map((c) => c.argb),
+    ['FFFF0000', 'FF00FF00'],
+  )
+  assert.deepEqual(
+    csReCf[0].rules?.[0]?.cfvo,
+    [{ type: 'num', value: 10 }, { type: 'num', value: 100 }],
+  )
+  assert.deepEqual(
+    csReCf[1].rules?.[0]?.color?.map((c) => c.argb),
+    ['FFFF0000', 'FFFFFF00', 'FF00FF00'],
+  )
+
+  // 2. Specialized text rules (notContains/notContainsText, beginsWith, endsWith, blanks/errors),
+  //    iconSet/icons, timePeriod/occurrenceDate, formula leading '=', dataBar options, and dxf styles.
+  const richWb = new ExcelJS.Workbook()
+  const richWs = richWb.addWorksheet('RichCF')
+  richWs.getCell('A1').value = 'alpha'
+  richWs.getCell('B1').value = 'prefix_1'
+  richWs.getCell('C1').value = 'item_end'
+  richWs.getCell('D1').value = 10
+  richWs.getCell('D2').value = 50
+  richWs.getCell('D3').value = 90
+  richWs.getCell('E1').value = 1
+  richWs.getCell('E2').value = 2
+  richWs.getCell('E3').value = 3
+  richWs.getCell('F1').value = new Date(Date.UTC(2025, 4, 1))
+  richWs.getCell('G1').value = ''
+
+  // Direct import unit checks for ExcelJS in-memory rules (including top-level notContains/beginsWith/endsWith).
+  const directRules = collectFortuneConditionalFormats({
+    conditionalFormattings: [
+      {
+        ref: 'A1:A5',
+        rules: [{
+          type: 'notContains',
+          text: 'err',
+          style: {
+            font: { color: { argb: 'FF9C0006' }, bold: true, italic: true, underline: true, strike: true },
+            fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' } },
+            border: {
+              top: { style: 'thin', color: { argb: 'FF112233' } },
+              bottom: { style: 'medium', color: { argb: 'FF445566' } },
+            },
+          },
+        }],
+      },
+      {
+        ref: 'B1:B5',
+        rules: [{
+          type: 'beginsWith',
+          text: 'pre',
+          style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2EFDA' } } },
+        }],
+      },
+      {
+        ref: 'C1:C5',
+        rules: [{
+          type: 'endsWith',
+          text: 'end',
+          style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E1F2' } } },
+        }],
+      },
+      {
+        ref: 'G1:G5',
+        rules: [{
+          type: 'containsText',
+          operator: 'containsBlanks',
+          style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFEB9C' } } },
+        }],
+      },
+      {
+        ref: 'D1:D3',
+        rules: [{
+          type: 'dataBar',
+          gradient: false,
+          showValue: false,
+          cfvo: [{ type: 'num', value: 0 }, { type: 'num', value: 100 }],
+          color: { argb: 'FF4472C4' },
+        }],
+      },
+      {
+        ref: 'E1:E3',
+        rules: [{
+          type: 'iconSet',
+          iconSet: '3Arrows',
+          reverse: true,
+          showValue: false,
+          cfvo: [
+            { type: 'percent', value: 0 },
+            { type: 'percent', value: 33 },
+            { type: 'percent', value: 67 },
+          ],
+        }],
+      },
+      {
+        ref: 'F1:F5',
+        rules: [{
+          type: 'timePeriod',
+          timePeriod: 'today',
+          formulae: ['FLOOR(F1,1)=TODAY()'],
+          style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC6EFCE' } } },
+        }],
+      },
+    ],
+  } as unknown as ExcelJS.Worksheet, []) as Array<Record<string, unknown>> | undefined
+  assert.equal(directRules?.length, 7)
+
+  // Add Fortune-UI-originated rules: leading '=' formula, empty formula (skipped), UI icons, UI occurrenceDate,
+  // and extended iconSet (3Stars) to verify no empty <conditionalFormatting/> is emitted.
+  const roundtripSheet: Sheet = {
+    name: 'RichCF',
+    id: 'rich-cf',
+    order: 0,
+    status: 1,
+    row: 20,
+    column: 12,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'alpha', m: 'alpha' } },
+      { r: 0, c: 3, v: { v: 10, m: '10', ct: { fa: 'General', t: 'n' } } },
+      { r: 1, c: 3, v: { v: 50, m: '50', ct: { fa: 'General', t: 'n' } } },
+      { r: 2, c: 3, v: { v: 90, m: '90', ct: { fa: 'General', t: 'n' } } },
+    ],
+    luckysheet_conditionformat_save: [
+      ...(directRules as NonNullable<Sheet['luckysheet_conditionformat_save']>),
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['=A1>5'],
+        cellrange: [{ row: [0, 4], column: [7, 7] }],
+        format: { textColor: '#006100', cellColor: '#C6EFCE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'formula',
+        conditionValue: ['   =   '],
+        cellrange: [{ row: [0, 4], column: [8, 8] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      {
+        type: 'icons',
+        cellrange: [{ row: [0, 2], column: [9, 9] }],
+        format: [],
+      },
+      {
+        type: 'icons',
+        cellrange: [{ row: [0, 2], column: [10, 10] }],
+        format: [],
+        _xlsxIconSet: '3Stars',
+      } as unknown as NonNullable<Sheet['luckysheet_conditionformat_save']>[number],
+      {
+        type: 'default',
+        conditionName: 'occurrenceDate',
+        conditionValue: ['2025-05-01'],
+        cellrange: [{ row: [0, 4], column: [11, 11] }],
+        format: { textColor: '#1F497D', cellColor: '#D9E1F2' },
+      },
+    ],
+  }
+
+  const exportedRichBuf = await sheetsToXlsxBuffer([roundtripSheet])
+  const richXml = await (await JSZip.loadAsync(exportedRichBuf)).file('xl/worksheets/sheet1.xml')!.async('string')
+  const stylesXml = await (await JSZip.loadAsync(exportedRichBuf)).file('xl/styles.xml')!.async('string')
+
+  // Verify XML outputs directly:
+  assert.ok(richXml.includes('type="notContainsText"'), 'missing notContainsText rule in XML')
+  assert.ok(richXml.includes('type="beginsWith"'), 'missing beginsWith rule in XML')
+  assert.ok(richXml.includes('type="endsWith"'), 'missing endsWith rule in XML')
+  assert.ok(richXml.includes('type="containsBlanks"'), 'missing containsBlanks rule in XML')
+  assert.ok(richXml.includes('<dataBar showValue="0">'), 'missing dataBar showValue="0" in XML')
+  assert.ok(richXml.includes('gradient="0"'), 'missing dataBar gradient="0" in x14 extLst XML')
+  assert.ok(richXml.includes('iconSet="3Arrows"'), 'missing 3Arrows iconSet in XML')
+  assert.ok(richXml.includes('iconSet="3Stars"'), 'missing 3Stars extended iconSet in XML')
+  assert.ok(!richXml.includes('<conditionalFormatting sqref="K1:K3"/>'), 'extended iconSet must not emit empty <conditionalFormatting/>')
+  assert.ok(richXml.includes('type="timePeriod"'), 'missing timePeriod rule in XML')
+  assert.ok(richXml.includes('<formula>A1&gt;5</formula>'), 'leading = was not stripped from expression formula')
+  assert.ok(!richXml.includes('<formula>=A1&gt;5</formula>'), 'invalid leading = formula written to XML')
+  assert.ok(!richXml.includes('sqref="I1:I5"'), 'empty formula rule should have been skipped')
+  assert.ok(richXml.includes('FLOOR(L1,1)=DATE(2025,5,1)'), 'occurrenceDate rule was not exported as valid formula')
+  // Verify dxf font bold/italic/underline/strike and border written to styles.xml.
+  assert.ok(stylesXml.includes('<dxfs'), 'missing dxfs section in styles.xml')
+  assert.ok(stylesXml.includes('<b/>') && stylesXml.includes('<i/>') && stylesXml.includes('<strike/>'), 'dxf font styles missing in styles.xml')
+  assert.ok(stylesXml.includes('112233') && stylesXml.includes('445566'), 'dxf border colors missing in styles.xml')
+
+  // Full round-trip back through xlsxBufferToSheets and verify preservation.
+  const reimportedRich = await xlsxBufferToSheets(exportedRichBuf)
+  const reRichRules = (reimportedRich[0].luckysheet_conditionformat_save ?? []) as Array<Record<string, unknown>>
+
+  const reNotContains = reRichRules.find((r) => r._xlsxRuleType === 'notContainsText')
+  assert.ok(reNotContains, 'notContainsText lost on re-import')
+  assert.deepEqual(reNotContains.conditionValue, ['ISERROR(SEARCH("err",A1))'])
+  const reNotContainsFmt = reNotContains.format as {
+    textColor: string | null
+    cellColor: string | null
+    _dxfFont?: { bold?: boolean; italic?: boolean; underline?: boolean | string; strike?: boolean }
+    _dxfBorder?: { top?: { style?: string; color?: string }; bottom?: { style?: string; color?: string } }
+  }
+  assert.equal(reNotContainsFmt.textColor, '#9C0006')
+  assert.equal(reNotContainsFmt.cellColor, '#FFC7CE')
+  assert.equal(reNotContainsFmt._dxfFont?.bold, true)
+  assert.equal(reNotContainsFmt._dxfFont?.italic, true)
+  assert.equal(reNotContainsFmt._dxfFont?.strike, true)
+  assert.equal(reNotContainsFmt._dxfBorder?.top?.style, 'thin')
+  assert.equal(reNotContainsFmt._dxfBorder?.top?.color, '#112233')
+  assert.equal(reNotContainsFmt._dxfBorder?.bottom?.style, 'medium')
+  assert.equal(reNotContainsFmt._dxfBorder?.bottom?.color, '#445566')
+
+  assert.ok(reRichRules.some((r) => r._xlsxRuleType === 'beginsWith'), 'beginsWith lost on re-import')
+  assert.ok(reRichRules.some((r) => r._xlsxRuleType === 'endsWith'), 'endsWith lost on re-import')
+  assert.ok(reRichRules.some((r) => r._xlsxOperator === 'containsBlanks'), 'containsBlanks lost on re-import')
+
+  const reDataBar = reRichRules.find((r) => r.type === 'dataBar')
+  assert.ok(reDataBar, 'dataBar lost on re-import')
+  assert.equal(reDataBar._xlsxGradient, false, 'dataBar gradient=false lost on re-import')
+  assert.equal(reDataBar._xlsxShowValue, false, 'dataBar showValue=false lost on re-import')
+  assert.deepEqual(reDataBar._xlsxCfvo, [{ type: 'num', value: 0 }, { type: 'num', value: 100 }])
+
+  const reIconSets = reRichRules.filter((r) => r.type === 'icons')
+  assert.ok(reIconSets.length >= 2, 'iconSet rules lost on re-import')
+  const reReversedIcon = reIconSets.find((r) => r._xlsxReverse === true)
+  assert.ok(reReversedIcon, 'reversed iconSet lost on re-import')
+  assert.equal(reReversedIcon._xlsxIconSet, '3Arrows')
+  assert.equal(reReversedIcon._xlsxShowValue, false)
+
+  const reTimePeriod = reRichRules.find((r) => r._xlsxTimePeriod === 'today')
+  assert.ok(reTimePeriod, 'timePeriod rule lost on re-import')
+
+  const reExpr = reRichRules.find((r) => r.conditionName === 'formula' && (r.conditionValue as string[])?.[0] === 'A1>5')
+  assert.ok(reExpr, 'stripped expression formula lost on re-import')
+
+  const reOccDate = reRichRules.find(
+    (r) => r.conditionName === 'formula' && (r.conditionValue as string[])?.[0] === 'FLOOR(L1,1)=DATE(2025,5,1)',
+  )
+  assert.ok(reOccDate, 'occurrenceDate rule lost on re-import')
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2673,6 +2980,7 @@ async function main() {
   await assertCommentVisibilityRoundtripAndDirtyTracking()
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertTop10AverageAndUniqueCfRoundtrip()
+  await assertConditionalFormatColorScaleRulesAndStylesRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
