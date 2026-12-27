@@ -161,7 +161,7 @@ test('forced-colors keeps open Radix dropdown menu on Canvas/CanvasText and high
   await uncheckedOption.hover()
   await expect(uncheckedOption).toHaveAttribute('data-highlighted', '')
 
-  const styles = await page.evaluate(() => {
+  const sys = await page.evaluate(() => {
     const probe = document.createElement('div')
     probe.innerHTML = `
       <div id="sys-canvas" style="forced-color-adjust: none; background-color: Canvas; color: CanvasText;"></div>
@@ -171,38 +171,28 @@ test('forced-colors keeps open Radix dropdown menu on Canvas/CanvasText and high
     try {
       const canvasStyle = getComputedStyle(probe.querySelector('#sys-canvas')!)
       const highlightStyle = getComputedStyle(probe.querySelector('#sys-highlight')!)
-      const triggerEl = document.querySelector<HTMLElement>('[data-testid="language-menu-trigger"]')!
-      const menuEl = document.querySelector<HTMLElement>('[data-testid="language-menu"]')!
-      const highlightedItem = menuEl.querySelector<HTMLElement>('[role="menuitemradio"][data-highlighted]')!
-      const plainItem = menuEl.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="false"]:not([data-highlighted])')!
       return {
         canvasBg: canvasStyle.backgroundColor,
         canvasText: canvasStyle.color,
         highlightBg: highlightStyle.backgroundColor,
         highlightText: highlightStyle.color,
-        triggerBg: getComputedStyle(triggerEl).backgroundColor,
-        triggerColor: getComputedStyle(triggerEl).color,
-        menuBg: getComputedStyle(menuEl).backgroundColor,
-        menuColor: getComputedStyle(menuEl).color,
-        highlightedBg: getComputedStyle(highlightedItem).backgroundColor,
-        highlightedColor: getComputedStyle(highlightedItem).color,
-        plainItemBg: getComputedStyle(plainItem).backgroundColor,
-        plainItemColor: getComputedStyle(plainItem).color,
       }
     } finally {
       probe.remove()
     }
   })
 
-  expect(styles.canvasBg).not.toBe(styles.highlightBg)
-  expect(styles.menuBg).toBe(styles.canvasBg)
-  expect(styles.menuColor).toBe(styles.canvasText)
-  expect(styles.plainItemBg).not.toBe(styles.highlightBg)
-  expect(styles.plainItemColor).toBe(styles.canvasText)
-  expect(styles.triggerBg).toBe(styles.highlightBg)
-  expect(styles.triggerColor).toBe(styles.highlightText)
-  expect(styles.highlightedBg).toBe(styles.highlightBg)
-  expect(styles.highlightedColor).toBe(styles.highlightText)
+  const plainOption = menu.locator('[role="menuitemradio"][aria-checked="false"]:not([data-highlighted])').first()
+
+  expect(sys.canvasBg).not.toBe(sys.highlightBg)
+  await expect(menu).toHaveCSS('background-color', sys.canvasBg)
+  await expect(menu).toHaveCSS('color', sys.canvasText)
+  await expect(plainOption).not.toHaveCSS('background-color', sys.highlightBg)
+  await expect(plainOption).toHaveCSS('color', sys.canvasText)
+  await expect(trigger).toHaveCSS('background-color', sys.highlightBg)
+  await expect(trigger).toHaveCSS('color', sys.highlightText)
+  await expect(uncheckedOption).toHaveCSS('background-color', sys.highlightBg)
+  await expect(uncheckedOption).toHaveCSS('color', sys.highlightText)
 })
 
 test('prefers-reduced-motion disables Tailwind infinite animations, notepad caret blink, and presentation exit animation', async ({ page }) => {
