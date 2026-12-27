@@ -10,7 +10,7 @@ import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { PdfFindBar } from '../components/PdfFindBar'
-import { PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
+import { PDF_MARKUP_COLORS, PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, getCachedSystemFontFaces, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
@@ -19,7 +19,7 @@ import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, errorMessage, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import { computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
-import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
+import type { PdfAnnotationRecord, PdfExternalAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMarkupAnnotationRecord, PdfMarkupAnnotationType, PdfMutationResult, PdfNormalizedQuad, PdfNormalizedRect, PdfNoteAnnotationRecord, PdfPageImage, PdfPageInfo, PdfReviewAnnotationPatch, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { PAGE_GAP, isPdfTextInVisibleBand, stepPdfPage } from './pdf-view-layout'
 import {
   MAX_STAMP_PREVIEW_URLS,
@@ -43,6 +43,7 @@ import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
+import { isReviewAnnotation, PdfAnnotationSidebar, PdfReviewAnnotationOverlay } from './PdfAnnotationSidebar'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage, preparePdfImageBytes } from '../pdf/pdf-image-import'
 import { createPdfPrintController, type PdfPrintController, type PdfPrintProgress } from '../pdf-print'
@@ -60,7 +61,16 @@ interface PdfViewerProps {
 
 type PdfUiImageAnnotation = Omit<PdfImageAnnotationRecord, 'previewPng'>
 
-export type PdfUiAnnotation = PdfTextAnnotationRecord | PdfUiImageAnnotation
+export type PdfUiAnnotation =
+  | PdfTextAnnotationRecord
+  | PdfUiImageAnnotation
+  | PdfMarkupAnnotationRecord
+  | PdfNoteAnnotationRecord
+  | PdfExternalAnnotationRecord
+
+function isMarkupTool(tool: PdfEditTool): tool is PdfMarkupAnnotationType {
+  return tool === 'highlight' || tool === 'underline' || tool === 'strikeout'
+}
 
 type PdfTextPatch = Partial<Omit<PdfTextAnnotationRecord, 'id' | 'type' | 'pageIndex' | 'rect'>>
 
@@ -335,6 +345,8 @@ export function PdfViewer({
   const [canUndoEdit, setCanUndoEdit] = useState(false)
   const [canRedoEdit, setCanRedoEdit] = useState(false)
   const [organizerOpen, setOrganizerOpen] = useState(false)
+  const [annotationsOpen, setAnnotationsOpen] = useState(false)
+  const [markupColor, setMarkupColor] = useState<string>(PDF_MARKUP_COLORS[0])
   const [selectedOrganizerPages, setSelectedOrganizerPages] = useState<number[]>([])
   const [thumbnailVersion, setThumbnailVersion] = useState(0)
   const [printProgress, setPrintProgress] = useState<PdfPrintProgress | null>(null)
@@ -549,7 +561,7 @@ export function PdfViewer({
     const protectedIds = new Set<string>()
     const mounted = mountedPagesRef.current
     const nextRecords: PdfUiAnnotation[] = records.map((record) => {
-      if (record.type === 'text') return record
+      if (record.type !== 'image') return record
       if (mounted.size === 0 ? record.pageIndex < 3 : mounted.has(record.pageIndex)) {
         protectedIds.add(record.id)
       }
@@ -1877,6 +1889,123 @@ export function PdfViewer({
     commitText(record)
   }, [commitText, discardFreshAnnotations, editFontBold, editFontColor, editFontFamily, editFontItalic, editFontSize, editFontUnderline, flushBodyDrafts, selectFontFace, setSelectedAnnotationId, t])
 
+  const createMarkupFromSelection = useCallback((pageIndex: number, pageElement: HTMLElement) => {
+    const client = clientRef.current
+    const tool = currentToolRef.current
+    if (!client || !canAnnotate || !isMarkupTool(tool)) return
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return
+    const range = selection.getRangeAt(0)
+    const pageRect = pageElement.getBoundingClientRect()
+    if (pageRect.width <= 0 || pageRect.height <= 0) return
+    const clientRects = [...range.getClientRects()]
+    const quadPoints: PdfNormalizedQuad[] = []
+    let minX = Number.POSITIVE_INFINITY
+    let minY = Number.POSITIVE_INFINITY
+    let maxX = Number.NEGATIVE_INFINITY
+    let maxY = Number.NEGATIVE_INFINITY
+    for (const r of clientRects) {
+      if (r.width < 1 || r.height < 1) continue
+      const left = Math.max(pageRect.left, Math.min(pageRect.right, r.left))
+      const right = Math.max(pageRect.left, Math.min(pageRect.right, r.right))
+      const top = Math.max(pageRect.top, Math.min(pageRect.bottom, r.top))
+      const bottom = Math.max(pageRect.top, Math.min(pageRect.bottom, r.bottom))
+      if (right - left < 1 || bottom - top < 1) continue
+      const viewRect = normalizePdfRect({
+        x: (left - pageRect.left) / pageRect.width,
+        y: (top - pageRect.top) / pageRect.height,
+        width: (right - left) / pageRect.width,
+        height: (bottom - top) / pageRect.height,
+      })
+      const canonical = pdfViewToCanonicalRect(viewRect, rotationRef.current)
+      const x0 = canonical.x
+      const y0 = canonical.y
+      const x1 = Math.min(1, canonical.x + canonical.width)
+      const y1 = Math.min(1, canonical.y + canonical.height)
+      quadPoints.push([x0, y0, x1, y0, x0, y1, x1, y1])
+      minX = Math.min(minX, x0)
+      minY = Math.min(minY, y0)
+      maxX = Math.max(maxX, x1)
+      maxY = Math.max(maxY, y1)
+    }
+    selection.removeAllRanges()
+    if (quadPoints.length === 0 || !Number.isFinite(minX)) return
+    const bounds = normalizePdfRect({
+      x: minX,
+      y: minY,
+      width: Math.max(0.002, maxX - minX),
+      height: Math.max(0.002, maxY - minY),
+    })
+    const record: PdfMarkupAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: tool,
+      pageIndex,
+      rect: bounds,
+      quadPoints,
+      color: markupColor,
+      opacity: tool === 'highlight' ? 0.4 : 1,
+      contents: '',
+      origin: 'wae',
+    }
+    setSelectedAnnotationId(record.id)
+    setAnnotationsOpen(true)
+    queueMutation(client, () => client.createMarkup(record), `create ${tool}`)
+  }, [canAnnotate, markupColor, queueMutation, setSelectedAnnotationId])
+
+  const addNoteAnnotation = useCallback((
+    pageIndex: number,
+    viewX: number,
+    viewY: number,
+    pageWidth: number,
+    pageHeight: number,
+  ) => {
+    const client = clientRef.current
+    if (!client || !canAnnotate) return
+    flushBodyDrafts()
+    discardFreshAnnotations()
+    const sizeW = Math.min(0.08, 24 / Math.max(pageWidth, 1))
+    const sizeH = Math.min(0.08, 24 / Math.max(pageHeight, 1))
+    const viewRect = normalizePdfRect({
+      x: Math.max(0, Math.min(1 - sizeW, viewX - sizeW / 2)),
+      y: Math.max(0, Math.min(1 - sizeH, viewY - sizeH / 2)),
+      width: sizeW,
+      height: sizeH,
+    })
+    const record: PdfNoteAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'note',
+      pageIndex,
+      rect: pdfViewToCanonicalRect(viewRect, rotationRef.current),
+      color: markupColor,
+      opacity: 1,
+      contents: '',
+      icon: 'Note',
+      origin: 'wae',
+    }
+    setSelectedAnnotationId(record.id)
+    setAnnotationsOpen(true)
+    queueMutation(client, () => client.createMarkup(record), 'create note')
+  }, [canAnnotate, discardFreshAnnotations, flushBodyDrafts, markupColor, queueMutation, setSelectedAnnotationId])
+
+  const handleUpdateReviewAnnotation = useCallback((
+    annotationId: string,
+    patch: PdfReviewAnnotationPatch,
+    pageIndex: number,
+  ) => {
+    const client = clientRef.current
+    if (!client || !canAnnotate) return
+    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation')
+  }, [canAnnotate, queueMutation])
+
+  const handleDeleteReviewAnnotation = useCallback((annotationId: string) => {
+    const client = clientRef.current
+    if (!client || !canAnnotate) return
+    if (selectedAnnotIdRef.current === annotationId) {
+      setSelectedAnnotationId(null)
+    }
+    queueMutation(client, () => client.deleteAnnotation(annotationId), 'delete annotation')
+  }, [canAnnotate, queueMutation, setSelectedAnnotationId])
+
   const handleImageFile = useCallback(async (file: File) => {
     const client = clientRef.current
     if (!client) return
@@ -2486,6 +2615,17 @@ export function PdfViewer({
       ))
     : undefined
 
+  const reviewAnnotations = useMemo(
+    () => annotations.filter(isReviewAnnotation),
+    [annotations],
+  )
+
+  const selectedReviewAnnotation = selectedAnnotId
+    ? reviewAnnotations.find((record) => record.id === selectedAnnotId)
+    : undefined
+
+  const isReviewToolActive = editMode && (isMarkupTool(currentTool) || currentTool === 'note')
+
   return (
     <div ref={rootRef} data-manages-document-zoom className="pdf-viewer-panel relative flex h-full min-h-0 flex-col">
       <div data-pdf-print-hide className="shrink-0">
@@ -2510,6 +2650,9 @@ export function PdfViewer({
           canDeleteSelection={Boolean(selectedAnnotId || selectedPageImage)}
           canReplaceImage={Boolean(selectedPageImage)}
           organizerOpen={organizerOpen}
+          annotationsOpen={annotationsOpen}
+          annotationCount={reviewAnnotations.length}
+          markupColor={selectedReviewAnnotation?.color ?? markupColor}
           canExport={!loading && !saving && pages.length > 0}
           onPrevPage={() => goToPage(stepPdfPage(currentPageRef.current, -1, layout))}
           onNextPage={() => goToPage(stepPdfPage(currentPageRef.current, 1, layout))}
@@ -2524,6 +2667,7 @@ export function PdfViewer({
           onLayoutSingle={() => setLayoutMode('single')}
           onLayoutTwo={() => setLayoutMode('two')}
           onToggleOrganizer={() => setOrganizerOpen((value) => !value)}
+          onToggleAnnotations={() => setAnnotationsOpen((value) => !value)}
           onToggleEditMode={() => {
             if (!canAnnotate) {
               window.alert(pdfMessage(language, 'readOnly'))
@@ -2538,6 +2682,12 @@ export function PdfViewer({
             blurActiveTextEditor()
             flushBodyDrafts()
             setCurrentTool(tool)
+          }}
+          onSetMarkupColor={(color) => {
+            setMarkupColor(color)
+            if (selectedReviewAnnotation && canAnnotate) {
+              handleUpdateReviewAnnotation(selectedReviewAnnotation.id, { color }, selectedReviewAnnotation.pageIndex)
+            }
           }}
           onSetFontFamily={(family) => {
             setEditFontFamily(family)
@@ -2762,11 +2912,32 @@ export function PdfViewer({
                         className="absolute inset-0"
                         data-edit-page={pageIndex}
                         style={{
-                          cursor: editMode && currentTool === 'text' ? 'text' : 'default',
+                          cursor: editMode && (currentTool === 'text' || isMarkupTool(currentTool))
+                            ? 'text'
+                            : editMode && currentTool === 'note'
+                              ? 'crosshair'
+                              : 'default',
                           pointerEvents: editMode ? 'auto' : 'none',
                         }}
                         onPointerDown={(event) => {
                           if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image]')) return
+                          if (isMarkupTool(currentTool)) {
+                            // 划选高亮/下划线/删除线：交给透明文字层原生拖选
+                            return
+                          }
+                          if (currentTool === 'note') {
+                            blurActiveTextEditor()
+                            event.preventDefault()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            addNoteAnnotation(
+                              pageIndex,
+                              (event.clientX - rect.left) / rect.width,
+                              (event.clientY - rect.top) / rect.height,
+                              rect.width,
+                              rect.height,
+                            )
+                            return
+                          }
                           if (currentTool !== 'text') {
                             // 切回选择态：丢弃暂存的空文本框，并将已修改的非聚焦正文草稿落盘
                             discardFreshAnnotations()
@@ -2787,19 +2958,28 @@ export function PdfViewer({
                             rect.height,
                           )
                         }}
+                        onPointerUp={(event) => {
+                          if (!editMode || !isMarkupTool(currentTool)) return
+                          createMarkupFromSelection(pageIndex, event.currentTarget)
+                        }}
                       >
                         <div
                           className="absolute left-0 top-0"
                           style={canonicalLayerStyle(rotation, displayWidth, pageHeight)}
                         >
-                          {/* 透明可选文字层：浏览模式可鼠标划选 PDF 原文 */}
+                          {/* 透明可选文字层：浏览模式或批注划选模式可鼠标划选 PDF 原文 */}
                           {textLayer && (
-                            <PdfSelectableTextLayer pageIndex={pageIndex} lines={textLayer.lines}
-                              editMode={editMode} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
+                            <PdfSelectableTextLayer
+                              pageIndex={pageIndex}
+                              lines={textLayer.lines}
+                              editMode={editMode}
+                              allowSelection={editMode && isMarkupTool(currentTool)}
+                              canonicalHeight={canonicalHeight}
+                              textEntryVisible={textEntryVisible}
                             />
                           )}
                           {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}
-                          {editMode && textLayer && textLayer.images?.length > 0 && (
+                          {editMode && !isReviewToolActive && textLayer && textLayer.images?.length > 0 && (
                             <PdfPageImageLayer pageIndex={pageIndex} images={textLayer.images}
                               selectedIndex={selectedPageImage?.pageIndex === pageIndex ? selectedPageImage.index : null}
                               deleteLabel={t('notepad.delete')} replaceLabel={t('pdfViewer.toolbarReplaceImage')}
@@ -2813,13 +2993,28 @@ export function PdfViewer({
                             />
                           )}
                           {/* 编辑模式：每个正文段落只有一个编辑入口，可跨行修改。 */}
-                          {editMode && textLayer && (
+                          {editMode && !isReviewToolActive && textLayer && (
                             <PdfBodyEditLayer pageIndex={pageIndex} paragraphs={textLayer.paragraphs}
                               textEntryVisible={textEntryVisible} hint={t('pdfViewer.bodyEditHint')} onStart={startBodyParagraphEdit}
                             />
                           )}
                           {pageAnnotations.map((annotation) => {
                             const selected = selectedAnnotId === annotation.id
+                            if (isReviewAnnotation(annotation)) {
+                              return (
+                                <PdfReviewAnnotationOverlay
+                                  key={annotation.id}
+                                  annotation={annotation}
+                                  selected={selected}
+                                  pointerEnabled={!isMarkupTool(currentTool)}
+                                  onSelect={(record) => {
+                                    selectAnnotation(record)
+                                    setAnnotationsOpen(true)
+                                  }}
+                                  onPointerDown={editMode ? startAnnotationDrag : undefined}
+                                />
+                              )
+                            }
                             const previewUrl = annotation.type === 'image' && isPageMounted
                               ? previewUrlsRef.current.get(annotation.id)
                               : undefined
@@ -2896,6 +3091,18 @@ export function PdfViewer({
             )}
           </div>
         </div>
+        {annotationsOpen && !loading && !error && pages.length > 0 && (
+          <PdfAnnotationSidebar
+            annotations={reviewAnnotations}
+            selectedId={selectedAnnotId}
+            canAnnotate={canAnnotate}
+            onSelect={(record) => selectAnnotation(record)}
+            onGoToPage={goToPage}
+            onUpdate={handleUpdateReviewAnnotation}
+            onDelete={handleDeleteReviewAnnotation}
+            onClose={() => setAnnotationsOpen(false)}
+          />
+        )}
       </div>
 
       {printProgress && (

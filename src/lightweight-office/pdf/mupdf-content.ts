@@ -6,7 +6,7 @@ import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-lim
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
-import { journalState, pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
+import { journalState, pageTextAnnotations, readAnnotationRecord } from './mupdf-annotations'
 
 export interface RenderPageOptions {
   includeWaeAnnotations?: boolean
@@ -49,8 +49,9 @@ export async function renderPage(
       page.runPageContents(device, matrix)
       const annotations = page.getAnnotations()
       try {
-        for (const annotation of annotations) {
-          if (includeWaeAnnotations || !readWaeRecord(page, pageIndex, annotation, false)) {
+        for (let i = 0; i < annotations.length; i += 1) {
+          const annotation = annotations[i]!
+          if (includeWaeAnnotations || !readAnnotationRecord(page, pageIndex, annotation, false, i)) {
             annotation.run(device, matrix)
           }
         }

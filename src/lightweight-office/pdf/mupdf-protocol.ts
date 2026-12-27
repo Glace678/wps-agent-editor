@@ -42,6 +42,15 @@ export interface PdfPageImage {
   height: number
 }
 
+export type PdfAnnotationOrigin = 'wae' | 'external'
+
+export type PdfMarkupAnnotationType = 'highlight' | 'underline' | 'strikeout'
+
+export type PdfExternalAnnotationSubtype = 'FreeText' | 'Highlight' | 'Underline' | 'StrikeOut' | 'Text'
+
+/** Normalized 8-number quad in canonical unrotated page coordinates (0..1): [x0, y0, x1, y1, x2, y2, x3, y3]. */
+export type PdfNormalizedQuad = [number, number, number, number, number, number, number, number]
+
 export interface PdfTextAnnotationRecord {
   id: string
   type: 'text'
@@ -63,6 +72,7 @@ export interface PdfTextAnnotationRecord {
   letterSpacingPt?: number
   underline: boolean
   color: string
+  origin?: 'wae'
 }
 
 export interface PdfImageAnnotationRecord {
@@ -72,9 +82,70 @@ export interface PdfImageAnnotationRecord {
   rect: PdfNormalizedRect
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
   previewPng?: ArrayBuffer
+  origin?: 'wae'
 }
 
-export type PdfAnnotationRecord = PdfTextAnnotationRecord | PdfImageAnnotationRecord
+export interface PdfMarkupAnnotationRecord {
+  id: string
+  type: PdfMarkupAnnotationType
+  pageIndex: number
+  rect: PdfNormalizedRect
+  quadPoints: PdfNormalizedQuad[]
+  color: string
+  opacity: number
+  contents: string
+  author?: string
+  origin: PdfAnnotationOrigin
+}
+
+export interface PdfNoteAnnotationRecord {
+  id: string
+  type: 'note'
+  pageIndex: number
+  rect: PdfNormalizedRect
+  quadPoints?: PdfNormalizedQuad[]
+  color: string
+  opacity: number
+  contents: string
+  author?: string
+  icon?: string
+  origin: PdfAnnotationOrigin
+}
+
+export interface PdfExternalAnnotationRecord {
+  id: string
+  type: 'external'
+  subtype: PdfExternalAnnotationSubtype
+  pageIndex: number
+  rect: PdfNormalizedRect
+  quadPoints?: PdfNormalizedQuad[]
+  color: string
+  opacity: number
+  contents: string
+  author?: string
+  origin: 'external'
+}
+
+export type PdfReviewAnnotationRecord =
+  | PdfMarkupAnnotationRecord
+  | PdfNoteAnnotationRecord
+  | PdfExternalAnnotationRecord
+
+export interface PdfReviewAnnotationPatch {
+  contents?: string
+  color?: string
+  opacity?: number
+  author?: string
+  rect?: PdfNormalizedRect
+  quadPoints?: PdfNormalizedQuad[]
+}
+
+export type PdfAnnotationRecord =
+  | PdfTextAnnotationRecord
+  | PdfImageAnnotationRecord
+  | PdfMarkupAnnotationRecord
+  | PdfNoteAnnotationRecord
+  | PdfExternalAnnotationRecord
 
 export interface PdfOpenResult {
   needsPassword: boolean
@@ -259,6 +330,20 @@ export type PdfWorkerRequest =
       documentId: string
       annotation: PdfImageAnnotationRecord
       imageData: ArrayBuffer
+    }
+  | {
+      type: 'createMarkup'
+      requestId: string
+      documentId: string
+      annotation: PdfMarkupAnnotationRecord | PdfNoteAnnotationRecord
+    }
+  | {
+      type: 'updateMarkup'
+      requestId: string
+      documentId: string
+      annotationId: string
+      pageIndex?: number
+      patch: PdfReviewAnnotationPatch
     }
   | {
       type: 'updateGeometry'
@@ -465,11 +550,41 @@ function validLineSpans(value: unknown): boolean {
   )))
 }
 
+const EXTERNAL_SUBTYPES = new Set<string>(['FreeText', 'Highlight', 'Underline', 'StrikeOut', 'Text'])
+
+function validQuadPoints(value: unknown, required: boolean): boolean {
+  if (value === undefined) return !required
+  return Array.isArray(value) && value.every((quad) => (
+    Array.isArray(quad) && quad.length === 8 && quad.every((n) => typeof n === 'number' && Number.isFinite(n))
+  ))
+}
+
+function validReviewFields(value: Record<string, unknown>, requireQuads: boolean): boolean {
+  return typeof value.color === 'string' && HEX_COLOR_RE.test(value.color)
+    && typeof value.opacity === 'number' && Number.isFinite(value.opacity) && value.opacity >= 0 && value.opacity <= 1
+    && typeof value.contents === 'string'
+    && (value.author === undefined || typeof value.author === 'string')
+    && (value.origin === 'wae' || value.origin === 'external')
+    && validQuadPoints(value.quadPoints, requireQuads)
+}
+
 function annotation(value: unknown): boolean {
   if (!record(value) || typeof value.id !== 'string' || !Number.isInteger(value.pageIndex)
       || !record(value.rect) || ![value.rect.x, value.rect.y, value.rect.width, value.rect.height].every(Number.isFinite)) return false
   if (value.type === 'image') return ['image/jpeg', 'image/png', 'image/webp'].includes(String(value.mimeType))
     && (value.previewPng === undefined || value.previewPng instanceof ArrayBuffer)
+  if (value.type === 'highlight' || value.type === 'underline' || value.type === 'strikeout') {
+    return validReviewFields(value, true)
+  }
+  if (value.type === 'note') {
+    return validReviewFields(value, false)
+      && (value.icon === undefined || typeof value.icon === 'string')
+  }
+  if (value.type === 'external') {
+    return typeof value.subtype === 'string' && EXTERNAL_SUBTYPES.has(value.subtype)
+      && value.origin === 'external'
+      && validReviewFields(value, false)
+  }
   return value.type === 'text' && typeof value.text === 'string' && typeof value.underline === 'boolean'
     && typeof value.color === 'string' && HEX_COLOR_RE.test(value.color) && Number.isFinite(value.fontSize)
     && (value.align === undefined || value.align === 'left' || value.align === 'center' || value.align === 'right')

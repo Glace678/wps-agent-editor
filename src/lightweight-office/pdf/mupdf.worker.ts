@@ -4,7 +4,7 @@ import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -282,6 +282,28 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       dirtyPages: [request.annotation.pageIndex],
       previewImageIds: new Set([request.annotation.id]),
     })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'createMarkup') {
+    let affectedPage = request.annotation.pageIndex
+    withOperation(state, 'Create PDF markup annotation', () => {
+      affectedPage = createMarkupAnnotation(state, request.annotation)
+    })
+    const result = mutationResult(state, { dirtyPages: [affectedPage] })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'updateMarkup') {
+    let affectedPage = request.pageIndex ?? 0
+    withOperation(state, 'Update PDF annotation', () => {
+      affectedPage = updateReviewAnnotation(state, request.annotationId, request.patch, request.pageIndex)
+    })
+    const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
       transfer: mutationTransfer(result),

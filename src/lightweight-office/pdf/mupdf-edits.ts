@@ -1,9 +1,19 @@
-import type { PdfAnnotationRecord, PdfAuxFontPayload, PdfBatchReplaceStep, PdfImageAnnotationRecord, PdfNormalizedRect, PdfTextAnnotationRecord } from './mupdf-protocol'
-import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
+import type {
+  PdfAnnotationRecord,
+  PdfAuxFontPayload,
+  PdfBatchReplaceStep,
+  PdfImageAnnotationRecord,
+  PdfMarkupAnnotationRecord,
+  PdfNormalizedRect,
+  PdfNoteAnnotationRecord,
+  PdfReviewAnnotationPatch,
+  PdfTextAnnotationRecord,
+} from './mupdf-protocol'
+import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, sanitizeHexColor } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeRect, pageBounds } from './mupdf-geometry'
+import { denormalizeQuad, denormalizeRect, pageBounds } from './mupdf-geometry'
 import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord } from './mupdf-annotations'
 import { applyStampAppearance, applyTextAppearance, reorientExistingAnnotationAppearance, updateStampAppearanceRect } from './mupdf-appearance'
 import { removeTargetedPageImage } from './mupdf-image-delete'
@@ -150,6 +160,111 @@ export function createImageAnnotation(
   }
 }
 
+function hexToRgbComponents(value: string): [number, number, number] {
+  const sanitized = sanitizeHexColor(value, '#ffe066')
+  const num = Number.parseInt(sanitized.slice(1), 16)
+  return [
+    ((num >> 16) & 0xff) / 255,
+    ((num >> 8) & 0xff) / 255,
+    (num & 0xff) / 255,
+  ]
+}
+
+function clampOpacity(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(Math.max(value, 0), 1)
+}
+
+function markupRecordSubtype(type: PdfMarkupAnnotationRecord['type'] | PdfNoteAnnotationRecord['type']): 'Highlight' | 'Underline' | 'StrikeOut' | 'Text' {
+  switch (type) {
+    case 'highlight': return 'Highlight'
+    case 'underline': return 'Underline'
+    case 'strikeout': return 'StrikeOut'
+    case 'note': return 'Text'
+  }
+}
+
+export function createMarkupAnnotation(
+  state: OpenDocumentState,
+  record: PdfMarkupAnnotationRecord | PdfNoteAnnotationRecord,
+): number {
+  if (!Number.isInteger(record.pageIndex) || record.pageIndex < 0 || record.pageIndex >= state.document.countPages()) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
+  const page = state.document.loadPage(record.pageIndex)
+  try {
+    const subtype = markupRecordSubtype(record.type)
+    const annotation = page.createAnnotation(subtype)
+    try {
+      annotation.setName(`WAE:${record.id}`)
+      const now = new Date()
+      annotation.setCreationDate(now)
+      annotation.setModificationDate(now)
+      if (record.type === 'note') {
+        annotation.setRect(denormalizeRect(page, record.rect))
+        annotation.setIcon(record.icon?.trim() || 'Comment')
+      } else {
+        const quads = record.quadPoints.length > 0
+          ? record.quadPoints.map((quad) => denormalizeQuad(page, quad))
+          : (() => {
+              const r = denormalizeRect(page, record.rect)
+              return [[r[0], r[1], r[2], r[1], r[0], r[3], r[2], r[3]] as [number, number, number, number, number, number, number, number]]
+            })()
+        annotation.setQuadPoints(quads)
+      }
+      annotation.setColor(hexToRgbComponents(record.color))
+      annotation.setOpacity(clampOpacity(record.opacity, record.type === 'highlight' ? 0.4 : 1))
+      annotation.setContents(record.contents ?? '')
+      if (record.author?.trim()) {
+        annotation.setAuthor(record.author.trim())
+      }
+      annotation.update()
+    } finally {
+      destroyObject(annotation)
+    }
+    return record.pageIndex
+  } finally {
+    destroyObject(page)
+  }
+}
+
+export function updateReviewAnnotation(
+  state: OpenDocumentState,
+  annotationId: string,
+  patch: PdfReviewAnnotationPatch,
+  pageIndexHint?: number,
+): number {
+  const located = findEditableAnnotation(state, annotationId, pageIndexHint)
+  if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
+  try {
+    const { page, annotation } = located
+    if (patch.contents !== undefined) {
+      annotation.setContents(patch.contents)
+    }
+    if (patch.color !== undefined) {
+      annotation.setColor(hexToRgbComponents(patch.color))
+    }
+    if (patch.opacity !== undefined) {
+      annotation.setOpacity(clampOpacity(patch.opacity, 1))
+    }
+    if (patch.author !== undefined) {
+      annotation.setAuthor(patch.author)
+    }
+    if (patch.quadPoints !== undefined && patch.quadPoints.length > 0 && annotation.hasQuadPoints()) {
+      annotation.setQuadPoints(patch.quadPoints.map((quad) => denormalizeQuad(page, quad)))
+    }
+    if (patch.rect !== undefined && annotation.hasRect()) {
+      annotation.setRect(denormalizeRect(page, patch.rect))
+    }
+    annotation.setModificationDate(new Date())
+    annotation.update()
+    return located.pageIndex
+  } finally {
+    destroyObject(located.annotation)
+    destroyObject(located.page)
+  }
+}
+
 export function updateAnnotationGeometry(
   state: OpenDocumentState,
   record: PdfAnnotationRecord,
@@ -159,8 +274,12 @@ export function updateAnnotationGeometry(
   try {
     if (record.type === 'text') {
       applyTextAppearance(state, located.page, located.annotation, record)
-    } else {
+    } else if (record.type === 'image') {
       updateStampAppearanceRect(state, located.page, located.annotation, record)
+    } else if (located.annotation.hasRect()) {
+      located.annotation.setRect(denormalizeRect(located.page, record.rect))
+      located.annotation.setModificationDate(new Date())
+      located.annotation.update()
     }
     return located.pageIndex
   } finally {
@@ -447,7 +566,7 @@ export function rotatePages(
       try {
         for (const annotation of annotations) {
           const record = readWaeRecord(page, pageIndex, annotation, false)
-          if (record) {
+          if (record && (record.type === 'text' || record.type === 'image')) {
             reorientExistingAnnotationAppearance(state, page, annotation, record)
           }
         }

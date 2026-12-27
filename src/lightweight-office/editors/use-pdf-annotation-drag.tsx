@@ -59,6 +59,11 @@ export function usePdfAnnotationDrag({
     event.preventDefault()
     event.stopPropagation()
     selectAnnotation(annotation)
+    const isDraggable = annotation.type === 'text'
+      || annotation.type === 'image'
+      || annotation.type === 'note'
+      || (annotation.type === 'external' && (annotation.subtype === 'Text' || annotation.subtype === 'FreeText'))
+    if (!isDraggable) return
     const pageElement = scrollRef.current?.querySelector<HTMLElement>(
       `[data-page-num="${annotation.pageIndex + 1}"]`,
     )

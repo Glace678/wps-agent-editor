@@ -15,6 +15,7 @@ import type {
   PdfMutationResult,
   PdfNormalizedRect,
   PdfPageInfo,
+  PdfReviewAnnotationRecord,
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfTextParagraph,
@@ -25,7 +26,10 @@ import { computeBodyLetterSpacingPt } from '../pdf/pdf-text-layout'
 import { fontDescriptor } from '../pdf/pdf-viewer-utils'
 import { DEFAULT_OFFICE_FONT_FAMILY, type SystemFontFace } from '../utils/system-fonts'
 
-type PdfAdapterAnnotation = PdfTextAnnotationRecord | Omit<PdfImageAnnotationRecord, 'previewPng'>
+type PdfAdapterAnnotation =
+  | PdfTextAnnotationRecord
+  | Omit<PdfImageAnnotationRecord, 'previewPng'>
+  | PdfReviewAnnotationRecord
 
 export interface UsePdfBridgeAdapterOptions {
   filePath: string

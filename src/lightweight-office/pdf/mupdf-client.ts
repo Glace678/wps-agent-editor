@@ -4,10 +4,13 @@ import type {
   PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
+  PdfMarkupAnnotationRecord,
   PdfMutationResult,
+  PdfNoteAnnotationRecord,
   PdfOpenResult,
   PdfRenderFormat,
   PdfRenderResult,
+  PdfReviewAnnotationPatch,
   PdfRotation,
   PdfSaveResult,
   PdfSearchTextOptions,
@@ -947,6 +950,20 @@ export class MuPdfWorkerClient {
     imageData: ArrayBuffer,
   ): Promise<PdfMutationResult> {
     return this.request({ type: 'createImage', annotation, imageData }, [imageData], true)
+  }
+
+  createMarkup(
+    annotation: PdfMarkupAnnotationRecord | PdfNoteAnnotationRecord,
+  ): Promise<PdfMutationResult> {
+    return this.request({ type: 'createMarkup', annotation }, [], true)
+  }
+
+  updateMarkup(
+    annotationId: string,
+    patch: PdfReviewAnnotationPatch,
+    pageIndex?: number,
+  ): Promise<PdfMutationResult> {
+    return this.request({ type: 'updateMarkup', annotationId, patch, pageIndex }, [], true)
   }
 
   updateGeometry(annotation: PdfAnnotationRecord): Promise<PdfMutationResult> {

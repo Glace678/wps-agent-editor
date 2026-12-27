@@ -6,20 +6,22 @@ import type { PdfPageSearchMatch } from '../pdf/pdf-search'
 
 type InViewport = (rect: PdfNormalizedRect) => boolean
 
-export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHeight, textEntryVisible }: {
+export function PdfSelectableTextLayer({ pageIndex, lines, editMode, allowSelection = false, canonicalHeight, textEntryVisible }: {
   pageIndex: number
   lines: PdfTextLine[]
   editMode: boolean
+  allowSelection?: boolean
   canonicalHeight: number
   textEntryVisible: InViewport
 }) {
+  const interactive = !editMode || allowSelection
   return (
     <div
       className="absolute inset-0"
       data-testid={`pdf-text-layer-${pageIndex}`}
       style={{
-        pointerEvents: editMode ? 'none' : 'auto',
-        cursor: editMode ? 'default' : 'text',
+        pointerEvents: interactive ? 'auto' : 'none',
+        cursor: interactive ? 'text' : 'default',
       }}
     >
       {lines

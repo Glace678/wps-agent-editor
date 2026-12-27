@@ -15,8 +15,10 @@ import {
   Columns2,
   Download,
   Fullscreen,
+  Highlighter,
   ImageIcon,
   Italic,
+  MessageSquareText,
   MoveHorizontal,
   PanelLeft,
   Pencil,
@@ -26,6 +28,8 @@ import {
   RotateCw,
   SaveAll,
   Search,
+  StickyNote,
+  Strikethrough,
   Trash2,
   Type,
   Underline,
@@ -47,7 +51,16 @@ import { formatPdfFontSizeLabel } from '../pdf/pdf-text-normalize'
 
 export type PdfFitMode = 'custom' | 'page' | 'width'
 export type PdfPageLayout = 'single' | 'two'
-export type PdfEditTool = 'select' | 'text' | 'image' | null
+export type PdfEditTool = 'select' | 'text' | 'image' | 'highlight' | 'underline' | 'strikeout' | 'note' | null
+
+export const PDF_MARKUP_COLORS = [
+  '#ffe066',
+  '#8ce99a',
+  '#74c0fc',
+  '#ffa8a8',
+  '#e599f7',
+  '#ffc078',
+] as const
 
 interface PdfToolbarProps {
   currentPage: number
@@ -71,6 +84,9 @@ interface PdfToolbarProps {
   canDeleteSelection?: boolean
   canReplaceImage?: boolean
   organizerOpen?: boolean
+  annotationsOpen?: boolean
+  annotationCount?: number
+  markupColor?: string
   canExport?: boolean
   onPrevPage: () => void
   onNextPage: () => void
@@ -85,8 +101,10 @@ interface PdfToolbarProps {
   onLayoutSingle: () => void
   onLayoutTwo: () => void
   onToggleOrganizer?: () => void
+  onToggleAnnotations?: () => void
   onToggleEditMode: () => void
   onSetTool: (tool: PdfEditTool) => void
+  onSetMarkupColor?: (color: string) => void
   onSetFontFamily: (family: string) => void
   onSetFontSize: (size: number) => void
   onToggleBold: () => void
@@ -338,6 +356,9 @@ export function PdfToolbar({
   canDeleteSelection,
   canReplaceImage,
   organizerOpen,
+  annotationsOpen,
+  annotationCount = 0,
+  markupColor = PDF_MARKUP_COLORS[0],
   canExport = true,
   onPrevPage,
   onNextPage,
@@ -352,8 +373,10 @@ export function PdfToolbar({
   onLayoutSingle,
   onLayoutTwo,
   onToggleOrganizer,
+  onToggleAnnotations,
   onToggleEditMode,
   onSetTool,
+  onSetMarkupColor,
   onSetFontFamily,
   onSetFontSize,
   onToggleBold,
@@ -407,6 +430,14 @@ export function PdfToolbar({
     toggle: toggleExportDropdown,
     triggerRef: exportTriggerRef,
   } = useFixedToolbarPopup(168)
+  const {
+    close: closeMarkupColorDropdown,
+    open: markupColorDropdownOpen,
+    popupRef: markupColorListRef,
+    position: markupColorPopupPosition,
+    toggle: toggleMarkupColorDropdown,
+    triggerRef: markupColorTriggerRef,
+  } = useFixedToolbarPopup(176)
 
   const handleListboxKeyDown = useCallback((
     container: HTMLElement | null,
@@ -462,7 +493,8 @@ export function PdfToolbar({
     closeFontDropdown()
     closeFontSizeDropdown()
     closeColorDropdown()
-  }, [editMode, closeFontDropdown, closeFontSizeDropdown, closeColorDropdown])
+    closeMarkupColorDropdown()
+  }, [editMode, closeFontDropdown, closeFontSizeDropdown, closeColorDropdown, closeMarkupColorDropdown])
 
   useEffect(() => {
     if (canExport && totalPages > 0) return
@@ -593,6 +625,116 @@ export function PdfToolbar({
               >
                 <ImageIcon className={ICON} />
               </ToolButton>
+
+              <Divider />
+
+              {/* 审阅批注工具：高亮、下划线、删除线、便签与颜色预设 */}
+              <ToolButton
+                name={t('pdfViewer.toolbarHighlightTool')}
+                description={t('pdfViewer.toolbarHighlightToolDesc')}
+                pressed={currentTool === 'highlight'}
+                testId="pdf-tool-highlight"
+                onClick={() => onSetTool(currentTool === 'highlight' ? null : 'highlight')}
+              >
+                <Highlighter className={ICON} />
+              </ToolButton>
+              <ToolButton
+                name={t('pdfViewer.toolbarUnderlineTool')}
+                description={t('pdfViewer.toolbarUnderlineToolDesc')}
+                pressed={currentTool === 'underline'}
+                testId="pdf-tool-underline"
+                onClick={() => onSetTool(currentTool === 'underline' ? null : 'underline')}
+              >
+                <Underline className={ICON} />
+              </ToolButton>
+              <ToolButton
+                name={t('pdfViewer.toolbarStrikeoutTool')}
+                description={t('pdfViewer.toolbarStrikeoutToolDesc')}
+                pressed={currentTool === 'strikeout'}
+                testId="pdf-tool-strikeout"
+                onClick={() => onSetTool(currentTool === 'strikeout' ? null : 'strikeout')}
+              >
+                <Strikethrough className={ICON} />
+              </ToolButton>
+              <ToolButton
+                name={t('pdfViewer.toolbarNoteTool')}
+                description={t('pdfViewer.toolbarNoteToolDesc')}
+                pressed={currentTool === 'note'}
+                testId="pdf-tool-note"
+                onClick={() => onSetTool(currentTool === 'note' ? null : 'note')}
+              >
+                <StickyNote className={ICON} />
+              </ToolButton>
+
+              {onSetMarkupColor && (
+                <div className="relative">
+                  <RichTooltip
+                    name={t('pdfViewer.toolbarMarkupColor')}
+                    description={t('pdfViewer.toolbarMarkupColorDesc')}
+                  >
+                    <button
+                      ref={markupColorTriggerRef}
+                      type="button"
+                      className="flex h-7 items-center gap-1 rounded-[4px] px-1.5 text-foreground/80 outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] dark:hover:bg-white/[0.08]"
+                      data-testid="pdf-markup-color"
+                      aria-label={t('pdfViewer.toolbarMarkupColor')}
+                      aria-expanded={markupColorDropdownOpen}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={toggleMarkupColorDropdown}
+                      onKeyDown={(event) => {
+                        if (!markupColorDropdownOpen && event.key === 'ArrowDown') {
+                          event.preventDefault()
+                          toggleMarkupColorDropdown()
+                        }
+                      }}
+                    >
+                      <span
+                        className="h-3.5 w-3.5 rounded-full border border-black/20 dark:border-white/30"
+                        style={{ backgroundColor: markupColor }}
+                        aria-hidden="true"
+                      />
+                      <ChevronDown className="h-3 w-3 opacity-60" />
+                    </button>
+                  </RichTooltip>
+                  {markupColorDropdownOpen && createPortal(
+                    <div
+                      ref={markupColorListRef}
+                      className="fixed z-[10000] grid grid-cols-6 gap-1.5 rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
+                      style={{
+                        left: markupColorPopupPosition?.left ?? -9999,
+                        top: markupColorPopupPosition?.top ?? -9999,
+                        width: markupColorPopupPosition?.width ?? 176,
+                        maxHeight: markupColorPopupPosition?.maxHeight,
+                        visibility: markupColorPopupPosition ? 'visible' : 'hidden',
+                      }}
+                      role="listbox"
+                      aria-label={t('pdfViewer.toolbarMarkupColor')}
+                      data-testid="pdf-markup-color-menu"
+                      onKeyDown={(event) => handleListboxKeyDown(markupColorListRef.current, event, 6)}
+                    >
+                      {PDF_MARKUP_COLORS.map((color) => (
+                        <button
+                          key={color}
+                          type="button"
+                          role="option"
+                          aria-selected={markupColor.toLowerCase() === color.toLowerCase()}
+                          aria-label={color}
+                          className={cn(
+                            'h-5 w-5 rounded-full border border-black/15 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/25',
+                            markupColor.toLowerCase() === color.toLowerCase() && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
+                          )}
+                          style={{ backgroundColor: color }}
+                          onClick={() => {
+                            onSetMarkupColor(color)
+                            closeMarkupColorDropdown(true)
+                          }}
+                        />
+                      ))}
+                    </div>,
+                    document.body,
+                  )}
+                </div>
+              )}
 
               <Divider />
 
@@ -1035,6 +1177,41 @@ export function PdfToolbar({
               >
                 <Search className={ICON} />
               </ToolButton>
+            </>
+          )}
+
+          {onToggleAnnotations && (
+            <>
+              {!onToggleFind && <Divider />}
+              <RichTooltip
+                name={t('pdfViewer.toolbarAnnotations')}
+                description={t('pdfViewer.toolbarAnnotationsDesc')}
+              >
+                <button
+                  type="button"
+                  className={cn(
+                    'relative flex h-7 shrink-0 items-center justify-center gap-1 rounded-[4px] px-1.5 text-foreground/80 outline-none',
+                    'hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] dark:hover:bg-white/[0.08]',
+                    annotationsOpen && 'bg-black/[0.09] text-foreground dark:bg-white/[0.12]',
+                    totalPages <= 0 && 'cursor-default opacity-40 hover:bg-transparent dark:hover:bg-transparent',
+                  )}
+                  aria-label={t('pdfViewer.toolbarAnnotations')}
+                  aria-pressed={annotationsOpen}
+                  aria-disabled={totalPages <= 0 || undefined}
+                  data-testid="pdf-toggle-annotations"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    if (totalPages > 0) onToggleAnnotations()
+                  }}
+                >
+                  <MessageSquareText className={ICON} />
+                  {annotationCount > 0 && (
+                    <span className="rounded-full bg-black/10 px-1 text-[10px] font-medium tabular-nums leading-4 dark:bg-white/15">
+                      {annotationCount}
+                    </span>
+                  )}
+                </button>
+              </RichTooltip>
             </>
           )}
 

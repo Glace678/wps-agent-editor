@@ -1,8 +1,23 @@
-import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfStampPreviewResult, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import type {
+  PdfAnnotationRecord,
+  PdfExternalAnnotationRecord,
+  PdfExternalAnnotationSubtype,
+  PdfImageAnnotationRecord,
+  PdfMarkupAnnotationRecord,
+  PdfMarkupAnnotationType,
+  PdfMutationResult,
+  PdfNormalizedQuad,
+  PdfNoteAnnotationRecord,
+  PdfOpenResult,
+  PdfPageInfo,
+  PdfStampPreviewResult,
+  PdfTextAnnotationRecord,
+  PdfTextSpan,
+} from './mupdf-protocol'
 import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
-import { normalizeRect, pageBounds } from './mupdf-geometry'
+import { normalizeQuad, normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
 
@@ -110,6 +125,208 @@ export function readWaeRecord(
   }
 }
 
+const INTERACTIVE_EXTERNAL_SUBTYPES = new Set<PdfExternalAnnotationSubtype>([
+  'FreeText',
+  'Highlight',
+  'Underline',
+  'StrikeOut',
+  'Text',
+])
+
+const SUBTYPE_DEFAULT_COLOR: Record<PdfExternalAnnotationSubtype, string> = {
+  Highlight: '#ffe066',
+  Underline: '#2563eb',
+  StrikeOut: '#ef4444',
+  Text: '#ffe066',
+  FreeText: '#111827',
+}
+
+function pdfColorArrayToHex(color: number[] | null | undefined, fallback: string): string {
+  if (!Array.isArray(color) || color.length === 0) return fallback
+  const toByte = (v: number) => Math.min(Math.max(Math.round((Number.isFinite(v) ? v : 0) * 255), 0), 255)
+    .toString(16)
+    .padStart(2, '0')
+  if (color.length === 1) {
+    const g = toByte(color[0]!)
+    return `#${g}${g}${g}`
+  }
+  if (color.length >= 4) {
+    const c = Math.min(Math.max(color[0]!, 0), 1)
+    const m = Math.min(Math.max(color[1]!, 0), 1)
+    const y = Math.min(Math.max(color[2]!, 0), 1)
+    const k = Math.min(Math.max(color[3]!, 0), 1)
+    return `#${toByte((1 - c) * (1 - k))}${toByte((1 - m) * (1 - k))}${toByte((1 - y) * (1 - k))}`
+  }
+  if (color.length >= 3) {
+    return `#${toByte(color[0]!)}${toByte(color[1]!)}${toByte(color[2]!)}`
+  }
+  return fallback
+}
+
+function subtypeToWaeMarkupType(subtype: PdfExternalAnnotationSubtype): PdfMarkupAnnotationType | null {
+  if (subtype === 'Highlight') return 'highlight'
+  if (subtype === 'Underline') return 'underline'
+  if (subtype === 'StrikeOut') return 'strikeout'
+  return null
+}
+
+function readAnnotationQuadPoints(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+): PdfNormalizedQuad[] | undefined {
+  try {
+    if (typeof annotation.hasQuadPoints === 'function' && !annotation.hasQuadPoints()) {
+      return undefined
+    }
+    const rawQuads = annotation.getQuadPoints()
+    if (!Array.isArray(rawQuads) || rawQuads.length === 0) return undefined
+    const normalized: PdfNormalizedQuad[] = []
+    for (const quad of rawQuads) {
+      if (Array.isArray(quad) && quad.length >= 8 && quad.slice(0, 8).every(Number.isFinite)) {
+        normalized.push(normalizeQuad(page, quad))
+      }
+    }
+    return normalized.length > 0 ? normalized : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function readAnnotationBoundsRect(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+) {
+  const rawRect = typeof annotation.hasRect === 'function' && annotation.hasRect()
+    ? annotation.getRect()
+    : annotation.getBounds()
+  return normalizeRect(page, rawRect)
+}
+
+function stableExternalAnnotationId(
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  annotIndex: number,
+): string {
+  const objNum = withPdfHandles((own) => own(annotation.getObject()).asIndirect())
+  if (typeof objNum === 'number' && Number.isInteger(objNum) && objNum > 0) {
+    return `ext:p${pageIndex}:o${objNum}`
+  }
+  const rawName = annotation.getName()?.trim()
+  if (rawName) {
+    return `ext:p${pageIndex}:n${rawName}`
+  }
+  return `ext:p${pageIndex}:i${annotIndex}`
+}
+
+/**
+ * Unified annotation reader: parses WAE FreeText/Stamp records first, then
+ * WAE-authored review markup/note annotations, and finally standard third-party
+ * PDF review annotations (FreeText, Highlight, Underline, StrikeOut, Text).
+ * Unsupported third-party subtypes (Ink, Stamp, Link, Widget, etc.) return null
+ * so renderPage rasterizes them safely onto the page bitmap.
+ */
+export function readAnnotationRecord(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  includeImagePreview: ImagePreviewSelection,
+  annotIndex = 0,
+): PdfAnnotationRecord | null {
+  const waeRecord = readWaeRecord(page, pageIndex, annotation, includeImagePreview)
+  if (waeRecord) return waeRecord
+
+  try {
+    const rawType = annotation.getType()
+    if (!INTERACTIVE_EXTERNAL_SUBTYPES.has(rawType as PdfExternalAnnotationSubtype)) {
+      return null
+    }
+    const subtype = rawType as PdfExternalAnnotationSubtype
+    const rect = readAnnotationBoundsRect(page, annotation)
+    const quadPoints = readAnnotationQuadPoints(page, annotation)
+    const color = pdfColorArrayToHex(annotation.getColor(), SUBTYPE_DEFAULT_COLOR[subtype])
+    const rawOpacity = annotation.getOpacity()
+    const opacity = typeof rawOpacity === 'number' && Number.isFinite(rawOpacity)
+      ? Math.min(Math.max(rawOpacity, 0), 1)
+      : (subtype === 'Highlight' ? 0.4 : 1)
+    const contents = typeof annotation.getContents === 'function' ? (annotation.getContents() ?? '') : ''
+    let author: string | undefined
+    try {
+      if (typeof annotation.hasAuthor !== 'function' || annotation.hasAuthor()) {
+        const rawAuthor = annotation.getAuthor()?.trim()
+        if (rawAuthor) author = rawAuthor
+      }
+    } catch {
+      // Ignore missing author property.
+    }
+
+    const waeMatch = WAE_NAME_PATTERN.exec(annotation.getName())
+    if (waeMatch && subtype !== 'FreeText') {
+      const markupType = subtypeToWaeMarkupType(subtype)
+      if (markupType) {
+        const fallbackQuad: PdfNormalizedQuad = [
+          rect.x, rect.y,
+          rect.x + rect.width, rect.y,
+          rect.x, rect.y + rect.height,
+          rect.x + rect.width, rect.y + rect.height,
+        ]
+        const record: PdfMarkupAnnotationRecord = {
+          id: waeMatch[1],
+          type: markupType,
+          pageIndex,
+          rect,
+          quadPoints: quadPoints && quadPoints.length > 0 ? quadPoints : [fallbackQuad],
+          color,
+          opacity,
+          contents,
+          ...(author ? { author } : {}),
+          origin: 'wae',
+        }
+        return record
+      }
+      if (subtype === 'Text') {
+        let icon: string | undefined
+        try {
+          const rawIcon = annotation.getIcon?.()?.trim()
+          if (rawIcon) icon = rawIcon
+        } catch {
+          // Ignore missing icon property.
+        }
+        const record: PdfNoteAnnotationRecord = {
+          id: waeMatch[1],
+          type: 'note',
+          pageIndex,
+          rect,
+          ...(quadPoints ? { quadPoints } : {}),
+          color,
+          opacity,
+          contents,
+          ...(author ? { author } : {}),
+          ...(icon ? { icon } : {}),
+          origin: 'wae',
+        }
+        return record
+      }
+    }
+
+    const externalRecord: PdfExternalAnnotationRecord = {
+      id: stableExternalAnnotationId(pageIndex, annotation, annotIndex),
+      type: 'external',
+      subtype,
+      pageIndex,
+      rect,
+      ...(quadPoints ? { quadPoints } : {}),
+      color,
+      opacity,
+      contents,
+      ...(author ? { author } : {}),
+      origin: 'external',
+    }
+    return externalRecord
+  } catch {
+    return null
+  }
+}
+
 /** Collect active WAE text annotations for a single already-loaded page (no image previews). */
 export function pageTextAnnotations(
   page: InstanceType<typeof mupdf.PDFPage>,
@@ -167,8 +384,8 @@ function readPageAnnotations(
   const records: PdfAnnotationRecord[] = []
   const annotations = page.getAnnotations()
   try {
-    for (const annotation of annotations) {
-      const record = readWaeRecord(page, pageIndex, annotation, includeImagePreview)
+    for (let i = 0; i < annotations.length; i += 1) {
+      const record = readAnnotationRecord(page, pageIndex, annotations[i]!, includeImagePreview, i)
       if (record) records.push(record)
     }
   } finally {
@@ -317,10 +534,11 @@ function inspectDocumentPages(state: OpenDocumentState): {
         const pageAnnots = page.getAnnotations()
         const cachedRecords: PdfAnnotationRecord[] = []
         try {
-          for (const annotation of pageAnnots) {
+          for (let i = 0; i < pageAnnots.length; i += 1) {
+            const annotation = pageAnnots[i]!
             const allowEagerPreview = pageIndex < INITIAL_EAGER_STAMP_PREVIEW_PAGES
               && eagerStampPreviews < INITIAL_EAGER_STAMP_PREVIEW_CAP
-            const record = readWaeRecord(page, pageIndex, annotation, allowEagerPreview)
+            const record = readAnnotationRecord(page, pageIndex, annotation, allowEagerPreview, i)
             if (record) {
               if (record.type === 'image' && record.previewPng) eagerStampPreviews += 1
               annotations.push(record)
@@ -535,8 +753,8 @@ export function findAnnotationOnPage(
   const annotations = page.getAnnotations()
   let match: InstanceType<typeof mupdf.PDFAnnotation> | undefined
   try {
-    match = annotations.find((annotation) => (
-      readWaeRecord(page, pageIndex, annotation, false)?.id === annotationId
+    match = annotations.find((annotation, index) => (
+      readAnnotationRecord(page, pageIndex, annotation, false, index)?.id === annotationId
     ))
     return match ?? null
   } finally {
@@ -647,7 +865,7 @@ function compactLineSpans(record: PdfTextAnnotationRecord): PdfTextSpan[][] | un
 export function writeMetadata(
   state: OpenDocumentState,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
-  record: PdfAnnotationRecord,
+  record: PdfTextAnnotationRecord | PdfImageAnnotationRecord,
 ): void {
   withPdfHandles((own) => {
     const payload: Record<string, unknown> = record.type === 'text'

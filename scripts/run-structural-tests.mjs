@@ -111,6 +111,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-offscreen-rerender.ts',
   'test-pdf-page-visibility-perf.ts',
   'test-pdf-print-controller.ts',
+  'test-pdf-review-annotations.ts',
   'test-pdf-rotated-appearance.ts',
   'test-pdf-rotated-image-import.ts',
   'test-pdf-rotated-stamp.ts',
