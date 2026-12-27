@@ -164,6 +164,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-font-size-input.ts',
   'test-word-memory-cleanup.ts',
   'test-word-page-stitch-settle.mjs',
+  'test-word-plain-text-paste.ts',
   'test-word-print-controller.ts',
   'test-word-save-export-guard.ts',
   'test-word-save-lifecycle.ts',

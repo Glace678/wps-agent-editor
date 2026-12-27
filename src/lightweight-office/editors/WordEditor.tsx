@@ -25,6 +25,7 @@ import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState } from './word-dirty-state'
+import { insertWordPlainText } from './word-plain-text-paste'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../utils/save-conflict'
@@ -1899,48 +1900,24 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     const pastePlainText = async (): Promise<void> => {
       if (!canRunEditingCommand()) return
-      const activeEditor = getActiveEditor()
-      const view = (activeEditor as {
-        view?: {
-          state?: {
-            selection?: { from: number; to: number }
-            tr?: {
-              insertText: (text: string, from?: number, to?: number) => { scrollIntoView: () => unknown }
-            }
-          }
-          dispatch?: (tr: unknown) => void
-          focus?: () => void
-        }
-      } | null)?.view
-      if (!activeEditor || !view?.state?.tr || !view.dispatch) return
+      const activeEditor = getActiveEditor() as WordCommandEditor | null
+      if (!activeEditor) return
 
-      let rawText = ''
-      try {
-        if (!navigator.clipboard?.readText) return
-        rawText = await navigator.clipboard.readText()
-      } catch {
+      const capturedLoadKey = activeLoadKeyRef.current
+      const read = await readClipboardText()
+      if (activeLoadKeyRef.current !== capturedLoadKey || !canRunEditingCommand()) return
+      if (!read.ok) {
+        showPasteHint(t('menu.pasteHint'))
         return
       }
-      if (!rawText) return
+      if (!read.text) return
+
+      const currentEditor = getActiveEditor() as WordCommandEditor | null
+      if (!currentEditor) return
 
       armDirtyTracking()
-      view.focus?.()
-      const lines = rawText.replace(/\r\n?/g, '\n').split('\n')
-      const cmds = (activeEditor as { commands?: Record<string, (...args: unknown[]) => unknown> }).commands
-
-      for (let i = 0; i < lines.length; i += 1) {
-        if (i > 0 && typeof cmds?.splitBlock === 'function') {
-          cmds.splitBlock()
-        }
-        const line = lines[i]
-        const currentView = (getActiveEditor() as typeof activeEditor & { view?: typeof view } | null)?.view ?? view
-        const state = currentView?.state
-        if (!state?.tr || !state.selection || !currentView?.dispatch) break
-        if (line.length > 0 || (i === 0 && state.selection.from !== state.selection.to)) {
-          const tr = state.tr.insertText(line, state.selection.from, state.selection.to).scrollIntoView()
-          currentView.dispatch(tr)
-        }
-      }
+      focusWordEditor(currentEditor)
+      insertWordPlainText(currentEditor, read.text)
     }
 
     const saveAs = (): Promise<void> => enqueueWordSave('save-as')
@@ -2053,6 +2030,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     enqueueWordSave,
     onRegisterShortcuts,
     superdocInstance,
+    t,
   ])
 
   if (error) {
