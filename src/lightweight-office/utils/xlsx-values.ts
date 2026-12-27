@@ -83,7 +83,7 @@ export function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | 
   const formula = typeof cell.f === 'string' ? cell.f.replace(/^=/, '') : ''
   if (formula) {
     const result = exportCellValue(cell)
-    excelCell.value = result === undefined ? { formula } : { formula, result }
+    excelCell.value = (result === undefined || result === null) ? { formula } : { formula, result }
     return
   }
 

@@ -211,8 +211,24 @@ export function resolveExcelColor(
   return rgb ? `#${applyTint(rgb, color.tint)}` : undefined
 }
 
-export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<Cell> {
-  const style: Partial<Cell> = {}
+export type ExtendedExcelHorizontalAlignment = 'justify' | 'distributed'
+export type ExtendedExcelVerticalAlignment = 'justify' | 'distributed'
+export type ExtendedExcelUnderline = 'double'
+export type ExtendedExcelVertAlign = 'superscript' | 'subscript'
+
+export interface ExtendedFortuneCellStyle {
+  xlsxIndent?: number
+  xlsxShrinkToFit?: boolean
+  xlsxHorizontalAlign?: ExtendedExcelHorizontalAlignment
+  xlsxVerticalAlign?: ExtendedExcelVerticalAlignment
+  xlsxUnderline?: ExtendedExcelUnderline
+  xlsxVertAlign?: ExtendedExcelVertAlign
+}
+
+export type FortuneCellWithXlsxStyle = Partial<Cell> & ExtendedFortuneCellStyle
+
+export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): FortuneCellWithXlsxStyle {
+  const style: FortuneCellWithXlsxStyle = {}
   const font = cell.font
   const fill = cell.fill
   const alignment = cell.alignment
@@ -221,7 +237,13 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<
   style.fs = font?.size || DEFAULT_SPREADSHEET_FONT_SIZE
   if (font?.bold) style.bl = 1
   if (font?.italic) style.it = 1
-  if (font?.underline) style.un = 1
+  if (font?.underline && font.underline !== 'none') {
+    style.un = 1
+    if (font.underline === 'double') style.xlsxUnderline = 'double'
+  }
+  if (font?.vertAlign === 'superscript' || font?.vertAlign === 'subscript') {
+    style.xlsxVertAlign = font.vertAlign
+  }
   if (font?.strike) style.cl = 1
   const fontColor = resolveExcelColor(font?.color as ExtendedExcelColor | undefined, themeColors)
   // Keep Excel's automatic font color implicit. The renderer can then use a
@@ -238,10 +260,21 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): Partial<
   if (alignment?.horizontal === 'center') style.ht = 0
   else if (alignment?.horizontal === 'right') style.ht = 2
   else if (alignment?.horizontal === 'left') style.ht = 1
+  else if (alignment?.horizontal === 'justify' || alignment?.horizontal === 'distributed') {
+    style.xlsxHorizontalAlign = alignment.horizontal
+  }
 
   if (alignment?.vertical === 'middle') style.vt = 0
   else if (alignment?.vertical === 'top') style.vt = 1
   else if (alignment?.vertical === 'bottom') style.vt = 2
+  else if (alignment?.vertical === 'justify' || alignment?.vertical === 'distributed') {
+    style.xlsxVerticalAlign = alignment.vertical
+  }
+
+  if (typeof alignment?.indent === 'number' && Number.isFinite(alignment.indent) && alignment.indent > 0) {
+    style.xlsxIndent = Math.trunc(alignment.indent)
+  }
+  if (alignment?.shrinkToFit === true) style.xlsxShrinkToFit = true
 
   if (alignment?.wrapText === true) style.tb = '2'
 
@@ -304,37 +337,50 @@ export function createFortuneStyleConverter(
   }
 }
 
-export type FortuneInlineStringRun = Partial<Cell> & {
+export type FortuneInlineStringRun = FortuneCellWithXlsxStyle & {
   v?: string | number | boolean
 }
 
 export function toFortuneInlineStringRuns(
   cell: ExcelCell,
   themeColors: string[],
-  precomputedStyle?: Partial<Cell>,
+  precomputedStyle?: FortuneCellWithXlsxStyle,
 ): FortuneInlineStringRun[] | undefined {
   const value = cell.value
   if (!value || typeof value !== 'object' || !('richText' in value)
     || !Array.isArray(value.richText) || value.richText.length === 0) return undefined
 
-  const cellStyle = precomputedStyle ?? toFortuneStyle(cell, themeColors)
+  const cellStyle: FortuneCellWithXlsxStyle = precomputedStyle ?? toFortuneStyle(cell, themeColors)
   return value.richText.map((run) => {
     const font = run.font
     const fontColor = resolveExcelColor(
       font?.color as ExtendedExcelColor | undefined,
       themeColors,
     ) ?? cellStyle.fc
+    const underline = font?.underline === undefined
+      ? (cellStyle.un ?? 0)
+      : font.underline && font.underline !== 'none' ? 1 : 0
+    const xlsxUnderline: ExtendedExcelUnderline | undefined = font?.underline === undefined
+      ? cellStyle.xlsxUnderline
+      : font.underline === 'double'
+        ? 'double'
+        : undefined
+    const xlsxVertAlign: ExtendedExcelVertAlign | undefined = font?.vertAlign === 'superscript' || font?.vertAlign === 'subscript'
+      ? font.vertAlign
+      : font?.vertAlign === undefined
+        ? cellStyle.xlsxVertAlign
+        : undefined
     return {
       v: run.text,
       ff: font?.name || cellStyle.ff || DEFAULT_SPREADSHEET_FONT,
       fs: font?.size || cellStyle.fs || DEFAULT_SPREADSHEET_FONT_SIZE,
       bl: font?.bold === undefined ? (cellStyle.bl ?? 0) : font.bold ? 1 : 0,
       it: font?.italic === undefined ? (cellStyle.it ?? 0) : font.italic ? 1 : 0,
-      un: font?.underline === undefined
-        ? (cellStyle.un ?? 0)
-        : font.underline && font.underline !== 'none' ? 1 : 0,
+      un: underline,
       cl: font?.strike === undefined ? (cellStyle.cl ?? 0) : font.strike ? 1 : 0,
       ...(fontColor ? { fc: fontColor } : {}),
+      ...(xlsxUnderline ? { xlsxUnderline } : {}),
+      ...(xlsxVertAlign ? { xlsxVertAlign } : {}),
     }
   })
 }
@@ -429,9 +475,26 @@ function getExportStyleCache(excelCell: ExcelCell): ExportStyleCache | undefined
   return cache
 }
 
+function resolveExtendedHorizontalAlignment(
+  value: unknown,
+): ExtendedExcelHorizontalAlignment | undefined {
+  return value === 'justify' || value === 'distributed' ? value : undefined
+}
+
+function resolveExtendedVerticalAlignment(
+  value: unknown,
+): ExtendedExcelVerticalAlignment | undefined {
+  return value === 'justify' || value === 'distributed' ? value : undefined
+}
+
+function resolveExcelIndent(value: unknown): number | undefined {
+  const parsed = toOptionalInt(value)
+  return parsed !== undefined && parsed > 0 ? parsed : undefined
+}
+
 function resolveExcelFontWithKey(
-  style: Partial<Cell>,
-  fallback?: Partial<Cell>,
+  style: FortuneCellWithXlsxStyle,
+  fallback?: FortuneCellWithXlsxStyle,
   fontCache?: Map<string, Partial<ExcelFont>>,
 ): { font: Partial<ExcelFont>; key: string } {
   const fontName = resolveFortuneFontFamily(style.ff ?? fallback?.ff)
@@ -448,9 +511,22 @@ function resolveExcelFontWithKey(
     : DEFAULT_SPREADSHEET_FONT_SIZE
   const bold = isFortuneFlagOn(style.bl ?? fallback?.bl)
   const italic = isFortuneFlagOn(style.it ?? fallback?.it)
-  const underline = isFortuneFlagOn(style.un ?? fallback?.un) || undefined
+  const hasExplicitUn = style.un !== undefined
+  const underlineOn = isFortuneFlagOn(hasExplicitUn ? style.un : fallback?.un)
+  const rawUnderlineStyle = hasExplicitUn
+    ? style.xlsxUnderline
+    : (style.xlsxUnderline ?? fallback?.xlsxUnderline)
+  const underline: ExcelFont['underline'] | undefined = underlineOn
+    ? (rawUnderlineStyle === 'double' ? 'double' : true)
+    : undefined
+  const rawVertAlign = style.xlsxVertAlign ?? fallback?.xlsxVertAlign
+  const vertAlign: ExcelFont['vertAlign'] | undefined =
+    rawVertAlign === 'superscript' || rawVertAlign === 'subscript'
+      ? rawVertAlign
+      : undefined
   const strike = isFortuneFlagOn(style.cl ?? fallback?.cl)
-  const key = `${fontName}\u0000${fontSize}\u0000${fontColor ?? ''}\u0000${bold ? 1 : 0}${italic ? 1 : 0}${underline ? 1 : 0}${strike ? 1 : 0}`
+  const underlineKey = underline === 'double' ? '2' : underline ? '1' : '0'
+  const key = `${fontName}\u0000${fontSize}\u0000${fontColor ?? ''}\u0000${bold ? 1 : 0}${italic ? 1 : 0}${underlineKey}${strike ? 1 : 0}\u0000${vertAlign ?? ''}`
 
   if (fontCache) {
     const cached = fontCache.get(key)
@@ -463,6 +539,7 @@ function resolveExcelFontWithKey(
       italic,
       underline,
       strike,
+      ...(vertAlign ? { vertAlign } : {}),
     }
     fontCache.set(key, font)
     return { font, key }
@@ -477,23 +554,25 @@ function resolveExcelFontWithKey(
       italic,
       underline,
       strike,
+      ...(vertAlign ? { vertAlign } : {}),
     },
     key,
   }
 }
 
 export function fortuneStyleToExcelFont(
-  style: Partial<Cell>,
-  fallback?: Partial<Cell>,
+  style: FortuneCellWithXlsxStyle,
+  fallback?: FortuneCellWithXlsxStyle,
 ): Partial<ExcelFont> {
   return resolveExcelFontWithKey(style, fallback).font
 }
 
 export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | undefined): void {
   if (!cell) return
+  const extCell = cell as FortuneCellWithXlsxStyle
 
   const cache = getExportStyleCache(excelCell)
-  const { font, key: fontKey } = resolveExcelFontWithKey(cell, undefined, cache?.fonts)
+  const { font, key: fontKey } = resolveExcelFontWithKey(extCell, undefined, cache?.fonts)
 
   const fillColor = fortuneColorToArgb(cell.bg)
   let fill: ExcelFillPattern | undefined
@@ -511,14 +590,25 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
   }
 
   const horizontal = resolveExcelHorizontalAlignment(cell.ht)
+    ?? resolveExtendedHorizontalAlignment(extCell.xlsxHorizontalAlign)
   const vertical = resolveExcelVerticalAlignment(cell.vt)
+    ?? resolveExtendedVerticalAlignment(extCell.xlsxVerticalAlign)
   const wrapText = toOptionalInt(cell.tb) === 2 ? true : undefined
   const textRotation = resolveExcelTextRotation(cell.tr, cell.rt)
+  const indent = resolveExcelIndent(extCell.xlsxIndent)
+  const shrinkToFit = extCell.xlsxShrinkToFit === true ? true : undefined
 
   let alignment: Partial<ExcelAlignment> | undefined
   let alignmentKey = ''
-  if (horizontal || vertical || wrapText || textRotation !== undefined) {
-    alignmentKey = `${horizontal ?? ''}\u0000${vertical ?? ''}\u0000${wrapText ? 1 : 0}\u0000${textRotation ?? ''}`
+  if (
+    horizontal
+    || vertical
+    || wrapText
+    || textRotation !== undefined
+    || indent !== undefined
+    || shrinkToFit
+  ) {
+    alignmentKey = `${horizontal ?? ''}\u0000${vertical ?? ''}\u0000${wrapText ? 1 : 0}\u0000${textRotation ?? ''}\u0000${indent ?? ''}\u0000${shrinkToFit ? 1 : 0}`
     alignment = cache?.alignments.get(alignmentKey)
     if (!alignment) {
       alignment = {
@@ -526,6 +616,8 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
         vertical,
         wrapText,
         textRotation,
+        ...(indent !== undefined ? { indent } : {}),
+        ...(shrinkToFit ? { shrinkToFit } : {}),
       }
       cache?.alignments.set(alignmentKey, alignment)
     }
@@ -560,10 +652,14 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
 }
 
 /** True when an empty cell carries formatting visible on its blank background. */
-export function hasVisibleExplicitStyle(style: Partial<Cell>): boolean {
+export function hasVisibleExplicitStyle(style: FortuneCellWithXlsxStyle): boolean {
   if (style.bl || style.it || style.un || style.cl || style.fc || style.bg) return true
   if (style.ht !== undefined || style.vt !== undefined || style.tb !== undefined
     || style.tr !== undefined || style.rt !== undefined) return true
+  if (style.xlsxIndent !== undefined && style.xlsxIndent > 0) return true
+  if (style.xlsxShrinkToFit === true) return true
+  if (style.xlsxHorizontalAlign !== undefined || style.xlsxVerticalAlign !== undefined) return true
+  if (style.xlsxUnderline !== undefined || style.xlsxVertAlign !== undefined) return true
   if (style.ff !== undefined && style.ff !== DEFAULT_SPREADSHEET_FONT) return true
   if (style.fs !== undefined && style.fs !== DEFAULT_SPREADSHEET_FONT_SIZE) return true
   const numberFormat = style.ct?.fa?.trim()

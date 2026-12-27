@@ -1,8 +1,9 @@
 import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
-import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
+import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, parseCellAddress, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
 import {
   applyFortuneCellStyle,
   createFortuneStyleConverter,
@@ -295,6 +296,90 @@ export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> 
   return loadValidatedXlsxBufferToSheets(buffer)
 }
 
+const CELL_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?c\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?c>/g
+const CELL_REF_ATTR_PATTERN = /(?:^|\s)r\s*=\s*(?:"([A-Za-z]+\d+)"|'([A-Za-z]+\d+)')/
+const CELL_STR_TYPE_PATTERN = /(?:^|\s)t\s*=\s*(?:"str"|'str')/
+const FORMULA_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?f(?:\s|>|\/)/
+const EMPTY_VALUE_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?v\b[^>]*\/>|<(?:[A-Za-z_][\w.-]*:)?v\b[^>]*><\/(?:[A-Za-z_][\w.-]*:)?v>/
+
+/**
+ * ExcelJS drops empty `<v></v>` / `<v/>` cached values on `<c t="str">` formula
+ * cells during `xlsx.load()`. Extract the `(r, c)` coordinates of such cells
+ * directly from worksheet XML only for sheets that actually have undefined-result
+ * formulas, so normal workbooks pay zero overhead.
+ */
+async function extractEmptyStringFormulaCells(
+  buffer: ArrayBuffer,
+  sheetOrders: ReadonlySet<number>,
+): Promise<Map<number, Set<string>>> {
+  const result = new Map<number, Set<string>>()
+  if (sheetOrders.size === 0) return result
+
+  let zip: JSZip
+  try {
+    zip = await JSZip.loadAsync(buffer)
+  } catch {
+    return result
+  }
+
+  const sheetPaths: string[] = []
+  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+  if (workbookXml && relsXml) {
+    const relTargets = new Map<string, string>()
+    const relRe = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*?)\/?>/gi
+    let relMatch: RegExpExecArray | null
+    while ((relMatch = relRe.exec(relsXml)) !== null) {
+      const attrs = relMatch[1] ?? ''
+      const idMatch = /(?:^|\s)Id\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
+      const targetMatch = /(?:^|\s)Target\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
+      const id = idMatch?.[1] ?? idMatch?.[2]
+      const target = targetMatch?.[1] ?? targetMatch?.[2]
+      if (id && target) {
+        const cleaned = target.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+        relTargets.set(id, cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned.replace(/^\.\//, '')}`)
+      }
+    }
+    const sheetRe = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/?>/gi
+    let sheetMatch: RegExpExecArray | null
+    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
+      const attrs = sheetMatch[1] ?? ''
+      const ridMatch = /(?:^|\s)(?:[A-Za-z_][\w.-]*:)?id\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs)
+      const relId = ridMatch?.[1] ?? ridMatch?.[2]
+      sheetPaths.push((relId ? relTargets.get(relId) : undefined) ?? '')
+    }
+  }
+
+  for (const order of sheetOrders) {
+    try {
+      const primaryPath = sheetPaths[order]
+      const file = (primaryPath ? zip.file(primaryPath) : null)
+        ?? zip.file(`xl/worksheets/sheet${order + 1}.xml`)
+      if (!file) continue
+      const xml = await file.async('string')
+      if (!xml.includes('t="str"') && !xml.includes("t='str'")) continue
+      const coords = new Set<string>()
+      CELL_TAG_PATTERN.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = CELL_TAG_PATTERN.exec(xml)) !== null) {
+        const attrs = match[1] ?? ''
+        if (!CELL_STR_TYPE_PATTERN.test(attrs)) continue
+        const body = match[2] ?? ''
+        if (!FORMULA_TAG_PATTERN.test(body) || !EMPTY_VALUE_TAG_PATTERN.test(body)) continue
+        const refMatch = CELL_REF_ATTR_PATTERN.exec(attrs)
+        const ref = refMatch?.[1] ?? refMatch?.[2]
+        if (!ref) continue
+        const parsed = parseCellAddress(ref)
+        if (parsed) coords.add(`${parsed.r1}_${parsed.c1}`)
+      }
+      if (coords.size > 0) result.set(order, coords)
+    } catch {
+      // Ignore per-sheet XML scan errors so workbook import never fails.
+    }
+  }
+  return result
+}
+
 async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   const styledWorkbook = new ExcelJS.Workbook()
   await styledWorkbook.xlsx.load(buffer as never)
@@ -348,7 +433,15 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   )
     ? rawActiveTab
     : (firstVisibleSheetIndex >= 0 ? firstVisibleSheetIndex : 0)
-  return styledWorkbook.worksheets.map((styledSheet, order) => {
+  const pendingUndefinedFormulas: Array<{
+    order: number
+    r: number
+    c: number
+    celldataIndex: number
+    calcChainIndex: number
+    numberFormat: string
+  }> = []
+  const sheets = styledWorkbook.worksheets.map((styledSheet, order) => {
     const sheetId = ensureSheetId(order)
     const celldata: NonNullable<Sheet['celldata']> = []
     const calcChain: NonNullable<Sheet['calcChain']> = []
@@ -448,7 +541,9 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
               ? 'n'
               : typeof normalizedValue === 'boolean'
                 ? 'b'
-                : 'g'
+                : (typeof normalizedValue === 'string' && numberFormat === '@')
+                  ? 's'
+                  : 'g'
 
         const dateSerial = isDate ? utcDateToExcelSerial(normalizedValue) : undefined
         const effectiveNumberFormat = isDate && numberFormat.toLowerCase() === 'general'
@@ -472,8 +567,11 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
                       ? String(rawValue)
                       : richTextValue !== undefined
                         ? richTextValue
-                        : (styledCell.text || String(cellValue)),
+                        : typeof normalizedValue === 'string'
+                          ? normalizedValue
+                          : (styledCell.text || String(cellValue)),
               )
+        const celldataIndex = celldata.length
         celldata.push({
           r,
           c,
@@ -488,13 +586,25 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
             ...(ps ? { ps } : {}),
           },
         })
+        let calcChainIndex = -1
         if (formula && formula.trim().length > 0) {
+          calcChainIndex = calcChain.length
           calcChain.push({
             r,
             c,
             id: sheetId,
             func: [true, cellValue, formula],
           })
+          if (cellValue === undefined) {
+            pendingUndefinedFormulas.push({
+              order,
+              r,
+              c,
+              celldataIndex,
+              calcChainIndex,
+              numberFormat: effectiveNumberFormat,
+            })
+          }
         }
       })
     })
@@ -562,6 +672,30 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       column: sheetCols,
     } satisfies Sheet
   })
+
+  if (pendingUndefinedFormulas.length > 0) {
+    const neededOrders = new Set(pendingUndefinedFormulas.map((entry) => entry.order))
+    const emptyStringFormulaCoords = await extractEmptyStringFormulaCells(buffer, neededOrders)
+    for (const pending of pendingUndefinedFormulas) {
+      const sheetCoords = emptyStringFormulaCoords.get(pending.order)
+      if (!sheetCoords?.has(`${pending.r}_${pending.c}`)) continue
+      const targetSheet = sheets[pending.order]
+      const cellEntry = targetSheet?.celldata?.[pending.celldataIndex]
+      if (cellEntry?.v) {
+        cellEntry.v.v = ''
+        cellEntry.v.m = ''
+        if (pending.numberFormat === '@' && cellEntry.v.ct && cellEntry.v.ct.t !== 'inlineStr') {
+          cellEntry.v.ct = { ...cellEntry.v.ct, t: 's' }
+        }
+      }
+      const calcEntry = targetSheet?.calcChain?.[pending.calcChainIndex]
+      if (calcEntry && Array.isArray(calcEntry.func)) {
+        calcEntry.func[1] = ''
+      }
+    }
+  }
+
+  return sheets
 }
 
 export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> {
