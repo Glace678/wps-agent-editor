@@ -113,11 +113,16 @@ export function resolveTaskStatusTone(
   return 'idle'
 }
 
+function isPersistableChatMessage(message: ChatMessage): boolean {
+  if (message.streamingRunId) return false
+  const previews = message.attachments ?? message.attachmentPreviews
+  return Boolean(message.content.trim() || previews?.length)
+}
+
 export function persistedMessages(messages: ChatMessage[]): ConversationMessage[] {
   return messages.flatMap((message) => {
-    if (message.streamingRunId) return []
+    if (!isPersistableChatMessage(message)) return []
     const previews = message.attachments ?? message.attachmentPreviews
-    if (!message.content.trim() && !previews?.length) return []
     return [{
       role: message.role,
       content: message.content,
@@ -125,6 +130,27 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
       attachments: previews?.map(({ name, path }) => ({ name, path })),
     }]
   })
+}
+
+export function hasNewSettledMessage(settled: ChatMessage[], history: ChatMessage[]): boolean {
+  const settledPersistable = settled.filter(isPersistableChatMessage)
+  const historyPersistable = history.filter(isPersistableChatMessage)
+  if (settledPersistable.length === 0) return false
+  if (settledPersistable.length > historyPersistable.length) return true
+
+  const settledTail = settledPersistable[settledPersistable.length - 1]
+  const historyTail = historyPersistable[historyPersistable.length - 1]
+  if (!historyTail) return true
+  if (settledTail.id && historyTail.id) {
+    if (settledTail.id !== historyTail.id) return true
+    return settledTail.role === 'assistant' && settledTail.content !== historyTail.content
+  }
+  if (settledTail.id !== historyTail.id) return true
+  return (
+    settledTail.role !== historyTail.role
+    || settledTail.content !== historyTail.content
+    || settledTail.timestamp !== historyTail.timestamp
+  )
 }
 
 export interface SingleAgentTurnSettlementParams {
@@ -225,7 +251,7 @@ export async function settleSingleAgentTurn(
     params.settleStreamingMessages(params.runId, 'error')
     await params.initialPersist
     const settled = params.getAgentMessages(params.agentId)
-    if (persistedMessages(settled).length > persistedMessages(params.history).length) {
+    if (hasNewSettledMessage(settled, params.history)) {
       try {
         await params.persistConversation(params.conversationId, settled)
       } catch (persistError) {

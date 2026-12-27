@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import {
   createStopIntentLatch,
   formatInvocationStreamKey,
+  hasNewSettledMessage,
   parseStreamOperationKey,
   persistedMessages,
   resolveAgentError,
@@ -12,7 +13,7 @@ import {
   type TaskStatusTone,
 } from '../src/lib/agent-turn-settlement'
 import { t } from '../src/lib/i18n/translate'
-import { useAgentStore } from '../src/stores/agent.store'
+import { MAX_MESSAGES_PER_AGENT, useAgentStore } from '../src/stores/agent.store'
 import type { ChatMessage } from '../src/types/agent'
 import type { ConversationMessage } from '../src/types/generated'
 
@@ -502,9 +503,202 @@ function testColonAgentIdStreamKeyParsingAndConcurrentBubbles(): void {
   )
 }
 
+async function testCappedHistoryMidStreamFailurePersistsPartialReply(): Promise<void> {
+  for (const existingCount of [MAX_MESSAGES_PER_AGENT - 1, MAX_MESSAGES_PER_AGENT]) {
+    resetStore()
+    const store = useAgentStore.getState()
+    const agentId = 'writer'
+    const runId = `run-capped-fail-${existingCount}`
+
+    for (let i = 0; i < existingCount; i++) {
+      store.addMessage(agentId, {
+        id: `hist-${existingCount}-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `history message ${i}`,
+        timestamp: 10_000 + i,
+      })
+    }
+
+    const userMessage: ChatMessage = {
+      id: `user-capped-${existingCount}`,
+      role: 'user',
+      content: `Latest prompt at ${existingCount}`,
+      timestamp: 20_000,
+    }
+    // Mirror AgentSidebar.handleSend: snapshot history BEFORE addMessage caps the store.
+    const history = [...(useAgentStore.getState().messages[agentId] || []), userMessage]
+    store.addMessage(agentId, userMessage)
+    store.setIsRunning(true)
+    store.setActiveRunId(runId)
+
+    const persistedSnapshots: ConversationMessage[][] = []
+    const partialText = `Partial capped reply (${existingCount})`
+
+    const outcome = await settleSingleAgentTurn({
+      agentId,
+      conversationId: `conv-capped-${existingCount}`,
+      runId,
+      history,
+      initialPersist: Promise.resolve(),
+      executeChat: async () => {
+        useAgentStore.getState().appendAssistantStream(
+          agentId,
+          parseStreamOperationKey(`stream:${agentId}:tok-capped-${existingCount}:0`, runId),
+          runId,
+          partialText,
+        )
+        throw new Error(JSON.stringify({
+          code: 'provider-timeout',
+          messageKey: 'errors.provider-timeout',
+          message: 'timed out',
+          retryable: true,
+        }))
+      },
+      isStopLatched: () => false,
+      flushPendingStreamDeltas: () => {},
+      completeAssistantStream: store.completeAssistantStream,
+      settleStreamingMessages: store.settleStreamingMessages,
+      getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+      persistConversation: async (_cid, msgs) => {
+        persistedSnapshots.push(persistedMessages(msgs))
+      },
+      setTaskStatus: store.setTaskStatus,
+      labels,
+    })
+
+    assert.equal(outcome.kind, 'failed')
+    const settled = useAgentStore.getState().messages[agentId] || []
+    assert.equal(settled.length, MAX_MESSAGES_PER_AGENT, `settled history should be capped at ${MAX_MESSAGES_PER_AGENT}`)
+    assert.equal(
+      persistedMessages(settled).length > persistedMessages(history).length,
+      false,
+      `legacy length check is false at existingCount=${existingCount}`,
+    )
+    assert.equal(
+      hasNewSettledMessage(settled, history),
+      true,
+      `hasNewSettledMessage must detect capped partial reply at existingCount=${existingCount}`,
+    )
+    assert.equal(
+      persistedSnapshots.length,
+      1,
+      `partial assistant reply must be persisted at existingCount=${existingCount}`,
+    )
+    const persistedTail = persistedSnapshots[0][persistedSnapshots[0].length - 1]
+    assert.equal(persistedTail.role, 'assistant')
+    assert.equal(persistedTail.content, partialText)
+  }
+}
+
+async function testCappedHistoryPreTokenFailureSkipsRedundantPersist(): Promise<void> {
+  for (const existingCount of [MAX_MESSAGES_PER_AGENT - 1, MAX_MESSAGES_PER_AGENT]) {
+    resetStore()
+    const store = useAgentStore.getState()
+    const agentId = 'writer'
+    const runId = `run-capped-pre-token-${existingCount}`
+
+    for (let i = 0; i < existingCount; i++) {
+      store.addMessage(agentId, {
+        id: `hist-pre-${existingCount}-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `history message ${i}`,
+        timestamp: 30_000 + i,
+      })
+    }
+
+    const userMessage: ChatMessage = {
+      id: `user-capped-pre-${existingCount}`,
+      role: 'user',
+      content: `Pre-token fail prompt at ${existingCount}`,
+      timestamp: 40_000,
+    }
+    const history = [...(useAgentStore.getState().messages[agentId] || []), userMessage]
+    store.addMessage(agentId, userMessage)
+    store.setIsRunning(true)
+    store.setActiveRunId(runId)
+
+    const persistedSnapshots: ConversationMessage[][] = []
+
+    const outcome = await settleSingleAgentTurn({
+      agentId,
+      conversationId: `conv-capped-pre-${existingCount}`,
+      runId,
+      history,
+      initialPersist: Promise.resolve(),
+      executeChat: async () => {
+        // Also cover whitespace-only streaming placeholder under capped history.
+        useAgentStore.getState().appendAssistantStream(
+          agentId,
+          parseStreamOperationKey(`stream:${agentId}:tok-capped-empty-${existingCount}:0`, runId),
+          runId,
+          '   ',
+        )
+        throw new Error(JSON.stringify({
+          code: 'provider-timeout',
+          messageKey: 'errors.provider-timeout',
+          message: 'timed out',
+          retryable: false,
+        }))
+      },
+      isStopLatched: () => false,
+      flushPendingStreamDeltas: () => {},
+      completeAssistantStream: store.completeAssistantStream,
+      settleStreamingMessages: store.settleStreamingMessages,
+      getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+      persistConversation: async (_cid, msgs) => {
+        persistedSnapshots.push(persistedMessages(msgs))
+      },
+      setTaskStatus: store.setTaskStatus,
+      labels,
+    })
+
+    assert.equal(outcome.kind, 'failed')
+    const settled = useAgentStore.getState().messages[agentId] || []
+    const settledTail = settled[settled.length - 1]
+    assert.equal(settledTail.id, userMessage.id)
+    assert.equal(settledTail.role, 'user')
+    assert.equal(
+      hasNewSettledMessage(settled, history),
+      false,
+      `hasNewSettledMessage must stay false without assistant output at existingCount=${existingCount}`,
+    )
+    assert.equal(
+      persistedSnapshots.length,
+      0,
+      `no redundant persistConversation call expected at existingCount=${existingCount}`,
+    )
+  }
+
+  // Edge cases for hasNewSettledMessage helper directly:
+  assert.equal(hasNewSettledMessage([], [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]), false)
+  assert.equal(
+    hasNewSettledMessage(
+      [{ id: 'a1', role: 'assistant', content: 'updated', timestamp: 2 }],
+      [{ id: 'a1', role: 'assistant', content: 'initial', timestamp: 2 }],
+    ),
+    true,
+  )
+  assert.equal(
+    hasNewSettledMessage(
+      [{ role: 'assistant', content: 'partial', timestamp: 2 }],
+      [{ role: 'user', content: 'hi', timestamp: 1 }],
+    ),
+    true,
+  )
+  assert.equal(
+    hasNewSettledMessage(
+      [{ role: 'user', content: 'hi', timestamp: 1 }],
+      [{ role: 'user', content: 'hi', timestamp: 1 }],
+    ),
+    false,
+  )
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
+  await testCappedHistoryMidStreamFailurePersistsPartialReply()
+  await testCappedHistoryPreTokenFailureSkipsRedundantPersist()
   await testStopVsFailureRacePersistsPartialOutput()
   await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
   await testTaskStatusToneRendering()
