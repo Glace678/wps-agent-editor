@@ -1,4 +1,4 @@
-import { desktopApi } from '@/platform'
+import { alertDialog, confirmDialog, desktopApi } from '@/platform'
 import type { SelectionRange } from './text-editor/selection-types'
 import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepad-preview-projection'
 import { NotepadPrintSnapshot } from './text-editor/NotepadPrintSnapshot'
@@ -464,7 +464,7 @@ export function TextEditor({
             filePath: target,
             baseline: requested.baselineStat,
             stat: (path) => desktopApi.files.stat(path),
-            confirm: (message) => window.confirm(message),
+            confirm: (message) => confirmDialog(message),
             conflictMessage: t('appShell.externalSaveConflict'),
           })
           const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
@@ -945,19 +945,40 @@ export function TextEditor({
     setSavePrompt(null)
   }, [])
 
+  const mountedRef = useRef(true)
+  const pendingWindowActionRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const closeWindow = useCallback(() => {
     if (!showTabBar) {
       void desktopApi.app.close()
       return
     }
-    commitCurrentTab()
-    const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
-    if (dirtyTabs.length > 0) {
-      const names = new Intl.ListFormat(language, { style: 'long', type: 'conjunction' })
-        .format(dirtyTabs.map((tab) => tab.name))
-      if (!window.confirm(t('notepad.discardChanges', { names }))) return
-    }
-    void desktopApi.app.close()
+    if (pendingWindowActionRef.current) return
+    pendingWindowActionRef.current = true
+    void (async () => {
+      try {
+        commitCurrentTab()
+        const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
+        if (dirtyTabs.length > 0) {
+          const names = new Intl.ListFormat(language, { style: 'long', type: 'conjunction' })
+            .format(dirtyTabs.map((tab) => tab.name))
+          const confirmed = await confirmDialog(t('notepad.discardChanges', { names }))
+          if (!mountedRef.current || !confirmed) return
+        }
+        void desktopApi.app.close()
+      } catch (cause) {
+        console.warn('[TextEditor] closeWindow confirmation failed:', cause)
+      } finally {
+        pendingWindowActionRef.current = false
+      }
+    })()
   }, [commitCurrentTab, language, showTabBar, t])
 
   const exitApplication = useCallback(() => {
@@ -965,14 +986,25 @@ export function TextEditor({
       void desktopApi.app.quit()
       return
     }
-    commitCurrentTab()
-    const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
-    if (dirtyTabs.length > 0) {
-      const names = new Intl.ListFormat(language, { style: 'long', type: 'conjunction' })
-        .format(dirtyTabs.map((tab) => tab.name))
-      if (!window.confirm(t('notepad.discardChanges', { names }))) return
-    }
-    void desktopApi.app.quit()
+    if (pendingWindowActionRef.current) return
+    pendingWindowActionRef.current = true
+    void (async () => {
+      try {
+        commitCurrentTab()
+        const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
+        if (dirtyTabs.length > 0) {
+          const names = new Intl.ListFormat(language, { style: 'long', type: 'conjunction' })
+            .format(dirtyTabs.map((tab) => tab.name))
+          const confirmed = await confirmDialog(t('notepad.discardChanges', { names }))
+          if (!mountedRef.current || !confirmed) return
+        }
+        void desktopApi.app.quit()
+      } catch (cause) {
+        console.warn('[TextEditor] exitApplication confirmation failed:', cause)
+      } finally {
+        pendingWindowActionRef.current = false
+      }
+    })()
   }, [commitCurrentTab, language, showTabBar, t])
 
   const syncPlainPreviewToSource = useCallback((recordHistory: boolean) => {
@@ -1437,7 +1469,9 @@ export function TextEditor({
       ? rawUrl
       : `https://${rawUrl}`
     if (!isSafeNotepadLink(url)) {
-      window.alert(t('notepad.invalidLinkScheme'))
+      void alertDialog(t('notepad.invalidLinkScheme')).catch((cause) => {
+        console.warn('[TextEditor] invalidLinkScheme alert failed:', cause)
+      })
       return
     }
     const label = linkText.trim()
@@ -1549,14 +1583,18 @@ export function TextEditor({
       const message = documentType === 'plain'
         ? '无法打开链接，记事本不支持此链接功能'
         : '无法打开链接，记事本不支持此链接功能'
-      window.alert(message)
+      void alertDialog(message).catch((cause) => {
+        console.warn('[TextEditor] unsupported link alert failed:', cause)
+      })
       return
     }
 
     try {
       window.open(href, '_blank', 'noopener,noreferrer')
     } catch {
-      window.alert('无法打开链接，记事本不支持此链接功能')
+      void alertDialog('无法打开链接，记事本不支持此链接功能').catch((cause) => {
+        console.warn('[TextEditor] open link alert failed:', cause)
+      })
     }
   }, [documentType])
 

@@ -1,4 +1,4 @@
-import { AppError, desktopApi } from '@/platform'
+import { AppError, confirmDialog, desktopApi } from '@/platform'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
@@ -353,7 +353,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
               filePath,
               baseline: baselineStatRef.current,
               stat: (path) => desktopApi.files.stat(path),
-              confirm: (message) => window.confirm(message),
+              confirm: (message) => confirmDialog(message),
               conflictMessage: t('appShell.externalSaveConflict'),
             })
           : 'proceed'
@@ -374,7 +374,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         }
         const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
         if (hasUnsupportedChartsRef.current && overwritesOriginal) {
-          const confirmed = window.confirm(t('excelEditor.unsupportedChartsSaveConfirm'))
+          const confirmed = await confirmDialog(t('excelEditor.unsupportedChartsSaveConfirm'))
           if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
         }
         // Snapshot after confirmation. Edits to the same tab while serializing

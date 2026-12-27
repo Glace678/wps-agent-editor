@@ -1,4 +1,4 @@
-import { desktopApi } from '@/platform'
+import { confirmDialog, desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
@@ -205,7 +205,7 @@ export function CodeEditor({
           filePath: targetPath,
           baseline: baselineStatRef.current,
           stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
+          confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
         })
         if (!isStillCurrent()) return

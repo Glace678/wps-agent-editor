@@ -2754,6 +2754,8 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
       }
       if (command === 'providers_auth_status') return {}
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
+      if (command === 'app_dialog_confirm') return false
+      if (command === 'app_dialog_alert') return { success: true }
       if (command === 'files_session_save') return null
       return { success: true }
     }

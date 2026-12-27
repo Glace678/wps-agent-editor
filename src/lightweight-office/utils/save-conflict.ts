@@ -38,7 +38,7 @@ export async function checkSaveConflict(args: {
   filePath: string
   baseline: FileBaselineStat | null | undefined
   stat: (path: string) => Promise<FileStatInfo>
-  confirm: (message: string) => boolean
+  confirm: (message: string) => boolean | Promise<boolean>
   conflictMessage: string
 }): Promise<SaveConflictDecision> {
   if (!args.baseline) return 'proceed'
@@ -50,5 +50,5 @@ export async function checkSaveConflict(args: {
   ) {
     return 'proceed'
   }
-  return args.confirm(args.conflictMessage) ? 'reload' : 'save-as'
+  return (await args.confirm(args.conflictMessage)) ? 'reload' : 'save-as'
 }

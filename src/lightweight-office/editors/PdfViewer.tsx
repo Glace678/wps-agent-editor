@@ -7,6 +7,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { cn } from '@/lib/utils'
 import { subscribeWindowScaleFactor } from '@/lib/window-events'
+import { alertDialog } from '@/platform/dialogs'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { PdfFindBar } from '../components/PdfFindBar'
@@ -639,7 +640,9 @@ export function PdfViewer({
 
   const showOperationError = useCallback((operation: string, cause: unknown) => {
     console.error(`[PdfViewer] ${operation}:`, cause)
-    window.alert(errorMessage(cause))
+    void alertDialog(errorMessage(cause)).catch((alertCause) => {
+      console.warn('[PdfViewer] Operation error alert failed:', alertCause)
+    })
   }, [])
 
   useEffect(() => {
@@ -2238,7 +2241,9 @@ export function PdfViewer({
     const unique = [...new Set(pageIndices)].filter((index) => index >= 0 && index < pagesRef.current.length)
     if (unique.length === 0) return
     if (unique.length >= pagesRef.current.length) {
-      window.alert(pdfMessage(language, 'cannotDeleteLastPage'))
+      void alertDialog(pdfMessage(language, 'cannotDeleteLastPage')).catch((alertCause) => {
+        console.warn('[PdfViewer] Delete page alert failed:', alertCause)
+      })
       return
     }
     discardFreshAnnotations()
@@ -2397,7 +2402,9 @@ export function PdfViewer({
       onProgress: (progress) => setPrintProgress(progress),
       onError: (cause) => {
         console.error('[PdfViewer] Print failed:', cause)
-        window.alert(pdfMessage(language, 'printFailed'))
+        void alertDialog(pdfMessage(language, 'printFailed')).catch((alertCause) => {
+          console.warn('[PdfViewer] Print error alert failed:', alertCause)
+        })
       },
     })
     printControllerRef.current = controller
@@ -2526,7 +2533,9 @@ export function PdfViewer({
           onToggleOrganizer={() => setOrganizerOpen((value) => !value)}
           onToggleEditMode={() => {
             if (!canAnnotate) {
-              window.alert(pdfMessage(language, 'readOnly'))
+              void alertDialog(pdfMessage(language, 'readOnly')).catch((alertCause) => {
+                console.warn('[PdfViewer] Read-only alert failed:', alertCause)
+              })
               return
             }
             setEditMode((value) => !value)

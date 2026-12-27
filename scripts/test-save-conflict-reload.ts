@@ -220,6 +220,13 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
         const payload = (args ?? {}) as Record<string, unknown>
         return { path: String(payload.path), grantId: 'test-open-grant', recent: [] } as unknown as T
       }
+      if (command === 'app_dialog_confirm') {
+        confirmCalls += 1
+        return true as unknown as T
+      }
+      if (command === 'app_dialog_alert') {
+        return { success: true } as unknown as T
+      }
       throw new Error(`Unexpected command: ${command}`)
     },
   })

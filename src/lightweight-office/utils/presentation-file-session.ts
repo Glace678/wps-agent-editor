@@ -5,7 +5,7 @@ import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '
 
 export interface PresentationSaveOptions {
   stat?: (path: string) => Promise<FileStatInfo>
-  confirm?: (message: string) => boolean
+  confirm?: (message: string) => boolean | Promise<boolean>
   conflictMessage?: string
   selectSaveAsTarget?: (suggestedPath: string) => Promise<string | null>
   reload?: (path: string) => Promise<{ bytes: ArrayBuffer; baselineStat: FileBaselineStat | null }>

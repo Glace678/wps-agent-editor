@@ -286,6 +286,8 @@ pub fn run() {
             commands::app::app_update_check,
             commands::app::app_update_install,
             commands::app::app_startup_healthy,
+            commands::app::app_dialog_confirm,
+            commands::app::app_dialog_alert,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Office Agentic")

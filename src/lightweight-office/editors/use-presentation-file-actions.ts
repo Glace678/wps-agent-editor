@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type MutableRefObject } from 'react'
-import { desktopApi } from '@/platform'
+import { confirmDialog, desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
@@ -113,7 +113,7 @@ export function usePresentationFileActions({
         },
         {
           stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
+          confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
           selectSaveAsTarget: promptSaveAsTarget,
           reload: async (path) => {

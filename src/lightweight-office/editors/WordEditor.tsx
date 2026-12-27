@@ -28,7 +28,7 @@ import { createWordDirtyState } from './word-dirty-state'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../utils/save-conflict'
-import { desktopApi } from '@/platform'
+import { confirmDialog, desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import {
   createFallbackSystemFontFaces,
@@ -1680,7 +1680,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           filePath,
           baseline: baselineStatRef.current,
           stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
+          confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
         })
         if (instanceRef.current !== instance) return

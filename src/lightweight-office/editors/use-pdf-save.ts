@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
-import { desktopApi } from '@/platform'
+import { alertDialog, confirmDialog, desktopApi } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
 import { useEditorStore } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
@@ -96,8 +96,8 @@ export function usePdfSave({
       const target = await resolvePdfSaveTarget({
         path: filePath, signed: hasSignatures, baseline: baselineRef.current, current,
         stat: path => desktopApi.files.stat(path),
-        warnSigned: () => window.alert(pdfMessage(language, 'signed')),
-        confirmReload: () => window.confirm(pdfMessage(language, 'conflict')),
+        warnSigned: () => alertDialog(pdfMessage(language, 'signed')),
+        confirmReload: () => confirmDialog(pdfMessage(language, 'conflict')),
         chooseCopy: async () => (await desktopApi.files.selectSaveFile(editedPdfName(filePath)))?.path ?? null,
       })
       if (!current() || target.action === 'stale') throw staleDocument()
@@ -190,7 +190,11 @@ export function usePdfSave({
       }
     } catch (cause) {
       if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
-        window.alert(errorMessage(cause))
+        try {
+          await alertDialog(errorMessage(cause))
+        } catch (alertCause) {
+          console.warn('[PdfViewer] Save error alert failed:', alertCause)
+        }
       }
       throw cause
     } finally {
@@ -269,7 +273,11 @@ export function usePdfSave({
       })
     } catch (cause) {
       if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
-        window.alert(errorMessage(cause))
+        try {
+          await alertDialog(errorMessage(cause))
+        } catch (alertCause) {
+          console.warn('[PdfViewer] Save As error alert failed:', alertCause)
+        }
       }
       throw cause
     } finally {
@@ -345,7 +353,11 @@ export function usePdfSave({
       }
     } catch (cause) {
       if (current() && !(cause instanceof MuPdfClientError && ['export-cancelled', 'save-cancelled'].includes(cause.code))) {
-        window.alert(errorMessage(cause))
+        try {
+          await alertDialog(errorMessage(cause))
+        } catch (alertCause) {
+          console.warn('[PdfViewer] Export error alert failed:', alertCause)
+        }
       }
       throw cause
     } finally {

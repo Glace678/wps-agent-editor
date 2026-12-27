@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -1150,6 +1150,21 @@ const app: AppApi = {
     return values.map((value) => grantedPath(value, 'app.takeStartupFiles'))
   },
   takeRecoveryNotices: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.takeRecoveryNotices),
+  async confirm(message, title) {
+    const confirmed = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.app.dialogConfirm,
+      { message, title },
+    )
+    if (typeof confirmed !== 'boolean') {
+      throw new AppError({
+        code: 'invalid-response',
+        message: 'app.confirm returned invalid data',
+        details: confirmed,
+      })
+    }
+    return confirmed
+  },
+  alert: (message, title) => appVoid(DESKTOP_COMMANDS.app.dialogAlert, { message, title }),
   async listen<T>(
     channel: string,
     callback: (payload: T) => void,

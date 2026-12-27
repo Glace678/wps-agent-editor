@@ -336,6 +336,8 @@ export interface AppApi {
   markStartupHealthy: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
+  confirm: (message: string, title?: string) => Promise<boolean>
+  alert: (message: string, title?: string) => Promise<void>
   listen: <T>(
     channel: string,
     callback: (payload: T) => void,

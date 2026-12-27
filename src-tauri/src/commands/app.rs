@@ -788,6 +788,56 @@ fn show_about_dialog(window: &WebviewWindow, language: &str) {
         .show(|_| {});
 }
 
+fn resolve_dialog_title(title: Option<&str>) -> &str {
+    title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Office Agentic")
+}
+
+#[tauri::command]
+pub async fn app_dialog_confirm(
+    window: WebviewWindow,
+    message: String,
+    title: Option<String>,
+) -> AppResult<bool> {
+    let dialog_title = resolve_dialog_title(title.as_deref()).to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .message(message)
+        .title(dialog_title)
+        .buttons(MessageDialogButtons::OkCancel)
+        .parent(&window)
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    Ok(rx.await.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn app_dialog_alert(
+    window: WebviewWindow,
+    message: String,
+    title: Option<String>,
+) -> AppResult<SuccessResult> {
+    let dialog_title = resolve_dialog_title(title.as_deref()).to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .message(message)
+        .title(dialog_title)
+        .buttons(MessageDialogButtons::Ok)
+        .parent(&window)
+        .show(move |_| {
+            let _ = tx.send(());
+        });
+    let _ = rx.await;
+    Ok(success())
+}
+
 #[tauri::command]
 pub fn app_take_startup_files(
     window: WebviewWindow,
@@ -1578,5 +1628,16 @@ mod tests {
 
         let blank = url::Url::parse("about:blank").unwrap();
         assert_eq!(build_force_reload_url(&blank, "789-3"), None);
+    }
+
+    #[test]
+    fn resolve_dialog_title_falls_back_for_missing_or_blank_titles() {
+        assert_eq!(resolve_dialog_title(None), "Office Agentic");
+        assert_eq!(resolve_dialog_title(Some("")), "Office Agentic");
+        assert_eq!(resolve_dialog_title(Some("   \t\n  ")), "Office Agentic");
+        assert_eq!(
+            resolve_dialog_title(Some("  Save Conflict  ")),
+            "Save Conflict"
+        );
     }
 }
