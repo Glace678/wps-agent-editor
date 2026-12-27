@@ -635,6 +635,48 @@ impl AgentRuntime {
         Ok((control_tx, stream_buffer, seq, outbound))
     }
 
+    pub(super) fn prepare_stream_emitter(
+        &self,
+        window_label: &str,
+        run_id: &str,
+        agent: &AgentConfig,
+        operation_id: String,
+    ) -> AppResult<StreamDeltaEmitter> {
+        let (run_window_label, control_tx, stream_buffer) = self
+            .active_runs
+            .lock()
+            .get(run_id)
+            .map(|run| {
+                (
+                    run.window_label.clone(),
+                    run.control_tx.clone(),
+                    Arc::clone(&run.stream_buffer),
+                )
+            })
+            .ok_or_else(|| {
+                AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                )
+            })?;
+        if run_window_label != window_label {
+            return Err(AppError::denied(
+                "Agent events can only be sent to the run's owning window",
+            ));
+        }
+        Ok(StreamDeltaEmitter {
+            run_id: run_id.to_owned(),
+            run_window_label,
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
+            provider_id: agent.provider_id.clone(),
+            model: agent.model.clone(),
+            operation_id,
+            control_tx,
+            stream_buffer,
+        })
+    }
+
     pub(super) fn emit_event_for_window(
         &self,
         window_label: &str,
@@ -666,6 +708,50 @@ impl AgentRuntime {
                 "The Agent event channel is full; the window is not consuming events",
             )),
         }
+    }
+}
+
+/// Lightweight per-round handle cached before streaming starts so each
+/// `agent-stream` delta coalesces directly into `StreamBuffer` without
+/// re-locking `active_runs` or allocating a throwaway `AgentCollaborationEvent`.
+pub(super) struct StreamDeltaEmitter {
+    run_id: String,
+    run_window_label: String,
+    agent_id: String,
+    agent_name: String,
+    provider_id: String,
+    model: String,
+    operation_id: String,
+    control_tx: mpsc::Sender<ControlFrame>,
+    stream_buffer: Arc<StreamBuffer>,
+}
+
+impl StreamDeltaEmitter {
+    pub(super) fn emit_delta(&self, delta: &str) -> AppResult<()> {
+        if self.control_tx.is_closed() {
+            return Err(AppError::new(
+                codes::AGENT_RUN_EXPIRED,
+                "The Agent run is no longer active",
+            ));
+        }
+        self.stream_buffer.push_delta(
+            &self.run_id,
+            &self.agent_id,
+            &self.operation_id,
+            delta,
+            || {
+                let mut event = AgentCollaborationEvent::new(&self.run_id, "agent-stream");
+                event.window_label = self.run_window_label.clone();
+                event.agent_id = Some(self.agent_id.clone());
+                event.agent_name = Some(self.agent_name.clone());
+                event.provider_id = Some(self.provider_id.clone());
+                event.model = Some(self.model.clone());
+                event.operation_id = Some(self.operation_id.clone());
+                event.content = Some(delta.to_owned());
+                event
+            },
+        );
+        Ok(())
     }
 }
 

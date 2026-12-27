@@ -110,12 +110,9 @@ pub async fn run_agent_chat(
             return Err(provider::cancelled_error());
         }
         let stream_operation_id = format!("stream:{}:{invocation_token}:{round}", agent.id);
-        let emit_delta = |delta: &str| {
-            let mut event = AgentCollaborationEvent::new(run_id, "agent-stream").for_agent(agent);
-            event.operation_id = Some(stream_operation_id.clone());
-            event.content = Some(delta.to_owned());
-            runtime.emit_event(window, &event)
-        };
+        let emitter =
+            runtime.prepare_stream_emitter(window.label(), run_id, agent, stream_operation_id)?;
+        let emit_delta = |delta: &str| emitter.emit_delta(delta);
         let response = provider::complete_streaming(
             provider_store,
             agent,

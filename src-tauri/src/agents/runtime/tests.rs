@@ -1444,3 +1444,174 @@ async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_re
     assert_eq!(runtime.cancel_window("main"), 1);
     assert!(!runtime.document_locks.lock().contains_key("main"));
 }
+
+#[tokio::test]
+async fn prepare_stream_emitter_rejects_wrong_window_and_missing_run() {
+    let runtime = AgentRuntime::default();
+    let agent = test_agent("agent-1", "Writer");
+
+    let missing_err = runtime
+        .prepare_stream_emitter("main", "run-missing", &agent, "stream:agent-1:0".to_owned())
+        .err()
+        .expect("missing run should fail");
+    assert_eq!(missing_err.code, codes::AGENT_RUN_EXPIRED);
+
+    let (run_id, _) = runtime
+        .begin_run("run-owner", "window-a", Channel::new(|_| Ok(())))
+        .unwrap();
+
+    let wrong_window_err = runtime
+        .prepare_stream_emitter("window-b", &run_id, &agent, "stream:agent-1:0".to_owned())
+        .err()
+        .expect("non-owning window should be denied");
+    assert_eq!(wrong_window_err.code, codes::PERMISSION_DENIED);
+
+    runtime.finish_run(&run_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_delta_emitter_returns_expired_when_control_channel_closes() {
+    let runtime = AgentRuntime::default();
+    let agent = test_agent("agent-1", "Writer");
+    let channel = Channel::new(|_| {
+        Err(tauri::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "webview disconnected",
+        )))
+    });
+    let (run_id, cancellation) = runtime
+        .begin_run("run-emitter-closed", "main", channel)
+        .unwrap();
+    let emitter = runtime
+        .prepare_stream_emitter("main", &run_id, &agent, "stream:agent-1:0".to_owned())
+        .unwrap();
+
+    // Trigger forwarder exit via a control frame on the failing channel.
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start").for_agent(&agent);
+    runtime.emit_event_for_window("main", &start).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), cancellation.cancelled())
+        .await
+        .expect("forwarder should exit and cancel run on channel error");
+
+    // Wait briefly for the forwarder task to drop control_rx after cancelling.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if let Err(err) = emitter.emit_delta("late-token") {
+            assert_eq!(err.code, codes::AGENT_RUN_EXPIRED);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "emitter.emit_delta should return AGENT_RUN_EXPIRED after forwarder exits"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    drop(emitter);
+    runtime.finish_run(&run_id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_delta_emitter_coalesces_burst_with_expected_payload_and_order() {
+    let runtime = AgentRuntime::default();
+    let agent = test_agent("agent-1", "Writer");
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let channel = Channel::new(move |body| {
+        if first_event.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let (run_id, _) = runtime
+        .begin_run("run-emitter-burst", "main", channel)
+        .unwrap();
+
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start").for_agent(&agent);
+    runtime.emit_event_for_window("main", &start).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    let emitter = runtime
+        .prepare_stream_emitter("main", &run_id, &agent, "stream:agent-1:round0".to_owned())
+        .unwrap();
+
+    let mut expected_stream = String::new();
+    for index in 0..200 {
+        let chunk = format!("d{index}-");
+        expected_stream.push_str(&chunk);
+        emitter.emit_delta(&chunk).unwrap();
+    }
+    drop(emitter);
+
+    // 1 seq for agent-start + 1 seq for all 200 coalesced stream deltas = 2.
+    {
+        let runs = runtime.active_runs.lock();
+        let active = runs.get(&run_id).expect("run should still be active");
+        assert_eq!(active.stream_buffer.current_seq(), 2);
+    }
+
+    let mut message = AgentCollaborationEvent::new(&run_id, "agent-message").for_agent(&agent);
+    message.content = Some(expected_stream.clone());
+    runtime.emit_event_for_window("main", &message).unwrap();
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    runtime.finish_run(&run_id).await;
+
+    let frames = delivered.lock().clone();
+    let types: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(types, vec!["agent-start", "agent-stream", "agent-message"]);
+    assert_eq!(
+        frames[1].get("runId").and_then(Value::as_str),
+        Some("run-emitter-burst")
+    );
+    assert_eq!(
+        frames[1].get("windowLabel").and_then(Value::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        frames[1].get("agentId").and_then(Value::as_str),
+        Some("agent-1")
+    );
+    assert_eq!(
+        frames[1].get("agentName").and_then(Value::as_str),
+        Some("Writer")
+    );
+    assert_eq!(
+        frames[1].get("providerId").and_then(Value::as_str),
+        Some("openai")
+    );
+    assert_eq!(
+        frames[1].get("model").and_then(Value::as_str),
+        Some("gpt-test")
+    );
+    assert_eq!(
+        frames[1].get("operationId").and_then(Value::as_str),
+        Some("stream:agent-1:round0")
+    );
+    assert_eq!(
+        frames[1].get("content").and_then(Value::as_str),
+        Some(expected_stream.as_str())
+    );
+}
