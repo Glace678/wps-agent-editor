@@ -1186,13 +1186,93 @@ fn parse_cell_ref(cell_ref: &str) -> Option<(usize, usize)> {
     Some((row, col - 1))
 }
 
-fn sanitize_markdown_cell(value: &str) -> String {
-    value
-        .replace("\r\n", " ")
-        .replace(['\n', '\r'], " ")
-        .replace('|', "\\|")
-        .trim()
-        .to_owned()
+fn push_sanitized_markdown_bounded(
+    out: &mut String,
+    written: &mut usize,
+    value: &str,
+    max_chars: usize,
+) -> bool {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if *written >= max_chars {
+                    return false;
+                }
+                out.push(' ');
+                *written += 1;
+            }
+            '\n' => {
+                if *written >= max_chars {
+                    return false;
+                }
+                out.push(' ');
+                *written += 1;
+            }
+            '|' => {
+                if written.saturating_add(2) > max_chars {
+                    return false;
+                }
+                out.push_str("\\|");
+                *written += 2;
+            }
+            _ => {
+                if *written >= max_chars {
+                    return false;
+                }
+                out.push(ch);
+                *written += 1;
+            }
+        }
+    }
+    true
+}
+
+fn sanitize_markdown_cell_bounded(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(max_chars));
+    let mut written = 0usize;
+    push_sanitized_markdown_bounded(&mut out, &mut written, trimmed, max_chars);
+    out
+}
+
+fn sanitize_markdown_formula_cell_bounded(value: &str, formula: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let clean_val = value.trim();
+    let cap = if clean_val.is_empty() {
+        formula.len().saturating_add(3)
+    } else {
+        clean_val
+            .len()
+            .saturating_add(formula.len())
+            .saturating_add(4)
+    };
+    let mut out = String::with_capacity(cap.min(max_chars));
+    let mut written = 0usize;
+    if clean_val.is_empty() {
+        if push_sanitized_markdown_bounded(&mut out, &mut written, "[=", max_chars)
+            && push_sanitized_markdown_bounded(&mut out, &mut written, formula, max_chars)
+        {
+            push_sanitized_markdown_bounded(&mut out, &mut written, "]", max_chars);
+        }
+    } else if push_sanitized_markdown_bounded(&mut out, &mut written, clean_val, max_chars)
+        && push_sanitized_markdown_bounded(&mut out, &mut written, " [=", max_chars)
+        && push_sanitized_markdown_bounded(&mut out, &mut written, formula, max_chars)
+    {
+        push_sanitized_markdown_bounded(&mut out, &mut written, "]", max_chars);
+    }
+    out
 }
 
 fn parse_xlsx_worksheet(
@@ -1202,6 +1282,7 @@ fn parse_xlsx_worksheet(
     cancel: &AtomicBool,
 ) -> AppResult<std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, String>>> {
     use quick_xml::{events::Event, Reader};
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
 
     let mut reader = Reader::from_reader(bytes);
@@ -1289,34 +1370,33 @@ fn parse_xlsx_worksheet(
                     in_f = false;
                     in_is = false;
                     in_is_t = false;
-                    let resolved_value = match cell_type.as_str() {
+                    let resolved_value: Cow<'_, str> = match cell_type.as_str() {
                         "s" => value_buf
                             .trim()
                             .parse::<usize>()
                             .ok()
                             .and_then(|idx| shared_strings.get(idx))
-                            .cloned()
-                            .unwrap_or_default(),
-                        "inlineStr" => inline_buf.clone(),
+                            .map(|s| Cow::Borrowed(s.as_str()))
+                            .unwrap_or(Cow::Borrowed("")),
+                        "inlineStr" => Cow::Borrowed(inline_buf.as_str()),
                         "b" => match value_buf.trim() {
-                            "1" => "TRUE".to_owned(),
-                            "0" => "FALSE".to_owned(),
-                            other => other.to_owned(),
+                            "1" => Cow::Borrowed("TRUE"),
+                            "0" => Cow::Borrowed("FALSE"),
+                            other => Cow::Borrowed(other),
                         },
-                        _ => value_buf.trim().to_owned(),
+                        _ => Cow::Borrowed(value_buf.trim()),
                     };
+                    let cell_budget = max_chars.saturating_sub(estimated_chars).saturating_add(1);
                     let formula = formula_buf.trim();
-                    let formatted = if !formula.is_empty() {
-                        let clean_val = resolved_value.trim();
-                        if clean_val.is_empty() {
-                            format!("[={formula}]")
-                        } else {
-                            format!("{clean_val} [={formula}]")
-                        }
+                    let sanitized = if !formula.is_empty() {
+                        sanitize_markdown_formula_cell_bounded(
+                            resolved_value.as_ref(),
+                            formula,
+                            cell_budget,
+                        )
                     } else {
-                        resolved_value
+                        sanitize_markdown_cell_bounded(resolved_value.as_ref(), cell_budget)
                     };
-                    let sanitized = sanitize_markdown_cell(&formatted);
                     if !sanitized.is_empty() {
                         let cell_chars = sanitized.chars().count();
                         let row_entry = rows.entry(cell_row).or_default();
@@ -1341,9 +1421,11 @@ fn parse_xlsx_worksheet(
                                     estimated_chars.saturating_add(cell_chars.saturating_add(3));
                             }
                         }
+                        if estimated_chars > max_chars {
+                            break;
+                        }
                     }
                 }
-                b"row" if estimated_chars > max_chars => break,
                 _ => {}
             },
             Ok(Event::Text(ref e)) if in_cell => {
@@ -2214,6 +2296,124 @@ mod tests {
             "expected early exit well before 5000 rows, parsed {} rows",
             rows.len()
         );
+    }
+
+    #[test]
+    fn parse_xlsx_worksheet_bounds_single_row_shared_string_amplification() {
+        let shared_strings = vec!["A".repeat(512 * 1024)];
+        let mut sheet_xml = String::from(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">"#,
+        );
+        for _ in 0..256 {
+            sheet_xml.push_str(r#"<c t="s"><v>0</v></c>"#);
+        }
+        sheet_xml.push_str("</row></sheetData></worksheet>");
+
+        let start = std::time::Instant::now();
+        let rows = parse_xlsx_worksheet(
+            sheet_xml.as_bytes(),
+            &shared_strings,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        let retained_cells: usize = rows.values().map(std::collections::BTreeMap::len).sum();
+        let retained_chars: usize = rows
+            .values()
+            .flat_map(|row| row.values())
+            .map(|cell| cell.chars().count())
+            .sum();
+
+        assert_eq!(retained_cells, 1, "expected only 1 cell retained");
+        assert!(
+            retained_chars <= MAX_ATTACHMENT_CHARS_PER_FILE + 16,
+            "retained_chars={retained_chars} exceeded cap {}",
+            MAX_ATTACHMENT_CHARS_PER_FILE + 16
+        );
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "expected parse_xlsx_worksheet to finish well below 10ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn parse_xlsx_worksheet_and_sanitize_match_legacy_output_and_edge_cases() {
+        let legacy_sanitize = |value: &str| {
+            value
+                .replace("\r\n", " ")
+                .replace(['\n', '\r'], " ")
+                .replace('|', "\\|")
+                .trim()
+                .to_owned()
+        };
+
+        for sample in [
+            "  hello\r\nworld  ",
+            "line1\nline2\rline3\r\nline4\n\rline5",
+            "  a|b|c  ",
+            "\r\n\t  |only|pipes| \t\r\n",
+            "   \r\n  ",
+            "no_special_chars",
+            "中文\r\n测试 | 分隔符  ",
+        ] {
+            assert_eq!(
+                sanitize_markdown_cell_bounded(sample, 1024),
+                legacy_sanitize(sample),
+                "mismatch for sample: {sample:?}"
+            );
+        }
+
+        // Pipe escape sequence must never be split at the budget boundary.
+        assert_eq!(sanitize_markdown_cell_bounded("a|b", 2), "a");
+        assert_eq!(sanitize_markdown_cell_bounded("a|b", 3), "a\\|");
+        assert_eq!(sanitize_markdown_cell_bounded("|", 1), "");
+        assert_eq!(
+            sanitize_markdown_cell_bounded("  trim_me   ", 10),
+            "trim_me"
+        );
+        assert_eq!(
+            sanitize_markdown_formula_cell_bounded("a|", "SUM(A1:A2)", 2),
+            "a"
+        );
+
+        let shared_strings = vec![
+            "  Shared\r\nLine | One  ".to_owned(),
+            "  Cached|Val\nTwo  ".to_owned(),
+        ];
+        let sheet_xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1">
+                <c r="A1" t="s"><v>0</v></c>
+                <c r="B1" t="inlineStr"><is><t>  Inline&#10;Text | B1  </t></is></c>
+                <c r="C1" t="b"><v>1</v></c>
+                <c r="D1" t="b"><v>0</v></c>
+                <c r="E1" t="b"><v>custom</v></c>
+            </row>
+            <row r="2">
+                <c r="A2" t="s"><f>A1|B1</f><v>1</v></c>
+                <c r="B2"><f>SUM(A1:A2)</f></c>
+                <c r="C2"><v> 42.5 </v></c>
+                <c r="C2"><v> 99.5 </v></c>
+            </row>
+        </sheetData></worksheet>"#;
+
+        let rows = parse_xlsx_worksheet(
+            sheet_xml.as_bytes(),
+            &shared_strings,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert_eq!(rows[&1][&0], legacy_sanitize("  Shared\r\nLine | One  "));
+        assert_eq!(rows[&1][&1], legacy_sanitize("  Inline\nText | B1  "));
+        assert_eq!(rows[&1][&2], "TRUE");
+        assert_eq!(rows[&1][&3], "FALSE");
+        assert_eq!(rows[&1][&4], "custom");
+        assert_eq!(rows[&2][&0], legacy_sanitize("Cached|Val\nTwo [=A1|B1]"));
+        assert_eq!(rows[&2][&1], "[=SUM(A1:A2)]");
+        assert_eq!(rows[&2][&2], "99.5");
     }
 
     #[tokio::test]
