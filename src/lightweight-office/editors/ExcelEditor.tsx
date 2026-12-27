@@ -48,7 +48,7 @@ interface ExcelEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
 }
@@ -427,11 +427,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           return
         }
         baselineFingerprintRef.current = writtenFingerprint
-        if (target !== filePath) {
+        if (!overwritesOriginal) {
           savePathRef.current = target
+          onSaveSuccess(target)
+          setCurrentFile(target)
+          return
         }
-        onSaveSuccess()
-        if (target !== filePath) setCurrentFile(target)
+        onSaveSuccess(target)
       })
       // Failure belongs to the individual caller and must not block the next save.
       saveChainRef.current = save.catch(() => undefined)
