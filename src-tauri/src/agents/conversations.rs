@@ -70,7 +70,7 @@ pub struct ConversationMessage {
     pub timestamp: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -428,6 +428,30 @@ impl ConversationStore {
                         );
                     } else {
                         self.write_epoch.fetch_add(1, Ordering::AcqRel);
+                        let current = Arc::clone(&*self.summaries.read());
+                        let mut candidate: Vec<Arc<ConversationSummary>> =
+                            current.iter().cloned().collect();
+                        upsert_summary_into(
+                            &mut candidate,
+                            Arc::new(file.conversation.summary.clone()),
+                        );
+                        if let Err(index_error) = atomic_write_json(
+                            &self.index_path,
+                            &ConversationIndexRef {
+                                version: DATA_SCHEMA_VERSION,
+                                conversations: &candidate,
+                            },
+                        ) {
+                            log::warn!(
+                                "Could not update conversation index after restoring {id} from {}: {index_error}",
+                                backup.display()
+                            );
+                        } else {
+                            let _old = std::mem::replace(
+                                &mut *self.summaries.write(),
+                                Arc::new(candidate),
+                            );
+                        }
                     }
                     push_recovery_notice(
                         &self.notices,

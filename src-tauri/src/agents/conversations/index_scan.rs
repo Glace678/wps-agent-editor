@@ -236,16 +236,14 @@ pub(super) fn summaries_match(
     if left.len() != right.len() {
         return false;
     }
-    let left = left
+    let left_map = left
         .iter()
-        .map(|summary| {
-            (
-                summary.id.as_str(),
-                (summary.updated_at, summary.message_count),
-            )
-        })
+        .map(|summary| (summary.id.as_str(), summary.as_ref()))
         .collect::<HashMap<_, _>>();
-    right.iter().all(|summary| {
-        left.get(summary.id.as_str()) == Some(&(summary.updated_at, summary.message_count))
-    })
+    if left_map.len() != right.len() {
+        return false;
+    }
+    right
+        .iter()
+        .all(|summary| left_map.get(summary.id.as_str()).copied() == Some(summary.as_ref()))
 }

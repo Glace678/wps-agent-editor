@@ -1060,3 +1060,215 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
         .unwrap();
     assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
 }
+
+#[test]
+fn get_backup_restore_syncs_in_memory_summaries_and_disk_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-bak-sync";
+
+    let v1 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Version One".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "first message".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let v2 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Version Two".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "first message".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "second message".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(v1.summary.message_count, 1);
+    assert_eq!(v2.summary.message_count, 2);
+    assert!(v2.summary.updated_at > v1.summary.updated_at);
+
+    // Corrupt primary record so `get()` restores from `{id}.json.bak` (v1).
+    let record_path = root.join(format!("{id}.json"));
+    fs::write(&record_path, b"{corrupt-primary").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary, v1.summary);
+
+    // In-memory `list()` must immediately match the restored backup summary.
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(*listed[0], v1.summary);
+
+    // On-disk `index.json` must also be rewritten to match the restored backup.
+    let disk_index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(disk_index.conversations.len(), 1);
+    assert_eq!(disk_index.conversations[0], v1.summary);
+}
+
+#[test]
+fn get_backup_restore_succeeds_when_index_rewrite_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-bak-index-fail";
+
+    let v1 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                timestamp: None,
+            }],
+        })
+        .unwrap();
+    let v2 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "v1".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "v2".into(),
+                    attachments: None,
+                    timestamp: None,
+                },
+            ],
+        })
+        .unwrap();
+
+    // Block atomic replacement of `index.json` by turning it into a directory.
+    let index_path = root.join("index.json");
+    fs::remove_file(&index_path).unwrap();
+    fs::create_dir(&index_path).unwrap();
+
+    fs::write(root.join(format!("{id}.json")), b"{corrupt").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary, v1.summary);
+    // In-memory summaries remain unchanged when `index.json` write fails.
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(*listed[0], v2.summary);
+}
+
+#[test]
+fn summaries_match_detects_drift_in_any_metadata_field() {
+    let base = ConversationSummary {
+        id: "conv-drift".into(),
+        title: "Original Title".into(),
+        source: ConversationSource::Codex,
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_010_000,
+        message_count: 4,
+        imported_message_count: 2,
+        source_thread_id: Some("thread-1".into()),
+        project_path: Some("/repo/original".into()),
+        original_provider: Some("openai".into()),
+        original_model: Some("gpt-5".into()),
+        archived: false,
+        source_size: 1024,
+        source_modified_at: 1_700_000_005_000,
+    };
+
+    let left = vec![Arc::new(base.clone())];
+    assert!(summaries_match(&left, &[Arc::new(base.clone())]));
+
+    let drifted_cases: Vec<(&str, ConversationSummary)> = vec![
+        ("title", {
+            let mut s = base.clone();
+            s.title = "Drifted Title".into();
+            s
+        }),
+        ("source", {
+            let mut s = base.clone();
+            s.source = ConversationSource::Native;
+            s
+        }),
+        ("created_at", {
+            let mut s = base.clone();
+            s.created_at += 1;
+            s
+        }),
+        ("imported_message_count", {
+            let mut s = base.clone();
+            s.imported_message_count += 1;
+            s
+        }),
+        ("source_thread_id", {
+            let mut s = base.clone();
+            s.source_thread_id = Some("thread-2".into());
+            s
+        }),
+        ("project_path", {
+            let mut s = base.clone();
+            s.project_path = Some("/repo/drifted".into());
+            s
+        }),
+        ("original_provider", {
+            let mut s = base.clone();
+            s.original_provider = Some("anthropic".into());
+            s
+        }),
+        ("original_model", {
+            let mut s = base.clone();
+            s.original_model = Some("gpt-5-mini".into());
+            s
+        }),
+        ("archived", {
+            let mut s = base.clone();
+            s.archived = true;
+            s
+        }),
+        ("source_size", {
+            let mut s = base.clone();
+            s.source_size += 128;
+            s
+        }),
+        ("source_modified_at", {
+            let mut s = base.clone();
+            s.source_modified_at += 500;
+            s
+        }),
+    ];
+
+    for (field, drifted) in drifted_cases {
+        assert_eq!(drifted.updated_at, base.updated_at);
+        assert_eq!(drifted.message_count, base.message_count);
+        assert!(
+            !summaries_match(&left, &[Arc::new(drifted)]),
+            "summaries_match must return false when `{field}` drifts"
+        );
+    }
+}
