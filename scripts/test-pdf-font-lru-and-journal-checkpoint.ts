@@ -413,9 +413,9 @@ function testJournalCheckpointingAndDirtyAccuracy(): void {
     destroyObject(state100.document)
   }
 
-  // 6. Encrypted PDF skips journal reopening safely without losing data or crashing.
+  // 6. Encrypted PDF checkpoints safely on maxJournalSteps and markDocumentSaved while preserving encryption & permissions.
   const userPw = `pw-${crypto.randomUUID()}`
-  const encDoc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf(`encrypt=aes-256,user-password=${userPw},owner-password=owner-${userPw}`)))
+  const encDoc = new mupdf.PDFDocument(new Uint8Array(createSamplePdf(`encrypt=aes-256,user-password=${userPw},owner-password=owner-${userPw},permissions=-1`)))
   const encState: OpenDocumentState = {
     documentId: 'journal-encrypted',
     document: encDoc,
@@ -431,18 +431,72 @@ function testJournalCheckpointingAndDirtyAccuracy(): void {
   try {
     assert.ok(encDoc.authenticatePassword(userPw) > 0)
     encState.authenticated = true
+    const retainedPw = userPw
+    encState.password = retainedPw
+    const initialEncryption = encDoc.getMetaData(mupdf.Document.META_ENCRYPTION)
     openResult(encState)
     const annotId = crypto.randomUUID()
-    for (let i = 1; i <= 4; i += 1) {
+    for (let i = 1; i <= 5; i += 1) {
       withOperation(encState, `Enc edit ${i}`, () => {
         upsertTextAnnotation(encState, makeTextAnnotation(annotId, `Enc ${i}`))
       })
+      assert.ok(
+        getJournalStepCount(encState) < 3,
+        `encrypted journal steps must stay below cap 3 after edit ${i}, got ${getJournalStepCount(encState)}`,
+      )
+      assert.equal(journalState(encState).dirty, true, `encrypted dirty must remain true after edit ${i}`)
     }
+    assert.equal(getJournalStepCount(encState), 2, 'after 5 edits with cap 3, expected 2 steps since last checkpoint')
+    assert.equal(encState.savedJournalPosition, null)
+    assert.equal(encState.document.hasPermission('annotate'), true, 'annotate permission must survive checkpoint')
+    assert.equal(encState.document.getMetaData(mupdf.Document.META_ENCRYPTION), initialEncryption)
+
     const encSave = saveDocument(encState)
     assert.equal(encSave.checkpointed, false)
     const encMarked = markDocumentSaved(encState)
-    assert.equal(encMarked.checkpointed, false)
-    assert.equal(encMarked.canUndo, true)
+    assert.equal(encMarked.checkpointed, true, 'markDocumentSaved must checkpoint encrypted doc when steps >= threshold')
+    assert.equal(encMarked.canUndo, false)
+    assert.equal(encMarked.dirty, false)
+    assert.equal(getJournalStepCount(encState), 0, 'encrypted journal steps must reset to 0 after post-write checkpoint')
+    assert.equal(encState.savedJournalPosition, 0)
+    assert.equal(encState.document.hasPermission('annotate'), true)
+
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(encSave.data)))
+      assert.equal(reopened.needsPassword(), true, 'checkpointed encrypted PDF must still require password')
+      assert.ok(reopened.authenticatePassword(`wrong-${crypto.randomUUID()}`) <= 0)
+      assert.ok(reopened.authenticatePassword(userPw) > 0)
+      assert.equal(reopened.hasPermission('annotate'), true)
+      const page = own(reopened.loadPage(0))
+      const annots = page.getAnnotations()
+      try {
+        assert.equal(annots.length, 1)
+        assert.equal(annots[0]!.getContents(), 'Enc 5')
+      } finally {
+        annots.forEach(destroyObject)
+      }
+    })
+
+    // 6b. If re-authentication fails during encrypted checkpoint, original handle stays intact.
+    const badPw = `wrong-${crypto.randomUUID()}`
+    encState.password = badPw
+    const originalHandle = encState.document
+    const warnings: unknown[][] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => { warnings.push(args) }
+    try {
+      for (let i = 6; i <= 8; i += 1) {
+        withOperation(encState, `Enc edit ${i}`, () => {
+          upsertTextAnnotation(encState, makeTextAnnotation(annotId, `Enc ${i}`))
+        })
+      }
+      assert.equal(encState.document, originalHandle, 'failed re-auth checkpoint must keep original document handle')
+      assert.equal(getJournalStepCount(encState), 3)
+      const serializedWarnings = warnings.map((args) => args.map(String).join(' ')).join('\n')
+      assert.ok(!serializedWarnings.includes(badPw), 'checkpoint warning must never leak password')
+    } finally {
+      console.warn = origWarn
+    }
   } finally {
     encState.fonts.clear()
     destroyObject(encState.document)

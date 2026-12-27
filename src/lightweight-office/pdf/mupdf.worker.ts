@@ -91,7 +91,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     return { result: { ready: true } }
   }
   if (request.type === 'optimizeSavedPdf') {
-    const result = optimizeSavedPdfBuffer(request.data)
+    const { encrypted, password: pwd } = request
+    const result = optimizeSavedPdfBuffer(request.data, {
+      encrypted,
+      ...(pwd !== undefined ? { password: pwd } : {}),
+    })
     return { result, transfer: [result.data] }
   }
   if (request.type === 'open') {
@@ -407,6 +411,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'save') {
     const result = saveDocument(state, {
       ephemeralThresholdBytes: request.ephemeralThresholdBytes,
+      skipSubsetting: request.skipSubsetting,
     })
     return { result, transfer: [result.data] }
   }

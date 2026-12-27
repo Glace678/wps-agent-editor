@@ -265,6 +265,9 @@ export class MuPdfWorkerClient {
   private opened = false
   private documentPageCount: number | null = null
   private documentEpoch = 0
+  private documentEncrypted = false
+  /** Retained strictly in client RAM for ephemeral save worker auth; cleared on open/dispose. */
+  private documentSecret: string | undefined = undefined
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -429,12 +432,14 @@ export class MuPdfWorkerClient {
       const open = response.result as PdfOpenResult
       const pages = open.pages
       this.workerStats.cumulativePageCount += pages.length
+      this.documentEncrypted = open.encrypted
       if (!open.needsPassword) {
         this.documentPageCount = pages.length
       }
     } else if (response.ok && type === 'authenticate') {
       const auth = response.result as { authenticated: boolean; document?: PdfOpenResult }
       if (auth.authenticated && auth.document) {
+        this.documentEncrypted = auth.document.encrypted
         this.workerStats.cumulativePageCount += auth.document.pages.length
         this.documentPageCount = auth.document.pages.length
       }
@@ -634,17 +639,33 @@ export class MuPdfWorkerClient {
   open(data: ArrayBuffer): Promise<PdfOpenResult> {
     this.opened = true
     this.documentPageCount = null
+    this.documentEncrypted = false
+    this.documentSecret = undefined
     this.documentEpoch += 1
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     return this.request<PdfOpenResult>({ type: 'open', data }, [data])
   }
 
-  authenticate(password: string): Promise<{
+  async authenticate(password: string): Promise<{
     authenticated: boolean
     document?: PdfOpenResult
   }> {
-    return this.request({ type: 'authenticate', password })
+    const startEpoch = this.documentEpoch
+    const result = await this.request<{
+      authenticated: boolean
+      document?: PdfOpenResult
+    }>({ type: 'authenticate', password })
+    if (!this.disposed && this.documentEpoch === startEpoch) {
+      if (result.authenticated && result.document?.encrypted) {
+        this.documentEncrypted = true
+        this.documentSecret = password
+      } else if (result.authenticated) {
+        this.documentEncrypted = false
+        this.documentSecret = undefined
+      }
+    }
+    return result
   }
 
   render(
@@ -1124,12 +1145,16 @@ export class MuPdfWorkerClient {
       }, DEFAULT_REQUEST_TIMEOUT_MS)
 
       try {
+        const encrypted = this.documentEncrypted
+        const secret = encrypted ? this.documentSecret : undefined
         ephemeralWorker.postMessage(
           {
             type: 'optimizeSavedPdf',
             requestId,
             documentId: this.documentId,
             data: rawData,
+            ...(encrypted ? { encrypted: true } : {}),
+            ...(secret !== undefined ? { password: secret } : {}),
           } satisfies PdfWorkerRequest,
           [rawData],
         )
@@ -1168,8 +1193,9 @@ export class MuPdfWorkerClient {
       ) {
         throw error
       }
-      // Fall back to staged in-worker save (which itself falls back to rawBuffer on subsetting failure).
-      const fallback = await this.request<PdfSaveResult>({ type: 'save' })
+      // Fall back to a safe raw save in the main worker without in-place font subsetting
+      // so the resident WASM heap is not permanently ratcheted by a scratch PDF copy.
+      const fallback = await this.request<PdfSaveResult>({ type: 'save', skipSubsetting: true })
       return {
         data: fallback.data,
         ...(typeof fallback.canUndo === 'boolean' ? { canUndo: fallback.canUndo } : journalMeta),
@@ -1188,6 +1214,8 @@ export class MuPdfWorkerClient {
     if (this.disposed) return
     this.disposed = true
     this.documentPageCount = null
+    this.documentEncrypted = false
+    this.documentSecret = undefined
     this.documentEpoch += 1
     const canRecycle = this.pooled
       && !this.workerFailed

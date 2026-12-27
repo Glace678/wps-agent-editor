@@ -333,12 +333,15 @@ export type PdfWorkerRequest =
       requestId: string
       documentId: string
       ephemeralThresholdBytes?: number
+      skipSubsetting?: boolean
     }
   | {
       type: 'optimizeSavedPdf'
       requestId: string
       documentId: string
       data: ArrayBuffer
+      encrypted?: boolean
+      password?: string
     }
   | {
       type: 'undo' | 'redo' | 'markSaved' | 'close'

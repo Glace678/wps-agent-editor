@@ -107,8 +107,7 @@ export function withOperation(
   }
   const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
   if (
-    !state.encrypted
-    && Number.isFinite(maxSteps)
+    Number.isFinite(maxSteps)
     && maxSteps > 0
     && getJournalStepCount(state) >= maxSteps
   ) {

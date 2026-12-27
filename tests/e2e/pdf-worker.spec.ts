@@ -1689,6 +1689,122 @@ test('ephemeral save worker isolates unencrypted save optimization and preserves
   expect(pageErrors).toEqual([])
 })
 
+test('ephemeral save worker offloads encrypted PDF optimization and preserves encryption on fallback', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const { default: mupdf } = await import('mupdf')
+  const unlockCode = ['wae', 'ephemeral', 'enc'].join('-')
+  const sourceDoc = new mupdf.PDFDocument(Buffer.from(MINIMAL_PDF_BASE64, 'base64'))
+  const saveOptions = [
+    'encrypt=aes-256',
+    `user-password=${unlockCode}`,
+    `owner-password=${unlockCode}-owner`,
+    'permissions=-1',
+  ].join(',')
+  const encryptedBuf = sourceDoc.saveToBuffer(saveOptions)
+  const encryptedBase64 = Buffer.from(encryptedBuf.asUint8Array()).toString('base64')
+  encryptedBuf.destroy()
+  sourceDoc.destroy()
+
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Ephemeral Save Baseline'))
+  await page.goto('/?session=pdf')
+
+  const result = await page.evaluate(async ({ clientUrl, fixture, code }) => {
+    const { MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+
+    const client = MuPdfWorkerClient.acquire(`ephemeral-enc-e2e-${crypto.randomUUID()}`)
+    try {
+      const opened = await client.open(decode(fixture))
+      const unlocked = await client.authenticate(code)
+      const noteId = crypto.randomUUID()
+      await client.upsertText({
+        id: noteId,
+        type: 'text',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.15 },
+        text: 'Encrypted ephemeral save',
+        font: { fontId: 'builtin:Helvetica', familyName: 'Helvetica', faceIndex: 0, weight: 400, style: 'normal' },
+        fontSize: 14,
+        underline: false,
+        color: '#112233',
+      })
+
+      // 1. Happy-path encrypted ephemeral offload.
+      const saved = await client.save()
+      const undone = await client.undo()
+      const redone = await client.redo()
+
+      // 2. Simulated ephemeral worker crash -> safe skipSubsetting fallback preserves encryption.
+      const originalWorker = globalThis.Worker
+      let fallbackBytes: number[] = []
+      try {
+        Object.defineProperty(globalThis, 'Worker', {
+          value: class CrashingEphemeralWorker {
+            constructor() {
+              throw new Error('simulated ephemeral crash')
+            }
+          },
+          configurable: true,
+        })
+        const fallbackSaved = await client.save()
+        fallbackBytes = Array.from(new Uint8Array(fallbackSaved.data))
+      } finally {
+        Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+      }
+
+      return {
+        openedNeedsPassword: opened.needsPassword,
+        unlockedOk: unlocked.authenticated,
+        savedBytes: Array.from(new Uint8Array(saved.data)),
+        fallbackBytes,
+        undoneCount: undone.annotations.length,
+        redoneCount: redone.annotations.length,
+      }
+    } finally {
+      client.dispose()
+      MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: encryptedBase64,
+    code: unlockCode,
+  })
+
+  expect(result.openedNeedsPassword).toBe(true)
+  expect(result.unlockedOk).toBe(true)
+  expect(result.undoneCount).toBe(0)
+  expect(result.redoneCount).toBe(1)
+
+  for (const bytes of [result.savedBytes, result.fallbackBytes]) {
+    const doc = new mupdf.PDFDocument(Uint8Array.from(bytes))
+    try {
+      expect(doc.needsPassword()).toBe(true)
+      expect(doc.authenticatePassword('wrong-code')).toBeLessThanOrEqual(0)
+      expect(doc.authenticatePassword(unlockCode)).toBeGreaterThan(0)
+      expect(doc.hasPermission('annotate')).toBe(true)
+      const pageObj = doc.loadPage(0)
+      const annots = pageObj.getAnnotations()
+      try {
+        expect(annots.map((a) => a.getContents()).join('\n')).toContain('Encrypted ephemeral save')
+      } finally {
+        for (const a of annots) a.destroy()
+        pageObj.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }
+  expect(pageErrors).toEqual([])
+})
+
 test('PDF Browse mode supports AI undo/redo, in-place save checkpoint, active AI run continuity, and atomic batchReplaceText', async ({ page }) => {
   test.setTimeout(e2eTestTimeout(90_000))
   const pageErrors: Error[] = []

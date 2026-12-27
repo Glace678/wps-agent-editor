@@ -452,9 +452,18 @@ export function extractText(
 
 export interface SaveDocumentOptions {
   ephemeralThresholdBytes?: number
+  skipSubsetting?: boolean
 }
 
-export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSaveResult {
+export interface OptimizeSavedPdfOptions {
+  encrypted?: boolean
+  password?: string
+}
+
+export function optimizeSavedPdfBuffer(
+  rawData: ArrayBuffer | Uint8Array,
+  options?: OptimizeSavedPdfOptions,
+): PdfSaveResult {
   trimStore(0)
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
@@ -464,6 +473,21 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     scratch = new mupdf.PDFDocument(bytes)
+    const encrypted = options?.encrypted === true
+    if (encrypted) {
+      const secret = options?.password ?? ''
+      if (scratch.authenticatePassword(secret) <= 0) {
+        throw new PdfWorkerError(
+          'optimize-auth-failed',
+          'Could not authenticate encrypted PDF for optimization',
+        )
+      }
+    } else if (scratch.needsPassword()) {
+      throw new PdfWorkerError(
+        'optimize-auth-failed',
+        'Could not authenticate encrypted PDF for optimization',
+      )
+    }
     try {
       scratch.subsetFonts()
     } catch (error) {
@@ -472,9 +496,10 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
         error instanceof Error ? error.message : 'Could not subset embedded fonts',
       )
     }
-    finalBuffer = scratch.saveToBuffer(
-      'compress=yes,compress-fonts=yes,garbage=deduplicate',
-    )
+    const finalSaveOptions = encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate'
+      : 'compress=yes,compress-fonts=yes,garbage=deduplicate'
+    finalBuffer = scratch.saveToBuffer(finalSaveOptions)
     destroyObject(scratch)
     scratch = undefined
     if (finalBuffer.length <= 0) {
@@ -515,10 +540,23 @@ export function saveDocument(
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
 
+    if (options?.skipSubsetting) {
+      if (rawBuffer.length > MAX_SAVE_BYTES) {
+        throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+      }
+      const data = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return {
+        data,
+        ...journalState(state),
+        checkpointed: false,
+      }
+    }
+
     const threshold = options?.ephemeralThresholdBytes
     if (
-      !state.encrypted
-      && typeof threshold === 'number'
+      typeof threshold === 'number'
       && Number.isFinite(threshold)
       && threshold >= 0
       && rawBuffer.length >= threshold

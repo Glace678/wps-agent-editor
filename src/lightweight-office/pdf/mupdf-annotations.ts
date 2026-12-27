@@ -398,20 +398,33 @@ export interface CheckpointJournalOptions {
  * destroying the previous handle, invalidating the annotation index, and
  * trimming the shared MuPDF store.
  *
- * Encrypted documents are skipped to avoid altering encryption parameters.
+ * Encrypted documents preserve encryption via `encrypt=keep` and must
+ * re-authenticate cleanly before swapping the live document handle.
  */
 export function checkpointDocumentJournal(
   state: OpenDocumentState,
   options?: CheckpointJournalOptions,
 ): boolean {
-  if (!state.journalEnabled || state.encrypted) return false
+  if (!state.journalEnabled) return false
   let ownedBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   let replacement: InstanceType<typeof mupdf.PDFDocument> | undefined
   try {
+    const saveOptions = state.encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep'
+      : 'compress=yes,compress-fonts=yes'
     const sourceBuffer = options?.serializedBuffer
-      ?? (ownedBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes'))
+      ?? (ownedBuffer = state.document.saveToBuffer(saveOptions))
     if (sourceBuffer.length <= 0) return false
     replacement = new mupdf.PDFDocument(sourceBuffer)
+    if (state.encrypted) {
+      const secret = state.password ?? ''
+      if (replacement.authenticatePassword(secret) <= 0) {
+        console.warn('Could not re-authenticate encrypted PDF during journal checkpoint')
+        destroyObject(replacement)
+        replacement = undefined
+        return false
+      }
+    }
     replacement.enableJournal()
     const previous = state.document
     state.document = replacement
@@ -444,8 +457,7 @@ export function markDocumentSaved(state: OpenDocumentState): {
   if (!state.journalEnabled) return { checkpointed: false, ...journalState(state) }
   const checkpointThreshold = state.saveCheckpointJournalSteps ?? DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS
   if (
-    !state.encrypted
-    && Number.isFinite(checkpointThreshold)
+    Number.isFinite(checkpointThreshold)
     && checkpointThreshold > 0
     && getJournalStepCount(state) >= checkpointThreshold
   ) {

@@ -1714,7 +1714,7 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
     assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'sub-cap worker recycles into warm pool')
     MuPdfWorkerClient.clearWarmPool()
 
-    // 2. Ephemeral worker crash -> terminates ephemeral worker and falls back to staged in-worker save.
+    // 2. Ephemeral worker crash -> terminates ephemeral worker and falls back to safe raw save (skipSubsetting: true).
     const crashClient = new MuPdfWorkerClient('ephemeral-crash-fallback')
     const crashLive = WorkerPort.latest!
     try {
@@ -1731,12 +1731,105 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       const fallbackReq = crashLive.requestAt(1)
       assert.equal(fallbackReq.type, 'save')
       assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback save must run in-worker without threshold')
+      assert.equal(fallbackReq.skipSubsetting, true, 'fallback save must skip main-worker subsetFonts()')
       const fallbackData = new TextEncoder().encode('%PDF-1.7\nfallback-in-worker').buffer
       crashLive.reply(fallbackReq, { data: fallbackData })
       const res = await deadline(crashSave, 'ephemeral crash fallback')
       assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nfallback-in-worker')
     } finally {
       crashClient.dispose()
+    }
+
+    // 2b. Ephemeral worker timeout -> terminates ephemeral worker and falls back to safe raw save (skipSubsetting: true).
+    const timeoutClient = new MuPdfWorkerClient('ephemeral-timeout-fallback')
+    const timeoutLive = WorkerPort.latest!
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const timeoutSave = timeoutClient.save()
+      timeoutLive.reply(timeoutLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+      await Promise.resolve()
+      await Promise.resolve()
+      const hungEphemeral = WorkerPort.latest!
+      assert.notEqual(hungEphemeral, timeoutLive)
+      mock.timers.tick(120_000)
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(hungEphemeral.terminated, true, 'timed-out ephemeral worker must terminate')
+      const fallbackReq = timeoutLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'save')
+      assert.equal(fallbackReq.skipSubsetting, true, 'timeout fallback must skip main-worker subsetFonts()')
+      const fallbackData = new TextEncoder().encode('%PDF-1.7\ntimeout-fallback').buffer
+      timeoutLive.reply(fallbackReq, { data: fallbackData })
+      const res = await timeoutSave
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\ntimeout-fallback')
+    } finally {
+      timeoutClient.dispose()
+      mock.timers.reset()
+    }
+
+    // 2c. Encrypted ephemeral offload passes encrypted=true + retained password, falls back with skipSubsetting on optimize-auth-failed, and clears secret on reopen.
+    const encClient = new MuPdfWorkerClient('ephemeral-encrypted')
+    const encLive = WorkerPort.latest!
+    const secretCode = `sec-${crypto.randomUUID()}`
+    try {
+      const openLocked = encClient.open(pdfBytes())
+      encLive.reply(encLive.requestAt(0), {
+        ...openedResult(),
+        needsPassword: true,
+        encrypted: true,
+        canAnnotate: false,
+        pages: [],
+      })
+      await deadline(openLocked, 'open locked doc')
+
+      const authPromise = encClient.authenticate(secretCode)
+      encLive.reply(encLive.requestAt(1), {
+        authenticated: true,
+        document: { ...openedResult(), encrypted: true },
+      })
+      await deadline(authPromise, 'authenticate locked doc')
+
+      // Ephemeral worker receives encrypted=true and the retained secret.
+      const encSavePromise = encClient.save()
+      encLive.reply(encLive.requestAt(2), { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const encEphemeral = WorkerPort.latest!
+      assert.notEqual(encEphemeral, encLive)
+      const encOptReq = encEphemeral.requestAt(0)
+      assert.equal(encOptReq.type, 'optimizeSavedPdf')
+      assert.equal(encOptReq.encrypted, true)
+      assert.equal(encOptReq.password, secretCode)
+      // Simulate optimize-auth-failed -> must fall back safely with skipSubsetting: true.
+      encEphemeral.respond({
+        requestId: encOptReq.requestId,
+        documentId: encOptReq.documentId,
+        ok: false,
+        error: { code: 'optimize-auth-failed', message: 'Could not authenticate encrypted PDF for optimization' },
+      })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(encEphemeral.terminated, true)
+      const authFallbackReq = encLive.requestAt(3)
+      assert.equal(authFallbackReq.type, 'save')
+      assert.equal(authFallbackReq.skipSubsetting, true)
+      encLive.reply(authFallbackReq, { data: pdfBytes() })
+      await deadline(encSavePromise, 'encrypted optimize-auth-failed fallback')
+
+      // Reopening an unencrypted document clears retained secret and encrypted flag.
+      const reopenPromise = encClient.open(pdfBytes())
+      encLive.reply(encLive.requestAt(4), openedResult())
+      await deadline(reopenPromise, 'reopen unencrypted doc')
+      const plainSavePromise = encClient.save()
+      encLive.reply(encLive.requestAt(5), { data: pdfBytes(), needsOptimization: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const plainEphemeral = WorkerPort.latest!
+      const plainOptReq = plainEphemeral.requestAt(0)
+      assert.equal(plainOptReq.type, 'optimizeSavedPdf')
+      assert.equal(plainOptReq.encrypted, undefined)
+      assert.equal(plainOptReq.password, undefined)
+      plainEphemeral.reply(plainOptReq, { data: pdfBytes() })
+      await deadline(plainSavePromise, 'unencrypted save after encrypted doc')
+    } finally {
+      encClient.dispose()
     }
 
     // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
@@ -1763,7 +1856,7 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       }
     }
 
-    // 4. Spawn failure (new Worker throws) falls back to staged in-worker save cleanly.
+    // 4. Spawn failure (new Worker throws) falls back to safe raw save (skipSubsetting: true) cleanly.
     const spawnClient = new MuPdfWorkerClient('ephemeral-spawn-throw')
     const spawnLive = WorkerPort.latest!
     try {
@@ -1781,6 +1874,7 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       const fallbackReq = spawnLive.requestAt(1)
       assert.equal(fallbackReq.type, 'save')
       assert.equal(fallbackReq.ephemeralThresholdBytes, undefined)
+      assert.equal(fallbackReq.skipSubsetting, true)
       const fallbackBytes = new TextEncoder().encode('%PDF-1.7\nspawn-fallback').buffer
       spawnLive.reply(fallbackReq, { data: fallbackBytes })
       const res = await deadline(spawnSave, 'spawn failure fallback')
