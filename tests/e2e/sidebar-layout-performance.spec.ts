@@ -249,6 +249,7 @@ async function snapshotPerf(page: Page): Promise<LayoutPerfSnapshot> {
   return snap
 }
 
+test.describe('sidebar layout resize and collapse performance', () => {
 test.beforeEach(async ({ page }) => {
   await installLayoutPerfInstrumentation(page)
   await installDesktopMock(page)
@@ -539,4 +540,531 @@ test('preserves drag collapse threshold, Escape cancellation, and keyboard resiz
   await page.mouse.move(20, handleBox2!.y + handleBox2!.height / 2, { steps: 6 })
   await page.mouse.up()
   await expect(leftPanel).toHaveAttribute('data-collapsed', 'true')
+})
+})
+
+interface TranscriptStreamController {
+  pushChunk: (content: string) => void
+  finish: (response: string) => void
+  isActive: () => boolean
+}
+
+declare global {
+  interface Window {
+    __TRANSCRIPT_STREAM__?: TranscriptStreamController
+  }
+}
+
+async function installTranscriptDesktopMock(page: Page, messageCount = 24): Promise<void> {
+  await page.addInitScript((count) => {
+    let callbackId = 0
+    let messageIndex = 0
+    const channelCallbacks = new Map<number, (message: unknown) => void>()
+
+    const now = Date.now()
+    const buildMessages = (prefix: string, total: number) =>
+      Array.from({ length: total }, (_, idx) => ({
+        role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+        content: idx % 2 === 0
+          ? `${prefix} user prompt #${idx + 1}: please summarize section ${idx + 1} with key details.`
+          : `${prefix} assistant reply #${idx + 1}:\n\n- Bullet item A for message ${idx + 1} with wrapping prose to ensure reflow on resize.\n- Bullet item B for message ${idx + 1}.\n\n\`\`\`ts\nconst item${idx + 1} = ${idx + 1}\n\`\`\``,
+        timestamp: now - (total - idx) * 1000,
+      }))
+
+    const conversations = new Map<string, {
+      summary: {
+        id: string
+        source: 'app'
+        title: string
+        createdAt: number
+        updatedAt: number
+        messageCount: number
+        archived: boolean
+        projectPath: string | null
+        originalProvider: string | null
+        originalModel: string | null
+      }
+      messages: Array<{ role: 'user' | 'assistant'; content: string; timestamp: number }>
+    }>([
+      ['conv-long', {
+        summary: {
+          id: 'conv-long',
+          source: 'app',
+          title: 'Long Transcript Session',
+          createdAt: now - 60_000,
+          updatedAt: now - 10_000,
+          messageCount: count,
+          archived: false,
+          projectPath: null,
+          originalProvider: 'ollama',
+          originalModel: 'test-model',
+        },
+        messages: buildMessages('Long', count),
+      }],
+      ['conv-second', {
+        summary: {
+          id: 'conv-second',
+          source: 'app',
+          title: 'Second Transcript Session',
+          createdAt: now - 120_000,
+          updatedAt: now - 20_000,
+          messageCount: 16,
+          archived: false,
+          projectPath: null,
+          originalProvider: 'ollama',
+          originalModel: 'test-model',
+        },
+        messages: buildMessages('Second', 16),
+      }],
+    ])
+
+    const agents = [
+      {
+        id: 'writer',
+        name: 'Writer',
+        role: 'Assistant',
+        systemPrompt: '',
+        providerId: 'ollama',
+        model: 'test-model',
+        reasoning: null,
+        color: '#2563eb',
+        enabled: true,
+        description: null,
+      },
+      {
+        id: 'reviewer',
+        name: 'Reviewer',
+        role: 'Editor',
+        systemPrompt: '',
+        providerId: 'ollama',
+        model: 'test-model',
+        reasoning: null,
+        color: '#16a34a',
+        enabled: true,
+        description: null,
+      },
+    ]
+
+    const providers = [{
+      id: 'ollama',
+      name: 'Ollama',
+      api: 'http://127.0.0.1:11434/v1',
+      npm: '',
+      env: [],
+      protocol: 'openaiCompatible',
+      models: [{ id: 'test-model', name: 'Test Model' }],
+      isCustom: false,
+      isLocal: true,
+    }]
+
+    let activeChat: {
+      runId: string
+      agentId: string
+      callback?: (message: unknown) => void
+      resolve: (value: unknown) => void
+    } | null = null
+
+    const invoke = async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+      switch (command) {
+        case 'plugin:event|listen':
+          return ++callbackId
+        case 'plugin:event|unlisten':
+          return null
+        case 'app_i18n_set_language':
+        case 'app_theme_set':
+        case 'app_startup_healthy':
+        case 'documents_set_current_file':
+        case 'app_menu_perform':
+          return { success: true }
+        case 'app_take_recovery_notices':
+        case 'app_take_startup_files':
+        case 'files_list':
+        case 'files_search':
+        case 'files_get_recent':
+        case 'documents_list_fonts':
+          return []
+        case 'files_get_home':
+          return { path: '/mock/home', grantId: 'home-grant' }
+        case 'files_session_load':
+          return {
+            mainDirectory: null,
+            currentDirectory: null,
+            recentDirectories: [],
+            openFiles: [],
+            activeFile: null,
+          }
+        case 'files_session_save':
+          return null
+        case 'agents_list':
+          return agents
+        case 'providers_list':
+          return providers
+        case 'providers_get':
+          return providers.find((provider) => provider.id === args?.providerId) ?? null
+        case 'providers_auth_status':
+          return {}
+        case 'agents_conversations_import_codex':
+          return {
+            discovered: 0,
+            imported: 0,
+            updated: 0,
+            skipped: 0,
+            failed: 0,
+            messages: 0,
+            failures: [],
+          }
+        case 'agents_conversations_list':
+          return [...conversations.values()]
+            .map((entry) => entry.summary)
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+        case 'agents_conversations_get': {
+          const id = String(args?.id ?? '')
+          const found = conversations.get(id)
+          if (!found) throw new Error(`Conversation ${id} not found`)
+          return found
+        }
+        case 'agents_conversations_save': {
+          const req = args?.request as {
+            id: string
+            messages: Array<{ role: 'user' | 'assistant'; content: string; timestamp: number }>
+          }
+          const updatedAt = Date.now()
+          const record = {
+            summary: {
+              id: req.id,
+              source: 'app' as const,
+              title: req.messages[0]?.content.slice(0, 40) || 'Untitled',
+              createdAt: conversations.get(req.id)?.summary.createdAt ?? updatedAt,
+              updatedAt,
+              messageCount: req.messages.length,
+              archived: false,
+              projectPath: null,
+              originalProvider: 'ollama',
+              originalModel: 'test-model',
+            },
+            messages: req.messages,
+          }
+          conversations.set(req.id, record)
+          return record
+        }
+        case 'agents_chat': {
+          const req = args?.request as { agentId: string; runId: string }
+          const channel = args?.onEvent
+          const channelId =
+            typeof channel === 'object' && channel !== null
+              ? Number((channel as { id?: unknown }).id)
+              : Number(channel)
+          const callback = channelCallbacks.get(channelId)
+          return await new Promise((resolve) => {
+            activeChat = {
+              runId: req.runId,
+              agentId: req.agentId,
+              callback,
+              resolve,
+            }
+          })
+        }
+        case 'agents_cancel':
+          return { success: true }
+        default:
+          return { success: true }
+      }
+    }
+
+    Object.assign(window, {
+      __TAURI_INTERNALS__: {
+        invoke,
+        transformCallback(callback: (message: unknown) => void) {
+          callbackId += 1
+          channelCallbacks.set(callbackId, callback)
+          return callbackId
+        },
+        unregisterCallback(id: number) {
+          channelCallbacks.delete(id)
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener() {},
+      },
+      __TRANSCRIPT_STREAM__: {
+        pushChunk(content: string) {
+          if (!activeChat) throw new Error('No active stream chat')
+          activeChat.callback?.({
+            index: messageIndex++,
+            message: {
+              type: 'agent-stream',
+              timestamp: Date.now(),
+              runId: activeChat.runId,
+              agentId: activeChat.agentId,
+              content,
+            },
+          })
+        },
+        finish(response: string) {
+          if (!activeChat) return
+          const current = activeChat
+          activeChat = null
+          current.resolve({
+            agentId: current.agentId,
+            agentName: 'Writer',
+            providerId: 'ollama',
+            model: 'test-model',
+            response,
+            toolCalls: [],
+            cacheUsage: null,
+          })
+        },
+        isActive() {
+          return activeChat !== null
+        },
+      },
+    })
+  }, messageCount)
+}
+
+async function selectWriterAgent(page: Page): Promise<void> {
+  await page.goto('/')
+  const trigger = page.getByTestId('agent-selector-trigger')
+  await expect(trigger).toBeVisible()
+  await trigger.click()
+  await page.getByTestId('agent-option-writer').click()
+  await expect(page.getByTestId('agent-message-input')).toBeVisible()
+}
+
+async function openSeededConversation(page: Page, title: string): Promise<void> {
+  await page.getByTestId('agent-history-toggle').click()
+  await page.getByText(title).click()
+  await expect.poll(async () => page.evaluate(() => {
+    const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+    return vp ? vp.scrollHeight - vp.clientHeight : 0
+  })).toBeGreaterThan(200)
+}
+
+test.describe('agent transcript resize deferral and scroll intent', () => {
+  test('does not snap back to bottom on small upward wheel scroll (<32px) during streaming and re-pins near bottom', async ({ page }) => {
+    await installTranscriptDesktopMock(page, 24)
+    await selectWriterAgent(page)
+    await openSeededConversation(page, 'Long Transcript Session')
+
+    // Start an active streaming response.
+    const input = page.getByTestId('agent-message-input')
+    await input.fill('Stream a long multi-paragraph answer')
+    await input.press('Enter')
+    await expect.poll(() => page.evaluate(() => Boolean(window.__TRANSCRIPT_STREAM__?.isActive()))).toBe(true)
+
+    // Emit initial stream content so the assistant bubble is mounted at the bottom.
+    await page.evaluate(() => {
+      window.__TRANSCRIPT_STREAM__?.pushChunk('Streaming line 1\n\nStreaming line 2\n\n')
+    })
+    await expect.poll(async () => page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) return 999
+      return Math.abs((vp.scrollHeight - vp.clientHeight) - vp.scrollTop)
+    })).toBeLessThanOrEqual(4)
+
+    // User scrolls up by only 12px (< bottomMarginPx = 32px) via wheel.
+    const scrolledUpTop = await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) throw new Error('Missing transcript viewport')
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -12, bubbles: true, cancelable: true }))
+      vp.scrollTop = Math.max(0, vp.scrollTop - 12)
+      vp.dispatchEvent(new Event('scroll'))
+      return vp.scrollTop
+    })
+
+    // Stream additional multi-line chunks that grow scrollHeight well beyond the 32px margin.
+    for (let i = 1; i <= 4; i++) {
+      await page.evaluate((step) => {
+        window.__TRANSCRIPT_STREAM__?.pushChunk(`\n\nParagraph ${step}: additional streamed content line A.\nAdditional streamed content line B.\n`)
+      }, i)
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    }
+
+    // Auto-scroll must stay unpinned at the user's scrolled-up position.
+    const afterStreamState = await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) throw new Error('Missing transcript viewport')
+      return {
+        scrollTop: vp.scrollTop,
+        end: vp.scrollHeight - vp.clientHeight,
+      }
+    })
+    expect(Math.abs(afterStreamState.scrollTop - scrolledUpTop)).toBeLessThanOrEqual(2)
+    expect(afterStreamState.end - afterStreamState.scrollTop).toBeGreaterThan(40)
+
+    // Scrolling back within bottomMarginPx (32px) re-pins auto-scroll.
+    await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) throw new Error('Missing transcript viewport')
+      const end = vp.scrollHeight - vp.clientHeight
+      vp.scrollTop = Math.max(0, end - 10)
+      vp.dispatchEvent(new Event('scroll'))
+    })
+
+    await page.evaluate(() => {
+      window.__TRANSCRIPT_STREAM__?.pushChunk('\n\nFinal re-pinned paragraph line 1.\nFinal re-pinned paragraph line 2.\n')
+    })
+    await expect.poll(async () => page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) return 999
+      return (vp.scrollHeight - vp.clientHeight) - vp.scrollTop
+    })).toBeLessThanOrEqual(4)
+
+    // Finish the stream cleanly, then unpin again and switch conversations to verify reset.
+    await page.evaluate(() => {
+      window.__TRANSCRIPT_STREAM__?.finish('Completed streaming answer')
+    })
+    await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) throw new Error('Missing transcript viewport')
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: -20, bubbles: true, cancelable: true }))
+      vp.scrollTop = Math.max(0, vp.scrollTop - 120)
+      vp.dispatchEvent(new Event('scroll'))
+    })
+
+    await openSeededConversation(page, 'Second Transcript Session')
+    await expect.poll(async () => page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) return 999
+      return Math.abs((vp.scrollHeight - vp.clientHeight) - vp.scrollTop)
+    })).toBeLessThanOrEqual(4)
+  })
+
+  test('skips transcript scrollHeight/scrollTop sync during data-panel-resizing and reconciles once after drag ends', async ({ page }) => {
+    await installTranscriptDesktopMock(page, 36)
+    await selectWriterAgent(page)
+    await openSeededConversation(page, 'Long Transcript Session')
+
+    // Install instrumentation on the transcript viewport's scrollHeight getter and scrollTop setter.
+    await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) throw new Error('Missing transcript viewport')
+      const scrollHeightDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight')
+      const scrollTopDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')
+      if (!scrollHeightDesc?.get || !scrollTopDesc?.get || !scrollTopDesc?.set) {
+        throw new Error('Missing Element.prototype scroll descriptors')
+      }
+
+      const metrics = {
+        scrollHeightReadsDuringDrag: 0,
+        scrollTopWritesDuringDrag: 0,
+        scrollTopWritesAfterDrag: 0,
+        phase: 'idle' as 'idle' | 'dragging' | 'after',
+      }
+      ;(window as unknown as Record<string, unknown>).__TRANSCRIPT_RESIZE_METRICS__ = metrics
+
+      Object.defineProperty(vp, 'scrollHeight', {
+        configurable: true,
+        get() {
+          if (metrics.phase === 'dragging') {
+            const stack = new Error().stack ?? ''
+            if (stack.includes('AgentChatTranscript')) {
+              metrics.scrollHeightReadsDuringDrag += 1
+            }
+          }
+          return scrollHeightDesc.get!.call(this)
+        },
+      })
+      Object.defineProperty(vp, 'scrollTop', {
+        configurable: true,
+        get() {
+          return scrollTopDesc.get!.call(this)
+        },
+        set(val: number) {
+          if (metrics.phase === 'dragging') metrics.scrollTopWritesDuringDrag += 1
+          else if (metrics.phase === 'after') metrics.scrollTopWritesAfterDrag += 1
+          scrollTopDesc.set!.call(this, val)
+        },
+      })
+    })
+
+    // Drag the right sidebar separator to change transcript width while data-panel-resizing="true".
+    const rightHandle = page.getByRole('separator').nth(1)
+    const box = await rightHandle.boundingBox()
+    expect(box).not.toBeNull()
+
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
+    await page.mouse.down()
+    await expect(page.locator('[data-panel-resizing="true"]')).toHaveCount(1)
+
+    await page.evaluate(() => {
+      const m = (window as unknown as Record<string, { phase: string }>).__TRANSCRIPT_RESIZE_METRICS__
+      m.phase = 'dragging'
+    })
+
+    // Drag across several widths so text wraps and ResizeObserver fires repeatedly.
+    for (const deltaX of [-40, -80, -120, -60, -100]) {
+      await page.mouse.move(box!.x + box!.width / 2 + deltaX, box!.y + box!.height / 2)
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    }
+
+    const duringMetrics = await page.evaluate(() => {
+      const m = (window as unknown as Record<string, {
+        scrollHeightReadsDuringDrag: number
+        scrollTopWritesDuringDrag: number
+        phase: string
+      }>).__TRANSCRIPT_RESIZE_METRICS__
+      const snapshot = {
+        scrollHeightReadsDuringDrag: m.scrollHeightReadsDuringDrag,
+        scrollTopWritesDuringDrag: m.scrollTopWritesDuringDrag,
+      }
+      m.phase = 'after'
+      return snapshot
+    })
+
+    expect(duringMetrics.scrollTopWritesDuringDrag).toBe(0)
+    expect(duringMetrics.scrollHeightReadsDuringDrag).toBe(0)
+
+    // End drag and verify reconciliation runs once and pins back to the bottom.
+    await page.mouse.up()
+    await expect(page.locator('[data-panel-resizing="true"]')).toHaveCount(0)
+    await expect.poll(async () => page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="agent-transcript"] [data-radix-scroll-area-viewport]')
+      if (!vp) return 999
+      return Math.abs((vp.scrollHeight - vp.clientHeight) - vp.scrollTop)
+    })).toBeLessThanOrEqual(4)
+
+    const afterMetrics = await page.evaluate(() => {
+      const m = (window as unknown as Record<string, { scrollTopWritesAfterDrag: number }>).__TRANSCRIPT_RESIZE_METRICS__
+      return m.scrollTopWritesAfterDrag
+    })
+    expect(afterMetrics).toBeGreaterThanOrEqual(1)
+  })
+
+  test('avoids transition-all on message bubbles and applies content-visibility containment', async ({ page }) => {
+    await installTranscriptDesktopMock(page, 20)
+    await selectWriterAgent(page)
+    await openSeededConversation(page, 'Long Transcript Session')
+
+    const bubbleReport = await page.evaluate(() => {
+      const transcript = document.querySelector<HTMLElement>('[data-testid="agent-transcript"]')
+      if (!transcript) throw new Error('Missing agent-transcript')
+      const transitionAllCount = transcript.querySelectorAll('.transition-all').length
+      const rows = Array.from(transcript.querySelectorAll<HTMLElement>('.group.flex.flex-col'))
+      const cards = rows
+        .map((row) => row.firstElementChild as HTMLElement | null)
+        .filter((el): el is HTMLElement => el !== null)
+      const transitionColorsCount = cards.filter((card) => card.classList.contains('transition-colors')).length
+      const contentVisibilityAutoCount = rows.filter(
+        (row) => getComputedStyle(row).contentVisibility === 'auto',
+      ).length
+      const intrinsicSizedCount = rows.filter(
+        (row) => getComputedStyle(row).containIntrinsicBlockSize.includes('88px')
+          || row.style.containIntrinsicSize.includes('88px'),
+      ).length
+      return {
+        rowCount: rows.length,
+        transitionAllCount,
+        transitionColorsCount,
+        contentVisibilityAutoCount,
+        intrinsicSizedCount,
+      }
+    })
+
+    expect(bubbleReport.rowCount).toBe(20)
+    expect(bubbleReport.transitionAllCount).toBe(0)
+    expect(bubbleReport.transitionColorsCount).toBe(20)
+    expect(bubbleReport.contentVisibilityAutoCount).toBe(20)
+    expect(bubbleReport.intrinsicSizedCount).toBe(20)
+  })
 })

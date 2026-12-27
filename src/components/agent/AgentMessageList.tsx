@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, type CSSProperties } from 'react'
 import { Bot, Brain, Database, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
@@ -26,6 +26,11 @@ export const AgentMessageList = memo(function AgentMessageList({ messages, agent
   )
 })
 
+const MESSAGE_BUBBLE_STYLE: CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: 'auto 88px',
+}
+
 // Stream updates replace just their target message. Finished rows retain their object identity.
 const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, t }: BubbleProps) {
   const isUser = msg.role === 'user'
@@ -37,10 +42,11 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
         'group flex flex-col',
         isUser ? 'items-end' : 'items-start',
       )}
+      style={MESSAGE_BUBBLE_STYLE}
     >
       <div
         className={cn(
-          'relative max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed transition-all shadow-xs',
+          'relative max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed transition-colors shadow-xs',
           isUser
             ? 'rounded-tr-xs bg-primary text-primary-foreground font-normal'
             : 'rounded-tl-xs border border-border/80 bg-card text-card-foreground',
