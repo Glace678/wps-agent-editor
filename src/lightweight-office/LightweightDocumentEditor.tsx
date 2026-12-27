@@ -16,6 +16,7 @@ import { tabIndexByOffset } from './document-tabs'
 import { DocumentTabBar } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
+import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } from './document-shortcuts'
 
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
@@ -919,6 +920,9 @@ export function LightweightDocumentEditor() {
     selectAll: () => false,
     undo: () => false,
     redo: () => false,
+    zoomIn: () => invokeDocumentZoomCommand('zoomIn'),
+    zoomOut: () => invokeDocumentZoomCommand('zoomOut'),
+    zoomReset: () => invokeDocumentZoomCommand('zoomReset'),
   }), [closeActiveTab, switchTabByOffset])
   useOfficeShortcuts('text', codeHandlers, kind === 'code')
 

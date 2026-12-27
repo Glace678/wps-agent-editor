@@ -30,6 +30,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-turn-settlement.ts',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',
+  'test-centralized-zoom-shortcuts.mjs',
   'test-code-editor-zoom-and-animations.ts',
   'test-code-file-tab-visuals.ts',
   'test-collaboration-events-cap.ts',
@@ -172,6 +173,7 @@ export const STRUCTURAL_TESTS = [
 ]
 
 const NEEDS_TSX = new Set([
+  'test-centralized-zoom-shortcuts.mjs',
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
   'test-editor-save-conflict.mjs',

@@ -27,8 +27,10 @@ function stripJsComments(source: string): string {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-// All 17 directly guarded keyboard handler modules and their minimum required `isImeComposing(` call counts.
-// (`PresentationEditDialog.tsx` delegates Escape handling to `useModalDialog`, audited below.)
+// All 16 directly guarded keyboard handler modules and their minimum required `isImeComposing(` call counts.
+// (`PresentationEditDialog.tsx` delegates Escape handling to `useModalDialog`, audited below;
+// `DocumentZoom.tsx` no longer attaches a keydown listener because zoom chords route through
+// `useGlobalOfficeShortcutListener.ts`, which is audited below.)
 const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
   // 8 previously unprotected text-input handler modules
   { file: 'src/lightweight-office/editors/CodeEditor.tsx', minCalls: 2 },
@@ -40,12 +42,11 @@ const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
   { file: 'src/lightweight-office/editors/PresentationInlineField.tsx', minCalls: 1 },
   { file: 'src/components/layout/panel/DebugConsoleView.tsx', minCalls: 1 },
 
-  // 5 previously unprotected shared dialog, popover, status-bar, and shortcut handler modules
+  // 4 previously unprotected shared dialog, popover, status-bar, and shortcut handler modules
   { file: 'src/lib/use-modal-dialog.ts', minCalls: 1 },
   { file: 'src/hooks/use-popover.ts', minCalls: 2 },
   { file: 'src/lightweight-office/editors/use-pdf-shortcuts.ts', minCalls: 2 },
   { file: 'src/lightweight-office/components/WordViewStatusBar.tsx', minCalls: 3 },
-  { file: 'src/components/layout/modules/DocumentZoom.tsx', minCalls: 1 },
 
   // 4 already-guarded baseline modules aligned to shared isImeComposing
   { file: 'src/lib/office-shortcuts/useGlobalOfficeShortcutListener.ts', minCalls: 1 },
@@ -58,7 +59,7 @@ const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
 const IME_IMPORT_PATTERN = /import\s*\{[^}]*\bisImeComposing\b[^}]*\}\s*from\s*['"](?:@\/lib\/ime|\.\.?\/ime)['"]/
 const IME_CALL_PATTERN = /\bisImeComposing\s*\(/g
 
-assert.equal(AUDITED_MODULES.length, 17, 'Expected all 17 directly guarded keyboard handler modules to be tracked')
+assert.equal(AUDITED_MODULES.length, 16, 'Expected all 16 directly guarded keyboard handler modules to be tracked')
 
 // PresentationEditDialog delegates Escape handling to useModalDialog (which guards Escape via isImeComposing).
 const presentationEditDialogSource = stripJsComments(
@@ -197,4 +198,4 @@ try {
   dom.window.close()
 }
 
-console.log('PASS test-ime-composition-guard (18/18 audited modules + unit tests)')
+console.log('PASS test-ime-composition-guard (17/17 audited modules + unit tests)')

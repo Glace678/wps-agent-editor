@@ -15,6 +15,7 @@ import { isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
 import { handleBinaryDocSave, type BinaryDocKind } from './utils/binary-doc-save'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 
 const ShortcutSettingsPanel = lazy(() =>
   import('@/components/shortcuts/ShortcutSettingsPanel').then((mod) => ({
@@ -213,7 +214,20 @@ export function useBinaryDocShortcuts(
       closeWindow: () => {
         void desktopApi.app.close()
       },
-      // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel delegates to Fortune Sheet.
+      // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel / PDF / Presentation
+      // route through the central DocumentZoom bridge (overrideZoomBridge ?? defaultZoomBridge).
+      zoomIn: (invocation) => {
+        if (kind === 'word') return delegated.zoomIn ? delegated.zoomIn(invocation) : false
+        return invokeDocumentZoomCommand('zoomIn')
+      },
+      zoomOut: (invocation) => {
+        if (kind === 'word') return delegated.zoomOut ? delegated.zoomOut(invocation) : false
+        return invokeDocumentZoomCommand('zoomOut')
+      },
+      zoomReset: (invocation) => {
+        if (kind === 'word') return delegated.zoomReset ? delegated.zoomReset(invocation) : false
+        return invokeDocumentZoomCommand('zoomReset')
+      },
       // Keyboard clipboard/history chords stay with the native webview (return false),
       // while menu clicks in Word route through the SuperDoc edit-action bridge and
       // PDF edit-mode undo/redo routes through undoRef/redoRef.

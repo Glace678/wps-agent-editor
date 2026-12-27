@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 import { act, createElement, useRef } from 'react'
 import { usePdfViewShortcuts } from '../src/lightweight-office/editors/use-pdf-shortcuts.ts'
+import { registerDocumentZoomOverride } from '../src/components/layout/modules/document-zoom-bridge.ts'
+import { useGlobalOfficeShortcutListener } from '../src/lib/office-shortcuts/index.ts'
 import { useFixedToolbarPopup } from '../src/lightweight-office/components/PdfToolbar.tsx'
 
 function createRafController() {
@@ -122,9 +124,15 @@ async function withWheelHarness(fn) {
   const zoomOutPdf = () => { zoomOutCount++ }
   const zoomResetPdf = () => { zoomResetCount++ }
   const noop = () => {}
+  const disposeZoomOverride = registerDocumentZoomOverride({
+    zoomIn: zoomInPdf,
+    zoomOut: zoomOutPdf,
+    zoomReset: zoomResetPdf,
+  })
 
   function TestPdfShortcuts() {
     const rootRef = useRef(null)
+    useGlobalOfficeShortcutListener(true)
     usePdfViewShortcuts({
       rootRef,
       setLayoutMode: noop,
@@ -175,6 +183,7 @@ async function withWheelHarness(fn) {
       unmount,
     })
   } finally {
+    disposeZoomOverride()
     await unmount()
     dom.window.HTMLElement.prototype.addEventListener = origAddEventListener
     restore()

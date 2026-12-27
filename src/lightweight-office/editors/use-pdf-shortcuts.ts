@@ -8,7 +8,7 @@ import {
   type WheelZoomGestureState,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { isImeComposing } from '@/lib/ime'
-import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
+import { isDigitKey, isEditableTarget } from '../pdf/pdf-viewer-utils'
 
 const WHEEL_ZOOM_MIN_INTERVAL_MS = 32
 
@@ -115,7 +115,7 @@ interface ViewKeys {
   closeFind?: () => void
   zoomInPdf: () => void
   zoomOutPdf: () => void
-  zoomResetPdf: () => void
+  zoomResetPdf?: () => void
 }
 
 export function usePdfViewShortcuts({
@@ -130,7 +130,6 @@ export function usePdfViewShortcuts({
   closeFind,
   zoomInPdf,
   zoomOutPdf,
-  zoomResetPdf,
 }: ViewKeys) {
   const zoomActionsRef = useRef({ zoomInPdf, zoomOutPdf })
   zoomActionsRef.current = { zoomInPdf, zoomOutPdf }
@@ -293,11 +292,6 @@ export function usePdfViewShortcuts({
         return
       }
       if (event.altKey) return
-      if (event.key === '+' || (!event.shiftKey && isZoomInKey(event))) {
-        event.preventDefault()
-        zoomInPdf()
-        return
-      }
       if (event.shiftKey) {
         if (isDigitKey(event, 1) && !editable) {
           event.preventDefault()
@@ -323,15 +317,9 @@ export function usePdfViewShortcuts({
       } else if ((event.key.toLowerCase() === 'g' || event.code === 'KeyG') && !editable) {
         event.preventDefault()
         focusPageInput()
-      } else if (isZoomOutKey(event)) {
-        event.preventDefault()
-        zoomOutPdf()
-      } else if (isZoomResetKey(event)) {
-        event.preventDefault()
-        zoomResetPdf()
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [closeFind, focusPageInput, isFindOpen, openFind, rootRef, rotateBy, scrollRef, setLayoutMode, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf])
+  }, [closeFind, focusPageInput, isFindOpen, openFind, rootRef, rotateBy, scrollRef, setLayoutMode, toggleFit])
 }

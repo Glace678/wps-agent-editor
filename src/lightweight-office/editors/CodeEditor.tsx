@@ -610,25 +610,6 @@ export function CodeEditor({
   })
 
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return
-      if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
-      const target = event.target
-      if (!(target instanceof Element) || !target.closest('[data-code-editor-root]')) return
-      const isPlus = event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'
-      const isMinus = event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract'
-      const isReset = event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0'
-      if (!isPlus && !isMinus && !isReset) return
-      event.preventDefault()
-      event.stopPropagation()
-      if (isReset) resetFontSize()
-      else changeFontSize(isPlus ? 1 : -1)
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [changeFontSize, resetFontSize])
-
-  useEffect(() => {
     const applyTheme = () => monaco.editor.setTheme(getDarkTheme() ? 'officeagentic-code-dark' : 'officeagentic-code-light')
     const observer = new MutationObserver(applyTheme)
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
@@ -643,12 +624,32 @@ export function CodeEditor({
       if (menu) return
       setContextMenu(null)
     }
-    const closeOnBlur = () => setContextMenu(null)
+    const closeOnKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setContextMenu(null)
+    }
+    const closeOnScroll = (event: Event) => {
+      const target = event.target
+      if (target instanceof Element && target.closest('[data-code-context-menu]')) return
+      setContextMenu(null)
+    }
+    const closeImmediately = () => setContextMenu(null)
+    const scrollDisposable = editorRef.current?.onDidScrollChange(closeImmediately)
     window.addEventListener('mousedown', close, true)
-    window.addEventListener('blur', closeOnBlur)
+    window.addEventListener('keydown', closeOnKeyDown, true)
+    window.addEventListener('scroll', closeOnScroll, true)
+    window.addEventListener('resize', closeImmediately)
+    window.addEventListener('blur', closeImmediately)
     return () => {
       window.removeEventListener('mousedown', close, true)
-      window.removeEventListener('blur', closeOnBlur)
+      window.removeEventListener('keydown', closeOnKeyDown, true)
+      window.removeEventListener('scroll', closeOnScroll, true)
+      window.removeEventListener('resize', closeImmediately)
+      window.removeEventListener('blur', closeImmediately)
+      scrollDisposable?.dispose()
     }
   }, [contextMenu])
 
@@ -680,7 +681,7 @@ export function CodeEditor({
       { command: 'type-definition', label: t('codeEditor.goToTypeDefinition') },
       { command: 'implementation', label: t('codeEditor.goToImplementation'), shortcut: 'Ctrl+F12' },
       { command: 'references', label: t('codeEditor.goToReferences'), shortcut: 'Shift+F12' },
-      { command: 'peek', label: t('codeEditor.peek'), arrow: true },
+      { command: 'peek', label: t('codeEditor.peek') },
       { command: 'all-references', label: t('codeEditor.findAllReferences'), shortcut: 'Shift+Alt+F12' },
       { command: 'all-implementations', label: t('codeEditor.findAllImplementations') },
       { command: 'call-hierarchy', label: t('codeEditor.showCallHierarchy'), shortcut: 'Shift+Alt+H' },

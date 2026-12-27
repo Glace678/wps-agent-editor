@@ -134,6 +134,10 @@ export function getActiveShortcutContext(): ShortcutContext | null {
   return getActiveRegistration()?.context ?? null
 }
 
+export function hasOfficeActionHandler(actionId: OfficeActionId): boolean {
+  return Boolean(getActiveRegistration()?.handlers[actionId])
+}
+
 /**
  * Shared dispatch path for Word / Excel / text.
  * Same catalog + match logic; editors only supply handlers by action id.

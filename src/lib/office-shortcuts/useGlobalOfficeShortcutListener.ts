@@ -1,10 +1,11 @@
 import { useEffect } from 'react'
+import { invokeDocumentZoomCommand, type DocumentZoomCommand } from '../../components/layout/modules/document-zoom-bridge'
 import { isImeComposing } from '../ime'
 import { resolveActionFromEvent } from './match'
 import {
-  dispatchOfficeShortcut,
   getActiveShortcutContext,
   getChordOverrides,
+  hasOfficeActionHandler,
   initChordOverridesFromStorage,
   invokeOfficeAction,
 } from './registry'
@@ -56,9 +57,34 @@ const NATIVE_INPUT_ACTIONS = new Set<OfficeActionId>([
   'timeDate',
 ])
 
+const ZOOM_ACTIONS = new Set<OfficeActionId>(['zoomIn', 'zoomOut', 'zoomReset'])
+
+function isZoomAction(actionId: OfficeActionId): actionId is DocumentZoomCommand {
+  return ZOOM_ACTIONS.has(actionId)
+}
+
+function hasOpenModalDialog(target: EventTarget | null): boolean {
+  if (target instanceof Element && target.closest('[role="dialog"][aria-modal="true"]')) {
+    return true
+  }
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))
+}
+
+function dispatchZoomAction(actionId: DocumentZoomCommand): boolean {
+  if (hasOfficeActionHandler(actionId)) {
+    return invokeOfficeAction(actionId, { source: 'keyboard' })
+  }
+  return invokeDocumentZoomCommand(actionId)
+}
+
+function isFormControlTag(target: HTMLElement): boolean {
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
 function isEditableElement(target: EventTarget | null): target is HTMLElement {
   if (!(target instanceof HTMLElement)) return false
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+  if (isFormControlTag(target)) {
     return true
   }
   return target.isContentEditable
@@ -66,7 +92,7 @@ function isEditableElement(target: EventTarget | null): target is HTMLElement {
 
 function isWordEditorContentTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+  if (isFormControlTag(target)) {
     return false
   }
   return Boolean(target.closest('.ProseMirror'))
@@ -108,10 +134,23 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
       if (target instanceof Element && target.closest('[data-shortcut-recorder]')) {
         return
       }
-      if (target instanceof Element && target.closest('[data-code-editor-root]')) {
+      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
         return
       }
-      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
+
+      if (target instanceof Element && target.closest('[data-code-editor-root]')) {
+        const resolved = resolveActionFromEvent(event, {
+          context: getActiveShortcutContext(),
+          chordOverrides: getChordOverrides(),
+          filterByContext: true,
+        })
+        if (!resolved || !isZoomAction(resolved.actionId) || hasOpenModalDialog(target)) {
+          return
+        }
+        if (dispatchZoomAction(resolved.actionId)) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
         return
       }
 
@@ -119,26 +158,33 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         Boolean(target instanceof Element && target.closest('[data-notepad-surface]'))
         || (getActiveShortcutContext() === 'word' && isWordEditorContentTarget(target))
 
+      const resolved = resolveActionFromEvent(event, {
+        context: getActiveShortcutContext(),
+        chordOverrides: getChordOverrides(),
+        filterByContext: true,
+      })
+      if (!resolved) {
+        return
+      }
+
       // Do not hijack native editing/formatting chords from non-editor inputs
       // (Agent Chat, FindBar, Search, Debug Console, dialogs, etc.).
-      if (isEditableElement(target) && !isPrimaryEditorSurface) {
-        const resolved = resolveActionFromEvent(event, {
-          context: getActiveShortcutContext(),
-          chordOverrides: getChordOverrides(),
-          filterByContext: true,
-        })
-        if (!resolved || NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
+      if (isEditableElement(target) && !isPrimaryEditorSurface && NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
+        return
+      }
+
+      if (isZoomAction(resolved.actionId)) {
+        if (hasOpenModalDialog(target)) {
           return
         }
-        if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
+        if (dispatchZoomAction(resolved.actionId)) {
           event.preventDefault()
           event.stopPropagation()
         }
         return
       }
 
-      const result = dispatchOfficeShortcut(event)
-      if (result.handled) {
+      if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
         event.preventDefault()
         event.stopPropagation()
       }

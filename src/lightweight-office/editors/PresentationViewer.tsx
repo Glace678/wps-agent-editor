@@ -571,27 +571,6 @@ export function PresentationViewer({
         return
       }
       if (isEditableTarget(event.target)) return
-
-      const hasZoomModifier = (event.ctrlKey || event.metaKey) && !event.altKey
-      if (hasZoomModifier && !isPresenting) {
-        const zoomInPressed = event.key === '+'
-          || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
-        if (zoomInPressed) {
-          event.preventDefault()
-          adjustZoom(ZOOM_STEP)
-          return
-        }
-        if (!event.shiftKey && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')) {
-          event.preventDefault()
-          adjustZoom(-ZOOM_STEP)
-          return
-        }
-        if (!event.shiftKey && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')) {
-          event.preventDefault()
-          setZoom(100)
-          return
-        }
-      }
       if (event.altKey || event.ctrlKey || event.metaKey) return
 
       if (['ArrowRight', 'ArrowDown', 'PageDown'].includes(event.key) || (isPresenting && (event.key === ' ' || event.key === 'Enter'))) {
@@ -612,7 +591,7 @@ export function PresentationViewer({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [adjustZoom, advancePresentation, currentSlide, editDialogMode, goToSlide, isPresenting, slideCount, startPresentation, stopPresentation])
+  }, [advancePresentation, currentSlide, editDialogMode, goToSlide, isPresenting, slideCount, startPresentation, stopPresentation])
 
   useEffect(() => {
     return () => {
