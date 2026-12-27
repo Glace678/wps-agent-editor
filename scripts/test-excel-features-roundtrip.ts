@@ -46,6 +46,7 @@ import {
 import {
   extractFallbackXlsxComments,
   extractXlsxCommentMetadata,
+  type FortuneCommentBox,
 } from '../src/lightweight-office/utils/xlsx-comments'
 import {
   applyFortuneConditionalFormats,
@@ -1315,7 +1316,8 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
     <comment ref="A1" authorId="0"><text><t>Populated A1 note</t></text></comment>
     <comment ref="B2" authorId="0"><text><t>Blank B2 &amp; &lt;entities&gt; &quot;quoted&quot; &apos;ok&apos; &#x2605;</t></text></comment>
     <comment ref="D5" authorId="0"><text><r><rPr><b/></rPr><t xml:space="preserve">Blank D5 </t></r><r><t>rich-text&#10;line 2</t></r></text></comment>
-    <comment ref="Z1000" authorId="0"><text><t>Out-of-rendered-grid comment</t></text></comment>
+    <comment ref="Z1000" authorId="0"><text><t>Within-budget high-row comment</t></text></comment>
+    <comment ref="XFD1048576" authorId="0"><text><t>Over-budget extreme comment</t></text></comment>
     <comment ref="INVALID" authorId="0"><text><t>Ignored malformed ref</t></text></comment>
     <comment ref="XFE1" authorId="0"><text><t>Ignored out-of-bounds ref</t></text></comment>
   </commentList>
@@ -1325,10 +1327,12 @@ async function assertBlankCellCommentsFallback(): Promise<void> {
 
   const importedSheets = await xlsxBufferToSheets(blankCommentBuffer)
   const importedSheet = importedSheets[0]
-  assert.equal(importedSheet.celldata?.length, 3, 'only A1, B2, D5 within sheet bounds should be imported')
+  assert.equal(importedSheet.celldata?.length, 4, 'A1, B2, D5, and within-budget Z1000 should be imported while XFD1048576 is bounded')
+  assert.ok((importedSheet.row ?? 0) >= 1000, 'sheet.row should expand to include within-budget Z1000 comment')
   assert.equal(importedSheet.celldata?.find((c) => c.r === 1 && c.c === 1)?.v?.ps?.value, 'Blank B2 & <entities> "quoted" \'ok\' \u2605')
   assert.equal(importedSheet.celldata?.find((c) => c.r === 4 && c.c === 3)?.v?.ps?.value, 'Blank D5 rich-text\nline 2')
-  assert.equal(importedSheet.celldata?.find((c) => c.r === 999 && c.c === 25), undefined, 'out-of-rendered-grid Z1000 comment must be bounded')
+  assert.equal(importedSheet.celldata?.find((c) => c.r === 999 && c.c === 25)?.v?.ps?.value, 'Within-budget high-row comment')
+  assert.equal(importedSheet.celldata?.find((c) => c.r === 1048575 && c.c === 16383), undefined, 'over-budget XFD1048576 comment must be bounded')
 
   // Round-trip preserves fallback comments.
   const reimportedSheets = await xlsxBufferToSheets(await sheetsToXlsxBuffer(importedSheets))
@@ -2657,6 +2661,240 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertChartsheetOffsetAndCommentMetadataRoundtrip(): Promise<void> {
+  // 1. Leading xl/chartsheets/sheet1.xml must NOT shift worksheet side-channel indices
+  //    (comments visibility, fallback comments like A100, and unbounded data validations).
+  const baseWb = new ExcelJS.Workbook()
+  const dataWs = baseWb.addWorksheet('DataSheet')
+  dataWs.getCell('A1').value = 'Header'
+  dataWs.getCell('A1').note = 'Pinned note on A1'
+  ;(dataWs as unknown as {
+    dataValidations: { add(address: string, validation: unknown): void }
+  }).dataValidations.add('A1', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['"yes,no"'],
+  })
+  const baseBuf = asArrayBuffer((await baseWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+
+  for (const omitRelType of [false, true]) {
+    const zip = await JSZip.loadAsync(baseBuf)
+    zip.file(
+      'xl/chartsheets/sheet1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    )
+    const wbXml = await zip.file('xl/workbook.xml')!.async('string')
+    zip.file(
+      'xl/workbook.xml',
+      wbXml.replace('<sheets>', '<sheets><sheet name="ChartTab" sheetId="99" r:id="rIdChart1"/>'),
+    )
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+    const patchedRelsXml = omitRelType
+      ? relsXml
+          .replace(
+            /<Relationship\b([^>]*\bId="[^"]+")[^>]*\bTarget="worksheets\/sheet1\.xml"[^>]*\/>/i,
+            '<Relationship$1 Target="/xl/worksheets/sheet1.xml"/>',
+          )
+          .replace(
+            '</Relationships>',
+            '<Relationship Id="rIdChart1" Target="/xl/chartsheets/sheet1.xml"/></Relationships>',
+          )
+      : relsXml.replace(
+          '</Relationships>',
+          '<Relationship Id="rIdChart1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>',
+        )
+    zip.file('xl/_rels/workbook.xml.rels', patchedRelsXml)
+
+    // Make A1:A1 validation whole-column A:A in raw XML so extractRawWorksheetDataValidations exercises index mapping.
+    const sheetXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+    zip.file(
+      'xl/worksheets/sheet1.xml',
+      sheetXml.replace('sqref="A1"', 'sqref="A:A"'),
+    )
+
+    // Add custom authors + high-row blank cell comment A100.
+    zip.file(
+      'xl/comments1.xml',
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <authors>
+    <author>Alice &amp; Co</author>
+    <author>Bob</author>
+  </authors>
+  <commentList>
+    <comment ref="A1" authorId="0"><text><t>Pinned note on A1</t></text></comment>
+    <comment ref="A100" authorId="1"><text><t>High row blank note</t></text></comment>
+  </commentList>
+</comments>`,
+    )
+
+    // Pin A1 with custom VML box size + anchor, and add anchor-only VML for A100.
+    const vmlXml = await zip.file('xl/drawings/vmlDrawing1.vml')!.async('string')
+    const patchedVml = vmlXml
+      .replace(
+        /width:[^;"]+pt;height:[^;"]+pt;z-index:1;visibility:hidden/i,
+        'width:180pt;height:120pt;z-index:1;visibility:visible',
+      )
+      .replace(
+        /<x:Anchor>[^<]*<\/x:Anchor>/i,
+        '<x:Anchor>1, 6, 0, 14, 4, 10, 8, 10</x:Anchor>',
+      )
+      .replace(
+        /(<x:Row>0<\/x:Row><x:Column>0<\/x:Column>)(<\/x:ClientData>)/i,
+        '$1<x:Visible/>$2',
+      )
+      .replace(
+        '</xml>',
+        '<v:shape id="_x0000_s1026" type="#_x0000_t202" style="position:absolute;visibility:hidden">'
+          + '<x:ClientData ObjectType="Note"><x:Anchor>1, 0, 99, 0, 4, 0, 104, 0</x:Anchor>'
+          + '<x:Row>99</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>',
+      )
+    zip.file('xl/drawings/vmlDrawing1.vml', patchedVml)
+
+    const buf = Uint8Array.from(await zip.generateAsync({ type: 'uint8array' })).buffer
+    const sheets = await xlsxBufferToSheets(buf)
+    assert.equal(sheets.length, 1, 'ExcelJS excludes chartsheets so only DataSheet is imported')
+    const sheet = sheets[0]
+    assert.equal(sheet.name, 'DataSheet')
+    assert.ok((sheet.row ?? 0) >= 100, 'sheet.row must expand to include A100 comment')
+
+    // Unbounded whole-column validation A:A must align with DataSheet (index 0).
+    assert.equal(sheet.dataVerification?.['0_0']?.value1, 'yes,no')
+    assert.equal(sheet.dataVerification?.['50_0']?.value1, 'yes,no')
+
+    // A1 comment keeps visibility, author, width/height (180pt=240px, 120pt=160px), and anchor.
+    const a1Ps = sheet.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps as FortuneCommentBox | undefined
+    assert.ok(a1Ps)
+    assert.equal(a1Ps.value, 'Pinned note on A1')
+    assert.equal(a1Ps.isShow, true)
+    assert.equal(a1Ps.author, 'Alice & Co')
+    assert.equal(a1Ps.width, 240)
+    assert.equal(a1Ps.height, 160)
+    assert.equal(a1Ps.anchor, '1, 6, 0, 14, 4, 10, 8, 10')
+
+    // A100 blank-cell comment is preserved with author and anchor-derived dimensions (3*64=192, 5*20=100).
+    const a100Ps = sheet.celldata?.find((c) => c.r === 99 && c.c === 0)?.v?.ps as FortuneCommentBox | undefined
+    assert.ok(a100Ps, 'A100 blank-cell comment must not be truncated')
+    assert.equal(a100Ps.value, 'High row blank note')
+    assert.equal(a100Ps.isShow, false)
+    assert.equal(a100Ps.author, 'Bob')
+    assert.equal(a100Ps.width, 192)
+    assert.equal(a100Ps.height, 100)
+    assert.equal(a100Ps.anchor, '1, 0, 99, 0, 4, 0, 104, 0')
+
+    if (!omitRelType) {
+      // Round-trip export -> inspect raw XML/VML -> re-import.
+      const exportedBuf = await sheetsToXlsxBuffer(sheets)
+      const exportedZip = await JSZip.loadAsync(exportedBuf)
+      const exportedCommentsXml = await exportedZip.file('xl/comments1.xml')!.async('string')
+      assert.match(exportedCommentsXml, /<author>Alice &amp; Co<\/author>/)
+      assert.match(exportedCommentsXml, /<author>Bob<\/author>/)
+      assert.match(exportedCommentsXml, /<comment\b[^>]*ref="A1"[^>]*authorId="0"/)
+      assert.match(exportedCommentsXml, /<comment\b[^>]*ref="A100"[^>]*authorId="1"/)
+
+      const exportedVmlXml = await exportedZip.file('xl/drawings/vmlDrawing1.vml')!.async('string')
+      assert.match(exportedVmlXml, /width:180pt/i)
+      assert.match(exportedVmlXml, /height:120pt/i)
+      assert.match(exportedVmlXml, /<x:Anchor>1, 6, 0, 14, 4, 10, 8, 10<\/x:Anchor>/)
+      assert.match(exportedVmlXml, /<x:Anchor>1, 0, 99, 0, 4, 0, 104, 0<\/x:Anchor>/)
+
+      const [reimported] = await xlsxBufferToSheets(exportedBuf)
+      const reA1 = reimported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps as FortuneCommentBox | undefined
+      const reA100 = reimported.celldata?.find((c) => c.r === 99 && c.c === 0)?.v?.ps as FortuneCommentBox | undefined
+      assert.equal(reA1?.author, 'Alice & Co')
+      assert.equal(reA1?.width, 240)
+      assert.equal(reA1?.height, 160)
+      assert.equal(reA1?.isShow, true)
+      assert.equal(reA100?.author, 'Bob')
+      assert.equal(reA100?.value, 'High row blank note')
+      assert.equal(reA100?.width, 192)
+      assert.equal(reA100?.height, 100)
+    }
+  }
+
+  // 2. Newly authored Fortune comment with custom size/author (no anchor) and default comment fallback.
+  const authoredSheets: Sheet[] = [{
+    name: 'AuthoredComments',
+    id: 'authored-comments',
+    order: 0,
+    status: 1,
+    row: 84,
+    column: 60,
+    celldata: [
+      {
+        r: 0,
+        c: 0,
+        v: {
+          v: 'Custom',
+          m: 'Custom',
+          ps: {
+            left: null,
+            top: null,
+            width: 300,
+            height: 150,
+            value: 'Sized note',
+            isShow: false,
+            author: 'Carol',
+          } as FortuneCommentBox,
+        },
+      },
+      {
+        r: 1,
+        c: 0,
+        v: {
+          v: 'Default',
+          m: 'Default',
+          ps: {
+            left: null,
+            top: null,
+            width: null,
+            height: null,
+            value: 'Default note',
+            isShow: false,
+          },
+        },
+      },
+    ],
+  }]
+  const authoredBuf = await sheetsToXlsxBuffer(authoredSheets)
+  const authoredZip = await JSZip.loadAsync(authoredBuf)
+  const authoredCommentsXml = await authoredZip.file('xl/comments1.xml')!.async('string')
+  assert.match(authoredCommentsXml, /<authors><author>Carol<\/author><author>Author<\/author><\/authors>/)
+  const authoredVmlXml = await authoredZip.file('xl/drawings/vmlDrawing1.vml')!.async('string')
+  assert.match(authoredVmlXml, /width:225pt/i)
+  assert.match(authoredVmlXml, /height:112\.5pt/i)
+
+  const [reAuthored] = await xlsxBufferToSheets(authoredBuf)
+  const reCustom = reAuthored.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps as FortuneCommentBox | undefined
+  assert.equal(reCustom?.author, 'Carol')
+  assert.equal(reCustom?.width, 300)
+  assert.equal(reCustom?.height, 150)
+
+  // 3. Missing <x:Anchor> and empty <authors/> fall back safely without crashing.
+  const missingMetaZip = await JSZip.loadAsync(baseBuf)
+  missingMetaZip.file(
+    'xl/comments1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors/><commentList><comment ref="A1" authorId="0"><text><t>No author note</t></text></comment></commentList></comments>',
+  )
+  const rawVml = await missingMetaZip.file('xl/drawings/vmlDrawing1.vml')!.async('string')
+  missingMetaZip.file(
+    'xl/drawings/vmlDrawing1.vml',
+    rawVml
+      .replace(/<x:Anchor>[\s\S]*?<\/x:Anchor>/gi, '')
+      .replace(/width:[^;"]+;?/gi, '')
+      .replace(/height:[^;"]+;?/gi, ''),
+  )
+  const [fallbackImported] = await xlsxBufferToSheets(
+    Uint8Array.from(await missingMetaZip.generateAsync({ type: 'uint8array' })).buffer,
+  )
+  const fallbackPs = fallbackImported.celldata?.find((c) => c.r === 0 && c.c === 0)?.v?.ps as FortuneCommentBox | undefined
+  assert.equal(fallbackPs?.value, 'No author note')
+  assert.equal(fallbackPs?.author, undefined)
+  assert.equal(fallbackPs?.width, null)
+  assert.equal(fallbackPs?.height, null)
+  assert.equal(fallbackPs?.anchor, undefined)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2671,6 +2909,7 @@ async function main() {
   await assertDateValidationOperatorsAndErrorMessages()
   await assertBlankCellCommentsFallback()
   await assertCommentVisibilityRoundtripAndDirtyTracking()
+  await assertChartsheetOffsetAndCommentMetadataRoundtrip()
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertTop10AverageAndUniqueCfRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()

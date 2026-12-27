@@ -76,6 +76,21 @@ async function run() {
   assert.equal(multiDetection.hasUnsupportedCharts, true)
   assert.equal(multiDetection.unsupportedChartCount, 2)
 
+  // 3b. Standalone chart sheet (xl/chartsheets/*.xml without xl/charts/*.xml) is detected,
+  //     while its _rels companion is not double-counted.
+  const chartSheetOnlyXlsx = await addZipEntries(plainXlsx, {
+    'xl/chartsheets/sheet1.xml': '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    'xl/chartsheets/_rels/sheet1.xml.rels': '<Relationships/>',
+  })
+  const chartSheetDetection = await detectUnsupportedXlsxCharts(chartSheetOnlyXlsx)
+  assert.equal(chartSheetDetection.hasUnsupportedCharts, true)
+  assert.equal(chartSheetDetection.unsupportedChartCount, 1)
+
+  const chartSheetImport = await xlsxBufferToSheetsWithMetadata(chartSheetOnlyXlsx)
+  assert.equal(chartSheetImport.hasUnsupportedCharts, true)
+  assert.equal(chartSheetImport.unsupportedChartCount, 1)
+  assert.ok(chartSheetImport.sheets.length >= 1)
+
   // 4. Corrupt / non-ZIP buffers containing "charts" text fail safely.
   const corruptBytes = new TextEncoder().encode('not-a-zip-but-mentions-xl/charts/chart1.xml')
   const corruptDetection = await detectUnsupportedXlsxCharts(

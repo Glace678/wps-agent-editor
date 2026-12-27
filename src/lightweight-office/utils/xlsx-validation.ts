@@ -5,6 +5,7 @@ import type { Sheet } from '@fortune-sheet/core'
 import {
   EXCEL_MAX_COLUMN,
   EXCEL_MAX_ROW,
+  extractWorkbookWorksheetPaths,
   indexToColumnLetters,
   parseCellAddress,
   validCellCoord,
@@ -248,11 +249,6 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
   return model
 }
 
-function normalizeWorkbookRelTarget(target: string): string {
-  const cleaned = target.replace(/^\/+/, '').replace(/^\.\//, '')
-  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
-}
-
 /** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
  *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
  *  collapses to `A1` during `workbook.xlsx.load`. */
@@ -266,28 +262,11 @@ export async function extractRawWorksheetDataValidations(
     return undefined
   }
 
-  const sheetPaths: string[] = []
   const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
   const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  if (workbookXml && relsXml) {
-    const relTargets = new Map<string, string>()
-    const relRe = /<Relationship\b([^>]*?)\/?>/g
-    let relMatch: RegExpExecArray | null
-    while ((relMatch = relRe.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(relMatch[1])
-      if (attrs.Id && attrs.Target) {
-        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
-      }
-    }
-    const sheetRe = /<sheet\b([^>]*?)\/?>/g
-    let sheetMatch: RegExpExecArray | null
-    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
-      const attrs = parseXmlAttributes(sheetMatch[1])
-      const relId = attrs['r:id'] ?? attrs.id
-      const target = relId ? relTargets.get(relId) : undefined
-      if (target) sheetPaths.push(target)
-    }
-  }
+  const sheetPaths = workbookXml && relsXml
+    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+    : []
 
   const overrides = new Map<number, Record<string, unknown>>()
   for (let index = 0; index < sheetPaths.length; index += 1) {

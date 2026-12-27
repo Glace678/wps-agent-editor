@@ -2,7 +2,18 @@ import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
 import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
-import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
+import {
+  EXCEL_MAX_COLUMN,
+  EXCEL_MAX_ROW,
+  MAX_RENDER_SHEET_CELLS,
+  MAX_RENDER_WORKBOOK_CELLS,
+  POINT_TO_PIXEL,
+  asArrayBuffer,
+  checkWorkbookRenderBudget,
+  ensureSheetId,
+  uniqueSheetName,
+  validCellCoord,
+} from './xlsx-coordinates'
 import {
   applyFortuneCellStyle,
   createFortuneStyleConverter,
@@ -24,8 +35,10 @@ import {
   applyCommentsToCelldata,
   applyFortuneCellComment,
   extractFortuneCellComment,
+  extractFortuneCommentExportPatch,
   extractXlsxCommentMetadata,
-  patchVisibleCommentsInXlsxBuffer,
+  patchCommentsInXlsxBuffer,
+  type XlsxCommentExportPatch,
 } from './xlsx-comments'
 import {
   applyFortuneSheetMerges,
@@ -329,7 +342,38 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   const {
     fallbackCommentsBySheet,
     visibleCommentsBySheet,
+    commentDetailsBySheet,
   } = await extractXlsxCommentMetadata(buffer)
+  const sheetDimensions: Array<[number, number]> = styledWorkbook.worksheets.map((sheet) => [
+    Math.max(sheet.rowCount + 49, 84),
+    Math.max(sheet.columnCount + 9, 60),
+  ])
+  let totalWorkbookRenderCells = sheetDimensions.reduce((sum, [rows, cols]) => sum + rows * cols, 0)
+  for (let order = 0; order < sheetDimensions.length; order += 1) {
+    const fallbackComments = fallbackCommentsBySheet.get(order)
+    if (!fallbackComments || fallbackComments.length === 0) continue
+    let [sheetRows, sheetCols] = sheetDimensions[order]
+    for (const comment of fallbackComments) {
+      if (!validCellCoord(comment.r, comment.c)) continue
+      const candidateRows = Math.min(EXCEL_MAX_ROW + 1, Math.max(sheetRows, comment.r + 1))
+      const candidateCols = Math.min(EXCEL_MAX_COLUMN + 1, Math.max(sheetCols, comment.c + 1))
+      if (candidateRows === sheetRows && candidateCols === sheetCols) continue
+      const candidateSheetCells = candidateRows * candidateCols
+      const nextTotalCells = totalWorkbookRenderCells - (sheetRows * sheetCols) + candidateSheetCells
+      if (
+        Number.isFinite(candidateSheetCells)
+        && candidateSheetCells <= MAX_RENDER_SHEET_CELLS
+        && Number.isFinite(nextTotalCells)
+        && nextTotalCells <= MAX_RENDER_WORKBOOK_CELLS
+      ) {
+        sheetRows = candidateRows
+        sheetCols = candidateCols
+        totalWorkbookRenderCells = nextTotalCells
+      }
+    }
+    sheetDimensions[order] = [sheetRows, sheetCols]
+  }
+  checkWorkbookRenderBudget(sheetDimensions)
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -355,6 +399,7 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
     const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
     const visibleCommentCoords = visibleCommentsBySheet.get(order)
+    const sheetCommentDetails = commentDetailsBySheet.get(order)
     // F2: single-pass traversal over includeEmpty rows/cells collects values,
     // styles, hyperlinks, comments, and borders together without 3x scans.
     const rowlen: Record<string, number> = {}
@@ -378,9 +423,10 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
         )
         if (borderEntry) borderInfo.push(borderEntry)
 
+        const commentCoord = `${r}_${c}`
         const ps = extractFortuneCellComment(
           styledCell,
-          visibleCommentCoords?.has(`${r}_${c}`) ?? false,
+          sheetCommentDetails?.get(commentCoord) ?? (visibleCommentCoords?.has(commentCoord) ?? false),
         )
         const rawValue = styledCell.value
         const isObjectValue = rawValue !== null && typeof rawValue === 'object'
@@ -499,12 +545,11 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
       })
     })
 
-    const sheetRows = Math.max(styledSheet.rowCount + 49, 84)
-    const sheetCols = Math.max(styledSheet.columnCount + 9, 60)
+    const [sheetRows, sheetCols] = sheetDimensions[order]
     const fallbackComments = fallbackCommentsBySheet.get(order)
     if (fallbackComments && fallbackComments.length > 0) {
       const boundedFallbackComments = fallbackComments.filter(
-        (comment) => comment.r >= 0 && comment.r < sheetRows && comment.c >= 0 && comment.c < sheetCols,
+        (comment) => validCellCoord(comment.r, comment.c) && comment.r < sheetRows && comment.c < sheetCols,
       )
       if (boundedFallbackComments.length > 0) {
         applyCommentsToCelldata(celldata, boundedFallbackComments)
@@ -604,7 +649,7 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
   }]
 
   const usedNames = new Set<string>()
-  const visibleCommentsBySheetId = new Map<number, Set<string>>()
+  const commentPatchesBySheetId = new Map<number, Map<string, XlsxCommentExportPatch>>()
   for (const [index, sheet] of orderedSheets.entries()) {
     const worksheet = workbook.addWorksheet(uniqueSheetName(sheet.name || `Sheet${index + 1}`, index, usedNames))
     if (sheet.hide === 1) worksheet.state = 'hidden'
@@ -650,13 +695,16 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
       }
       applyFortuneCellStyle(excelCell, entry.v)
       // wps_04 F2: cell comments.
-      if (applyFortuneCellComment(excelCell, entry.v) && entry.v?.ps?.isShow === true) {
-        let visibleCoords = visibleCommentsBySheetId.get(worksheet.id)
-        if (!visibleCoords) {
-          visibleCoords = new Set<string>()
-          visibleCommentsBySheetId.set(worksheet.id, visibleCoords)
+      if (applyFortuneCellComment(excelCell, entry.v)) {
+        const commentPatch = extractFortuneCommentExportPatch(entry.v)
+        if (commentPatch) {
+          let sheetPatches = commentPatchesBySheetId.get(worksheet.id)
+          if (!sheetPatches) {
+            sheetPatches = new Map<string, XlsxCommentExportPatch>()
+            commentPatchesBySheetId.set(worksheet.id, sheetPatches)
+          }
+          sheetPatches.set(coordKey, commentPatch)
         }
-        visibleCoords.add(coordKey)
       }
       wroteContent = true
     }
@@ -695,8 +743,8 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     workbook,
     asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
   )
-  const patchedCommentBuffer = await patchVisibleCommentsInXlsxBuffer(
-    visibleCommentsBySheetId,
+  const patchedCommentBuffer = await patchCommentsInXlsxBuffer(
+    commentPatchesBySheetId,
     patchedCfBuffer,
   )
   return patchAutoFilterCriteriaInXlsxBuffer(
