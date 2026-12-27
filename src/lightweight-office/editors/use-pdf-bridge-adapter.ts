@@ -1,4 +1,5 @@
 import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import {
   documentBridge,
   type DocumentEditResult,
@@ -431,9 +432,52 @@ async function loadTextLayerForBridge(
   }
 }
 
+export const PDF_EXTRACT_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+export interface PdfCachedExtractEntry {
+  client: MuPdfWorkerClient
+  epoch: number
+  text: string
+  lastAccessedAt: number
+}
+
+const pdfExtractTextEncoder = new TextEncoder()
+let nextPdfExtractCacheParticipantSeq = 0
+
+function isWithinPdfExtractCacheLimit(text: string): boolean {
+  // Every UTF-16 code unit encodes to at least 1 and at most 3 UTF-8 bytes
+  // (surrogate pairs are 2 code units -> 4 UTF-8 bytes = 2 bytes/unit).
+  if (text.length > PDF_EXTRACT_CACHE_MAX_BYTES) return false
+  if (text.length * 3 <= PDF_EXTRACT_CACHE_MAX_BYTES) return true
+  return pdfExtractTextEncoder.encode(text).byteLength <= PDF_EXTRACT_CACHE_MAX_BYTES
+}
+
+export function registerPdfExtractCacheEviction(
+  cachedExtractRef: MutableRefObject<PdfCachedExtractEntry | null>,
+  filePath: string,
+): () => void {
+  nextPdfExtractCacheParticipantSeq += 1
+  const participantId = `pdfBridgeExtractCache:${nextPdfExtractCacheParticipantSeq}:${filePath}`
+  return registerCacheEvictionParticipant({
+    id: participantId,
+    evictIdle: (maxAgeMs: number, now: number = Date.now()): number => {
+      const entry = cachedExtractRef.current
+      if (!entry) return 0
+      if (now - entry.lastAccessedAt >= maxAgeMs) {
+        cachedExtractRef.current = null
+        return 1
+      }
+      return 0
+    },
+    clear: () => {
+      cachedExtractRef.current = null
+    },
+  })
+}
+
 export function createPdfBridgeAdapter(
   getOptions: () => UsePdfBridgeAdapterOptions,
-  cachedExtractRef: MutableRefObject<{ client: MuPdfWorkerClient; epoch: number; text: string } | null> = { current: null },
+  cachedExtractRef: MutableRefObject<PdfCachedExtractEntry | null> = { current: null },
 ): PdfDocumentBridgeAdapter {
   const refreshPage = (client: MuPdfWorkerClient, pageIndex: number) => {
     const { bodyEditedPagesRef, forcedRerenderRef, textLayersRef, clientRef, setTextLayerVersion, setRenderDispatchTick } = getOptions()
@@ -530,13 +574,24 @@ export function createPdfBridgeAdapter(
       const client = clientRef.current
       if (!client) return ''
       const isDefaultFullRead = !readOptions?.startPage && !readOptions?.endPage && !readOptions?.search
+      const startEpoch = editEpochRef.current
       const cached = cachedExtractRef.current
-      if (isDefaultFullRead && cached && cached.client === client && cached.epoch === editEpochRef.current) {
+      if (isDefaultFullRead && cached && cached.client === client && cached.epoch === startEpoch) {
+        cached.lastAccessedAt = Date.now()
         return cached.text
       }
       const text = await client.extractText(readOptions)
-      if (isDefaultFullRead && clientRef.current === client) {
-        cachedExtractRef.current = { client, epoch: editEpochRef.current, text }
+      if (isDefaultFullRead && clientRef.current === client && editEpochRef.current === startEpoch) {
+        if (isWithinPdfExtractCacheLimit(text)) {
+          cachedExtractRef.current = {
+            client,
+            epoch: startEpoch,
+            text,
+            lastAccessedAt: Date.now(),
+          }
+        } else {
+          cachedExtractRef.current = null
+        }
       }
       return text
     },
@@ -1040,16 +1095,18 @@ export function createPdfBridgeAdapter(
 export function usePdfBridgeAdapter(options: UsePdfBridgeAdapterOptions): void {
   const latestRef = useRef(options)
   latestRef.current = options
-  const cachedExtractRef = useRef<{ client: MuPdfWorkerClient; epoch: number; text: string } | null>(null)
+  const cachedExtractRef = useRef<PdfCachedExtractEntry | null>(null)
 
   useEffect(() => {
     if (options.pages.length === 0) return
     const currentPath = options.filePath
     const adapter = createPdfBridgeAdapter(() => latestRef.current, cachedExtractRef)
+    const unregisterCache = registerPdfExtractCacheEviction(cachedExtractRef, currentPath)
 
     documentBridge.setPdfAdapter(adapter, currentPath)
 
     return () => {
+      unregisterCache()
       cachedExtractRef.current = null
       documentBridge.setPdfAdapter(null, currentPath)
     }

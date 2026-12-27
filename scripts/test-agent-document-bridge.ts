@@ -19,7 +19,10 @@ import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
+  PDF_EXTRACT_CACHE_MAX_BYTES,
+  registerPdfExtractCacheEviction,
   remapPdfLineSpans,
+  type PdfCachedExtractEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
 import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
@@ -3500,6 +3503,256 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyPdfExtractCacheEpochFencingAndEviction(): Promise<void> {
+  const makeOptions = (
+    client: MuPdfWorkerClient,
+    editEpochRef: { current: number },
+    filePath = 'synthetic.pdf',
+  ): UsePdfBridgeAdapterOptions => ({
+    filePath,
+    pages: [{ index: 0, width: 612, height: 792 }],
+    canAnnotate: true,
+    clientRef: { current: client },
+    pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+    currentPageRef: { current: 1 },
+    annotationsRef: { current: [] },
+    editEpochRef,
+    queuedEditsRef: { current: 0 },
+    mutationQueueRef: { current: Promise.resolve() },
+    bodyEditedPagesRef: { current: new Set() },
+    forcedRerenderRef: { current: new Set() },
+    textLayersRef: { current: new Map() },
+    setTextLayerVersion: () => {},
+    setRenderDispatchTick: () => {},
+    applyMutationResult: () => {},
+    eligibleFontFaces: [],
+    selectFontFace: () => ({
+      family: 'Helvetica',
+      fullName: 'Helvetica',
+      postscriptName: 'Helvetica',
+      style: 'Regular',
+      bold: false,
+      italic: false,
+      source: 'builtin',
+    } as unknown as SystemFontFace),
+    upsertText: async () => ({
+      annotations: [],
+      dirty: true,
+      canUndo: true,
+      canRedo: false,
+    }),
+    withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+  })
+
+  // 1. Concurrent edit TOCTOU fencing: pre-edit extractText must never poison post-edit epoch.
+  let resolveFirstExtract!: (text: string) => void
+  let extractCalls = 0
+  const toctouClient = {
+    extractText: () => {
+      extractCalls += 1
+      if (extractCalls === 1) {
+        return new Promise<string>((resolve) => {
+          resolveFirstExtract = resolve
+        })
+      }
+      return Promise.resolve('v2-post-edit')
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const editEpochRef = { current: 1 }
+  const cachedExtractRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const toctouOptions = makeOptions(toctouClient, editEpochRef, 'toctou.pdf')
+  const toctouAdapter = createPdfBridgeAdapter(() => toctouOptions, cachedExtractRef)
+
+  const inFlightRead = toctouAdapter.readDocument()
+  assert.equal(extractCalls, 1)
+
+  // Simulate user edit incrementing editEpochRef while extractText is in flight.
+  editEpochRef.current += 1
+  resolveFirstExtract('v1-pre-edit')
+
+  assert.equal(await inFlightRead, 'v1-pre-edit')
+  assert.equal(cachedExtractRef.current, null, 'stale pre-edit extraction must not populate cache under new epoch')
+
+  // Subsequent read must re-invoke extractText and cache the post-edit text under epoch 2.
+  assert.equal(await toctouAdapter.readDocument(), 'v2-post-edit')
+  assert.equal(extractCalls, 2)
+  const cachedAfterEdit = (cachedExtractRef as { current: PdfCachedExtractEntry | null }).current
+  assert.equal(cachedAfterEdit?.epoch, 2)
+  assert.equal(cachedAfterEdit?.text, 'v2-post-edit')
+
+  // Cache hit at epoch 2 does not invoke extractText again.
+  assert.equal(await toctouAdapter.readDocument(), 'v2-post-edit')
+  assert.equal(extractCalls, 2)
+
+  // 2. Out-of-order slow read from an older epoch must not clobber a newer epoch's cached entry.
+  let resolveSlowOldRead!: (text: string) => void
+  let orderCalls = 0
+  const orderClient = {
+    extractText: () => {
+      orderCalls += 1
+      if (orderCalls === 1) {
+        return new Promise<string>((resolve) => {
+          resolveSlowOldRead = resolve
+        })
+      }
+      return Promise.resolve('v3-fresh')
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const orderEpochRef = { current: 10 }
+  const orderCacheRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const orderOptions = makeOptions(orderClient, orderEpochRef, 'order.pdf')
+  const orderAdapter = createPdfBridgeAdapter(() => orderOptions, orderCacheRef)
+
+  const slowOldPromise = orderAdapter.readDocument()
+  orderEpochRef.current = 11
+  assert.equal(await orderAdapter.readDocument(), 'v3-fresh')
+  assert.equal(orderCacheRef.current?.epoch, 11)
+  assert.equal(orderCacheRef.current?.text, 'v3-fresh')
+
+  resolveSlowOldRead('v2-stale-slow')
+  assert.equal(await slowOldPromise, 'v2-stale-slow')
+  assert.equal(orderCacheRef.current?.epoch, 11, 'slow older-epoch read must not overwrite newer cache entry')
+  assert.equal(orderCacheRef.current?.text, 'v3-fresh')
+
+  // 3. 4 MiB UTF-8 byte cap enforcement (exact boundary, ASCII oversize, and multi-byte UTF-8 oversize).
+  assert.equal(PDF_EXTRACT_CACHE_MAX_BYTES, 4 * 1024 * 1024)
+  let capText = 'A'.repeat(PDF_EXTRACT_CACHE_MAX_BYTES)
+  let capExtractCalls = 0
+  const capClient = {
+    extractText: async () => {
+      capExtractCalls += 1
+      return capText
+    },
+  } as unknown as MuPdfWorkerClient
+  const capEpochRef = { current: 1 }
+  const capCacheRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const capOptions = makeOptions(capClient, capEpochRef, 'cap.pdf')
+  const capAdapter = createPdfBridgeAdapter(() => capOptions, capCacheRef)
+
+  // Exactly 4 MiB is cached.
+  assert.equal((await capAdapter.readDocument()).length, PDF_EXTRACT_CACHE_MAX_BYTES)
+  assert.equal(capExtractCalls, 1)
+  assert.ok(capCacheRef.current !== null, 'exact 4 MiB text should be cached')
+  assert.equal((await capAdapter.readDocument()).length, PDF_EXTRACT_CACHE_MAX_BYTES)
+  assert.equal(capExtractCalls, 1, 'cached 4 MiB text should serve subsequent read from cache')
+
+  // 4 MiB + 1 ASCII byte bypasses cache (and clears previous entry) while returning full text.
+  capEpochRef.current += 1
+  capText = 'B'.repeat(PDF_EXTRACT_CACHE_MAX_BYTES + 1)
+  const oversizedAscii = await capAdapter.readDocument()
+  assert.equal(oversizedAscii.length, PDF_EXTRACT_CACHE_MAX_BYTES + 1)
+  assert.equal(capCacheRef.current, null, 'ASCII text exceeding 4 MiB must not be cached')
+  assert.equal(capExtractCalls, 2)
+  assert.equal((await capAdapter.readDocument()).length, PDF_EXTRACT_CACHE_MAX_BYTES + 1)
+  assert.equal(capExtractCalls, 3, 'uncached oversized read must re-invoke extractText')
+
+  // Multi-byte UTF-8 string whose JS length < 4 MiB but UTF-8 byte length > 4 MiB bypasses cache.
+  capEpochRef.current += 1
+  const cjkCount = Math.floor(PDF_EXTRACT_CACHE_MAX_BYTES / 3) + 1
+  assert.ok(cjkCount < PDF_EXTRACT_CACHE_MAX_BYTES)
+  assert.ok(new TextEncoder().encode('中'.repeat(cjkCount)).byteLength > PDF_EXTRACT_CACHE_MAX_BYTES)
+  capText = '中'.repeat(cjkCount)
+  const oversizedUtf8 = await capAdapter.readDocument()
+  assert.equal(oversizedUtf8.length, cjkCount)
+  assert.equal(capCacheRef.current, null, 'multi-byte UTF-8 text exceeding 4 MiB must not be cached')
+
+  // 4. Idle eviction, lastAccessedAt refresh on cache hit, hidden-window clear, and multi-instance cleanup.
+  const tab1CacheRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const tab2CacheRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  let tab1Calls = 0
+  let tab2Calls = 0
+  const tab1Client = {
+    extractText: async () => {
+      tab1Calls += 1
+      return `tab1-doc-${tab1Calls}`
+    },
+  } as unknown as MuPdfWorkerClient
+  const tab2Client = {
+    extractText: async () => {
+      tab2Calls += 1
+      return `tab2-doc-${tab2Calls}`
+    },
+  } as unknown as MuPdfWorkerClient
+  const tab1Options = makeOptions(tab1Client, { current: 1 }, 'shared.pdf')
+  const tab2Options = makeOptions(tab2Client, { current: 1 }, 'shared.pdf')
+  const tab1Adapter = createPdfBridgeAdapter(() => tab1Options, tab1CacheRef)
+  const tab2Adapter = createPdfBridgeAdapter(() => tab2Options, tab2CacheRef)
+
+  const beforeIds = new Set(getRegisteredCacheParticipantIds())
+  const unregisterTab1 = registerPdfExtractCacheEviction(tab1CacheRef, 'shared.pdf')
+  const unregisterTab2 = registerPdfExtractCacheEviction(tab2CacheRef, 'shared.pdf')
+
+  try {
+    const addedIds = getRegisteredCacheParticipantIds().filter((id) => !beforeIds.has(id))
+    assert.equal(addedIds.length, 2, 'two PDF tabs with the same path must register distinct participant IDs')
+    assert.notEqual(addedIds[0], addedIds[1])
+
+    assert.equal(await tab1Adapter.readDocument(), 'tab1-doc-1')
+    assert.equal(await tab2Adapter.readDocument(), 'tab2-doc-1')
+    assert.ok(tab1CacheRef.current !== null && tab2CacheRef.current !== null)
+
+    // Backdate tab1 and tab2 to test idle eviction and hit-refresh behavior.
+    const baseTime = 1_000_000
+    tab1CacheRef.current!.lastAccessedAt = baseTime
+    tab2CacheRef.current!.lastAccessedAt = baseTime
+
+    // Not yet idle at baseTime + 999 with maxAgeMs = 1000.
+    assert.equal(evictIdleCaches(1_000, baseTime + 999), 0)
+    assert.ok(tab1CacheRef.current !== null && tab2CacheRef.current !== null)
+
+    // Cache hit refreshes tab1.lastAccessedAt to current Date.now(), so idle sweep at baseTime + 1000 evicts only tab2.
+    assert.equal(await tab1Adapter.readDocument(), 'tab1-doc-1')
+    assert.equal(tab1Calls, 1)
+    assert.ok(tab1CacheRef.current!.lastAccessedAt > baseTime)
+
+    const evictedCount = evictIdleCaches(1_000, baseTime + 1_000)
+    assert.equal(evictedCount, 1, 'idle sweep should evict only the stale tab2 entry')
+    assert.ok(tab1CacheRef.current !== null, 'recently accessed tab1 cache must survive idle sweep')
+    assert.equal(tab2CacheRef.current, null, 'idle tab2 cache must be evicted')
+
+    // Subsequent idle sweep at the same timestamp returns 0.
+    assert.equal(evictIdleCaches(1_000, baseTime + 1_000), 0)
+
+    // Repopulate tab2, then clearAllRegisteredCaches() simulates hidden-window eviction.
+    assert.equal(await tab2Adapter.readDocument(), 'tab2-doc-2')
+    assert.ok(tab1CacheRef.current !== null && tab2CacheRef.current !== null)
+
+    clearAllRegisteredCaches()
+    assert.equal(tab1CacheRef.current, null, 'clearAllRegisteredCaches must release tab1 cache')
+    assert.equal(tab2CacheRef.current, null, 'clearAllRegisteredCaches must release tab2 cache')
+
+    // Unregistering tab1 leaves tab2 participant active; unregistering tab2 cleans up completely.
+    assert.equal(await tab1Adapter.readDocument(), 'tab1-doc-2')
+    assert.equal(await tab2Adapter.readDocument(), 'tab2-doc-3')
+    unregisterTab1()
+    const remainingIds = getRegisteredCacheParticipantIds().filter((id) => !beforeIds.has(id))
+    assert.equal(remainingIds.length, 1, 'unregistering tab1 must keep tab2 participant registered')
+
+    clearAllRegisteredCaches()
+    assert.ok(tab1CacheRef.current !== null, 'unregistered tab1 should no longer be managed by global clear')
+    assert.equal(tab2CacheRef.current, null, 'still-registered tab2 should be cleared by global clear')
+  } finally {
+    unregisterTab1()
+    unregisterTab2()
+    tab1CacheRef.current = null
+    tab2CacheRef.current = null
+  }
+
+  const afterCleanupIds = getRegisteredCacheParticipantIds().filter((id) => !beforeIds.has(id))
+  assert.equal(afterCleanupIds.length, 0, 'all PDF extract cache participants must be removed on cleanup')
+
+  // 5. Source guard confirming usePdfBridgeAdapter wires registration and cleanup inside useEffect.
+  const pdfBridgeSrc = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/editors/use-pdf-bridge-adapter.ts'),
+    'utf8',
+  )
+  assert.match(pdfBridgeSrc, /registerCacheEvictionParticipant\(/)
+  assert.match(pdfBridgeSrc, /const unregisterCache = registerPdfExtractCacheEviction\(cachedExtractRef, currentPath\)/)
+  assert.match(pdfBridgeSrc, /unregisterCache\(\)/)
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3519,6 +3772,7 @@ async function main(): Promise<void> {
   await verifyBatchPrevalidationAndPerFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
+  await verifyPdfExtractCacheEpochFencingAndEviction()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
