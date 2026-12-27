@@ -152,6 +152,7 @@ impl AgentRuntime {
         &self,
         request_id: String,
         run_id: &str,
+        instance_id: u64,
         window_label: &str,
     ) -> (
         oneshot::Receiver<AppResult<Value>>,
@@ -162,6 +163,7 @@ impl AgentRuntime {
             request_id.clone(),
             PendingDocumentCommand {
                 run_id: run_id.to_owned(),
+                instance_id,
                 window_label: window_label.to_owned(),
                 sender,
             },
@@ -177,6 +179,7 @@ impl AgentRuntime {
         &self,
         window: &WebviewWindow,
         run_id: &str,
+        instance_id: u64,
         agent: &AgentConfig,
         call: &ParsedToolCall,
         cancellation: &CancellationToken,
@@ -197,11 +200,11 @@ impl AgentRuntime {
         prepared.operation_id = Some(operation_id.clone());
         prepared.action = Some(call.tool.clone());
         prepared.phase = Some("prepared".to_owned());
-        self.emit_event(window, &prepared)?;
+        self.emit_event(window, instance_id, &prepared)?;
 
         let request_id = Uuid::new_v4().to_string();
         let (receiver, _pending_guard) =
-            self.register_pending_document(request_id.clone(), run_id, window.label());
+            self.register_pending_document(request_id.clone(), run_id, instance_id, window.label());
 
         window
             .emit_to(
@@ -223,7 +226,7 @@ impl AgentRuntime {
                 operation_id,
                 action: &call.tool,
             },
-            |event| self.emit_event(window, event),
+            |event| self.emit_event(window, instance_id, event),
             |target| {
                 let payload = match target {
                     CancelTarget::Run(cancelled_run_id) => json!({ "runId": cancelled_run_id }),
@@ -526,7 +529,7 @@ mod tests {
             let request_id = format!("req-drop-{i}");
             let fut = async {
                 let (receiver, _pending_guard) =
-                    runtime.register_pending_document(request_id.clone(), "run-1", "main");
+                    runtime.register_pending_document(request_id.clone(), "run-1", 1, "main");
                 assert!(runtime.pending_documents.lock().contains_key(&request_id));
                 let _ = await_document_result(receiver, &cancellation).await;
             };
@@ -554,7 +557,7 @@ mod tests {
         let request_id = "req-accepted".to_owned();
 
         let (receiver, pending_guard) =
-            runtime.register_pending_document(request_id.clone(), "run-1", "main");
+            runtime.register_pending_document(request_id.clone(), "run-1", 1, "main");
         runtime
             .accept_document_result(&request_id, "main", json!({ "success": true }))
             .unwrap();

@@ -21,6 +21,7 @@ pub(super) async fn run_directed_agent_task(
         runtime,
         window,
         run_id,
+        instance_id,
         ..
     } = context;
 
@@ -32,10 +33,10 @@ pub(super) async fn run_directed_agent_task(
 
     let mut start = AgentCollaborationEvent::new(run_id, "run-start");
     start.content = Some(task.clone());
-    runtime.emit_event(window, &start)?;
+    runtime.emit_event(window, instance_id, &start)?;
     let mut created = AgentCollaborationEvent::new(run_id, "task-created").for_agent(&root);
     created.content = Some(task.clone());
-    runtime.emit_event(window, &created)?;
+    runtime.emit_event(window, instance_id, &created)?;
 
     let director_prompt = format!(
         "You are the director Agent of a {peer_count}-Agent collaboration. Plan the task, delegate sub-tasks to the peer Agents best suited for them (repeated and follow-up delegations are allowed), wait for the returned results, and then write the final answer yourself. You may also use document tools directly. Never fabricate a peer result; only use results returned by delegate_task.\n\nOriginal task:\n{task}",
@@ -69,7 +70,9 @@ pub(super) async fn run_directed_agent_task(
         &counters,
         context.cancellation.is_cancelled(),
     )?;
-    runtime.emit_terminal_event(window, &terminal_event).await?;
+    runtime
+        .emit_terminal_event(window, instance_id, &terminal_event)
+        .await?;
     Ok(results)
 }
 

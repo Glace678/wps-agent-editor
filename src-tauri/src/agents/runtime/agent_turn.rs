@@ -6,6 +6,7 @@ pub(super) async fn prepare_agent_turn(
     files: &FileServices,
     window_label: &str,
     run_id: &str,
+    instance_id: u64,
     cancellation: &CancellationToken,
     agent: &AgentConfig,
     messages: Vec<ChatMessage>,
@@ -63,6 +64,7 @@ pub(super) async fn prepare_agent_turn(
 
     runtime.emit_event_for_window(
         window_label,
+        instance_id,
         &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
     )?;
     Ok((invocation_token, provider_messages))
@@ -78,6 +80,7 @@ pub async fn run_agent_chat(
         files,
         window,
         run_id,
+        instance_id,
         cancellation,
     } = context;
     let AgentChatInput {
@@ -92,6 +95,7 @@ pub async fn run_agent_chat(
         files,
         window.label(),
         run_id,
+        instance_id,
         cancellation,
         agent,
         messages,
@@ -114,7 +118,7 @@ pub async fn run_agent_chat(
             let mut event = AgentCollaborationEvent::new(run_id, "agent-stream").for_agent(agent);
             event.operation_id = Some(stream_operation_id.clone());
             event.content = Some(delta.to_owned());
-            runtime.emit_event(window, &event)
+            runtime.emit_event(window, instance_id, &event)
         };
         let response = provider::complete_streaming(
             provider_store,
@@ -138,7 +142,7 @@ pub async fn run_agent_chat(
             Some(format!("message:{}:{invocation_token}:{round}", agent.id));
         message_event.content = Some(response_text.clone());
         message_event.cache_usage = Some(response.usage);
-        runtime.emit_event(window, &message_event)?;
+        runtime.emit_event(window, instance_id, &message_event)?;
 
         let calls = parse_tool_calls(&response_text)?;
         if calls.is_empty() {
@@ -152,7 +156,7 @@ pub async fn run_agent_chat(
             stripped.operation_id =
                 Some(format!("message:{}:{invocation_token}:stripped", agent.id));
             stripped.content = Some(response_text.clone());
-            runtime.emit_event(window, &stripped)?;
+            runtime.emit_event(window, instance_id, &stripped)?;
             break;
         }
         if round == MAX_TOOL_ROUNDS {
@@ -166,7 +170,7 @@ pub async fn run_agent_chat(
                 AgentCollaborationEvent::new(run_id, "agent-message").for_agent(agent);
             limited.operation_id = Some(format!("message:{}:{invocation_token}:limit", agent.id));
             limited.content = Some(response_text.clone());
-            runtime.emit_event(window, &limited)?;
+            runtime.emit_event(window, instance_id, &limited)?;
             let result = AgentTaskResult::from_agent(
                 agent,
                 invocation_token.to_owned(),
@@ -179,7 +183,9 @@ pub async fn run_agent_chat(
             complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
             complete.content = Some(response_text);
             complete.cache_usage = Some(total_usage);
-            runtime.emit_terminal_event(window, &complete).await?;
+            runtime
+                .emit_terminal_event(window, instance_id, &complete)
+                .await?;
             return Ok(result);
         }
         if calls.len() > MAX_TOOLS_PER_ROUND
@@ -203,7 +209,7 @@ pub async fn run_agent_chat(
             )?;
             let result = if is_document_tool(&call.tool) {
                 runtime
-                    .execute_document_tool(window, run_id, agent, &call, cancellation)
+                    .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
                     .await?
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
@@ -215,6 +221,7 @@ pub async fn run_agent_chat(
                                 files,
                                 window,
                                 run_id,
+                                instance_id,
                                 cancellation,
                             },
                             agent,
@@ -249,7 +256,7 @@ pub async fn run_agent_chat(
                 .clone();
             tool_event.args = Some(safe_args.clone());
             tool_event.result = Some(result.clone());
-            runtime.emit_event(window, &tool_event)?;
+            runtime.emit_event(window, instance_id, &tool_event)?;
             if is_document_tool(&call.tool) {
                 executed_tools.push(ExecutedToolCall {
                     tool: call.tool.clone(),
@@ -293,7 +300,9 @@ pub async fn run_agent_chat(
     complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
     complete.content = Some(response_text);
     complete.cache_usage = Some(total_usage);
-    runtime.emit_terminal_event(window, &complete).await?;
+    runtime
+        .emit_terminal_event(window, instance_id, &complete)
+        .await?;
     Ok(result)
 }
 

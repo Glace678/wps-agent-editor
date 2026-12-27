@@ -12,7 +12,10 @@ use std::{
     collections::{HashMap, HashSet},
     io::{Cursor, Read, Seek},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -140,6 +143,7 @@ Peers (agentId / name / role / model):
 "#;
 
 struct ActiveRun {
+    instance_id: u64,
     window_label: String,
     cancellation: CancellationToken,
     /// Dedicated bounded queue for non-stream control events (lifecycle,
@@ -155,8 +159,73 @@ struct ActiveRun {
 
 struct PendingDocumentCommand {
     run_id: String,
+    instance_id: u64,
     window_label: String,
     sender: oneshot::Sender<AppResult<Value>>,
+}
+
+/// RAII guard owning one active run instance (`(run_id, instance_id)`).
+///
+/// Normal callers should await [`ActiveRunGuard::finish`] so the event
+/// forwarder drains queued terminal frames within `FORWARDER_DRAIN_TIMEOUT`.
+/// If the owning future is dropped early at any `.await` point, `Drop`
+/// synchronously removes this instance from `active_runs` (without affecting
+/// any newer instance reusing the same `run_id`), aborts its forwarder, and
+/// cancels its pending document commands.
+pub struct ActiveRunGuard<'a> {
+    runtime: &'a AgentRuntime,
+    run_id: String,
+    instance_id: u64,
+    cancellation: CancellationToken,
+    finished: bool,
+}
+
+impl ActiveRunGuard<'_> {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    pub async fn finish(mut self) {
+        self.finished = true;
+        self.runtime
+            .finish_run(&self.run_id, self.instance_id)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn finish_with_timeout(mut self, drain_timeout: Duration) {
+        self.finished = true;
+        self.runtime
+            .finish_run_with_timeout(&self.run_id, self.instance_id, drain_timeout)
+            .await;
+    }
+}
+
+impl Drop for ActiveRunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.runtime
+                .abort_run_instance(&self.run_id, self.instance_id);
+        }
+    }
+}
+
+struct AbortForwarderOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortForwarderOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 /// One cached rendered attachment result, tracked with a last-used timestamp so
@@ -179,6 +248,7 @@ struct AttachmentSession {
 
 #[derive(Default)]
 pub struct AgentRuntime {
+    next_instance_id: AtomicU64,
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
     attachment_cache: Mutex<HashMap<String, AttachmentSession>>,
@@ -197,7 +267,7 @@ impl AgentRuntime {
         requested_run_id: &str,
         window_label: &str,
         events: Channel<AgentCollaborationEvent>,
-    ) -> AppResult<(String, CancellationToken)> {
+    ) -> AppResult<ActiveRunGuard<'_>> {
         let run_id = normalized_id(Some(requested_run_id), "run")?;
         let cancellation = CancellationToken::new();
         let mut runs = self.active_runs.lock();
@@ -213,6 +283,7 @@ impl AgentRuntime {
                 format!("Maximum of {MAX_ACTIVE_RUNS} concurrent Agent runs reached"),
             ));
         }
+        let instance_id = self.next_instance_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let stream_buffer = Arc::new(StreamBuffer::new(MAX_STREAM_BUFFER_BYTES));
         let forwarder = spawn_event_forwarder(
@@ -225,6 +296,7 @@ impl AgentRuntime {
         runs.insert(
             run_id.clone(),
             ActiveRun {
+                instance_id,
                 window_label: window_label.to_owned(),
                 cancellation: cancellation.clone(),
                 control_tx,
@@ -232,24 +304,78 @@ impl AgentRuntime {
                 forwarder,
             },
         );
-        Ok((run_id, cancellation))
+        Ok(ActiveRunGuard {
+            runtime: self,
+            run_id,
+            instance_id,
+            cancellation,
+            finished: false,
+        })
     }
 
-    pub async fn finish_run(&self, run_id: &str) {
-        self.finish_run_with_timeout(run_id, FORWARDER_DRAIN_TIMEOUT)
+    fn take_active_run_instance(&self, run_id: &str, instance_id: u64) -> Option<ActiveRun> {
+        let mut runs = self.active_runs.lock();
+        if runs
+            .get(run_id)
+            .is_some_and(|run| run.instance_id == instance_id)
+        {
+            runs.remove(run_id)
+        } else {
+            None
+        }
+    }
+
+    fn take_pending_documents_for_instance(
+        &self,
+        run_id: &str,
+        instance_id: u64,
+    ) -> Vec<PendingDocumentCommand> {
+        let mut commands = self.pending_documents.lock();
+        let request_ids = commands
+            .iter()
+            .filter_map(|(request_id, pending)| {
+                (pending.run_id == run_id && pending.instance_id == instance_id)
+                    .then_some(request_id.clone())
+            })
+            .collect::<Vec<_>>();
+        request_ids
+            .into_iter()
+            .filter_map(|request_id| commands.remove(&request_id))
+            .collect()
+    }
+
+    fn abort_run_instance(&self, run_id: &str, instance_id: u64) {
+        let removed = self.take_active_run_instance(run_id, instance_id);
+        if let Some(run) = removed {
+            run.cancellation.cancel();
+            run.forwarder.abort();
+        }
+        let pending = self.take_pending_documents_for_instance(run_id, instance_id);
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
+        }
+    }
+
+    pub async fn finish_run(&self, run_id: &str, instance_id: u64) {
+        self.finish_run_with_timeout(run_id, instance_id, FORWARDER_DRAIN_TIMEOUT)
             .await;
     }
 
-    async fn finish_run_with_timeout(&self, run_id: &str, drain_timeout: Duration) {
-        let removed = self.active_runs.lock().remove(run_id);
-        {
-            let mut pending = self.pending_documents.lock();
-            pending.retain(|_, command| command.run_id != run_id);
+    async fn finish_run_with_timeout(
+        &self,
+        run_id: &str,
+        instance_id: u64,
+        drain_timeout: Duration,
+    ) {
+        let removed = self.take_active_run_instance(run_id, instance_id);
+        let pending = self.take_pending_documents_for_instance(run_id, instance_id);
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
         }
         let Some(ActiveRun {
             control_tx,
             stream_buffer,
-            mut forwarder,
+            forwarder,
             ..
         }) = removed
         else {
@@ -258,16 +384,30 @@ impl AgentRuntime {
         // Drop the control sender so the forwarder flushes any remaining
         // buffered stream deltas and exits once control_rx drains.
         drop(control_tx);
-        match tokio::time::timeout(drain_timeout, &mut forwarder).await {
-            Ok(Ok(())) => {}
+        let mut forwarder_guard = AbortForwarderOnDrop(Some(forwarder));
+        let drain_result = tokio::time::timeout(
+            drain_timeout,
+            forwarder_guard
+                .0
+                .as_mut()
+                .expect("forwarder handle present before drain"),
+        )
+        .await;
+        match drain_result {
+            Ok(Ok(())) => {
+                forwarder_guard.0 = None;
+            }
             Ok(Err(error)) => {
+                forwarder_guard.0 = None;
                 log::warn!("Agent event forwarder task failed for run {run_id}: {error}");
             }
             Err(_) => {
                 log::warn!(
                     "Timed out waiting for agent event forwarder to drain for run {run_id}; aborting forwarder"
                 );
-                forwarder.abort();
+                if let Some(handle) = forwarder_guard.0.take() {
+                    handle.abort();
+                }
             }
         }
         let dropped = stream_buffer.dropped_chars();
@@ -299,12 +439,14 @@ impl AgentRuntime {
     where
         F: FnOnce() -> AppResult<()>,
     {
-        let run = self
-            .active_runs
-            .lock()
-            .get(run_id)
-            .map(|run| (run.window_label.clone(), run.cancellation.clone()));
-        let Some((owner_label, cancellation)) = run else {
+        let run = self.active_runs.lock().get(run_id).map(|run| {
+            (
+                run.instance_id,
+                run.window_label.clone(),
+                run.cancellation.clone(),
+            )
+        });
+        let Some((instance_id, owner_label, cancellation)) = run else {
             return Ok(false);
         };
         if owner_label != window_label {
@@ -319,7 +461,9 @@ impl AgentRuntime {
             let request_ids = commands
                 .iter()
                 .filter_map(|(request_id, pending)| {
-                    (pending.run_id == run_id && pending.window_label == window_label)
+                    (pending.run_id == run_id
+                        && pending.instance_id == instance_id
+                        && pending.window_label == window_label)
                         .then_some(request_id.clone())
                 })
                 .collect::<Vec<_>>();
@@ -354,9 +498,9 @@ impl AgentRuntime {
             run.forwarder.abort();
         }
 
-        let removed_ids = removed_runs
+        let removed_instance_ids = removed_runs
             .iter()
-            .map(|(run_id, _)| run_id.as_str())
+            .map(|(_, run)| run.instance_id)
             .collect::<HashSet<_>>();
         let pending = {
             let mut commands = self.pending_documents.lock();
@@ -364,7 +508,7 @@ impl AgentRuntime {
                 .iter()
                 .filter_map(|(request_id, pending)| {
                     (pending.window_label == window_label
-                        || removed_ids.contains(pending.run_id.as_str()))
+                        || removed_instance_ids.contains(&pending.instance_id))
                     .then_some(request_id.clone())
                 })
                 .collect::<Vec<_>>();
@@ -473,12 +617,17 @@ impl AgentRuntime {
         event: AgentDocumentEvent,
         window: &WebviewWindow,
     ) -> AppResult<()> {
-        let owner_window_label = self
+        let active_run = self
             .active_runs
             .lock()
             .get(&event.run_id)
-            .map(|run| run.window_label.clone());
-        if owner_window_label.as_deref() != Some(window.label()) {
+            .map(|run| (run.instance_id, run.window_label.clone()));
+        let Some((instance_id, owner_window_label)) = active_run else {
+            return Err(AppError::denied(
+                "Document events must belong to an active run in the current window",
+            ));
+        };
+        if owner_window_label != window.label() {
             return Err(AppError::denied(
                 "Document events must belong to an active run in the current window",
             ));
@@ -498,38 +647,52 @@ impl AgentRuntime {
         collaboration.position = event.position;
         collaboration.range = event.range;
         collaboration.message = event.message;
-        self.emit_event(window, &collaboration)
+        self.emit_event(window, instance_id, &collaboration)
     }
 
     pub async fn emit_error(
         &self,
         window: &WebviewWindow,
         run_id: &str,
+        instance_id: u64,
         error: &AppError,
     ) -> AppResult<()> {
-        self.emit_error_for_window(window.label(), run_id, error)
+        self.emit_error_for_window(window.label(), run_id, instance_id, error)
             .await
     }
 
-    pub async fn emit_cancelled(&self, window: &WebviewWindow, run_id: &str) -> AppResult<()> {
-        self.emit_cancelled_for_window(window.label(), run_id).await
+    pub async fn emit_cancelled(
+        &self,
+        window: &WebviewWindow,
+        run_id: &str,
+        instance_id: u64,
+    ) -> AppResult<()> {
+        self.emit_cancelled_for_window(window.label(), run_id, instance_id)
+            .await
     }
 
     async fn emit_error_for_window(
         &self,
         window_label: &str,
         run_id: &str,
+        instance_id: u64,
         error: &AppError,
     ) -> AppResult<()> {
         let mut event = AgentCollaborationEvent::new(run_id, "error");
         event.error = Some(error.message.clone());
-        self.emit_terminal_event_for_window(window_label, &event)
+        self.emit_terminal_event_for_window(window_label, instance_id, &event)
             .await
     }
 
-    async fn emit_cancelled_for_window(&self, window_label: &str, run_id: &str) -> AppResult<()> {
+    async fn emit_cancelled_for_window(
+        &self,
+        window_label: &str,
+        run_id: &str,
+        instance_id: u64,
+    ) -> AppResult<()> {
         self.emit_terminal_event_for_window(
             window_label,
+            instance_id,
             &AgentCollaborationEvent::new(run_id, "run-cancelled"),
         )
         .await
@@ -538,19 +701,22 @@ impl AgentRuntime {
     async fn emit_terminal_event(
         &self,
         window: &WebviewWindow,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
-        self.emit_terminal_event_for_window(window.label(), event)
+        self.emit_terminal_event_for_window(window.label(), instance_id, event)
             .await
     }
 
     pub(super) async fn emit_terminal_event_for_window(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
         self.emit_terminal_event_for_window_with_timeout(
             window_label,
+            instance_id,
             event,
             TERMINAL_EVENT_SEND_TIMEOUT,
         )
@@ -560,11 +726,12 @@ impl AgentRuntime {
     async fn emit_terminal_event_for_window_with_timeout(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
         timeout: Duration,
     ) -> AppResult<()> {
         let (control_tx, _stream_buffer, seq, outbound) =
-            self.prepare_outbound_event(window_label, event)?;
+            self.prepare_outbound_event(window_label, instance_id, event)?;
         match control_tx
             .send_timeout(
                 ControlFrame {
@@ -587,12 +754,22 @@ impl AgentRuntime {
         }
     }
 
-    fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
-        self.emit_event_for_window(window.label(), event)
+    fn emit_event(
+        &self,
+        window: &WebviewWindow,
+        instance_id: u64,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        self.emit_event_for_window(window.label(), instance_id, event)
     }
 
-    pub(super) fn set_stream_peer_count(&self, run_id: &str, peer_count: usize) {
-        if let Some(run) = self.active_runs.lock().get(run_id) {
+    pub(super) fn set_stream_peer_count(&self, run_id: &str, instance_id: u64, peer_count: usize) {
+        if let Some(run) = self
+            .active_runs
+            .lock()
+            .get(run_id)
+            .filter(|run| run.instance_id == instance_id)
+        {
             run.stream_buffer.set_active_peers(peer_count);
         }
     }
@@ -600,6 +777,7 @@ impl AgentRuntime {
     fn prepare_outbound_event(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<(
         mpsc::Sender<ControlFrame>,
@@ -607,12 +785,13 @@ impl AgentRuntime {
         u64,
         AgentCollaborationEvent,
     )> {
-        let (run_window_label, control_tx, stream_buffer) = self
+        let (run_instance_id, run_window_label, control_tx, stream_buffer) = self
             .active_runs
             .lock()
             .get(&event.run_id)
             .map(|run| {
                 (
+                    run.instance_id,
                     run.window_label.clone(),
                     run.control_tx.clone(),
                     Arc::clone(&run.stream_buffer),
@@ -624,6 +803,12 @@ impl AgentRuntime {
                     "The Agent run is no longer active",
                 )
             })?;
+        if run_instance_id != instance_id {
+            return Err(AppError::new(
+                codes::AGENT_RUN_EXPIRED,
+                "The Agent run is no longer active",
+            ));
+        }
         if run_window_label != window_label {
             return Err(AppError::denied(
                 "Agent events can only be sent to the run's owning window",
@@ -638,10 +823,11 @@ impl AgentRuntime {
     pub(super) fn emit_event_for_window(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
         let (control_tx, stream_buffer, seq, outbound) =
-            self.prepare_outbound_event(window_label, event)?;
+            self.prepare_outbound_event(window_label, instance_id, event)?;
         if outbound.event_type == "agent-stream" {
             if control_tx.is_closed() {
                 return Err(AppError::new(
@@ -700,6 +886,7 @@ pub struct AgentExecutionContext<'a> {
     pub files: &'a FileServices,
     pub window: &'a WebviewWindow,
     pub run_id: &'a str,
+    pub instance_id: u64,
     pub cancellation: &'a CancellationToken,
 }
 

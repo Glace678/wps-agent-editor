@@ -6,17 +6,19 @@ use super::*;
 async fn active_run_ids_are_unique_until_finished() {
     let runtime = AgentRuntime::default();
     let channel = || Channel::new(|_| Ok(()));
-    let (run_id, _) = runtime.begin_run("run-1", "main", channel()).unwrap();
-    assert_eq!(run_id, "run-1");
+    let run = runtime.begin_run("run-1", "main", channel()).unwrap();
+    assert_eq!(run.run_id(), "run-1");
     assert_eq!(
         runtime
             .begin_run("run-1", "main", channel())
-            .unwrap_err()
+            .err()
+            .expect("duplicate run id should fail")
             .code,
         "run-already-active"
     );
-    runtime.finish_run("run-1").await;
-    assert!(runtime.begin_run("run-1", "main", channel()).is_ok());
+    run.finish().await;
+    let run_again = runtime.begin_run("run-1", "main", channel()).unwrap();
+    run_again.finish().await;
 }
 
 #[tokio::test]
@@ -24,26 +26,29 @@ async fn begin_run_enforces_max_active_runs_cap() {
     let runtime = AgentRuntime::default();
     let channel = || Channel::new(|_| Ok(()));
 
+    let mut guards = Vec::with_capacity(MAX_ACTIVE_RUNS);
     for index in 0..MAX_ACTIVE_RUNS {
         let id = format!("run-cap-{index}");
-        assert!(runtime.begin_run(&id, "main", channel()).is_ok());
+        guards.push(runtime.begin_run(&id, "main", channel()).unwrap());
     }
 
     let err = runtime
         .begin_run("run-cap-overflow", "main", channel())
-        .unwrap_err();
+        .err()
+        .expect("exceeding MAX_ACTIVE_RUNS should fail");
     assert_eq!(err.code, codes::SESSION_LIMIT);
 
     // Finishing one run immediately restores a slot.
-    runtime.finish_run("run-cap-0").await;
-    assert!(runtime
+    let first = guards.remove(0);
+    first.finish().await;
+    let overflow = runtime
         .begin_run("run-cap-overflow", "main", channel())
-        .is_ok());
+        .unwrap();
 
-    for index in 1..MAX_ACTIVE_RUNS {
-        runtime.finish_run(&format!("run-cap-{index}")).await;
+    for guard in guards {
+        guard.finish().await;
     }
-    runtime.finish_run("run-cap-overflow").await;
+    overflow.finish().await;
 }
 
 fn decode_channel_event(body: tauri::ipc::InvokeResponseBody) -> Value {
@@ -68,24 +73,28 @@ async fn finish_run_drains_queued_events_and_terminal_frame_before_returning() {
         Ok(())
     });
 
-    let (run_id, _) = runtime.begin_run("run-drain", "main", channel).unwrap();
-    let mut start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    let run = runtime.begin_run("run-drain", "main", channel).unwrap();
+    let mut start = AgentCollaborationEvent::new(run.run_id(), "agent-start");
     start.agent_id = Some("agent-1".to_owned());
-    runtime.emit_event_for_window("main", &start).unwrap();
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
 
-    let mut delta = AgentCollaborationEvent::new(&run_id, "agent-stream");
+    let mut delta = AgentCollaborationEvent::new(run.run_id(), "agent-stream");
     delta.agent_id = Some("agent-1".to_owned());
     delta.operation_id = Some("stream:agent-1:op1".to_owned());
     delta.content = Some("partial".to_owned());
-    runtime.emit_event_for_window("main", &delta).unwrap();
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &delta)
+        .unwrap();
 
     let terminal_error = AppError::internal("provider failed");
     runtime
-        .emit_error_for_window("main", &run_id, &terminal_error)
+        .emit_error_for_window("main", run.run_id(), run.instance_id(), &terminal_error)
         .await
         .unwrap();
 
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 
     let frames = delivered.lock().clone();
     let types: Vec<&str> = frames
@@ -109,20 +118,23 @@ async fn channel_send_failure_cancels_active_run_promptly() {
         )))
     });
 
-    let (run_id, cancellation) = runtime
+    let run = runtime
         .begin_run("run-disconnect", "main", channel)
         .unwrap();
+    let cancellation = run.cancellation().clone();
     assert!(!cancellation.is_cancelled());
 
-    let event = AgentCollaborationEvent::new(&run_id, "agent-start");
-    runtime.emit_event_for_window("main", &event).unwrap();
+    let event = AgentCollaborationEvent::new(run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &event)
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(1), cancellation.cancelled())
         .await
         .expect("forwarder should cancel active run promptly on Channel::send error");
     assert!(cancellation.is_cancelled());
 
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -149,10 +161,12 @@ async fn stream_burst_coalesces_without_control_backpressure_and_preserves_order
         Ok(())
     });
 
-    let (run_id, _) = runtime.begin_run("run-burst", "main", channel).unwrap();
+    let run = runtime.begin_run("run-burst", "main", channel).unwrap();
 
-    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
-    runtime.emit_event_for_window("main", &start).unwrap();
+    let start = AgentCollaborationEvent::new(run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
         .await
         .expect("forwarder should enter stalled Channel::send");
@@ -161,18 +175,20 @@ async fn stream_burst_coalesces_without_control_backpressure_and_preserves_order
     for index in 0..200 {
         let chunk = format!("t{index}-");
         expected_stream.push_str(&chunk);
-        let mut delta = AgentCollaborationEvent::new(&run_id, "agent-stream");
+        let mut delta = AgentCollaborationEvent::new(run.run_id(), "agent-stream");
         delta.agent_id = Some("agent-1".to_owned());
         delta.operation_id = Some("stream:agent-1:round0".to_owned());
         delta.content = Some(chunk);
-        runtime.emit_event_for_window("main", &delta).unwrap();
+        runtime
+            .emit_event_for_window("main", run.instance_id(), &delta)
+            .unwrap();
     }
 
-    let mut message = AgentCollaborationEvent::new(&run_id, "agent-message");
+    let mut message = AgentCollaborationEvent::new(run.run_id(), "agent-message");
     message.agent_id = Some("agent-1".to_owned());
     message.content = Some(expected_stream.clone());
     runtime
-        .emit_event_for_window("main", &message)
+        .emit_event_for_window("main", run.instance_id(), &message)
         .expect("control event must not fail with EVENT_BACKPRESSURE after stream burst");
 
     {
@@ -180,7 +196,7 @@ async fn stream_burst_coalesces_without_control_backpressure_and_preserves_order
         *lock.lock().unwrap() = true;
         cvar.notify_all();
     }
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 
     let frames = delivered.lock().clone();
     let types: Vec<&str> = frames
@@ -222,26 +238,30 @@ async fn stream_buffer_cap_bounds_memory_and_accounts_dropped_chars() {
         Ok(())
     });
 
-    let (run_id, _) = runtime.begin_run("run-cap", "main", channel).unwrap();
+    let run = runtime.begin_run("run-cap", "main", channel).unwrap();
 
-    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
-    runtime.emit_event_for_window("main", &start).unwrap();
+    let start = AgentCollaborationEvent::new(run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
         .await
         .expect("forwarder should enter stalled Channel::send");
 
     let chunk = "a".repeat(1024);
     for _ in 0..80 {
-        let mut delta = AgentCollaborationEvent::new(&run_id, "agent-stream");
+        let mut delta = AgentCollaborationEvent::new(run.run_id(), "agent-stream");
         delta.agent_id = Some("agent-1".to_owned());
         delta.operation_id = Some("stream:agent-1:cap".to_owned());
         delta.content = Some(chunk.clone());
-        runtime.emit_event_for_window("main", &delta).unwrap();
+        runtime
+            .emit_event_for_window("main", run.instance_id(), &delta)
+            .unwrap();
     }
 
     let (buffered, dropped) = {
         let runs = runtime.active_runs.lock();
-        let active = runs.get(&run_id).expect("run should still be active");
+        let active = runs.get(run.run_id()).expect("run should still be active");
         (
             active.stream_buffer.buffered_bytes(),
             active.stream_buffer.dropped_chars(),
@@ -259,7 +279,7 @@ async fn stream_buffer_cap_bounds_memory_and_accounts_dropped_chars() {
         *lock.lock().unwrap() = true;
         cvar.notify_all();
     }
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 
     let frames = delivered.lock().clone();
     assert_eq!(frames.len(), 2);
@@ -277,9 +297,10 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let runtime = Arc::new(AgentRuntime::default());
-    let (run_id, cancellation) = runtime
+    let run = runtime
         .begin_run("run-cancel", "main", Channel::new(|_| Ok(())))
         .unwrap();
+    let cancellation = run.cancellation().clone();
 
     let (tx_target, rx_target) = oneshot::channel();
     let (tx_other, mut rx_other) = oneshot::channel();
@@ -288,7 +309,8 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
         pending.insert(
             "req-target".to_owned(),
             PendingDocumentCommand {
-                run_id: run_id.clone(),
+                run_id: run.run_id().to_owned(),
+                instance_id: run.instance_id(),
                 window_label: "main".to_owned(),
                 sender: tx_target,
             },
@@ -297,6 +319,7 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
             "req-other".to_owned(),
             PendingDocumentCommand {
                 run_id: "run-other".to_owned(),
+                instance_id: run.instance_id() + 100,
                 window_label: "main".to_owned(),
                 sender: tx_other,
             },
@@ -319,7 +342,7 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
 
     let mut emit_lock_free = false;
     let cancelled = runtime
-        .cancel_run_with_emitter(&run_id, "main", || {
+        .cancel_run_with_emitter(run.run_id(), "main", || {
             emit_lock_free = runtime.pending_documents.try_lock().is_some();
             Ok(())
         })
@@ -334,20 +357,23 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
     assert!(runtime.pending_documents.lock().contains_key("req-other"));
     assert!(!runtime.pending_documents.lock().contains_key("req-target"));
     assert!(rx_other.try_recv().is_err());
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 }
 
 #[tokio::test]
 async fn finish_run_aborts_stalled_forwarder_and_cancel_window_cleans_up() {
     let runtime = AgentRuntime::default();
-    let (run_id, cancellation) = runtime
+    let first_run = runtime
         .begin_run("run-window-cleanup", "main", Channel::new(|_| Ok(())))
         .unwrap();
+    let run_id = first_run.run_id().to_owned();
+    let cancellation = first_run.cancellation().clone();
     assert_eq!(runtime.cancel_window("main"), 1);
     assert!(cancellation.is_cancelled());
-    assert!(runtime
+    drop(first_run);
+    let second_run = runtime
         .begin_run(&run_id, "main", Channel::new(|_| Ok(())))
-        .is_ok());
+        .unwrap();
 
     // Hold an extra control_tx clone so the forwarder cannot observe disconnect
     // and must be aborted by `finish_run_with_timeout`.
@@ -359,14 +385,14 @@ async fn finish_run_aborts_stalled_forwarder_and_cancel_window_cleans_up() {
         .control_tx
         .clone();
     let started = std::time::Instant::now();
-    runtime
-        .finish_run_with_timeout(&run_id, Duration::from_millis(50))
+    second_run
+        .finish_with_timeout(Duration::from_millis(50))
         .await;
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(runtime
+    let third_run = runtime
         .begin_run(&run_id, "main", Channel::new(|_| Ok(())))
-        .is_ok());
-    runtime.finish_run(&run_id).await;
+        .unwrap();
+    third_run.finish().await;
 }
 
 fn test_agent(id: &str, name: &str) -> AgentConfig {
@@ -598,7 +624,7 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
         Ok(())
     });
 
-    let (run_id, _) = runtime
+    let run = runtime
         .begin_run("run-delegate-err", "main", channel)
         .unwrap();
     let target = test_agent("peer-fail", "Peer Fail");
@@ -607,7 +633,8 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     let outcome = settle_delegation_result(
         &runtime,
         "main",
-        &run_id,
+        run.run_id(),
+        run.instance_id(),
         &target,
         &counters,
         Err(AppError::new(codes::PROVIDER_ERROR, "upstream 502")),
@@ -638,7 +665,8 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     let cancelled = settle_delegation_result(
         &runtime,
         "main",
-        &run_id,
+        run.run_id(),
+        run.instance_id(),
         &target,
         &counters,
         Err(provider::cancelled_error()),
@@ -652,7 +680,8 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     let raced_err = settle_delegation_result(
         &runtime,
         "main",
-        &run_id,
+        run.run_id(),
+        run.instance_id(),
         &target,
         &counters,
         Err(AppError::new(codes::PROVIDER_ERROR, "socket closed")),
@@ -674,7 +703,8 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     let raced_ok = settle_delegation_result(
         &runtime,
         "main",
-        &run_id,
+        run.run_id(),
+        run.instance_id(),
         &completed_peer,
         &counters,
         Ok(completed_result),
@@ -692,7 +722,7 @@ async fn delegation_error_records_failure_and_emits_scoped_error_event() {
     );
     assert_eq!(counters.lock().failures.len(), 1);
 
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
     assert!(rx.try_recv().is_err());
 }
 
@@ -1074,29 +1104,33 @@ async fn terminal_events_wait_across_brief_stall_and_deliver_in_order() {
         Ok(())
     });
 
-    let (run_id, _) = runtime
+    let run = runtime
         .begin_run("run-terminal-brief-stall", "main", channel)
         .unwrap();
 
     // First frame enters the stalled IPC callback.
-    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
-    runtime.emit_event_for_window("main", &start).unwrap();
+    let start = AgentCollaborationEvent::new(run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
         .await
         .expect("forwarder should enter stalled Channel::send");
 
     // Fill all 128 control queue slots while the forwarder is blocked.
     for index in 0..CONTROL_QUEUE_CAPACITY {
-        let mut doc_event = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+        let mut doc_event = AgentCollaborationEvent::new(run.run_id(), "document-cursor-moved");
         doc_event.message = Some(format!("cursor-{index}"));
-        runtime.emit_event_for_window("main", &doc_event).unwrap();
+        runtime
+            .emit_event_for_window("main", run.instance_id(), &doc_event)
+            .unwrap();
     }
 
     // Non-terminal emission remains non-blocking and fails immediately.
-    let overflow_non_terminal = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+    let overflow_non_terminal = AgentCollaborationEvent::new(run.run_id(), "document-cursor-moved");
     assert_eq!(
         runtime
-            .emit_event_for_window("main", &overflow_non_terminal)
+            .emit_event_for_window("main", run.instance_id(), &overflow_non_terminal)
             .unwrap_err()
             .code,
         codes::EVENT_BACKPRESSURE
@@ -1113,21 +1147,21 @@ async fn terminal_events_wait_across_brief_stall_and_deliver_in_order() {
 
     let terminal_error = AppError::internal("transient stall error");
     runtime
-        .emit_error_for_window("main", &run_id, &terminal_error)
+        .emit_error_for_window("main", run.run_id(), run.instance_id(), &terminal_error)
         .await
         .expect("error terminal event should wait across brief stall");
     runtime
-        .emit_cancelled_for_window("main", &run_id)
+        .emit_cancelled_for_window("main", run.run_id(), run.instance_id())
         .await
         .expect("run-cancelled terminal event should wait across brief stall");
-    let complete = AgentCollaborationEvent::new(&run_id, "run-complete");
+    let complete = AgentCollaborationEvent::new(run.run_id(), "run-complete");
     runtime
-        .emit_terminal_event_for_window("main", &complete)
+        .emit_terminal_event_for_window("main", run.instance_id(), &complete)
         .await
         .expect("run-complete terminal event should wait across brief stall");
 
     unblocker.await.unwrap();
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 
     let frames = delivered.lock().clone();
     assert_eq!(frames.len(), 1 + CONTROL_QUEUE_CAPACITY + 3);
@@ -1165,25 +1199,34 @@ async fn terminal_event_times_out_on_permanent_stall_and_finish_run_aborts_clean
         Ok(())
     });
 
-    let (run_id, _) = runtime
+    let run = runtime
         .begin_run("run-terminal-permanent-stall", "main", channel)
         .unwrap();
 
-    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
-    runtime.emit_event_for_window("main", &start).unwrap();
+    let start = AgentCollaborationEvent::new(run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
         .await
         .expect("forwarder should enter stalled Channel::send");
 
     for _ in 0..CONTROL_QUEUE_CAPACITY {
-        let doc_event = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
-        runtime.emit_event_for_window("main", &doc_event).unwrap();
+        let doc_event = AgentCollaborationEvent::new(run.run_id(), "document-cursor-moved");
+        runtime
+            .emit_event_for_window("main", run.instance_id(), &doc_event)
+            .unwrap();
     }
 
-    let complete = AgentCollaborationEvent::new(&run_id, "run-complete");
+    let complete = AgentCollaborationEvent::new(run.run_id(), "run-complete");
     let send_started = std::time::Instant::now();
     let err = runtime
-        .emit_terminal_event_for_window_with_timeout("main", &complete, Duration::from_millis(60))
+        .emit_terminal_event_for_window_with_timeout(
+            "main",
+            run.instance_id(),
+            &complete,
+            Duration::from_millis(60),
+        )
         .await
         .expect_err("terminal event should time out on permanently stalled channel");
     assert_eq!(err.code, codes::EVENT_BACKPRESSURE);
@@ -1191,9 +1234,7 @@ async fn terminal_event_times_out_on_permanent_stall_and_finish_run_aborts_clean
     assert!(send_started.elapsed() < Duration::from_secs(1));
 
     let finish_started = std::time::Instant::now();
-    runtime
-        .finish_run_with_timeout(&run_id, Duration::from_millis(60))
-        .await;
+    run.finish_with_timeout(Duration::from_millis(60)).await;
     assert!(finish_started.elapsed() < Duration::from_secs(1));
 
     // Release the test condvar gate after finish_run returns so the aborted
@@ -1215,20 +1256,23 @@ async fn terminal_event_returns_expired_immediately_when_channel_disconnects() {
         )))
     });
 
-    let (run_id, cancellation) = runtime
+    let run = runtime
         .begin_run("run-terminal-disconnect", "main", channel)
         .unwrap();
+    let cancellation = run.cancellation().clone();
 
     let control_tx = runtime
         .active_runs
         .lock()
-        .get(&run_id)
+        .get(run.run_id())
         .expect("run should exist")
         .control_tx
         .clone();
 
-    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
-    runtime.emit_event_for_window("main", &start).unwrap();
+    let start = AgentCollaborationEvent::new(run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(1), cancellation.cancelled())
         .await
@@ -1237,10 +1281,15 @@ async fn terminal_event_returns_expired_immediately_when_channel_disconnects() {
         .await
         .expect("forwarder should drop control_rx after exiting");
 
-    let complete = AgentCollaborationEvent::new(&run_id, "run-complete");
+    let complete = AgentCollaborationEvent::new(run.run_id(), "run-complete");
     let started = std::time::Instant::now();
     let err = runtime
-        .emit_terminal_event_for_window_with_timeout("main", &complete, Duration::from_secs(5))
+        .emit_terminal_event_for_window_with_timeout(
+            "main",
+            run.instance_id(),
+            &complete,
+            Duration::from_secs(5),
+        )
         .await
         .expect_err("terminal event should fail immediately when channel is disconnected");
     assert_eq!(err.code, codes::AGENT_RUN_EXPIRED);
@@ -1250,7 +1299,7 @@ async fn terminal_event_returns_expired_immediately_when_channel_disconnects() {
         started.elapsed()
     );
 
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 }
 
 #[test]
@@ -1314,10 +1363,10 @@ async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
         Ok(())
     });
 
-    let (run_id, cancellation) = runtime
+    let run = runtime
         .begin_run("run-pre-cancelled", owner, channel)
         .unwrap();
-    cancellation.cancel();
+    run.cancellation().cancel();
 
     let agent = test_agent("agent-1", "Writer");
     let message = ChatMessage {
@@ -1330,8 +1379,9 @@ async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
         &runtime,
         &files,
         owner,
-        &run_id,
-        &cancellation,
+        run.run_id(),
+        run.instance_id(),
+        run.cancellation(),
         &agent,
         vec![message],
         "conv-pre-cancelled-turn",
@@ -1342,7 +1392,7 @@ async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
     .unwrap_err();
 
     assert_eq!(error.code, codes::CANCELLED);
-    runtime.finish_run(&run_id).await;
+    run.finish().await;
 
     let frames = delivered.lock().clone();
     assert!(
@@ -1362,15 +1412,17 @@ async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
 #[tokio::test]
 async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_document_lock() {
     let runtime = Arc::new(AgentRuntime::default());
-    let (run_id, cancellation) = runtime
+    let run = runtime
         .begin_run("run-reload-active", "main", Channel::new(|_| Ok(())))
         .unwrap();
+    let cancellation = run.cancellation().clone();
 
     let (tx, rx) = oneshot::channel();
     runtime.pending_documents.lock().insert(
         "req-reload-1".to_owned(),
         PendingDocumentCommand {
-            run_id: run_id.clone(),
+            run_id: run.run_id().to_owned(),
+            instance_id: run.instance_id(),
             window_label: "main".to_owned(),
             sender: tx,
         },
@@ -1424,9 +1476,10 @@ async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_documen
 #[tokio::test]
 async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_removes_it() {
     let runtime = AgentRuntime::default();
-    let (run_id, _) = runtime
+    let first_run = runtime
         .begin_run("run-lock-entry", "main", Channel::new(|_| Ok(())))
         .unwrap();
+    let run_id = first_run.run_id().to_owned();
     let original_lock = runtime.document_lock("main").await;
     assert!(runtime.document_locks.lock().contains_key("main"));
 
@@ -1438,9 +1491,208 @@ async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_re
 
     // Re-running on the surviving window label and then destroying the window
     // removes the document_locks entry.
-    let _ = runtime
+    let _second_run = runtime
         .begin_run(&run_id, "main", Channel::new(|_| Ok(())))
         .unwrap();
     assert_eq!(runtime.cancel_window("main"), 1);
     assert!(!runtime.document_locks.lock().contains_key("main"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_window_runs_then_same_run_id_reentry_isolates_old_instance() {
+    let runtime = AgentRuntime::default();
+    let old_delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let old_delivered_clone = Arc::clone(&old_delivered);
+    let old_channel = Channel::new(move |body| {
+        old_delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let new_delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let new_delivered_clone = Arc::clone(&new_delivered);
+    let new_channel = Channel::new(move |body| {
+        new_delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let old_run = runtime
+        .begin_run("run-shared", "main", old_channel)
+        .unwrap();
+    let old_instance_id = old_run.instance_id();
+
+    // Window reload removes old_run from active_runs while old task is still winding down.
+    assert_eq!(runtime.cancel_window_runs("main"), 1);
+    assert!(old_run.cancellation().is_cancelled());
+
+    // New run starts immediately reusing the exact same run_id.
+    let new_run = runtime
+        .begin_run("run-shared", "main", new_channel)
+        .unwrap();
+    let new_instance_id = new_run.instance_id();
+    assert!(new_instance_id > old_instance_id);
+
+    // Register a pending document command owned by new_run.
+    let (new_doc_tx, mut new_doc_rx) = oneshot::channel();
+    runtime.pending_documents.lock().insert(
+        "req-new-run".to_owned(),
+        PendingDocumentCommand {
+            run_id: new_run.run_id().to_owned(),
+            instance_id: new_instance_id,
+            window_label: "main".to_owned(),
+            sender: new_doc_tx,
+        },
+    );
+
+    // Old task wind-down calls must all fail as AGENT_RUN_EXPIRED or be no-ops.
+    let stale_cancel_err = runtime
+        .emit_cancelled_for_window("main", old_run.run_id(), old_instance_id)
+        .await
+        .expect_err("stale instance emit_cancelled must return AGENT_RUN_EXPIRED");
+    assert_eq!(stale_cancel_err.code, codes::AGENT_RUN_EXPIRED);
+
+    let stale_error_err = runtime
+        .emit_error_for_window(
+            "main",
+            old_run.run_id(),
+            old_instance_id,
+            &AppError::internal("old task error"),
+        )
+        .await
+        .expect_err("stale instance emit_error must return AGENT_RUN_EXPIRED");
+    assert_eq!(stale_error_err.code, codes::AGENT_RUN_EXPIRED);
+
+    let stale_event = AgentCollaborationEvent::new(old_run.run_id(), "agent-start");
+    let stale_event_err = runtime
+        .emit_event_for_window("main", old_instance_id, &stale_event)
+        .expect_err("stale instance emit_event must return AGENT_RUN_EXPIRED");
+    assert_eq!(stale_event_err.code, codes::AGENT_RUN_EXPIRED);
+
+    // Both explicit finish_run and dropping old_run must not touch new_run.
+    runtime.finish_run(old_run.run_id(), old_instance_id).await;
+    drop(old_run);
+
+    // Verify new_run's ActiveRun and pending_documents remain intact.
+    {
+        let runs = runtime.active_runs.lock();
+        let active = runs
+            .get("run-shared")
+            .expect("new_run must still be active after old instance cleanup");
+        assert_eq!(active.instance_id, new_instance_id);
+        assert!(!active.cancellation.is_cancelled());
+    }
+    assert!(
+        runtime.pending_documents.lock().contains_key("req-new-run"),
+        "new_run pending_documents entry must not be evicted by old instance"
+    );
+    assert!(
+        new_doc_rx.try_recv().is_err(),
+        "new_run pending document waiter must not be cancelled by old instance"
+    );
+
+    // Verify new_run can continue emitting events and finishes cleanly.
+    let new_start = AgentCollaborationEvent::new(new_run.run_id(), "agent-start");
+    runtime
+        .emit_event_for_window("main", new_instance_id, &new_start)
+        .unwrap();
+    let new_complete = AgentCollaborationEvent::new(new_run.run_id(), "run-complete");
+    runtime
+        .emit_terminal_event_for_window("main", new_instance_id, &new_complete)
+        .await
+        .unwrap();
+    new_run.finish().await;
+
+    let frames = new_delivered.lock().clone();
+    let types: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(types, vec!["agent-start", "run-complete"]);
+    assert!(old_delivered.lock().is_empty());
+}
+
+#[tokio::test]
+async fn active_run_guard_drop_without_finish_reclaims_slot_and_pending_docs() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    let runtime = AgentRuntime::default();
+    let other_run = runtime
+        .begin_run("run-other", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    let (other_doc_tx, mut other_doc_rx) = oneshot::channel();
+    runtime.pending_documents.lock().insert(
+        "req-other".to_owned(),
+        PendingDocumentCommand {
+            run_id: other_run.run_id().to_owned(),
+            instance_id: other_run.instance_id(),
+            window_label: "main".to_owned(),
+            sender: other_doc_tx,
+        },
+    );
+
+    // Simulate an async command future holding ActiveRunGuard dropped mid-await.
+    let (dropped_doc_tx, mut dropped_doc_rx) = oneshot::channel();
+    let dropped_cancellation = Arc::new(Mutex::new(None::<CancellationToken>));
+    let dropped_cancellation_clone = Arc::clone(&dropped_cancellation);
+    let fut = async {
+        let guard = runtime
+            .begin_run("run-dropped", "main", Channel::new(|_| Ok(())))
+            .unwrap();
+        *dropped_cancellation_clone.lock() = Some(guard.cancellation().clone());
+        runtime.pending_documents.lock().insert(
+            "req-dropped".to_owned(),
+            PendingDocumentCommand {
+                run_id: guard.run_id().to_owned(),
+                instance_id: guard.instance_id(),
+                window_label: "main".to_owned(),
+                sender: dropped_doc_tx,
+            },
+        );
+        std::future::pending::<()>().await;
+        guard.finish().await;
+    };
+    let mut fut = Box::pin(fut);
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(runtime.active_runs.lock().contains_key("run-dropped"));
+    assert!(runtime.pending_documents.lock().contains_key("req-dropped"));
+
+    // Drop the future without reaching guard.finish().await.
+    drop(fut);
+
+    assert!(
+        !runtime.active_runs.lock().contains_key("run-dropped"),
+        "dropped ActiveRunGuard must immediately release its active_runs slot"
+    );
+    assert!(
+        !runtime.pending_documents.lock().contains_key("req-dropped"),
+        "dropped ActiveRunGuard must immediately remove its pending_documents entries"
+    );
+    assert!(
+        dropped_cancellation
+            .lock()
+            .as_ref()
+            .expect("cancellation token should be captured")
+            .is_cancelled(),
+        "dropped ActiveRunGuard must cancel its run token"
+    );
+    let doc_result = dropped_doc_rx
+        .try_recv()
+        .expect("dropped ActiveRunGuard must cancel pending document waiter");
+    assert_eq!(doc_result.unwrap_err().code, codes::CANCELLED);
+
+    // The slot is immediately reusable.
+    let reused = runtime
+        .begin_run("run-dropped", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    reused.finish().await;
+
+    // The unrelated active run and its pending document remain untouched.
+    assert!(runtime.active_runs.lock().contains_key("run-other"));
+    assert!(!other_run.cancellation().is_cancelled());
+    assert!(runtime.pending_documents.lock().contains_key("req-other"));
+    assert!(other_doc_rx.try_recv().is_err());
+
+    other_run.finish().await;
 }

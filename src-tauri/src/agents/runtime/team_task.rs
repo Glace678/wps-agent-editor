@@ -11,6 +11,7 @@ pub async fn run_multi_agent_task(
         files,
         window,
         run_id,
+        instance_id,
         cancellation,
     } = context;
     let task = request.task.trim().to_owned();
@@ -66,17 +67,18 @@ pub async fn run_multi_agent_task(
 
     let mut start = AgentCollaborationEvent::new(run_id, "run-start");
     start.content = Some(task.clone());
-    runtime.emit_event(window, &start)?;
+    runtime.emit_event(window, instance_id, &start)?;
     let mut created = AgentCollaborationEvent::new(run_id, "task-created");
     created.agent_id = Some(root.id.clone());
     created.agent_name = Some(root.name.clone());
     created.content = Some(task.clone());
-    runtime.emit_event(window, &created)?;
+    runtime.emit_event(window, instance_id, &created)?;
 
     let outcomes = execute_parallel_peers(
         runtime,
         window.label(),
         run_id,
+        instance_id,
         &task,
         &selected,
         cancellation,
@@ -89,6 +91,7 @@ pub async fn run_multi_agent_task(
                     files,
                     window,
                     run_id,
+                    instance_id,
                     cancellation,
                 },
                 AgentChatInput {
@@ -121,7 +124,7 @@ pub async fn run_multi_agent_task(
         let cancelled_event =
             build_parallel_terminal_event(run_id, "run-cancelled", &completed, &failures)?;
         runtime
-            .emit_terminal_event(window, &cancelled_event)
+            .emit_terminal_event(window, instance_id, &cancelled_event)
             .await?;
         return Ok(completed);
     }
@@ -159,7 +162,7 @@ pub async fn run_multi_agent_task(
         handoff.to_agent_id = Some(root.id.clone());
         handoff.to_agent_name = Some(root.name.clone());
         handoff.content = Some("Contribution delivered for final synthesis".to_owned());
-        runtime.emit_event(window, &handoff)?;
+        runtime.emit_event(window, instance_id, &handoff)?;
     }
     let synthesis_prompt = format!(
         "You are the lead Agent. Synthesize the independent contributions below into one accurate final answer for the original task. Resolve disagreements explicitly, do not invent evidence, and do not edit the document in this pass.\n\nOriginal task:\n{task}\n\nContributions:\n{context}"
@@ -171,6 +174,7 @@ pub async fn run_multi_agent_task(
             files,
             window,
             run_id,
+            instance_id,
             cancellation,
         },
         AgentChatInput {
@@ -190,13 +194,16 @@ pub async fn run_multi_agent_task(
         runtime,
         window.label(),
         run_id,
+        instance_id,
         &root,
         results,
         failures,
         synthesis_result,
         cancellation.is_cancelled(),
     )?;
-    runtime.emit_terminal_event(window, &terminal_event).await?;
+    runtime
+        .emit_terminal_event(window, instance_id, &terminal_event)
+        .await?;
     Ok(results)
 }
 
@@ -223,6 +230,7 @@ async fn execute_parallel_peers<F, Fut>(
     runtime: &AgentRuntime,
     window_label: &str,
     run_id: &str,
+    instance_id: u64,
     task: &str,
     selected: &[AgentConfig],
     cancellation: &CancellationToken,
@@ -235,7 +243,7 @@ where
 {
     let concurrency = max_concurrency.max(1);
     let active_peers = selected.len().min(concurrency).max(1);
-    runtime.set_stream_peer_count(run_id, active_peers);
+    runtime.set_stream_peer_count(run_id, instance_id, active_peers);
 
     let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut futures = FuturesUnordered::new();
@@ -258,7 +266,8 @@ where
             let mut assigned =
                 AgentCollaborationEvent::new(run_id, "task-assigned").for_agent(&agent);
             assigned.content = Some(task.clone());
-            if let Err(error) = runtime.emit_event_for_window(window_label, &assigned) {
+            if let Err(error) = runtime.emit_event_for_window(window_label, instance_id, &assigned)
+            {
                 return (index, Err(error));
             }
             let prompt = format!(
@@ -276,7 +285,9 @@ where
                 let agent = &selected[index];
                 let mut event = AgentCollaborationEvent::new(run_id, "error").for_agent(agent);
                 event.error = Some(error.message.clone());
-                if let Err(emit_error) = runtime.emit_event_for_window(window_label, &event) {
+                if let Err(emit_error) =
+                    runtime.emit_event_for_window(window_label, instance_id, &event)
+                {
                     log::warn!(
                         "Failed to emit scoped peer error event for agent {} in run {run_id}: {}",
                         agent.id,
@@ -288,7 +299,7 @@ where
         outcomes.push((index, result));
     }
 
-    runtime.set_stream_peer_count(run_id, 1);
+    runtime.set_stream_peer_count(run_id, instance_id, 1);
     outcomes
 }
 
@@ -348,6 +359,7 @@ fn finalize_parallel_synthesis(
     runtime: &AgentRuntime,
     window_label: &str,
     run_id: &str,
+    instance_id: u64,
     root: &AgentConfig,
     mut results: Vec<AgentTaskResult>,
     mut failures: Vec<(String, String)>,
@@ -406,7 +418,9 @@ fn finalize_parallel_synthesis(
             if let Ok(content) = build_run_complete_content(&results, &[], &all_failures) {
                 scoped_event.content = Some(content);
             }
-            if let Err(emit_error) = runtime.emit_event_for_window(window_label, &scoped_event) {
+            if let Err(emit_error) =
+                runtime.emit_event_for_window(window_label, instance_id, &scoped_event)
+            {
                 log::warn!(
                     "Failed to emit scoped synthesis error event for agent {} in run {run_id}: {}",
                     root.id,
@@ -516,6 +530,7 @@ mod tests {
             &runtime,
             "main",
             "run-2",
+            1,
             &root,
             completed,
             Vec::new(),
@@ -549,6 +564,7 @@ mod tests {
             &runtime,
             "main",
             "run-3",
+            1,
             &root,
             completed,
             Vec::new(),
@@ -621,7 +637,7 @@ mod tests {
             Ok(())
         });
 
-        let (run_id, cancellation) = runtime
+        let run = runtime
             .begin_run("run-parallel-sem", "main", channel)
             .unwrap();
         let selected: Vec<AgentConfig> = (0..10)
@@ -645,10 +661,11 @@ mod tests {
         let outcomes = execute_parallel_peers(
             &runtime,
             "main",
-            &run_id,
+            run.run_id(),
+            run.instance_id(),
             "shared task",
             &selected,
-            &cancellation,
+            run.cancellation(),
             MAX_PARALLEL_CONCURRENCY,
             |agent, _prompt| async move {
                 let current = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
@@ -678,7 +695,7 @@ mod tests {
         )
         .await;
 
-        runtime.finish_run(&run_id).await;
+        run.finish().await;
 
         assert_eq!(outcomes.len(), 10);
         assert!(outcomes.iter().all(|(_, res)| res.is_ok()));
@@ -716,7 +733,7 @@ mod tests {
             Ok(())
         });
 
-        let (run_id, cancellation) = runtime.begin_run("run-peer-err", "main", channel).unwrap();
+        let run = runtime.begin_run("run-peer-err", "main", channel).unwrap();
         let selected = vec![
             test_agent("peer-ok", "Peer OK"),
             test_agent("peer-fail", "Peer Fail"),
@@ -726,10 +743,11 @@ mod tests {
         let outcomes = execute_parallel_peers(
             &runtime,
             "main",
-            &run_id,
+            run.run_id(),
+            run.instance_id(),
             "shared task",
             &selected,
-            &cancellation,
+            run.cancellation(),
             MAX_PARALLEL_CONCURRENCY,
             |agent, _prompt| async move {
                 match agent.id.as_str() {
@@ -744,7 +762,7 @@ mod tests {
         )
         .await;
 
-        runtime.finish_run(&run_id).await;
+        run.finish().await;
 
         let (completed, failures) = collect_parallel_outcomes(&selected, outcomes);
         assert_eq!(completed.len(), 1);
@@ -779,7 +797,7 @@ mod tests {
             Ok(())
         });
 
-        let (run_id, _) = runtime.begin_run("run-synth-err", "main", channel).unwrap();
+        let run = runtime.begin_run("run-synth-err", "main", channel).unwrap();
         let root = test_agent("root", "Root");
         let peer_a = test_agent("peer-a", "Peer A");
         let completed = vec![test_result(&peer_a, "peer-a contribution")];
@@ -789,7 +807,8 @@ mod tests {
         let err = finalize_parallel_synthesis(
             &runtime,
             "main",
-            &run_id,
+            run.run_id(),
+            run.instance_id(),
             &root,
             completed,
             earlier_failures,
@@ -798,7 +817,7 @@ mod tests {
         )
         .unwrap_err();
 
-        runtime.finish_run(&run_id).await;
+        run.finish().await;
 
         assert_eq!(err.code, codes::PROVIDER_ERROR);
         assert!(err.message.contains("synthesis 503"));

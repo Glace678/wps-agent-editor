@@ -13,6 +13,7 @@ pub(super) async fn execute_delegation(
         runtime,
         window,
         run_id,
+        instance_id,
         ..
     } = context;
     let fail = |message: &str| json!({ "success": false, "error": message });
@@ -63,7 +64,7 @@ pub(super) async fn execute_delegation(
     delegated.to_agent_id = Some(target.id.clone());
     delegated.to_agent_name = Some(target.name.clone());
     delegated.content = Some(task.clone());
-    runtime.emit_event(window, &delegated)?;
+    runtime.emit_event(window, instance_id, &delegated)?;
 
     let child_prompt = format!(
         "Your peer Agent \"{from}\" ({provider}/{model}) delegated a sub-task to you within a larger collaboration. Complete it from your assigned role; use document tools only when the sub-task requires a real edit. Return your result as your final reply.\n\nSub-task:\n{task}",
@@ -101,6 +102,7 @@ pub(super) async fn execute_delegation(
         runtime,
         window.label(),
         run_id,
+        instance_id,
         &target,
         &capability.counters,
         child_result,
@@ -111,10 +113,12 @@ pub(super) async fn execute_delegation(
 /// Settles one child delegation outcome: records completed results, propagates
 /// cancellation, or records non-cancelled failures and emits a scoped `"error"`
 /// event before returning a recoverable `success:false` tool result.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn settle_delegation_result(
     runtime: &AgentRuntime,
     window_label: &str,
     run_id: &str,
+    instance_id: u64,
     target: &AgentConfig,
     counters: &Mutex<DelegationCounters>,
     child_result: AppResult<AgentTaskResult>,
@@ -153,7 +157,7 @@ pub(super) fn settle_delegation_result(
                 .push((target.id.clone(), error.message.clone()));
             let mut event = AgentCollaborationEvent::new(run_id, "error").for_agent(target);
             event.error = Some(error.message.clone());
-            runtime.emit_event_for_window(window_label, &event)?;
+            runtime.emit_event_for_window(window_label, instance_id, &event)?;
             Ok(json!({ "success": false, "error": error.message }))
         }
     }
