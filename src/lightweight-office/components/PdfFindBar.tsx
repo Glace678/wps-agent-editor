@@ -19,6 +19,22 @@ interface PdfFindBarProps {
   onClose: () => void
 }
 
+function formatFindCounter(
+  hasQuery: boolean,
+  hasMatches: boolean,
+  activeIndex: number,
+  totalMatches: number,
+  truncated: boolean,
+): string {
+  if (!hasQuery) {
+    return ''
+  }
+  if (!hasMatches) {
+    return '0 / 0'
+  }
+  return `${activeIndex + 1} / ${totalMatches}${truncated ? '+' : ''}`
+}
+
 export function PdfFindBar({
   query,
   searching,
@@ -36,14 +52,7 @@ export function PdfFindBar({
   const hasQuery = query.trim().length > 0
   const hasMatches = totalMatches > 0
   const showNoTextNotice = hasQuery && !searching && !hasSelectableText && !hasMatches
-
-  const counterText = !hasQuery
-    ? ''
-    : searching
-      ? ''
-      : hasMatches
-        ? `${activeIndex + 1} / ${totalMatches}${truncated ? '+' : ''}`
-        : '0 / 0'
+  const counterText = formatFindCounter(hasQuery, hasMatches, activeIndex, totalMatches, truncated)
 
   return (
     <div
@@ -52,7 +61,9 @@ export function PdfFindBar({
       aria-label={t('pdfViewer.toolbarFind')}
       className="pointer-events-auto absolute right-5 top-2 z-30 flex max-w-[min(360px,calc(100%-2rem))] flex-col gap-1 rounded-lg border border-black/15 bg-background/95 p-1.5 shadow-lg backdrop-blur-sm dark:border-white/15"
       onKeyDown={(event) => {
-        if (isImeComposing(event)) return
+        if (isImeComposing(event)) {
+          return
+        }
         if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
@@ -73,16 +84,17 @@ export function PdfFindBar({
             className="h-7 w-44 min-w-0 flex-1 rounded-[4px] border border-black/15 bg-transparent pl-7 pr-2 text-[12px] text-foreground outline-none placeholder:text-muted-foreground/70 focus:border-[#4f93e7] focus:ring-1 focus:ring-[#4f93e7] dark:border-white/20"
             onChange={(event) => onQueryChange(event.target.value)}
             onKeyDown={(event) => {
-              if (isImeComposing(event)) return
+              if (isImeComposing(event)) {
+                return
+              }
               if (event.key === 'Enter') {
                 event.preventDefault()
                 event.stopPropagation()
-                if (event.shiftKey) onPrevMatch()
-                else onNextMatch()
-              } else if (event.key === 'Escape') {
-                event.preventDefault()
-                event.stopPropagation()
-                onClose()
+                if (event.shiftKey) {
+                  onPrevMatch()
+                } else {
+                  onNextMatch()
+                }
               }
             }}
           />
