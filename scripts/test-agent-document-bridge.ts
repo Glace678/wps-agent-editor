@@ -7,6 +7,8 @@ import {
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
+import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
+import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
 import {
@@ -3500,6 +3502,407 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyWordBatchHistoryIsolationAndFormatRollback(): Promise<void> {
+  const makeWordDoc = (paragraphs: Array<Array<{ text: string; marks?: Array<{ type: string }> }>>) => {
+    const blocks = paragraphs.map((runs) => {
+      const textNodes = runs.map((run) => ({
+        isText: true,
+        text: run.text,
+        marks: run.marks ?? [],
+        nodeSize: run.text.length,
+      }))
+      const innerSize = textNodes.reduce((acc, node) => acc + node.nodeSize, 0)
+      return {
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: innerSize + 2,
+        childCount: textNodes.length,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < textNodes.length; i++) {
+            fn(textNodes[i], offset, i)
+            offset += textNodes[i].nodeSize
+          }
+        },
+      }
+    })
+    const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+    return {
+      childCount: blocks.length,
+      content: { size: contentSize },
+      textContent: paragraphs.map((runs) => runs.map((r) => r.text).join('')).join('\n'),
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < blocks.length; i++) {
+          fn(blocks[i], offset, i)
+          offset += blocks[i].nodeSize
+        }
+      },
+    }
+  }
+
+  // 1. bug2_word_over_undo: 500ms ProseMirror merge window with a prior user edit.
+  // Batch step 1 & step 2 merge into one undo group after closeHistory$, and step 3 fails.
+  // Rollback must restore "user-edited: alpha beta" and never revert to "original-before-user-edit".
+  {
+    let currentTime = 1_000
+    const MERGE_WINDOW_MS = 500
+    let text = 'original-before-user-edit'
+    let selection = { from: 1, to: 1 }
+    const undoGroups: string[] = []
+    let prevGroupTime = 0
+    let undoCalls = 0
+    const dispatchedMetas: Array<Record<string, unknown>> = []
+
+    const pushHistoryEdit = (beforeText: string, addToHistory = true) => {
+      if (!addToHistory) return
+      const shouldCreateNewGroup = prevGroupTime === 0 || currentTime - prevGroupTime > MERGE_WINDOW_MS
+      if (shouldCreateNewGroup) {
+        undoGroups.push(beforeText)
+      }
+      prevGroupTime = currentTime
+    }
+
+    // Simulate a manual user edit just before the AI batch starts.
+    pushHistoryEdit(text, true)
+    text = 'user-edited: alpha beta'
+    assert.equal(undoGroups.length, 1)
+
+    const historyPlugin = {
+      key: 'history$',
+      getState: () => ({
+        done: { eventCount: undoGroups.length },
+      }),
+    }
+
+    const editor = {
+      state: {
+        get doc() { return makeWordDoc([[{ text }]]) },
+        get selection() { return selection },
+        plugins: [historyPlugin],
+        get ['history$']() {
+          return { done: { eventCount: undoGroups.length } }
+        },
+        get tr() {
+          const meta: Record<string, unknown> = {}
+          return {
+            _meta: meta,
+            setMeta(key: string, value: unknown) {
+              meta[key] = value
+              return this
+            },
+            insertText() { return this },
+            delete() { return this },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { _meta?: Record<string, unknown> }) {
+          const meta = tr?._meta ?? {}
+          dispatchedMetas.push({ ...meta })
+          if (meta['closeHistory$'] === true) {
+            prevGroupTime = 0
+          }
+        },
+      },
+      commands: {
+        insertContentAt(_pos: number, html: string) {
+          const before = text
+          const plain = html.replace(/<[^>]+>/g, '')
+          pushHistoryEdit(before, true)
+          text = `${text} ${plain}`
+        },
+        setTextSelection(sel: { from: number; to: number }) {
+          selection = { ...sel }
+        },
+        undo() {
+          undoCalls += 1
+          if (undoGroups.length === 0) return false
+          text = undoGroups.pop()!
+          prevGroupTime = 0
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: editor } as never, 'bug2-over-undo.docx')
+
+    // Within 500ms of the user edit, run 2 non-invertible edits + 1 failing edit.
+    currentTime += 50
+    const batchRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'ai-step-1', position: 'end' } },
+        { tool: 'insert_text', args: { text: 'ai-step-2', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_NEEDLE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
+
+    assert.equal(batchRes.success, false)
+    assert.equal(batchRes.changed, false)
+    assert.equal(batchRes.rolledBack, true)
+    assert.equal(batchRes.appliedCount, 0)
+    assert.equal(batchRes.failedIndex, 2)
+    assert.ok(
+      dispatchedMetas.some((m) => m['closeHistory$'] === true && m[AGENT_EDIT_META_KEY] === true),
+      'beginWordBatchTracking must dispatch closeHistory$ with AGENT_EDIT_META_KEY',
+    )
+    assert.equal(undoCalls, 1, 'must undo only the single merged AI undo group')
+    assert.equal(text, 'user-edited: alpha beta', 'must never revert prior user edit')
+    assert.equal(undoGroups.length, 1, 'user edit must remain on the undo stack')
+
+    // Pressing Ctrl+Z after rollback cleanly undoes the user edit.
+    assert.equal(editor.commands.undo(), true)
+    assert.equal(text, 'original-before-user-edit')
+    documentBridge.clear()
+  }
+
+  // 2. Inverse-step rollback preference: when all steps are invertible, rollback replays inverse
+  // steps with addToHistory: false and AGENT_EDIT_META_KEY: true without invoking editor.commands.undo().
+  {
+    let text = 'user-edited: alpha beta'
+    let undoCalls = 0
+    const userUndoStack = ['original-before-user-edit']
+    const dispatchedTransactions: Array<{ meta: Record<string, unknown>; stepCount: number }> = []
+    const dirtyState = createWordDirtyState()
+
+    const editor = {
+      state: {
+        get doc() { return makeWordDoc([[{ text }]]) },
+        selection: { from: 2, to: 5 },
+        get ['history$']() {
+          return { done: { eventCount: userUndoStack.length } }
+        },
+        get tr() {
+          const meta: Record<string, unknown> = {}
+          const steps: any[] = []
+          const docs: any[] = []
+          const pendingOps: Array<() => void> = []
+          return {
+            _meta: meta,
+            steps,
+            docs,
+            setMeta(key: string, value: unknown) {
+              meta[key] = value
+              return this
+            },
+            insertText(replacement: string, from: number, to: number) {
+              const prev = text
+              docs.push(makeWordDoc([[{ text: prev }]]))
+              steps.push({ invert: () => ({ restore: prev }) })
+              pendingOps.push(() => {
+                const start = Math.max(0, from - 1)
+                const end = Math.max(start, to - 1)
+                text = text.slice(0, start) + replacement + text.slice(end)
+              })
+              return this
+            },
+            step(invStep: { restore: string }) {
+              steps.push(invStep)
+              pendingOps.push(() => {
+                text = invStep.restore
+              })
+              return this
+            },
+            _commit() {
+              for (const fn of pendingOps) fn()
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { _meta?: Record<string, unknown>; steps?: unknown[]; _commit?: () => void }) {
+          const meta = { ...(tr._meta ?? {}) }
+          const stepCount = tr.steps?.length ?? 0
+          dispatchedTransactions.push({ meta, stepCount })
+          tr._commit?.()
+          if (stepCount > 0) {
+            const outcome = dirtyState.recordTransaction(
+              {
+                docChanged: true,
+                isAgent: Boolean(meta[AGENT_EDIT_META_KEY]),
+                addToHistory: meta['addToHistory'],
+              },
+              { isReady: true, isArmed: true },
+            )
+            assert.equal(outcome.batch?.hasUserDocChange, false)
+            if (meta['addToHistory'] !== false) {
+              userUndoStack.push(`snapshot:${stepCount}`)
+            }
+          }
+        },
+      },
+      commands: {
+        setTextSelection() {},
+        undo() {
+          undoCalls += 1
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: editor } as never, 'inverse-rollback.docx')
+    const stackDepthBeforeRollback = userUndoStack.length
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } },
+        { tool: 'replace_text', args: { search: 'beta', replace: 'BETA' } },
+        { tool: 'replace_text', args: { search: 'MISSING_NEEDLE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(undoCalls, 0, 'invertible batch must prefer inverse-step replay over commands.undo()')
+    assert.equal(text, 'user-edited: alpha beta')
+
+    const rollbackTx = dispatchedTransactions[dispatchedTransactions.length - 1]
+    assert.ok(rollbackTx && rollbackTx.stepCount === 2, 'rollback transaction should replay both inverse steps')
+    assert.equal(rollbackTx.meta['addToHistory'], false)
+    assert.equal(rollbackTx.meta[AGENT_EDIT_META_KEY], true)
+    assert.equal(userUndoStack[0], 'original-before-user-edit')
+    assert.equal(
+      userUndoStack.length,
+      stackDepthBeforeRollback + 2,
+      'rollback transaction with addToHistory: false must not push an extra undo entry',
+    )
+    documentBridge.clear()
+  }
+
+  // 3. bug4_format_partial_no_rollback: direct-command formatText where setBold succeeds and setItalic fails.
+  {
+    let isBold = false
+    const undoStack: boolean[] = []
+    let undoCalls = 0
+
+    const editor = {
+      state: {
+        get doc() {
+          return makeWordDoc([[{ text: 'Target text', marks: isBold ? [{ type: 'bold' }] : [] }]])
+        },
+        selection: { from: 1, to: 12 },
+        get tr() {
+          return {
+            setMeta() { return this },
+          }
+        },
+      },
+      view: {
+        dispatch() {},
+      },
+      commands: {
+        setTextSelection() { return true },
+        setBold() {
+          undoStack.push(isBold)
+          isBold = true
+          return true
+        },
+        setItalic() {
+          return false
+        },
+        undo() {
+          undoCalls += 1
+          if (undoStack.length === 0) return false
+          isBold = undoStack.pop()!
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: editor } as never, 'bug4-format-partial.docx')
+
+    // Standalone formatText reports changed: true and appliedSteps: 1 when setBold mutated before setItalic failed.
+    const directRes = await documentBridge.execute({
+      action: 'formatText',
+      blockIndex: 1,
+      bold: true,
+      italic: true,
+    }) as { success: boolean; changed?: boolean; appliedSteps?: number; error?: string }
+    assert.equal(directRes.success, false)
+    assert.equal(directRes.changed, true)
+    assert.equal(directRes.appliedSteps, 1)
+    assert.match(directRes.error ?? '', /setItalic/)
+    assert.equal(isBold, true)
+
+    // Reset and verify executeBatchEdits rolls back setBold with rolledBack: true.
+    isBold = false
+    undoStack.length = 0
+    undoCalls = 0
+
+    const batchRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'format_text', args: { blockIndex: 1, bold: true, italic: true } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+    assert.equal(batchRes.success, false)
+    assert.equal(batchRes.changed, false)
+    assert.equal(batchRes.rolledBack, true)
+    assert.equal(batchRes.appliedCount, 0)
+    assert.equal(undoCalls, 1)
+    assert.equal(isBold, false, 'partial setBold mutation must be rolled back')
+    documentBridge.clear()
+  }
+
+  // 4. Mixed-format unset mark via toggleBold when only part of the range is bold.
+  {
+    let runs: Array<{ text: string; marks: Array<{ type: string }> }> = [
+      { text: 'Bold ', marks: [{ type: 'bold' }] },
+      { text: 'plain', marks: [] },
+    ]
+    let toggleBoldCalls = 0
+
+    const editor = {
+      state: {
+        get doc() { return makeWordDoc([runs]) },
+        selection: { from: 1, to: 11 },
+      },
+      commands: {
+        setTextSelection() { return true },
+        toggleBold() {
+          toggleBoldCalls += 1
+          const anyBold = runs.some((r) => r.marks.some((m) => m.type === 'bold'))
+          runs = runs.map((r) => ({
+            ...r,
+            marks: anyBold ? r.marks.filter((m) => m.type !== 'bold') : [...r.marks, { type: 'bold' }],
+          }))
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: editor } as never, 'mixed-format-toggle.docx')
+
+    // Unsetting bold on mixed-format range must invoke toggleBold and clear bold from all runs.
+    const unsetMixed = await documentBridge.execute({
+      action: 'formatText',
+      blockIndex: 1,
+      bold: false,
+    }) as { success: boolean; applied?: string[] }
+    assert.equal(unsetMixed.success, true)
+    assert.deepEqual(unsetMixed.applied, ['unset:bold'])
+    assert.equal(toggleBoldCalls, 1)
+    assert.equal(runs.some((r) => r.marks.some((m) => m.type === 'bold')), false)
+
+    // Unsetting bold when NO runs are bold skips toggleBold cleanly.
+    const unsetAlreadyClear = await documentBridge.execute({
+      action: 'formatText',
+      blockIndex: 1,
+      bold: false,
+    }) as { success: boolean; applied?: string[] }
+    assert.equal(unsetAlreadyClear.success, true)
+    assert.deepEqual(unsetAlreadyClear.applied, ['unset:bold'])
+    assert.equal(toggleBoldCalls, 1)
+
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3517,6 +3920,7 @@ async function main(): Promise<void> {
   await verifyByteBoundedCachesCloseEvictionAndCrossKindClears()
   await verifyPdfBridgeReplaceParityAndDraftSafety()
   await verifyBatchPrevalidationAndPerFormatRollback()
+  await verifyWordBatchHistoryIsolationAndFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')

@@ -1019,10 +1019,12 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
             pdfRollbackDegraded = true
           }
         }
-        const rolledBack = anyChanged ? await restoreSnapshot() : false
+        const hasMutated = anyChanged
+          || (wordTracker !== null && wordTracker.appliedSteps > 0)
+        const rolledBack = hasMutated ? await restoreSnapshot() : false
         return {
           success: false,
-          changed: rolledBack ? false : anyChanged,
+          changed: rolledBack ? false : hasMutated,
           rolledBack,
           appliedCount: rolledBack ? 0 : appliedCount,
           failedIndex: i,

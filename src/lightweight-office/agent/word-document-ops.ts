@@ -1260,16 +1260,24 @@ function markMatchesName(mark: any, markName: string): boolean {
   return false
 }
 
-function isMarkActiveInRange(editor: any, from: number, to: number, markName: string): boolean {
-  const fallbackIsActive = () =>
-    typeof editor?.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
+function isMarkActiveInRange(
+  editor: any,
+  from: number,
+  to: number,
+  markName: string,
+): { all: boolean; any: boolean } {
+  const fallbackCoverage = () => {
+    const active = typeof editor?.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
+    return { all: active, any: active }
+  }
   const doc = editor?.state?.doc
   if (!doc || from >= to) {
-    return fallbackIsActive()
+    return fallbackCoverage()
   }
 
   let overlappingTextNodes = 0
   let allHaveMark = true
+  let anyHasMark = false
 
   const visitTextNode = (node: any, pos: number) => {
     if (!node?.isText || typeof node.text !== 'string' || node.text.length === 0) return
@@ -1277,7 +1285,10 @@ function isMarkActiveInRange(editor: any, from: number, to: number, markName: st
     if (nodeEnd <= from || pos >= to) return
     overlappingTextNodes += 1
     const marks = Array.isArray(node.marks) ? node.marks : []
-    if (!marks.some((m: unknown) => markMatchesName(m, markName))) {
+    const hasMark = marks.some((m: unknown) => markMatchesName(m, markName))
+    if (hasMark) {
+      anyHasMark = true
+    } else {
       allHaveMark = false
     }
   }
@@ -1305,13 +1316,59 @@ function isMarkActiveInRange(editor: any, from: number, to: number, markName: st
   }
 
   if (overlappingTextNodes === 0) {
-    return fallbackIsActive()
+    return fallbackCoverage()
   }
-  return allHaveMark
+  return { all: allHaveMark, any: anyHasMark }
+}
+
+const CLOSE_HISTORY_META_KEY = 'closeHistory$'
+const HISTORY_PLUGIN_KEY = 'history$'
+
+function closeWordHistoryGroup(editor: any): boolean {
+  const tr = editor?.state?.tr
+  if (!tr || typeof tr.setMeta !== 'function' || typeof editor?.view?.dispatch !== 'function') {
+    return false
+  }
+  try {
+    tr.setMeta(CLOSE_HISTORY_META_KEY, true)
+    tr.setMeta(AGENT_EDIT_META_KEY, true)
+    editor.view.dispatch(tr)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function getWordUndoDepth(editor: any): number | null {
+  const state = editor?.state
+  if (!state || typeof state !== 'object') return null
+
+  const directCount = state[HISTORY_PLUGIN_KEY]?.done?.eventCount
+  if (typeof directCount === 'number' && Number.isFinite(directCount) && directCount >= 0) {
+    return directCount
+  }
+
+  if (Array.isArray(state.plugins)) {
+    for (const plugin of state.plugins) {
+      const key = typeof plugin?.key === 'string' ? plugin.key : ''
+      if (key !== HISTORY_PLUGIN_KEY && !key.startsWith(HISTORY_PLUGIN_KEY)) continue
+      const pluginState = typeof plugin.getState === 'function'
+        ? plugin.getState(state)
+        : state[key]
+      const count = pluginState?.done?.eventCount
+      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+        return count
+      }
+    }
+  }
+
+  return null
 }
 
 export interface WordBatchRollbackTracker {
+  editor: any
   initialSelection: SelectionSnapshot | null
+  initialUndoDepth: number | null
   appliedSteps: number
   inverseStepBatches: unknown[][]
   allStepsInvertible: boolean
@@ -1343,11 +1400,17 @@ function recordDispatchedWordStep(inverseSteps: unknown[] | null): void {
   } else {
     activeWordBatchTracker.allStepsInvertible = false
   }
+  if (activeWordBatchTracker.initialUndoDepth === null) {
+    closeWordHistoryGroup(activeWordBatchTracker.editor)
+  }
 }
 
 export function beginWordBatchTracking(editor: any): WordBatchRollbackTracker {
+  closeWordHistoryGroup(editor)
   const tracker: WordBatchRollbackTracker = {
+    editor,
     initialSelection: snapshotWordSelection(editor),
+    initialUndoDepth: getWordUndoDepth(editor),
     appliedSteps: 0,
     inverseStepBatches: [],
     allStepsInvertible: true,
@@ -1366,21 +1429,6 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   if (tracker.appliedSteps <= 0) return true
   if (!editor) return false
 
-  if (typeof editor.commands?.undo === 'function') {
-    try {
-      for (let i = 0; i < tracker.appliedSteps; i++) {
-        const undone = editor.commands.undo()
-        if (undone === false) {
-          return false
-        }
-      }
-      restoreWordSelection(editor, tracker.initialSelection)
-      return true
-    } catch {
-      return false
-    }
-  }
-
   if (
     tracker.allStepsInvertible
     && tracker.inverseStepBatches.length > 0
@@ -1389,6 +1437,7 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   ) {
     try {
       const tr = editor.state.tr
+      tr.setMeta?.('addToHistory', false)
       tr.setMeta?.(AGENT_EDIT_META_KEY, true)
       for (let i = tracker.inverseStepBatches.length - 1; i >= 0; i--) {
         for (const invStep of tracker.inverseStepBatches[i]) {
@@ -1396,6 +1445,38 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
         }
       }
       editor.view.dispatch(tr)
+      restoreWordSelection(editor, tracker.initialSelection)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (typeof editor.commands?.undo === 'function') {
+    try {
+      const currentUndoDepth = tracker.initialUndoDepth !== null
+        ? getWordUndoDepth(editor)
+        : null
+      const undoCount = tracker.initialUndoDepth !== null && currentUndoDepth !== null
+        ? currentUndoDepth - tracker.initialUndoDepth
+        : tracker.appliedSteps
+
+      if (undoCount <= 0) {
+        return false
+      }
+
+      for (let i = 0; i < undoCount; i++) {
+        if (tracker.initialUndoDepth !== null) {
+          const depthNow = getWordUndoDepth(editor)
+          if (depthNow !== null && depthNow <= tracker.initialUndoDepth) {
+            break
+          }
+        }
+        const undone = editor.commands.undo()
+        if (undone === false) {
+          return false
+        }
+      }
       restoreWordSelection(editor, tracker.initialSelection)
       return true
     } catch {
@@ -1793,8 +1874,9 @@ export function formatWordTextEnhanced(
       } else if (!want && hasCmd(unsetCmd)) {
         if (invoke(unsetCmd)) applied.push(`unset:${markName}`)
       } else if (hasCmd(toggleCmd)) {
-        const active = isMarkActiveInRange(editor, from, to, markName)
-        if (active !== want) {
+        const { all, any } = isMarkActiveInRange(editor, from, to, markName)
+        const alreadySatisfied = (want && all) || (!want && !any)
+        if (!alreadySatisfied) {
           if (!invoke(toggleCmd)) return
         }
         applied.push(want ? markName : `unset:${markName}`)
@@ -1843,7 +1925,8 @@ export function formatWordTextEnhanced(
     if (rejectedCommands.length > 0) {
       return {
         success: false,
-        changed: false,
+        changed: directMutatingSteps > 0,
+        appliedSteps: directMutatingSteps,
         error: `Format command rejected: ${rejectedCommands.join(', ')}`,
       }
     }
