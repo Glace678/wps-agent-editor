@@ -1,5 +1,13 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   Check,
   ChevronDown,
@@ -20,6 +28,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
 import {
+  MENUBAR_TOPS,
   createMenubarState,
   isMenubarTop,
   isMenubarTopOpen,
@@ -124,7 +133,12 @@ function MenuItem({
   onSelect: () => void
 }) {
   return (
-    <DropdownMenu.Item className={cn(itemClass, className)} disabled={disabled} onSelect={onSelect}>
+    <DropdownMenu.Item
+      className={cn(itemClass, className)}
+      disabled={disabled}
+      onMouseDown={(event) => event.preventDefault()}
+      onSelect={onSelect}
+    >
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {shortcut && <Shortcut>{shortcut}</Shortcut>}
     </DropdownMenu.Item>
@@ -183,23 +197,30 @@ function MenuTrigger({
   label,
   testId,
   menubarTop,
+  buttonRef,
   onPointerEnter,
+  onKeyDown,
 }: {
   label: string
   testId: string
   /** Marks this control as a File/Edit/View hot-track target. */
   menubarTop: MenubarTop
+  buttonRef?: (node: HTMLButtonElement | null) => void
   onPointerEnter?: () => void
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLButtonElement>) => void
 }) {
   return (
     <DropdownMenu.Trigger asChild>
       <button
+        ref={buttonRef}
         type="button"
-        className="flex h-7 min-w-12 w-auto shrink-0 items-center justify-start whitespace-nowrap rounded-[4px] px-2 text-[14px] leading-none text-inherit outline-none hover:bg-black/[0.06] focus-visible:bg-black/[0.06] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.07] dark:focus-visible:bg-white/[0.07] dark:data-[state=open]:bg-[#3b3b3b]"
+        className="flex h-7 min-w-12 w-auto shrink-0 items-center justify-start whitespace-nowrap rounded-[4px] px-2 text-[14px] leading-none text-inherit outline-none hover:bg-black/[0.06] focus-visible:bg-black/[0.06] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.07] dark:focus-visible:bg-white/[0.07] dark:data-[state=open]:bg-[#3b3b3b]"
         aria-label={label}
         data-testid={testId}
         data-menubar-top={menubarTop}
+        onMouseDown={(event) => event.preventDefault()}
         onPointerEnter={onPointerEnter}
+        onKeyDown={onKeyDown}
       >
         {label}
       </button>
@@ -320,15 +341,19 @@ function FormattingDropdown({
   children,
   contentClassName = contentClass,
   align = 'start',
+  open,
+  onOpenChange,
 }: {
   label: string
   trigger: ReactNode
   children: ReactNode
   contentClassName?: string
   align?: 'start' | 'center' | 'end'
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
 }) {
   return (
-    <DropdownMenu.Root modal={false}>
+    <DropdownMenu.Root modal={false} open={open} onOpenChange={onOpenChange}>
       <CommandBarTooltip label={label}>
         <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       </CommandBarTooltip>
@@ -355,7 +380,7 @@ function FormattingMenu({ onFormat }: { onFormat: (command: string) => void }) {
         trigger={(
           <button
             type="button"
-            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] text-[13px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] text-[13px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
             aria-label={t('notepad.headingStyles')}
             data-testid="notepad-heading-menu"
           >
@@ -379,7 +404,7 @@ function FormattingMenu({ onFormat }: { onFormat: (command: string) => void }) {
         trigger={(
           <button
             type="button"
-            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+            className="flex h-8 w-14 shrink-0 items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
             aria-label={t('notepad.listStyles')}
             data-testid="notepad-list-menu"
           >
@@ -407,14 +432,22 @@ function TableInsertGrid({
   selection,
   onSelectionChange,
   onInsertTable,
+  onAfterInsert,
 }: {
   selection: TableSelection
   onSelectionChange: (selection: TableSelection) => void
   onInsertTable: (rows: number, columns: number) => void
+  onAfterInsert?: () => void
 }) {
   const { t } = useTranslation()
   const rows = 5
   const columns = 5
+  const cellRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+
+  const focusCell = (nextRow: number, nextColumn: number) => {
+    onSelectionChange({ rows: nextRow, columns: nextColumn })
+    cellRefs.current[`${nextRow}-${nextColumn}`]?.focus()
+  }
 
   return (
     <div
@@ -423,30 +456,70 @@ function TableInsertGrid({
       aria-label={t('notepad.selectTableSize')}
       onPointerLeave={() => onSelectionChange({ rows: 1, columns: 1 })}
     >
-      {Array.from({ length: rows * columns }, (_, index) => {
-        const row = Math.floor(index / columns) + 1
-        const column = (index % columns) + 1
-        const selected = row <= selection.rows && column <= selection.columns
+      {Array.from({ length: rows }, (_, rowIndex) => {
+        const row = rowIndex + 1
         return (
-          <button
-            key={`${row}-${column}`}
-            type="button"
-            className={cn(
-              'notepad-table-size-cell h-5 w-5 outline-none',
-              selected && 'notepad-table-size-cell-selected',
-            )}
-            aria-label={t('notepad.tableCellLabel', { row, column })}
-            onPointerEnter={() => onSelectionChange({ rows: row, columns: column })}
-            onFocus={() => onSelectionChange({ rows: row, columns: column })}
-            onClick={() => onInsertTable(row, column)}
-          />
+          <div key={row} role="row" className="notepad-table-size-row">
+            {Array.from({ length: columns }, (_, columnIndex) => {
+              const column = columnIndex + 1
+              const selected = row <= selection.rows && column <= selection.columns
+              const isActiveCell = row === selection.rows && column === selection.columns
+              return (
+                <button
+                  ref={(node) => { cellRefs.current[`${row}-${column}`] = node }}
+                  key={`${row}-${column}`}
+                  type="button"
+                  role="gridcell"
+                  tabIndex={isActiveCell ? 0 : -1}
+                  aria-selected={selected}
+                  className={cn(
+                    'notepad-table-size-cell h-5 w-5 outline-none focus-visible:ring-2 focus-visible:ring-[#4f93e7]',
+                    selected && 'notepad-table-size-cell-selected',
+                  )}
+                  aria-label={t('notepad.tableCellLabel', { row, column })}
+                  onPointerEnter={() => onSelectionChange({ rows: row, columns: column })}
+                  onFocus={() => onSelectionChange({ rows: row, columns: column })}
+                  onClick={() => {
+                    onInsertTable(row, column)
+                    onAfterInsert?.()
+                  }}
+                  onKeyDown={(event) => {
+                    let nextRow = row
+                    let nextColumn = column
+                    if (event.key === 'ArrowRight') nextColumn = Math.min(columns, column + 1)
+                    else if (event.key === 'ArrowLeft') nextColumn = Math.max(1, column - 1)
+                    else if (event.key === 'ArrowDown') nextRow = Math.min(rows, row + 1)
+                    else if (event.key === 'ArrowUp') nextRow = Math.max(1, row - 1)
+                    else if (event.key === 'Home') {
+                      nextColumn = 1
+                      if (event.ctrlKey) nextRow = 1
+                    } else if (event.key === 'End') {
+                      nextColumn = columns
+                      if (event.ctrlKey) nextRow = rows
+                    } else {
+                      return
+                    }
+                    event.preventDefault()
+                    event.stopPropagation()
+                    focusCell(nextRow, nextColumn)
+                  }}
+                />
+              )
+            })}
+          </div>
         )
       })}
     </div>
   )
 }
 
-function TableInsertPicker({ onInsertTable }: { onInsertTable: (rows: number, columns: number) => void }) {
+function TableInsertPicker({
+  onInsertTable,
+  onAfterInsert,
+}: {
+  onInsertTable: (rows: number, columns: number) => void
+  onAfterInsert?: () => void
+}) {
   const { t } = useTranslation()
   const [selection, setSelection] = useState<TableSelection>({ rows: 1, columns: 1 })
 
@@ -462,19 +535,17 @@ function TableInsertPicker({ onInsertTable }: { onInsertTable: (rows: number, co
         selection={selection}
         onSelectionChange={setSelection}
         onInsertTable={onInsertTable}
+        onAfterInsert={onAfterInsert}
       />
       <DropdownMenu.Separator className="my-2 h-px bg-black/10 dark:bg-white/10" />
       <MenuItem
         className="h-6 gap-1 px-1.5"
-        onSelect={() => onInsertTable(selection.rows, selection.columns)}
+        onSelect={() => {
+          onInsertTable(selection.rows, selection.columns)
+          onAfterInsert?.()
+        }}
       >
         {t('notepad.insertTable')}
-      </MenuItem>
-      <MenuItem className="h-6 gap-1 px-1.5" disabled onSelect={() => undefined}>
-        <span className="flex min-w-0 flex-1 items-center justify-between gap-1">
-          <span className="truncate">{t('notepad.editTable')}</span>
-          <ChevronRight className="h-4 w-4 shrink-0 opacity-60" />
-        </span>
       </MenuItem>
     </>
   )
@@ -482,13 +553,14 @@ function TableInsertPicker({ onInsertTable }: { onInsertTable: (rows: number, co
 
 function TableInsertMenu({ onInsertTable }: { onInsertTable: (rows: number, columns: number) => void }) {
   const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
   return (
-    <DropdownMenu.Root modal={false}>
+    <DropdownMenu.Root modal={false} open={open} onOpenChange={setOpen}>
       <CommandBarTooltip label={t('notepad.insertTable')}>
         <DropdownMenu.Trigger asChild>
           <button
             type="button"
-            className="flex h-8 w-14 shrink-0 items-center justify-center gap-2 rounded-[4px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+            className="flex h-8 w-14 shrink-0 items-center justify-center gap-2 rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
             aria-label={t('notepad.insertTable')}
             data-testid="notepad-table-menu"
           >
@@ -499,7 +571,7 @@ function TableInsertMenu({ onInsertTable }: { onInsertTable: (rows: number, colu
       </CommandBarTooltip>
       <DropdownMenu.Portal>
         <DropdownMenu.Content sideOffset={4} align="start" className={compactTableContentClass}>
-          <TableInsertPicker onInsertTable={onInsertTable} />
+          <TableInsertPicker onInsertTable={onInsertTable} onAfterInsert={() => setOpen(false)} />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -522,16 +594,19 @@ function OverflowFormattingMenu({
   onInsertTable: (rows: number, columns: number) => void
 }) {
   const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
   if (tier < 1 || tier >= 6) return null
   return (
     <FormattingDropdown
       label={t('notepad.moreOptions')}
       contentClassName={horizontalFormatContentClass}
       align="center"
+      open={open}
+      onOpenChange={setOpen}
       trigger={(
         <button
           type="button"
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] outline-none hover:bg-black/[0.07] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[state=open]:bg-[#e5e5e5] dark:hover:bg-white/[0.08] dark:data-[state=open]:bg-[#3b3b3b]"
           aria-label={t('notepad.moreOptions')}
           data-testid="notepad-format-overflow"
         >
@@ -562,7 +637,7 @@ function OverflowFormattingMenu({
       <DropdownMenu.Sub>
         <CommandBarTooltip label={t('notepad.insertTable')}>
           <DropdownMenu.SubTrigger
-            className="flex h-8 w-11 shrink-0 cursor-default select-none items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] data-[highlighted]:bg-black/[0.07] data-[state=open]:bg-black/[0.09] dark:hover:bg-white/[0.08] dark:data-[highlighted]:bg-white/[0.08] dark:data-[state=open]:bg-white/[0.11]"
+            className="flex h-8 w-11 shrink-0 cursor-default select-none items-center justify-center gap-1 rounded-[4px] outline-none hover:bg-black/[0.07] focus-visible:ring-2 focus-visible:ring-[#4f93e7] data-[highlighted]:bg-black/[0.07] data-[state=open]:bg-black/[0.09] dark:hover:bg-white/[0.08] dark:data-[highlighted]:bg-white/[0.08] dark:data-[state=open]:bg-white/[0.11]"
             aria-label={t('notepad.insertTable')}
             onMouseDown={(event) => event.preventDefault()}
           >
@@ -572,7 +647,7 @@ function OverflowFormattingMenu({
         </CommandBarTooltip>
         <DropdownMenu.Portal>
           <DropdownMenu.SubContent sideOffset={4} className={compactTableContentClass}>
-            <TableInsertPicker onInsertTable={onInsertTable} />
+            <TableInsertPicker onInsertTable={onInsertTable} onAfterInsert={() => setOpen(false)} />
           </DropdownMenu.SubContent>
         </DropdownMenu.Portal>
       </DropdownMenu.Sub>
@@ -614,6 +689,8 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
   const [menuState, setMenuState] = useState(createMenubarState)
   const openMenuRef = useRef<MenubarTop | null>(null)
   const menubarCloseTimerRef = useRef<number | null>(null)
+  const menubarTriggerRefs = useRef<Partial<Record<MenubarTop, HTMLButtonElement | null>>>({})
+  const restoreMenubarFocusRef = useRef(false)
   const [formatPanelOpen, setFormatPanelOpen] = useState(false)
 
   useEffect(() => {
@@ -649,10 +726,67 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
   }
 
   /** True full dismiss (item click / outside / Escape) — ends hot-track. */
-  const dismissMenubar = () => {
+  const dismissMenubar = (restoreFocus = false) => {
+    restoreMenubarFocusRef.current = restoreFocus
     clearMenubarCloseTimer()
     openMenuRef.current = null
     setMenuState(menubarDismiss())
+  }
+
+  const moveAdjacentMenubarTop = (currentTop: MenubarTop, delta: -1 | 1, openAdjacent: boolean) => {
+    const currentIndex = MENUBAR_TOPS.indexOf(currentTop)
+    if (currentIndex === -1) return
+    const nextTop = MENUBAR_TOPS[(currentIndex + delta + MENUBAR_TOPS.length) % MENUBAR_TOPS.length]
+    if (openAdjacent) {
+      restoreMenubarFocusRef.current = false
+      setMenubar(nextTop)
+    } else {
+      menubarTriggerRefs.current[nextTop]?.focus()
+    }
+  }
+
+  const handleMenubarTriggerKeyDown = (
+    top: MenubarTop,
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+  ) => {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      moveAdjacentMenubarTop(top, 1, openMenuRef.current !== null)
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      moveAdjacentMenubarTop(top, -1, openMenuRef.current !== null)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      const firstTop = MENUBAR_TOPS[0]
+      if (openMenuRef.current !== null) setMenubar(firstTop)
+      else menubarTriggerRefs.current[firstTop]?.focus()
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      const lastTop = MENUBAR_TOPS[MENUBAR_TOPS.length - 1]
+      if (openMenuRef.current !== null) setMenubar(lastTop)
+      else menubarTriggerRefs.current[lastTop]?.focus()
+    }
+  }
+
+  const handleMenubarContentKeyDown = (
+    top: MenubarTop,
+    event: ReactKeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (event.key === 'ArrowRight' && target?.getAttribute('aria-haspopup') === 'menu') return
+    const closestMenu = target?.closest('[role="menu"]')
+    if (event.key === 'ArrowLeft' && closestMenu && closestMenu !== event.currentTarget) return
+    event.preventDefault()
+    moveAdjacentMenubarTop(top, event.key === 'ArrowRight' ? 1 : -1, true)
+  }
+
+  const handleMenubarCloseAutoFocus = (event: Event) => {
+    if (restoreMenubarFocusRef.current) {
+      restoreMenubarFocusRef.current = false
+      return
+    }
+    event.preventDefault()
   }
 
   const onMenubarPointerDownOutside = (event: { target: EventTarget; preventDefault: () => void }) => {
@@ -699,7 +833,9 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
               label={t('menu.file')}
               testId="notepad-menu-file"
               menubarTop="file"
+              buttonRef={(node) => { menubarTriggerRefs.current.file = node }}
               onPointerEnter={() => handleMenubarPointerEnter('file')}
+              onKeyDown={(event) => handleMenubarTriggerKeyDown('file', event)}
             />
             <DropdownMenu.Portal>
               <DropdownMenu.Content
@@ -707,8 +843,9 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
                 align="start"
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-file"
-                onCloseAutoFocus={(event) => event.preventDefault()}
-                onEscapeKeyDown={() => dismissMenubar()}
+                onKeyDown={(event) => handleMenubarContentKeyDown('file', event)}
+                onCloseAutoFocus={handleMenubarCloseAutoFocus}
+                onEscapeKeyDown={() => dismissMenubar(true)}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <MenuItem shortcut="Ctrl+N" onSelect={props.onNew}>{t('notepad.newTab')}</MenuItem>
@@ -754,7 +891,9 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
               label={t('menu.edit')}
               testId="notepad-menu-edit"
               menubarTop="edit"
+              buttonRef={(node) => { menubarTriggerRefs.current.edit = node }}
               onPointerEnter={() => handleMenubarPointerEnter('edit')}
+              onKeyDown={(event) => handleMenubarTriggerKeyDown('edit', event)}
             />
             <DropdownMenu.Portal>
               <DropdownMenu.Content
@@ -762,8 +901,9 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
                 align="start"
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-edit"
-                onCloseAutoFocus={(event) => event.preventDefault()}
-                onEscapeKeyDown={() => dismissMenubar()}
+                onKeyDown={(event) => handleMenubarContentKeyDown('edit', event)}
+                onCloseAutoFocus={handleMenubarCloseAutoFocus}
+                onEscapeKeyDown={() => dismissMenubar(true)}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <MenuItem shortcut="Ctrl+Z" disabled={!props.canUndo} onSelect={props.onUndo}>{t('menu.undo')}</MenuItem>
@@ -799,7 +939,9 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
               label={t('menu.view')}
               testId="notepad-menu-view"
               menubarTop="view"
+              buttonRef={(node) => { menubarTriggerRefs.current.view = node }}
               onPointerEnter={() => handleMenubarPointerEnter('view')}
+              onKeyDown={(event) => handleMenubarTriggerKeyDown('view', event)}
             />
             <DropdownMenu.Portal>
               <DropdownMenu.Content
@@ -807,8 +949,9 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
                 align="start"
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-view"
-                onCloseAutoFocus={(event) => event.preventDefault()}
-                onEscapeKeyDown={() => dismissMenubar()}
+                onKeyDown={(event) => handleMenubarContentKeyDown('view', event)}
+                onCloseAutoFocus={handleMenubarCloseAutoFocus}
+                onEscapeKeyDown={() => dismissMenubar(true)}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <DropdownMenu.Sub>

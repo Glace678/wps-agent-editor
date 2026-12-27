@@ -101,15 +101,18 @@ struct StreamEntry {
 struct StreamBufferState {
     entries: Vec<StreamEntry>,
     buffered_bytes: usize,
+    active_peers: usize,
     warned_drop: bool,
 }
 
 /// Bounded, coalescing buffer for `agent-stream` deltas.
 ///
 /// Adjacent deltas for the same `(agent_id, operation_id)` are merged in-place
-/// up to `cap_bytes`. Excess deltas are dropped into `dropped_chars` with a
+/// up to both a per-agent fair quota (`cap_bytes / active_peers`) and the
+/// global `cap_bytes`. Excess deltas are dropped into `dropped_chars` with a
 /// rate-limited warning (on first drop, plus a summary in `finish_run`) rather
-/// than growing memory without bound or failing control events.
+/// than growing memory without bound, starving sibling peers, or failing
+/// control events.
 pub(super) struct StreamBuffer {
     cap_bytes: usize,
     state: Mutex<StreamBufferState>,
@@ -125,12 +128,24 @@ impl StreamBuffer {
             state: Mutex::new(StreamBufferState {
                 entries: Vec::new(),
                 buffered_bytes: 0,
+                active_peers: 1,
                 warned_drop: false,
             }),
             notify: Notify::new(),
             dropped_chars: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn set_active_peers(&self, active_peers: usize) {
+        self.state.lock().active_peers = active_peers.max(1);
+    }
+
+    fn peer_quota_bytes(&self, active_peers: usize) -> usize {
+        if self.cap_bytes == 0 {
+            return 0;
+        }
+        (self.cap_bytes / active_peers.max(1)).max(1)
     }
 
     pub(super) fn next_seq(&self) -> u64 {
@@ -146,15 +161,26 @@ impl StreamBuffer {
                 entry.event.agent_id == event.agent_id
                     && entry.event.operation_id == event.operation_id
             });
-            let would_overflow = state.buffered_bytes.saturating_add(delta_bytes) > self.cap_bytes
+            let peer_quota = self.peer_quota_bytes(state.active_peers);
+            let agent_buffered_bytes: usize = state
+                .entries
+                .iter()
+                .filter(|entry| entry.event.agent_id == event.agent_id)
+                .map(|entry| entry.event.content.as_deref().map_or(0, str::len))
+                .sum();
+            let exceeds_agent_quota = agent_buffered_bytes.saturating_add(delta_bytes) > peer_quota
+                || (existing_index.is_none() && agent_buffered_bytes >= peer_quota);
+            let would_overflow = exceeds_agent_quota
+                || state.buffered_bytes.saturating_add(delta_bytes) > self.cap_bytes
                 || (existing_index.is_none() && state.buffered_bytes >= self.cap_bytes);
             if would_overflow {
                 self.dropped_chars.fetch_add(delta_bytes, Ordering::Relaxed);
                 if !state.warned_drop {
                     state.warned_drop = true;
                     log::warn!(
-                        "Agent stream buffer reached {}-byte cap for run {run_id}; dropping stream deltas (further drops will be summarized on finish)",
-                        self.cap_bytes
+                        "Agent stream buffer reached cap ({} bytes total / {} bytes per peer) for run {run_id}; dropping stream deltas (further drops will be summarized on finish)",
+                        self.cap_bytes,
+                        peer_quota
                     );
                 }
                 false
@@ -356,5 +382,89 @@ mod tests {
         assert!(!counter.exceeded);
         let app_err: AppError = result.unwrap_err().into();
         assert_eq!(app_err.code, crate::error::codes::INVALID_DATA);
+    }
+
+    #[test]
+    fn stream_buffer_fair_quota_protects_siblings_from_flooding_peer() {
+        let buffer = StreamBuffer::new(MAX_STREAM_BUFFER_BYTES);
+        buffer.set_active_peers(MAX_PARALLEL_CONCURRENCY);
+
+        let chunk = "f".repeat(1024);
+        // Flooding peer pushes 64 KiB, well above its 16 KiB fair share.
+        for _ in 0..64 {
+            let mut event = AgentCollaborationEvent::new("run-quota", "agent-stream");
+            event.agent_id = Some("peer-flood".to_owned());
+            event.operation_id = Some("stream:peer-flood:0".to_owned());
+            event.content = Some(chunk.clone());
+            let seq = buffer.next_seq();
+            buffer.push("run-quota", seq, event);
+        }
+
+        // Three sibling peers each push 12 KiB (within their 16 KiB quotas).
+        let sibling_chunk = "s".repeat(1024);
+        for peer in ["peer-b", "peer-c", "peer-d"] {
+            for _ in 0..12 {
+                let mut event = AgentCollaborationEvent::new("run-quota", "agent-stream");
+                event.agent_id = Some(peer.to_owned());
+                event.operation_id = Some(format!("stream:{peer}:0"));
+                event.content = Some(sibling_chunk.clone());
+                let seq = buffer.next_seq();
+                buffer.push("run-quota", seq, event);
+            }
+        }
+
+        // Only the flooding peer's excess (64 KiB - 16 KiB = 48 KiB) was dropped.
+        assert_eq!(buffer.dropped_chars(), 48 * 1024);
+        assert!(buffer.buffered_bytes() <= MAX_STREAM_BUFFER_BYTES);
+        assert_eq!(buffer.buffered_bytes(), (16 + 12 * 3) * 1024);
+
+        let drained = buffer.take_all();
+        assert_eq!(drained.len(), 4);
+        let bytes_by_agent: HashMap<&str, usize> = drained
+            .iter()
+            .map(|frame| {
+                (
+                    frame.agent_id.as_deref().unwrap(),
+                    frame.content.as_deref().map_or(0, str::len),
+                )
+            })
+            .collect();
+        assert_eq!(bytes_by_agent["peer-flood"], 16 * 1024);
+        assert_eq!(bytes_by_agent["peer-b"], 12 * 1024);
+        assert_eq!(bytes_by_agent["peer-c"], 12 * 1024);
+        assert_eq!(bytes_by_agent["peer-d"], 12 * 1024);
+    }
+
+    #[test]
+    fn stream_buffer_fair_quota_preserves_causal_take_before_ordering() {
+        let buffer = StreamBuffer::new(MAX_STREAM_BUFFER_BYTES);
+        buffer.set_active_peers(2);
+
+        let mut early = AgentCollaborationEvent::new("run-order", "agent-stream");
+        early.agent_id = Some("peer-a".to_owned());
+        early.operation_id = Some("stream:peer-a:0".to_owned());
+        early.content = Some("before".to_owned());
+        let seq_early = buffer.next_seq();
+        buffer.push("run-order", seq_early, early);
+
+        let control_seq = buffer.next_seq();
+
+        let mut late = AgentCollaborationEvent::new("run-order", "agent-stream");
+        late.agent_id = Some("peer-b".to_owned());
+        late.operation_id = Some("stream:peer-b:0".to_owned());
+        late.content = Some("after".to_owned());
+        let seq_late = buffer.next_seq();
+        buffer.push("run-order", seq_late, late);
+
+        let flushed_before = buffer.take_before(control_seq);
+        assert_eq!(flushed_before.len(), 1);
+        assert_eq!(flushed_before[0].agent_id.as_deref(), Some("peer-a"));
+        assert_eq!(flushed_before[0].content.as_deref(), Some("before"));
+        assert_eq!(buffer.buffered_bytes(), "after".len());
+
+        let flushed_after = buffer.take_all();
+        assert_eq!(flushed_after.len(), 1);
+        assert_eq!(flushed_after[0].agent_id.as_deref(), Some("peer-b"));
+        assert_eq!(flushed_after[0].content.as_deref(), Some("after"));
     }
 }

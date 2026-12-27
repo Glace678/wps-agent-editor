@@ -464,13 +464,24 @@ fn resolve_session_path(
     request: PathAccessRequest,
     expect_directory: bool,
 ) -> AppResult<StoredSessionPath> {
-    let (path, writable) = files.access.resolve_with_permissions(
+    let (path, writable, source) = files.access.resolve_with_source(
         owner,
         &request.path,
         &request.grant_id,
         false,
         Some(expect_directory),
     )?;
+    // Reject read-only chat attachment and transient startup grants from being
+    // persisted into file-session.json. SaveDialog is permitted because Save As
+    // and legacy .doc/.odt -> .docx saves switch the active tab to the newly
+    // saved path while still holding its SaveDialog grant (and the check below
+    // verifies the file actually exists on disk).
+    if matches!(source, GrantSource::Attachment | GrantSource::Startup) {
+        return Err(AppError::new(
+            crate::error::codes::ACCESS_DENIED,
+            "Attachment and transient startup grants cannot be persisted in the file session",
+        ));
+    }
     if !expect_directory {
         ensure_file_can_be_opened(&path)?;
     }
@@ -497,6 +508,18 @@ fn resolve_session_paths(
     Ok(resolved)
 }
 
+fn stat_granted_file(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<FileStatInfo> {
+    let file = files
+        .access
+        .resolve_allow_missing(owner, path, grant_id, false, Some(false))?;
+    operations::stat_file(&file)
+}
+
 #[tauri::command]
 pub async fn files_stat(
     path: String,
@@ -507,13 +530,17 @@ pub async fn files_stat(
     let owner = window.label().to_owned();
     run_blocking_file_task("File stat task", move || {
         let state = app.state::<AppState>();
-        let file = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, false, Some(false))?;
-        operations::stat_file(&file)
+        stat_granted_file(&owner, &path, &grant_id, &state.files)
     })
     .await
+}
+
+const FILE_OPEN_ERROR_CODE: &str = "file-open";
+
+struct RenamedFileGrant {
+    old_path: PathBuf,
+    new_path: PathBuf,
+    granted: GrantedPath,
 }
 
 fn resolve_rename_source(
@@ -539,16 +566,18 @@ async fn drain_history_before_rename(files: &FileServices, old_path: &Path) {
     }
 }
 
-type RenamedFileGrant = (PathBuf, PathBuf, GrantedPath);
-
-fn perform_rename_and_swap_grants(
+fn rename_file_with_grant(
     owner: &str,
     path: &str,
     grant_id: &str,
     new_name: &str,
     files: &FileServices,
+    is_open_elsewhere: impl FnOnce(&Path) -> bool,
 ) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
     let old_path = resolve_rename_source(owner, path, grant_id, files)?;
+    if is_open_elsewhere(&old_path) {
+        return Ok((FileOperationResult::failure(FILE_OPEN_ERROR_CODE), None));
+    }
     let (result, new_path) = operations::rename_file(&old_path, new_name)?;
     let Some(new_path) = new_path else {
         return Ok((result, None));
@@ -561,15 +590,42 @@ fn perform_rename_and_swap_grants(
     if path_key(&old_path) != path_key(&new_path) {
         files.access.revoke_owner_path(owner, &old_path);
     }
-    Ok((result, Some((old_path, new_path, granted))))
+    Ok((
+        result,
+        Some(RenamedFileGrant {
+            old_path,
+            new_path,
+            granted,
+        }),
+    ))
 }
 
-async fn apply_post_rename_metadata(
+async fn finalize_rename_result<F, Fut>(
     files: &FileServices,
-    old_path: &Path,
-    new_path: &Path,
-) -> Option<Vec<crate::files::models::StoredRecentFile>> {
-    let recent = match files.recent.rename(old_path, new_path).await {
+    mut result: FileOperationResult,
+    renamed: Option<RenamedFileGrant>,
+    grant_recent_entries: F,
+) -> FileOperationResult
+where
+    F: FnOnce(Vec<crate::files::models::StoredRecentFile>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
+{
+    let Some(RenamedFileGrant {
+        old_path,
+        new_path,
+        granted,
+    }) = renamed
+    else {
+        return result;
+    };
+
+    crate::documents::converter::evict_prepare_cache_path(&old_path);
+    crate::documents::converter::evict_prepare_cache_path(&new_path);
+
+    result.path = Some(granted.path);
+    result.grant_id = Some(granted.grant_id);
+
+    let recent = match files.recent.rename(&old_path, &new_path).await {
         Ok(entries) => Some(entries),
         Err(error) => {
             log::warn!(
@@ -580,14 +636,26 @@ async fn apply_post_rename_metadata(
             None
         }
     };
-    if let Err(error) = files.history.move_history(old_path, new_path).await {
+    if let Err(error) = files.history.move_history(&old_path, &new_path).await {
         log::warn!(
             "Failed to move file history after renaming {} to {}: {error}",
             old_path.display(),
             new_path.display()
         );
     }
-    recent
+    if let Some(entries) = recent {
+        match grant_recent_entries(entries).await {
+            Ok(granted_recent) => result.recent = Some(granted_recent),
+            Err(error) => {
+                log::warn!(
+                    "Failed to grant recent files after renaming {} to {}: {error}",
+                    old_path.display(),
+                    new_path.display()
+                );
+            }
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -614,35 +682,89 @@ pub async fn files_rename(
     })
     .await?;
 
+    if state.is_file_open_in_other_window(&owner, &old_path) {
+        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
+    }
+
     drain_history_before_rename(&state.files, &old_path).await;
 
     let app = window.app_handle().clone();
-    let (mut result, renamed) = run_blocking_file_task("File rename task", move || {
+    let (result, renamed) = run_blocking_file_task("File rename task", move || {
         let state = app.state::<AppState>();
-        perform_rename_and_swap_grants(&owner, &path, &grant_id, &new_name, &state.files)
+        rename_file_with_grant(&owner, &path, &grant_id, &new_name, &state.files, |p| {
+            state.is_file_open_in_other_window(&owner, p)
+        })
     })
     .await?;
 
-    let Some((old_path, new_path, granted)) = renamed else {
-        return Ok(result);
-    };
+    Ok(
+        finalize_rename_result(&state.files, result, renamed, |entries| {
+            grant_recent_async(&window, entries)
+        })
+        .await,
+    )
+}
 
-    let recent = apply_post_rename_metadata(&state.files, &old_path, &new_path).await;
-    result.path = Some(granted.path);
-    result.grant_id = Some(granted.grant_id);
-    if let Some(entries) = recent {
-        match grant_recent_async(&window, entries).await {
-            Ok(granted_recent) => result.recent = Some(granted_recent),
+fn delete_file_with_resolve(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+    is_open_elsewhere: impl FnOnce(&Path) -> bool,
+) -> AppResult<(PathBuf, FileOperationResult)> {
+    let file = files
+        .access
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    if is_open_elsewhere(&file) {
+        return Ok((file, FileOperationResult::failure(FILE_OPEN_ERROR_CODE)));
+    }
+    let result = operations::trash_file(&file)?;
+    Ok((file, result))
+}
+
+async fn finalize_delete_result<F, Fut>(
+    owner: &str,
+    files: &FileServices,
+    file: &Path,
+    mut result: FileOperationResult,
+    grant_recent_entries: F,
+) -> FileOperationResult
+where
+    F: FnOnce(Vec<crate::files::models::StoredRecentFile>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
+{
+    if result.success {
+        files.access.revoke_owner_path(owner, file);
+        crate::documents::converter::evict_prepare_cache_path(file);
+        let recent = match files.recent.remove(file).await {
+            Ok(entries) => Some(entries),
             Err(error) => {
                 log::warn!(
-                    "Failed to grant recent files after renaming {} to {}: {error}",
-                    old_path.display(),
-                    new_path.display()
+                    "Failed to update recent files after deleting {}: {error}",
+                    file.display()
                 );
+                None
+            }
+        };
+        if let Err(error) = files.history.delete_history(file).await {
+            log::warn!(
+                "Failed to delete file history after deleting {}: {error}",
+                file.display()
+            );
+        }
+        if let Some(entries) = recent {
+            match grant_recent_entries(entries).await {
+                Ok(granted_recent) => result.recent = Some(granted_recent),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to grant recent files after deleting {}: {error}",
+                        file.display()
+                    );
+                }
             }
         }
     }
-    Ok(result)
+    result
 }
 
 #[tauri::command]
@@ -654,24 +776,20 @@ pub async fn files_delete(
 ) -> AppResult<FileOperationResult> {
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
-    let (file, mut result) = run_blocking_file_task("File delete task", move || {
+    let (file, result) = run_blocking_file_task("File delete task", move || {
         let state = app.state::<AppState>();
-        let file = state
-            .files
-            .access
-            .resolve(&owner, &path, &grant_id, true, Some(false))?;
-        let result = operations::trash_file(&file)?;
-        Ok((file, result))
+        delete_file_with_resolve(&owner, &path, &grant_id, &state.files, |p| {
+            state.is_file_open_in_other_window(&owner, p)
+        })
     })
     .await?;
 
-    if result.success {
-        let recent = state.files.recent.remove(&file).await?;
-        state.files.history.delete_history(&file).await?;
-        state.files.access.revoke_owner_path(window.label(), &file);
-        result.recent = Some(grant_recent_async(&window, recent).await?);
-    }
-    Ok(result)
+    Ok(
+        finalize_delete_result(window.label(), &state.files, &file, result, |entries| {
+            grant_recent_async(&window, entries)
+        })
+        .await,
+    )
 }
 
 #[tauri::command]
@@ -700,6 +818,18 @@ pub async fn files_show_in_folder(
     .await
 }
 
+async fn remove_recent_granted_file(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<Vec<crate::files::models::StoredRecentFile>> {
+    let file = files
+        .access
+        .resolve_allow_missing(owner, path, grant_id, false, Some(false))?;
+    files.recent.remove(&file).await
+}
+
 #[tauri::command]
 pub async fn files_remove_recent(
     path: String,
@@ -707,11 +837,7 @@ pub async fn files_remove_recent(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<RecentFile>> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    let recent = state.files.recent.remove(&file).await?;
+    let recent = remove_recent_granted_file(window.label(), &path, &grant_id, &state.files).await?;
     grant_recent_async(&window, recent).await
 }
 
@@ -809,6 +935,18 @@ pub async fn files_copy_to_clipboard(
     })
 }
 
+async fn list_history_for_granted_file(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<Vec<FileVersion>> {
+    let file = files
+        .access
+        .resolve_allow_missing(owner, path, grant_id, false, Some(false))?;
+    files.history.list(&file).await
+}
+
 #[tauri::command]
 pub async fn files_history_list(
     path: String,
@@ -816,26 +954,27 @@ pub async fn files_history_list(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<FileVersion>> {
-    let file = state
-        .files
-        .access
-        .resolve(window.label(), &path, &grant_id, false, Some(false))?;
-    state.files.history.list(&file).await
+    list_history_for_granted_file(window.label(), &path, &grant_id, &state.files).await
 }
 
-#[tauri::command]
-pub async fn files_history_restore(
-    path: String,
-    grant_id: String,
-    version_id: String,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
+async fn restore_file_history_for_owner(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    version_id: &str,
+    files: &FileServices,
+    is_open_elsewhere: impl FnOnce(&Path) -> bool,
 ) -> AppResult<FileOperationResult> {
-    let file = state
-        .files
+    let file = files
         .access
-        .resolve(window.label(), &path, &grant_id, true, Some(false))?;
-    let restored = state.files.history.restore(&file, &version_id).await?;
+        .resolve(owner, path, grant_id, true, Some(false))?;
+    if is_open_elsewhere(&file) {
+        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
+    }
+    let restored = files.history.restore(&file, version_id).await?;
+    if restored {
+        crate::documents::converter::evict_prepare_cache_path(&file);
+    }
     Ok(if restored {
         FileOperationResult {
             success: true,
@@ -847,6 +986,21 @@ pub async fn files_history_restore(
     } else {
         FileOperationResult::failure("not-found")
     })
+}
+
+#[tauri::command]
+pub async fn files_history_restore(
+    path: String,
+    grant_id: String,
+    version_id: String,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<FileOperationResult> {
+    let owner = window.label();
+    restore_file_history_for_owner(owner, &path, &grant_id, &version_id, &state.files, |p| {
+        state.is_file_open_in_other_window(owner, p)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1348,6 +1502,112 @@ mod tests {
     }
 
     #[test]
+    fn session_save_rejects_attachment_and_startup_but_allows_save_dialog_and_workspace_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("workspace");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("document.txt");
+        std::fs::write(&file, "content").unwrap();
+        let services =
+            FileServices::new(temp.path().join("data"), temp.path().to_path_buf()).unwrap();
+
+        let attachment = services
+            .access
+            .grant_existing("main", &file, false, GrantSource::Attachment)
+            .unwrap();
+        let att_err = resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: attachment.path,
+                grant_id: attachment.grant_id,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(att_err.code, crate::error::codes::ACCESS_DENIED);
+
+        let startup = services
+            .access
+            .grant_existing("main", &file, false, GrantSource::Startup)
+            .unwrap();
+        let startup_err = resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: startup.path,
+                grant_id: startup.grant_id,
+            },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(startup_err.code, crate::error::codes::ACCESS_DENIED);
+
+        // SaveDialog must stay persistable so Save As / .doc->.docx tabs survive session saves.
+        let save_dialog = services.access.grant_save_target("main", &file).unwrap();
+        assert!(resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: save_dialog.path,
+                grant_id: save_dialog.grant_id,
+            },
+            false,
+        )
+        .is_ok());
+
+        let home = services
+            .access
+            .grant_existing("main", &folder, false, GrantSource::Home)
+            .unwrap();
+        assert!(resolve_session_path(
+            "main",
+            &services,
+            PathAccessRequest {
+                path: home.path.clone(),
+                grant_id: home.grant_id.clone(),
+            },
+            true,
+        )
+        .is_ok());
+
+        let child = services
+            .access
+            .grant_child("main", &home.grant_id, &folder, &file)
+            .unwrap();
+        for grant in [
+            services
+                .access
+                .grant_existing("main", &file, true, GrantSource::Dialog)
+                .unwrap(),
+            services
+                .access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap(),
+            services
+                .access
+                .grant_existing("main", &file, false, GrantSource::Recent)
+                .unwrap(),
+            child,
+            services
+                .access
+                .grant_existing("main", &file, true, GrantSource::Session)
+                .unwrap(),
+        ] {
+            assert!(resolve_session_path(
+                "main",
+                &services,
+                PathAccessRequest {
+                    path: grant.path,
+                    grant_id: grant.grant_id,
+                },
+                false,
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
     fn d06_commands_files_session_active_file_mismatch_and_offline_wipe() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
@@ -1369,8 +1629,6 @@ mod tests {
             .into_owned();
         assert_ne!(non_canonical_active, file_grant.path);
 
-        // Saving with a non-canonical activeFile pointing to an open file must succeed
-        // and persist the canonical path from open_files.
         save_file_session(
             "main",
             &services,
@@ -1389,7 +1647,6 @@ mod tests {
         let saved = services.session.load().unwrap();
         assert_eq!(saved.active_file.as_deref(), Some(file_grant.path.as_str()));
 
-        // An activeFile that does not match any open file must still be rejected.
         let other_file = workspace.join("not-open.txt");
         std::fs::write(&other_file, "other").unwrap();
         let err = save_file_session(
@@ -1409,8 +1666,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "invalid-argument");
 
-        // Loading a session containing transiently offline paths must skip them for live
-        // grants without overwriting file-session.json on disk.
         let offline_dir = StoredSessionPath {
             path: temp
                 .path()
@@ -1463,31 +1718,67 @@ mod tests {
         assert_no_leaked_tmp_files(&data);
     }
 
-    async fn run_rename_flow_for_test(
-        owner: &str,
-        path: &str,
-        grant_id: &str,
-        new_name: &str,
-        files: &FileServices,
-    ) -> AppResult<FileOperationResult> {
-        let old_path = resolve_rename_source(owner, path, grant_id, files)?;
-        drain_history_before_rename(files, &old_path).await;
-        let (mut result, renamed) =
-            perform_rename_and_swap_grants(owner, path, grant_id, new_name, files)?;
-        let Some((old_path, new_path, granted)) = renamed else {
-            return Ok(result);
-        };
-        let recent = apply_post_rename_metadata(files, &old_path, &new_path).await;
-        result.path = Some(granted.path);
-        result.grant_id = Some(granted.grant_id);
-        if let Some(entries) = recent {
-            result.recent = Some(grant_recent(owner, files, entries));
-        }
-        Ok(result)
+    #[tokio::test]
+    async fn deleted_granted_file_allows_stat_history_and_recent_cleanup_but_rejects_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("draft.txt");
+        std::fs::write(&file, "v1 content").unwrap();
+
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        assert!(services.history.snapshot(&canonical, true).await.unwrap());
+        let stored_recent = services.recent.add(&canonical, true).await.unwrap();
+        let recent_grants = grant_recent("main", &services, stored_recent);
+        let recent_entry = &recent_grants[0];
+
+        std::fs::remove_file(&file).unwrap();
+
+        let stat = stat_granted_file(
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+            &services,
+        )
+        .unwrap();
+        assert!(!stat.exists);
+        assert_eq!(stat.size, 0);
+        assert_eq!(stat.extension, ".txt");
+
+        let versions = list_history_for_granted_file(
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+            &services,
+        )
+        .await
+        .unwrap();
+        assert_eq!(versions.len(), 1);
+
+        let remaining_recent = remove_recent_granted_file(
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+            &services,
+        )
+        .await
+        .unwrap();
+        assert!(remaining_recent.is_empty());
+
+        let open_err = resolve_open_target(
+            &services.access,
+            "main",
+            &recent_entry.path,
+            &recent_entry.grant_id,
+        )
+        .unwrap_err();
+        assert_eq!(open_err.code, crate::error::codes::IO_ERROR);
     }
 
     #[tokio::test]
-    async fn files_rename_drains_pending_history_before_disk_rename_and_moves_history() {
+    async fn files_rename_drains_pending_history_and_decouples_metadata_errors() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         let workspace = temp.path().join("workspace");
@@ -1505,132 +1796,334 @@ mod tests {
             .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
             .unwrap();
 
-        // Simulate files_open scheduling a background snapshot immediately before rename.
         services.history.snapshot_background(&canonical_old);
+        drain_history_before_rename(&services, &canonical_old).await;
 
-        let result =
-            run_rename_flow_for_test("main", &grant.path, &grant.grant_id, "after.txt", &services)
-                .await
-                .unwrap();
-        assert!(result.success);
-        let new_path_str = result.path.expect("renamed path");
-        let new_grant_id = result.grant_id.expect("renamed grant id");
-
-        assert!(!old_file.exists());
-        let new_file = workspace.join("after.txt");
-        assert_eq!(std::fs::read(&new_file).unwrap(), b"initial draft");
-
-        // Old grant must be revoked; new grant must resolve to the renamed file.
-        assert_eq!(
-            services
-                .access
-                .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
-                .unwrap_err()
-                .code,
-            "access-denied"
-        );
-        let canonical_new = services
+        let (result, renamed) = rename_file_with_grant(
+            "main",
+            &grant.path,
+            &grant.grant_id,
+            "after.txt",
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let final_result = finalize_rename_result(&services, result, renamed, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+        assert!(final_result.success);
+        let after_path = final_result.path.clone().unwrap();
+        let after_grant_id = final_result.grant_id.clone().unwrap();
+        let canonical_after = services
             .access
-            .resolve("main", &new_path_str, &new_grant_id, true, Some(false))
+            .resolve("main", &after_path, &after_grant_id, true, Some(false))
             .unwrap();
-
-        // The pending open-time snapshot must have been drained before disk rename and
-        // moved to the new path's history directory.
-        let versions = services.history.list(&canonical_new).await.unwrap();
         assert_eq!(
-            versions.len(),
-            1,
-            "expected open-time background snapshot to be preserved across rename"
+            services.history.list(&canonical_after).await.unwrap().len(),
+            1
         );
+
+        // Corrupt recent-files.json with unsupported version so recent.rename fails on all OSes (even Unix root).
+        std::fs::write(
+            data.join("recent-files.json"),
+            br#"{"version":999,"entries":[]}"#,
+        )
+        .unwrap();
+        let (result, renamed) = rename_file_with_grant(
+            "main",
+            &after_path,
+            &after_grant_id,
+            "final.txt",
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let degraded = finalize_rename_result(&services, result, renamed, |_| async {
+            Err(AppError::internal("simulated recent grant task failure"))
+        })
+        .await;
+        assert!(degraded.success);
+        assert!(degraded.path.is_some());
+        assert!(degraded.grant_id.is_some());
+        assert!(degraded.recent.is_none());
         assert_no_leaked_tmp_files(&data);
-        assert_no_leaked_tmp_files(&workspace);
     }
 
     #[tokio::test]
-    async fn files_rename_succeeds_best_effort_when_recent_or_history_store_fails() {
+    async fn delete_revokes_grant_and_succeeds_when_metadata_writes_fail() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("data");
         let workspace = temp.path().join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let old_file = workspace.join("report.txt");
-        std::fs::write(&old_file, b"important content").unwrap();
+        let target = workspace.join("obsolete.txt");
+        std::fs::write(&target, "to be deleted").unwrap();
 
         let services = FileServices::new(data.clone(), workspace.clone()).unwrap();
         let grant = services
             .access
-            .grant_existing("main", &old_file, true, GrantSource::CurrentDocument)
+            .grant_existing("main", &target, true, GrantSource::CurrentDocument)
             .unwrap();
-        let canonical_old = services
-            .access
-            .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
-            .unwrap();
-        assert!(services
-            .history
-            .snapshot(&canonical_old, true)
-            .await
-            .unwrap());
+        services.recent.add(&target, true).await.unwrap();
+        assert!(services.history.snapshot(&target, true).await.unwrap());
 
-        // Trigger UNSUPPORTED_DATA_VERSION in recent-files.json so recent.rename fails.
         std::fs::write(
             data.join("recent-files.json"),
-            br#"{"version":2,"entries":[]}"#,
+            br#"{"version":999,"entries":[]}"#,
         )
         .unwrap();
 
-        // Also make file-history read-only on Unix so history.move_history fails.
-        let history_root = data.join("file-history");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o555))
+        let (file, result) =
+            delete_file_with_resolve("main", &grant.path, &grant.grant_id, &services, |_| false)
                 .unwrap();
-        }
+        let final_result =
+            finalize_delete_result("main", &services, &file, result, |entries| async {
+                Ok(grant_recent("main", &services, entries))
+            })
+            .await;
 
-        let rename_outcome =
-            run_rename_flow_for_test("main", &grant.path, &grant.grant_id, "final.txt", &services)
-                .await;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&history_root, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-
-        let result = rename_outcome.expect("rename must not abort after disk rename");
-        assert!(result.success);
-        let new_path_str = result.path.expect("new path must be returned");
-        let new_grant_id = result.grant_id.expect("new grant_id must be returned");
-        assert!(
-            result.recent.is_none(),
-            "recent should be omitted when recent store update fails"
-        );
-
-        // Disk rename succeeded, old grant is revoked, and new grant is usable.
-        assert!(!old_file.exists());
-        assert_eq!(
-            std::fs::read(workspace.join("final.txt")).unwrap(),
-            b"important content"
-        );
+        assert!(final_result.success);
+        assert!(!target.exists());
+        assert!(final_result.recent.is_none());
         assert_eq!(
             services
                 .access
-                .resolve("main", &grant.path, &grant.grant_id, true, Some(false))
+                .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
                 .unwrap_err()
                 .code,
             "access-denied"
         );
-        assert!(services
-            .access
-            .resolve("main", &new_path_str, &new_grant_id, true, Some(false))
-            .is_ok());
+    }
 
-        // UNSUPPORTED_DATA_VERSION check on recent store must remain intact.
+    #[tokio::test]
+    async fn file_mutations_evict_prepare_cache_on_rename_delete_and_history_restore() {
+        use crate::documents::converter::{
+            cached_bytes_for_path, global_cache_test_lock, prepare_presentation_with_metadata,
+            prepare_spreadsheet,
+        };
+
+        let _cache_guard = global_cache_test_lock().lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        // 1. Rename evicts both old_path and new_path.
+        let old_file = workspace.join("before-rename.xlsx");
+        let new_file = workspace.join("after-rename.xlsx");
+        let old_payload = vec![b'1'; 2048];
+        let new_payload = vec![b'2'; 2048];
+        tokio::fs::write(&old_file, &old_payload).await.unwrap();
+        tokio::fs::write(&new_file, &new_payload).await.unwrap();
+        let old_canonical = tokio::fs::canonicalize(&old_file).await.unwrap();
+        let new_canonical = tokio::fs::canonicalize(&new_file).await.unwrap();
+        let _ = prepare_spreadsheet(&old_canonical).await.unwrap();
+        let _ = prepare_spreadsheet(&new_canonical).await.unwrap();
+        assert_eq!(cached_bytes_for_path(&old_canonical), old_payload.len());
+        assert_eq!(cached_bytes_for_path(&new_canonical), new_payload.len());
+
+        let old_grant = services
+            .access
+            .grant_existing("main", &old_canonical, true, GrantSource::CurrentDocument)
+            .unwrap();
+        tokio::fs::remove_file(&new_canonical).await.unwrap();
+        let (result, renamed) = rename_file_with_grant(
+            "main",
+            &old_grant.path,
+            &old_grant.grant_id,
+            "after-rename.xlsx",
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let _ = finalize_rename_result(&services, result, renamed, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+        assert_eq!(cached_bytes_for_path(&old_canonical), 0);
+        assert_eq!(cached_bytes_for_path(&new_canonical), 0);
+
+        // 2. Delete evicts the deleted path.
+        let delete_file = workspace.join("to-delete.pptx");
+        let pptx_payload = vec![b'P'; 4096];
+        tokio::fs::write(&delete_file, &pptx_payload).await.unwrap();
+        let delete_canonical = tokio::fs::canonicalize(&delete_file).await.unwrap();
+        let _ = prepare_presentation_with_metadata(&delete_canonical)
+            .await
+            .unwrap();
+        assert_eq!(cached_bytes_for_path(&delete_canonical), pptx_payload.len());
+
+        let delete_grant = services
+            .access
+            .grant_existing(
+                "main",
+                &delete_canonical,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let (file, result) = delete_file_with_resolve(
+            "main",
+            &delete_grant.path,
+            &delete_grant.grant_id,
+            &services,
+            |_| false,
+        )
+        .unwrap();
+        let _ = finalize_delete_result("main", &services, &file, result, |entries| async {
+            Ok(grant_recent("main", &services, entries))
+        })
+        .await;
+        assert_eq!(cached_bytes_for_path(&delete_canonical), 0);
+
+        // 3. History restore evicts the restored path.
+        let history_file = workspace.join("versioned.xlsx");
+        let v1_payload = vec![b'V'; 1024];
+        let v2_payload = vec![b'W'; 3072];
+        tokio::fs::write(&history_file, &v1_payload).await.unwrap();
+        let history_canonical = tokio::fs::canonicalize(&history_file).await.unwrap();
+        services
+            .history
+            .write_with_snapshot(&history_canonical, &v2_payload)
+            .await
+            .unwrap();
+        let cached_v2 = prepare_spreadsheet(&history_canonical).await.unwrap();
+        assert_eq!(cached_v2, v2_payload);
+        assert_eq!(cached_bytes_for_path(&history_canonical), v2_payload.len());
+
+        let history_grant = services
+            .access
+            .grant_existing(
+                "main",
+                &history_canonical,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let versions = services.history.list(&history_canonical).await.unwrap();
+        let restore_result = restore_file_history_for_owner(
+            "main",
+            &history_grant.path,
+            &history_grant.grant_id,
+            &versions[0].id,
+            &services,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(restore_result.success);
+        assert_eq!(cached_bytes_for_path(&history_canonical), 0);
+
+        let reopened = prepare_spreadsheet(&history_canonical).await.unwrap();
+        assert_eq!(reopened, v1_payload);
+        crate::documents::converter::evict_prepare_cache_path(&history_canonical);
+    }
+
+    #[tokio::test]
+    async fn cross_window_open_document_blocks_mutations_and_unblocks_immediately_on_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("shared.txt");
+        std::fs::write(&file, "v1 content").unwrap();
+        let state = AppState::for_test(temp.path().join("data"), workspace.clone()).unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        assert!(state
+            .files
+            .history
+            .snapshot(&canonical, true)
+            .await
+            .unwrap());
+        std::fs::write(&canonical, "v2 content").unwrap();
+        let versions = state.files.history.list(&canonical).await.unwrap();
+        let v1_id = versions[0].id.clone();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing("window-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing("window-b", &canonical, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // Active in window-b -> blocks rename, delete, and history restore from window-a.
+        state
+            .current_files
+            .lock()
+            .insert("window-b".to_owned(), grant_b);
+
+        let (rename_blocked, renamed) = rename_file_with_grant(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            "renamed.txt",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!rename_blocked.success);
+        assert_eq!(rename_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert!(renamed.is_none());
+
+        let (_, delete_blocked) = delete_file_with_resolve(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(!delete_blocked.success);
+        assert_eq!(delete_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let restore_blocked = restore_file_history_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &v1_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .await
+        .unwrap();
+        assert!(!restore_blocked.success);
+        assert_eq!(restore_blocked.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        // Closing the active document in window-b (even while its historical CurrentDocument grant
+        // remains in AccessRegistry) immediately unblocks window-a!
+        state.current_files.lock().remove("window-b");
+
+        let restored = restore_file_history_for_owner(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            &v1_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), "v1 content");
+
+        let (rename_ok, renamed) = rename_file_with_grant(
+            "window-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            "renamed.txt",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-a", p),
+        )
+        .unwrap();
+        assert!(rename_ok.success);
+        assert!(renamed.is_some());
         assert_eq!(
-            services.recent.list().await.unwrap_err().code,
-            "unsupported-data-version"
+            std::fs::read_to_string(workspace.join("renamed.txt")).unwrap(),
+            "v1 content"
         );
-        assert_no_leaked_tmp_files(&data);
-        assert_no_leaked_tmp_files(&workspace);
     }
 }
