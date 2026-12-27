@@ -327,6 +327,12 @@ export class LiveOperationQueue {
     this.cancelledRuns.delete(runId)
   }
 
+  clearOperation(operationId?: string): void {
+    const key = typeof operationId === 'string' ? operationId.trim() : ''
+    if (!key) return
+    this.cancelledOperations.delete(key)
+  }
+
   isCancelled(runId?: string): boolean {
     return Boolean(runId && this.cancelledRuns.has(runId))
   }

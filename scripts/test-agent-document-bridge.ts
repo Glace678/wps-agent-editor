@@ -3500,6 +3500,382 @@ async function verifyAutoLocateBridgeEvents(): Promise<void> {
     documentBridge.clear()
   }
 }
+async function verifyBatchEditsStaleTabAndCancellationGuards(): Promise<void> {
+  // 1. Cross-tab switch during async PDF batchEdits (bug1_cross_tab_batch_corruption):
+  // switching from PDF tab A to plain-text tab B while step 1 is suspended must
+  // stop before step 2, leave tab B untouched, skip undo on the unmounted PDF
+  // adapter, and return STALE_DOCUMENT_TARGET.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    const pdfCalls: Array<{ search: string; replace: string }> = []
+    let pdfUndoCalls = 0
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return 'PDF tab A content'
+      },
+      async replaceText(search, replace) {
+        pdfCalls.push({ search, replace })
+        if (pdfCalls.length === 1) {
+          await step1Gate
+        }
+        return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+      },
+      async undoSteps() {
+        pdfUndoCalls += 1
+        return true
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'tab-a.pdf')
+    documentBridge.beginRun('cross-tab-batch-run', 'tab-a.pdf')
+
+    const plainTextNotifications: string[] = []
+    const docEvents: DocumentEvent[] = []
+    const unsubPlain = documentBridge.subscribePlainText((text) => plainTextNotifications.push(text))
+    const unsubEvents = documentBridge.subscribeDocumentEvents((event) => docEvents.push(event))
+
+    try {
+      const pendingBatch = documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'cross-tab-batch-run',
+        operationId: 'batch-cross-tab-1',
+        edits: [
+          { tool: 'replace_text', args: { search: 'A1', replace: 'A1_UPDATED' } },
+          { tool: 'replace_text', args: { search: 'content', replace: 'CORRUPTED_BY_TABA content' } },
+        ],
+      })
+
+      // Wait until step 1 is in flight on tab A, then switch to tab B.
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(pdfCalls.length, 1, 'step 1 should be in flight on PDF tab A')
+
+      documentBridge.setPlainText('important content in tab B', 'tab-b.txt', 'system')
+      const notificationsAfterSwitch = plainTextNotifications.length
+      const eventsAfterSwitch = docEvents.length
+
+      releaseStep1()
+      const res = await pendingBatch as {
+        success: boolean
+        stale?: boolean
+        operationId?: string
+        error?: string
+      }
+
+      assert.deepEqual(res, {
+        success: false,
+        stale: true,
+        operationId: 'batch-cross-tab-1',
+        error: 'STALE_DOCUMENT_TARGET',
+      })
+      assert.equal(pdfCalls.length, 1, 'step 2 must never execute after switching tabs')
+      assert.equal(pdfUndoCalls, 0, 'unmounted PDF adapter must not receive undoSteps after tab switch')
+      assert.equal(documentBridge.getState().filePath, 'tab-b.txt')
+      assert.equal(documentBridge.getState().plainText, 'important content in tab B')
+      assert.equal(documentBridge.getState().revision, 0)
+      assert.equal(plainTextNotifications.length, notificationsAfterSwitch, 'tab B must not receive extra plain-text notifications')
+      assert.equal(docEvents.length, eventsAfterSwitch, 'tab B must not receive document events from stale tab A batch')
+    } finally {
+      unsubPlain()
+      unsubEvents()
+      documentBridge.endRun('cross-tab-batch-run')
+      documentBridge.clear()
+    }
+  }
+
+  // 2. Mid-batch cancelRun(runId) stops remaining steps and rolls back step 1
+  // without incrementing revision or writing runRevisions.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let pdfContent = 'Alpha Beta'
+    const pdfCalls: Array<{ search: string; replace: string }> = []
+    const undoLog: Array<{ count: number; pages?: number[] }> = []
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      async replaceText(search, replace) {
+        pdfCalls.push({ search, replace })
+        if (pdfCalls.length === 1) {
+          await step1Gate
+        }
+        pdfContent = pdfContent.replace(search, replace)
+        return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+      },
+      async undoSteps(count, mutatedBodyPages) {
+        undoLog.push({ count, pages: mutatedBodyPages })
+        pdfContent = 'Alpha Beta'
+        return true
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'cancel-run.pdf')
+    documentBridge.beginRun('cancel-batch-run', 'cancel-run.pdf')
+
+    try {
+      const pendingBatch = documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'cancel-batch-run',
+        operationId: 'cancel-batch-run-op',
+        edits: [
+          { tool: 'replace_text', args: { search: 'Alpha', replace: 'Alpha1' } },
+          { tool: 'replace_text', args: { search: 'Beta', replace: 'Beta2' } },
+        ],
+      })
+
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(pdfCalls.length, 1)
+
+      documentBridge.cancelRun('cancel-batch-run')
+      releaseStep1()
+
+      const res = await pendingBatch as {
+        success: boolean
+        cancelled?: boolean
+        rolledBack?: boolean
+        changed?: boolean
+        appliedCount?: number
+        error?: string
+        revision?: number
+      }
+      assert.equal(res.success, false)
+      assert.equal(res.cancelled, true)
+      assert.equal(res.rolledBack, true)
+      assert.equal(res.changed, false)
+      assert.equal(res.appliedCount, 0)
+      assert.equal(res.error, 'AGENT_RUN_CANCELLED')
+      assert.equal(res.revision, 0)
+      assert.equal(pdfCalls.length, 1, 'step 2 must not execute after cancelRun')
+      assert.deepEqual(undoLog, [{ count: 1, pages: [0] }])
+      assert.equal(pdfContent, 'Alpha Beta')
+      assert.equal(documentBridge.getState().revision, 0)
+
+      await assert.rejects(
+        documentBridge.execute({
+          action: 'replaceText',
+          runId: 'cancel-batch-run',
+          operationId: 'cancel-batch-run-followup',
+          search: 'Alpha',
+          replace: 'ShouldNotRun',
+        }),
+        /AGENT_RUN_CANCELLED/,
+      )
+    } finally {
+      documentBridge.endRun('cancel-batch-run')
+      documentBridge.clear()
+    }
+  }
+
+  // 3. Mid-batch cancelOperation(operationId) stops remaining steps, rolls back
+  // step 1, clears the cancelledOperations marker, and keeps the run healthy.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let pdfContent = 'Gamma Delta'
+    const pdfCalls: Array<{ search: string; replace: string }> = []
+    const undoLog: Array<{ count: number; pages?: number[] }> = []
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      async replaceText(search, replace) {
+        pdfCalls.push({ search, replace })
+        if (pdfCalls.length === 1) {
+          await step1Gate
+        }
+        pdfContent = pdfContent.replace(search, replace)
+        return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+      },
+      async undoSteps(count, mutatedBodyPages) {
+        undoLog.push({ count, pages: mutatedBodyPages })
+        pdfContent = 'Gamma Delta'
+        return true
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'cancel-op.pdf')
+    documentBridge.beginRun('cancel-op-run', 'cancel-op.pdf')
+
+    try {
+      const pendingBatch = documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'cancel-op-run',
+        operationId: 'cancel-batch-op-1',
+        edits: [
+          { tool: 'replace_text', args: { search: 'Gamma', replace: 'Gamma1' } },
+          { tool: 'replace_text', args: { search: 'Delta', replace: 'Delta2' } },
+        ],
+      })
+
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(pdfCalls.length, 1)
+
+      documentBridge.cancelOperation('cancel-batch-op-1')
+      releaseStep1()
+
+      const res = await pendingBatch as {
+        success: boolean
+        cancelled?: boolean
+        rolledBack?: boolean
+        changed?: boolean
+        appliedCount?: number
+        error?: string
+        revision?: number
+      }
+      assert.equal(res.success, false)
+      assert.equal(res.cancelled, true)
+      assert.equal(res.rolledBack, true)
+      assert.equal(res.changed, false)
+      assert.equal(res.appliedCount, 0)
+      assert.equal(res.error, 'AGENT_OPERATION_CANCELLED')
+      assert.equal(res.revision, 0)
+      assert.equal(pdfCalls.length, 1, 'step 2 must not execute after cancelOperation')
+      assert.deepEqual(undoLog, [{ count: 1, pages: [0] }])
+      assert.equal(pdfContent, 'Gamma Delta')
+      assert.equal(documentBridge.getState().revision, 0)
+
+      // Subsequent operation under the same runId must succeed cleanly.
+      const followUp = await documentBridge.execute({
+        action: 'replaceText',
+        runId: 'cancel-op-run',
+        operationId: 'cancel-batch-op-recovery',
+        search: 'Gamma',
+        replace: 'GammaRecovered',
+      }) as { success: boolean; revision?: number }
+      assert.equal(followUp.success, true)
+      assert.equal(followUp.revision, 1)
+      assert.equal(pdfContent, 'GammaRecovered Delta')
+    } finally {
+      documentBridge.endRun('cancel-op-run')
+      documentBridge.clear()
+    }
+
+    // Direct LiveOperationQueue check: clearOperation removes the marker.
+    const queue = new LiveOperationQueue()
+    queue.cancelOperation('op-clear-check')
+    assert.equal(queue.isOperationCancelled('op-clear-check'), true)
+    queue.clearOperation('op-clear-check')
+    assert.equal(queue.isOperationCancelled('op-clear-check'), false)
+  }
+
+  // 4. Exception / failure rollback protection across tab switch:
+  // (a) Async PDF batch step 1 throws after switching to plain-text tab B.
+  {
+    let rejectStep1!: (err: Error) => void
+    const step1Gate = new Promise<never>((_resolve, reject) => {
+      rejectStep1 = reject
+    })
+    let undoCalls = 0
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return 'PDF error tab'
+      },
+      async replaceText() {
+        return await step1Gate
+      },
+      async undoSteps() {
+        undoCalls += 1
+        return true
+      },
+    }
+    documentBridge.setPdfAdapter(pdfAdapter, 'fail-switch.pdf')
+    documentBridge.beginRun('fail-switch-run', 'fail-switch.pdf')
+    try {
+      const pending = documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'fail-switch-run',
+        operationId: 'fail-switch-op',
+        edits: [
+          { tool: 'replace_text', args: { search: 'A', replace: 'B' } },
+          { tool: 'replace_text', args: { search: 'C', replace: 'D' } },
+        ],
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+      documentBridge.setPlainText('Tab B pristine text', 'tab-b-after-throw.txt', 'system')
+      rejectStep1(new Error('PDF_WORKER_CRASH'))
+
+      const res = await pending as { success: boolean; stale?: boolean; error?: string }
+      assert.equal(res.success, false)
+      assert.equal(res.stale, true)
+      assert.equal(res.error, 'STALE_DOCUMENT_TARGET')
+      assert.equal(undoCalls, 0)
+      assert.equal(documentBridge.getState().filePath, 'tab-b-after-throw.txt')
+      assert.equal(documentBridge.getState().plainText, 'Tab B pristine text')
+      assert.equal(documentBridge.getState().revision, 0)
+    } finally {
+      documentBridge.endRun('fail-switch-run')
+      documentBridge.clear()
+    }
+  }
+
+  // (b) Text/codeEditor batch step 1 switches tabs to plain-text tab B and throws:
+  // restoreSnapshot must NOT overwrite tab B's state.plainText, and finally must
+  // NOT clobber notification state for tab B.
+  {
+    let codeValue = 'original tab A code'
+    const codeAdapter: CodeEditorAdapter = {
+      getValue: () => codeValue,
+      getPosition: () => ({ lineNumber: 1, column: 1 }),
+      getLineCount: () => 1,
+      getLineMaxColumn: () => codeValue.length + 1,
+      executeEdits: (_source, nextEdits) => {
+        codeValue = nextEdits[0]?.text ?? codeValue
+        // Simulate tab switch occurring mid-step before step throws.
+        documentBridge.setPlainText('Tab B safe text', 'tab-b-code-guard.txt', 'system')
+        throw new Error('SIMULATED_CODE_STEP_FAILURE')
+      },
+      setPosition: () => {},
+      revealPositionInCenter: () => {},
+    }
+
+    documentBridge.setCodeEditor(codeAdapter, 'tab-a-code.ts')
+    documentBridge.beginRun('code-switch-throw-run', 'tab-a-code.ts')
+    const plainNotifications: string[] = []
+    const unsub = documentBridge.subscribePlainText((text) => plainNotifications.push(text))
+    try {
+      const res = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'code-switch-throw-run',
+        operationId: 'code-switch-throw-op',
+        edits: [
+          {
+            tool: 'replace_code_range',
+            args: { line: 1, column: 1, endLine: 1, endColumn: 9, replace: 'modified' },
+          },
+          { tool: 'insert_text', args: { text: ' NEVER_RUN' } },
+        ],
+      }) as { success: boolean; stale?: boolean; error?: string }
+
+      assert.equal(res.success, false)
+      assert.equal(res.stale, true)
+      assert.equal(res.error, 'STALE_DOCUMENT_TARGET')
+      assert.equal(documentBridge.getState().filePath, 'tab-b-code-guard.txt')
+      assert.equal(documentBridge.getState().plainText, 'Tab B safe text')
+      assert.equal(documentBridge.getState().revision, 0)
+
+      // Tab B notifications remain intact and working.
+      documentBridge.setPlainText('Tab B user edit', 'tab-b-code-guard.txt', 'user')
+      assert.equal(plainNotifications[plainNotifications.length - 1], 'Tab B user edit')
+      assert.equal(documentBridge.getState().revision, 1)
+    } finally {
+      unsub()
+      documentBridge.endRun('code-switch-throw-run')
+      documentBridge.clear()
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -3519,6 +3895,7 @@ async function main(): Promise<void> {
   await verifyBatchPrevalidationAndPerFormatRollback()
   await verifyStrictRunBindingRejectsUnregisteredRunId()
   await verifyAutoLocateBridgeEvents()
+  await verifyBatchEditsStaleTabAndCancellationGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

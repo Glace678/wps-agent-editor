@@ -78,6 +78,14 @@ interface BridgeState {
   revision: number
 }
 
+type CancellationErrorCode = 'AGENT_RUN_CANCELLED' | 'AGENT_OPERATION_CANCELLED'
+
+interface ExecutionGuard {
+  stillCurrent: () => boolean
+  expectedGeneration: number
+  isCancelled: () => CancellationErrorCode | null
+}
+
 type PlainTextListener = (text: string) => void
 type DocumentEventListener = (event: DocumentEvent) => void
 type IdentityResetListener = () => void
@@ -595,21 +603,52 @@ export const documentBridge = {
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
+          const expectedGeneration = (boundTarget ? boundTarget.generation : generation) ?? documentGeneration
+          const executionGuard: ExecutionGuard = {
+            stillCurrent,
+            expectedGeneration,
+            isCancelled: () => {
+              if (operationQueue.isCancelled(operation.runId)) {
+                return 'AGENT_RUN_CANCELLED'
+              }
+              if (operationQueue.isOperationCancelled(operation.operationId)) {
+                operationQueue.clearOperation(operation.operationId)
+                return 'AGENT_OPERATION_CANCELLED'
+              }
+              return null
+            },
+          }
           suppressUserRevision = operation.action !== 'readDocument'
-          const result = await executeVisibleCommand(operation)
+          const result = await executeVisibleCommand(operation, executionGuard)
           if (!stillCurrent()) return stale()
           const normalized = (result && typeof result === 'object')
             ? result as DocumentOperationResult
             : { success: true, result } as DocumentOperationResult
+          if (normalized.stale === true && normalized.error === 'STALE_DOCUMENT_TARGET') {
+            return stale()
+          }
           if (!normalized.success) {
+            const isCancelledResult = normalized.cancelled === true
+              || normalized.error === 'AGENT_RUN_CANCELLED'
+              || normalized.error === 'AGENT_OPERATION_CANCELLED'
             // A partially failed batch (e.g. Edit #1 mutated, Edit #2 missed) still
             // changed the document: advance revision, sync runRevisions, and arm echo
             // absorption so a delayed editor update cannot trigger a false conflict.
-            if (operation.action !== 'readDocument' && normalized.changed === true) {
+            // Cancelled operations that rolled back cleanly must not bump revision
+            // or update runRevisions.
+            if (
+              operation.action !== 'readDocument'
+              && normalized.changed === true
+              && normalized.rolledBack !== true
+            ) {
               appliedMutation = true
               state.revision += 1
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-              if (operation.runId && !operationQueue.isCancelled(operation.runId)) {
+              if (
+                operation.runId
+                && !operationQueue.isCancelled(operation.runId)
+                && !(isCancelledResult && normalized.error === 'AGENT_RUN_CANCELLED')
+              ) {
                 runRevisions.set(operation.runId, state.revision)
               }
             }
@@ -828,7 +867,30 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
   return null
 }
 
-async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOperationResult> {
+async function executeBatchEdits(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<DocumentOperationResult> {
+  const expectedGeneration = guard?.expectedGeneration ?? documentGeneration
+  const isSameGeneration = () => documentGeneration === expectedGeneration
+  const isStillCurrent = () => (guard ? guard.stillCurrent() : isSameGeneration())
+  const checkCancelled = (): CancellationErrorCode | null => {
+    if (guard) return guard.isCancelled()
+    if (operationQueue.isCancelled(command.runId)) {
+      return 'AGENT_RUN_CANCELLED'
+    }
+    if (operationQueue.isOperationCancelled(command.operationId)) {
+      operationQueue.clearOperation(command.operationId)
+      return 'AGENT_OPERATION_CANCELLED'
+    }
+    return null
+  }
+  const staleResult = (): DocumentOperationResult => ({
+    success: false,
+    stale: true,
+    error: 'STALE_DOCUMENT_TARGET',
+  })
+
   const items = Array.isArray(command.edits) ? command.edits : []
   if (items.length === 0) {
     return { success: false, changed: false, error: 'batch_edits requires a non-empty edits array' }
@@ -902,8 +964,13 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   }
 
   const restoreSnapshot = async (): Promise<boolean> => {
+    if (!isSameGeneration() || !isStillCurrent()) {
+      return false
+    }
     if (batchKind === 'text') {
+      if (state.kind !== 'text') return false
       if (codeEditorSnapshot && codeValueSnapshot !== null) {
+        if (state.codeEditor !== codeEditorSnapshot) return false
         if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
           const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
           const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
@@ -969,8 +1036,38 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
   let appliedCount = 0
   let lastOffset: number | undefined
 
+  const cancelBatch = async (
+    cancelError: CancellationErrorCode,
+    failedIndex: number,
+  ): Promise<DocumentOperationResult> => {
+    const hasMutated = anyChanged
+      || (wordTracker !== null && wordTracker.appliedSteps > 0)
+    const rolledBack = hasMutated && isSameGeneration() ? await restoreSnapshot() : false
+    if (!isStillCurrent()) {
+      return staleResult()
+    }
+    return {
+      success: false,
+      cancelled: true,
+      changed: rolledBack ? false : hasMutated,
+      rolledBack,
+      appliedCount: rolledBack ? 0 : appliedCount,
+      failedIndex,
+      error: cancelError,
+      results,
+    }
+  }
+
   try {
     for (let i = 0; i < subCommands.length; i++) {
+      if (!isStillCurrent()) {
+        return staleResult()
+      }
+      const preStepCancelError = checkCancelled()
+      if (preStepCancelError) {
+        return await cancelBatch(preStepCancelError, i)
+      }
+
       const sub = subCommands[i]
       let stepExcelEntries: ExcelCellRollbackEntry[] | null = null
       if (
@@ -987,23 +1084,34 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
 
       let res: unknown
       try {
-        res = await executeVisibleCommand(sub)
+        res = await executeVisibleCommand(sub, guard)
       } catch (error) {
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
         if (stepExcelEntries && stepExcelEntries.length > 0) {
           excelRollbackEntries.push(...stepExcelEntries)
         }
+        const catchCancelError = checkCancelled()
         const hasMutated = anyChanged
           || (wordTracker !== null && wordTracker.appliedSteps > 0)
-        const rolledBack = hasMutated ? await restoreSnapshot() : false
+        const rolledBack = hasMutated && isSameGeneration() ? await restoreSnapshot() : false
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
         return {
           success: false,
+          ...(catchCancelError ? { cancelled: true } : {}),
           changed: rolledBack ? false : hasMutated,
           rolledBack,
           appliedCount: rolledBack ? 0 : appliedCount,
           failedIndex: i,
-          error: errorMessage(error),
+          error: catchCancelError ?? errorMessage(error),
           results,
         }
+      }
+      if (!isStillCurrent()) {
+        return staleResult()
       }
       const normalized = (res && typeof res === 'object')
         ? res as DocumentOperationResult
@@ -1019,14 +1127,19 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
             pdfRollbackDegraded = true
           }
         }
-        const rolledBack = anyChanged ? await restoreSnapshot() : false
+        const failCancelError = checkCancelled()
+        const rolledBack = anyChanged && isSameGeneration() ? await restoreSnapshot() : false
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
         return {
           success: false,
+          ...(failCancelError ? { cancelled: true } : {}),
           changed: rolledBack ? false : anyChanged,
           rolledBack,
           appliedCount: rolledBack ? 0 : appliedCount,
           failedIndex: i,
-          error: normalized.error ?? `Edit #${i + 1} failed`,
+          error: failCancelError ?? normalized.error ?? `Edit #${i + 1} failed`,
           results,
         }
       }
@@ -1055,9 +1168,13 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
       if (typeof normalized.offset === 'number') {
         lastOffset = normalized.offset
       }
+      const postStepCancelError = checkCancelled()
+      if (postStepCancelError) {
+        return await cancelBatch(postStepCancelError, i)
+      }
     }
 
-    if (bufferPlainTextNotifications) {
+    if (bufferPlainTextNotifications && isSameGeneration()) {
       suppressPlainTextNotifications = false
       const shouldNotify = plainTextNotificationPending && state.plainText !== plainTextSnapshot
       plainTextNotificationPending = false
@@ -1077,14 +1194,17 @@ async function executeBatchEdits(command: AgentEditCommand): Promise<DocumentOpe
     if (wordTracker) {
       endWordBatchTracking(wordTracker)
     }
-    if (bufferPlainTextNotifications) {
+    if (bufferPlainTextNotifications && isSameGeneration()) {
       suppressPlainTextNotifications = false
       plainTextNotificationPending = false
     }
   }
 }
 
-async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown> {
+async function executeVisibleCommand(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   if (state.kind === 'presentation') {
     if (command.action === 'readDocument') {
       return readDocument(command)
@@ -1092,7 +1212,7 @@ async function executeVisibleCommand(command: AgentEditCommand): Promise<unknown
     return { success: false, changed: false, error: 'READ_ONLY_PRESENTATION' }
   }
   if (command.action === 'batchEdits') {
-    return executeBatchEdits(command)
+    return executeBatchEdits(command, guard)
   }
   if (command.action === 'insertCodeText' || command.action === 'replaceCodeRange' || command.action === 'deleteCodeRange') {
     return executeCodeCommand(command)
