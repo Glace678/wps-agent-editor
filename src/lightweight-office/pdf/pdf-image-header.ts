@@ -28,6 +28,65 @@ export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mi
 }
 
 /**
+ * Parse the EXIF Orientation tag (0x0112) from a JPEG APP1 segment payload.
+ * Supports both little-endian ("II") and big-endian ("MM") TIFF headers.
+ * Returns a value in 1..8, or null when the segment is not EXIF, malformed, or lacks the tag.
+ */
+function readJpegExifOrientation(
+  bytes: Uint8Array,
+  segmentStart: number,
+  segmentLength: number,
+): number | null {
+  const segmentEnd = segmentStart + segmentLength
+  // Need at least 6-byte "Exif\0\0" header + 8-byte TIFF header.
+  if (segmentStart < 0 || segmentLength < 14 || segmentEnd > bytes.length) return null
+  if (
+    bytes[segmentStart] !== 0x45
+    || bytes[segmentStart + 1] !== 0x78
+    || bytes[segmentStart + 2] !== 0x69
+    || bytes[segmentStart + 3] !== 0x66
+    || bytes[segmentStart + 4] !== 0x00
+    || bytes[segmentStart + 5] !== 0x00
+  ) {
+    return null
+  }
+
+  const tiffStart = segmentStart + 6
+  const b0 = bytes[tiffStart]
+  const b1 = bytes[tiffStart + 1]
+  let littleEndian: boolean
+  if (b0 === 0x49 && b1 === 0x49) {
+    littleEndian = true
+  } else if (b0 === 0x4d && b1 === 0x4d) {
+    littleEndian = false
+  } else {
+    return null
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (view.getUint16(tiffStart + 2, littleEndian) !== 0x002a) return null
+
+  const ifd0Offset = view.getUint32(tiffStart + 4, littleEndian)
+  const ifdStart = tiffStart + ifd0Offset
+  if (ifd0Offset < 8 || ifdStart + 2 > segmentEnd) return null
+
+  const entryCount = view.getUint16(ifdStart, littleEndian)
+  const entriesStart = ifdStart + 2
+  for (let i = 0; i < entryCount; i++) {
+    const entryOffset = entriesStart + i * 12
+    if (entryOffset + 12 > segmentEnd) return null
+    const tag = view.getUint16(entryOffset, littleEndian)
+    if (tag !== 0x0112) continue
+    const type = view.getUint16(entryOffset + 2, littleEndian)
+    const count = view.getUint32(entryOffset + 4, littleEndian)
+    if (type !== 3 || count !== 1) return null
+    const orientation = view.getUint16(entryOffset + 8, littleEndian)
+    return orientation >= 1 && orientation <= 8 ? orientation : null
+  }
+  return null
+}
+
+/**
  * Read pixel dimensions straight from the image header without decoding pixels.
  * Lets callers reject decompression-bomb-sized images before the expensive
  * createImageBitmap decode ever runs. Returns null when the header cannot be parsed.
@@ -45,6 +104,7 @@ export function readImageHeaderDimensions(
   }
   if (mimeType === 'image/jpeg') {
     let offset = 2 // skip SOI
+    let exifOrientation: number | null = null
     while (offset < bytes.length) {
       if (bytes[offset] !== 0xff) return null
       while (bytes[offset] === 0xff) offset++
@@ -54,11 +114,16 @@ export function readImageHeaderDimensions(
       if (offset + 2 > bytes.length) return null
       const length = (bytes[offset] << 8) | bytes[offset + 1]
       if (length < 2 || offset + length > bytes.length) return null
+      if (marker === 0xe1 && exifOrientation === null) {
+        exifOrientation = readJpegExifOrientation(bytes, offset + 2, length - 2)
+      }
       if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
         if (length < 7) return null
         const height = (bytes[offset + 3] << 8) | bytes[offset + 4]
         const width = (bytes[offset + 5] << 8) | bytes[offset + 6]
-        return { width, height }
+        return exifOrientation !== null && exifOrientation >= 5 && exifOrientation <= 8
+          ? { width: height, height: width }
+          : { width, height }
       }
       offset += length
     }
