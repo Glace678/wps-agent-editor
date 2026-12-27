@@ -1,4 +1,4 @@
-use crate::providers::store::{ProviderDefinition, ProviderProtocol};
+use crate::providers::store::{is_loopback_base_url, ProviderDefinition, ProviderProtocol};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
@@ -276,12 +276,12 @@ fn build_builtin_catalog() -> BuiltinCatalog {
     }
 
     for provider in providers.values_mut() {
-        if provider.default_api.is_none()
-            && !provider.api.is_empty()
-            && !has_unresolved_url_template(&provider.api)
-        {
+        let has_resolved_api =
+            !provider.api.is_empty() && !has_unresolved_url_template(&provider.api);
+        if provider.default_api.is_none() && has_resolved_api {
             provider.default_api = Some(provider.api.clone());
         }
+        provider.is_local |= has_resolved_api && is_loopback_base_url(&provider.api);
     }
 
     let mut sorted = providers.into_values().collect::<Vec<_>>();
@@ -482,6 +482,46 @@ mod tests {
             "https://${DATABRICKS_HOST}/ai-gateway/mlflow/v1"
         ));
         assert!(!has_unresolved_url_template("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn builtin_catalog_derives_is_local_for_loopback_providers() {
+        for id in [
+            "ollama",
+            "lmstudio",
+            "atomic-chat",
+            "privatemode-ai",
+            "lynkr",
+        ] {
+            let provider =
+                builtin_provider(id).unwrap_or_else(|| panic!("provider {id} must exist"));
+            assert!(
+                provider.is_local,
+                "loopback provider {id} (`{}`) should be marked is_local",
+                provider.api
+            );
+        }
+
+        for id in ["openai", "anthropic", "google"] {
+            let provider =
+                builtin_provider(id).unwrap_or_else(|| panic!("provider {id} must exist"));
+            assert!(
+                !provider.is_local,
+                "remote provider {id} (`{}`) must not be marked is_local",
+                provider.api
+            );
+        }
+
+        for provider in builtin_providers() {
+            if provider.api.is_empty() || has_unresolved_url_template(&provider.api) {
+                assert!(
+                    !provider.is_local,
+                    "provider {} with empty or unresolved template api `{}` must not be marked is_local",
+                    provider.id,
+                    provider.api
+                );
+            }
+        }
     }
 
     #[test]
