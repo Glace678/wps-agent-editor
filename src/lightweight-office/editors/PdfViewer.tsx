@@ -3,6 +3,7 @@ import { usePdfViewport } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { cn } from '@/lib/utils'
@@ -56,6 +57,87 @@ interface PdfViewerProps {
   onRegisterPrint?: (fn: (() => void) | null) => void
   onRegisterUndo?: (fn: (() => boolean) | null) => void
   onRegisterRedo?: (fn: (() => boolean) | null) => void
+  onRegisterSelectAll?: (fn: (() => boolean) | null) => void
+  onRegisterCopy?: (fn: (() => boolean) | null) => void
+}
+
+export interface PdfPinnedSelectionSpan {
+  minPage: number
+  maxPage: number
+}
+
+/**
+ * Cap pinned native DOM text pages during extreme multi-page drags so a drag
+ * across a 500-page PDF cannot exhaust browser DOM memory.
+ */
+export const MAX_PINNED_SELECTION_PAGES = 30
+
+function resolvePdfSelectionNodePageIndex(
+  node: Node | null,
+  container: HTMLElement,
+): number | null {
+  if (!node) return null
+  const element = node.nodeType === 1 ? (node as Element) : node.parentElement
+  if (!element || !container.contains(element)) return null
+  const pageEl = element.closest<HTMLElement>('[data-page-num]')
+  if (!pageEl || !container.contains(pageEl)) return null
+  const pageNum = Number(pageEl.dataset.pageNum)
+  if (!Number.isFinite(pageNum) || pageNum < 1) return null
+  return Math.floor(pageNum) - 1
+}
+
+export function clampPinnedSelectionSpan(
+  anchorPage: number | null,
+  focusPage: number | null,
+  totalPages: number,
+  maxPages = MAX_PINNED_SELECTION_PAGES,
+): PdfPinnedSelectionSpan | null {
+  if (totalPages <= 0 || maxPages <= 0) return null
+  const validAnchor = anchorPage !== null && anchorPage >= 0 && anchorPage < totalPages ? anchorPage : null
+  const validFocus = focusPage !== null && focusPage >= 0 && focusPage < totalPages ? focusPage : null
+  if (validAnchor === null && validFocus === null) return null
+  const start = validAnchor ?? validFocus!
+  const end = validFocus ?? validAnchor!
+  let minPage = Math.min(start, end)
+  let maxPage = Math.max(start, end)
+  if (maxPage - minPage + 1 > maxPages) {
+    // Keep the anchor page pinned so native Selection.anchorNode stays connected;
+    // the active focus page remains mounted via normal viewport visibility.
+    if (end >= start) {
+      minPage = start
+      maxPage = Math.min(totalPages - 1, start + maxPages - 1)
+    } else {
+      maxPage = start
+      minPage = Math.max(0, start - maxPages + 1)
+    }
+  }
+  return { minPage, maxPage }
+}
+
+export function computePdfPinnedSelectionSpan(
+  selection: Selection | null,
+  container: HTMLElement | null,
+  totalPages: number,
+  maxPages = MAX_PINNED_SELECTION_PAGES,
+): PdfPinnedSelectionSpan | null {
+  if (!selection || !container || selection.isCollapsed || selection.rangeCount === 0 || totalPages <= 0) {
+    return null
+  }
+  const anchorPage = resolvePdfSelectionNodePageIndex(selection.anchorNode, container)
+  const focusPage = resolvePdfSelectionNodePageIndex(selection.focusNode, container)
+  return clampPinnedSelectionSpan(anchorPage, focusPage, totalPages, maxPages)
+}
+
+export function isPageInPinnedSpan(
+  pageIndex: number,
+  span: PdfPinnedSelectionSpan | null | undefined,
+): boolean {
+  return span != null && pageIndex >= span.minPage && pageIndex <= span.maxPage
+}
+
+function isMenuChromeTarget(target: EventTarget | null): boolean {
+  return target instanceof Element
+    && Boolean(target.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
 }
 
 type PdfUiImageAnnotation = Omit<PdfImageAnnotationRecord, 'previewPng'>
@@ -157,9 +239,16 @@ export function computeMountedPdfPages(
   renderTargets: readonly number[],
   totalPages: number,
   overscan = 2,
+  pinnedSpan?: PdfPinnedSelectionSpan | null,
 ): Set<number> {
   const mounted = new Set<number>()
   if (totalPages <= 0) return mounted
+  const addPinned = () => {
+    if (!pinnedSpan) return
+    const start = Math.max(0, pinnedSpan.minPage)
+    const end = Math.min(totalPages - 1, pinnedSpan.maxPage)
+    for (let index = start; index <= end; index += 1) mounted.add(index)
+  }
   if (visiblePages.length > 0) {
     let minPage = totalPages - 1
     let maxPage = 0
@@ -174,12 +263,14 @@ export function computeMountedPdfPages(
       const start = Math.max(0, minPage - overscan)
       const end = Math.min(totalPages - 1, maxPage + overscan)
       for (let index = start; index <= end; index += 1) mounted.add(index)
+      addPinned()
       return mounted
     }
   }
   for (const index of renderTargets) {
     if (index >= 0 && index < totalPages) mounted.add(index)
   }
+  addPinned()
   return mounted
 }
 
@@ -284,6 +375,8 @@ export function PdfViewer({
   onRegisterPrint,
   onRegisterUndo,
   onRegisterRedo,
+  onRegisterSelectAll,
+  onRegisterCopy,
 }: PdfViewerProps) {
   const { t, language } = useTranslation()
 
@@ -308,6 +401,12 @@ export function PdfViewer({
   // line virtualization so a dense page never mounts thousands of line nodes
   // (F10).
   const [textViewport, setTextViewport] = useState({ top: 0, bottom: 0 })
+  const [pinnedSelectionSpan, setPinnedSelectionSpan] = useState<PdfPinnedSelectionSpan | null>(null)
+  const pinnedSelectionSpanRef = useRef<PdfPinnedSelectionSpan | null>(null)
+  pinnedSelectionSpanRef.current = pinnedSelectionSpan
+  const [documentSelectAllActive, setDocumentSelectAllActive] = useState(false)
+  const documentSelectAllActiveRef = useRef(false)
+  documentSelectAllActiveRef.current = documentSelectAllActive
   // F14: track devicePixelRatio across monitors (dragging the window to a
   // HiDPI screen does not necessarily resize it, so resize events miss it);
   // the resolution media query re-subscribes whenever the value changes.
@@ -1037,8 +1136,8 @@ export function PdfViewer({
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
   // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
   const mountedPages = useMemo(
-    () => computeMountedPdfPages(visiblePages, renderTargets, pages.length),
-    [pages.length, renderTargets, visiblePages],
+    () => computeMountedPdfPages(visiblePages, renderTargets, pages.length, 2, pinnedSelectionSpan),
+    [pages.length, pinnedSelectionSpan, renderTargets, visiblePages],
   )
   mountedPagesRef.current = mountedPages
 
@@ -1126,7 +1225,7 @@ export function PdfViewer({
     if (cached.size > MAX_TEXT_LAYERS) {
       for (const pageIndex of [...cached.keys()]) {
         if (cached.size <= MAX_TEXT_LAYERS) break
-        if (targets.has(pageIndex)) continue
+        if (targets.has(pageIndex) || isPageInPinnedSpan(pageIndex, pinnedSelectionSpanRef.current)) continue
         cached.delete(pageIndex)
         changed = true
       }
@@ -1142,7 +1241,9 @@ export function PdfViewer({
           if (cached.size > MAX_TEXT_LAYERS) {
             for (const key of [...cached.keys()]) {
               if (cached.size <= MAX_TEXT_LAYERS) break
-              if (!renderTargetsRef.current.has(key)) cached.delete(key)
+              if (!renderTargetsRef.current.has(key) && !isPageInPinnedSpan(key, pinnedSelectionSpanRef.current)) {
+                cached.delete(key)
+              }
             }
           }
           setTextLayerVersion((value) => value + 1)
@@ -1996,6 +2097,109 @@ export function PdfViewer({
     return () => onRegisterRedo(null)
   }, [onRegisterRedo, redoEdit])
 
+  useEffect(() => {
+    setPinnedSelectionSpan(null)
+    pinnedSelectionSpanRef.current = null
+    setDocumentSelectAllActive(false)
+    documentSelectAllActiveRef.current = false
+  }, [filePath, reloadToken])
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const scroller = scrollRef.current
+      const selection = window.getSelection()
+      const nextSpan = computePdfPinnedSelectionSpan(selection, scroller, pagesRef.current.length)
+      setPinnedSelectionSpan((previous) => {
+        if (previous?.minPage === nextSpan?.minPage && previous?.maxPage === nextSpan?.maxPage) {
+          return previous
+        }
+        pinnedSelectionSpanRef.current = nextSpan
+        return nextSpan
+      })
+      if (documentSelectAllActiveRef.current && selection) {
+        const anchorOutsidePdf = selection.anchorNode !== null
+          && (!scroller || !scroller.contains(selection.anchorNode))
+        if (!selection.isCollapsed || anchorOutsidePdf) {
+          documentSelectAllActiveRef.current = false
+          setDocumentSelectAllActive(false)
+        }
+      }
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => document.removeEventListener('selectionchange', onSelectionChange)
+  }, [])
+
+  useEffect(() => {
+    if (!documentSelectAllActive) return
+    const clearSelectAll = () => {
+      documentSelectAllActiveRef.current = false
+      setDocumentSelectAllActive(false)
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      if (isMenuChromeTarget(event.target)) return
+      clearSelectAll()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || isImeComposing(event)) return
+      if (isEditableTarget(event.target) || isBlockedShortcutTarget(rootRef.current, event.target)) return
+      clearSelectAll()
+    }
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [documentSelectAllActive])
+
+  useEffect(() => {
+    if (!onRegisterSelectAll) return
+    const handleSelectAll = (): boolean => {
+      const active = document.activeElement
+      if (
+        pagesRef.current.length === 0
+        || isEditableTarget(active)
+        || isBlockedShortcutTarget(rootRef.current, active)
+      ) {
+        return false
+      }
+      window.getSelection()?.removeAllRanges()
+      pinnedSelectionSpanRef.current = null
+      setPinnedSelectionSpan(null)
+      documentSelectAllActiveRef.current = true
+      setDocumentSelectAllActive(true)
+      return true
+    }
+    onRegisterSelectAll(handleSelectAll)
+    return () => onRegisterSelectAll(null)
+  }, [onRegisterSelectAll])
+
+  useEffect(() => {
+    if (!onRegisterCopy) return
+    const handleCopy = (): boolean => {
+      if (!documentSelectAllActiveRef.current) return false
+      const active = document.activeElement
+      if (isEditableTarget(active) || isBlockedShortcutTarget(rootRef.current, active)) {
+        return false
+      }
+      const client = clientRef.current
+      if (!client) return false
+      void client.extractText()
+        .then(async (text) => {
+          if (clientRef.current !== client) return
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text)
+          }
+        })
+        .catch((cause: unknown) => {
+          console.error('[PdfViewer] Failed to copy full PDF text:', cause)
+        })
+      return true
+    }
+    onRegisterCopy(handleCopy)
+    return () => onRegisterCopy(null)
+  }, [onRegisterCopy])
+
   const startAnnotationDrag = usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
@@ -2703,7 +2907,8 @@ export function PdfViewer({
                   // 缓存按当前 rotation 命中；旋转瞬间若新位图未就绪，直接复用
                   // 已缓存的同页旧图（配合 CSS rotate 立即显示），避免卡顿。
                   // 离屏页（视口 + 1~2 页缓冲带之外）卸载画布，保留定高占位容器以维持精确滚动几何。
-                  const isPageMounted = mountedPages.has(pageIndex)
+                  const isSelectionPinned = isPageInPinnedSpan(pageIndex, pinnedSelectionSpan)
+                  const isPageMounted = mountedPages.has(pageIndex) || isSelectionPinned
                   const rendered = isPageMounted ? renderedPagesRef.current.get(pageIndex) : undefined
                   const textLayer = textLayersRef.current.get(pageIndex)
                   const pageMatches = isPageMounted ? findMatchesByPage.get(pageIndex) : undefined
@@ -2714,8 +2919,11 @@ export function PdfViewer({
                   // 90/270 the canonical x-axis maps to the screen's vertical
                   // axis, and 180 flips the y-axis, so visibility is computed in
                   // the rotated coordinate space instead of skipping virtualization.
+                  // Keep pinned selection pages visible so multi-page drags do not
+                  // unmount the native Selection anchorNode past TEXT_LAYER_BUFFER.
                   const textEntryVisible = (entry: PdfNormalizedRect) =>
-                    isPdfTextInVisibleBand(entry, rotation, pageBands[pageIndex], textViewport, TEXT_LAYER_BUFFER)
+                    isSelectionPinned
+                    || isPdfTextInVisibleBand(entry, rotation, pageBands[pageIndex], textViewport, TEXT_LAYER_BUFFER)
                   return (
                     <div
                       key={`${filePath}-${pageIndex}`}
@@ -2794,8 +3002,13 @@ export function PdfViewer({
                         >
                           {/* 透明可选文字层：浏览模式可鼠标划选 PDF 原文 */}
                           {textLayer && (
-                            <PdfSelectableTextLayer pageIndex={pageIndex} lines={textLayer.lines}
-                              editMode={editMode} canonicalHeight={canonicalHeight} textEntryVisible={textEntryVisible}
+                            <PdfSelectableTextLayer
+                              pageIndex={pageIndex}
+                              lines={textLayer.lines}
+                              editMode={editMode}
+                              canonicalHeight={canonicalHeight}
+                              textEntryVisible={textEntryVisible}
+                              documentSelected={documentSelectAllActive}
                             />
                           )}
                           {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}

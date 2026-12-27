@@ -6,17 +6,19 @@ import type { PdfPageSearchMatch } from '../pdf/pdf-search'
 
 type InViewport = (rect: PdfNormalizedRect) => boolean
 
-export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHeight, textEntryVisible }: {
+export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHeight, textEntryVisible, documentSelected = false }: {
   pageIndex: number
   lines: PdfTextLine[]
   editMode: boolean
   canonicalHeight: number
   textEntryVisible: InViewport
+  documentSelected?: boolean
 }) {
   return (
     <div
       className="absolute inset-0"
       data-testid={`pdf-text-layer-${pageIndex}`}
+      data-pdf-document-selected={documentSelected ? 'true' : undefined}
       style={{
         pointerEvents: editMode ? 'none' : 'auto',
         cursor: editMode ? 'default' : 'text',
@@ -29,7 +31,11 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
         <div
           key={lineIndex}
           data-pdf-text-line
-          className="absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25"
+          data-pdf-selected-all={documentSelected ? 'true' : undefined}
+          className={cn(
+            'absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25',
+            documentSelected && 'bg-blue-600/25',
+          )}
           style={{
             left: `${line.x * 100}%`,
             top: `${line.y * 100}%`,

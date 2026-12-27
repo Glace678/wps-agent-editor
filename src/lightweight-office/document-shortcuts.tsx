@@ -130,6 +130,8 @@ export function useBinaryDocShortcuts(
   editorHandlersRef?: MutableRefObject<ShortcutHandlerMap | null>,
   saveAsRef?: MutableRefObject<(() => Promise<void>) | null>,
   onSaveError?: (error: unknown) => void,
+  selectAllRef?: MutableRefObject<(() => boolean) | null>,
+  copyRef?: MutableRefObject<(() => boolean) | null>,
 ) {
   const { t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
@@ -218,9 +220,15 @@ export function useBinaryDocShortcuts(
       // while menu clicks in Word route through the SuperDoc edit-action bridge and
       // PDF edit-mode undo/redo routes through undoRef/redoRef.
       cut: (invocation) => runWordEditMenuAction('cut', invocation),
-      copy: (invocation) => runWordEditMenuAction('copy', invocation),
+      copy: (invocation) => {
+        if (runWordEditMenuAction('copy', invocation)) return true
+        return kind === 'pdf' ? (copyRef?.current?.() ?? false) : false
+      },
       paste: (invocation) => runWordEditMenuAction('paste', invocation),
-      selectAll: (invocation) => runWordEditMenuAction('selectAll', invocation),
+      selectAll: (invocation) => {
+        if (runWordEditMenuAction('selectAll', invocation)) return true
+        return kind === 'pdf' ? (selectAllRef?.current?.() ?? false) : false
+      },
       undo: (invocation) => {
         if (runWordEditMenuAction('undo', invocation)) return true
         return undoRef?.current?.() ?? false
@@ -230,7 +238,7 @@ export function useBinaryDocShortcuts(
         return redoRef?.current?.() ?? false
       },
     }
-  }, [editorHandlersRef, kind, onSaveError, printRef, redoRef, saveAsRef, saveRef, setCurrentFile, t, tabNav, undoRef])
+  }, [copyRef, editorHandlersRef, kind, onSaveError, printRef, redoRef, saveAsRef, saveRef, selectAllRef, setCurrentFile, t, tabNav, undoRef])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }

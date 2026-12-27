@@ -255,6 +255,10 @@ export function LightweightDocumentEditor() {
   const undoPathRef = useRef<string | null>(null)
   const redoRef = useRef<(() => boolean) | null>(null)
   const redoPathRef = useRef<string | null>(null)
+  const selectAllRef = useRef<(() => boolean) | null>(null)
+  const selectAllPathRef = useRef<string | null>(null)
+  const copyRef = useRef<(() => boolean) | null>(null)
+  const copyPathRef = useRef<string | null>(null)
   const wordShortcutsRef = useRef<ShortcutHandlerMap | null>(null)
   const wordShortcutsPathRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
@@ -785,6 +789,28 @@ export function LightweightDocumentEditor() {
     }
   }, [currentFile])
 
+  const handleRegisterSelectAll = useCallback((fn: (() => boolean) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      selectAllRef.current = fn
+      selectAllPathRef.current = currentFile
+    } else if (!fn && currentFile && selectAllPathRef.current && sameDocumentPath(selectAllPathRef.current, currentFile)) {
+      selectAllRef.current = null
+      selectAllPathRef.current = null
+    }
+  }, [currentFile])
+
+  const handleRegisterCopy = useCallback((fn: (() => boolean) | null) => {
+    const activePath = useEditorStore.getState().currentFile
+    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
+      copyRef.current = fn
+      copyPathRef.current = currentFile
+    } else if (!fn && currentFile && copyPathRef.current && sameDocumentPath(copyPathRef.current, currentFile)) {
+      copyRef.current = null
+      copyPathRef.current = null
+    }
+  }, [currentFile])
+
   const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
     const activePath = useEditorStore.getState().currentFile
     if (handlers && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
@@ -831,6 +857,20 @@ export function LightweightDocumentEditor() {
     if (!sameRedoPath) {
       redoRef.current = null
       redoPathRef.current = null
+    }
+    const sameSelectAllPath = currentFile && selectAllPathRef.current
+      ? sameDocumentPath(selectAllPathRef.current, currentFile)
+      : selectAllPathRef.current === currentFile
+    if (!sameSelectAllPath) {
+      selectAllRef.current = null
+      selectAllPathRef.current = null
+    }
+    const sameCopyPath = currentFile && copyPathRef.current
+      ? sameDocumentPath(copyPathRef.current, currentFile)
+      : copyPathRef.current === currentFile
+    if (!sameCopyPath) {
+      copyRef.current = null
+      copyPathRef.current = null
     }
     const sameWordShortcutsPath = currentFile && wordShortcutsPathRef.current
       ? sameDocumentPath(wordShortcutsPathRef.current, currentFile)
@@ -899,7 +939,19 @@ export function LightweightDocumentEditor() {
     }),
     [switchTabByOffset, closeActiveTab],
   )
-  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef, undoRef, redoRef, wordShortcutsRef)
+  useBinaryDocShortcuts(
+    binaryKind,
+    saveRef,
+    tabNav,
+    printRef,
+    undoRef,
+    redoRef,
+    wordShortcutsRef,
+    undefined,
+    undefined,
+    selectAllRef,
+    copyRef,
+  )
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
     save: () => {
@@ -1035,6 +1087,8 @@ export function LightweightDocumentEditor() {
               onRegisterPrint={handleRegisterPrint}
               onRegisterUndo={handleRegisterUndo}
               onRegisterRedo={handleRegisterRedo}
+              onRegisterSelectAll={handleRegisterSelectAll}
+              onRegisterCopy={handleRegisterCopy}
             />
           </Suspense>
         </div>
