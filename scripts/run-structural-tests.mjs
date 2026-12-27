@@ -168,6 +168,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-save-export-guard.ts',
   'test-word-save-lifecycle.ts',
   'test-word-toolbar-overflow.mjs',
+  'test-xlsx-export-fast-path.ts',
   'test-xlsx-import-bounds.ts',
 ]
 

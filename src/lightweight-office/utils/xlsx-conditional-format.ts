@@ -415,32 +415,28 @@ type ExcelJsRuntimeCfEntry = {
   rules?: Array<{ type?: string; priority?: number; dxfId?: number }>
 }
 
-/**
- * ExcelJS 4.4.0 allocates `dxfId` for `duplicateValues` and `uniqueValues`
- * rules in `prepare()` and writes `<conditionalFormatting sqref="..."/>`, but
- * omits both rule types from `CfRuleXform.render()`. Patch those empty
- * elements when present so exported workbooks serialize valid OOXML
- * `<cfRule type="duplicateValues|uniqueValues"/>`.
- */
-export async function patchDuplicateValueRulesInXlsxBuffer(
+export type PendingDuplicateValuePatch = {
+  type: 'duplicateValues' | 'uniqueValues'
+  ref: string
+  priority: number
+  dxfId?: number
+}
+
+type WritableZip = {
+  file(path: string): { async(type: 'string'): Promise<string> } | null
+  file(path: string, data: string): unknown
+}
+
+export function collectPendingDuplicateValuePatches(
   workbook: ExcelJS.Workbook,
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  const pendingBySheetPath = new Map<
-    string,
-    Array<{ type: 'duplicateValues' | 'uniqueValues'; ref: string; priority: number; dxfId?: number }>
-  >()
+): Map<string, PendingDuplicateValuePatch[]> {
+  const pendingBySheetPath = new Map<string, PendingDuplicateValuePatch[]>()
   for (const worksheet of workbook.worksheets) {
     const entries = (worksheet as unknown as {
       conditionalFormattings?: ExcelJsRuntimeCfEntry[]
     }).conditionalFormattings
     if (!entries || entries.length === 0) continue
-    const dupRules: Array<{
-      type: 'duplicateValues' | 'uniqueValues'
-      ref: string
-      priority: number
-      dxfId?: number
-    }> = []
+    const dupRules: PendingDuplicateValuePatch[] = []
     for (const entry of entries) {
       if (!entry.ref || !entry.rules) continue
       for (const rule of entry.rules) {
@@ -457,10 +453,13 @@ export async function patchDuplicateValueRulesInXlsxBuffer(
       pendingBySheetPath.set(`xl/worksheets/sheet${worksheet.id}.xml`, dupRules)
     }
   }
-  if (pendingBySheetPath.size === 0) return buffer
+  return pendingBySheetPath
+}
 
-  const { default: JSZip } = await import('jszip')
-  const zip = await JSZip.loadAsync(buffer)
+export async function applyDuplicateValuePatchesToZip(
+  zip: WritableZip,
+  pendingBySheetPath: Map<string, PendingDuplicateValuePatch[]>,
+): Promise<boolean> {
   let modified = false
   for (const [sheetPath, dupRules] of pendingBySheetPath) {
     const file = zip.file(sheetPath)
@@ -481,6 +480,26 @@ export async function patchDuplicateValueRulesInXlsxBuffer(
       modified = true
     }
   }
+  return modified
+}
+
+/**
+ * ExcelJS 4.4.0 allocates `dxfId` for `duplicateValues` and `uniqueValues`
+ * rules in `prepare()` and writes `<conditionalFormatting sqref="..."/>`, but
+ * omits both rule types from `CfRuleXform.render()`. Patch those empty
+ * elements when present so exported workbooks serialize valid OOXML
+ * `<cfRule type="duplicateValues|uniqueValues"/>`.
+ */
+export async function patchDuplicateValueRulesInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const pendingBySheetPath = collectPendingDuplicateValuePatches(workbook)
+  if (pendingBySheetPath.size === 0) return buffer
+
+  const { default: JSZip } = await import('jszip')
+  const zip = await JSZip.loadAsync(buffer)
+  const modified = await applyDuplicateValuePatchesToZip(zip, pendingBySheetPath)
   if (!modified) return buffer
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

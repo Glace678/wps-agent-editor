@@ -1,5 +1,6 @@
 import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
+import type JSZip from 'jszip'
 import { update, type Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { POINT_TO_PIXEL, asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, uniqueSheetName, validCellCoord } from './xlsx-coordinates'
@@ -23,11 +24,14 @@ import {
 import {
   applyCommentsToCelldata,
   applyFortuneCellComment,
+  applyVisibleCommentPatchesToZip,
   extractFortuneCellComment,
   extractXlsxCommentMetadata,
-  patchVisibleCommentsInXlsxBuffer,
+  hasPendingVisibleCommentPatches,
+  type XlsxCommentMetadata,
 } from './xlsx-comments'
 import {
+  applyAutoFilterPatchesToZip,
   applyFortuneSheetMerges,
   applyMergesToCelldata,
   collectFortuneAutoFilter,
@@ -35,9 +39,9 @@ import {
   collectFortuneColumnConfig,
   collectFortuneFrozen,
   collectFortuneMerges,
+  collectPendingAutoFilterPatches,
   exportSheetLayout,
   extractRawWorksheetAutoFilters,
-  patchAutoFilterCriteriaInXlsxBuffer,
 } from './xlsx-layout'
 import { applyFortuneBorders, createFortuneBorderConverter, type FortuneBorderInfoEntry } from './xlsx-borders'
 import {
@@ -46,9 +50,10 @@ import {
   extractRawWorksheetDataValidations,
 } from './xlsx-validation'
 import {
+  applyDuplicateValuePatchesToZip,
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
-  patchDuplicateValueRulesInXlsxBuffer,
+  collectPendingDuplicateValuePatches,
 } from './xlsx-conditional-format'
 import { detectUnsupportedXlsxCharts, type XlsxChartDetectionResult } from './xlsx-charts'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
@@ -84,7 +89,13 @@ function readUint64(view: DataView, offset: number): number {
   return Number.isSafeInteger(value) ? value : Number.POSITIVE_INFINITY
 }
 
-export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): void {
+const ZIP_NAME_DECODER = new TextDecoder('utf-8')
+
+interface XlsxArchiveScanInfo {
+  hasCommentParts: boolean
+}
+
+function inspectAndValidateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): XlsxArchiveScanInfo {
   const view = ArrayBuffer.isView(buffer)
     ? new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
     : new DataView(buffer)
@@ -169,6 +180,7 @@ export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): v
   const cdEnd = cdOffset + cdSize
   let entryCount = 0
   let totalUncompressedBytes = 0
+  let hasCommentParts = false
 
   while (cursor < cdEnd) {
     if (cursor + ZIP_CD_HEADER_MIN_SIZE > cdEnd) {
@@ -192,6 +204,18 @@ export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): v
 
     if (nextCursor > cdEnd) {
       throw new Error('Invalid XLSX archive: truncated ZIP central directory entry')
+    }
+
+    if (!hasCommentParts && fileNameLength > 0) {
+      const nameBytes = new Uint8Array(
+        view.buffer,
+        view.byteOffset + cursor + ZIP_CD_HEADER_MIN_SIZE,
+        fileNameLength,
+      )
+      const lowerName = ZIP_NAME_DECODER.decode(nameBytes).toLowerCase()
+      if (lowerName.includes('comment') || lowerName.includes('vml')) {
+        hasCommentParts = true
+      }
     }
 
     if (uncompressedSize === UINT32_MAX || compressedSize === UINT32_MAX) {
@@ -250,6 +274,12 @@ export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): v
 
     cursor = nextCursor
   }
+
+  return { hasCommentParts }
+}
+
+export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): void {
+  inspectAndValidateXlsxZipArchive(buffer)
 }
 
 function formatImportedNumericDisplayText(
@@ -279,9 +309,9 @@ export async function xlsxBufferToSheetsWithMetadata(
   buffer: ArrayBuffer,
 ): Promise<XlsxImportResult> {
   // Enforce pre-decompression ZIP bounds BEFORE either ExcelJS or chart JSZip scanning runs.
-  validateXlsxZipArchive(buffer)
+  const archiveInfo = inspectAndValidateXlsxZipArchive(buffer)
   const [sheets, chartDetection] = await Promise.all([
-    loadValidatedXlsxBufferToSheets(buffer),
+    loadValidatedXlsxBufferToSheets(buffer, archiveInfo),
     detectUnsupportedXlsxCharts(buffer),
   ])
   return {
@@ -291,11 +321,14 @@ export async function xlsxBufferToSheetsWithMetadata(
 }
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
-  validateXlsxZipArchive(buffer)
-  return loadValidatedXlsxBufferToSheets(buffer)
+  const archiveInfo = inspectAndValidateXlsxZipArchive(buffer)
+  return loadValidatedXlsxBufferToSheets(buffer, archiveInfo)
 }
 
-async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
+async function loadValidatedXlsxBufferToSheets(
+  buffer: ArrayBuffer,
+  archiveInfo?: XlsxArchiveScanInfo,
+): Promise<Sheet[]> {
   const styledWorkbook = new ExcelJS.Workbook()
   await styledWorkbook.xlsx.load(buffer as never)
   if (!styledWorkbook.worksheets.length) {
@@ -315,12 +348,29 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
     }
     return false
   })
-  const rawValidationOverrides = hasAnyDataValidation
-    ? await extractRawWorksheetDataValidations(buffer)
-    : undefined
   const hasAnyAutoFilter = styledWorkbook.worksheets.some((styledSheet) => Boolean(styledSheet.autoFilter))
+  const shouldScanComments = archiveInfo ? archiveInfo.hasCommentParts : true
+
+  // Share a single JSZip load when multiple optional import scanners are needed,
+  // and skip JSZip + full-buffer marker scans entirely when none apply.
+  const optionalScanCount = (hasAnyDataValidation ? 1 : 0)
+    + (hasAnyAutoFilter ? 1 : 0)
+    + (shouldScanComments ? 1 : 0)
+  let sharedImportZip: JSZip | undefined
+  if (optionalScanCount > 1) {
+    try {
+      const { default: JSZip } = await import('jszip')
+      sharedImportZip = await JSZip.loadAsync(buffer)
+    } catch {
+      sharedImportZip = undefined
+    }
+  }
+
+  const rawValidationOverrides = hasAnyDataValidation
+    ? await extractRawWorksheetDataValidations(buffer, sharedImportZip)
+    : undefined
   const rawAutoFilters = hasAnyAutoFilter
-    ? await extractRawWorksheetAutoFilters(buffer)
+    ? await extractRawWorksheetAutoFilters(buffer, sharedImportZip)
     : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
@@ -329,7 +379,12 @@ async function loadValidatedXlsxBufferToSheets(buffer: ArrayBuffer): Promise<She
   const {
     fallbackCommentsBySheet,
     visibleCommentsBySheet,
-  } = await extractXlsxCommentMetadata(buffer)
+  }: XlsxCommentMetadata = shouldScanComments
+    ? await extractXlsxCommentMetadata(buffer, sharedImportZip)
+    : {
+        fallbackCommentsBySheet: new Map(),
+        visibleCommentsBySheet: new Map(),
+      }
   // F12: sanitize and de-duplicate sheet names on import too, matching the
   // export side; crafted workbooks can carry duplicate or illegal names.
   const usedSheetNames = new Set<string>()
@@ -628,42 +683,55 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     const cells = authoredCells(sheet)
 
     let wroteContent = false
-    const exportedHyperlinkCoords = new Set<string>()
+    const hyperlinks = sheet.hyperlink
+    const hasHyperlinks = Boolean(hyperlinks && Object.keys(hyperlinks).length > 0)
+    const exportedHyperlinkCoords = hasHyperlinks ? new Set<string>() : undefined
+    let activeRowIndex = -1
+    let activeRow: ExcelJS.Row | undefined
     for (const entry of cells || []) {
       // Skip malformed coordinates rather than letting exceljs misplace or throw.
       if (!validCellCoord(entry.r, entry.c)) continue
-      const excelCell = worksheet.getCell(entry.r + 1, entry.c + 1)
-      const coordKey = entry.r + '_' + entry.c
-      const link = sheet.hyperlink?.[coordKey]
-      const address = link ? exportHyperlink(link, worksheet.name) : undefined
-      if (address && !entry.v?.f) {
-        const inlineText = entry.v?.ct?.t === 'inlineStr' && Array.isArray(entry.v.ct.s)
-          ? entry.v.ct.s.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
-          : undefined
-        const linkText = entry.v?.v !== undefined && entry.v?.v !== null
-          ? String(entry.v.v)
-          : inlineText || (entry.v?.m !== undefined && entry.v?.m !== null ? String(entry.v.m) : link?.linkAddress || address)
-        excelCell.value = { text: linkText, hyperlink: address }
-        exportedHyperlinkCoords.add(coordKey)
-      } else {
-        applyFortuneCellValue(excelCell, entry.v)
+      if (entry.r !== activeRowIndex) {
+        activeRowIndex = entry.r
+        activeRow = worksheet.getRow(entry.r + 1)
       }
-      applyFortuneCellStyle(excelCell, entry.v)
+      const excelCell = activeRow!.getCell(entry.c + 1)
+      const cellValue = entry.v
+      if (hasHyperlinks) {
+        const coordKey = `${entry.r}_${entry.c}`
+        const link = hyperlinks![coordKey]
+        const address = link ? exportHyperlink(link, worksheet.name) : undefined
+        if (address && !cellValue?.f) {
+          const inlineText = cellValue?.ct?.t === 'inlineStr' && Array.isArray(cellValue.ct.s)
+            ? cellValue.ct.s.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
+            : undefined
+          const linkText = cellValue?.v !== undefined && cellValue?.v !== null
+            ? String(cellValue.v)
+            : inlineText || (cellValue?.m !== undefined && cellValue?.m !== null ? String(cellValue.m) : link?.linkAddress || address)
+          excelCell.value = { text: linkText, hyperlink: address }
+          exportedHyperlinkCoords!.add(coordKey)
+        } else {
+          applyFortuneCellValue(excelCell, cellValue)
+        }
+      } else {
+        applyFortuneCellValue(excelCell, cellValue)
+      }
+      applyFortuneCellStyle(excelCell, cellValue)
       // wps_04 F2: cell comments.
-      if (applyFortuneCellComment(excelCell, entry.v) && entry.v?.ps?.isShow === true) {
+      if (cellValue?.ps && applyFortuneCellComment(excelCell, cellValue) && cellValue.ps.isShow === true) {
         let visibleCoords = visibleCommentsBySheetId.get(worksheet.id)
         if (!visibleCoords) {
           visibleCoords = new Set<string>()
           visibleCommentsBySheetId.set(worksheet.id, visibleCoords)
         }
-        visibleCoords.add(coordKey)
+        visibleCoords.add(`${entry.r}_${entry.c}`)
       }
       wroteContent = true
     }
 
-    if (sheet.hyperlink) {
-      for (const [coordKey, link] of Object.entries(sheet.hyperlink)) {
-        if (exportedHyperlinkCoords.has(coordKey) || !link) continue
+    if (hasHyperlinks && hyperlinks) {
+      for (const [coordKey, link] of Object.entries(hyperlinks)) {
+        if (exportedHyperlinkCoords!.has(coordKey) || !link) continue
         const [rText, cText] = coordKey.split('_')
         const r = Number(rText)
         const c = Number(cText)
@@ -690,18 +758,32 @@ export async function sheetsToXlsxBuffer(sheets: Sheet[]): Promise<ArrayBuffer> 
     }
   }
 
-  const buffer = await workbook.xlsx.writeBuffer()
-  const patchedCfBuffer = await patchDuplicateValueRulesInXlsxBuffer(
-    workbook,
-    asArrayBuffer(buffer as ArrayBuffer | Uint8Array),
-  )
-  const patchedCommentBuffer = await patchVisibleCommentsInXlsxBuffer(
-    visibleCommentsBySheetId,
-    patchedCfBuffer,
-  )
-  return patchAutoFilterCriteriaInXlsxBuffer(
-    workbook,
-    orderedSheets,
-    patchedCommentBuffer,
-  )
+  const rawBuffer = asArrayBuffer((await workbook.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const pendingDupCf = collectPendingDuplicateValuePatches(workbook)
+  const hasVisibleComments = hasPendingVisibleCommentPatches(visibleCommentsBySheetId)
+  const pendingAutoFilters = collectPendingAutoFilterPatches(workbook, orderedSheets)
+  if (pendingDupCf.size === 0 && !hasVisibleComments && pendingAutoFilters.size === 0) {
+    return rawBuffer
+  }
+
+  const { default: JSZip } = await import('jszip')
+  const zip = await JSZip.loadAsync(rawBuffer)
+  let modified = false
+  if (pendingDupCf.size > 0 && await applyDuplicateValuePatchesToZip(zip, pendingDupCf)) {
+    modified = true
+  }
+  if (
+    hasVisibleComments
+    && await applyVisibleCommentPatchesToZip(
+      zip as unknown as Parameters<typeof applyVisibleCommentPatchesToZip>[0],
+      visibleCommentsBySheetId,
+    )
+  ) {
+    modified = true
+  }
+  if (pendingAutoFilters.size > 0 && await applyAutoFilterPatchesToZip(zip, pendingAutoFilters)) {
+    modified = true
+  }
+  if (!modified) return rawBuffer
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

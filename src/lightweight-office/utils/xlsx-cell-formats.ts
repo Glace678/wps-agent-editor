@@ -409,6 +409,23 @@ interface ExportStyleCache {
   fills: Map<string, ExcelFillPattern>
   alignments: Map<string, Partial<ExcelAlignment>>
   styles: Map<string, Partial<ExcelStyle>>
+  defaultFont: Partial<ExcelFont>
+  defaultStyle: Partial<ExcelStyle>
+}
+
+const DEFAULT_FONT_KEY = `${DEFAULT_SPREADSHEET_FONT}\u0000${DEFAULT_SPREADSHEET_FONT_SIZE}\u0000\u00000000`
+const DEFAULT_STYLE_KEY = `${DEFAULT_FONT_KEY}\u0001\u0001\u0001\u0001`
+
+function createDefaultExcelFont(): Partial<ExcelFont> {
+  return {
+    name: DEFAULT_SPREADSHEET_FONT,
+    size: DEFAULT_SPREADSHEET_FONT_SIZE,
+    color: undefined,
+    bold: false,
+    italic: false,
+    underline: undefined,
+    strike: false,
+  }
 }
 
 const exportStyleCacheByWorkbook = new WeakMap<object, ExportStyleCache>()
@@ -418,11 +435,19 @@ function getExportStyleCache(excelCell: ExcelCell): ExportStyleCache | undefined
   if (!workbook || typeof workbook !== 'object') return undefined
   let cache = exportStyleCacheByWorkbook.get(workbook)
   if (!cache) {
+    const defaultFont = createDefaultExcelFont()
+    const defaultStyle: Partial<ExcelStyle> = { font: defaultFont }
+    const fonts = new Map<string, Partial<ExcelFont>>()
+    fonts.set(DEFAULT_FONT_KEY, defaultFont)
+    const styles = new Map<string, Partial<ExcelStyle>>()
+    styles.set(DEFAULT_STYLE_KEY, defaultStyle)
     cache = {
-      fonts: new Map(),
+      fonts,
       fills: new Map(),
       alignments: new Map(),
-      styles: new Map(),
+      styles,
+      defaultFont,
+      defaultStyle,
     }
     exportStyleCacheByWorkbook.set(workbook, cache)
   }
@@ -493,6 +518,22 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
   if (!cell) return
 
   const cache = getExportStyleCache(excelCell)
+
+  // O(1) fast path for unstyled non-Date cells: bypass resolveExcelFontWithKey,
+  // color/alignment normalization, and composite style-key string allocation.
+  if (!hasVisibleExplicitStyle(cell) && !(excelCell.value instanceof Date)) {
+    if (cache) {
+      if (!excelCell.border) {
+        excelCell.style = cache.defaultStyle
+      } else {
+        excelCell.font = cache.defaultFont
+      }
+      return
+    }
+    excelCell.font = createDefaultExcelFont()
+    return
+  }
+
   const { font, key: fontKey } = resolveExcelFontWithKey(cell, undefined, cache?.fonts)
 
   const fillColor = fortuneColorToArgb(cell.bg)
@@ -566,7 +607,10 @@ export function hasVisibleExplicitStyle(style: Partial<Cell>): boolean {
     || style.tr !== undefined || style.rt !== undefined) return true
   if (style.ff !== undefined && style.ff !== DEFAULT_SPREADSHEET_FONT) return true
   if (style.fs !== undefined && style.fs !== DEFAULT_SPREADSHEET_FONT_SIZE) return true
-  const numberFormat = style.ct?.fa?.trim()
-  if (numberFormat && numberFormat.toLowerCase() !== 'general') return true
+  const rawFa = style.ct?.fa
+  if (typeof rawFa === 'string' && rawFa !== '' && rawFa !== 'General') {
+    const numberFormat = rawFa.trim()
+    if (numberFormat && numberFormat.toLowerCase() !== 'general') return true
+  }
   return false
 }

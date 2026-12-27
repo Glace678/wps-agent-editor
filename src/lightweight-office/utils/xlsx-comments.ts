@@ -260,16 +260,22 @@ function parseVmlVisibleComments(vmlXml: string): Set<string> {
  */
 export async function extractXlsxCommentMetadata(
   buffer: ArrayBuffer,
+  existingZip?: unknown,
 ): Promise<XlsxCommentMetadata> {
   const fallbackCommentsBySheet = new Map<number, FortuneCommentEntry[]>()
   const visibleCommentsBySheet = new Map<number, Set<string>>()
-  if (!hasCommentsMarker(buffer)) {
+  if (!existingZip && !hasCommentsMarker(buffer)) {
     return { fallbackCommentsBySheet, visibleCommentsBySheet }
   }
 
   try {
-    const { default: JSZip } = await import('jszip')
-    const zip = await JSZip.loadAsync(buffer) as unknown as ZipLike
+    let zip: ZipLike
+    if (existingZip) {
+      zip = existingZip as ZipLike
+    } else {
+      const { default: JSZip } = await import('jszip')
+      zip = await JSZip.loadAsync(buffer) as unknown as ZipLike
+    }
     const workbookEntry = getZipEntry(zip, 'xl/workbook.xml')
     const workbookRelsEntry = getZipEntry(zip, 'xl/_rels/workbook.xml.rels')
     if (!workbookEntry || !workbookRelsEntry) {
@@ -504,27 +510,30 @@ function patchVmlVisibleShapes(vmlXml: string, visibleCoords: Set<string>): { xm
   return { xml: patched, modified }
 }
 
-/**
- * ExcelJS 4.4.0 hardcodes `visibility:hidden` and omits `<x:Visible/>` in
- * `xl/drawings/vmlDrawing*.vml`. Patch exported VML shapes for comments marked
- * `ps.isShow === true` so Excel and reopened sessions keep them pinned.
- */
-export async function patchVisibleCommentsInXlsxBuffer(
+export function hasPendingVisibleCommentPatches(
   visibleCommentsBySheetId: Map<number, Set<string>>,
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  if (visibleCommentsBySheetId.size === 0) return buffer
+): boolean {
+  for (const visibleCoords of visibleCommentsBySheetId.values()) {
+    if (visibleCoords.size > 0) return true
+  }
+  return false
+}
 
-  const { default: JSZip } = await import('jszip')
-  const zip = await JSZip.loadAsync(buffer)
-  const zipLike = zip as unknown as ZipLike
+type WritableZip = ZipLike & {
+  file(path: string, data: string): unknown
+}
+
+export async function applyVisibleCommentPatchesToZip(
+  zip: WritableZip,
+  visibleCommentsBySheetId: Map<number, Set<string>>,
+): Promise<boolean> {
   let modified = false
 
   for (const [worksheetId, visibleCoords] of visibleCommentsBySheetId) {
     if (visibleCoords.size === 0) continue
     const sheetPath = `xl/worksheets/sheet${worksheetId}.xml`
     const vmlPaths: string[] = []
-    const relsEntry = getZipEntry(zipLike, toRelsPath(sheetPath))
+    const relsEntry = getZipEntry(zip, toRelsPath(sheetPath))
     if (relsEntry) {
       const relsXml = await relsEntry.async('string')
       for (const rel of parseRelationshipsXml(relsXml)) {
@@ -551,6 +560,27 @@ export async function patchVisibleCommentsInXlsxBuffer(
       }
     }
   }
+
+  return modified
+}
+
+/**
+ * ExcelJS 4.4.0 hardcodes `visibility:hidden` and omits `<x:Visible/>` in
+ * `xl/drawings/vmlDrawing*.vml`. Patch exported VML shapes for comments marked
+ * `ps.isShow === true` so Excel and reopened sessions keep them pinned.
+ */
+export async function patchVisibleCommentsInXlsxBuffer(
+  visibleCommentsBySheetId: Map<number, Set<string>>,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  if (!hasPendingVisibleCommentPatches(visibleCommentsBySheetId)) return buffer
+
+  const { default: JSZip } = await import('jszip')
+  const zip = await JSZip.loadAsync(buffer)
+  const modified = await applyVisibleCommentPatchesToZip(
+    zip as unknown as WritableZip,
+    visibleCommentsBySheetId,
+  )
 
   if (!modified) return buffer
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })

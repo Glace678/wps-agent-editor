@@ -554,12 +554,17 @@ function parseRawAutoFilterFromSheetXml(xml: string): RawWorksheetAutoFilter | n
  */
 export async function extractRawWorksheetAutoFilters(
   buffer: ArrayBuffer,
+  existingZip?: JSZip,
 ): Promise<Map<number, RawWorksheetAutoFilter> | undefined> {
   let zip: JSZip
-  try {
-    zip = await JSZip.loadAsync(buffer)
-  } catch {
-    return undefined
+  if (existingZip) {
+    zip = existingZip
+  } else {
+    try {
+      zip = await JSZip.loadAsync(buffer)
+    } catch {
+      return undefined
+    }
   }
 
   const sheetPaths: string[] = []
@@ -710,18 +715,16 @@ export function collectFortuneAutoFilterCriteria(
   return Object.keys(reconstructed).length > 0 ? reconstructed : undefined
 }
 
-/**
- * ExcelJS 4.4.0 only emits a self-closing `<autoFilter ref="..."/>` leaf node.
- * Patch worksheets that have active `sheet.filter` criteria so exported XLSX
- * files carry standard OOXML `<filterColumn>` elements (for Excel interop)
- * plus a compact `<extLst>` Fortune filter state (for lossless round-trip).
- */
-export async function patchAutoFilterCriteriaInXlsxBuffer(
+export type PendingAutoFilterPatch = {
+  ref: string
+  innerXml: string
+}
+
+export function collectPendingAutoFilterPatches(
   workbook: ExcelJS.Workbook,
   sheets: readonly Sheet[],
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  const pendingBySheetPath = new Map<string, { ref: string; innerXml: string }>()
+): Map<string, PendingAutoFilterPatch> {
+  const pendingBySheetPath = new Map<string, PendingAutoFilterPatch>()
 
   for (const [index, sheet] of sheets.entries()) {
     const worksheet = workbook.worksheets[index]
@@ -809,9 +812,13 @@ export async function patchAutoFilterCriteriaInXlsxBuffer(
     })
   }
 
-  if (pendingBySheetPath.size === 0) return buffer
+  return pendingBySheetPath
+}
 
-  const zip = await JSZip.loadAsync(buffer)
+export async function applyAutoFilterPatchesToZip(
+  zip: JSZip,
+  pendingBySheetPath: Map<string, PendingAutoFilterPatch>,
+): Promise<boolean> {
   let modified = false
   for (const [sheetPath, { ref, innerXml }] of pendingBySheetPath) {
     const file = zip.file(sheetPath)
@@ -835,7 +842,25 @@ export async function patchAutoFilterCriteriaInXlsxBuffer(
       modified = true
     }
   }
+  return modified
+}
 
+/**
+ * ExcelJS 4.4.0 only emits a self-closing `<autoFilter ref="..."/>` leaf node.
+ * Patch worksheets that have active `sheet.filter` criteria so exported XLSX
+ * files carry standard OOXML `<filterColumn>` elements (for Excel interop)
+ * plus a compact `<extLst>` Fortune filter state (for lossless round-trip).
+ */
+export async function patchAutoFilterCriteriaInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  sheets: readonly Sheet[],
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  const pendingBySheetPath = collectPendingAutoFilterPatches(workbook, sheets)
+  if (pendingBySheetPath.size === 0) return buffer
+
+  const zip = await JSZip.loadAsync(buffer)
+  const modified = await applyAutoFilterPatchesToZip(zip, pendingBySheetPath)
   if (!modified) return buffer
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }

@@ -258,12 +258,17 @@ function normalizeWorkbookRelTarget(target: string): string {
  *  collapses to `A1` during `workbook.xlsx.load`. */
 export async function extractRawWorksheetDataValidations(
   buffer: ArrayBuffer,
+  existingZip?: JSZip,
 ): Promise<Map<number, Record<string, unknown>> | undefined> {
   let zip: JSZip
-  try {
-    zip = await JSZip.loadAsync(buffer)
-  } catch {
-    return undefined
+  if (existingZip) {
+    zip = existingZip
+  } else {
+    try {
+      zip = await JSZip.loadAsync(buffer)
+    } catch {
+      return undefined
+    }
   }
 
   const sheetPaths: string[] = []

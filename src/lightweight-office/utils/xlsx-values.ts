@@ -87,18 +87,18 @@ export function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | 
     return
   }
 
-  const inlineRuns = cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)
-    ? (cell.ct.s as FortuneInlineStringRun[]).filter(
-        (run): run is FortuneInlineStringRun => Boolean(run && typeof run === 'object'),
-      )
-    : []
-  if (inlineRuns.length > 0) {
-    const richText: ExcelRichText[] = inlineRuns.map((run) => ({
-      text: String(run.v ?? ''),
-      font: fortuneStyleToExcelFont(run, cell),
-    }))
-    excelCell.value = { richText }
-    return
+  if (cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)) {
+    const inlineRuns = (cell.ct.s as FortuneInlineStringRun[]).filter(
+      (run): run is FortuneInlineStringRun => Boolean(run && typeof run === 'object'),
+    )
+    if (inlineRuns.length > 0) {
+      const richText: ExcelRichText[] = inlineRuns.map((run) => ({
+        text: String(run.v ?? ''),
+        font: fortuneStyleToExcelFont(run, cell),
+      }))
+      excelCell.value = { richText }
+      return
+    }
   }
 
   const value = exportCellValue(cell)
