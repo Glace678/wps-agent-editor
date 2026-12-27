@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { Suspense, lazy, useCallback, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
 import {
@@ -288,10 +288,29 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     startY: number
     offsetX: number
     offsetY: number
+    parentLeft: number
+    parentTop: number
+    containerWidth: number
+    containerHeight: number
+    buttonWidth: number
+    buttonHeight: number
+    lastClientX: number
+    lastClientY: number
     moved: boolean
+    appliedTransformLayout: boolean
     latestPosition: ShortcutPosition | null
   } | null>(null)
+  const dragRafRef = useRef<number | null>(null)
   const suppressClickRef = useRef(false)
+
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+    }
+  }, [])
 
   const clampAndSnap = useCallback((x: number, y: number): ShortcutPosition => {
     const button = buttonRef.current
@@ -314,6 +333,8 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     const parent = button?.parentElement
     if (!button || !parent) return
 
+    let resizeRafId: number | null = null
+
     const reclamp = () => {
       if (parent.clientWidth <= 0 || parent.clientHeight <= 0) return
       setPosition((prev) => {
@@ -323,28 +344,91 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
       })
     }
 
+    const scheduleReclamp = () => {
+      if (resizeRafId !== null) return
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null
+        reclamp()
+      })
+    }
+
     reclamp()
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reclamp) : null
-    observer?.observe(parent)
-    window.addEventListener('resize', reclamp)
+
+    let observer: ResizeObserver | null = null
+    let useWindowResizeFallback = false
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(scheduleReclamp)
+      observer.observe(parent)
+    } else {
+      useWindowResizeFallback = true
+      window.addEventListener('resize', scheduleReclamp)
+    }
+
     return () => {
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId)
+        resizeRafId = null
+      }
       observer?.disconnect()
-      window.removeEventListener('resize', reclamp)
+      if (useWindowResizeFallback) {
+        window.removeEventListener('resize', scheduleReclamp)
+      }
     }
   }, [clampAndSnap, hasPosition])
+
+  const computeDraggedPosition = (
+    drag: NonNullable<typeof dragRef.current>,
+    clientX: number,
+    clientY: number,
+  ): ShortcutPosition =>
+    clampAndSnapShortcutPosition(
+      clientX - drag.parentLeft - drag.offsetX,
+      clientY - drag.parentTop - drag.offsetY,
+      drag.containerWidth,
+      drag.containerHeight,
+      drag.buttonWidth,
+      drag.buttonHeight,
+    )
+
+  const applyDragTransform = (
+    button: HTMLButtonElement,
+    drag: NonNullable<typeof dragRef.current>,
+    next: ShortcutPosition,
+  ) => {
+    if (!drag.appliedTransformLayout) {
+      button.style.left = '0px'
+      button.style.top = '0px'
+      button.style.right = 'auto'
+      button.style.bottom = 'auto'
+      drag.appliedTransformLayout = true
+    }
+    button.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`
+  }
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return
     const button = event.currentTarget
-    const rect = button.getBoundingClientRect()
+    const parent = button.parentElement
     suppressClickRef.current = false
+    if (!parent) return
+    const rect = button.getBoundingClientRect()
+    const parentRect = parent.getBoundingClientRect()
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top,
+      parentLeft: parentRect.left,
+      parentTop: parentRect.top,
+      containerWidth: parent.clientWidth,
+      containerHeight: parent.clientHeight,
+      buttonWidth: button.offsetWidth,
+      buttonHeight: button.offsetHeight,
+      lastClientX: event.clientX,
+      lastClientY: event.clientY,
       moved: false,
+      appliedTransformLayout: position !== null,
       latestPosition: position,
     }
     button.setPointerCapture(event.pointerId)
@@ -356,30 +440,44 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD_PX) {
       return
     }
-    const parent = buttonRef.current?.parentElement
-    if (!parent) return
-    const parentRect = parent.getBoundingClientRect()
-    const next = clampAndSnap(
-      event.clientX - parentRect.left - drag.offsetX,
-      event.clientY - parentRect.top - drag.offsetY,
-    )
     drag.moved = true
-    drag.latestPosition = next
-    setPosition(next)
+    drag.lastClientX = event.clientX
+    drag.lastClientY = event.clientY
+    if (dragRafRef.current !== null) return
+    dragRafRef.current = requestAnimationFrame(() => {
+      dragRafRef.current = null
+      const activeDrag = dragRef.current
+      const button = buttonRef.current
+      if (!activeDrag || !button) return
+      const next = computeDraggedPosition(activeDrag, activeDrag.lastClientX, activeDrag.lastClientY)
+      activeDrag.latestPosition = next
+      applyDragTransform(button, activeDrag, next)
+    })
   }
 
   const endDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    if (buttonRef.current?.hasPointerCapture(event.pointerId)) {
-      buttonRef.current.releasePointerCapture(event.pointerId)
+    const hadPendingFrame = dragRafRef.current !== null
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = null
+    }
+    const button = buttonRef.current
+    if (button?.hasPointerCapture(event.pointerId)) {
+      button.releasePointerCapture(event.pointerId)
     }
     dragRef.current = null
     if (drag.moved) {
       if (event.type === 'pointerup') suppressClickRef.current = true
-      if (drag.latestPosition) {
-        try { localStorage.setItem(SHORTCUT_POSITION_KEY, JSON.stringify(drag.latestPosition)) } catch { /* ignore */ }
+      const finalPosition = hadPendingFrame || !drag.latestPosition
+        ? computeDraggedPosition(drag, drag.lastClientX, drag.lastClientY)
+        : drag.latestPosition
+      if (button) {
+        applyDragTransform(button, drag, finalPosition)
       }
+      setPosition(finalPosition)
+      try { localStorage.setItem(SHORTCUT_POSITION_KEY, JSON.stringify(finalPosition)) } catch { /* ignore */ }
     }
   }
 
@@ -391,7 +489,13 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
           type="button"
           className="absolute z-20 flex h-8 items-center gap-1.5 rounded-md border border-black/10 bg-white/95 px-2.5 text-[12px] shadow-sm hover:bg-white dark:border-white/10 dark:bg-[#2a2a2a]/95 dark:hover:bg-[#2a2a2a] touch-none"
           style={position
-            ? { left: position.x, top: position.y, right: 'auto', bottom: 'auto' }
+            ? {
+                left: 0,
+                top: 0,
+                right: 'auto',
+                bottom: 'auto',
+                transform: `translate3d(${position.x}px, ${position.y}px, 0)`,
+              }
             : { right: 12, bottom: 48 }}
           onClick={(event) => {
             if (suppressClickRef.current) {
