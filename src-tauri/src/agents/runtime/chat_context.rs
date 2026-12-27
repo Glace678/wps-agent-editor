@@ -272,6 +272,31 @@ fn find_tool_fence(haystack: &str) -> Option<usize> {
     None
 }
 
+/// Locate a standalone closing fence: ```` ``` ```` must start a line and the
+/// remainder of that line may contain only horizontal whitespace (and an
+/// optional `\r` before `\n` or EOF). Returns `(fence_start, fence_line_end)`
+/// where `fence_line_end` is the offset of `\n` or `haystack.len()`.
+fn find_closing_fence(haystack: &str) -> Option<(usize, usize)> {
+    let fence = "```";
+    let mut search_from = 0;
+    while let Some(relative) = haystack[search_from..].find(fence) {
+        let start = search_from + relative;
+        let at_line_start = start == 0 || haystack.as_bytes().get(start - 1) == Some(&b'\n');
+        if at_line_start {
+            let line_end = haystack[start..]
+                .find('\n')
+                .map(|offset| start + offset)
+                .unwrap_or(haystack.len());
+            let trailing = haystack[start + fence.len()..line_end].trim_end_matches('\r');
+            if trailing.bytes().all(|b| b == b' ' || b == b'\t') {
+                return Some((start, line_end));
+            }
+        }
+        search_from = start + fence.len();
+    }
+    None
+}
+
 pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> {
     use std::collections::HashSet;
     let mut calls = Vec::new();
@@ -282,7 +307,7 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
         remaining = &remaining[start + "```tool".len()..];
         let line_end = remaining.find('\n').unwrap_or(remaining.len());
         remaining = &remaining[line_end..];
-        let Some(end) = remaining.find("```") else {
+        let Some((end, fence_end)) = find_closing_fence(remaining) else {
             // Unclosed fence — likely a forgotten closing line. Stop parsing
             // instead of failing the whole round (wps_06 C1).
             break;
@@ -291,19 +316,19 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
         // Real tool blocks are JSON objects. Anything else is prose/example
         // text: skip the block and keep scanning.
         if !body.starts_with('{') {
-            remaining = &remaining[end + 3..];
+            remaining = &remaining[fence_end..];
             continue;
         }
         let call = match serde_json::from_str::<ParsedToolCall>(body) {
             Ok(call) => call,
             // Malformed JSON must degrade to plain text, not kill the run.
             Err(_) => {
-                remaining = &remaining[end + 3..];
+                remaining = &remaining[fence_end..];
                 continue;
             }
         };
         if call.tool.trim().is_empty() {
-            remaining = &remaining[end + 3..];
+            remaining = &remaining[fence_end..];
             continue;
         }
         // Idempotency key: a repeated identical (tool, args) call in the same
@@ -316,7 +341,7 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
         if signatures.insert(signature) {
             calls.push(call);
         }
-        remaining = &remaining[end + 3..];
+        remaining = &remaining[fence_end..];
     }
     Ok(calls)
 }
@@ -332,14 +357,14 @@ pub(super) fn strip_tool_blocks(content: &str) -> String {
         let after_fence = &remaining[start + "```tool".len()..];
         let line_end = after_fence.find('\n').unwrap_or(after_fence.len());
         let body_region = &after_fence[line_end..];
-        if let Some(end) = body_region.find("```") {
+        if let Some((end, fence_end)) = find_closing_fence(body_region) {
             let body = body_region[..end].trim();
             if body.starts_with('{')
                 && serde_json::from_str::<ParsedToolCall>(body)
                     .is_ok_and(|call| !call.tool.trim().is_empty())
             {
                 // Real tool block: drop it (plus a single trailing newline).
-                let mut rest = &body_region[end + 3..];
+                let mut rest = &body_region[fence_end..];
                 if let Some(stripped) = rest.strip_prefix("\r\n") {
                     rest = stripped;
                 } else if let Some(stripped) = rest.strip_prefix('\n') {
@@ -918,6 +943,103 @@ mod tests {
         assert_eq!(strip_tool_blocks(content), "intro\noutro");
         let prose = "explain the ```tool protocol";
         assert_eq!(strip_tool_blocks(prose), prose);
+    }
+
+    #[test]
+    fn parses_and_strips_tool_blocks_with_embedded_markdown_code_fences() {
+        let single_line = concat!(
+            "before\n",
+            "```tool\n",
+            r#"{"tool":"insert_text","args":{"text":"Example:\n```python\nprint('hi')\n```"}}"#,
+            "\n```\n",
+            "after"
+        );
+        let calls = parse_tool_calls(single_line).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "insert_text");
+        assert_eq!(
+            calls[0].args.get("text").and_then(Value::as_str),
+            Some("Example:\n```python\nprint('hi')\n```")
+        );
+        assert_eq!(strip_tool_blocks(single_line), "before\nafter");
+
+        let pretty_printed = concat!(
+            "intro\n",
+            "```tool\n",
+            "{\n",
+            "  \"tool\": \"replace_text\",\n",
+            "  \"args\": {\n",
+            "    \"search\": \"```python\\nold()\\n```\",\n",
+            "    \"replace\": \"```python\\nnew()\\n```\"\n",
+            "  }\n",
+            "}\n",
+            "```\n",
+            "outro"
+        );
+        let calls = parse_tool_calls(pretty_printed).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "replace_text");
+        assert_eq!(
+            calls[0].args.get("search").and_then(Value::as_str),
+            Some("```python\nold()\n```")
+        );
+        assert_eq!(
+            calls[0].args.get("replace").and_then(Value::as_str),
+            Some("```python\nnew()\n```")
+        );
+        assert_eq!(strip_tool_blocks(pretty_printed), "intro\noutro");
+    }
+
+    #[test]
+    fn handles_crlf_and_trailing_spaces_on_closing_fences() {
+        let content = concat!(
+            "intro\r\n",
+            "```tool\r\n",
+            r#"{"tool":"insert_text","args":{"text":"```rust\nfn main() {}\n```"}}"#,
+            "\r\n```  \t \r\n",
+            "```tool\r\n",
+            r#"{"tool":"read_document","args":{}}"#,
+            "\r\n```   \r\n",
+            "outro"
+        );
+        let calls = parse_tool_calls(content).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tool, "insert_text");
+        assert_eq!(calls[1].tool, "read_document");
+        assert_eq!(strip_tool_blocks(content), "intro\r\noutro");
+
+        let eof_trailing_spaces = "intro\n```tool\n{\"tool\":\"read_document\",\"args\":{}}\n```  ";
+        let calls = parse_tool_calls(eof_trailing_spaces).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(strip_tool_blocks(eof_trailing_spaces), "intro\n");
+    }
+
+    #[test]
+    fn rejects_non_standalone_or_unterminated_closing_fences() {
+        let unterminated_with_embedded_fence = concat!(
+            "intro\n",
+            "```tool\n",
+            r#"{"tool":"insert_text","args":{"text":"```python\nprint(1)\n```"}}"#
+        );
+        assert!(parse_tool_calls(unterminated_with_embedded_fence)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            strip_tool_blocks(unterminated_with_embedded_fence),
+            unterminated_with_embedded_fence
+        );
+
+        let non_standalone_closing = concat!(
+            "```tool\n",
+            r#"{"tool":"read_document","args":{}}"#,
+            "\n```python\n",
+            "````\n"
+        );
+        assert!(parse_tool_calls(non_standalone_closing).unwrap().is_empty());
+        assert_eq!(
+            strip_tool_blocks(non_standalone_closing),
+            non_standalone_closing
+        );
     }
 
     #[test]
