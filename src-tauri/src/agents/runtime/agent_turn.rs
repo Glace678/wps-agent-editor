@@ -421,20 +421,20 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         }
     }
 
-    // Drop any earlier opening non-system message that was trimmed completely
-    // empty, then re-enforce the no-leading-assistant invariant.
-    let protected_start = messages.len().saturating_sub(2);
+    // Drop any non-system message across the full conversation that was trimmed
+    // completely empty (including assistant turns in the protected tail), while
+    // always preserving the last non-system user turn, then re-enforce the
+    // no-leading-assistant invariant.
+    let last_user_idx = messages.iter().rposition(|message| message.role == "user");
     let mut idx = 0usize;
-    while idx < protected_start.min(messages.len().saturating_sub(2)) {
-        if messages[idx].role != "system"
-            && messages[idx].content.is_empty()
-            && messages[idx].reasoning_content.is_none()
-        {
-            messages.remove(idx);
-        } else {
-            idx += 1;
-        }
-    }
+    messages.retain(|message| {
+        let keep = message.role == "system"
+            || Some(idx) == last_user_idx
+            || !message.content.is_empty()
+            || message.reasoning_content.is_some();
+        idx += 1;
+        keep
+    });
     while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
     {
         if messages[first_non_system].role != "assistant" {
@@ -741,5 +741,61 @@ mod tests {
         assert_eq!(messages[3].content, latest_assistant);
         assert_eq!(messages[4].role, "user");
         assert_eq!(messages[4].content, latest_user);
+    }
+
+    #[test]
+    fn provider_request_budget_prunes_empty_protected_assistant_turn() {
+        let mut messages = vec![
+            ProviderMessage::new("system", "s".repeat(10)),
+            ProviderMessage::new("user", "u".repeat(50)),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "a".repeat(200),
+                reasoning_content: Some("r".repeat(100)),
+            },
+            ProviderMessage::new("user", "t".repeat(150)),
+        ];
+
+        enforce_provider_request_budget(&mut messages, 200);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(after_chars <= 200);
+        assert_eq!(messages.len(), 3);
+        assert!(
+            messages.iter().all(|message| {
+                !(message.role == "assistant"
+                    && message.content.is_empty()
+                    && message.reasoning_content.is_none())
+            }),
+            "trimmed empty assistant message in protected tail must be pruned"
+        );
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(messages[1].content, "u".repeat(40));
+        assert_eq!(messages[2].role, "user");
+        assert_eq!(messages[2].content, "t".repeat(150));
+    }
+
+    #[test]
+    fn provider_request_budget_preserves_last_user_turn_even_when_trimmed_empty() {
+        let mut messages = vec![
+            ProviderMessage::new("system", "s".repeat(250)),
+            ProviderMessage::new("user", "u".repeat(50)),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "a".repeat(200),
+                reasoning_content: Some("r".repeat(100)),
+            },
+            ProviderMessage::new("user", "t".repeat(150)),
+        ];
+
+        enforce_provider_request_budget(&mut messages, 200);
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, "s".repeat(250));
+        assert_eq!(messages[1].role, "user");
+        assert!(messages[1].content.is_empty());
+        assert!(messages[1].reasoning_content.is_none());
     }
 }
