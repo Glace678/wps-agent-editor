@@ -471,6 +471,34 @@ async function testIncrementalStampPreviewsAndPasswordRetry() {
       WorkerPort.receive = origReceive
     }
 
+    // Worker-side cancelExtractText evicts queued extractText from pendingQueue before execution.
+    const queuedController = new AbortController()
+    const workerErrors = []
+    const origPostMessage = globalThis.self.postMessage
+    globalThis.self.postMessage = (response, options) => {
+      if (response && response.ok === false && response.error?.code === 'extract-text-aborted') {
+        workerErrors.push(response)
+      }
+      return origPostMessage(response, options)
+    }
+    try {
+      const blockerRender = client.render(0, 320, 0, { priority: 'high', epoch: 1 })
+      const queuedExtract = client.extractText({ startPage: 1, endPage: 10, signal: queuedController.signal })
+      queuedController.abort()
+      await assert.rejects(
+        deadline(queuedExtract, 'queued extractText abort'),
+        (err) => err instanceof MuPdfClientError && err.code === 'extract-text-aborted',
+      )
+      await deadline(blockerRender, 'blocker render after queued extractText abort')
+      assert.equal(
+        workerErrors.length,
+        1,
+        'worker must evict queued extractText and emit extract-text-aborted on cancelExtractText',
+      )
+    } finally {
+      globalThis.self.postMessage = origPostMessage
+    }
+
     // High-priority render overtakes remaining extractText chunks.
     const completionOrder = []
     const extractPromise = client.extractText().then((text) => {

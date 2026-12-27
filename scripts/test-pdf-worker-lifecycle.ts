@@ -1115,6 +1115,161 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
   }
 }
 
+async function extractTextAbortCleansPendingTimersListenersAndCancelsWorker(): Promise<void> {
+  const trackSignalListeners = (controller: AbortController): { active: () => number } => {
+    const activeListeners = new Set<EventListenerOrEventListenerObject>()
+    const signal = controller.signal
+    const origAdd = signal.addEventListener.bind(signal)
+    const origRemove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) => {
+      if (type === 'abort') activeListeners.add(listener)
+      return origAdd(type, listener, options)
+    }) as typeof signal.addEventListener
+    signal.removeEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | EventListenerOptions,
+    ) => {
+      if (type === 'abort') activeListeners.delete(listener)
+      return origRemove(type, listener, options)
+    }) as typeof signal.removeEventListener
+    return { active: () => activeListeners.size }
+  }
+
+  mock.timers.enable({ apis: ['setTimeout'] })
+  MuPdfWorkerClient.clearWarmPool()
+  try {
+    // 1. Pre-aborted signal rejects immediately without posting to worker or allocating timers.
+    const client = MuPdfWorkerClient.acquire('extract-abort-doc')
+    const worker = WorkerPort.latest!
+    const internal = client as unknown as {
+      pending: Map<string, unknown>
+      timers: Map<string, unknown>
+    }
+    let degradedEvents = 0
+    client.onDegraded(() => { degradedEvents += 1 })
+
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await assert.rejects(
+      client.extractText({ signal: preAborted.signal }),
+      matchesCode('extract-text-aborted'),
+    )
+    assert.equal(worker.requests.length, 0, 'pre-aborted extractText must not post to worker')
+    assert.equal(internal.pending.size, 0)
+    assert.equal(internal.timers.size, 0)
+
+    // 2. Aborting an in-flight/queued extractText clears pending & timer, posts cancelExtractText,
+    //    ignores late responses without degrading, and allows warm worker recycling on dispose().
+    const abortCtrl = new AbortController()
+    const abortTracker = trackSignalListeners(abortCtrl)
+    const abortedPromise = client.extractText({ signal: abortCtrl.signal })
+    assert.equal(worker.requests.length, 1)
+    const extractReq = worker.requestAt(0)
+    assert.equal(extractReq.type, 'extractText')
+    assert.equal(internal.pending.size, 1)
+    assert.equal(internal.timers.size, 1)
+    assert.equal(abortTracker.active(), 1)
+
+    abortCtrl.abort()
+    await assert.rejects(abortedPromise, matchesCode('extract-text-aborted'))
+    assert.equal(internal.pending.size, 0, 'aborted extractText must immediately remove pending entry')
+    assert.equal(internal.timers.size, 0, 'aborted extractText must immediately clear watchdog timer')
+    assert.equal(abortTracker.active(), 0, 'aborted extractText must remove abort listener')
+
+    const cancelReq = worker.requestAt(1)
+    assert.equal(cancelReq.type, 'cancelExtractText')
+    assert.equal(cancelReq.documentId, client.documentId)
+    assert.equal(cancelReq.targetRequestId, extractReq.requestId)
+
+    // Advancing past the 120s watchdog must not degrade the worker.
+    mock.timers.tick(150_000)
+    assert.equal(degradedEvents, 0, 'aborted extractText timer must not fire after abort')
+    assert.equal(client.isDegraded, false)
+
+    // Late response arriving after abort is safely discarded without degrading.
+    worker.reply(extractReq, '[PDF Document: 1 page]\n\nLate text')
+    assert.equal(degradedEvents, 0)
+    assert.equal(client.isDegraded, false)
+
+    // 3. Normal single-chunk & multi-chunk extraction with unaborted signal removes listeners cleanly.
+    const openPromise = client.open(pdfBytes())
+    const pages25 = Array.from({ length: 25 }, (_, index) => ({ index, width: 300, height: 400 }))
+    worker.reply(worker.requests.at(-1)!, { ...openedResult(), pages: pages25 })
+    await openPromise
+
+    const singleCtrl = new AbortController()
+    const singleTracker = trackSignalListeners(singleCtrl)
+    const singlePromise = client.extractText({ startPage: 1, endPage: 2, signal: singleCtrl.signal })
+    assert.equal(singleTracker.active(), 1)
+    worker.reply(worker.requests.at(-1)!, '[PDF Document: pages 1-2 of 25]\n\nPage 1\n\nPage 2')
+    assert.equal(await singlePromise, '[PDF Document: pages 1-2 of 25]\n\nPage 1\n\nPage 2')
+    assert.equal(singleTracker.active(), 0, 'normal single-chunk completion must remove abort listener')
+
+    const multiCtrl = new AbortController()
+    const multiTracker = trackSignalListeners(multiCtrl)
+    const multiPromise = client.extractText({ signal: multiCtrl.signal })
+    for (const [chunkStart, chunkEnd] of [[1, 10], [11, 20], [21, 25]] as const) {
+      await Promise.resolve()
+      const req = worker.requests.at(-1)!
+      assert.equal(req.type, 'extractText')
+      assert.equal(req.startPage, chunkStart)
+      assert.equal(req.endPage, chunkEnd)
+      worker.reply(req, `[PDF Document: pages ${chunkStart}-${chunkEnd} of 25]\n\nChunk ${chunkStart}-${chunkEnd}`)
+    }
+    const multiResult = await multiPromise
+    assert.match(multiResult, /Chunk 1-10[\s\S]*Chunk 11-20[\s\S]*Chunk 21-25/)
+    assert.equal(multiTracker.active(), 0, 'normal multi-chunk completion must remove abort listeners')
+
+    // 4. Worker error response removes abort listener.
+    const errCtrl = new AbortController()
+    const errTracker = trackSignalListeners(errCtrl)
+    const errPromise = client.extractText({ startPage: 1, endPage: 1, signal: errCtrl.signal })
+    const errReq = worker.requests.at(-1)!
+    worker.respond({
+      requestId: errReq.requestId,
+      documentId: client.documentId,
+      ok: false,
+      error: { code: 'extract-failed', message: 'simulated failure' },
+    })
+    await assert.rejects(errPromise, matchesCode('extract-failed'))
+    assert.equal(errTracker.active(), 0, 'worker error must remove abort listener')
+
+    // Disposing the healthy pooled client after aborts must recycle the warm worker.
+    client.dispose()
+    assert.equal(worker.terminated, false, 'healthy pooled worker after aborted extractText must not be terminated')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'dispose() must park warm worker when pending is empty')
+
+    // 5. dispose() while extractText is pending removes abort listener.
+    const disposeClient = new MuPdfWorkerClient('extract-dispose-listener')
+    const disposeCtrl = new AbortController()
+    const disposeTracker = trackSignalListeners(disposeCtrl)
+    const disposePromise = disposeClient.extractText({ signal: disposeCtrl.signal })
+    assert.equal(disposeTracker.active(), 1)
+    disposeClient.dispose()
+    await assert.rejects(disposePromise, matchesCode('pdf-worker-closed'))
+    assert.equal(disposeTracker.active(), 0, 'dispose() must remove abort listener')
+
+    // 6. Watchdog timeout removes abort listener.
+    const timeoutClient = new MuPdfWorkerClient('extract-timeout-listener')
+    const timeoutCtrl = new AbortController()
+    const timeoutTracker = trackSignalListeners(timeoutCtrl)
+    const timeoutPromise = timeoutClient.extractText({ signal: timeoutCtrl.signal })
+    assert.equal(timeoutTracker.active(), 1)
+    mock.timers.tick(120_000)
+    await assert.rejects(timeoutPromise, matchesCode('request-timeout'))
+    assert.equal(timeoutTracker.active(), 0, 'timeout must remove abort listener')
+    timeoutClient.dispose()
+  } finally {
+    MuPdfWorkerClient.clearWarmPool()
+    mock.timers.reset()
+  }
+}
+
 async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   // 1. Source guard: PdfViewer.tsx queueMutation must wire documentBridge.markUserEdit()
   //    guarded by !documentBridge.isAgentMutating().
@@ -1851,6 +2006,7 @@ async function main(): Promise<void> {
     await warmWorkerPoolAndFontLru()
     await ephemeralSaveWorkerFallbackAndTelemetry()
     await cancelRendersAndTextLayersClearTimersAndCache()
+    await extractTextAbortCleansPendingTimersListenersAndCancelsWorker()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await verifyPdfBatchReplaceAndSaveQueue()
     await xssSanitizationGeometryAndHeaders()

@@ -23,6 +23,7 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
     && request.type !== 'cancelSearch'
+    && request.type !== 'cancelExtractText'
 }
 
 function readRequestPriority(request: PdfWorkerRequest): number {
@@ -472,6 +473,20 @@ function cancelQueuedSearches(documentId: string, minEpoch?: number): void {
   }
 }
 
+function cancelQueuedExtractText(documentId: string, targetRequestId: string): void {
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (
+      existing.type === 'extractText'
+      && existing.documentId === documentId
+      && existing.requestId === targetRequestId
+    ) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'extract-text-aborted', 'Text extraction was aborted')
+    }
+  }
+}
+
 function cancelQueuedRenders(
   documentId: string,
   keepPages?: readonly number[],
@@ -625,6 +640,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   if (request.type === 'cancelSearch') {
     recordLatestSearchEpoch(request.documentId, request.minEpoch)
     cancelQueuedSearches(request.documentId, request.minEpoch)
+    return
+  }
+  if (request.type === 'cancelExtractText') {
+    cancelQueuedExtractText(request.documentId, request.targetRequestId)
     return
   }
   if (request.type === 'render') {

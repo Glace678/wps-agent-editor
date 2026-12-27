@@ -185,6 +185,12 @@ export type PdfWorkerRequest =
       search?: string
     }
   | {
+      type: 'cancelExtractText'
+      requestId: string
+      documentId: string
+      targetRequestId: string
+    }
+  | {
       type: 'searchText'
       requestId: string
       documentId: string
@@ -571,6 +577,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'cancelRenders':
     case 'cancelTextLayers':
     case 'cancelSearch':
+    case 'cancelExtractText':
       return false
     default: return isPdfMutationResult(value)
   }

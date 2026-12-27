@@ -3470,3 +3470,98 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
 
   expect(pageErrors).toEqual([])
 })
+
+test('extractText abort cleans pending state, cancels queued worker jobs, and preserves warm worker recycling', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+
+  await installPdfDesktopMock(page, buildTextPdfBase64('Abort E2E Bootstrap'))
+  await page.setViewportSize({ width: 1_000, height: 800 })
+  await page.goto('/?session=pdf')
+  await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
+
+  const result = await page.evaluate(async ({ clientUrl, multiFixture }) => {
+    const { MuPdfClientError, MuPdfWorkerClient } = await import(clientUrl) as typeof import('../../src/lightweight-office/pdf/mupdf-client')
+    const decode = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer
+
+    MuPdfWorkerClient.clearWarmPool()
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+
+    const client = MuPdfWorkerClient.acquire(`extract-abort-e2e-${crypto.randomUUID()}`)
+    let degradedCount = 0
+    client.onDegraded(() => { degradedCount += 1 })
+
+    try {
+      await client.open(decode(multiFixture))
+
+      // 1. Pre-aborted signal rejects immediately.
+      const preAborted = new AbortController()
+      preAborted.abort()
+      let preAbortedCode = ''
+      try {
+        await client.extractText({ signal: preAborted.signal })
+      } catch (err) {
+        if (err instanceof MuPdfClientError) preAbortedCode = err.code
+        else throw err
+      }
+
+      // 2. Queue a render ahead of multiple extractText requests and abort the extractText requests.
+      const blockerRender = client.render(0, 600, 0, { priority: 'high', epoch: 1 })
+      const abortedCodes: string[] = []
+      const abortPromises: Promise<void>[] = []
+      for (let i = 0; i < 10; i += 1) {
+        const controller = new AbortController()
+        const p = client.extractText({ startPage: 1, endPage: 10, signal: controller.signal }).then(
+          () => { throw new Error('expected extractText to abort') },
+          (err: unknown) => {
+            if (err instanceof MuPdfClientError) abortedCodes.push(err.code)
+            else throw err
+          },
+        )
+        controller.abort()
+        abortPromises.push(p)
+      }
+      await Promise.all([...abortPromises, blockerRender])
+
+      // 3. Subsequent normal single-chunk and multi-chunk extractText succeed cleanly.
+      const singleChunk = await client.extractText({ startPage: 1, endPage: 3 })
+      const multiChunk = await client.extractText()
+
+      // 4. Dispose recycles the healthy worker back into the warm pool (pending.size === 0).
+      client.dispose()
+      const warmAfterDispose = MuPdfWorkerClient.hasWarmWorker
+
+      return {
+        preAbortedCode,
+        abortedCodes,
+        degradedCount,
+        isDegraded: client.isDegraded,
+        singleHasPage1: singleChunk.includes('AbortPage 1'),
+        singleHasPage3: singleChunk.includes('AbortPage 3'),
+        multiHasPage1: multiChunk.includes('AbortPage 1'),
+        multiHasPage25: multiChunk.includes('AbortPage 25'),
+        warmAfterDispose,
+      }
+    } finally {
+      client.dispose()
+      MuPdfWorkerClient.clearWarmPool()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    multiFixture: buildMultiPagePdfBase64(25, 'AbortPage'),
+  })
+
+  expect(result.preAbortedCode).toBe('extract-text-aborted')
+  expect(result.abortedCodes).toHaveLength(10)
+  expect(result.abortedCodes.every((code) => code === 'extract-text-aborted')).toBe(true)
+  expect(result.degradedCount).toBe(0)
+  expect(result.isDegraded).toBe(false)
+  expect(result.singleHasPage1).toBe(true)
+  expect(result.singleHasPage3).toBe(true)
+  expect(result.multiHasPage1).toBe(true)
+  expect(result.multiHasPage25).toBe(true)
+  expect(result.warmAfterDispose).toBe(true)
+  expect(pageErrors).toEqual([])
+})
+

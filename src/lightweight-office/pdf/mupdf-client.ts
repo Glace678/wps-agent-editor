@@ -112,29 +112,6 @@ function stitchExtractTextChunks(
   return `[PDF Document: ${rangeLabel}${flagSuffix}]\n\n${bodies.join('\n\n')}`
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) {
-    return Promise.reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort)
-        resolve(value)
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort)
-        reject(error)
-      },
-    )
-  })
-}
-
 export interface WarmWorkerLimits {
   maxWasmBytes: number
   maxCumulativeDocumentBytes: number
@@ -568,7 +545,11 @@ export class MuPdfWorkerClient {
     request: PdfWorkerRequestInput,
     transfer: Transferable[] = [],
     mutation = false,
+    signal?: AbortSignal,
   ): Promise<TResult> {
+    if (signal?.aborted) {
+      return Promise.reject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
+    }
     if (this.disposed) {
       return Promise.reject(new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'))
     }
@@ -592,6 +573,21 @@ export class MuPdfWorkerClient {
     const includeWaeAnnotations = 'includeWaeAnnotations' in request && request.includeWaeAnnotations === true
     let pendingEntry: PendingRequest | undefined
     const promise = new Promise<TResult>((resolve, reject) => {
+      let onAbort: (() => void) | undefined
+      const cleanupAbort = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort)
+          onAbort = undefined
+        }
+      }
+      const finishResolve = (value: unknown) => {
+        cleanupAbort()
+        resolve(value as TResult)
+      }
+      const finishReject = (reason: unknown) => {
+        cleanupAbort()
+        reject(reason)
+      }
       pendingEntry = {
         type: request.type,
         mutation,
@@ -599,8 +595,8 @@ export class MuPdfWorkerClient {
         pageIndex,
         epoch,
         includeWaeAnnotations,
-        resolve: resolve as (value: unknown) => void,
-        reject,
+        resolve: finishResolve,
+        reject: finishReject,
       }
       this.pending.set(requestId, pendingEntry)
       const timer = setTimeout(() => {
@@ -613,18 +609,40 @@ export class MuPdfWorkerClient {
         const suffix = mutation
           ? ' The operation may still have been applied; the view reconciles automatically when the worker finishes it.'
           : ''
-        reject(new MuPdfClientError(
+        finishReject(new MuPdfClientError(
           'request-timeout',
           `The PDF request timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s.${suffix}`,
         ))
       }, DEFAULT_REQUEST_TIMEOUT_MS)
       this.timers.set(requestId, timer)
+      if (signal) {
+        onAbort = () => {
+          if (!this.pending.has(requestId)) return
+          this.pending.delete(requestId)
+          this.clearTimer(requestId)
+          cleanupAbort()
+          if (request.type === 'extractText' && !this.disposed && !this.workerFailed && !this.degraded) {
+            try {
+              this.worker.postMessage({
+                type: 'cancelExtractText',
+                requestId: crypto.randomUUID(),
+                documentId: this.documentId,
+                targetRequestId: requestId,
+              } satisfies PdfWorkerRequest)
+            } catch {
+              // Ignore if the worker channel is already closing.
+            }
+          }
+          finishReject(new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
       try {
         this.worker.postMessage(payload, transfer)
       } catch (error) {
         this.pending.delete(requestId)
         this.clearTimer(requestId)
-        reject(error)
+        finishReject(error)
       }
     })
     if (pendingEntry) pendingEntry.promise = promise
@@ -678,13 +696,15 @@ export class MuPdfWorkerClient {
     const startEpoch = this.documentEpoch
     const totalPages = this.documentPageCount
     if (totalPages === null || totalPages <= 0) {
-      return awaitWithAbort(
-        this.request<string>({
+      return this.request<string>(
+        {
           type: 'extractText',
           startPage: options?.startPage,
           endPage: options?.endPage,
           search: options?.search,
-        }),
+        },
+        [],
+        false,
         signal,
       )
     }
@@ -697,13 +717,15 @@ export class MuPdfWorkerClient {
       totalPages,
     )
     if (endPage - startPage + 1 <= EXTRACT_TEXT_CHUNK_PAGES) {
-      return awaitWithAbort(
-        this.request<string>({
+      return this.request<string>(
+        {
           type: 'extractText',
           startPage: options?.startPage,
           endPage: options?.endPage,
           search: options?.search,
-        }),
+        },
+        [],
+        false,
         signal,
       )
     }
@@ -720,13 +742,15 @@ export class MuPdfWorkerClient {
         throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
       }
       const chunkEnd = Math.min(endPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
-      const chunk = await awaitWithAbort(
-        this.request<string>({
+      const chunk = await this.request<string>(
+        {
           type: 'extractText',
           startPage: chunkStart,
           endPage: chunkEnd,
           search: options?.search,
-        }),
+        },
+        [],
+        false,
         signal,
       )
       if (signal?.aborted) {
