@@ -3470,3 +3470,180 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
 
   expect(pageErrors).toEqual([])
 })
+
+test('readImageDimensions walks WebP RIFF chunks and fails closed without decoding', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page)
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ headerUrl }) => {
+    const { readImageDimensions, readImageHeaderDimensions } = await import(headerUrl) as typeof import('../../src/lightweight-office/pdf/pdf-image-header')
+
+    let createImageBitmapCalls = 0
+    let imageConstructorCalls = 0
+    const origCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+    const origImage = Object.getOwnPropertyDescriptor(globalThis, 'Image')
+
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      writable: true,
+      value: async () => {
+        createImageBitmapCalls += 1
+        throw new Error('createImageBitmap should not be called')
+      },
+    })
+    Object.defineProperty(globalThis, 'Image', {
+      configurable: true,
+      writable: true,
+      value: class SpyImage {
+        constructor() {
+          imageConstructorCalls += 1
+          throw new Error('Image constructor should not be called')
+        }
+      },
+    })
+
+    const ascii = (text: string) => Array.from(text, (ch) => ch.charCodeAt(0))
+    const buildWebp = (chunks: Array<{ fourcc: string; payload: Uint8Array }>): Uint8Array => {
+      let bodySize = 4 // "WEBP"
+      for (const chunk of chunks) {
+        bodySize += 8 + chunk.payload.length + (chunk.payload.length & 1)
+      }
+      const out = new Uint8Array(8 + bodySize)
+      const view = new DataView(out.buffer)
+      out.set(ascii('RIFF'), 0)
+      view.setUint32(4, bodySize, true)
+      out.set(ascii('WEBP'), 8)
+      let offset = 12
+      for (const chunk of chunks) {
+        out.set(ascii(chunk.fourcc), offset)
+        view.setUint32(offset + 4, chunk.payload.length, true)
+        out.set(chunk.payload, offset + 8)
+        offset += 8 + chunk.payload.length + (chunk.payload.length & 1)
+      }
+      return out
+    }
+
+    const expectReject = async (bytes: Uint8Array, mimeType: string): Promise<string | null> => {
+      try {
+        await readImageDimensions(bytes.slice().buffer, mimeType)
+        return null
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err)
+      }
+    }
+
+    try {
+      // Leading odd-length JUNK chunk (3 bytes + 1 RIFF pad byte) before VP8X / VP8L / VP8
+      const oddJunk = { fourcc: 'JUNK', payload: new Uint8Array([1, 2, 3]) }
+
+      // VP8X: 320x240
+      const vp8xPayload = new Uint8Array(10)
+      vp8xPayload[4] = 319 & 0xff
+      vp8xPayload[5] = (319 >> 8) & 0xff
+      vp8xPayload[6] = (319 >> 16) & 0xff
+      vp8xPayload[7] = 239 & 0xff
+      vp8xPayload[8] = (239 >> 8) & 0xff
+      vp8xPayload[9] = (239 >> 16) & 0xff
+      const webpVp8x = buildWebp([oddJunk, { fourcc: 'VP8X', payload: vp8xPayload }])
+
+      // VP8L: 160x90
+      const w = 160 - 1
+      const h = 90 - 1
+      const vp8lPayload = new Uint8Array([
+        0x2f,
+        w & 0xff,
+        ((w >> 8) & 0x3f) | ((h & 0x03) << 6),
+        (h >> 2) & 0xff,
+        (h >> 10) & 0x0f,
+      ])
+      const webpVp8l = buildWebp([oddJunk, { fourcc: 'VP8L', payload: vp8lPayload }])
+
+      // VP8 : 480x270
+      const vp8Payload = new Uint8Array(10)
+      vp8Payload[0] = 0x00 // keyframe bit 0 === 0
+      vp8Payload.set([0x9d, 0x01, 0x2a], 3)
+      vp8Payload[6] = 480 & 0xff
+      vp8Payload[7] = (480 >> 8) & 0x3f
+      vp8Payload[8] = 270 & 0xff
+      vp8Payload[9] = (270 >> 8) & 0x3f
+      const webpVp8 = buildWebp([oddJunk, { fourcc: 'VP8 ', payload: vp8Payload }])
+
+      const vp8xDims = await readImageDimensions(webpVp8x.slice().buffer, 'image/webp')
+      const vp8lDims = await readImageDimensions(webpVp8l.slice().buffer, 'image/webp')
+      const vp8Dims = await readImageDimensions(webpVp8.slice().buffer, 'image/webp')
+
+      // JPEG SOF0 with DNL (height = 0, width = 8192)
+      const dnlJpeg = new Uint8Array([
+        0xff, 0xd8,
+        0xff, 0xc0, 0x00, 0x0b, 0x08,
+        0x00, 0x00, // height = 0 (DNL)
+        0x20, 0x00, // width = 8192
+        0x01, 0x01, 0x11, 0x00,
+        0xff, 0xd9,
+      ])
+      const dnlHeader = readImageHeaderDimensions(dnlJpeg, 'image/jpeg')
+
+      // Malformed / truncated PNG, JPEG, WebP
+      const truncatedPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13])
+      const zeroHeightPng = new Uint8Array(24)
+      zeroHeightPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52], 0)
+      new DataView(zeroHeightPng.buffer).setUint32(16, 100)
+      new DataView(zeroHeightPng.buffer).setUint32(20, 0)
+
+      const truncatedJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08])
+      const truncatedWebp = new Uint8Array([...ascii('RIFF'), 4, 0, 0, 0, ...ascii('WEBP')])
+      const junkOnlyWebp = buildWebp([oddJunk])
+      const overflowWebp = new Uint8Array([
+        ...ascii('RIFF'), 0x10, 0, 0, 0,
+        ...ascii('WEBP'),
+        ...ascii('JUNK'), 0xff, 0xff, 0xff, 0xff,
+        0, 0, 0, 0,
+      ])
+
+      const errors = {
+        dnlJpeg: await expectReject(dnlJpeg, 'image/jpeg'),
+        truncatedPng: await expectReject(truncatedPng, 'image/png'),
+        zeroHeightPng: await expectReject(zeroHeightPng, 'image/png'),
+        truncatedJpeg: await expectReject(truncatedJpeg, 'image/jpeg'),
+        truncatedWebp: await expectReject(truncatedWebp, 'image/webp'),
+        junkOnlyWebp: await expectReject(junkOnlyWebp, 'image/webp'),
+        overflowWebp: await expectReject(overflowWebp, 'image/webp'),
+      }
+
+      return {
+        vp8xDims,
+        vp8lDims,
+        vp8Dims,
+        dnlHeader,
+        errors,
+        createImageBitmapCalls,
+        imageConstructorCalls,
+      }
+    } finally {
+      if (origCreateImageBitmap) Object.defineProperty(globalThis, 'createImageBitmap', origCreateImageBitmap)
+      else Reflect.deleteProperty(globalThis, 'createImageBitmap')
+      if (origImage) Object.defineProperty(globalThis, 'Image', origImage)
+      else Reflect.deleteProperty(globalThis, 'Image')
+    }
+  }, {
+    headerUrl: sourceUrl('src/lightweight-office/pdf/pdf-image-header.ts'),
+  })
+
+  expect(result.vp8xDims).toEqual({ width: 320, height: 240 })
+  expect(result.vp8lDims).toEqual({ width: 160, height: 90 })
+  expect(result.vp8Dims).toEqual({ width: 480, height: 270 })
+  expect(result.dnlHeader).toEqual({ width: 8192, height: 0 })
+  expect(result.errors.dnlJpeg).toBeTruthy()
+  expect(result.errors.truncatedPng).toBeTruthy()
+  expect(result.errors.zeroHeightPng).toBeTruthy()
+  expect(result.errors.truncatedJpeg).toBeTruthy()
+  expect(result.errors.truncatedWebp).toBeTruthy()
+  expect(result.errors.junkOnlyWebp).toBeTruthy()
+  expect(result.errors.overflowWebp).toBeTruthy()
+  expect(result.createImageBitmapCalls).toBe(0)
+  expect(result.imageConstructorCalls).toBe(0)
+  expect(pageErrors).toEqual([])
+})
