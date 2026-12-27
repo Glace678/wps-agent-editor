@@ -108,6 +108,7 @@ interface ActiveTextLine {
   bbox: [number, number, number, number]
   wmode: number
   horizontal: boolean
+  inverted: boolean
   text: string
   spans: PdfTextSpan[]
   hasBodyStyle: boolean
@@ -119,6 +120,21 @@ interface ActiveTextLine {
   fontMono?: boolean
   fontWeight?: number
   color?: string
+}
+
+function computeInvertedBaseline(
+  bbox: [number, number, number, number],
+  originY: number,
+  size: number,
+): number {
+  const lineHeight = bbox[3] - bbox[1]
+  const safeHeight = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 0
+  const offset = bbox[3] - originY
+  if (Number.isFinite(offset) && offset > 0 && offset <= safeHeight) {
+    return offset
+  }
+  const ascentEstimate = Number.isFinite(size) && size > 0 ? size * 0.8 : safeHeight * 0.8
+  return Math.min(safeHeight, Math.max(0, ascentEstimate))
 }
 
 const LEADING_BULLET_OR_SPACE_RE = /^[\s•·▪▫◦●○■□◆◇▸▹►▶\-–—]+$/
@@ -195,6 +211,7 @@ export function textLayerForPage(
             bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
             wmode,
             horizontal: Math.abs(direction[1]) <= 0.1 && Math.abs(direction[0]) >= 0.9,
+            inverted: direction[0] < 0,
             text: '',
             spans: [],
             hasBodyStyle: false,
@@ -227,7 +244,9 @@ export function textLayerForPage(
             if (active.fontFamily === undefined || (!active.hasBodyStyle && isBodyChar)) {
               active.fontFamily = rawFont
               active.fontSize = size
-              active.baseline = origin[1] - active.bbox[1]
+              active.baseline = active.inverted
+                ? computeInvertedBaseline(active.bbox, origin[1], size)
+                : origin[1] - active.bbox[1]
               active.fontBold = bold
               active.fontItalic = italic
               active.fontMono = mono

@@ -8,17 +8,18 @@ function sourceUrl(relativePath: string): string {
 }
 
 /** 构造一页带一行 Helvetica 正文的 PDF（MuPDF 可提取其结构化文字层）。 */
-function buildTextPdfBase64(body: string, fontSize = 18, ruled = false): string {
+function buildTextPdfBase64(body: string, fontSize = 18, ruled = false, rotate?: 0 | 90 | 180 | 270): string {
   const rule = ruled ? `q 1 0 0 RG 0.5 w 35 ${340 - fontSize * 0.35} m 265 ${340 - fontSize * 0.35} l S Q\n` : ''
   const content = `BT /F1 ${fontSize} Tf 40 340 Td (${body.replace(/[()\\]/g, '\\$&')}) Tj ET\n${rule}`
-  return buildContentPdfBase64(content)
+  return buildContentPdfBase64(content, rotate)
 }
 
-function buildContentPdfBase64(content: string): string {
+function buildContentPdfBase64(content: string, rotate?: 0 | 90 | 180 | 270): string {
+  const rotateEntry = rotate !== undefined ? ` /Rotate ${rotate}` : ''
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400]${rotateEntry} /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
     `<< /Length ${content.length} >>\nstream\n${content}endstream`,
   ]
@@ -3468,5 +3469,160 @@ test('PDF viewer page organizer, persistent rotation, Save As, and Export workfl
     (window as unknown as { __WAE_SAVE_CALLS__: Array<{ path: string; size: number; head: number[] }> }).__WAE_SAVE_CALLS__.length
   ))).toBe(5)
 
+  expect(pageErrors).toEqual([])
+})
+
+test('replaceBodyText computes upright baseline and preserves visible glyphs on /Rotate 180 pages', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await installPdfDesktopMock(page, buildTextPdfBase64('Hello Body Text', 18, false, 180))
+  await page.goto('/')
+
+  const result = await page.evaluate(async ({ clientUrl, fixture, stepTimeoutMs }) => {
+    const withTimeout = <T,>(
+      label: string,
+      promise: Promise<T>,
+      onTimeout?: () => void,
+    ): Promise<T> => {
+      let timer = 0
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          if (onTimeout) {
+            try {
+              onTimeout()
+            } catch {
+              /* cleanup must not mask the timeout error */
+            }
+          }
+          reject(new Error(`${label} timed out after ${stepTimeoutMs}ms`))
+        }, stepTimeoutMs)
+      })
+      return Promise.race([promise, timeout]).finally(() => {
+        window.clearTimeout(timer)
+      })
+    }
+
+    const measureNonWhiteRatio = (
+      rendered: { width: number; height: number; bitmap?: ImageBitmap; rgba?: ArrayBuffer },
+      rect: { x: number; y: number; width: number; height: number },
+    ): number => {
+      const canvas = document.createElement('canvas')
+      canvas.width = rendered.width
+      canvas.height = rendered.height
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('2D canvas context unavailable')
+      if (rendered.bitmap) {
+        ctx.drawImage(rendered.bitmap, 0, 0)
+        rendered.bitmap.close()
+      } else if (rendered.rgba) {
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(rendered.rgba), rendered.width, rendered.height), 0, 0)
+      } else {
+        throw new Error('Render result contained neither bitmap nor rgba pixels')
+      }
+      const x0 = Math.max(0, Math.floor(rect.x * rendered.width))
+      const y0 = Math.max(0, Math.floor(rect.y * rendered.height))
+      const x1 = Math.min(rendered.width, Math.ceil((rect.x + rect.width) * rendered.width))
+      const y1 = Math.min(rendered.height, Math.ceil((rect.y + rect.height) * rendered.height))
+      const boxW = Math.max(1, x1 - x0)
+      const boxH = Math.max(1, y1 - y0)
+      const pixels = ctx.getImageData(x0, y0, boxW, boxH).data
+      let nonWhite = 0
+      const total = boxW * boxH
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] < 245 || pixels[i + 1] < 245 || pixels[i + 2] < 245) {
+          nonWhite += 1
+        }
+      }
+      return nonWhite / total
+    }
+
+    const { MuPdfWorkerClient } = await withTimeout(
+      'client import',
+      import(clientUrl) as Promise<typeof import('../../src/lightweight-office/pdf/mupdf-client')>,
+    )
+    const source = Uint8Array.from(atob(fixture), (character) => character.charCodeAt(0)).buffer
+    const client = new MuPdfWorkerClient(`rot180-${crypto.randomUUID()}`)
+    const disposeClient = () => client.dispose()
+    try {
+      const opened = await withTimeout('open', client.open(source), disposeClient)
+      const pageHeightPt = opened.pages[0]?.height ?? 400
+      const layer = await withTimeout('text layer', client.loadTextLayer(0), disposeClient)
+      const line = layer.lines[0]
+      if (!line) throw new Error('Expected a text line on /Rotate 180 page')
+
+      const beforeRender = await withTimeout(
+        'render before replace',
+        client.render(0, 600, 0, { includeWaeAnnotations: true }),
+        disposeClient,
+      )
+      const beforeNonWhiteRatio = measureNonWhiteRatio(beforeRender, line)
+
+      const replacement = {
+        id: crypto.randomUUID(),
+        type: 'text' as const,
+        pageIndex: 0,
+        rect: { x: line.x, y: line.y, width: line.width, height: line.height },
+        text: 'Hello Body Text',
+        font: {
+          fontId: 'builtin:Helvetica',
+          familyName: 'Helvetica',
+          faceIndex: 0,
+          weight: 400,
+          style: 'normal' as const,
+        },
+        fontSize: line.fontSize ?? 18,
+        baseline: line.baseline,
+        underline: false,
+        color: line.color ?? '#000000',
+      }
+      const replaced = await withTimeout(
+        'replace body rot180',
+        client.replaceBodyText(0, line, replacement),
+        disposeClient,
+      )
+      const annotation = replaced.annotations[0]
+      if (!annotation || annotation.type !== 'text') {
+        throw new Error('Expected replacement text annotation')
+      }
+
+      const afterRender = await withTimeout(
+        'render after replace',
+        client.render(0, 600, 0, { includeWaeAnnotations: true }),
+        disposeClient,
+      )
+      const afterNonWhiteRatio = measureNonWhiteRatio(afterRender, annotation.rect)
+
+      return {
+        text: line.text,
+        fontSize: line.fontSize ?? 0,
+        baseline: line.baseline,
+        lineHeightPt: line.height * pageHeightPt,
+        storedBaseline: annotation.baseline,
+        beforeNonWhiteRatio,
+        afterNonWhiteRatio,
+      }
+    } finally {
+      client.dispose()
+    }
+  }, {
+    clientUrl: sourceUrl('src/lightweight-office/pdf/mupdf-client.ts'),
+    fixture: buildTextPdfBase64('Hello Body Text', 18, false, 180),
+    stepTimeoutMs: e2eStepTimeout(),
+  })
+
+  expect(result.text).toBe('Hello Body Text')
+  expect(result.fontSize).toBeCloseTo(18, 0)
+  expect(typeof result.baseline).toBe('number')
+  expect(Number.isFinite(result.baseline)).toBe(true)
+  // Upright baseline for 18pt Helvetica is ~14-18pt below the top of the line box,
+  // not the inverted ~5.38pt descender gap.
+  expect(result.baseline!).toBeGreaterThan(result.fontSize * 0.65)
+  expect(result.baseline!).toBeLessThanOrEqual(result.lineHeightPt)
+  expect(result.storedBaseline).toBe(result.baseline)
+  // Replacement glyphs must remain unclipped inside the FreeText box.
+  expect(result.beforeNonWhiteRatio).toBeGreaterThan(0.15)
+  expect(result.afterNonWhiteRatio).toBeGreaterThan(0.15)
+  expect(result.afterNonWhiteRatio).toBeGreaterThanOrEqual(result.beforeNonWhiteRatio * 0.7)
   expect(pageErrors).toEqual([])
 })
