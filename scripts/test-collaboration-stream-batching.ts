@@ -225,6 +225,25 @@ function testNoOpBranchesEmitZeroNotifications(): void {
 
   unsubscribe()
 
+  // 5. Stale collaboration events emit 0 notifications
+  useAgentStore.getState().setActiveRunId('run-live')
+  notifications = 0
+  const unsubStale = useAgentStore.subscribe(() => {
+    notifications += 1
+  })
+  useAgentStore.getState().addCollaborationEvent({
+    runId: 'run-stale',
+    windowLabel: 'main',
+    type: 'run-cancelled',
+    timestamp: 10,
+  })
+  useAgentStore.getState().addCollaborationEventBatch([
+    { runId: 'run-stale', windowLabel: 'main', type: 'error', timestamp: 11, error: 'old' },
+  ])
+  assert.equal(notifications, 0, 'stale collaboration event(s) must emit 0 notifications')
+  unsubStale()
+  useAgentStore.getState().setActiveRunId(null)
+
   // Populate attachment, clear once (1 notification), clear again (0 notifications)
   useAgentStore.getState().addDraftAttachments('agent-1', [
     { path: '/tmp/a.txt', grantId: 'g1', name: 'a.txt', source: 'browse' },
@@ -266,6 +285,32 @@ function testSidebarAndChatBatchingContracts(): void {
   assert.ok(
     flushCallCount >= 5,
     `Expected flushPendingCollaborationEvents() on rAF fallback, completion, finally, stop, close, and unmount (found ${flushCallCount})`,
+  )
+
+  // Verify handleMultiAgent synthesizes run-cancelled when stopped without backend event,
+  // before finally calls setActiveRunId(null)
+  assert.match(
+    sidebarSrc,
+    /type:\s*'run-cancelled'/,
+    'AgentSidebar handleMultiAgent must synthesize run-cancelled when stopped without a backend cancel event',
+  )
+  const syntheticCancelIdx = sidebarSrc.indexOf("type: 'run-cancelled'")
+  const multiAgentFinallyIdx = sidebarSrc.indexOf('setActiveRunId(null)', syntheticCancelIdx)
+  assert.ok(
+    syntheticCancelIdx > 0 && multiAgentFinallyIdx > syntheticCancelIdx,
+    'synthetic run-cancelled must be emitted before setActiveRunId(null) in handleMultiAgent',
+  )
+
+  // Verify unmount cleanup latches stop intent and closes activeRunId
+  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?pendingStreamDeltasRef\.current\.clear\(\)[\s\S]*?\},\s*\[flushPendingCollaborationEvents\]\)/.exec(sidebarSrc)
+  assert.ok(unmountMatch, 'AgentSidebar unmount cleanup must exist')
+  assert.ok(
+    unmountMatch[0].includes('stopLatchRef.current.latch(currentRunId)'),
+    'AgentSidebar unmount cleanup must latch stopLatchRef for currentRunId',
+  )
+  assert.ok(
+    unmountMatch[0].includes('setActiveRunId(null)'),
+    'AgentSidebar unmount cleanup must close currentRunId via setActiveRunId(null)',
   )
 
   const chatSrc = fs.readFileSync(

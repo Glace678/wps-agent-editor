@@ -18,6 +18,7 @@ export interface PdfViewStateSnapshot {
   layout: PdfViewLayout
   fitMode: PdfViewFitMode
   zoom: number
+  organizerOpen?: boolean
 }
 
 export function createDefaultPdfViewState(): PdfViewStateSnapshot {
@@ -29,6 +30,7 @@ export function createDefaultPdfViewState(): PdfViewStateSnapshot {
     layout: DEFAULT_PDF_LAYOUT,
     fitMode: DEFAULT_PDF_FIT_MODE,
     zoom: DEFAULT_PDF_ZOOM,
+    organizerOpen: false,
   }
 }
 
@@ -55,6 +57,7 @@ function sanitizeSnapshot(snapshot: PdfViewStateSnapshot): PdfViewStateSnapshot 
     layout: snapshot.layout === 'two' ? 'two' : 'single',
     fitMode: snapshot.fitMode === 'page' || snapshot.fitMode === 'width' ? snapshot.fitMode : 'custom',
     zoom,
+    organizerOpen: Boolean(snapshot.organizerOpen),
   }
 }
 

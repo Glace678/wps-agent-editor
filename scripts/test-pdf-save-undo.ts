@@ -305,10 +305,11 @@ function verifyStagedBufferCleanupAndEphemeralSplit(pdfBytes: ArrayBuffer, encry
     destroyObject(state.document)
   }
 
-  // 3. Encrypted saves ignore ephemeralThresholdBytes and stay on direct encrypt=keep path.
+  // 3. Encrypted saves honor ephemeralThresholdBytes, optimize with encrypt=keep,
+  //    reject wrong passwords explicitly, and support skipSubsetting safe fallback.
   const encDoc = new mupdf.PDFDocument(new Uint8Array(encryptedBytes))
   const encState: OpenDocumentState = {
-    documentId: 'test-encrypted-no-ephemeral',
+    documentId: 'test-encrypted-ephemeral',
     document: encDoc,
     encrypted: true,
     authenticated: false,
@@ -323,9 +324,54 @@ function verifyStagedBufferCleanupAndEphemeralSplit(pdfBytes: ArrayBuffer, encry
     const pwd = password
     encState.password = pwd
     openResult(encState)
-    const encSaved = saveDocument(encState, { ephemeralThresholdBytes: 0 })
-    assert.equal(encSaved.needsOptimization, undefined, 'encrypted save must never defer to ephemeral worker')
-    assert.equal(new TextDecoder().decode(encSaved.data.slice(0, 5)), '%PDF-')
+    const encNote = 'Encrypted ephemeral note'
+    withOperation(encState, 'Add encrypted note', () => {
+      upsertTextAnnotation(encState, makeTextAnnotation(encNote))
+    })
+
+    const encRawSaved = saveDocument(encState, { ephemeralThresholdBytes: 0 })
+    assert.equal(encRawSaved.needsOptimization, true, 'above-threshold encrypted save must offload to ephemeral worker')
+    assert.equal(new TextDecoder().decode(encRawSaved.data.slice(0, 5)), '%PDF-')
+
+    // Wrong password in ephemeral optimization must fail explicitly without emitting unencrypted bytes.
+    assert.throws(
+      () => optimizeSavedPdfBuffer(encRawSaved.data, { encrypted: true, password: `wrong-${crypto.randomUUID()}` }),
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'optimize-auth-failed',
+    )
+
+    // Correct password in ephemeral optimization preserves encryption and annotation.
+    const encOptimized = optimizeSavedPdfBuffer(encRawSaved.data, { encrypted: true, password: pwd })
+    assert.equal(encOptimized.needsOptimization, undefined)
+    assert.equal(new TextDecoder().decode(encOptimized.data.slice(0, 5)), '%PDF-')
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(encOptimized.data)))
+      assert.equal(reopened.needsPassword(), true, 'ephemeral-optimized encrypted PDF must still require password')
+      assert.ok(reopened.authenticatePassword(`wrong-${crypto.randomUUID()}`) <= 0)
+      assert.ok(reopened.authenticatePassword(password) > 0)
+      assert.equal(reopened.hasPermission('annotate'), true)
+      assert.equal(readFirstAnnotationContents(reopened, 0), encNote)
+    })
+
+    // skipSubsetting returns raw encrypted buffer without calling subsetFonts().
+    const originalSubset = mupdf.PDFDocument.prototype.subsetFonts
+    let subsetCalled = false
+    mupdf.PDFDocument.prototype.subsetFonts = function (...args: unknown[]) {
+      subsetCalled = true
+      return originalSubset.apply(this, args as [])
+    }
+    try {
+      const fallbackSaved = saveDocument(encState, { skipSubsetting: true })
+      assert.equal(subsetCalled, false, 'skipSubsetting must not invoke subsetFonts() in main worker')
+      assert.equal(fallbackSaved.needsOptimization, undefined)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(fallbackSaved.data)))
+        assert.equal(reopened.needsPassword(), true)
+        assert.ok(reopened.authenticatePassword(password) > 0)
+        assert.equal(readFirstAnnotationContents(reopened, 0), encNote)
+      })
+    } finally {
+      mupdf.PDFDocument.prototype.subsetFonts = originalSubset
+    }
   } finally {
     for (const font of encState.fonts.values()) destroyObject(font)
     destroyObject(encState.document)
