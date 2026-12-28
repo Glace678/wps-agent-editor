@@ -1275,6 +1275,7 @@ export function LightweightDocumentEditor() {
           key={savePromptTab.id}
           isOpen
           fileName={savePromptTab.name}
+          filePath={savePromptTab.path}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}
@@ -1285,6 +1286,7 @@ export function LightweightDocumentEditor() {
           key={navigationPrompt.tab.id}
           isOpen
           fileName={navigationPrompt.tab.name}
+          filePath={navigationPrompt.tab.path}
           onSave={saveBeforeNavigate}
           onDontSave={discardBeforeNavigate}
           onCancel={clearNavigationPrompt}
@@ -1295,6 +1297,7 @@ export function LightweightDocumentEditor() {
           key={guardPromptTab.id}
           isOpen
           fileName={guardPromptTab.name}
+          filePath={guardPromptTab.path}
           onSave={handleGuardSave}
           onDontSave={handleGuardDontSave}
           onCancel={handleGuardCancel}

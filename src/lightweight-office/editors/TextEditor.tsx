@@ -2387,6 +2387,7 @@ export function TextEditor({
         <SaveConfirmDialog
           isOpen={Boolean(savePrompt)}
           fileName={savePrompt.tab.name}
+          filePath={savePrompt.tab.path ?? undefined}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}
