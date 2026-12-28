@@ -138,10 +138,9 @@ pub async fn agents_chat(
                 "Agent is missing or disabled",
             )
         })?;
-    let (run_id, cancellation) =
-        state
-            .agent_runtime
-            .begin_run(&request.run_id, window.label(), on_event)?;
+    let run = state
+        .agent_runtime
+        .begin_run(&request.run_id, window.label(), on_event)?;
     let conversation_id = request
         .conversation_id
         .as_deref()
@@ -149,7 +148,7 @@ pub async fn agents_chat(
         .unwrap_or(&agent.id)
         .trim();
     if let Err(error) = validate_conversation_id(conversation_id) {
-        state.agent_runtime.finish_run(&run_id).await;
+        run.finish().await;
         return Err(error);
     }
     let result = run_agent_chat(
@@ -158,8 +157,9 @@ pub async fn agents_chat(
             provider_store: &state.providers,
             files: &state.files,
             window: &window,
-            run_id: &run_id,
-            cancellation: &cancellation,
+            run_id: run.run_id(),
+            instance_id: run.instance_id(),
+            cancellation: run.cancellation(),
         },
         AgentChatInput {
             agent: &agent,
@@ -171,25 +171,14 @@ pub async fn agents_chat(
     )
     .await;
     if let Err(error) = &result {
-        if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
-                log::warn!(
-                    "Failed to emit run-cancelled event for run {run_id}: {}",
-                    emit_error.message
-                );
-            }
-        } else if let Err(emit_error) = state
+        state
             .agent_runtime
-            .emit_error(&window, &run_id, error)
-            .await
-        {
-            log::warn!(
-                "Failed to emit error event for run {run_id}: {}",
-                emit_error.message
-            );
-        }
+            .emit_fallback_error(&window, run.run_id(), run.instance_id(), error)
+            .await;
+    } else {
+        run.mark_completing();
     }
-    state.agent_runtime.finish_run(&run_id).await;
+    run.finish().await;
     result
 }
 
@@ -200,43 +189,32 @@ pub async fn agents_run_task(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<AgentTaskResult>> {
-    let (run_id, cancellation) =
-        state
-            .agent_runtime
-            .begin_run(&request.run_id, window.label(), on_event)?;
+    let run = state
+        .agent_runtime
+        .begin_run(&request.run_id, window.label(), on_event)?;
     let result = run_multi_agent_task(
         AgentExecutionContext {
             runtime: &state.agent_runtime,
             provider_store: &state.providers,
             files: &state.files,
             window: &window,
-            run_id: &run_id,
-            cancellation: &cancellation,
+            run_id: run.run_id(),
+            instance_id: run.instance_id(),
+            cancellation: run.cancellation(),
         },
         &state.agents,
         request,
     )
     .await;
     if let Err(error) = &result {
-        if error.code == "cancelled" {
-            if let Err(emit_error) = state.agent_runtime.emit_cancelled(&window, &run_id).await {
-                log::warn!(
-                    "Failed to emit run-cancelled event for run {run_id}: {}",
-                    emit_error.message
-                );
-            }
-        } else if let Err(emit_error) = state
+        state
             .agent_runtime
-            .emit_error(&window, &run_id, error)
-            .await
-        {
-            log::warn!(
-                "Failed to emit error event for run {run_id}: {}",
-                emit_error.message
-            );
-        }
+            .emit_fallback_error(&window, run.run_id(), run.instance_id(), error)
+            .await;
+    } else {
+        run.mark_completing();
     }
-    state.agent_runtime.finish_run(&run_id).await;
+    run.finish().await;
     result
 }
 
@@ -322,7 +300,11 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -384,7 +366,11 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -396,7 +382,11 @@ mod tests {
                     role: ChatRole::User,
                     content: "world".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -413,6 +403,45 @@ mod tests {
         assert!(store.get(&saved_a.summary.id).is_err());
         assert!(!runtime.has_attachment_session(&saved_a.summary.id));
         assert!(runtime.has_attachment_session(&saved_b.summary.id));
+    }
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_attachment_cache_when_index_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("conversations");
+        let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+        let runtime = AgentRuntime::default();
+
+        let saved = store
+            .save(ConversationSaveRequest {
+                id: "conv-delete-readonly-index".to_owned(),
+                title: Some("Delete with blocked index".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+        runtime.insert_attachment_session_for_test(&saved.summary.id, "sig-a", &"x".repeat(2048));
+        assert!(runtime.has_attachment_session(&saved.summary.id));
+
+        let index_path = root.join("index.json");
+        std::fs::remove_file(&index_path).unwrap();
+        std::fs::create_dir(&index_path).unwrap();
+
+        let deleted = delete_conversation_and_evict_cache(&store, &runtime, &saved.summary.id)
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert!(!root.join(format!("{}.json", saved.summary.id)).exists());
+        assert!(store.list().is_empty());
+        assert!(!runtime.has_attachment_session(&saved.summary.id));
     }
 
     #[test]

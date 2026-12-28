@@ -5,6 +5,30 @@ const PORTABLE_LOW_WATERMARK_NUM: usize = 65;
 const PORTABLE_LOW_WATERMARK_DEN: usize = 100;
 pub(super) const MAX_BATCH_EDITS: usize = 64;
 pub(super) const MAX_SET_CELLS: usize = 500;
+pub(super) const MAX_EDIT_TABLE_ROWS: usize = 200;
+pub(super) const MAX_EDIT_TABLE_COLS: usize = 50;
+
+const EDIT_TABLE_ALLOWED_OPERATIONS: &[&str] = &[
+    "insert",
+    "create",
+    "insert_table",
+    "set_cell",
+    "setcell",
+    "update_cell",
+    "add_row",
+    "add_row_after",
+    "add_row_before",
+    "delete_row",
+    "add_col",
+    "add_col_after",
+    "add_col_before",
+    "add_column",
+    "add_column_after",
+    "add_column_before",
+    "delete_col",
+    "delete_column",
+    "delete_table",
+];
 
 fn is_host_continuation_marker(index: usize, message: &ChatMessage) -> bool {
     index == 0
@@ -35,7 +59,8 @@ pub(super) async fn build_provider_messages(
         provider_messages.push(ProviderMessage::new("system", protocol));
     }
     let mut attachment_budget = MAX_ATTACHMENT_CONTEXT_CHARS;
-    for (index, message) in messages.into_iter().enumerate() {
+    let mut resolved = Vec::with_capacity(messages.len());
+    for (index, message) in messages.into_iter().enumerate().rev() {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
@@ -62,8 +87,10 @@ pub(super) async fn build_provider_messages(
         } else {
             format!("{}\n\n{}", message.content, context)
         };
-        provider_messages.push(ProviderMessage::new(message.role.as_str(), content));
+        resolved.push(ProviderMessage::new(message.role.as_str(), content));
     }
+    resolved.reverse();
+    provider_messages.extend(resolved);
     Ok(provider_messages)
 }
 
@@ -293,6 +320,66 @@ fn find_tool_fence(haystack: &str) -> Option<usize> {
     None
 }
 
+/// Locate the closing ```` ``` ```` fence for a tool block starting at byte 0
+/// of `body_region`.
+///
+/// A closing fence matches only at a line start followed by optional
+/// whitespace. While scanning, JSON string literals (with `\"` / `\\` escapes)
+/// and balanced `{ ... }` braces are tracked so embedded Markdown code blocks
+/// inside JSON arguments never truncate a valid tool call. If the block is
+/// malformed and never balances, the first line-start closing fence is returned
+/// as a fallback so malformed blocks degrade to plain text without swallowing
+/// subsequent valid tool blocks.
+fn find_closing_tool_fence(body_region: &str) -> Option<(usize, usize)> {
+    let bytes = body_region.as_bytes();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    let mut first_line_start_close: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && body_region[i..].starts_with("```") {
+            let line_end = body_region[i..]
+                .find('\n')
+                .map(|offset| i + offset)
+                .unwrap_or(body_region.len());
+            if body_region[i + 3..line_end].trim().is_empty() {
+                let next_offset = if line_end < body_region.len() {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+                if !in_string && brace_depth == 0 {
+                    return Some((i, next_offset));
+                }
+                if first_line_start_close.is_none() {
+                    first_line_start_close = Some((i, next_offset));
+                }
+            }
+        }
+        let byte = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' => brace_depth = brace_depth.saturating_add(1),
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    first_line_start_close
+}
+
 pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> {
     use std::collections::HashSet;
     let mut calls = Vec::new();
@@ -300,31 +387,31 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
     let mut remaining = content;
     while let Some(start) = find_tool_fence(remaining) {
         // Skip the fence's own line; the JSON body starts after the newline.
-        remaining = &remaining[start + "```tool".len()..];
-        let line_end = remaining.find('\n').unwrap_or(remaining.len());
-        remaining = &remaining[line_end..];
-        let Some(end) = remaining.find("```") else {
+        let after_fence = &remaining[start + "```tool".len()..];
+        let Some(line_end) = after_fence.find('\n') else {
+            break;
+        };
+        let body_region = &after_fence[line_end + 1..];
+        let Some((end, next_offset)) = find_closing_tool_fence(body_region) else {
             // Unclosed fence — likely a forgotten closing line. Stop parsing
             // instead of failing the whole round (wps_06 C1).
             break;
         };
-        let body = remaining[..end].trim();
+        let body = body_region[..end].trim();
+        remaining = &body_region[next_offset..];
         // Real tool blocks are JSON objects. Anything else is prose/example
         // text: skip the block and keep scanning.
         if !body.starts_with('{') {
-            remaining = &remaining[end + 3..];
             continue;
         }
         let call = match serde_json::from_str::<ParsedToolCall>(body) {
             Ok(call) => call,
             // Malformed JSON must degrade to plain text, not kill the run.
             Err(_) => {
-                remaining = &remaining[end + 3..];
                 continue;
             }
         };
         if call.tool.trim().is_empty() {
-            remaining = &remaining[end + 3..];
             continue;
         }
         // Idempotency key: a repeated identical (tool, args) call in the same
@@ -337,7 +424,6 @@ pub(super) fn parse_tool_calls(content: &str) -> AppResult<Vec<ParsedToolCall>> 
         if signatures.insert(signature) {
             calls.push(call);
         }
-        remaining = &remaining[end + 3..];
     }
     Ok(calls)
 }
@@ -351,23 +437,18 @@ pub(super) fn strip_tool_blocks(content: &str) -> String {
     while let Some(start) = find_tool_fence(remaining) {
         result.push_str(&remaining[..start]);
         let after_fence = &remaining[start + "```tool".len()..];
-        let line_end = after_fence.find('\n').unwrap_or(after_fence.len());
-        let body_region = &after_fence[line_end..];
-        if let Some(end) = body_region.find("```") {
-            let body = body_region[..end].trim();
-            if body.starts_with('{')
-                && serde_json::from_str::<ParsedToolCall>(body)
-                    .is_ok_and(|call| !call.tool.trim().is_empty())
-            {
-                // Real tool block: drop it (plus a single trailing newline).
-                let mut rest = &body_region[end + 3..];
-                if let Some(stripped) = rest.strip_prefix("\r\n") {
-                    rest = stripped;
-                } else if let Some(stripped) = rest.strip_prefix('\n') {
-                    rest = stripped;
+        if let Some(line_end) = after_fence.find('\n') {
+            let body_region = &after_fence[line_end + 1..];
+            if let Some((end, next_offset)) = find_closing_tool_fence(body_region) {
+                let body = body_region[..end].trim();
+                if body.starts_with('{')
+                    && serde_json::from_str::<ParsedToolCall>(body)
+                        .is_ok_and(|call| !call.tool.trim().is_empty())
+                {
+                    // Real tool block: drop it (including its closing fence line).
+                    remaining = &body_region[next_offset..];
+                    continue;
                 }
-                remaining = rest;
-                continue;
             }
         }
         // Not a valid block: keep the fence text verbatim.
@@ -649,9 +730,41 @@ fn build_document_command_body(
             "formatText"
         }
         "edit_table" => {
-            let operation = required_string(args, "operation", true)?;
+            let raw_operation = required_string(args, "operation", true)?;
+            let operation = raw_operation.trim().to_ascii_lowercase();
+            if !EDIT_TABLE_ALLOWED_OPERATIONS.contains(&operation.as_str()) {
+                return Err(AppError::invalid(format!(
+                    "Unsupported edit_table operation: {raw_operation}"
+                )));
+            }
             command.insert("operation".to_owned(), Value::String(operation));
-            for field in ["rows", "cols", "tableIndex", "row", "col", "afterBlock"] {
+            if let Some(raw) = args.get("rows") {
+                if !raw.is_null() {
+                    let rows = raw
+                        .as_u64()
+                        .filter(|value| *value >= 1 && *value <= MAX_EDIT_TABLE_ROWS as u64)
+                        .ok_or_else(|| {
+                            AppError::invalid(format!(
+                                "edit_table rows must be an integer between 1 and {MAX_EDIT_TABLE_ROWS}"
+                            ))
+                        })?;
+                    command.insert("rows".to_owned(), Value::from(rows));
+                }
+            }
+            if let Some(raw) = args.get("cols") {
+                if !raw.is_null() {
+                    let cols = raw
+                        .as_u64()
+                        .filter(|value| *value >= 1 && *value <= MAX_EDIT_TABLE_COLS as u64)
+                        .ok_or_else(|| {
+                            AppError::invalid(format!(
+                                "edit_table cols must be an integer between 1 and {MAX_EDIT_TABLE_COLS}"
+                            ))
+                        })?;
+                    command.insert("cols".to_owned(), Value::from(cols));
+                }
+            }
+            for field in ["tableIndex", "row", "col", "afterBlock"] {
                 copy_optional_u64(args, &mut command, field)?;
             }
             copy_optional_string(args, &mut command, "text")?;
@@ -671,10 +784,23 @@ fn build_document_command_body(
                     let items = headers.as_array().ok_or_else(|| {
                         AppError::invalid("edit_table headers must be an array of strings")
                     })?;
-                    if !items.iter().all(Value::is_string) {
-                        return Err(AppError::invalid(
-                            "edit_table headers entries must be strings",
-                        ));
+                    if items.len() > MAX_EDIT_TABLE_COLS {
+                        return Err(AppError::invalid(format!(
+                            "edit_table headers cannot exceed {MAX_EDIT_TABLE_COLS} columns"
+                        )));
+                    }
+                    for item in items {
+                        let Some(text) = item.as_str() else {
+                            return Err(AppError::invalid(
+                                "edit_table headers entries must be strings",
+                            ));
+                        };
+                        if text.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+                            return Err(AppError::new(
+                                crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                                "Tool argument headers exceeded the 64 KiB character limit",
+                            ));
+                        }
                     }
                     command.insert("headers".to_owned(), Value::Array(items.clone()));
                 }
@@ -684,13 +810,35 @@ fn build_document_command_body(
                     let rows = data.as_array().ok_or_else(|| {
                         AppError::invalid("edit_table data must be a 2D array of strings")
                     })?;
-                    if !rows.iter().all(|row| {
-                        row.as_array()
-                            .is_some_and(|cells| cells.iter().all(Value::is_string))
-                    }) {
-                        return Err(AppError::invalid(
-                            "edit_table data must be an array of string arrays",
-                        ));
+                    if rows.len() > MAX_EDIT_TABLE_ROWS {
+                        return Err(AppError::invalid(format!(
+                            "edit_table data cannot exceed {MAX_EDIT_TABLE_ROWS} rows"
+                        )));
+                    }
+                    for row in rows {
+                        let Some(cells) = row.as_array() else {
+                            return Err(AppError::invalid(
+                                "edit_table data must be an array of string arrays",
+                            ));
+                        };
+                        if cells.len() > MAX_EDIT_TABLE_COLS {
+                            return Err(AppError::invalid(format!(
+                                "edit_table data rows cannot exceed {MAX_EDIT_TABLE_COLS} columns"
+                            )));
+                        }
+                        for cell in cells {
+                            let Some(text) = cell.as_str() else {
+                                return Err(AppError::invalid(
+                                    "edit_table data must be an array of string arrays",
+                                ));
+                            };
+                            if text.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+                                return Err(AppError::new(
+                                    crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                                    "Tool argument data exceeded the 64 KiB character limit",
+                                ));
+                            }
+                        }
                     }
                     command.insert("data".to_owned(), Value::Array(rows.clone()));
                 }
@@ -939,6 +1087,103 @@ mod tests {
         assert_eq!(strip_tool_blocks(content), "intro\noutro");
         let prose = "explain the ```tool protocol";
         assert_eq!(strip_tool_blocks(prose), prose);
+    }
+
+    #[test]
+    fn parses_and_strips_tool_blocks_with_embedded_markdown_code_fences() {
+        let single_line = concat!(
+            "before\n",
+            "```tool\n",
+            r#"{"tool":"insert_text","args":{"text":"Example:\n```python\nprint('hi')\n```"}}"#,
+            "\n```\n",
+            "after"
+        );
+        let calls = parse_tool_calls(single_line).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "insert_text");
+        assert_eq!(
+            calls[0].args.get("text").and_then(Value::as_str),
+            Some("Example:\n```python\nprint('hi')\n```")
+        );
+        assert_eq!(strip_tool_blocks(single_line), "before\nafter");
+
+        let pretty_printed = concat!(
+            "intro\n",
+            "```tool\n",
+            "{\n",
+            "  \"tool\": \"replace_text\",\n",
+            "  \"args\": {\n",
+            "    \"search\": \"```python\\nold()\\n```\",\n",
+            "    \"replace\": \"```python\\nnew()\\n```\"\n",
+            "  }\n",
+            "}\n",
+            "```\n",
+            "outro"
+        );
+        let calls = parse_tool_calls(pretty_printed).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tool, "replace_text");
+        assert_eq!(
+            calls[0].args.get("search").and_then(Value::as_str),
+            Some("```python\nold()\n```")
+        );
+        assert_eq!(
+            calls[0].args.get("replace").and_then(Value::as_str),
+            Some("```python\nnew()\n```")
+        );
+        assert_eq!(strip_tool_blocks(pretty_printed), "intro\noutro");
+    }
+
+    #[test]
+    fn handles_crlf_and_trailing_spaces_on_closing_fences() {
+        let content = concat!(
+            "intro\r\n",
+            "```tool\r\n",
+            r#"{"tool":"insert_text","args":{"text":"```rust\nfn main() {}\n```"}}"#,
+            "\r\n```  \t \r\n",
+            "```tool\r\n",
+            r#"{"tool":"read_document","args":{}}"#,
+            "\r\n```   \r\n",
+            "outro"
+        );
+        let calls = parse_tool_calls(content).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].tool, "insert_text");
+        assert_eq!(calls[1].tool, "read_document");
+        assert_eq!(strip_tool_blocks(content), "intro\r\noutro");
+
+        let eof_trailing_spaces = "intro\n```tool\n{\"tool\":\"read_document\",\"args\":{}}\n```  ";
+        let calls = parse_tool_calls(eof_trailing_spaces).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(strip_tool_blocks(eof_trailing_spaces), "intro\n");
+    }
+
+    #[test]
+    fn rejects_non_standalone_or_unterminated_closing_fences() {
+        let unterminated_with_embedded_fence = concat!(
+            "intro\n",
+            "```tool\n",
+            r#"{"tool":"insert_text","args":{"text":"```python\nprint(1)\n```"}}"#
+        );
+        assert!(parse_tool_calls(unterminated_with_embedded_fence)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            strip_tool_blocks(unterminated_with_embedded_fence),
+            unterminated_with_embedded_fence
+        );
+
+        let non_standalone_closing = concat!(
+            "```tool\n",
+            r#"{"tool":"read_document","args":{}}"#,
+            "\n```python\n",
+            "````\n"
+        );
+        assert!(parse_tool_calls(non_standalone_closing).unwrap().is_empty());
+        assert_eq!(
+            strip_tool_blocks(non_standalone_closing),
+            non_standalone_closing
+        );
     }
 
     #[test]
@@ -1578,5 +1823,195 @@ mod tests {
         assert_eq!(built[1].content, PORTABLE_CONTINUATION_MARKER);
         assert_eq!(built[2].role, "user");
         assert_eq!(built[2].content, "continue task");
+    }
+
+    #[tokio::test]
+    async fn build_provider_messages_prioritizes_newest_attachments_and_validates_exhausted_grants()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+
+        let make_attachment = |name: &str, body: &str| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let granted = files
+                .access
+                .grant_existing(
+                    owner,
+                    &path,
+                    false,
+                    crate::files::access::GrantSource::Attachment,
+                )
+                .unwrap();
+            crate::agents::models::AgentAttachment {
+                path: granted.path,
+                grant_id: granted.grant_id,
+                name: name.to_owned(),
+                source: crate::agents::models::AttachmentSource::Picker,
+            }
+        };
+
+        let oldest = make_attachment("oldest.txt", &"O".repeat(22_000));
+        let newest_1 = make_attachment("newest-1.txt", &"A".repeat(24_000));
+        let newest_2 = make_attachment("newest-2.txt", &"B".repeat(24_000));
+        let newest_3 = make_attachment("newest-3.txt", &"C".repeat(24_000));
+
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::User,
+                content: String::new(),
+                attachments: Some(vec![oldest.clone()]),
+            },
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Acknowledged older attachment.".to_owned(),
+                attachments: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Review latest files".to_owned(),
+                attachments: Some(vec![newest_1, newest_2, newest_3]),
+            },
+        ];
+
+        let mut agent = test_agent();
+        agent.system_prompt = "Custom system prompt".to_owned();
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        let built = build_provider_messages(
+            &runtime,
+            &files,
+            owner,
+            &agent,
+            messages.clone(),
+            "conv-newest-first",
+            None,
+            &cancellation,
+        )
+        .await
+        .unwrap();
+
+        // System prefix [DOCUMENT_PROTOCOL, agent.system_prompt] + 3 turns in chronological order.
+        assert_eq!(built.len(), 5);
+        assert_eq!(built[0].role, "system");
+        assert_eq!(built[0].content, DOCUMENT_PROTOCOL);
+        assert_eq!(built[1].role, "system");
+        assert_eq!(built[1].content, "Custom system prompt");
+
+        // Turn 0 (oldest, attachment-only): budget exhausted -> non-empty <omitted_attachments> note.
+        assert_eq!(built[2].role, "user");
+        assert!(
+            built[2].content.contains("<omitted_attachments")
+                && built[2].content.contains("oldest.txt"),
+            "older budget-exhausted turn must emit <omitted_attachments>, got:\n{}",
+            built[2].content
+        );
+
+        // Turn 1 (assistant): preserved in chronological order.
+        assert_eq!(built[3].role, "assistant");
+        assert_eq!(built[3].content, "Acknowledged older attachment.");
+
+        // Turn 2 (newest): receives budget priority and includes newest attachment text.
+        assert_eq!(built[4].role, "user");
+        assert!(
+            built[4].content.contains("Review latest files")
+                && built[4]
+                    .content
+                    .contains("<attachment name=\"newest-1.txt\""),
+            "newest turn must receive attachment content, got:\n{}",
+            built[4].content
+        );
+
+        // Revoking the older exhausted turn's grant must still fail validation.
+        files.access.revoke(owner, &oldest.grant_id);
+        let revoked = build_provider_messages(
+            &runtime,
+            &files,
+            owner,
+            &agent,
+            messages,
+            "conv-newest-first",
+            None,
+            &cancellation,
+        )
+        .await;
+        assert!(
+            revoked.is_err(),
+            "revoked grant on budget-exhausted older turn must still be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_edit_table_operations_and_excessive_dimensions() {
+        let agent = test_agent();
+
+        for bad_args in [
+            json!({ "operation": "drop_table" }),
+            json!({ "operation": "truncate_all" }),
+            json!({ "operation": "insert", "rows": 0, "cols": 2 }),
+            json!({ "operation": "insert", "rows": 2, "cols": 0 }),
+            json!({ "operation": "insert", "rows": 100_000, "cols": 2 }),
+            json!({ "operation": "insert", "rows": 2, "cols": 1_000 }),
+            json!({ "operation": "insert", "headers": vec!["H"; 51] }),
+            json!({ "operation": "insert", "data": vec![vec!["x"]; 201] }),
+            json!({ "operation": "insert", "data": vec![vec!["x"; 51]] }),
+        ] {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "edit_table".into(),
+                    args: serde_json::from_value(bad_args.clone()).unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            )
+            .expect_err(&format!(
+                "expected invalid edit_table args to fail: {bad_args}"
+            ));
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_ARGUMENT,
+                "expected invalid-argument for {bad_args}, got: {err:?}"
+            );
+        }
+
+        // Valid allowlisted operations and bounded dimensions succeed.
+        for valid_op in [
+            "insert",
+            "create",
+            "insert_table",
+            "set_cell",
+            "setcell",
+            "update_cell",
+            "add_row",
+            "add_row_after",
+            "add_row_before",
+            "delete_row",
+            "add_col",
+            "add_col_after",
+            "add_col_before",
+            "add_column",
+            "add_column_after",
+            "add_column_before",
+            "delete_col",
+            "delete_column",
+            "delete_table",
+        ] {
+            let cmd = build_document_command(
+                &ParsedToolCall {
+                    tool: "edit_table".into(),
+                    args: serde_json::from_value(json!({ "operation": valid_op })).unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            )
+            .unwrap_or_else(|err| panic!("valid operation {valid_op} failed: {err:?}"));
+            assert_eq!(cmd["action"], "editTable");
+            assert_eq!(cmd["operation"], valid_op);
+        }
     }
 }

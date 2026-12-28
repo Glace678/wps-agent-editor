@@ -3,10 +3,10 @@ export interface XlsxChartDetectionResult {
   unsupportedChartCount: number
 }
 
-const CHARTS_MARKER_LOWER = [99, 104, 97, 114, 116, 115] // "charts"
-const XLSX_CHART_ENTRY_PATTERN = /^xl\/charts\/(?!style\d*\.xml$|colors\d*\.xml$)[^/]+\.xml$/i
+const CHARTS_MARKER_LOWER = [99, 104, 97, 114, 116, 115] // "charts" (also matches "chartsheets")
+const XLSX_CHART_ENTRY_PATTERN = /^xl\/(?:charts\/(?!style\d*\.xml$|colors\d*\.xml$)|chartsheets\/)[^/]+\.xml$/i
 
-/** Fast ASCII case-insensitive byte scan for "charts" in a raw ZIP buffer. */
+/** Fast ASCII case-insensitive byte scan for "charts" (including "chartsheets") in a raw ZIP buffer. */
 function hasChartsMarker(buffer: ArrayBuffer): boolean {
   const bytes = new Uint8Array(buffer)
   const len = bytes.byteLength
@@ -29,7 +29,8 @@ function hasChartsMarker(buffer: ArrayBuffer): boolean {
 
 /**
  * Inspect XLSX ZIP entry names in O(N) without parsing chart XML bodies to
- * detect embedded Excel chart parts (`xl/charts/*.xml`).
+ * detect embedded Excel chart parts (`xl/charts/*.xml`) and standalone chart
+ * sheets (`xl/chartsheets/*.xml`).
  */
 export async function detectUnsupportedXlsxCharts(
   buffer: ArrayBuffer,
