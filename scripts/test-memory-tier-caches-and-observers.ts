@@ -49,6 +49,16 @@ import {
   getWorkbookSheetsCacheStats,
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
+import { clearMeasureTextCache, getMeasureText, type Context as FortuneContext } from '@fortune-sheet/core'
+import {
+  clearExcelPickerWidthCache,
+  getExcelPickerWidthCacheStats,
+  measureExcelPickerTextWidth,
+} from '../src/lightweight-office/utils/excel-picker-width'
+import {
+  createExcelHiddenEvictionController,
+  releaseExcelCanvases,
+} from '../src/lightweight-office/utils/excel-viewport-lifecycle'
 import { createCachedFontReader } from '../src/lightweight-office/pdf/worker-font-transfer'
 import { configureTauriBindings, desktopApi } from '../src/platform'
 
@@ -533,6 +543,276 @@ async function main() {
     desktopApi.documents.preparePresentation = prevPreparePresentation
     clearPreparedFileCache()
   }
+
+  // 6. FortuneSheet @fortune-sheet/core getMeasureText cache key consistency,
+  //    alphabetic non-double-scaling, 4096-entry bound, and clearMeasureTextCache.
+  clearMeasureTextCache()
+  let measureCalls = 0
+  const fakeRenderCtx = {
+    font: 'normal normal normal 12pt Arial',
+    textBaseline: 'alphabetic',
+    measureText(text: string) {
+      measureCalls += 1
+      return {
+        width: text.length * 8,
+        actualBoundingBoxAscent: 10,
+        actualBoundingBoxDescent: text === 'gjpqy' ? 4 : 2,
+      }
+    },
+  } as unknown as CanvasRenderingContext2D
+
+  const zoom1Ctx = { zoomRatio: 1 } as unknown as FortuneContext
+  const zoom2Ctx = { zoomRatio: 2 } as unknown as FortuneContext
+  const m1 = getMeasureText('Hello', fakeRenderCtx, zoom1Ctx)
+  const callsAfterFirst = measureCalls
+  const m1Repeat = getMeasureText('Hello', fakeRenderCtx, zoom1Ctx)
+  assert.equal(measureCalls, callsAfterFirst, 'second getMeasureText call with identical key must hit cache')
+  assert.equal(m1Repeat, m1)
+  assert.equal(m1.width, 40)
+  assert.equal(m1.actualBoundingBoxDescent, 4)
+
+  const m2 = getMeasureText('Hello', fakeRenderCtx, zoom2Ctx)
+  const callsAfterZoom2 = measureCalls
+  assert.equal(callsAfterZoom2, callsAfterFirst + 1, 'zoomRatio change must miss measureTextCache but reuse alphabeticDescentCache')
+  assert.equal(m2.width, 80)
+  assert.equal(m2.actualBoundingBoxDescent, 8, 'alphabetic descent must not be double-scaled by zoomRatio')
+  const m2Repeat = getMeasureText('Hello', fakeRenderCtx, zoom2Ctx)
+  assert.equal(measureCalls, callsAfterZoom2, 'second getMeasureText call at zoomRatio=2 must hit cache')
+  assert.equal(m2Repeat, m2)
+
+  // Explicit fontset argument must also hit cache consistently even if renderCtx.font differs.
+  fakeRenderCtx.font = '10pt sans-serif'
+  const mFontset = getMeasureText('World', fakeRenderCtx, zoom1Ctx, 'bold 14pt Arial')
+  const callsAfterFontset = measureCalls
+  fakeRenderCtx.font = '10pt sans-serif'
+  const mFontsetRepeat = getMeasureText('World', fakeRenderCtx, zoom1Ctx, 'bold 14pt Arial')
+  assert.equal(measureCalls, callsAfterFontset, 'getMeasureText with explicit fontset must hit cache')
+  assert.equal(mFontsetRepeat, mFontset)
+
+  // Different textBaseline values must not collide in measureTextCache.
+  fakeRenderCtx.textBaseline = 'middle'
+  const mMiddle = getMeasureText('World', fakeRenderCtx, zoom1Ctx, 'bold 14pt Arial')
+  const callsAfterMiddle = measureCalls
+  assert.equal(callsAfterMiddle, callsAfterFontset + 1, 'different textBaseline must miss cache')
+  assert.notEqual(mMiddle, mFontset)
+  const mMiddleRepeat = getMeasureText('World', fakeRenderCtx, zoom1Ctx, 'bold 14pt Arial')
+  assert.equal(measureCalls, callsAfterMiddle, 'same textBaseline must hit cache')
+  assert.equal(mMiddleRepeat, mMiddle)
+  fakeRenderCtx.textBaseline = 'alphabetic'
+
+  // Exceeding 4096 distinct keys must clear and rebuild measureTextCache instead of growing unbounded.
+  clearMeasureTextCache()
+  measureCalls = 0
+  getMeasureText('evict-probe-0', fakeRenderCtx, zoom1Ctx)
+  const callsAfterProbe = measureCalls
+  getMeasureText('evict-probe-0', fakeRenderCtx, zoom1Ctx)
+  assert.equal(measureCalls, callsAfterProbe)
+  for (let i = 1; i <= 4100; i += 1) {
+    getMeasureText(`evict-probe-${i}`, fakeRenderCtx, zoom1Ctx)
+  }
+  const callsBeforeReprobe = measureCalls
+  getMeasureText('evict-probe-0', fakeRenderCtx, zoom1Ctx)
+  assert.equal(measureCalls, callsBeforeReprobe + 1, 'evict-probe-0 must be evicted after exceeding 4096 entries')
+
+  clearMeasureTextCache()
+  const callsAfterClear = measureCalls
+  getMeasureText('evict-probe-0', fakeRenderCtx, zoom1Ctx)
+  assert.ok(measureCalls > callsAfterClear, 'clearMeasureTextCache must clear cached measurements')
+
+  // 6. FortuneSheet @fortune-sheet/react bounded undoList (tiered entry cap + deletedSheet byte cap).
+  const fortuneReactEsm = readSource('node_modules/@fortune-sheet/react/dist/index.esm.js')
+  const undoHelperStart = fortuneReactEsm.indexOf('var UNDO_HISTORY_BUDGETS = {')
+  const undoHelperEnd = fortuneReactEsm.indexOf('var Workbook = /*#__PURE__*/React.forwardRef', undoHelperStart)
+  assert.ok(undoHelperStart > 0 && undoHelperEnd > undoHelperStart, 'bounded undoList helpers must be present in @fortune-sheet/react')
+  const undoHelperCode = fortuneReactEsm.slice(undoHelperStart, undoHelperEnd)
+  const loadUndoHelpers = new Function(
+    `${undoHelperCode}\nreturn { resolveUndoHistoryBudget, estimateHistoryEntryBytes, pushUndoHistoryEntry };`,
+  ) as () => {
+    resolveUndoHistoryBudget: () => { maxEntries: number; maxBytes: number }
+    estimateHistoryEntryBytes: (entry: Record<string, unknown>) => number
+    pushUndoHistoryEntry: (undoList: Array<Record<string, unknown>>, entry: Record<string, unknown>) => void
+  }
+  const undoHelpers = loadUndoHelpers()
+
+  withDeviceMemory(2, () => {
+    const budget = undoHelpers.resolveUndoHistoryBudget()
+    assert.equal(budget.maxEntries, 50)
+    const list: Array<Record<string, unknown>> = []
+    for (let i = 0; i < 80; i += 1) {
+      undoHelpers.pushUndoHistoryEntry(list, {
+        id: i,
+        patches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', i, 0], value: { v: i } }],
+        inversePatches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', i, 0], value: null }],
+        options: {},
+      })
+    }
+    assert.equal(list.length, 50)
+    assert.equal(list[0].id, 30)
+    assert.equal(list[list.length - 1].id, 79)
+  })
+
+  withDeviceMemory(8, () => {
+    const budget = undoHelpers.resolveUndoHistoryBudget()
+    assert.equal(budget.maxEntries, 100)
+    const list: Array<Record<string, unknown>> = []
+    for (let i = 0; i < 140; i += 1) {
+      undoHelpers.pushUndoHistoryEntry(list, {
+        id: i,
+        patches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', i, 0], value: { v: i } }],
+        inversePatches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', i, 0], value: null }],
+        options: {},
+      })
+    }
+    assert.equal(list.length, 100)
+    assert.equal(list[0].id, 40)
+    assert.equal(list[list.length - 1].id, 139)
+
+    // Large deletedSheet snapshots must converge under the 16 MiB byte cap while keeping at least the newest entry.
+    const sheetUndoList: Array<Record<string, unknown>> = []
+    const makeDeletedSheetEntry = (id: string, cellCount: number): Record<string, unknown> => ({
+      id,
+      patches: [{ op: 'remove', path: ['luckysheetfile', 1] }],
+      inversePatches: [],
+      options: {
+        deleteSheetOp: { id },
+        deletedSheet: {
+          id,
+          index: 1,
+          value: { id, celldata: new Array(cellCount) },
+        },
+      },
+    })
+    undoHelpers.pushUndoHistoryEntry(sheetUndoList, makeDeletedSheetEntry('sheet-a', 60_000))
+    undoHelpers.pushUndoHistoryEntry(sheetUndoList, makeDeletedSheetEntry('sheet-b', 60_000))
+    assert.equal(sheetUndoList.length, 1, 'two ~9.6 MiB deletedSheet snapshots must evict the older one under 16 MiB cap')
+    assert.equal(sheetUndoList[0].id, 'sheet-b')
+
+    // Even a single oversized snapshot (>16 MiB) must remain as the sole entry so immediate Ctrl+Z works.
+    const singleOversizedList: Array<Record<string, unknown>> = []
+    undoHelpers.pushUndoHistoryEntry(singleOversizedList, makeDeletedSheetEntry('sheet-huge', 150_000))
+    assert.equal(singleOversizedList.length, 1)
+    assert.equal(singleOversizedList[0].id, 'sheet-huge')
+  })
+
+  withDeviceMemory(16, () => {
+    const budget = undoHelpers.resolveUndoHistoryBudget()
+    assert.equal(budget.maxEntries, 150)
+  })
+
+  // 7. excel-picker-width.ts cache-lifecycle registration and eviction.
+  assert.ok(
+    getRegisteredCacheParticipantIds().includes('excelPickerWidthCache'),
+    'excel-picker-width.ts must register excelPickerWidthCache with cache-lifecycle',
+  )
+  clearExcelPickerWidthCache()
+  measureExcelPickerTextWidth(
+    'Microsoft YaHei',
+    {} as unknown as HTMLElement,
+    '12px',
+    { font: 'normal 400 12px Arial', letterSpacingPx: 0 },
+  )
+  assert.equal(getExcelPickerWidthCacheStats().entries, 1)
+  assert.equal(evictIdleCaches(60_000, Date.now() + 120_000), 1)
+  assert.equal(getExcelPickerWidthCacheStats().entries, 0)
+  measureExcelPickerTextWidth(
+    'Calibri',
+    {} as unknown as HTMLElement,
+    '12px',
+    { font: 'normal 400 12px Arial', letterSpacingPx: 0 },
+  )
+  assert.equal(getExcelPickerWidthCacheStats().entries, 1)
+  clearAllRegisteredCaches()
+  assert.equal(getExcelPickerWidthCacheStats().entries, 0)
+
+  // 8. Excel hidden-state eviction controller: active save guard, hidden 0x0 shrink, debounced restore, dispose.
+  const mockCanvas = { width: 1200, height: 800 }
+  const mockShell = {
+    querySelectorAll: () => [mockCanvas],
+  }
+  let hiddenFlag = true
+  let savingFlag = true
+  let textClearCount = 0
+  let restoreCount = 0
+  let nextFrameId = 1
+  const pendingFrames = new Map<number, FrameRequestCallback>()
+  const controller = createExcelHiddenEvictionController({
+    onClearTextCaches: () => {
+      textClearCount += 1
+    },
+    isSaving: () => savingFlag,
+    isWindowHidden: () => hiddenFlag,
+    releaseCanvases: () => releaseExcelCanvases(mockShell),
+    onRestoreViewport: () => {
+      restoreCount += 1
+      mockCanvas.width = 1200
+      mockCanvas.height = 800
+    },
+    requestFrame: (cb) => {
+      const id = nextFrameId
+      nextFrameId += 1
+      pendingFrames.set(id, cb)
+      return id
+    },
+    cancelFrame: (id) => {
+      pendingFrames.delete(id)
+    },
+  })
+
+  // Active save blocks canvas shrinking even while hidden, but still clears text caches.
+  controller.clear()
+  assert.equal(textClearCount, 1)
+  assert.equal(mockCanvas.width, 1200)
+  assert.equal(controller.isCanvasesReleased(), false)
+
+  // Visible window does not shrink canvases on clear().
+  savingFlag = false
+  hiddenFlag = false
+  controller.clear()
+  assert.equal(textClearCount, 2)
+  assert.equal(mockCanvas.width, 1200)
+  assert.equal(controller.isCanvasesReleased(), false)
+
+  // Hidden window with no active save shrinks canvases to 0x0.
+  hiddenFlag = true
+  controller.clear()
+  assert.equal(textClearCount, 3)
+  assert.equal(mockCanvas.width, 0)
+  assert.equal(mockCanvas.height, 0)
+  assert.equal(controller.isCanvasesReleased(), true)
+
+  // Returning to visible coalesces multiple visibility events into one rAF redraw.
+  hiddenFlag = false
+  controller.handleVisibilityChange()
+  controller.handleVisibilityChange()
+  assert.equal(pendingFrames.size, 1)
+  assert.equal(restoreCount, 0)
+  for (const [id, cb] of [...pendingFrames.entries()]) {
+    pendingFrames.delete(id)
+    cb(16)
+  }
+  assert.equal(restoreCount, 1)
+  assert.equal(mockCanvas.width, 1200)
+  assert.equal(mockCanvas.height, 800)
+  assert.equal(controller.isCanvasesReleased(), false)
+
+  // Disposing cancels any scheduled restore frame.
+  hiddenFlag = true
+  controller.clear()
+  assert.equal(mockCanvas.width, 0)
+  hiddenFlag = false
+  controller.handleVisibilityChange()
+  assert.equal(pendingFrames.size, 1)
+  controller.dispose()
+  assert.equal(pendingFrames.size, 0)
+  assert.equal(restoreCount, 1)
+
+  const excelEditorSrc = readSource('src/lightweight-office/editors/ExcelEditor.tsx')
+  assert.match(excelEditorSrc, /registerCacheEvictionParticipant/)
+  assert.match(excelEditorSrc, /createExcelHiddenEvictionController/)
+  assert.match(excelEditorSrc, /clearMeasureTextCache/)
+  assert.match(excelEditorSrc, /clearExcelPickerWidthCache/)
+  assert.match(excelEditorSrc, /activeSaveCountRef/)
+  assert.match(excelEditorSrc, /subscribeWindowOccluded/)
 
   console.log('Memory-tier caches, zero-copy file-io, and cache lifecycle tests passed')
 }
