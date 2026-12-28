@@ -1,8 +1,56 @@
 import { desktopApi } from '@/platform'
+import { useEditorStore } from '@/stores/editor.store'
 import { selectFileSession, useFileSessionStore } from '@/stores/file-session.store'
 import type { FileSessionState } from '@/types/desktop-api'
 
 export type SaveFileSession = (session: FileSessionState) => Promise<void>
+
+export interface RestoreStartupSessionOptions {
+  restoredSession: FileSessionState
+  restoreDocuments: boolean
+  drainStartupFiles: () => Promise<number>
+  preloadEditor?: (filePath: string) => void
+  onHydrated?: () => void
+  isDisposed?: () => boolean
+  storage?: Pick<Storage, 'removeItem'> | null
+}
+
+/**
+ * Hydrates the authoritative `FileSessionStore` snapshot and opens either
+ * explicit startup files or the session's persisted `activeFile`.
+ *
+ * Legacy `notepad-last-file` is silently removed and never used as a fallback,
+ * keeping auxiliary windows isolated and preventing closed tabs from reviving.
+ */
+export async function restoreStartupFileSession({
+  restoredSession,
+  restoreDocuments,
+  drainStartupFiles,
+  preloadEditor,
+  onHydrated,
+  isDisposed = () => false,
+  storage = typeof localStorage !== 'undefined' ? localStorage : null,
+}: RestoreStartupSessionOptions): Promise<void> {
+  try {
+    storage?.removeItem('notepad-last-file')
+  } catch {
+    /* ignore storage access errors */
+  }
+
+  if (restoreDocuments && restoredSession.activeFile) {
+    preloadEditor?.(restoredSession.activeFile)
+  }
+  useFileSessionStore.getState().hydrate(restoreDocuments
+    ? restoredSession
+    : { ...restoredSession, openFiles: [], activeFile: null })
+  onHydrated?.()
+
+  if (await drainStartupFiles()) return
+  if (isDisposed() || !restoreDocuments || useEditorStore.getState().currentFile) return
+  if (restoredSession.activeFile) {
+    useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
+  }
+}
 
 type FileSessionFlusher = () => Promise<void>
 

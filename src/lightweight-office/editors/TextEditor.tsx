@@ -784,11 +784,6 @@ export function TextEditor({
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
         resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding, openStat)
-        try {
-          localStorage.setItem('notepad-last-file', filePath)
-        } catch {
-          /* ignore storage quota / access errors */
-        }
         setLoading(false)
         if (!readyOnceRef.current) {
           readyOnceRef.current = true

@@ -11,7 +11,10 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
-import { installFileSessionPersistence } from '@/lib/file-session-persistence'
+import {
+  installFileSessionPersistence,
+  restoreStartupFileSession,
+} from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
 import { installNativeWindowEvents } from '@/lib/window-events'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
@@ -247,33 +250,15 @@ export default function App() {
       }
 
       const restoreDocuments = localStorage.getItem('notepad-startup-behavior') !== 'new'
-      if (restoreDocuments && restoredSession.activeFile) {
-        preloadEditorForPath(restoredSession.activeFile)
-      }
-      useFileSessionStore.getState().hydrate(restoreDocuments
-        ? restoredSession
-        : { ...restoredSession, openFiles: [], activeFile: null })
-      startupHydrated = true
-
-      if (await drainStartupFiles()) return
-      if (!restoreDocuments || useEditorStore.getState().currentFile) return
-      if (restoredSession.activeFile) {
-        useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
-        return
-      }
-
-      const lastFile = localStorage.getItem('notepad-last-file')
-      if (!lastFile || useEditorStore.getState().currentFile) return
-      // A persisted absolute path is never trusted directly. Reopening is only
-      // allowed when the native recent-files service issues a fresh grant.
-      const recent = await desktopApi.files.getRecent()
-      const grantedLastFile = recent.find((entry) => entry.path === lastFile)
-      if (!grantedLastFile) {
-        localStorage.removeItem('notepad-last-file')
-        return
-      }
-      await openGrantedFile(grantedLastFile.path).catch(() => {
-        localStorage.removeItem('notepad-last-file')
+      await restoreStartupFileSession({
+        restoredSession,
+        restoreDocuments,
+        drainStartupFiles,
+        preloadEditor: preloadEditorForPath,
+        onHydrated: () => {
+          startupHydrated = true
+        },
+        isDisposed: () => disposed,
       })
     })().catch((error: unknown) => {
       console.error('[startup-files] Failed to consume startup files', error)
