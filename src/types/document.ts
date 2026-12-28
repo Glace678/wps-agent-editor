@@ -207,6 +207,7 @@ export interface DocumentOperationPreview {
   summary: string
   hunks: DocumentDiffHunk[]
   target?: DocumentLocateTarget
+  warnings?: string[]
   error?: string
 }
 

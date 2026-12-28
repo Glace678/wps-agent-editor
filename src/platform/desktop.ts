@@ -1181,6 +1181,13 @@ const app: AppApi = {
     )
     return { success: true }
   },
+  async syncNativeMenuAccelerators(accelerators) {
+    await invokeDesktop(
+      DESKTOP_COMMANDS.app.syncNativeMenuAccelerators,
+      { accelerators },
+    )
+    return { success: true }
+  },
   minimize: () => appVoid(DESKTOP_COMMANDS.app.minimize),
   maximize: () => appVoid(DESKTOP_COMMANDS.app.maximize),
   newWindow: (filePath) => appVoid(

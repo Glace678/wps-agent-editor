@@ -431,6 +431,7 @@ mod tests {
                 } else {
                     None
                 },
+                tool_calls: None,
                 timestamp: Some(1_700_000_000 + idx as u64),
                 cache_usage: None,
                 provider_id: None,

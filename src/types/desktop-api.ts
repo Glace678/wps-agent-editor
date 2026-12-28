@@ -327,6 +327,7 @@ export interface AppApi {
   setLanguage: (language: LanguageCode) => Promise<{ success: true }>
   setTheme: (preference: ThemePreference) => Promise<{ success: true }>
   performMenuAction: (action: AppMenuAction) => Promise<{ success: true }>
+  syncNativeMenuAccelerators: (accelerators: Record<string, string | null>) => Promise<{ success: true }>
   minimize: () => Promise<void>
   maximize: () => Promise<void>
   newWindow: (filePath?: string) => Promise<void>

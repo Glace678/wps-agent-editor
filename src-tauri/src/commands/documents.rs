@@ -299,6 +299,7 @@ fn save_document_response(history_warning: Option<String>) -> Value {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn save_binary_and_seed_cache(
     history: &crate::files::history::HistoryStore,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
@@ -306,10 +307,54 @@ pub(crate) async fn save_binary_and_seed_cache(
     data: &[u8],
 ) -> AppResult<Option<String>> {
     let path_lock = crate::files::path_locks::path_lock(path);
-    let _save_guard = path_lock.lock().await;
+    let _save_guard = path_lock.lock_owned().await;
     let history_warning = history.write_with_snapshot(path, data).await?;
     converter::seed_word_cache(path, data).await;
     agent_runtime.evict_attachment_cache_for_path(path);
+    Ok(history_warning)
+}
+
+async fn save_binary_with_grant_resolved(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    grant_id: &str,
+    data: &[u8],
+) -> AppResult<(Option<String>, PathBuf)> {
+    let path = files
+        .access
+        .resolve_grant(owner, grant_id, true, Some(false))?;
+    let path_lock = crate::files::path_locks::path_lock(&path);
+    let _save_guard = path_lock.lock_owned().await;
+    files
+        .access
+        .ensure_grant_active(owner, grant_id, &path, true, Some(false))?;
+    let history_warning = files.history.write_with_snapshot(&path, data).await?;
+    converter::seed_word_cache(&path, data).await;
+    agent_runtime.evict_attachment_cache_for_path(&path);
+    if let Err(error) = files
+        .access
+        .promote_save_dialog_to_current_document(owner, grant_id)
+    {
+        log::warn!(
+            "Failed to promote SaveDialog grant after binary save for {}: {}",
+            path.display(),
+            error
+        );
+    }
+    Ok((history_warning, path))
+}
+
+#[cfg(test)]
+pub(crate) async fn save_binary_with_grant(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    grant_id: &str,
+    data: &[u8],
+) -> AppResult<Option<String>> {
+    let (history_warning, _) =
+        save_binary_with_grant_resolved(files, agent_runtime, owner, grant_id, data).await?;
     Ok(history_warning)
 }
 
@@ -320,20 +365,16 @@ pub async fn documents_save_binary(
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
-    let (path, grant_id) = raw_request_path(&request, &state, window.label(), true)?;
-    let history_warning =
-        save_binary_and_seed_cache(&state.files.history, &state.agent_runtime, &path, data).await?;
-    if let Err(error) = state
-        .files
-        .access
-        .promote_save_dialog_to_current_document(window.label(), &grant_id)
-    {
-        log::warn!(
-            "Failed to promote SaveDialog grant after binary save for {}: {}",
-            path.display(),
-            error
-        );
-    }
+    let grant_id = raw_request_grant_id(&request)?;
+    let (history_warning, path) = save_binary_with_grant_resolved(
+        &state.files,
+        &state.agent_runtime,
+        window.label(),
+        grant_id,
+        data,
+    )
+    .await?;
+    state.notify_peer_windows_by_path(&window, &path, "save-binary", None);
     Ok(save_document_response(history_warning))
 }
 
@@ -359,7 +400,7 @@ async fn encode_text_bounded_async(
         .map_err(|error| AppError::internal(format!("Text encoding task failed: {error}")))?
 }
 
-async fn save_text_with_grant(
+async fn save_text_with_grant_resolved(
     files: &crate::files::FileServices,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
     owner: &str,
@@ -367,24 +408,25 @@ async fn save_text_with_grant(
     grant_id: &str,
     text: String,
     encoding: String,
-) -> AppResult<Option<String>> {
+) -> AppResult<(Option<String>, PathBuf)> {
     let resolved = files
         .access
         .resolve(owner, path, grant_id, true, Some(false))?;
-    let history_warning =
-        if encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8") {
-            validate_text_save_size(text.len() as u64, MAX_BINARY_IPC_BYTES)?;
-            files
-                .history
-                .write_with_snapshot_owned(&resolved, text.into_bytes())
-                .await?
-        } else {
-            let data = encode_text_bounded_async(text, encoding, MAX_BINARY_IPC_BYTES).await?;
-            files
-                .history
-                .write_with_snapshot_owned(&resolved, data)
-                .await?
-        };
+    let data = if encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8") {
+        validate_text_save_size(text.len() as u64, MAX_BINARY_IPC_BYTES)?;
+        text.into_bytes()
+    } else {
+        encode_text_bounded_async(text, encoding, MAX_BINARY_IPC_BYTES).await?
+    };
+    let path_lock = crate::files::path_locks::path_lock(&resolved);
+    let _save_guard = path_lock.lock_owned().await;
+    files
+        .access
+        .ensure_grant_active(owner, grant_id, &resolved, true, Some(false))?;
+    let history_warning = files
+        .history
+        .write_with_snapshot_owned(&resolved, data)
+        .await?;
     agent_runtime.evict_attachment_cache_for_path(&resolved);
     if let Err(error) = files
         .access
@@ -396,6 +438,22 @@ async fn save_text_with_grant(
             error
         );
     }
+    Ok((history_warning, resolved))
+}
+
+#[cfg(test)]
+pub(crate) async fn save_text_with_grant(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    text: String,
+    encoding: String,
+) -> AppResult<Option<String>> {
+    let (history_warning, _) =
+        save_text_with_grant_resolved(files, agent_runtime, owner, path, grant_id, text, encoding)
+            .await?;
     Ok(history_warning)
 }
 
@@ -408,7 +466,7 @@ pub async fn documents_save_text(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let history_warning = save_text_with_grant(
+    let (history_warning, resolved) = save_text_with_grant_resolved(
         &state.files,
         &state.agent_runtime,
         window.label(),
@@ -418,6 +476,7 @@ pub async fn documents_save_text(
         encoding,
     )
     .await?;
+    state.notify_peer_windows_by_path(&window, &resolved, "save-text", None);
     Ok(save_document_response(history_warning))
 }
 
@@ -857,22 +916,12 @@ where
     }
 }
 
-fn raw_request_path(
-    request: &Request<'_>,
-    state: &AppState,
-    owner: &str,
-    write: bool,
-) -> AppResult<(PathBuf, String)> {
-    let grant_id = request
+fn raw_request_grant_id<'a>(request: &'a Request<'_>) -> AppResult<&'a str> {
+    request
         .headers()
         .get("x-wae-grant-id")
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| AppError::denied("An opaque file grant is required for binary access"))?;
-    let path = state
-        .files
-        .access
-        .resolve_grant(owner, grant_id, write, Some(false))?;
-    Ok((path, grant_id.to_owned()))
+        .ok_or_else(|| AppError::denied("An opaque file grant is required for binary access"))
 }
 
 fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
