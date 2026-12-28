@@ -380,7 +380,11 @@ pub fn edit_bytes(
             let index = require_slide_index(slide_index, initial_order.len())?;
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
-            package.set_part(path, update_slide_text(&xml, &title, &body)?);
+            let slide_size = parse_slide_size(package.part(package.presentation_part())?)?;
+            package.set_part(
+                path,
+                update_slide_text_with_size(&xml, &title, &body, slide_size)?,
+            );
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::UpdateNodeText {

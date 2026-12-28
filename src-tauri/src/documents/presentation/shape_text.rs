@@ -906,7 +906,199 @@ fn slide_drawing_ids(xml: &[u8]) -> AppResult<NumericIds> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ShapeRect {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) cx: u32,
+    pub(super) cy: u32,
+}
+
+fn scale_emu(value: u32, actual_dim: u32, default_dim: u32) -> u32 {
+    let scaled = (u64::from(value) * u64::from(actual_dim)) / u64::from(default_dim);
+    u32::try_from(scaled).unwrap_or(u32::MAX)
+}
+
+pub(super) fn fallback_text_rect(placeholder_type: &str, slide_size: SlideSize) -> ShapeRect {
+    let (default_y, default_cy) = if placeholder_type == "title" {
+        (300_000_u32, 800_000_u32)
+    } else {
+        (1_300_000_u32, 4_000_000_u32)
+    };
+    ShapeRect {
+        x: scale_emu(457_200, slide_size.cx, DEFAULT_SLIDE_CX),
+        y: scale_emu(default_y, slide_size.cy, DEFAULT_SLIDE_CY),
+        cx: scale_emu(8_229_600, slide_size.cx, DEFAULT_SLIDE_CX).max(1),
+        cy: scale_emu(default_cy, slide_size.cy, DEFAULT_SLIDE_CY).max(1),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlaceholderSpec {
+    pub(super) placeholder_type: Option<String>,
+    pub(super) idx: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SlideLayoutInfo {
+    pub(super) layout_type: Option<String>,
+    pub(super) title_placeholder: Option<PlaceholderSpec>,
+    pub(super) body_placeholder: Option<PlaceholderSpec>,
+    has_content_title: bool,
+    has_content_body: bool,
+}
+
+impl SlideLayoutInfo {
+    pub(super) fn is_content_layout(&self) -> bool {
+        if matches!(
+            self.layout_type.as_deref(),
+            Some("title" | "blank" | "secHead" | "titleOnly")
+        ) {
+            return false;
+        }
+        self.layout_type.as_deref() == Some("obj")
+            || (self.has_content_title && self.has_content_body)
+    }
+}
+
+pub(super) fn parse_slide_layout_info(xml: &[u8]) -> AppResult<SlideLayoutInfo> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut info = SlideLayoutInfo::default();
+    let mut fallback_title: Option<PlaceholderSpec> = None;
+    let mut fallback_body: Option<PlaceholderSpec> = None;
+    let mut shape_depth = 0_usize;
+    let mut alt_content_stack: Vec<AltContentState> = Vec::new();
+    let mut skip_alt_depth = 0_usize;
+    let mut guard = XmlLoopGuard::new();
+    loop {
+        let (resolved, event) = reader.read_resolved_event().map_err(xml_error)?;
+        let namespace = CapturedNamespace::from_resolved(&resolved);
+        guard.observe(&event)?;
+        if skip_alt_depth > 0 {
+            match event {
+                Event::Start(_) => skip_alt_depth += 1,
+                Event::End(_) => skip_alt_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Start(event) => {
+                let qualified_name = event.name();
+                let name = local_name(qualified_name.as_ref());
+                if matches!(
+                    track_alt_content_start(&mut alt_content_stack, namespace, name),
+                    AltContentAction::SkipSubtree
+                ) {
+                    skip_alt_depth = 1;
+                    continue;
+                }
+                if namespace == CapturedNamespace::Presentation && name == b"sldLayout" {
+                    info.layout_type = optional_attribute_exact(&event, b"type", reader.decoder())?;
+                } else if namespace == CapturedNamespace::Presentation
+                    && name == b"sp"
+                    && shape_depth == 0
+                {
+                    shape_depth = 1;
+                } else if shape_depth > 0 {
+                    shape_depth += 1;
+                    if namespace == CapturedNamespace::Presentation && name == b"ph" {
+                        record_layout_placeholder(
+                            &mut info,
+                            &mut fallback_title,
+                            &mut fallback_body,
+                            optional_attribute_exact(&event, b"type", reader.decoder())?,
+                            optional_attribute_exact(&event, b"idx", reader.decoder())?,
+                        );
+                    }
+                }
+            }
+            Event::Empty(event) => {
+                let qualified_name = event.name();
+                let name = local_name(qualified_name.as_ref());
+                track_alt_content_empty(&mut alt_content_stack, namespace, name);
+                if namespace == CapturedNamespace::Presentation && name == b"sldLayout" {
+                    info.layout_type = optional_attribute_exact(&event, b"type", reader.decoder())?;
+                } else if shape_depth > 0
+                    && namespace == CapturedNamespace::Presentation
+                    && name == b"ph"
+                {
+                    record_layout_placeholder(
+                        &mut info,
+                        &mut fallback_title,
+                        &mut fallback_body,
+                        optional_attribute_exact(&event, b"type", reader.decoder())?,
+                        optional_attribute_exact(&event, b"idx", reader.decoder())?,
+                    );
+                }
+            }
+            Event::End(_) => {
+                track_alt_content_end(&mut alt_content_stack);
+                if shape_depth > 0 {
+                    shape_depth = shape_depth.saturating_sub(1);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if info.title_placeholder.is_none() {
+        info.title_placeholder = fallback_title;
+    }
+    if info.body_placeholder.is_none() {
+        info.body_placeholder = fallback_body;
+    }
+    Ok(info)
+}
+
+fn record_layout_placeholder(
+    info: &mut SlideLayoutInfo,
+    fallback_title: &mut Option<PlaceholderSpec>,
+    fallback_body: &mut Option<PlaceholderSpec>,
+    placeholder_type: Option<String>,
+    idx: Option<String>,
+) {
+    let spec = PlaceholderSpec {
+        placeholder_type,
+        idx,
+    };
+    match spec.placeholder_type.as_deref() {
+        Some("title") => {
+            info.has_content_title = true;
+            if info.title_placeholder.is_none() {
+                info.title_placeholder = Some(spec);
+            }
+        }
+        Some("ctrTitle") if fallback_title.is_none() => {
+            *fallback_title = Some(spec);
+        }
+        None | Some("body" | "obj") => {
+            info.has_content_body = true;
+            if info.body_placeholder.is_none() {
+                info.body_placeholder = Some(spec);
+            }
+        }
+        Some("subTitle") if fallback_body.is_none() => {
+            *fallback_body = Some(spec);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
 pub(super) fn update_slide_text(xml: &[u8], title: &str, body: &str) -> AppResult<Vec<u8>> {
+    update_slide_text_with_size(xml, title, body, SlideSize::default())
+}
+
+pub(super) fn update_slide_text_with_size(
+    xml: &[u8],
+    title: &str,
+    body: &str,
+    slide_size: SlideSize,
+) -> AppResult<Vec<u8>> {
     let shapes = parse_shapes(xml)?;
     let (title_shape, body_shape) = select_title_and_body(&shapes);
     let mut replacements = Vec::new();
@@ -920,15 +1112,16 @@ pub(super) fn update_slide_text(xml: &[u8], title: &str, body: &str) -> AppResul
     if title_shape.is_none() || body_shape.is_none() {
         // Pictures, graphic frames, connectors and groups also own cNvPr IDs, not just text shapes.
         let mut ids = slide_drawing_ids(xml)?;
-        for (missing, kind, text, y) in [
-            (title_shape.is_none(), "title", title, 300_000),
-            (body_shape.is_none(), "body", body, 1_300_000),
+        for (missing, kind, text) in [
+            (title_shape.is_none(), "title", title),
+            (body_shape.is_none(), "body", body),
         ] {
             if missing {
                 let id = ids
                     .allocate()
                     .ok_or_else(|| invalid_presentation("Shape ID space is full"))?;
-                output = append_text_shape(&output, id, kind, text, y)?;
+                let rect = fallback_text_rect(kind, slide_size);
+                output = append_text_shape_with_rect(&output, id, kind, text, rect)?;
             }
         }
     }
@@ -1964,16 +2157,37 @@ fn append_text_shape(
     text: &str,
     y: u32,
 ) -> AppResult<Vec<u8>> {
+    let cy = if placeholder_type == "title" {
+        800_000
+    } else {
+        4_000_000
+    };
+    append_text_shape_with_rect(
+        xml,
+        id,
+        placeholder_type,
+        text,
+        ShapeRect {
+            x: 457_200,
+            y,
+            cx: 8_229_600,
+            cy,
+        },
+    )
+}
+
+fn append_text_shape_with_rect(
+    xml: &[u8],
+    id: u32,
+    placeholder_type: &str,
+    text: &str,
+    rect: ShapeRect,
+) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
     let namespaces = resolve_slide_namespaces(xml)?;
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + text.len() + 512));
-    let height = if placeholder_type == "title" {
-        800_000
-    } else {
-        4_000_000
-    };
     let mut inserted = false;
     let mut sp_tree_depth = 0_usize;
     let mut guard = XmlLoopGuard::new();
@@ -1997,8 +2211,7 @@ fn append_text_shape(
                     id,
                     placeholder_type,
                     text,
-                    y,
-                    height,
+                    rect,
                     &namespaces,
                 )?;
                 inserted = true;
@@ -2024,8 +2237,7 @@ fn append_text_shape(
                     id,
                     placeholder_type,
                     text,
-                    y,
-                    height,
+                    rect,
                     &namespaces,
                 )?;
                 writer
@@ -2043,8 +2255,7 @@ fn append_text_shape(
                     id,
                     placeholder_type,
                     text,
-                    y,
-                    height,
+                    rect,
                     &namespaces,
                 )?;
                 inserted = true;
@@ -2059,8 +2270,7 @@ fn append_text_shape(
                         id,
                         placeholder_type,
                         text,
-                        y,
-                        height,
+                        rect,
                         &namespaces,
                     )?;
                     inserted = true;
@@ -2084,47 +2294,14 @@ fn append_text_shape(
     Ok(output)
 }
 
-pub(super) fn write_generated_text_shape(
-    writer: &mut Writer<Vec<u8>>,
-    id: u32,
-    placeholder_type: &str,
-    text: &str,
-    y: u32,
-    height: u32,
-) -> AppResult<()> {
-    write_generated_text_shape_with_prefixes(
-        writer,
-        id,
-        placeholder_type,
-        text,
-        y,
-        height,
-        &SlideNamespaces::standard(),
-    )
-}
-
-fn write_generated_text_shape_with_prefixes(
-    writer: &mut Writer<Vec<u8>>,
-    id: u32,
-    placeholder_type: &str,
-    text: &str,
-    y: u32,
-    height: u32,
-    namespaces: &SlideNamespaces,
-) -> AppResult<()> {
-    let p = &namespaces.presentation;
-    let a = &namespaces.drawing;
-    let sp_xmlns = format!("{}{}", p.local_xmlns_attr(), a.local_xmlns_attr());
-    let sanitized_placeholder = sanitize_xml_text(placeholder_type);
-    let escaped_placeholder = quick_xml::escape::escape(sanitized_placeholder.as_ref());
-
-    let a_p = a.tag("p");
-    let a_r = a.tag("r");
-    let a_r_pr = a.tag("rPr");
-    let a_t = a.tag("t");
-    let a_tab = a.tag("tab");
-    let a_end_para_r_pr = a.tag("endParaRPr");
-    let paragraphs = split_text_lines(text)
+fn format_text_paragraphs(text: &str, drawing: &NamespaceBinding) -> String {
+    let a_p = drawing.tag("p");
+    let a_r = drawing.tag("r");
+    let a_r_pr = drawing.tag("rPr");
+    let a_t = drawing.tag("t");
+    let a_tab = drawing.tag("tab");
+    let a_end_para_r_pr = drawing.tag("endParaRPr");
+    split_text_lines(text)
         .into_iter()
         .map(|line| {
             let sanitized = sanitize_xml_text(line);
@@ -2143,7 +2320,100 @@ fn write_generated_text_shape_with_prefixes(
             }
             format!("<{a_p}>{runs}<{a_end_para_r_pr} lang=\"zh-CN\"/></{a_p}>")
         })
-        .collect::<String>();
+        .collect::<String>()
+}
+
+pub(super) fn write_inheriting_placeholder_shape(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder: &PlaceholderSpec,
+    text: &str,
+) -> AppResult<()> {
+    write_inheriting_placeholder_shape_with_prefixes(
+        writer,
+        id,
+        placeholder,
+        text,
+        &SlideNamespaces::standard(),
+    )
+}
+
+fn write_inheriting_placeholder_shape_with_prefixes(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder: &PlaceholderSpec,
+    text: &str,
+    namespaces: &SlideNamespaces,
+) -> AppResult<()> {
+    let p = &namespaces.presentation;
+    let a = &namespaces.drawing;
+    let sp_xmlns = format!("{}{}", p.local_xmlns_attr(), a.local_xmlns_attr());
+    let paragraphs = format_text_paragraphs(text, a);
+
+    let p_sp = p.tag("sp");
+    let p_nv_sp_pr = p.tag("nvSpPr");
+    let p_c_nv_pr = p.tag("cNvPr");
+    let p_c_nv_sp_pr = p.tag("cNvSpPr");
+    let p_nv_pr = p.tag("nvPr");
+    let p_ph = p.tag("ph");
+    let p_sp_pr = p.tag("spPr");
+    let p_tx_body = p.tag("txBody");
+
+    let a_body_pr = a.tag("bodyPr");
+    let a_lst_style = a.tag("lstStyle");
+
+    let mut ph_attrs = String::new();
+    if let Some(placeholder_type) = placeholder.placeholder_type.as_deref() {
+        let sanitized = sanitize_xml_text(placeholder_type);
+        let escaped = quick_xml::escape::escape(sanitized.as_ref());
+        ph_attrs.push_str(&format!(" type=\"{escaped}\""));
+    }
+    if let Some(idx) = placeholder.idx.as_deref() {
+        let sanitized = sanitize_xml_text(idx);
+        let escaped = quick_xml::escape::escape(sanitized.as_ref());
+        ph_attrs.push_str(&format!(" idx=\"{escaped}\""));
+    }
+
+    let xml = format!(
+        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr}/><{p_nv_pr}><{p_ph}{ph_attrs}/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}/><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>"
+    );
+    writer
+        .get_mut()
+        .write_all(xml.as_bytes())
+        .map_err(AppError::from)
+}
+
+pub(super) fn write_generated_text_shape(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder_type: &str,
+    text: &str,
+    rect: ShapeRect,
+) -> AppResult<()> {
+    write_generated_text_shape_with_prefixes(
+        writer,
+        id,
+        placeholder_type,
+        text,
+        rect,
+        &SlideNamespaces::standard(),
+    )
+}
+
+fn write_generated_text_shape_with_prefixes(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder_type: &str,
+    text: &str,
+    rect: ShapeRect,
+    namespaces: &SlideNamespaces,
+) -> AppResult<()> {
+    let p = &namespaces.presentation;
+    let a = &namespaces.drawing;
+    let sp_xmlns = format!("{}{}", p.local_xmlns_attr(), a.local_xmlns_attr());
+    let sanitized_placeholder = sanitize_xml_text(placeholder_type);
+    let escaped_placeholder = quick_xml::escape::escape(sanitized_placeholder.as_ref());
+    let paragraphs = format_text_paragraphs(text, a);
 
     let p_sp = p.tag("sp");
     let p_nv_sp_pr = p.tag("nvSpPr");
@@ -2165,7 +2435,8 @@ fn write_generated_text_shape_with_prefixes(
     let a_lst_style = a.tag("lstStyle");
 
     let xml = format!(
-        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr} txBox=\"1\"/><{p_nv_pr}><{p_ph} type=\"{escaped_placeholder}\"/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}><{a_xfrm}><{a_off} x=\"457200\" y=\"{y}\"/><{a_ext} cx=\"8229600\" cy=\"{height}\"/></{a_xfrm}><{a_prst_geom} prst=\"rect\"><{a_av_lst}/></{a_prst_geom}><{a_no_fill}/><{a_ln}><{a_no_fill}/></{a_ln}></{p_sp_pr}><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>"
+        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr} txBox=\"1\"/><{p_nv_pr}><{p_ph} type=\"{escaped_placeholder}\"/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}><{a_xfrm}><{a_off} x=\"{}\" y=\"{}\"/><{a_ext} cx=\"{}\" cy=\"{}\"/></{a_xfrm}><{a_prst_geom} prst=\"rect\"><{a_av_lst}/></{a_prst_geom}><{a_no_fill}/><{a_ln}><{a_no_fill}/></{a_ln}></{p_sp_pr}><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>",
+        rect.x, rect.y, rect.cx, rect.cy
     );
     writer
         .get_mut()

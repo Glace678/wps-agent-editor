@@ -17,28 +17,37 @@ pub(super) fn insert_cloned_slide(
     conformance: OoxmlConformance,
 ) -> AppResult<usize> {
     let new_path = next_slide_path(package)?;
-    let xml = if blank {
+    let template_rels_path = relationships_part_name(template_path);
+    let new_rels_path = relationships_part_name(&new_path);
+    let template_rels = package
+        .optional_part(&template_rels_path)?
+        .map(ToOwned::to_owned);
+    if blank {
+        let (new_rels, layout_info) = match template_rels.as_deref() {
+            Some(rels) => {
+                let (rels_xml, info) =
+                    new_slide_relationships(package, template_path, &new_path, rels)?;
+                (Some(rels_xml), info)
+            }
+            None => (None, SlideLayoutInfo::default()),
+        };
+        let slide_size = parse_slide_size(package.part(package.presentation_part())?)?;
         let title = text.map_or("", |slide| slide.title.as_str());
         let body = text.map_or("", |slide| slide.body.as_str());
-        new_text_slide(title, body, conformance)?
+        let xml = new_text_slide(title, body, conformance, &layout_info, slide_size)?;
+        package.try_set_part(new_path.clone(), xml)?;
+        if let Some(rels) = new_rels {
+            package.try_set_part(new_rels_path, rels)?;
+        }
     } else {
         let source_len = package.part_len(template_path)?;
         package.check_part_budget(&new_path, source_len)?;
-        package.part(template_path)?.to_vec()
-    };
-    package.try_set_part(new_path.clone(), xml)?;
-    let template_rels = relationships_part_name(template_path);
-    let new_rels = relationships_part_name(&new_path);
-    if let Some(rels) = package
-        .optional_part(&template_rels)?
-        .map(ToOwned::to_owned)
-    {
-        let rels = if blank {
-            new_slide_relationships(template_path, &new_path, &rels)?
-        } else {
-            clone_slide_notes(package, template_path, &new_path, &rels)?
-        };
-        package.try_set_part(new_rels, rels)?;
+        let xml = package.part(template_path)?.to_vec();
+        package.try_set_part(new_path.clone(), xml)?;
+        if let Some(rels) = template_rels {
+            let rels = clone_slide_notes(package, template_path, &new_path, &rels)?;
+            package.try_set_part(new_rels_path, rels)?;
+        }
     }
     register_slide(package, after, &new_path, conformance)
 }
@@ -241,7 +250,13 @@ fn clone_part_graph_in_package(
     Ok(())
 }
 
-fn new_text_slide(title: &str, body: &str, conformance: OoxmlConformance) -> AppResult<Vec<u8>> {
+fn new_text_slide(
+    title: &str,
+    body: &str,
+    conformance: OoxmlConformance,
+    layout: &SlideLayoutInfo,
+    slide_size: SlideSize,
+) -> AppResult<Vec<u8>> {
     let drawing_ns = conformance.drawing_ns();
     let office_relationships_ns = conformance.office_relationships_ns();
     let presentation_ns = conformance.presentation_ns();
@@ -255,8 +270,28 @@ fn new_text_slide(title: &str, body: &str, conformance: OoxmlConformance) -> App
             .as_bytes(),
         )
         .map_err(AppError::from)?;
-    write_generated_text_shape(&mut writer, 2, "title", title, 300_000, 800_000)?;
-    write_generated_text_shape(&mut writer, 3, "body", body, 1_300_000, 4_000_000)?;
+    if let Some(title_ph) = layout.title_placeholder.as_ref() {
+        write_inheriting_placeholder_shape(&mut writer, 2, title_ph, title)?;
+    } else {
+        write_generated_text_shape(
+            &mut writer,
+            2,
+            "title",
+            title,
+            fallback_text_rect("title", slide_size),
+        )?;
+    }
+    if let Some(body_ph) = layout.body_placeholder.as_ref() {
+        write_inheriting_placeholder_shape(&mut writer, 3, body_ph, body)?;
+    } else {
+        write_generated_text_shape(
+            &mut writer,
+            3,
+            "body",
+            body,
+            fallback_text_rect("body", slide_size),
+        )?;
+    }
     writer
         .get_mut()
         .write_all(b"</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>")
@@ -266,20 +301,90 @@ fn new_text_slide(title: &str, body: &str, conformance: OoxmlConformance) -> App
     Ok(output)
 }
 
+fn select_slide_layout(
+    package: &Package<'_>,
+    template_path: &str,
+    anchor_layout_target: &str,
+) -> AppResult<(String, SlideLayoutInfo)> {
+    let anchor_layout_path = resolve_relationship_target(template_path, anchor_layout_target)?;
+    let Some(anchor_xml) = package.optional_part(&anchor_layout_path)? else {
+        return Ok((anchor_layout_path, SlideLayoutInfo::default()));
+    };
+    let anchor_info = parse_slide_layout_info(anchor_xml)?;
+    if anchor_info.is_content_layout() {
+        return Ok((anchor_layout_path, anchor_info));
+    }
+
+    let anchor_rels_path = relationships_part_name(&anchor_layout_path);
+    let Some(anchor_rels_xml) = package.optional_part(&anchor_rels_path)? else {
+        return Ok((anchor_layout_path, anchor_info));
+    };
+    let Some(master_rel) = parse_relationships(anchor_rels_xml)?
+        .into_iter()
+        .find(|rel| {
+            rel.relationship_type.ends_with("/slideMaster")
+                && is_internal_target_mode(rel.target_mode.as_deref()).unwrap_or(false)
+        })
+    else {
+        return Ok((anchor_layout_path, anchor_info));
+    };
+    let master_path = resolve_relationship_target(&anchor_layout_path, &master_rel.target)?;
+    let master_rels_path = relationships_part_name(&master_path);
+    let Some(master_rels_xml) = package.optional_part(&master_rels_path)? else {
+        return Ok((anchor_layout_path, anchor_info));
+    };
+
+    let mut fallback_content: Option<(String, SlideLayoutInfo)> = None;
+    for rel in parse_relationships(master_rels_xml)? {
+        if !rel.relationship_type.ends_with("/slideLayout")
+            || !is_internal_target_mode(rel.target_mode.as_deref())?
+        {
+            continue;
+        }
+        let candidate_path = resolve_relationship_target(&master_path, &rel.target)?;
+        if candidate_path.eq_ignore_ascii_case(&anchor_layout_path) {
+            continue;
+        }
+        let Some(candidate_xml) = package.optional_part(&candidate_path)? else {
+            continue;
+        };
+        let candidate_info = parse_slide_layout_info(candidate_xml)?;
+        if !candidate_info.is_content_layout() {
+            continue;
+        }
+        if candidate_info.layout_type.as_deref() == Some("obj") {
+            return Ok((candidate_path, candidate_info));
+        }
+        if fallback_content.is_none() {
+            fallback_content = Some((candidate_path, candidate_info));
+        }
+    }
+
+    if let Some(selected) = fallback_content {
+        return Ok(selected);
+    }
+    Ok((anchor_layout_path, anchor_info))
+}
+
 fn new_slide_relationships(
+    package: &Package<'_>,
     template_path: &str,
     new_path: &str,
     template_rels: &[u8],
-) -> AppResult<Vec<u8>> {
+) -> AppResult<(Vec<u8>, SlideLayoutInfo)> {
     let relationships = parse_relationships(template_rels)?;
     let mut layout = None;
+    let mut layout_info = SlideLayoutInfo::default();
     for relationship in relationships {
         if relationship.relationship_type.ends_with("/slideLayout")
             && is_internal_target_mode(relationship.target_mode.as_deref())?
         {
+            let (selected_layout_path, selected_info) =
+                select_slide_layout(package, template_path, &relationship.target)?;
             let mut rebased = relationship;
-            rebased.target = rebase_relationship_target(template_path, new_path, &rebased.target)?;
+            rebased.target = relative_target(new_path, &selected_layout_path)?;
             layout = Some(rebased);
+            layout_info = selected_info;
             break;
         }
     }
@@ -300,7 +405,7 @@ fn new_slide_relationships(
         .get_mut()
         .write_all(b"</Relationships>")
         .map_err(AppError::from)?;
-    Ok(writer.into_inner())
+    Ok((writer.into_inner(), layout_info))
 }
 
 fn register_slide(
@@ -5488,5 +5593,510 @@ mod tests {
             vec![1]
         );
         assert_no_dangling_internal_relationships(&reused);
+    }
+
+    fn build_deck_with_layouts(
+        sld_sz_cx: u32,
+        sld_sz_cy: u32,
+        layouts: &[(&str, &str)],
+        anchor_layout_name: &str,
+        slide1_xml: Option<&str>,
+        strict: bool,
+    ) -> Vec<u8> {
+        let p_ns = if strict {
+            STRICT_PRESENTATION_NS
+        } else {
+            PRESENTATION_NS
+        };
+        let a_ns = if strict {
+            STRICT_DRAWING_NS
+        } else {
+            DRAWING_NS
+        };
+        let r_ns = if strict {
+            STRICT_OFFICE_RELATIONSHIPS_NS
+        } else {
+            OFFICE_RELATIONSHIPS_NS
+        };
+        let slide_rel_type = if strict {
+            STRICT_SLIDE_RELATIONSHIP_TYPE
+        } else {
+            SLIDE_RELATIONSHIP_TYPE
+        };
+        let master_rel_type = if strict {
+            STRICT_SLIDE_MASTER_RELATIONSHIP_TYPE
+        } else {
+            SLIDE_MASTER_RELATIONSHIP_TYPE
+        };
+        let conformance_attr = if strict {
+            " conformance=\"strict\""
+        } else {
+            ""
+        };
+
+        let mut entries = BTreeMap::new();
+        let mut overrides = String::new();
+        let mut master_rels = String::new();
+        let mut master_layout_ids = String::new();
+
+        overrides.push_str(&format!(
+            "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"{SLIDE_MASTER_CONTENT_TYPE}\"/>"
+        ));
+        for (index, (layout_name, layout_xml)) in layouts.iter().enumerate() {
+            let num = index + 1;
+            let layout_path = format!("ppt/slideLayouts/{layout_name}");
+            overrides.push_str(&format!(
+                "<Override PartName=\"/{layout_path}\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>"
+            ));
+            master_rels.push_str(&format!(
+                "<Relationship Id=\"rId{num}\" Type=\"{r_ns}/slideLayout\" Target=\"../slideLayouts/{layout_name}\"/>"
+            ));
+            master_layout_ids.push_str(&format!(
+                "<p:sldLayoutId id=\"{}\" r:id=\"rId{num}\"/>",
+                2_147_483_649_u32 + index as u32
+            ));
+            entries.insert(layout_path, layout_xml.as_bytes().to_vec());
+            entries.insert(
+                format!("ppt/slideLayouts/_rels/{layout_name}.rels"),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{master_rel_type}\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>"
+                )
+                .into_bytes(),
+            );
+        }
+
+        entries.insert(
+            "ppt/slideMasters/slideMaster1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldMaster xmlns:a=\"{a_ns}\" xmlns:r=\"{r_ns}\" xmlns:p=\"{p_ns}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld><p:sldLayoutIdLst>{master_layout_ids}</p:sldLayoutIdLst></p:sldMaster>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{master_rels}</Relationships>"
+            )
+            .into_bytes(),
+        );
+
+        let default_slide1 = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{a_ns}\" xmlns:r=\"{r_ns}\" xmlns:p=\"{p_ns}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"ctrTitle\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Cover</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            slide1_xml.unwrap_or(&default_slide1).as_bytes().to_vec(),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{r_ns}/slideLayout\" Target=\"../slideLayouts/{anchor_layout_name}\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+
+        let office_doc_rel = if strict {
+            STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE
+        } else {
+            OFFICE_DOCUMENT_RELATIONSHIP_TYPE
+        };
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>{overrides}</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PACKAGE_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{office_doc_rel}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{a_ns}\" xmlns:r=\"{r_ns}\" xmlns:p=\"{p_ns}\"{conformance_attr}><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId50\"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst><p:sldSz cx=\"{sld_sz_cx}\" cy=\"{sld_sz_cy}\"/></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{slide_rel_type}\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId50\" Type=\"{master_rel_type}\" Target=\"slideMasters/slideMaster1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        zip_entries(entries)
+    }
+
+    #[test]
+    fn widescreen_cover_add_and_import_outline_prefer_content_layout_with_inheriting_placeholders()
+    {
+        let cover_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\" type=\"title\"><p:cSld name=\"Title Slide\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"ctrTitle\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"609600\" y=\"1800000\"/><a:ext cx=\"10972800\" cy=\"1400000\"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Subtitle 2\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"subTitle\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"609600\" y=\"3400000\"/><a:ext cx=\"10972800\" cy=\"1000000\"/></a:xfrm></p:spPr></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let content_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\" type=\"obj\"><p:cSld name=\"Title and Content\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title 1\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"609600\" y=\"365125\"/><a:ext cx=\"10972800\" cy=\"1143000\"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Content Placeholder 2\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"609600\" y=\"1600200\"/><a:ext cx=\"10972800\" cy=\"4525963\"/></a:xfrm></p:spPr></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let deck = build_deck_with_layouts(
+            12_192_000,
+            6_858_000,
+            &[
+                ("slideLayout1.xml", cover_layout.as_str()),
+                ("slideLayout2.xml", content_layout.as_str()),
+            ],
+            "slideLayout1.xml",
+            None,
+            false,
+        );
+        let original_pkg = Package::open(&deck).unwrap();
+        let original_slide1 = original_pkg.part("ppt/slides/slide1.xml").unwrap().to_vec();
+        let original_layout1 = original_pkg
+            .part("ppt/slideLayouts/slideLayout1.xml")
+            .unwrap()
+            .to_vec();
+        let original_layout2 = original_pkg
+            .part("ppt/slideLayouts/slideLayout2.xml")
+            .unwrap()
+            .to_vec();
+        let original_master = original_pkg
+            .part("ppt/slideMasters/slideMaster1.xml")
+            .unwrap()
+            .to_vec();
+
+        // 1) ImportOutline after cover slide
+        let imported = edit(
+            PresentationEditRequest {
+                data: deck.clone(),
+                operation: PresentationEditOperation::ImportOutline {
+                    after_slide_index: 0,
+                    slides: vec![PresentationSlideText {
+                        title: "Q4 Roadmap".to_owned(),
+                        body: "Milestone A\nMilestone B".to_owned(),
+                        notes: String::new(),
+                    }],
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let imported_pkg = Package::open(&imported).unwrap();
+        let imported_rels = parse_relationships(
+            imported_pkg
+                .part("ppt/slides/_rels/slide2.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        let layout_rel = imported_rels
+            .iter()
+            .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+            .expect("slideLayout relationship");
+        assert_eq!(layout_rel.target, "../slideLayouts/slideLayout2.xml");
+
+        let slide2_xml =
+            std::str::from_utf8(imported_pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
+        assert!(!slide2_xml.contains("txBox=\"1\""));
+        assert!(!slide2_xml.contains("cx=\"8229600\""));
+        assert!(!slide2_xml.contains("<a:xfrm"));
+        assert!(slide2_xml.contains("<p:spPr/>"));
+        assert!(slide2_xml.contains("<p:ph type=\"title\"/>"));
+        assert!(slide2_xml.contains("<p:ph idx=\"1\"/>"));
+
+        // Untouched parts must remain byte-for-byte identical.
+        assert_eq!(
+            imported_pkg.part("ppt/slides/slide1.xml").unwrap(),
+            original_slide1.as_slice()
+        );
+        assert_eq!(
+            imported_pkg
+                .part("ppt/slideLayouts/slideLayout1.xml")
+                .unwrap(),
+            original_layout1.as_slice()
+        );
+        assert_eq!(
+            imported_pkg
+                .part("ppt/slideLayouts/slideLayout2.xml")
+                .unwrap(),
+            original_layout2.as_slice()
+        );
+        assert_eq!(
+            imported_pkg
+                .part("ppt/slideMasters/slideMaster1.xml")
+                .unwrap(),
+            original_master.as_slice()
+        );
+
+        let inspected = edit(
+            PresentationEditRequest {
+                data: imported.clone(),
+                operation: PresentationEditOperation::Inspect { slide_index: 1 },
+            },
+            None,
+        )
+        .unwrap()
+        .slide
+        .unwrap();
+        assert_eq!(inspected.title, "Q4 Roadmap");
+        assert_eq!(inspected.body, "Milestone A\nMilestone B");
+        assert_no_dangling_internal_relationships(&imported);
+
+        // 2) Add after cover slide
+        let added = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Add {
+                    after_slide_index: 0,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let added_pkg = Package::open(&added).unwrap();
+        let added_rels =
+            parse_relationships(added_pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap())
+                .unwrap();
+        assert_eq!(
+            added_rels
+                .iter()
+                .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+                .unwrap()
+                .target,
+            "../slideLayouts/slideLayout2.xml"
+        );
+        let added_xml =
+            std::str::from_utf8(added_pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
+        assert!(!added_xml.contains("txBox=\"1\""));
+        assert!(!added_xml.contains("cx=\"8229600\""));
+        assert!(added_xml.contains("<p:spPr/>"));
+        assert_no_dangling_internal_relationships(&added);
+    }
+
+    #[test]
+    fn widescreen_blank_layout_import_outline_and_update_text_scale_fallback_geometry() {
+        let blank_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\" type=\"blank\"><p:cSld name=\"Blank\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let empty_slide1 = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"
+        );
+        let deck = build_deck_with_layouts(
+            12_192_000,
+            6_858_000,
+            &[("slideLayout1.xml", blank_layout.as_str())],
+            "slideLayout1.xml",
+            Some(empty_slide1.as_str()),
+            false,
+        );
+
+        let imported = edit(
+            PresentationEditRequest {
+                data: deck.clone(),
+                operation: PresentationEditOperation::ImportOutline {
+                    after_slide_index: 0,
+                    slides: vec![PresentationSlideText {
+                        title: "Blank Slide Title".to_owned(),
+                        body: "Blank Slide Body".to_owned(),
+                        notes: String::new(),
+                    }],
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let imported_pkg = Package::open(&imported).unwrap();
+        let imported_rels = parse_relationships(
+            imported_pkg
+                .part("ppt/slides/_rels/slide2.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            imported_rels
+                .iter()
+                .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+                .unwrap()
+                .target,
+            "../slideLayouts/slideLayout1.xml"
+        );
+        let slide2_xml =
+            std::str::from_utf8(imported_pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
+        assert!(slide2_xml.contains("x=\"609600\""));
+        assert!(slide2_xml.contains("cx=\"10972800\""));
+        assert!(!slide2_xml.contains("cx=\"8229600\""));
+
+        // UpdateText on a slide with missing shapes also uses sldSz-scaled fallback geometry.
+        let updated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::UpdateText {
+                    slide_index: 0,
+                    title: "Updated Title".to_owned(),
+                    body: "Updated Body".to_owned(),
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let updated_pkg = Package::open(&updated).unwrap();
+        let slide1_xml =
+            std::str::from_utf8(updated_pkg.part("ppt/slides/slide1.xml").unwrap()).unwrap();
+        assert!(slide1_xml.contains("x=\"609600\""));
+        assert!(slide1_xml.contains("cx=\"10972800\""));
+        assert!(!slide1_xml.contains("cx=\"8229600\""));
+    }
+
+    #[test]
+    fn sec_head_anchor_prefers_same_master_title_body_content_layout() {
+        let sec_head_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\" type=\"secHead\"><p:cSld name=\"Section Header\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Text\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let custom_content_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\" type=\"cust\"><p:cSld name=\"Custom Content\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Body\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"2\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let deck = build_deck_with_layouts(
+            12_192_000,
+            6_858_000,
+            &[
+                ("slideLayout1.xml", sec_head_layout.as_str()),
+                ("slideLayout2.xml", custom_content_layout.as_str()),
+            ],
+            "slideLayout1.xml",
+            None,
+            false,
+        );
+
+        let added = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Add {
+                    after_slide_index: 0,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&added).unwrap();
+        let rels =
+            parse_relationships(pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap()).unwrap();
+        assert_eq!(
+            rels.iter()
+                .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+                .unwrap()
+                .target,
+            "../slideLayouts/slideLayout2.xml"
+        );
+        let slide2_xml = std::str::from_utf8(pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
+        assert!(slide2_xml.contains("<p:ph type=\"body\" idx=\"2\"/>"));
+        assert!(!slide2_xml.contains("txBox=\"1\""));
+    }
+
+    #[test]
+    fn partial_title_only_layout_inherits_title_and_scales_fallback_body() {
+        let title_only_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\" type=\"titleOnly\"><p:cSld name=\"Title Only\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let deck = build_deck_with_layouts(
+            12_192_000,
+            6_858_000,
+            &[("slideLayout1.xml", title_only_layout.as_str())],
+            "slideLayout1.xml",
+            None,
+            false,
+        );
+
+        let imported = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::ImportOutline {
+                    after_slide_index: 0,
+                    slides: vec![PresentationSlideText {
+                        title: "Inherited Title".to_owned(),
+                        body: "Fallback Body".to_owned(),
+                        notes: String::new(),
+                    }],
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&imported).unwrap();
+        let slide2_xml = std::str::from_utf8(pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
+        assert!(slide2_xml.contains("<p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/>"));
+        assert!(slide2_xml.contains("cx=\"10972800\""));
+        assert!(!slide2_xml.contains("cx=\"8229600\""));
+    }
+
+    #[test]
+    fn strict_ooxml_cover_import_outline_prefers_content_layout_with_strict_namespaces() {
+        let cover_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\" type=\"title\"><p:cSld name=\"Title Slide\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"ctrTitle\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let content_layout = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\" type=\"obj\"><p:cSld name=\"Title and Content\"><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Content\"/><p:cNvSpPr/><p:nvPr><p:ph idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        let deck = build_deck_with_layouts(
+            12_192_000,
+            6_858_000,
+            &[
+                ("slideLayout1.xml", cover_layout.as_str()),
+                ("slideLayout2.xml", content_layout.as_str()),
+            ],
+            "slideLayout1.xml",
+            None,
+            true,
+        );
+
+        let imported = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::ImportOutline {
+                    after_slide_index: 0,
+                    slides: vec![PresentationSlideText {
+                        title: "Strict Title".to_owned(),
+                        body: "Strict Body".to_owned(),
+                        notes: String::new(),
+                    }],
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&imported).unwrap();
+        let rels =
+            parse_relationships(pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap()).unwrap();
+        let layout_rel = rels
+            .iter()
+            .find(|rel| rel.relationship_type.ends_with("/slideLayout"))
+            .unwrap();
+        assert_eq!(layout_rel.target, "../slideLayouts/slideLayout2.xml");
+        assert_eq!(
+            layout_rel.relationship_type,
+            format!("{STRICT_OFFICE_RELATIONSHIPS_NS}/slideLayout")
+        );
+        let slide2_xml = std::str::from_utf8(pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
+        assert!(slide2_xml.contains(STRICT_PRESENTATION_NS));
+        assert!(slide2_xml.contains(STRICT_DRAWING_NS));
+        assert!(!slide2_xml.contains("txBox=\"1\""));
+        assert!(!slide2_xml.contains("<a:xfrm"));
+        assert!(slide2_xml.contains("<p:spPr/>"));
+        assert_no_dangling_internal_relationships(&imported);
     }
 }
