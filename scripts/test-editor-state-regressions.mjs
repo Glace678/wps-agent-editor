@@ -3,7 +3,7 @@ import { PresentationFileSession } from '../src/lightweight-office/utils/present
 import { resolvePdfSaveTarget } from '../src/lightweight-office/pdf/pdf-save-target.ts'
 import { PresentationMotionController, extractPresentationSlideXml } from '../src/lightweight-office/editors/presentation-animation.ts'
 import { editableTextOnSlide } from '../src/lightweight-office/utils/presentation-editable-index.ts'
-import { bindNotepadPrintSnapshot } from '../src/lightweight-office/editors/text-editor/NotepadPrintSnapshot.tsx'
+import { createNotepadPrintController } from '../src/lightweight-office/editors/text-editor/notepad-print-controller.ts'
 import { pdfFitZoom } from '../src/lightweight-office/editors/pdf-view-layout.tsx'
 import { makeSlideshow } from '../tests/e2e/support/minimal-slideshow.ts'
 import { buildPresentationOutline } from '../src/lightweight-office/utils/presentation-outline.ts'
@@ -730,16 +730,49 @@ async function editHitsLeaveOffscreenSlidesLazy() {
   }
 }
 function printingAndFittingReadOnlyTheLiveSurface() {
-  const dom = new JSDOM('<pre></pre>'), el=dom.window.document.querySelector('pre')
+  const dom = new JSDOM('<!doctype html><html><body><div id="root">app</div></body></html>')
+  const prior = ['window', 'document'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)])
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document })
   try {
-    let draft='a', reads=0
-    const dispose=bindNotepadPrintSnapshot(dom.window,el,()=>{reads++;return draft})
-    draft='x'.repeat(120000)+'\r\nlatest'
-    assert.equal(el.textContent,'');assert.equal(reads,0)
-    dom.window.dispatchEvent(new dom.window.Event('beforeprint'));assert.equal(el.textContent,draft)
-    dom.window.dispatchEvent(new dom.window.Event('afterprint'));assert.equal(el.textContent,'');assert.equal(reads,1)
-    dispose();dom.window.dispatchEvent(new dom.window.Event('beforeprint'));assert.equal(reads,1)
-  } finally { dom.window.close() }
+    let draft = 'a', reads = 0
+    const controller = createNotepadPrintController({
+      getSnapshot: () => {
+        reads += 1
+        return {
+          text: draft,
+          lineEnding: 'crlf',
+          pageSetup: {
+            size: 'A4',
+            orientation: 'portrait',
+            margins: { top: 20, right: 20, bottom: 20, left: 20 },
+            header: '&f',
+            footer: 'Page &p',
+          },
+          displayName: 'notes.txt',
+        }
+      },
+    })
+    draft = 'x'.repeat(120000) + '\nlatest'
+    assert.equal(dom.window.document.querySelector('pre.notepad-print-document'), null)
+    assert.equal(reads, 0)
+    dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+    assert.equal(
+      dom.window.document.querySelector('pre.notepad-print-document')?.textContent,
+      'x'.repeat(120000) + '\r\nlatest',
+    )
+    dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+    assert.equal(dom.window.document.querySelector('pre.notepad-print-document'), null)
+    assert.equal(reads, 1)
+    controller.dispose()
+    dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+    assert.equal(reads, 1)
+  } finally {
+    for (const [k, desc] of prior) {
+      if (desc) Object.defineProperty(globalThis, k, desc)
+      else delete globalThis[k]
+    }
+    dom.window.close()
+  }
   const portrait={index:0,width:600,height:1000}, landscape={index:1,width:1000,height:600}
   const fit=(page,height,rotation=0,mode='page',layout='single')=>pdfFitZoom(mode,layout,rotation,page,900,height)
   assert.ok(fit(portrait,400)<fit(portrait,700));assert.ok(fit(portrait,700)<fit(landscape,700))

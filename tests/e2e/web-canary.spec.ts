@@ -406,11 +406,11 @@ test('opens, edits, and saves a granted text startup file through typed commands
   await expect(editor).toHaveValue('typed desktop bridge\n')
   await editor.fill('changed through Tauri')
   const print = page.locator('pre.notepad-print-document')
-  await expect(print).toHaveText('')
+  await expect(print).toHaveCount(0)
   await page.evaluate(() => window.dispatchEvent(new Event('beforeprint')))
   await expect(print).toHaveText('changed through Tauri')
   await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
-  await expect(print).toHaveText('')
+  await expect(print).toHaveCount(0)
   await editor.press(process.platform === 'darwin' ? 'Meta+s' : 'Control+s')
 
   await expect.poll(() => page.evaluate(() => (

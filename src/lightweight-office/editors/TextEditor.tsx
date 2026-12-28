@@ -1,7 +1,7 @@
 import { desktopApi } from '@/platform'
 import type { SelectionRange } from './text-editor/selection-types'
 import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepad-preview-projection'
-import { NotepadPrintSnapshot } from './text-editor/NotepadPrintSnapshot'
+import { createNotepadPrintController, type NotepadPrintController } from './text-editor/notepad-print-controller'
 import { errorMessage } from '@/platform/app-error'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
@@ -31,7 +31,6 @@ import { fontStretchValue } from './text-editor/format'
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
 import { convertClipboardPayloadToMarkdown, spliceMarkdownPaste } from './text-editor/clipboard-paste'
 import { elementForNode, rangeInsideRoot } from './text-editor/preview-dom'
-import { expandPrintTemplate } from './text-editor/print'
 import { NOTEPAD_FONT_POINT_TO_PIXEL } from './text-editor/zoom'
 import { useNotepadTableKeyboard } from './use-notepad-table-keyboard'
 import { useNotepadPointerSelection } from './use-notepad-pointer-selection'
@@ -190,6 +189,27 @@ export function TextEditor({
     header: '&f',
     footer: t('notepad.defaultFooter'),
   })
+  const pageSetupRef = useRef(pageSetup)
+  pageSetupRef.current = pageSetup
+  const printControllerRef = useRef<NotepadPrintController | null>(null)
+
+  useEffect(() => {
+    const controller = createNotepadPrintController({
+      getSnapshot: () => ({
+        text: textRef.current,
+        lineEnding: lineEndingRef.current,
+        pageSetup: pageSetupRef.current,
+        displayName: displayNameRef.current,
+      }),
+    })
+    printControllerRef.current = controller
+    return () => {
+      controller.dispose()
+      if (printControllerRef.current === controller) {
+        printControllerRef.current = null
+      }
+    }
+  }, [])
   const localizedDefaultsRef = useRef({
     language,
     untitled: t('notepad.untitled'),
@@ -1634,7 +1654,7 @@ export function TextEditor({
 
   const printDocument = useCallback(() => {
     setPageSetupOpen(false)
-    requestAnimationFrame(() => window.print())
+    printControllerRef.current?.triggerPrint()
   }, [])
 
   const requestSaveAs = useCallback(() => {
@@ -1870,9 +1890,6 @@ export function TextEditor({
       </div>
     )
   }
-
-  const printSize = `${pageSetup.size} ${pageSetup.orientation}`
-  const printMargins = `${pageSetup.margins.top}mm ${pageSetup.margins.right}mm ${pageSetup.margins.bottom}mm ${pageSetup.margins.left}mm`
 
   return (
     <div
@@ -2117,11 +2134,6 @@ export function TextEditor({
           <span className="min-w-[38px] flex-[0_1_86px] truncate border-l border-black/10 px-2 text-center dark:border-white/10" title={encodingLabel(encoding)}>{encodingLabel(encoding)}</span>
         </div>
       )}
-
-      <NotepadPrintSnapshot textRef={textRef} lineEndingRef={lineEndingRef} />
-      <div className="notepad-print-header" aria-hidden="true">{expandPrintTemplate(pageSetup.header, displayName)}</div>
-      <div className="notepad-print-footer" aria-hidden="true">{expandPrintTemplate(pageSetup.footer, displayName)}</div>
-      <style>{`@page { size: ${printSize}; margin: ${printMargins}; }`}</style>
 
       {goToOpen && (
         <GoToLineDialog
