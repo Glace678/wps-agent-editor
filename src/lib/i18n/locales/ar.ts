@@ -479,6 +479,8 @@ export const ar = {
     lineError: 'خطأ: {error}',
     collapse: 'طي',
     completed: 'مكتمل',
+    messageIncompleteError: 'غير مكتمل (خطأ)',
+    messageIncompleteCancelled: 'تمت المقاطعة',
     documentOperationExecuted: 'تم تنفيذ عملية المستند',
     documentOperationsCompleted: 'اكتملت {count} من عمليات المستند',
     editAgent: 'تحرير {agent}',

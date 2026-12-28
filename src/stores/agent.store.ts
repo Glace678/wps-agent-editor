@@ -712,6 +712,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       timestamp: message.timestamp ?? Date.now(),
       streamingRunId: undefined,
       streamingOwnerRunId: undefined,
+      incomplete: undefined,
     }
     let nextList: ChatMessage[]
     if (index < 0) {
@@ -733,7 +734,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
     }
   }),
-  settleStreamingMessages: (runId, _outcome) => set((state) => {
+  settleStreamingMessages: (runId, outcome) => set((state) => {
     if (runId) markRunClosed(runId)
     const messages = { ...state.messages }
     let changed = false
@@ -745,7 +746,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       messages[agentId] = current.flatMap((message) => {
         if (!targets(message)) return [message]
         if (!message.content.trim()) return []
-        return [{ ...message, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+        return [{
+          ...message,
+          streamingRunId: undefined,
+          streamingOwnerRunId: undefined,
+          incomplete: outcome,
+        }]
       })
     }
     return changed ? { messages } : state

@@ -479,6 +479,8 @@ export const ru = {
     lineError: 'Ошибка: {error}',
     collapse: 'Свернуть',
     completed: 'Завершено',
+    messageIncompleteError: 'Не завершено (ошибка)',
+    messageIncompleteCancelled: 'Прервано',
     documentOperationExecuted: 'Операция с документом выполнена',
     documentOperationsCompleted: 'Завершено операций с документом: {count}',
     editAgent: 'Изменить {agent}',

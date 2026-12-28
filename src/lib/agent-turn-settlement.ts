@@ -252,6 +252,19 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
   })
 }
 
+/**
+ * Filters out failed partial assistant replies (`incomplete === 'error'`) and
+ * in-flight streaming placeholders before sending conversation history to the
+ * backend model so truncated error fragments never pollute subsequent turns.
+ */
+export function buildModelRequestMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+  return messages.filter((message) => {
+    if (message.streamingRunId) return false
+    if (message.role === 'assistant' && message.incomplete === 'error') return false
+    return true
+  })
+}
+
 function lastPersistableMessage(messages: readonly ChatMessage[]): ChatMessage | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]

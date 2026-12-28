@@ -479,6 +479,8 @@ export const ja = {
     lineError: 'エラー：{error}',
     collapse: '折りたたむ',
     completed: '完了',
+    messageIncompleteError: '未完了（エラー）',
+    messageIncompleteCancelled: '中断されました',
     documentOperationExecuted: '文書操作を実行しました',
     documentOperationsCompleted: '{count} 件の文書操作が完了しました',
     editAgent: '{agent} を編集',

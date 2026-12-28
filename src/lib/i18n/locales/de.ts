@@ -479,6 +479,8 @@ export const de = {
     lineError: 'Fehler: {error}',
     collapse: 'Einklappen',
     completed: 'Abgeschlossen',
+    messageIncompleteError: 'Unvollständig (Fehler)',
+    messageIncompleteCancelled: 'Unterbrochen',
     documentOperationExecuted: 'Dokumentoperation ausgeführt',
     documentOperationsCompleted: '{count} Dokumentoperationen abgeschlossen',
     editAgent: '{agent} bearbeiten',

@@ -90,6 +90,8 @@ export interface ChatMessage {
   streamingRunId?: string
   /** Owning run of this transient invocation; never persisted. */
   streamingOwnerRunId?: string
+  /** Marks a partial assistant reply that ended early due to an error or user cancellation. */
+  incomplete?: 'error' | 'cancelled'
 }
 
 /** Provider-reported prompt-cache usage. A rate is never estimated as measured. */

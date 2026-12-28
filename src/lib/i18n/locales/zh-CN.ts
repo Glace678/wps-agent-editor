@@ -479,6 +479,8 @@ export const zhCN = {
     lineError: '错误：{error}',
     collapse: '收起',
     completed: '已完成',
+    messageIncompleteError: '未完成（请求失败）',
+    messageIncompleteCancelled: '已中断',
     documentOperationExecuted: '已执行文档操作',
     documentOperationsCompleted: '已完成 {count} 项文档操作',
     editAgent: '编辑 {agent}',

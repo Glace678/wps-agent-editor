@@ -479,6 +479,8 @@ export const pt = {
     lineError: 'Erro: {error}',
     collapse: 'Recolher',
     completed: 'Concluído',
+    messageIncompleteError: 'Incompleto (erro)',
+    messageIncompleteCancelled: 'Interrompido',
     documentOperationExecuted: 'Operação de documento executada',
     documentOperationsCompleted: '{count} operações de documento concluídas',
     editAgent: 'Editar {agent}',

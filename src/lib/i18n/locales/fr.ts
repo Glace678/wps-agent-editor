@@ -479,6 +479,8 @@ export const fr = {
     lineError: 'Erreur : {error}',
     collapse: 'Réduire',
     completed: 'Terminé',
+    messageIncompleteError: 'Incomplet (erreur)',
+    messageIncompleteCancelled: 'Interrompu',
     documentOperationExecuted: 'Opération de document exécutée',
     documentOperationsCompleted: '{count} opérations de document terminées',
     editAgent: 'Modifier {agent}',

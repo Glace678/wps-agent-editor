@@ -32,6 +32,7 @@ import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
 import {
+  buildModelRequestMessages,
   canApplyConversationDeleteClear,
   canApplyConversationLoad,
   createStopIntentLatch,
@@ -45,6 +46,7 @@ import {
 } from '@/lib/agent-turn-settlement'
 import {
   type ActiveAgentRunMeta,
+  cleanupAgentSidebarOnUnmount,
   clearLastConversationId,
   clearLastConversationIdIfMatches,
   flushActiveAgentRun,
@@ -163,29 +165,27 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [addCollaborationEventBatch])
 
   useEffect(() => () => {
-    if (streamFlushRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(streamFlushRafRef.current)
-      streamFlushRafRef.current = null
-    }
-    if (streamFlushTimerRef.current !== null) {
-      clearTimeout(streamFlushTimerRef.current)
-      streamFlushTimerRef.current = null
-    }
-    pendingStreamDeltasRef.current.clear()
-    flushPendingCollaborationEvents()
-    const currentRunId = useAgentStore.getState().activeRunId
-    if (currentRunId) {
-      stopLatchRef.current.latch(currentRunId)
-      documentBridge.endRun(currentRunId)
-      useAgentStore.getState().settleStreamingMessages(currentRunId, 'cancelled')
-      useAgentStore.getState().setActiveRunId(null)
-      if (isTauriAvailable()) {
-        void desktopApi.agents.cancel(currentRunId).catch((error) => {
-          console.warn('[AgentSidebar] Failed to cancel active run on unmount:', error)
-        })
-      }
-    }
-  }, [flushPendingCollaborationEvents])
+    cleanupAgentSidebarOnUnmount({
+      flushPendingStreamDeltas,
+      flushPendingCollaborationEvents,
+      getActiveRunId: () => useAgentStore.getState().activeRunId,
+      getIsRunning: () => useAgentStore.getState().isRunning,
+      getIsStopping: () => useAgentStore.getState().isStopping,
+      latchStop: (runId) => stopLatchRef.current.latch(runId),
+      endRun: (runId) => documentBridge.endRun(runId),
+      settleStreamingMessages: (runId, outcome) => useAgentStore.getState().settleStreamingMessages(runId, outcome),
+      setActiveRunId: (runId) => useAgentStore.getState().setActiveRunId(runId),
+      setIsRunning: (running) => useAgentStore.getState().setIsRunning(running),
+      setIsStopping: (stopping) => useAgentStore.getState().setIsStopping(stopping),
+      cancelRun: (runId) => {
+        if (isTauriAvailable()) {
+          void desktopApi.agents.cancel(runId).catch((error) => {
+            console.warn('[AgentSidebar] Failed to cancel active run on unmount:', error)
+          })
+        }
+      },
+    })
+  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
 
   useEffect(() => {
     const flushOnVisibilityOrOcclusion = () => {
@@ -607,7 +607,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         executeChat: async () => {
           const { result } = await desktopApi.agents.chat({
             agentId: activeAgentId,
-            messages: history,
+            messages: buildModelRequestMessages(history),
             conversationId,
             runId,
             onEvent: handleSingleAgentEvent,
