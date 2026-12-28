@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import ExcelJS from 'exceljs'
+import { JSDOM } from 'jsdom'
+import * as coreEsm from '@fortune-sheet/core'
 import {
   FormulaCache,
   defaultContext,
@@ -8,7 +14,17 @@ import {
   selectionCache,
   type Sheet,
 } from '@fortune-sheet/core'
+import { showPasteHint } from '../src/lib/clipboard-paste'
+import {
+  EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT,
+  isImageOnlyClipboardData,
+  readExcelClipboardForPaste,
+} from '../src/lightweight-office/utils/excel-clipboard-paste'
 import { sheetsToXlsxBuffer } from '../src/lightweight-office/utils/xlsx-convert'
+
+const require = createRequire(import.meta.url)
+const coreCjs = require('@fortune-sheet/core') as typeof coreEsm
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function makeGrid(rows: number, cols: number) {
   return Array.from({ length: rows }, () => Array.from({ length: cols }, () => null as unknown))
@@ -160,7 +176,268 @@ async function main() {
     }
   }
 
+function makeHtmlPasteEvent(html: string, plain = '') {
+  return {
+    clipboardData: {
+      files: [],
+      getData(type: string) {
+        if (type === 'text/html') {
+          return html
+        }
+        if (type === 'text/plain') {
+          return plain
+        }
+        return ''
+      },
+    },
+    preventDefault() {},
+    stopPropagation() {},
+  } as unknown as ClipboardEvent
+}
+
+async function withDom<T>(fn: (dom: InstanceType<typeof JSDOM>) => Promise<T> | T): Promise<T> {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  const prevDoc = globalThis.document
+  globalThis.document = dom.window.document
+  try {
+    return await fn(dom)
+  } finally {
+    if (prevDoc === undefined) {
+      Reflect.deleteProperty(globalThis, 'document')
+    } else {
+      globalThis.document = prevDoc
+    }
+    dom.window.close()
+  }
+}
+
+async function runHtmlStyleTrailingNewlineRegression() {
+  const html = [
+    '<style>.xl65',
+    '\t{mso-style-parent:style0;',
+    '\tcolor:#ff0000;',
+    '\tfont-weight:700;',
+    '\tcolonless-line',
+    '\t}',
+    '--></style>',
+    '<table><tr><td class="xl65">StyledCell</td></tr></table>',
+  ].join('\n')
+
+  await withDom(() => {
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx = makeContext(6, 6)
+      ctx.formulaCache = new core.FormulaCache()
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(html))
+      const cell = ctx.luckysheetfile[0].data?.[0]?.[0]
+      assert.ok(cell, `${label}: .xl65 cell should be written`)
+      assert.equal(cell.v, 'StyledCell', `${label}: .xl65 cell value`)
+      assert.equal(cell.fc, '#ff0000', `${label}: .xl65 trimmed color`)
+      assert.equal(cell.bl, 1, `${label}: .xl65 bold weight`)
+    }
+  })
+  console.log('PASS  .xl65 CSS rule with trailing newline and colonless line pastes without TypeError')
+}
+
+async function runTdRuleWithoutVerticalAlignRegression() {
+  const htmlWithoutVt = [
+    '<style>td',
+    '\t{color:#112233;',
+    '\tfont-size:11pt;}',
+    '--></style>',
+    '<table><tr><td>NoVerticalAlign</td></tr></table>',
+  ].join('\n')
+  const htmlWithVt = [
+    '<style>td',
+    '\t{color:#112233;',
+    '\tvertical-align:middle;}',
+    '--></style>',
+    '<table><tr><td>MiddleAligned</td></tr></table>',
+  ].join('\n')
+
+  await withDom(() => {
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx1 = makeContext(6, 6)
+      ctx1.formulaCache = new core.FormulaCache()
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx1, makeHtmlPasteEvent(htmlWithoutVt))
+      const cell1 = ctx1.luckysheetfile[0].data?.[0]?.[0]
+      assert.ok(cell1, `${label}: td without vertical-align should paste`)
+      assert.equal(cell1.v, 'NoVerticalAlign', `${label}: td without vertical-align value`)
+      assert.equal(cell1.vt, 1, `${label}: td without vertical-align defaults to top (1)`)
+
+      const ctx2 = makeContext(6, 6)
+      ctx2.formulaCache = new core.FormulaCache()
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx2, makeHtmlPasteEvent(htmlWithVt))
+      const cell2 = ctx2.luckysheetfile[0].data?.[0]?.[0]
+      assert.ok(cell2, `${label}: td with vertical-align:middle should paste`)
+      assert.equal(cell2.v, 'MiddleAligned', `${label}: td with vertical-align value`)
+      assert.equal(cell2.vt, 0, `${label}: td with vertical-align:middle maps to middle (0)`)
+    }
+  })
+  console.log('PASS  td CSS rule without vertical-align pastes cleanly without null.length crash')
+}
+
+async function runRowspanOverflowRegression() {
+  const html = [
+    '<table>',
+    '<tr><td rowspan="5">MergedOverrun</td><td>R0C1</td></tr>',
+    '<tr><td rowspan="3">R1C1Overrun</td></tr>',
+    '</table>',
+  ].join('')
+
+  await withDom(() => {
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx = makeContext(8, 6)
+      ctx.formulaCache = new core.FormulaCache()
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(html))
+      const sheetData = ctx.luckysheetfile[0].data
+      assert.ok(sheetData, `${label}: sheet data exists`)
+      const topMerged = sheetData[0]?.[0]
+      const bottomMerged = sheetData[1]?.[0]
+      const rightRow0 = sheetData[0]?.[1]
+      const rightRow1 = sheetData[1]?.[1]
+      assert.ok(topMerged, `${label}: row 0 col 0 written`)
+      assert.equal(topMerged.v, 'MergedOverrun', `${label}: merged cell text`)
+      assert.deepEqual(topMerged.mc, { rs: 2, cs: 1, r: 0, c: 0 }, `${label}: mc.rs clamped to 2`)
+      assert.deepEqual(bottomMerged?.mc, { r: 0, c: 0 }, `${label}: row 1 col 0 backfilled`)
+      assert.equal(rightRow0?.v, 'R0C1', `${label}: row 0 col 1 written`)
+      assert.equal(rightRow1?.v, 'R1C1Overrun', `${label}: row 1 col 1 written`)
+      assert.equal(rightRow1?.mc, undefined, `${label}: single-row clamped rowspan omits mc`)
+    }
+  })
+  console.log('PASS  rowspan exceeding HTML table row count clamps mc.rs without out-of-bounds crash')
+}
+
+async function runPureImageClipboardFeedbackRegression() {
+  await withDom(async (dom) => {
+    // Seed a stale Fortune internal copy table to confirm image-only clipboard
+    // does NOT silently paste stale internal table content.
+    const staleCopy = dom.window.document.createElement('div')
+    staleCopy.id = 'fortune-copy-content'
+    staleCopy.innerHTML = '<table data-type="fortune-copy-action-table"><tr><td>Stale</td></tr></table>'
+    dom.window.document.body.appendChild(staleCopy)
+
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const mockClipboard = {
+      async read() {
+        return [
+          {
+            types: ['image/png'],
+            async getType() {
+              return new Blob(['fake-png'], { type: 'image/png' })
+            },
+          },
+        ]
+      },
+      async readText() {
+        return ''
+      },
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: mockClipboard },
+    })
+
+    try {
+      const payload = await readExcelClipboardForPaste()
+      assert.deepEqual(payload, { html: '', text: '', hasImage: true })
+
+      const textOnlyPayload = await readExcelClipboardForPaste({ textOnly: true })
+      assert.deepEqual(textOnlyPayload, { html: '', text: '', hasImage: true })
+    } finally {
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        Reflect.deleteProperty(globalThis, 'navigator')
+      }
+    }
+
+    assert.equal(
+      isImageOnlyClipboardData({
+        getData() {
+          return ''
+        },
+        files: [{ type: 'image/png' }],
+      }),
+      true,
+      'pure image/png file clipboard should be detected as image-only',
+    )
+    assert.equal(
+      isImageOnlyClipboardData({
+        getData() {
+          return ''
+        },
+        files: [],
+        items: [{ type: 'image/png' }],
+      }),
+      true,
+      'pure image/png item clipboard should be detected as image-only',
+    )
+    assert.equal(
+      isImageOnlyClipboardData({
+        getData(type: string) {
+          if (type === 'text/html') {
+            return '<table><tr><td>ExcelCell</td></tr></table>'
+          }
+          return ''
+        },
+        files: [{ type: 'image/png' }],
+      }),
+      false,
+      'mixed text/html + image/png clipboard must not be treated as image-only',
+    )
+
+    const scheduledTimers: ReturnType<typeof setTimeout>[] = []
+    const origSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+      const handle = origSetTimeout(...args)
+      scheduledTimers.push(handle)
+      return handle
+    }) as typeof setTimeout
+    try {
+      showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
+      const hintEl = dom.window.document.getElementById('officeagentic-paste-hint')
+      assert.ok(hintEl, 'status hint element should be rendered')
+      assert.equal(hintEl.getAttribute('role'), 'status')
+      assert.equal(
+        hintEl.textContent,
+        '当前电子表格暂不支持直接粘贴剪贴板图片，请使用插入图片功能',
+      )
+    } finally {
+      for (const handle of scheduledTimers) {
+        clearTimeout(handle)
+      }
+      globalThis.setTimeout = origSetTimeout
+    }
+  })
+
+  const excelSrc = readFileSync(
+    path.join(root, 'src', 'lightweight-office', 'editors', 'ExcelEditor.tsx'),
+    'utf8',
+  )
+  assert.match(excelSrc, /if\s*\(payload\.hasImage\)\s*\{\s*showPasteHint\(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT\)/)
+  assert.match(excelSrc, /if\s*\(isImageOnlyClipboardData\(event\.clipboardData\)\)\s*\{\s*event\.preventDefault\(\)\s*showPasteHint\(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT\)/)
+  console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
+
+  await runHtmlStyleTrailingNewlineRegression()
+  await runTdRuleWithoutVerticalAlignRegression()
+  await runRowspanOverflowRegression()
+  await runPureImageClipboardFeedbackRegression()
 }
 
 main().catch((err) => {
