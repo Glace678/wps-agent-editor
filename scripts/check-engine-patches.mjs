@@ -34,6 +34,24 @@ const committedPatches = [
 for (const patchFile of committedPatches) {
   check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
 }
+const patchesDir = path.join(root, 'patches')
+const committedPatchSet = new Set(committedPatches)
+const discoveredPatches = existsSync(patchesDir)
+  ? readdirSync(patchesDir)
+      .filter((name) => name.endsWith('.patch'))
+      .sort()
+      .map((name) => `patches/${name}`)
+  : []
+for (const patchFile of discoveredPatches) {
+  check(
+    committedPatchSet.has(patchFile),
+    `unregistered engine patch in patches/: ${patchFile} — register it in scripts/check-engine-patches.mjs`,
+  )
+}
+check(
+  discoveredPatches.length === committedPatches.length,
+  `patches/ count (${discoveredPatches.length}) does not match committedPatches (${committedPatches.length})`,
+)
 
 // 2. Installed versions match the versions the patches were generated against.
 check(
@@ -83,6 +101,27 @@ for (const file of [
       && /Math\.min\([CA]\.marginLeft,\s*Math\.abs\([CA]\.textIndent\)\)/.test(source),
     `pptx-renderer patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+const pptxViewerTypesTarget = path.join(pptxDist, 'types', 'core', 'Viewer.d.ts')
+const pptxViewerTypesSource = existsSync(pptxViewerTypesTarget) ? readText(pptxViewerTypesTarget) : ''
+check(
+  pptxViewerTypesSource.includes('maxMediaCacheBytes?: number;')
+    && pptxViewerTypesSource.includes('export interface MediaCacheSnapshot')
+    && pptxViewerTypesSource.includes('export interface EvictMediaCacheOptions')
+    && pptxViewerTypesSource.includes('export interface MediaCacheEvictionResult')
+    && pptxViewerTypesSource.includes('snapshotMediaCache(): MediaCacheSnapshot;')
+    && pptxViewerTypesSource.includes('evictMediaCache(snapshot: MediaCacheSnapshot, options?: EvictMediaCacheOptions): MediaCacheEvictionResult;'),
+  'pptx-renderer patch markers missing from dist/types/core/Viewer.d.ts',
+)
+for (const typeFile of ['index.d.ts', 'index.d.cts']) {
+  const typeTarget = path.join(pptxDist, 'types', typeFile)
+  const typeSource = existsSync(typeTarget) ? readText(typeTarget) : ''
+  check(
+    typeSource.includes('MediaCacheSnapshot')
+      && typeSource.includes('EvictMediaCacheOptions')
+      && typeSource.includes('MediaCacheEvictionResult'),
+    `pptx-renderer patch markers missing from dist/types/${typeFile}`,
   )
 }
 
@@ -401,6 +440,25 @@ for (const file of ['index.esm.js', 'index.js']) {
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
+const fortuneCoreFormulaTypesTarget = path.join(fortuneCoreDist, 'modules', 'formula.d.ts')
+const fortuneCoreFormulaTypesSource = existsSync(fortuneCoreFormulaTypesTarget)
+  ? readText(fortuneCoreFormulaTypesTarget)
+  : ''
+check(
+  fortuneCoreFormulaTypesSource.includes('editedSheetName?: string, isSameSheet?: boolean')
+    && fortuneCoreFormulaTypesSource.includes('export declare function rewriteFormulaSheetNames('),
+  '@fortune-sheet/core patch markers missing from dist/modules/formula.d.ts',
+)
+const fortuneCoreSortTypesTarget = path.join(fortuneCoreDist, 'modules', 'sort.d.ts')
+const fortuneCoreSortTypesSource = existsSync(fortuneCoreSortTypesTarget)
+  ? readText(fortuneCoreSortTypesTarget)
+  : ''
+check(
+  fortuneCoreSortTypesSource.includes(
+    'export declare function sortSelection(ctx: Context, isAsc: boolean, colIndex?: number, hasHeader?: boolean): void;',
+  ),
+  '@fortune-sheet/core patch markers missing from dist/modules/sort.d.ts',
+)
 
 const formulaParserRoot = path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser')
 const formulaParserOperators = [
@@ -465,7 +523,35 @@ for (const dir of ['es', 'lib']) {
     cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
+  const fnFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'formula-function.js')
+  const fnSrc = existsSync(fnFile) ? readText(fnFile) : ''
+  const fnBaseMarkers = fnSrc.includes('var ERROR_INSPECTING_FORMULAS =')
+    && fnSrc.includes('if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0)')
+    && fnSrc.includes('callArgs[0] = normalizedError;')
+  if (dir === 'es') {
+    check(
+      fnBaseMarkers
+        && fnSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
+        && fnSrc.includes('toFormulaError(callArgs[0])')
+        && fnSrc.includes('formulajsLib[symbolParts[0]].apply(formulajsLib, callArgs)'),
+      `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/formula-function.js`,
+    )
+  } else {
+    check(
+      fnBaseMarkers
+        && fnSrc.includes('(0, _error.toFormulaError)(callArgs[0])')
+        && fnSrc.includes('formulajs[symbolParts[0]].apply(formulajs, callArgs)'),
+      `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/formula-function.js`,
+    )
+  }
 }
+const supportedFormulasFile = path.join(formulaParserRoot, 'es', 'supported-formulas.js')
+const supportedFormulasSrc = existsSync(supportedFormulasFile) ? readText(supportedFormulasFile) : ''
+check(
+  supportedFormulasSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
+    && supportedFormulasSrc.includes('Object.keys(formulajsLib)'),
+  '@fortune-sheet/formula-parser patch markers missing from es/supported-formulas.js',
+)
 
 const formulajsLib = path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib')
 const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.js'))
