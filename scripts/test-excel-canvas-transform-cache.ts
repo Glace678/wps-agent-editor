@@ -636,6 +636,55 @@ try {
     assert.equal(metrics.deleteCalls.length, 0)
   }
 
+  // -------------------------------------------------------------------------
+  // 7. Dark-mode cell with skipped default-bg fillRect preserves dataBar color
+  //    while merged unstyled cell white fillRect still repaints #000000
+  // -------------------------------------------------------------------------
+  {
+    darkModeEnabled = true
+    const { ctx, metrics } = createMockContext({
+      initialMatrix: { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 },
+    })
+    const cells = [
+      [
+        { fc: '#000000' }, // (0,0) unstyled bg + dataBar fillRect (no default #ffffff fillRect)
+        null, // (0,1) merged unstyled cell that still paints default #ffffff background
+      ],
+    ]
+    const canvas = makeCanvasInstance(ctx, cells)
+
+    cellRenderHook = function (row: unknown, col: unknown) {
+      const r = Number(row)
+      const c = Number(col)
+      if (r === 0 && c === 0) {
+        // Default background fillRect was skipped; first fillRect is a conditional dataBar.
+        ctx.fillStyle = '#63c384'
+        ctx.fillRect(2, 2, 60, 16)
+        ctx.fillStyle = '#000000'
+        ctx.fillText('databar-cell', 10.13, 14.17)
+      } else if (r === 0 && c === 1) {
+        // Merged unstyled cell paints #ffffff background to cover interior gridlines.
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(100, 0, 200, 40)
+      }
+    }
+
+    drawMainHook = function () {
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, 800, 600)
+      this.cellRender(0, 0, 0, 0, 100, 20, 0, ctx, null, null)
+      this.cellRender(0, 1, 100, 0, 300, 40, 0, ctx, null, null)
+    }
+
+    canvas.drawMain()
+    assert.deepEqual(
+      metrics.fillRects.map((rect) => rect.fillStyle),
+      ['#000000', '#63c384', '#000000'],
+      'skipped default-bg must not clobber dataBar fillRect, while merged #ffffff still paints #000000',
+    )
+    assert.equal(metrics.fillTexts[0].fillStyle, '#f5f5f5', 'pure black text on dark cell still lifts to #f5f5f5')
+  }
+
   console.log('PASS  Excel canvas transform cache and zero-delete context wrappers verified')
 } finally {
   proto.drawMain = savedDrawMain

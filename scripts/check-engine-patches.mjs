@@ -298,7 +298,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
       && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1')
       && content.includes('getHistoryDepth: function getHistoryDepth()')
-      && content.includes('clearRedoHistory: function clearRedoHistory()'),
+      && content.includes('clearRedoHistory: function clearRedoHistory()')
+      && content.includes('tableCanvasRef.current = tableCanvas;')
+      && content.includes('tableCanvas.sheetCtx = context;'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -396,7 +398,19 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
-      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)')
+      && content.includes('var cfComputeCache = new WeakMap();')
+      && content.includes('var cSet = cArr != null ? new Set(cArr) : null;')
+      && content.includes('var borderSpatialIndexCache = new WeakMap();')
+      && content.includes('function getBorderSpatialIndex(borderInfo)')
+      && content.includes('function getMergeSpatialIndex(mergeMap)')
+      && content.includes('function clearMergedBorderEdge(')
+      && content.includes('this._overflowCacheFlowdata = null;')
+      && content.includes('var flushGridSegments = function flushGridSegments(segments)')
+      && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && content.includes('var baselineMeasureCache = Object.create(null);')
+      && content.includes('var cachedSupportBoundingBox = null;'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
