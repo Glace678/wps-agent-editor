@@ -1,10 +1,55 @@
 export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
 
+export type DocumentReadMode = 'outline' | 'slice' | 'search'
+
+export type LocateErrorCode = 'NOT_FOUND' | 'STALE_VERSION' | 'UNAUTHORIZED' | 'UNSUPPORTED_TARGET'
+
+export interface DocumentNormalizedRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface DocVersionKey {
+  documentGeneration: number
+  revision: number
+  fileLen?: number
+  modifiedNanos?: string | number
+}
+
+export interface StableNodeRef {
+  kind?:
+    | 'word-block'
+    | 'word-heading'
+    | 'word-table'
+    | 'pdf-page'
+    | 'pdf-rect'
+    | 'excel-cell'
+    | 'excel-range'
+    | 'text-line'
+  id?: string
+  blockIndex?: number
+  tableIndex?: number
+  sectionHeading?: string
+  occurrence?: number
+  page?: number
+  bbox?: DocumentNormalizedRect
+  sheet?: string
+  range?: string
+  row?: number
+  col?: number
+  line?: number
+  column?: number
+  textHash?: string
+}
+
 export interface AgentEditCommand {
   action:
     | 'insertText'
     | 'replaceText'
     | 'readDocument'
+    | 'locateDocument'
     | 'appendParagraph'
     | 'formatText'
     | 'editTable'
@@ -15,6 +60,18 @@ export interface AgentEditCommand {
     | 'insertCodeText'
     | 'replaceCodeRange'
     | 'deleteCodeRange'
+  mode?: DocumentReadMode
+  sectionHeading?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  stableRef?: StableNodeRef | string
+  expectedVersion?: DocVersionKey | string
+  filePath?: string
+  page?: number
+  bbox?: DocumentNormalizedRect
+  searchText?: string
+  activateTabIfOpen?: boolean
   text?: string
   search?: string
   replace?: string
@@ -86,6 +143,7 @@ export type DocumentOperationKind =
   | 'set-cell'
   | 'set-cells'
   | 'read-document'
+  | 'locate-document'
 
 export interface DocumentPosition {
   line?: number
@@ -255,4 +313,5 @@ export interface PdfDocumentBridgeAdapter {
   beginBatch?: () => Promise<void> | void
   endBatch?: () => Promise<void> | void
   goToPage?: (page: number) => void
+  getPageCount?: () => number
 }

@@ -2,6 +2,7 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { SuperDocInstance } from '@superdoc-dev/react'
 import type {
   AgentEditCommand,
+  DocVersionKey,
   DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
@@ -12,8 +13,14 @@ import type {
   DocumentRange,
   PdfDocumentBridgeAdapter,
   PdfReplaceTextOptions,
+  StableNodeRef,
 } from '@/types/document'
 import { generateDocumentPreview } from './document-preview'
+import {
+  docVersionMatches,
+  readonlyDocumentLocator,
+  registerReadonlyLocatorBridgeProvider,
+} from './readonly-locator'
 import { LiveOperationQueue } from './live-operation-queue'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
@@ -191,12 +198,29 @@ interface RunTarget {
 const runTargets = new Map<string, RunTarget>()
 const runRevisions = new Map<string, number>()
 let documentGeneration = 0
+let documentFileMeta: { fileLen?: number; modifiedNanos?: string | number } | null = null
+
+function isReadOnlyAction(action: AgentEditCommand['action']): boolean {
+  return action === 'readDocument' || action === 'locateDocument'
+}
+
+function getCurrentDocVersion(): DocVersionKey {
+  return {
+    documentGeneration,
+    revision: state.revision,
+    ...(documentFileMeta?.fileLen !== undefined ? { fileLen: documentFileMeta.fileLen } : {}),
+    ...(documentFileMeta?.modifiedNanos !== undefined
+      ? { modifiedNanos: documentFileMeta.modifiedNanos }
+      : {}),
+  }
+}
 
 function changeIdentity(kind: DocKind, filePath: string | null): void {
   const samePath = state.filePath === filePath
     || (state.filePath !== null && filePath !== null && isSamePath(state.filePath, filePath))
   if (state.kind === kind && samePath) return
   documentGeneration += 1
+  documentFileMeta = null
   operationQueue.clear()
   runRevisions.clear()
   agentMutating = false
@@ -313,7 +337,9 @@ function excelPositionFromTarget(
 }
 
 function positionForCommand(command: AgentEditCommand): DocumentPosition | undefined {
-  if (command.action === 'readDocument') return undefined
+  if (isReadOnlyAction(command.action)) {
+    return undefined
+  }
   if (typeof command.line === 'number' && typeof command.column === 'number') {
     return { line: command.line, column: command.column }
   }
@@ -668,7 +694,9 @@ export const documentBridge = {
 
     if (state.kind === 'word') {
       const position = target.position
-      if (!position && !target.searchText) return false
+      if (!position && !target.searchText && target.blockIndex === undefined) {
+        return false
+      }
       emitDocumentEvent('cursor-moved', locateCommand, {
         position,
         text: target.searchText,
@@ -867,6 +895,14 @@ export const documentBridge = {
     return documentGeneration
   },
 
+  getDocVersion(): DocVersionKey {
+    return getCurrentDocVersion()
+  },
+
+  setDocumentFileMeta(meta: { fileLen?: number; modifiedNanos?: string | number } | null): void {
+    documentFileMeta = meta ? { ...meta } : null
+  },
+
   isRunCancelled(runId?: string): boolean {
     return operationQueue.isCancelled(runId)
   },
@@ -906,7 +942,14 @@ export const documentBridge = {
     latchBoundGeneration()
     const generation = boundTarget ? (boundTarget.generation ?? documentGeneration) : documentGeneration
     const target = boundTarget ? boundTarget.filePath : state.filePath
+    const isCrossTabLocate = operation.action === 'locateDocument'
+      && typeof operation.filePath === 'string'
+      && operation.filePath.trim().length > 0
+      && (!state.filePath || !isSamePath(operation.filePath, state.filePath))
     const stillCurrent = () => {
+      if (isCrossTabLocate) {
+        return !operationQueue.isCancelled(operation.runId)
+      }
       if (hasRunId && !boundTarget) return false
       latchBoundGeneration()
       const expectedGen = boundTarget ? boundTarget.generation : generation
@@ -924,7 +967,7 @@ export const documentBridge = {
             ? runRevisions.get(operation.runId)
             : undefined
         if (
-          operation.action !== 'readDocument'
+          !isReadOnlyAction(operation.action)
           && expectedRevision !== undefined
           && expectedRevision !== state.revision
         ) {
@@ -936,7 +979,7 @@ export const documentBridge = {
           return { success: false, operationId, revision: state.revision, error: message }
         }
         if (
-          operation.action !== 'readDocument'
+          !isReadOnlyAction(operation.action)
           && state.kind === 'excel'
           && isExcelWorkbookEditingCell(state.workbook)
         ) {
@@ -962,7 +1005,7 @@ export const documentBridge = {
         })
         let appliedMutation = false
         let excelMutatedOrRolledBack = false
-        const isMutatingOp = operation.action !== 'readDocument'
+        const isMutatingOp = !isReadOnlyAction(operation.action)
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
@@ -997,7 +1040,7 @@ export const documentBridge = {
           }
           if (!normalized.success) {
             if (
-              operation.action !== 'readDocument'
+              !isReadOnlyAction(operation.action)
               && normalized.changed === true
               && normalized.rolledBack !== true
             ) {
@@ -1006,7 +1049,7 @@ export const documentBridge = {
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
             }
             if (
-              operation.action !== 'readDocument'
+              !isReadOnlyAction(operation.action)
               && (normalized.changed === true || normalized.rolledBack === true)
             ) {
               excelMutatedOrRolledBack = true
@@ -1015,7 +1058,7 @@ export const documentBridge = {
             return { ...normalized, operationId, revision: state.revision }
           }
           const userEditedDuringExec = state.revision !== revisionBeforeExec
-          appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
+          appliedMutation = !isReadOnlyAction(operation.action) && normalized.changed !== false
           if (appliedMutation) {
             excelMutatedOrRolledBack = true
             state.revision += 1
@@ -1035,7 +1078,7 @@ export const documentBridge = {
           }
           return { ...normalized, operationId, revision: state.revision }
         } catch (error) {
-          if (operation.action !== 'readDocument' && state.kind === 'excel') {
+          if (!isReadOnlyAction(operation.action) && state.kind === 'excel') {
             excelMutatedOrRolledBack = true
           }
           if (!stillCurrent()) return stale()
@@ -1091,6 +1134,8 @@ export const documentBridge = {
 const TOOL_NAME_TO_ACTION: Record<string, AgentEditCommand['action']> = {
   read_document: 'readDocument',
   readDocument: 'readDocument',
+  locate_document: 'locateDocument',
+  locateDocument: 'locateDocument',
   insert_text: 'insertText',
   insertText: 'insertText',
   append_paragraph: 'appendParagraph',
@@ -1620,7 +1665,7 @@ async function executeBatchEdits(
           results,
         }
       }
-      if (normalized.changed !== false && sub.action !== 'readDocument') {
+      if (normalized.changed !== false && !isReadOnlyAction(sub.action)) {
         anyChanged = true
         appliedCount += 1
         if (batchKind === 'text' && codeEditorSnapshot) {
@@ -1706,7 +1751,13 @@ async function executeVisibleCommand(
     if (command.action === 'readDocument') {
       return readDocument(command)
     }
+    if (command.action === 'locateDocument') {
+      return locateDocumentCommand(command)
+    }
     return { success: false, changed: false, error: 'READ_ONLY_PRESENTATION' }
+  }
+  if (command.action === 'locateDocument') {
+    return locateDocumentCommand(command)
   }
   if (command.action === 'batchEdits') {
     return executeBatchEdits(command, guard)
@@ -1997,8 +2048,223 @@ function deleteDocumentBlock(command: AgentEditCommand): unknown {
   return deleteWordBlockEnhanced(editor, command)
 }
 
+function buildPlainTextReadResult(
+  text: string,
+  command: AgentEditCommand,
+  docVersion: DocVersionKey,
+): DocumentOperationResult {
+  const mode = command.mode ?? 'slice'
+  const lines = text.split('\n')
+  if (mode === 'outline') {
+    const headings: Array<{ line: number; text: string }> = []
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i]?.trim() ?? ''
+      if (/^#{1,6}\s+/.test(trimmed)) {
+        headings.push({ line: i + 1, text: trimmed.slice(0, 160) })
+      }
+    }
+    const outlineLines = [`[Text Outline: ${lines.length} lines, ${text.length} chars]`]
+    if (headings.length > 0) {
+      for (const h of headings.slice(0, 100)) {
+        outlineLines.push(`- L${h.line}: ${h.text}`)
+      }
+    }
+    return {
+      success: true,
+      mode: 'outline',
+      content: outlineLines.join('\n'),
+      totalLines: lines.length,
+      docVersion,
+      truncated: false,
+    }
+  }
+  const startLine = command.startRow ?? command.startBlock
+  const endLine = command.endRow ?? command.endBlock
+  const searchNeedle = command.search?.trim().toLowerCase()
+  if (startLine === undefined && endLine === undefined && !searchNeedle) {
+    return { success: true, mode, content: text, docVersion }
+  }
+  const from = typeof startLine === 'number' && Number.isFinite(startLine)
+    ? Math.max(1, Math.floor(startLine))
+    : 1
+  const to = typeof endLine === 'number' && Number.isFinite(endLine)
+    ? Math.max(from, Math.floor(endLine))
+    : lines.length
+  let sliced = lines
+    .slice(from - 1, to)
+    .map((lineText, idx) => ({ line: from + idx, text: lineText }))
+  if (searchNeedle) {
+    sliced = sliced.filter((entry) => entry.text.toLowerCase().includes(searchNeedle))
+  }
+  return {
+    success: true,
+    mode,
+    content: sliced.map((entry) => `L${entry.line}: ${entry.text}`).join('\n'),
+    totalLines: lines.length,
+    docVersion,
+  }
+}
+
+function buildPdfOutlineFromText(rawText: string, totalPagesHint?: number): string {
+  const pageChunks = rawText.split(/\n?---\s*Page\s+(\d+)\s*---\n?/i)
+  const outlineLines: string[] = []
+  if (pageChunks.length > 1) {
+    const pages: Array<{ page: number; firstLine: string }> = []
+    for (let i = 1; i + 1 < pageChunks.length; i += 2) {
+      const pageNum = Number.parseInt(pageChunks[i] ?? '0', 10)
+      const body = (pageChunks[i + 1] ?? '').trim()
+      const firstLine = body.split('\n').find((line) => line.trim().length > 0)?.trim() ?? '(empty)'
+      if (Number.isFinite(pageNum) && pageNum >= 1) {
+        pages.push({ page: pageNum, firstLine: firstLine.slice(0, 120) })
+      }
+    }
+    const pageCount = totalPagesHint ?? pages.length
+    outlineLines.push(`[PDF Outline: ${pageCount} pages]`)
+    for (const item of pages.slice(0, 120)) {
+      outlineLines.push(`- Page ${item.page}: ${item.firstLine}`)
+    }
+    return outlineLines.join('\n')
+  }
+  const preview = rawText.slice(0, 1024).trim()
+  outlineLines.push(`[PDF Outline: ${totalPagesHint ?? 1} page(s), ${rawText.length} chars]`)
+  if (preview) {
+    outlineLines.push(preview)
+  }
+  return outlineLines.join('\n')
+}
+
+function slicePdfTextFromCachedPages(
+  rawText: string,
+  options: { startPage?: number; endPage?: number; search?: string },
+): { content: string; truncated: boolean } {
+  const MAX_PDF_SLICE_CHARS = 48_000
+  const pageRegex = /(?:^|\n)---\s*Page\s+(\d+)\s*---\n/g
+  const matches = [...rawText.matchAll(pageRegex)]
+  const searchNeedle = options.search?.trim().toLowerCase() ?? ''
+
+  if (matches.length > 0) {
+    const pages: Array<{ page: number; header: string; body: string }> = []
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      const pageNum = Number.parseInt(m[1], 10)
+      const start = (m.index ?? 0) + m[0].length
+      const end = i + 1 < matches.length ? (matches[i + 1].index ?? rawText.length) : rawText.length
+      pages.push({
+        page: pageNum,
+        header: `--- Page ${pageNum} ---`,
+        body: rawText.slice(start, end).trim(),
+      })
+    }
+
+    let filtered = pages
+    if (options.startPage !== undefined || options.endPage !== undefined) {
+      const startPage = options.startPage !== undefined ? Math.max(1, Math.floor(options.startPage)) : 1
+      const endPage = options.endPage !== undefined ? Math.max(startPage, Math.floor(options.endPage)) : Number.MAX_SAFE_INTEGER
+      filtered = filtered.filter((p) => p.page >= startPage && p.page <= endPage)
+    }
+    if (searchNeedle.length > 0) {
+      filtered = filtered.filter((p) => p.body.toLowerCase().includes(searchNeedle))
+    }
+
+    const parts: string[] = []
+    let totalLen = 0
+    let truncated = false
+    for (const item of filtered) {
+      const chunk = `${item.header}\n${item.body}`
+      if (parts.length > 0 && totalLen + chunk.length + 2 > MAX_PDF_SLICE_CHARS) {
+        truncated = true
+        break
+      }
+      parts.push(chunk)
+      totalLen += chunk.length + 2
+    }
+    if (truncated) {
+      parts.push('[Truncated. Use startPage/endPage or search to read a narrower page range.]')
+    }
+    return { content: parts.join('\n\n'), truncated }
+  }
+
+  let text = rawText
+  if (searchNeedle.length > 0) {
+    text = rawText
+      .split(/\r?\n/)
+      .filter((line) => line.toLowerCase().includes(searchNeedle))
+      .join('\n')
+  }
+  if (text.length > MAX_PDF_SLICE_CHARS) {
+    return {
+      content: `${text.slice(0, MAX_PDF_SLICE_CHARS)}\n[Truncated. Use search to read a narrower slice.]`,
+      truncated: true,
+    }
+  }
+  return { content: text, truncated: false }
+}
+
+async function locateDocumentCommand(command: AgentEditCommand): Promise<DocumentOperationResult> {
+  const targetPath = typeof command.filePath === 'string' && command.filePath.trim().length > 0
+    ? command.filePath.trim()
+    : (state.filePath ?? '')
+  const stableRef: StableNodeRef | undefined =
+    command.stableRef && typeof command.stableRef === 'object'
+      ? command.stableRef
+      : undefined
+  const expectedVersion: DocVersionKey | undefined =
+    command.expectedVersion && typeof command.expectedVersion === 'object'
+      ? command.expectedVersion
+      : undefined
+
+  const result = await readonlyDocumentLocator.locate({
+    filePath: targetPath,
+    ...(expectedVersion ? { expectedVersion } : {}),
+    ...(stableRef ? { stableRef } : {}),
+    fallback: {
+      ...(command.blockIndex !== undefined ? { blockIndex: command.blockIndex } : {}),
+      ...(command.page !== undefined ? { page: command.page } : {}),
+      ...(command.bbox !== undefined ? { bbox: command.bbox } : {}),
+      ...(command.sheet !== undefined ? { sheet: command.sheet } : {}),
+      ...(command.range !== undefined ? { range: command.range } : {}),
+      ...(command.searchText !== undefined ? { searchText: command.searchText } : {}),
+    },
+    ...(command.activateTabIfOpen !== undefined
+      ? { activateTabIfOpen: command.activateTabIfOpen }
+      : {}),
+  })
+
+  if (!result.ok) {
+    return {
+      success: false,
+      changed: false,
+      ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+      error: result.message ?? result.errorCode ?? 'LOCATE_FAILED',
+      ...(result.resolvedVersion ? { currentVersion: result.resolvedVersion } : {}),
+    }
+  }
+
+  return {
+    success: true,
+    changed: false,
+    ...(result.resolvedVersion ? { docVersion: result.resolvedVersion } : {}),
+    ...(result.resolvedAnchor ? { resolvedAnchor: result.resolvedAnchor } : {}),
+  }
+}
+
 async function readDocument(command: AgentEditCommand = { action: 'readDocument' }): Promise<unknown> {
-  if (state.codeEditor) return { success: true, content: state.codeEditor.getValue() }
+  const currentVersion = getCurrentDocVersion()
+  if (
+    command.expectedVersion !== undefined
+    && !docVersionMatches(currentVersion, command.expectedVersion)
+  ) {
+    return {
+      success: false,
+      errorCode: 'STALE_VERSION',
+      error: 'STALE_VERSION',
+      currentVersion,
+    }
+  }
+
+  if (state.codeEditor) {
+    return buildPlainTextReadResult(state.codeEditor.getValue(), command, currentVersion)
+  }
 
   // Snapshot the active document identity up front. Async reads (mammoth / PDF
   // adapter) must discard stale results if the user switched tabs in flight.
@@ -2021,14 +2287,19 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.revision !== snapshot.revision
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
-    const editor = snapshot.superdoc?.activeEditor as any
+    const editor = snapshot.superdoc?.activeEditor
     // Live content is authoritative, even when empty or the disk file moved.
-    if (editor?.state?.doc) {
-      return readWordDocument(editor, {
+    if (editor && typeof editor === 'object' && 'state' in editor && (editor as { state?: { doc?: unknown } }).state?.doc) {
+      const wordResult = readWordDocument(editor, {
+        mode: command.mode,
         startBlock: command.startBlock,
         endBlock: command.endBlock,
         search: command.search,
+        sectionHeading: command.sectionHeading,
+        tableIndex: command.tableIndex,
+        stableRef: command.stableRef,
       })
+      return { ...wordResult, docVersion: currentVersion }
     }
     const { default: mammoth } = await import('mammoth')
     const arrayBuffer = await readFileBuffer(snapshot.filePath)
@@ -2036,28 +2307,80 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     if (identityStale()) {
       return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
     }
-    return { success: true, content: result.value }
+    return buildPlainTextReadResult(result.value, command, currentVersion)
   }
   if (state.kind === 'excel' && state.workbook) {
-    return readExcelDocument(state.workbook, {
+    const excelResult = readExcelDocument(state.workbook, {
+      mode: command.mode,
       sheet: command.sheet,
       maxRows: command.maxRows,
+      startRow: command.startRow,
+      endRow: command.endRow,
+      range: command.range,
       search: command.search,
+      stableRef: command.stableRef,
     })
+    return { ...excelResult, docVersion: currentVersion }
   }
   if (snapshot.kind === 'pdf') {
+    const stablePdfPage = command.stableRef && typeof command.stableRef === 'object'
+      ? command.stableRef.page
+      : undefined
+    const effectiveStartPage = command.startPage ?? stablePdfPage
+    const effectiveEndPage = command.endPage ?? stablePdfPage
     if (snapshot.pdfAdapter) {
+      if (command.mode === 'outline') {
+        const totalPages = typeof snapshot.pdfAdapter.getPageCount === 'function'
+          ? snapshot.pdfAdapter.getPageCount()
+          : undefined
+        const sampleEnd = totalPages ? Math.min(totalPages, 10) : 10
+        const sampleText = await snapshot.pdfAdapter.readDocument({
+          startPage: 1,
+          endPage: sampleEnd,
+        })
+        if (identityStale()) {
+          return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+        }
+        return {
+          success: true,
+          mode: 'outline',
+          content: buildPdfOutlineFromText(sampleText, totalPages),
+          ...(totalPages !== undefined ? { totalPages } : {}),
+          docVersion: currentVersion,
+          truncated: false,
+        }
+      }
       const content = await snapshot.pdfAdapter.readDocument({
-        startPage: command.startPage,
-        endPage: command.endPage,
+        startPage: effectiveStartPage,
+        endPage: effectiveEndPage,
         search: command.search,
       })
       if (identityStale()) {
         return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
       }
-      return { success: true, content }
+      return { success: true, mode: command.mode ?? 'slice', content, docVersion: currentVersion }
     }
-    return { success: true, content: state.pdfText }
+    if (command.mode === 'outline') {
+      return {
+        success: true,
+        mode: 'outline',
+        content: buildPdfOutlineFromText(state.pdfText),
+        docVersion: currentVersion,
+        truncated: false,
+      }
+    }
+    const sliced = slicePdfTextFromCachedPages(state.pdfText, {
+      startPage: effectiveStartPage,
+      endPage: effectiveEndPage,
+      search: command.search,
+    })
+    return {
+      success: true,
+      mode: command.mode ?? 'slice',
+      content: sliced.content,
+      truncated: sliced.truncated,
+      docVersion: currentVersion,
+    }
   }
   if (snapshot.kind === 'presentation') {
     if (snapshot.presentationTextProvider) {
@@ -2065,13 +2388,31 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
       if (identityStale()) {
         return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
       }
-      return { success: true, content }
+      return buildPlainTextReadResult(content, command, currentVersion)
     }
-    return { success: true, content: state.presentationText }
+    return buildPlainTextReadResult(state.presentationText, command, currentVersion)
   }
-  if (state.kind === 'text') return { success: true, content: state.plainText }
+  if (state.kind === 'text') {
+    return buildPlainTextReadResult(state.plainText, command, currentVersion)
+  }
   return { success: false, error: 'No document open' }
 }
+
+registerReadonlyLocatorBridgeProvider({
+  getActiveState: () => ({
+    kind: state.kind,
+    filePath: state.filePath,
+    superdoc: state.superdoc,
+    workbook: state.workbook,
+    pdfAdapter: state.pdfAdapter,
+    pdfText: state.pdfText,
+    plainText: state.plainText,
+    codeEditorText: state.codeEditor ? state.codeEditor.getValue() : undefined,
+    codeEditorLineCount: state.codeEditor ? state.codeEditor.getLineCount() : undefined,
+  }),
+  getDocVersion: () => getCurrentDocVersion(),
+  locateActive: (target) => documentBridge.locate(target),
+})
 
 function setCell(command: AgentEditCommand): unknown {
   if (!state.workbook) return { success: false, error: 'Excel editor not ready' }

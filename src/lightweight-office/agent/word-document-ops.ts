@@ -622,12 +622,28 @@ function resolveSelectionSummary(editor: any, blocks: WordBlockInfo[]): {
   }
 }
 
+export interface ReadWordDocumentOptions {
+  mode?: 'outline' | 'slice' | 'search'
+  startBlock?: number
+  endBlock?: number
+  search?: string
+  sectionHeading?: string
+  tableIndex?: number
+  stableRef?: {
+    blockIndex?: number
+    tableIndex?: number
+    sectionHeading?: string
+  } | string
+}
+
 export function readWordDocument(
   editor: any,
-  options?: { startBlock?: number; endBlock?: number; search?: string },
+  options?: ReadWordDocumentOptions,
 ): DocumentOperationResult {
   const doc = editor?.state?.doc
-  if (!doc) return { success: false, error: 'Word editor not ready' }
+  if (!doc) {
+    return { success: false, error: 'Word editor not ready' }
+  }
 
   // Lightweight unit-test mocks expose only `textContent` + `descendants` without
   // ProseMirror `childCount`/`forEach`; preserve their exact raw text contract.
@@ -637,29 +653,132 @@ export function readWordDocument(
 
   const allBlocks = collectWordBlocks(doc)
   const totalBlocks = allBlocks.length
-  const tableCount = allBlocks.filter((b) => b.kind === 'table').length
+  const tableBlocks = allBlocks.filter((b) => b.kind === 'table')
+  const tableCount = tableBlocks.length
   const paragraphCount = totalBlocks - tableCount
   const outline = allBlocks
     .filter((b) => b.kind === 'heading')
     .map((b) => ({ blockIndex: b.blockIndex, level: b.headingLevel ?? 1, text: b.text }))
+  const tables = tableBlocks.map((b) => ({
+    tableIndex: b.tableIndex ?? 1,
+    blockIndex: b.blockIndex,
+    rowCount: b.rowCount ?? 0,
+    colCount: b.colCount ?? 0,
+  }))
   const selection = resolveSelectionSummary(editor, allBlocks)
+  const mode = options?.mode ?? 'slice'
+
+  if (mode === 'outline') {
+    const outlineLines: string[] = [
+      `[Word Outline: ${totalBlocks} blocks (${paragraphCount} paragraphs, ${tableCount} tables)]`,
+    ]
+    if (outline.length > 0) {
+      outlineLines.push('Headings:')
+      for (const item of outline) {
+        outlineLines.push(`- P${item.blockIndex} [H${item.level}] ${item.text.slice(0, 160)}`)
+      }
+    } else {
+      outlineLines.push('Headings: (none)')
+    }
+    if (tables.length > 0) {
+      outlineLines.push('Tables:')
+      for (const table of tables) {
+        outlineLines.push(
+          `- Table ${table.tableIndex} at P${table.blockIndex} (${table.rowCount}x${table.colCount})`,
+        )
+      }
+    }
+    return {
+      success: true,
+      mode: 'outline',
+      content: outlineLines.join('\n'),
+      totalBlocks,
+      paragraphCount,
+      tableCount,
+      outline,
+      tables,
+      selection,
+      truncated: false,
+    }
+  }
+
+  const stableObj = options?.stableRef && typeof options.stableRef === 'object'
+    ? options.stableRef
+    : undefined
+  const requestedSection = (options?.sectionHeading ?? stableObj?.sectionHeading)?.trim()
+  const requestedTableIndex = options?.tableIndex ?? stableObj?.tableIndex
+  const requestedStartBlock = options?.startBlock ?? stableObj?.blockIndex
+  const requestedEndBlock = options?.endBlock ?? (
+    options?.startBlock === undefined && stableObj?.blockIndex !== undefined
+      ? stableObj.blockIndex
+      : undefined
+  )
 
   let filtered = allBlocks
+  let sectionRangeLabel: string | undefined
+
+  if (requestedSection) {
+    const normSection = normalizeSearchNeedle(requestedSection).toLowerCase()
+    const headingIdx = allBlocks.findIndex((b) => {
+      if (b.kind !== 'heading') {
+        return false
+      }
+      if (b.text.toLowerCase().includes(requestedSection.toLowerCase())) {
+        return true
+      }
+      return normalizeSearchNeedle(b.text).toLowerCase().includes(normSection)
+    })
+    if (headingIdx < 0) {
+      return {
+        success: false,
+        errorCode: 'NOT_FOUND',
+        error: `Section heading not found: "${requestedSection}"`,
+      }
+    }
+    const matchedHeading = allBlocks[headingIdx]
+    const matchedLevel = matchedHeading.headingLevel ?? 1
+    let endIdx = allBlocks.length - 1
+    for (let i = headingIdx + 1; i < allBlocks.length; i++) {
+      const candidate = allBlocks[i]
+      if (candidate.kind === 'heading' && (candidate.headingLevel ?? 1) <= matchedLevel) {
+        endIdx = i - 1
+        break
+      }
+    }
+    filtered = allBlocks.slice(headingIdx, endIdx + 1)
+    sectionRangeLabel = `P${allBlocks[headingIdx].blockIndex}-P${allBlocks[endIdx].blockIndex}`
+  }
+
+  if (typeof requestedTableIndex === 'number' && Number.isFinite(requestedTableIndex)) {
+    const targetTableIndex = Math.floor(requestedTableIndex)
+    const matchedTables = filtered.filter((b) => b.kind === 'table' && b.tableIndex === targetTableIndex)
+    if (matchedTables.length === 0) {
+      return {
+        success: false,
+        errorCode: 'NOT_FOUND',
+        error: `Table #${targetTableIndex} not found`,
+      }
+    }
+    filtered = matchedTables
+  }
+
   const searchNeedle = options?.search?.trim()
   if (searchNeedle) {
     const normNeedle = normalizeSearchNeedle(searchNeedle).toLowerCase()
     filtered = filtered.filter((b) => {
-      if (b.text.toLowerCase().includes(searchNeedle.toLowerCase())) return true
+      if (b.text.toLowerCase().includes(searchNeedle.toLowerCase())) {
+        return true
+      }
       return normalizeSearchNeedle(b.text).toLowerCase().includes(normNeedle)
     })
   }
-  const startBlock = typeof options?.startBlock === 'number' && Number.isFinite(options.startBlock)
-    ? Math.max(1, Math.floor(options.startBlock))
+  const startBlock = typeof requestedStartBlock === 'number' && Number.isFinite(requestedStartBlock)
+    ? Math.max(1, Math.floor(requestedStartBlock))
     : 1
-  const endBlock = typeof options?.endBlock === 'number' && Number.isFinite(options.endBlock)
-    ? Math.max(startBlock, Math.floor(options.endBlock))
+  const endBlock = typeof requestedEndBlock === 'number' && Number.isFinite(requestedEndBlock)
+    ? Math.max(startBlock, Math.floor(requestedEndBlock))
     : totalBlocks
-  if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
+  if (requestedStartBlock !== undefined || requestedEndBlock !== undefined) {
     filtered = filtered.filter((b) => b.blockIndex >= startBlock && b.blockIndex <= endBlock)
   }
 
@@ -673,7 +792,10 @@ export function readWordDocument(
         : `[Cursor: P${selection.blockIndex}]`,
     )
   }
-  if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
+  if (sectionRangeLabel) {
+    headerParts.push(`[Section: "${requestedSection}" (${sectionRangeLabel})]`)
+  }
+  if (requestedStartBlock !== undefined || requestedEndBlock !== undefined) {
     headerParts.push(`[Range: P${startBlock}-P${Math.min(endBlock, totalBlocks)}]`)
   }
   if (searchNeedle) {
@@ -703,6 +825,7 @@ export function readWordDocument(
 
   return {
     success: true,
+    mode,
     content: lines.join('\n'),
     totalBlocks,
     paragraphCount,

@@ -1354,6 +1354,10 @@ export function createPdfBridgeAdapter(
     goToPage(page: number) {
       getOptions().goToPage?.(page)
     },
+
+    getPageCount(): number {
+      return getOptions().pagesRef.current.length
+    },
   }
 }
 

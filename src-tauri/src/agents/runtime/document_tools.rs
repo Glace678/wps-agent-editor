@@ -28,7 +28,7 @@ pub(super) fn resolve_document_lock_key(
 }
 
 pub(super) fn is_document_write_tool(tool: &str) -> bool {
-    is_document_tool(tool) && tool != "read_document"
+    is_document_tool(tool) && !is_document_readonly_tool(tool)
 }
 
 pub(super) fn should_notify_peer_windows_after_tool(
@@ -1565,6 +1565,11 @@ mod tests {
     fn should_notify_peer_windows_only_on_successful_write_tools() {
         assert!(!should_notify_peer_windows_after_tool(
             "read_document",
+            &Ok(json!({ "success": true })),
+        ));
+        assert!(!is_document_write_tool("locate_document"));
+        assert!(!should_notify_peer_windows_after_tool(
+            "locate_document",
             &Ok(json!({ "success": true })),
         ));
         assert!(!should_notify_peer_windows_after_tool(

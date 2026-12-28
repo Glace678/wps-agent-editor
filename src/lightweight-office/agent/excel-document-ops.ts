@@ -105,6 +105,59 @@ export function parseA1Ref(raw: string): ParsedA1Ref | null {
   return { sheet, row, col, ref: formatA1Ref(row, col) }
 }
 
+export interface ParsedA1Range {
+  sheet?: string
+  startRow: number // 0-based inclusive
+  startCol: number // 0-based inclusive
+  endRow: number // 0-based inclusive
+  endCol: number // 0-based inclusive
+  rangeRef: string
+}
+
+export function parseA1Range(raw: string): ParsedA1Range | null {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+  let sheet: string | undefined
+  let rangePart = trimmed
+  const bang = trimmed.lastIndexOf('!')
+  if (bang >= 0) {
+    let rawSheet = trimmed.slice(0, bang).trim()
+    if (rawSheet.startsWith("'") && rawSheet.endsWith("'") && rawSheet.length >= 2) {
+      rawSheet = rawSheet.slice(1, -1).replace(/''/g, "'")
+    }
+    sheet = rawSheet || undefined
+    rangePart = trimmed.slice(bang + 1).trim()
+  }
+  const parts = rangePart.split(':')
+  if (parts.length > 2) {
+    return null
+  }
+  const start = parseA1Ref(parts[0] ?? '')
+  if (!start) {
+    return null
+  }
+  const end = parts.length === 2 ? parseA1Ref(parts[1] ?? '') : start
+  if (!end) {
+    return null
+  }
+  const startRow = Math.min(start.row, end.row)
+  const endRow = Math.max(start.row, end.row)
+  const startCol = Math.min(start.col, end.col)
+  const endCol = Math.max(start.col, end.col)
+  const startRef = formatA1Ref(startRow, startCol)
+  const endRef = formatA1Ref(endRow, endCol)
+  return {
+    sheet: sheet ?? start.sheet ?? end.sheet,
+    startRow,
+    startCol,
+    endRow,
+    endCol,
+    rangeRef: startRef === endRef ? startRef : `${startRef}:${endRef}`,
+  }
+}
+
 function extractInlineStringText(cell: any): string | null {
   const runs = cell?.ct?.s
   if (!Array.isArray(runs) || runs.length === 0) return null
@@ -225,9 +278,25 @@ function summarizeSheet(sheet: any, isActive: boolean): {
   }
 }
 
+export interface ReadExcelDocumentOptions {
+  mode?: 'outline' | 'slice' | 'search'
+  sheet?: string
+  maxRows?: number
+  startRow?: number
+  endRow?: number
+  range?: string
+  search?: string
+  stableRef?: {
+    sheet?: string
+    range?: string
+    row?: number
+    col?: number
+  } | string
+}
+
 export function readExcelDocument(
   workbook: WorkbookInstance,
-  options?: { sheet?: string; maxRows?: number; search?: string },
+  options?: ReadExcelDocumentOptions,
 ): DocumentOperationResult {
   const allSheets = typeof workbook.getAllSheets === 'function' ? workbook.getAllSheets() : []
   const activeSheet = typeof workbook.getSheet === 'function' ? workbook.getSheet() : allSheets[0]
@@ -241,7 +310,23 @@ export function readExcelDocument(
     summarizeSheet(s, Boolean(activeSheet && ((s.id && s.id === activeSheet.id) || s.name === activeSheet.name))),
   )
 
-  const requestedSheet = options?.sheet?.trim()
+  const mode = options?.mode ?? 'slice'
+  const stableObj = options?.stableRef && typeof options.stableRef === 'object'
+    ? options.stableRef
+    : undefined
+  const rawRange = options?.range ?? stableObj?.range
+  const parsedRange = typeof rawRange === 'string' && rawRange.trim().length > 0
+    ? parseA1Range(rawRange)
+    : null
+  if (typeof rawRange === 'string' && rawRange.trim().length > 0 && !parsedRange) {
+    return {
+      success: false,
+      errorCode: 'NOT_FOUND',
+      error: `INVALID_RANGE: "${rawRange}" is not a valid A1 range`,
+    }
+  }
+
+  const requestedSheet = (options?.sheet ?? parsedRange?.sheet ?? stableObj?.sheet)?.trim()
   const target = requestedSheet
     ? summaries.find((s) => s.name.toLowerCase() === requestedSheet.toLowerCase())
     : summaries.find((s) => s.active) ?? summaries[0]
@@ -249,6 +334,7 @@ export function readExcelDocument(
   if (!target) {
     return {
       success: false,
+      errorCode: 'NOT_FOUND',
       error: `SHEET_NOT_FOUND: sheet "${requestedSheet}" not found. Available sheets: ${summaries.map((s) => s.name).join(', ')}`,
     }
   }
@@ -260,18 +346,70 @@ export function readExcelDocument(
       `used: ${s.usedRange}`,
       `cells: ${s.cells.length}`,
     ]
-    if (s.frozen) parts.push(`frozen: ${s.frozen}`)
-    if (s.merges.length > 0) parts.push(`merges: ${s.merges.slice(0, 8).join(', ')}`)
+    if (s.frozen) {
+      parts.push(`frozen: ${s.frozen}`)
+    }
+    if (s.merges.length > 0) {
+      parts.push(`merges: ${s.merges.slice(0, 8).join(', ')}`)
+    }
     lines.push(parts.join(' | '))
   }
 
+  if (mode === 'outline') {
+    return {
+      success: true,
+      mode: 'outline',
+      content: lines.join('\n'),
+      activeSheet: target.name,
+      sheets: summaries.map((s) => ({
+        name: s.name,
+        active: s.active,
+        usedRange: s.usedRange,
+        rowCount: s.rowCount,
+        colCount: s.colCount,
+        cellCount: s.cells.length,
+      })),
+      truncated: false,
+    }
+  }
+
   lines.push('')
-  lines.push(`### Sheet: ${target.name} (${target.usedRange})`)
+  const rangeLabel = parsedRange ? ` range ${parsedRange.rangeRef}` : ''
+  lines.push(`### Sheet: ${target.name} (${target.usedRange}${rangeLabel})`)
 
   // Group cells by row and collect sorted used columns.
-  const rowsMap = new Map<number, Map<number, any>>()
+  const rowsMap = new Map<number, Map<number, unknown>>()
   const usedColsSet = new Set<number>()
+  let minRow0: number | undefined
+  if (parsedRange) {
+    minRow0 = parsedRange.startRow
+  } else if (typeof options?.startRow === 'number' && Number.isFinite(options.startRow)) {
+    minRow0 = Math.max(0, Math.floor(options.startRow) - 1)
+  }
+
+  let maxRow0: number | undefined
+  if (parsedRange) {
+    maxRow0 = parsedRange.endRow
+  } else if (typeof options?.endRow === 'number' && Number.isFinite(options.endRow)) {
+    maxRow0 = Math.max(0, Math.floor(options.endRow) - 1)
+  }
+
+  const minCol0 = parsedRange ? parsedRange.startCol : undefined
+  const maxCol0 = parsedRange ? parsedRange.endCol : undefined
+
   for (const cell of target.cells) {
+    if (minRow0 !== undefined && cell.r < minRow0) {
+      continue
+    }
+    if (maxRow0 !== undefined && cell.r > maxRow0) {
+      continue
+    }
+    if (minCol0 !== undefined && cell.c < minCol0) {
+      continue
+    }
+    if (maxCol0 !== undefined && cell.c > maxCol0) {
+      continue
+    }
     usedColsSet.add(cell.c)
     let rowMap = rowsMap.get(cell.r)
     if (!rowMap) {
@@ -288,11 +426,15 @@ export function readExcelDocument(
   if (searchNeedle && sortedRows.length > 0) {
     const headerRow = sortedRows[0]
     sortedRows = sortedRows.filter((r, idx) => {
-      if (idx === 0 && r === headerRow) return true
+      if (idx === 0 && r === headerRow) {
+        return true
+      }
       const rowMap = rowsMap.get(r)!
       for (const cell of rowMap.values()) {
         const formatted = formatCellValueForRead(cell).toLowerCase()
-        if (formatted.includes(searchNeedle)) return true
+        if (formatted.includes(searchNeedle)) {
+          return true
+        }
       }
       return false
     })
@@ -314,7 +456,7 @@ export function readExcelDocument(
       lines.push(`| ${r + 1} | ${vals.join(' | ')} |`)
     }
     if (truncated) {
-      lines.push(`[Truncated: showing ${visibleRows.length} of ${sortedRows.length} non-empty rows. Pass {"maxRows": ...} or {"search": "..."} to inspect more.]`)
+      lines.push(`[Truncated: showing ${visibleRows.length} of ${sortedRows.length} non-empty rows. Pass {"startRow": ..., "endRow": ...}, {"range": "A1:F50"}, or {"search": "..."} to inspect more.]`)
     }
   } else {
     lines.push('(no populated cells)')
@@ -322,6 +464,7 @@ export function readExcelDocument(
 
   return {
     success: true,
+    mode,
     content: lines.join('\n'),
     activeSheet: target.name,
     sheets: summaries.map((s) => ({

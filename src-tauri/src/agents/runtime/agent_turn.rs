@@ -107,6 +107,7 @@ pub async fn run_agent_chat(
     let invocation_token = invocation_token.as_str();
 
     let mut executed_tools = Vec::new();
+    let mut run_read_cache = RunReadCache::default();
     let mut total_usage = AgentCacheUsage::default();
     let mut response_text = String::new();
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -209,10 +210,38 @@ pub async fn run_agent_chat(
                 MAX_TOOL_ARGUMENT_CHARS,
                 "Tool arguments",
             )?;
-            let result = if is_document_tool(&call.tool) {
-                runtime
+            let result = if call.tool == "read_document" {
+                match run_read_cache.lookup(&call.args) {
+                    ReadCacheLookup::Hit(cached) => cached,
+                    ReadCacheLookup::StaleVersion { current_version } => json!({
+                        "success": false,
+                        "errorCode": "STALE_VERSION",
+                        "error": "STALE_VERSION",
+                        "currentVersion": current_version,
+                    }),
+                    ReadCacheLookup::Miss => {
+                        let live_result = runtime
+                            .execute_document_tool(
+                                window,
+                                run_id,
+                                instance_id,
+                                agent,
+                                &call,
+                                cancellation,
+                            )
+                            .await?;
+                        run_read_cache.record_read_result(&call.args, &live_result, round + 1);
+                        live_result
+                    }
+                }
+            } else if is_document_tool(&call.tool) {
+                let tool_result = runtime
                     .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
-                    .await?
+                    .await?;
+                if document_tools::is_document_write_tool(&call.tool) {
+                    run_read_cache.invalidate();
+                }
+                tool_result
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
                     Some(capability) => {
@@ -316,13 +345,19 @@ struct ToolContextEntry {
 
 const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "agentId",
+    "mode",
+    "sectionHeading",
     "sheet",
+    "range",
+    "startRow",
+    "endRow",
     "startBlock",
     "endBlock",
     "startPage",
     "endPage",
     "blockIndex",
     "tableIndex",
+    "page",
     "row",
     "col",
     "ref",
@@ -331,11 +366,18 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "beforeBlock",
     "operation",
     "search",
+    "searchText",
+    "filePath",
 ];
 
 const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "success",
     "error",
+    "errorCode",
+    "deduplicated",
+    "docVersion",
+    "currentVersion",
+    "refRound",
     "agentId",
     "agentName",
     "providerId",
@@ -346,6 +388,266 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "totalPages",
     "sheet",
 ];
+
+const MAX_READ_CACHE_SUMMARY_CHARS: usize = 240;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DocVersionKey {
+    document_generation: Option<u64>,
+    revision: Option<u64>,
+    file_len: Option<u64>,
+    modified_nanos: Option<String>,
+    raw_key: Option<String>,
+}
+
+impl DocVersionKey {
+    fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                Some(Self {
+                    document_generation: None,
+                    revision: None,
+                    file_len: None,
+                    modified_nanos: None,
+                    raw_key: Some(trimmed.to_owned()),
+                })
+            }
+            Value::Object(map) => {
+                let document_generation = map.get("documentGeneration").and_then(Value::as_u64);
+                let revision = map.get("revision").and_then(Value::as_u64);
+                let file_len = map.get("fileLen").and_then(Value::as_u64);
+                let modified_nanos = map.get("modifiedNanos").and_then(|raw| match raw {
+                    Value::String(text) => {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        }
+                    }
+                    Value::Number(num) => num.as_u64().map(|n| n.to_string()),
+                    _ => None,
+                });
+                if document_generation.is_none()
+                    && revision.is_none()
+                    && file_len.is_none()
+                    && modified_nanos.is_none()
+                {
+                    return None;
+                }
+                Some(Self {
+                    document_generation,
+                    revision,
+                    file_len,
+                    modified_nanos,
+                    raw_key: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn from_tool_result(result: &Value) -> Option<(Self, Value)> {
+        if let Some(doc_version) = result.get("docVersion") {
+            if let Some(key) = Self::from_value(doc_version) {
+                return Some((key, doc_version.clone()));
+            }
+        }
+        if let Some(revision) = result.get("revision").and_then(Value::as_u64) {
+            let synthetic = json!({ "revision": revision });
+            let key = Self {
+                document_generation: None,
+                revision: Some(revision),
+                file_len: None,
+                modified_nanos: None,
+                raw_key: None,
+            };
+            return Some((key, synthetic));
+        }
+        None
+    }
+
+    fn matches_expected(&self, expected: &Self) -> bool {
+        if expected.raw_key.is_some() || self.raw_key.is_some() {
+            return self.raw_key == expected.raw_key;
+        }
+        if expected.document_generation.is_some()
+            && self.document_generation != expected.document_generation
+        {
+            return false;
+        }
+        if expected.revision.is_some() && self.revision != expected.revision {
+            return false;
+        }
+        if expected.file_len.is_some() && self.file_len != expected.file_len {
+            return false;
+        }
+        if expected.modified_nanos.is_some() && self.modified_nanos != expected.modified_nanos {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CanonicalReadQuery(String);
+
+fn canonicalize_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
+            for (k, v) in map {
+                if v.is_null() {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            let mut out = Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+impl CanonicalReadQuery {
+    fn from_args(args: &Map<String, Value>) -> Self {
+        let mut normalized = Map::new();
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("slice");
+        normalized.insert("mode".to_owned(), Value::String(mode.to_owned()));
+        for (key, value) in args {
+            if key == "expectedVersion" || key == "mode" || value.is_null() {
+                continue;
+            }
+            normalized.insert(key.clone(), value.clone());
+        }
+        let canonical = canonicalize_json_value(&Value::Object(normalized));
+        Self(serde_json::to_string(&canonical).unwrap_or_default())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReadSummaryRef {
+    doc_version: Value,
+    summary: String,
+    ref_round: usize,
+}
+
+enum ReadCacheLookup {
+    Hit(Value),
+    StaleVersion { current_version: Value },
+    Miss,
+}
+
+fn summarize_read_result(result: &Value) -> String {
+    if let Some(content) = result.get("content").and_then(Value::as_str) {
+        let first_line = content.lines().next().unwrap_or("").trim();
+        let total_chars = content.chars().count();
+        let prefix = if first_line.is_empty() {
+            format!("Previously read ({total_chars} chars)")
+        } else {
+            format!("{first_line} ({total_chars} chars)")
+        };
+        return truncate_chars(&prefix, MAX_READ_CACHE_SUMMARY_CHARS);
+    }
+    "Previously read document slice (unchanged)".to_owned()
+}
+
+#[derive(Default)]
+struct RunReadCache {
+    current_doc_version: Option<(DocVersionKey, Value)>,
+    entries: HashMap<(DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
+}
+
+impl RunReadCache {
+    fn lookup(&self, args: &Map<String, Value>) -> ReadCacheLookup {
+        let Some((current_key, current_val)) = &self.current_doc_version else {
+            return ReadCacheLookup::Miss;
+        };
+        if let Some(expected_raw) = args.get("expectedVersion").filter(|v| !v.is_null()) {
+            let Some(expected_key) = DocVersionKey::from_value(expected_raw) else {
+                return ReadCacheLookup::Miss;
+            };
+            if !current_key.matches_expected(&expected_key) {
+                return ReadCacheLookup::StaleVersion {
+                    current_version: current_val.clone(),
+                };
+            }
+        }
+        let query = CanonicalReadQuery::from_args(args);
+        if let Some(entry) = self.entries.get(&(current_key.clone(), query)) {
+            return ReadCacheLookup::Hit(json!({
+                "success": true,
+                "deduplicated": true,
+                "docVersion": entry.doc_version,
+                "summary": entry.summary,
+                "refRound": entry.ref_round,
+            }));
+        }
+        ReadCacheLookup::Miss
+    }
+
+    fn record_read_result(
+        &mut self,
+        args: &Map<String, Value>,
+        result: &Value,
+        round_one_based: usize,
+    ) {
+        if result.get("errorCode").and_then(Value::as_str) == Some("STALE_VERSION") {
+            self.entries.clear();
+            if let Some(current_val) = result.get("currentVersion") {
+                if let Some(key) = DocVersionKey::from_value(current_val) {
+                    self.current_doc_version = Some((key, current_val.clone()));
+                }
+            }
+            return;
+        }
+        let succeeded = result
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !succeeded {
+            return;
+        }
+        let Some((version_key, version_val)) = DocVersionKey::from_tool_result(result) else {
+            return;
+        };
+        let version_changed = self
+            .current_doc_version
+            .as_ref()
+            .is_some_and(|(prev_key, _)| prev_key != &version_key);
+        if version_changed {
+            self.entries.clear();
+        }
+        self.current_doc_version = Some((version_key.clone(), version_val.clone()));
+        let query = CanonicalReadQuery::from_args(args);
+        self.entries.insert(
+            (version_key, query),
+            ReadSummaryRef {
+                doc_version: version_val,
+                summary: summarize_read_result(result),
+                ref_round: round_one_based,
+            },
+        );
+    }
+
+    fn invalidate(&mut self) {
+        self.current_doc_version = None;
+        self.entries.clear();
+    }
+}
 
 const PREFERRED_RESULT_PAYLOAD_KEYS: &[&str] = &["content", "text", "blocks", "rows", "response"];
 
@@ -1497,5 +1799,90 @@ mod tests {
         assert!(nested_parsed[0]["result"]["preview"]
             .as_str()
             .is_some_and(|preview| !preview.is_empty()));
+    }
+
+    #[test]
+    fn run_read_cache_deduplicates_across_rounds_and_invalidates_on_write_or_version_change() {
+        let mut cache = RunReadCache::default();
+        let query_round_1: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 1, "endBlock": 20 })).unwrap();
+        let query_round_3: Map<String, Value> = serde_json::from_value(json!({
+            "mode": "slice",
+            "endBlock": 20,
+            "startBlock": 1
+        }))
+        .unwrap();
+
+        // Round 1: cold miss -> IPC executes and populates cache.
+        assert!(matches!(
+            cache.lookup(&query_round_1),
+            ReadCacheLookup::Miss
+        ));
+        let round_1_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 2, "revision": 5 },
+            "content": "[Word Document: 120 blocks]\nP1: Executive Summary\nP2: Details...",
+        });
+        cache.record_read_result(&query_round_1, &round_1_result, 1);
+
+        // Round 3: identical semantic query (with default mode + reordered keys) hits cache without IPC.
+        let hit = match cache.lookup(&query_round_3) {
+            ReadCacheLookup::Hit(value) => value,
+            _ => panic!("expected round 3 identical read_document to hit run_read_cache"),
+        };
+        assert_eq!(hit["success"], true);
+        assert_eq!(hit["deduplicated"], true);
+        assert_eq!(hit["refRound"], 1);
+        assert_eq!(hit["docVersion"]["documentGeneration"], 2);
+        assert_eq!(hit["docVersion"]["revision"], 5);
+        assert!(hit["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("[Word Document: 120 blocks]")));
+
+        // Expected version mismatch must fail closed with STALE_VERSION instead of returning cached hit.
+        let stale_query: Map<String, Value> = serde_json::from_value(json!({
+            "startBlock": 1,
+            "endBlock": 20,
+            "expectedVersion": { "documentGeneration": 2, "revision": 4 }
+        }))
+        .unwrap();
+        match cache.lookup(&stale_query) {
+            ReadCacheLookup::StaleVersion { current_version } => {
+                assert_eq!(current_version["revision"], 5);
+            }
+            _ => panic!("expected stale expectedVersion to return StaleVersion"),
+        }
+
+        // Write operation invalidates cache -> Round 4 must miss and re-read.
+        cache.invalidate();
+        assert!(matches!(
+            cache.lookup(&query_round_3),
+            ReadCacheLookup::Miss
+        ));
+
+        // Recording a read with a newer docVersion also invalidates older version entries.
+        let v6_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 2, "revision": 6 },
+            "content": "[Word Document: 121 blocks]\nP1: Updated Summary",
+        });
+        cache.record_read_result(&query_round_1, &v6_result, 4);
+        let outline_query: Map<String, Value> =
+            serde_json::from_value(json!({ "mode": "outline" })).unwrap();
+        let v7_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 2, "revision": 7 },
+            "content": "[Word Outline]",
+        });
+        cache.record_read_result(&outline_query, &v7_result, 5);
+        // Earlier revision-6 slice entry was cleared when docVersion advanced to 7.
+        assert!(matches!(
+            cache.lookup(&query_round_1),
+            ReadCacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(&outline_query),
+            ReadCacheLookup::Hit(_)
+        ));
     }
 }

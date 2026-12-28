@@ -828,15 +828,15 @@ export async function generateDocumentPreview(
   command: AgentEditCommand,
   normalizeBatchSubCommand: (raw: Record<string, unknown>, parent: AgentEditCommand) => AgentEditCommand | null,
 ): Promise<DocumentOperationPreview> {
-  if (command.action === 'readDocument') {
+  if (command.action === 'readDocument' || command.action === 'locateDocument') {
     return {
       canApply: true,
-      action: 'readDocument',
+      action: command.action,
       filePath: snapshot.filePath,
       engine: snapshot.engine,
       baseRevision: snapshot.revision,
       locationLabel: '',
-      summary: 'Read document',
+      summary: command.action === 'locateDocument' ? 'Locate in document' : 'Read document',
       hunks: [],
     }
   }

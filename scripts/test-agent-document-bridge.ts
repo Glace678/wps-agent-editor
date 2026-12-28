@@ -17,6 +17,12 @@ import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-docume
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createReadonlyDocumentLocator,
+  readonlyDocumentLocator,
+} from '../src/lightweight-office/agent/readonly-locator'
+import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
+import { useFileSessionStore } from '../src/stores/file-session.store'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
@@ -7095,6 +7101,400 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> {
+  // 1. Word outline + sectionHeading + tableIndex + expectedVersion STALE_VERSION guard
+  const makeTextNode = (text: string) => ({ isText: true, text, nodeSize: text.length, marks: [] })
+  const makeLeafForEach = (text: string) => (cb: (n: unknown, offset: number) => void) => {
+    cb(makeTextNode(text), 0)
+  }
+  const makeTableCell = (text: string) => ({
+    type: { name: 'tableCell' },
+    textContent: text,
+    nodeSize: text.length + 4,
+    forEach(cb: (n: unknown, offset: number) => void) {
+      cb(
+        {
+          type: { name: 'paragraph' },
+          textContent: text,
+          nodeSize: text.length + 2,
+          forEach: makeLeafForEach(text),
+          descendants: makeLeafForEach(text),
+        },
+        0,
+      )
+    },
+    descendants: makeLeafForEach(text),
+  })
+  const wordNodes = [
+    {
+      type: { name: 'heading' },
+      attrs: { level: 1 },
+      nodeSize: 'Introduction'.length + 2,
+      textContent: 'Introduction',
+      isText: false,
+      forEach: makeLeafForEach('Introduction'),
+      descendants: makeLeafForEach('Introduction'),
+    },
+    {
+      type: { name: 'paragraph' },
+      attrs: {},
+      nodeSize: 'Duplicate notice'.length + 2,
+      textContent: 'Duplicate notice',
+      isText: false,
+      forEach: makeLeafForEach('Duplicate notice'),
+      descendants: makeLeafForEach('Duplicate notice'),
+    },
+    {
+      type: { name: 'heading' },
+      attrs: { level: 1 },
+      nodeSize: 'Financials'.length + 2,
+      textContent: 'Financials',
+      isText: false,
+      forEach: makeLeafForEach('Financials'),
+      descendants: makeLeafForEach('Financials'),
+    },
+    {
+      type: { name: 'paragraph' },
+      attrs: {},
+      nodeSize: 'Q4 revenue reached 120M.'.length + 2,
+      textContent: 'Q4 revenue reached 120M.',
+      isText: false,
+      forEach: makeLeafForEach('Q4 revenue reached 120M.'),
+      descendants: makeLeafForEach('Q4 revenue reached 120M.'),
+    },
+    {
+      type: { name: 'table' },
+      attrs: {},
+      nodeSize: 60,
+      textContent: 'Metric Value Revenue 120M',
+      childCount: 2,
+      forEach(cb: (row: unknown, offset: number) => void) {
+        cb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 20,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Metric'), 0)
+              cellCb(makeTableCell('Value'), 8)
+            },
+          },
+          0,
+        )
+        cb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 22,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Revenue'), 0)
+              cellCb(makeTableCell('120M'), 10)
+            },
+          },
+          20,
+        )
+      },
+    },
+  ]
+  const structuredWordDoc = {
+    childCount: wordNodes.length,
+    forEach(cb: (node: unknown, offset: number) => void) {
+      let offset = 0
+      for (const node of wordNodes) {
+        cb(node, offset)
+        offset += node.nodeSize
+      }
+    },
+  }
+  const wordPath = 'pr3-report.docx'
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  documentBridge.setDocumentFileMeta({ fileLen: 4096, modifiedNanos: '1735000000000000000' })
+  const wordVersion = documentBridge.getDocVersion()
+
+  const outlineRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(outlineRes.success, true)
+  assert.equal(outlineRes.mode, 'outline')
+  assert.ok(String(outlineRes.content).includes('[Word Outline:'))
+  assert.ok(String(outlineRes.content).includes('Financials'))
+  assert.ok(!String(outlineRes.content).includes('Q4 revenue reached 120M.'))
+  assert.deepEqual(outlineRes.docVersion, wordVersion)
+
+  const sectionRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sectionHeading: 'Financials',
+    expectedVersion: wordVersion,
+  })) as Record<string, unknown>
+  assert.equal(sectionRes.success, true)
+  assert.ok(String(sectionRes.content).includes('Q4 revenue reached 120M.'))
+  assert.ok(!String(sectionRes.content).includes('Duplicate notice'))
+
+  const tableRes = (await documentBridge.execute({
+    action: 'readDocument',
+    tableIndex: 1,
+  })) as Record<string, unknown>
+  assert.equal(tableRes.success, true)
+  assert.ok(String(tableRes.content).includes('Revenue'))
+
+  const staleReadRes = (await documentBridge.execute({
+    action: 'readDocument',
+    expectedVersion: { ...wordVersion, revision: wordVersion.revision + 99 },
+  })) as Record<string, unknown>
+  assert.equal(staleReadRes.success, false)
+  assert.equal(staleReadRes.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleReadRes.currentVersion, wordVersion)
+
+  // 2. Excel outline + range + startRow/endRow slicing
+  const excelPath = 'pr3-budget.xlsx'
+  const excelWorkbook = {
+    getAllSheets: () => [
+      {
+        id: 's1',
+        name: 'Summary',
+        status: 1,
+        celldata: [
+          { r: 0, c: 0, v: { v: 'Item', m: 'Item' } },
+          { r: 0, c: 1, v: { v: 'Amount', m: 'Amount' } },
+          { r: 1, c: 0, v: { v: 'Cloud', m: 'Cloud' } },
+          { r: 1, c: 1, v: { v: 100, m: '100' } },
+          { r: 2, c: 0, v: { v: 'AI', m: 'AI' } },
+          { r: 2, c: 1, v: { v: 250, m: '250' } },
+          { r: 3, c: 0, v: { v: 'Ops', m: 'Ops' } },
+          { r: 3, c: 1, v: { v: 50, m: '50' } },
+        ],
+      },
+    ],
+    getSheet: () => ({ id: 's1', name: 'Summary', status: 1 }),
+    setSelection: () => {},
+    scroll: () => {},
+  }
+  documentBridge.setExcel(excelWorkbook as never, excelPath)
+  const excelOutline = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(excelOutline.success, true)
+  assert.equal(excelOutline.mode, 'outline')
+  assert.ok(String(excelOutline.content).includes('Summary'))
+  assert.ok(!String(excelOutline.content).includes('Cloud'))
+
+  const excelRange = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sheet: 'Summary',
+    range: 'A2:B3',
+  })) as Record<string, unknown>
+  assert.equal(excelRange.success, true)
+  assert.ok(String(excelRange.content).includes('Cloud'))
+  assert.ok(String(excelRange.content).includes('AI'))
+  assert.ok(!String(excelRange.content).includes('Ops'))
+
+  // 3. useAgentBridge exempts locateDocument under confirm policy
+  let approvalWaiterCalled = false
+  let sentResult: unknown = null
+  const confirmHandler = createAgentCommandHandler({
+    execute: async (cmd) => ({ success: true, action: cmd.action }),
+    sendDocumentResult: async (_reqId, res) => {
+      sentResult = res
+    },
+    getEditPolicy: () => 'confirm',
+    waitForProposalDecision: async () => {
+      approvalWaiterCalled = true
+      return 'rejected'
+    },
+  })
+  await confirmHandler({
+    requestId: 'req-locate-1',
+    command: { action: 'locateDocument', filePath: wordPath, blockIndex: 1 },
+  })
+  assert.equal(approvalWaiterCalled, false, 'locateDocument must bypass write approval under confirm policy')
+  assert.deepEqual(sentResult, { success: true, action: 'locateDocument' })
+
+  // 4. ReadonlyDocumentLocator strict error boundaries: UNAUTHORIZED, STALE_VERSION, NOT_FOUND, cross-tab
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  documentBridge.setDocumentFileMeta({ fileLen: 4096, modifiedNanos: '1735000000000000000' })
+  const activeWordVersion = documentBridge.getDocVersion()
+  forgetFileGrant(wordPath)
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath], wordPath)
+
+  // 4a. UNAUTHORIZED when grant is missing
+  const unauthNoGrant = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(unauthNoGrant.ok, false)
+  assert.equal(unauthNoGrant.errorCode, 'UNAUTHORIZED')
+
+  // Register grant for wordPath, test mismatched grantId
+  registerFileGrant({ path: wordPath, grantId: 'grant-word-1' }, 'document')
+  const unauthWrongGrant = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-wrong',
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(unauthWrongGrant.ok, false)
+  assert.equal(unauthWrongGrant.errorCode, 'UNAUTHORIZED')
+
+  // 4b. STALE_VERSION when expectedVersion mismatches
+  const staleLocate = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: { ...activeWordVersion, fileLen: 9999 },
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(staleLocate.ok, false)
+  assert.equal(staleLocate.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleLocate.resolvedVersion, activeWordVersion)
+
+  // 4c. NOT_FOUND for missing blockIndex / missing duplicate occurrence / missing heading
+  const notFoundBlock = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    fallback: { blockIndex: 999 },
+  })
+  assert.equal(notFoundBlock.ok, false)
+  assert.equal(notFoundBlock.errorCode, 'NOT_FOUND')
+
+  const notFoundOccurrence = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    stableRef: { kind: 'word-block', occurrence: 2 },
+    fallback: { searchText: 'Duplicate notice' },
+  })
+  assert.equal(notFoundOccurrence.ok, false)
+  assert.equal(notFoundOccurrence.errorCode, 'NOT_FOUND')
+
+  // Valid locate succeeds and returns resolvedAnchor
+  const okLocate = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    stableRef: { kind: 'word-heading', sectionHeading: 'Financials' },
+  })
+  assert.equal(okLocate.ok, true)
+  assert.equal(okLocate.resolvedAnchor?.blockIndex, 3)
+
+  // 4d. Cross-tab activateTabIfOpen (only for already-open & authorized tab)
+  let switchedTo: string | null = null
+  let activeTabPath = wordPath
+  const crossTabLocator = createReadonlyDocumentLocator({
+    getGrantId: (p) => (p === wordPath || p === excelPath ? `grant:${p}` : undefined),
+    getOpenFiles: () => [wordPath, excelPath],
+    getActiveState: () => {
+      if (activeTabPath === excelPath) {
+        return {
+          kind: 'excel',
+          filePath: excelPath,
+          superdoc: null,
+          workbook: excelWorkbook as never,
+          pdfAdapter: null,
+          pdfText: '',
+          plainText: '',
+        }
+      }
+      return {
+        kind: 'word',
+        filePath: wordPath,
+        superdoc: { activeEditor: { state: { doc: structuredWordDoc } } } as never,
+        workbook: null,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: '',
+      }
+    },
+    getDocVersion: () => ({ documentGeneration: 5, revision: 0 }),
+    activateOpenTab: (p) => {
+      switchedTo = p
+      activeTabPath = p
+    },
+    locateActive: async () => true,
+  })
+
+  // Without activateTabIfOpen, inactive open tab returns UNSUPPORTED_TARGET
+  const inactiveDenied = await crossTabLocator.locate({
+    filePath: excelPath,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(inactiveDenied.ok, false)
+  assert.equal(inactiveDenied.errorCode, 'UNSUPPORTED_TARGET')
+  assert.equal(switchedTo, null)
+
+  // With activateTabIfOpen: true, switches to already-open authorized tab and locates
+  const crossTabOk = await crossTabLocator.locate({
+    filePath: excelPath,
+    activateTabIfOpen: true,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(crossTabOk.ok, true)
+  assert.equal(switchedTo, excelPath)
+  assert.equal(crossTabOk.resolvedAnchor?.sheet, 'Summary')
+  assert.equal(crossTabOk.resolvedAnchor?.range, 'A2:B3')
+
+  // Unopened / unauthorized disk path is strictly rejected even with activateTabIfOpen: true
+  const unauthDisk = await crossTabLocator.locate({
+    filePath: 'secret-unopened.xlsx',
+    activateTabIfOpen: true,
+    fallback: { sheet: 'Sheet1', range: 'A1' },
+  })
+  assert.equal(unauthDisk.ok, false)
+  assert.equal(unauthDisk.errorCode, 'UNAUTHORIZED')
+
+  // 5. PDF outline + locateDocument out-of-range vs valid page
+  const pdfPath = 'pr3-deck.pdf'
+  const pdfContent = '--- Page 1 ---\nExecutive Summary\nKey takeaways\n\n--- Page 2 ---\nRisk Factors\nDetailed analysis'
+  let locatedPdfPage: number | null = null
+  documentBridge.setPdf(pdfContent, pdfPath)
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: () => pdfContent,
+      getPageCount: () => 2,
+      goToPage: (page: number) => {
+        locatedPdfPage = page
+      },
+    } as never,
+    pdfPath,
+  )
+  registerFileGrant({ path: pdfPath, grantId: 'grant-pdf-1' }, 'document')
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath, pdfPath], pdfPath)
+
+  const pdfOutline = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(pdfOutline.success, true)
+  assert.equal(pdfOutline.mode, 'outline')
+  assert.ok(String(pdfOutline.content).includes('Executive Summary'))
+  assert.ok(String(pdfOutline.content).includes('Risk Factors'))
+
+  const pdfOutOfRange = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { page: 9 },
+  })
+  assert.equal(pdfOutOfRange.ok, false)
+  assert.equal(pdfOutOfRange.errorCode, 'NOT_FOUND')
+
+  const pdfValidLocate = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { page: 2 },
+  })
+  assert.equal(pdfValidLocate.ok, true)
+  assert.equal(pdfValidLocate.resolvedAnchor?.page, 2)
+  assert.equal(locatedPdfPage, 2)
+
+  // Cleanup
+  forgetFileGrant(wordPath)
+  forgetFileGrant(pdfPath)
+  useFileSessionStore.getState().setDocuments([], null)
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -7124,6 +7524,7 @@ async function main(): Promise<void> {
   await verifyPreviewCancelBarrierAndEndRunCleanup()
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
+  await verifyReadOutlineSliceVersionAndReadonlyLocator()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
