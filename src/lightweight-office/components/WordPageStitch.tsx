@@ -117,6 +117,8 @@ const SEAM_BAND_PX = 8
 export const SETTLE_FRAMES = 60
 /** 滚动位置实际位移小于此阈值时视为触顶/触底夹紧（兼容高分屏子像素取整） */
 const SCROLL_CLAMP_EPSILON_PX = 0.5
+/** 滚动停止后重建页缝命中带的防抖延迟（毫秒） */
+const SCROLL_DEBOUNCE_MS = 140
 
 export interface ScrollAnchorSettleOptions {
   host: HTMLElement
@@ -273,13 +275,25 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
   const rafRef = useRef<number | null>(null)
   /** Handle for the post-toggle scroll-anchoring settle loop. */
   const settleRafRef = useRef<number | null>(null)
+  const isScrollingRef = useRef(false)
+  const pendingSyncRef = useRef(false)
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const cachedBoxesRef = useRef<{
+    host: HTMLElement
+    scrollEl: HTMLElement | null
+    clipEl: HTMLElement | null
+  } | null>(null)
 
   const refresh = useCallback(() => {
     const overlay = overlayRef.current
-    if (!overlay) return
+    if (!overlay) {
+      return
+    }
+    overlay.style.visibility = ''
     const container = overlay.parentElement
     const host = container?.querySelector<HTMLElement>('.presentation-editor__pages')
     if (!host) {
+      cachedBoxesRef.current = null
       setBands((prev) => (prev.length ? [] : prev))
       return
     }
@@ -288,10 +302,28 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
       .map((el) => ({ el, index: Number.parseInt(el.getAttribute('data-page-index') ?? '', 10) }))
       .filter((p) => Number.isFinite(p.index))
       .sort((a, b) => a.index - b.index)
+    if (pages.length < 2) {
+      setBands((prev) => (prev.length ? [] : prev))
+      return
+    }
     const overlayRect = overlay.getBoundingClientRect()
     // 页面矩形不受滚动裁剪影响，需按滚动视口裁剪，避免命中带盖到工具栏
-    const { clipEl } = resolveHostBoxes(host, container)
-    const viewRect = (clipEl ?? host).getBoundingClientRect()
+    let cachedBoxes = cachedBoxesRef.current
+    if (
+      !cachedBoxes ||
+      cachedBoxes.host !== host ||
+      (cachedBoxes.scrollEl && !cachedBoxes.scrollEl.isConnected) ||
+      (cachedBoxes.clipEl && !cachedBoxes.clipEl.isConnected)
+    ) {
+      const resolved = resolveHostBoxes(host, container)
+      cachedBoxes = {
+        host,
+        scrollEl: resolved.scrollEl,
+        clipEl: resolved.clipEl,
+      }
+      cachedBoxesRef.current = cachedBoxes
+    }
+    const viewRect = (cachedBoxes.clipEl ?? host).getBoundingClientRect()
     const next: Band[] = []
     const pageRects = new Map<HTMLElement, DOMRect>()
     const getPageRect = (el: HTMLElement): DOMRect => {
@@ -302,13 +334,34 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
       }
       return rect
     }
-    for (let i = 0; i + 1 < pages.length; i++) {
+    // 二分查找首个可能与视口相交的页，跳过明显在视口上方的已挂载页
+    let lo = 0
+    let hi = pages.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      const midRect = getPageRect(pages[mid].el)
+      if (midRect.bottom < viewRect.top - SEAM_BAND_PX) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    const startIdx = Math.max(0, lo - 1)
+    for (let i = startIdx; i + 1 < pages.length; i++) {
       const a = pages[i]
       const b = pages[i + 1]
       // 虚拟化 pinned 页与窗口页之间隔着占位 spacer，不是真实相邻间隙
-      if (b.index !== a.index + 1) continue
+      if (b.index !== a.index + 1) {
+        continue
+      }
       const ra = getPageRect(a.el)
+      if (ra.top > viewRect.bottom + SEAM_BAND_PX) {
+        break
+      }
       const rb = getPageRect(b.el)
+      if (rb.bottom < viewRect.top - SEAM_BAND_PX) {
+        continue
+      }
       const gap = rb.top - ra.bottom
       let bandTop: number
       let bandHeight: number
@@ -317,16 +370,22 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
         bandTop = seamY - SEAM_BAND_PX / 2
         bandHeight = SEAM_BAND_PX
       } else {
-        if (gap < MIN_GAP_PX) continue
+        if (gap < MIN_GAP_PX) {
+          continue
+        }
         bandTop = ra.bottom
         bandHeight = gap
       }
       const clipTop = Math.max(bandTop, viewRect.top)
       const clipBottom = Math.min(bandTop + bandHeight, viewRect.bottom)
-      if (clipBottom - clipTop < 2) continue
+      if (clipBottom - clipTop < 2) {
+        continue
+      }
       const left = Math.min(ra.left, rb.left)
       const width = Math.max(ra.right, rb.right) - left
-      if (width <= 0) continue
+      if (width <= 0) {
+        continue
+      }
       next.push({
         key: `${stitchedRef.current ? 's' : 'g'}${a.index}`,
         upperIndex: a.index,
@@ -444,15 +503,28 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
     }
     const observedPages = new Set<HTMLElement>()
     let observedHost: HTMLElement | null = null
-    const ro = new ResizeObserver(scheduleRefresh)
+    const handleResizeObserved = () => {
+      if (isScrollingRef.current) {
+        pendingSyncRef.current = true
+        return
+      }
+      cachedBoxesRef.current = null
+      scheduleRefresh()
+    }
+    const ro = new ResizeObserver(handleResizeObserved)
     ro.observe(container)
 
     const syncObservedPages = () => {
       const host = container.querySelector<HTMLElement>('.presentation-editor__pages')
       if (host !== observedHost) {
-        if (observedHost) ro.unobserve(observedHost)
+        if (observedHost) {
+          ro.unobserve(observedHost)
+        }
         observedHost = host
-        if (observedHost) ro.observe(observedHost)
+        cachedBoxesRef.current = null
+        if (observedHost) {
+          ro.observe(observedHost)
+        }
       }
       const currentPages = host
         ? Array.from(host.querySelectorAll<HTMLElement>('.superdoc-page'))
@@ -473,18 +545,53 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
     }
     syncObservedPages()
 
+    const handleScroll = () => {
+      isScrollingRef.current = true
+      if (rafRef.current != null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+      if (overlay.style.visibility !== 'hidden') {
+        overlay.style.visibility = 'hidden'
+      }
+      if (scrollTimerRef.current != null) {
+        clearTimeout(scrollTimerRef.current)
+      }
+      scrollTimerRef.current = setTimeout(() => {
+        scrollTimerRef.current = null
+        isScrollingRef.current = false
+        if (pendingSyncRef.current) {
+          pendingSyncRef.current = false
+          syncObservedPages()
+        }
+        scheduleRefresh()
+      }, SCROLL_DEBOUNCE_MS)
+    }
+
+    const handleWindowResize = () => {
+      cachedBoxesRef.current = null
+      scheduleRefresh()
+    }
+
     // scroll 不冒泡但可捕获：在容器上捕获内部 .superdoc__sub-document 的滚动
-    container.addEventListener('scroll', scheduleRefresh, { capture: true, passive: true })
-    window.addEventListener('resize', scheduleRefresh)
+    container.addEventListener('scroll', handleScroll, { capture: true, passive: true })
+    window.addEventListener('resize', handleWindowResize)
     // 仅观察页面或页面宿主节点的增删，避免光标/选区样式变化与输入文本编辑触发全页几何重算；
     // 页面高度变化交由 ResizeObserver 捕获并在单次 rAF 内合并读取。
     const mo = new MutationObserver((mutations) => {
-      if (!mutationAffectsPages(mutations, overlay)) return
+      if (!mutationAffectsPages(mutations, overlay)) {
+        return
+      }
+      if (isScrollingRef.current) {
+        pendingSyncRef.current = true
+        return
+      }
       syncObservedPages()
       scheduleRefresh()
     })
     mo.observe(container, { childList: true, subtree: true })
     const handleLayoutUpdate = () => {
+      cachedBoxesRef.current = null
       syncObservedPages()
       scheduleRefresh()
     }
@@ -495,12 +602,20 @@ export function WordPageStitch({ superdoc, active, showHint, resetRef }: WordPag
       ro.disconnect()
       observedPages.clear()
       observedHost = null
+      cachedBoxesRef.current = null
       mo.disconnect()
       panelResizeObserver?.disconnect()
-      container.removeEventListener('scroll', scheduleRefresh, { capture: true })
-      window.removeEventListener('resize', scheduleRefresh)
+      container.removeEventListener('scroll', handleScroll, { capture: true })
+      window.removeEventListener('resize', handleWindowResize)
       presentation?.off?.('zoomChange', handleLayoutUpdate)
       presentation?.off?.('paginationUpdate', handleLayoutUpdate)
+      if (scrollTimerRef.current != null) {
+        clearTimeout(scrollTimerRef.current)
+        scrollTimerRef.current = null
+      }
+      isScrollingRef.current = false
+      pendingSyncRef.current = false
+      overlay.style.visibility = ''
       if (rafRef.current != null) {
         cancelAnimationFrame(rafRef.current)
         rafRef.current = null

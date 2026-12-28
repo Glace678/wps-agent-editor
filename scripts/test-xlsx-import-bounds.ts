@@ -6,7 +6,20 @@ import {
   sheetsToXlsxBuffer,
   validateXlsxZipArchive,
   xlsxBufferToSheets,
+  xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-dirty'
+import { importXlsxWorkbook } from '../src/lightweight-office/utils/xlsx-import-client'
+import {
+  classifyXlsxImportError,
+  countSheetCells,
+  decodeXlsxImportPayload,
+  encodeXlsxImportPayload,
+  type XlsxImportWorkerRequest,
+  type XlsxImportWorkerResponse,
+} from '../src/lightweight-office/utils/xlsx-import-protocol'
+import { extractWorkbookMetadataFromSheets } from '../src/lightweight-office/utils/xlsx-defined-names'
+import { AppError } from '../src/platform/app-error'
 import { applyFortuneImages, collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
 
 // Valid 1x1 raster payloads (magic-byte verified).
@@ -474,6 +487,158 @@ async function run() {
         `data:image/png;base64,${PNG_1X1_BASE64}`,
       ],
     )
+  }
+
+  // 13. Worker UTF-8 payload encode/decode roundtrip preserves sheets, metadata, and fingerprint
+  {
+    const wb = new ExcelJS.Workbook()
+    const ws = wb.addWorksheet('WorkerRoundtrip')
+    ws.getCell('A1').value = 42
+    ws.getCell('B1').value = { formula: 'A1*2', result: 84 }
+    ws.getCell('A1').note = 'worker-note'
+    wb.definedNames.add('WorkerRoundtrip!$A$1', 'Answer')
+    const raw = await wb.xlsx.writeBuffer()
+    const buf = new Uint8Array(raw as ArrayBuffer | Uint8Array).slice().buffer
+
+    const direct = await xlsxBufferToSheetsWithMetadata(buf)
+    const directFingerprint = fingerprintExcelSheets(direct.sheets)
+    const encodedBuffer = encodeXlsxImportPayload({
+      sheets: direct.sheets,
+      definedNames: direct.definedNames,
+      workbookMetadata: direct.workbookMetadata,
+    })
+    assert.ok(encodedBuffer instanceof ArrayBuffer)
+    assert.ok(encodedBuffer.byteLength > 0)
+
+    const decoded = decodeXlsxImportPayload(encodedBuffer)
+    assert.equal(fingerprintExcelSheets(decoded.sheets), directFingerprint)
+    assert.equal(countSheetCells(decoded.sheets), countSheetCells(direct.sheets))
+    assert.deepEqual(decoded.definedNames, direct.definedNames)
+    assert.deepEqual(
+      extractWorkbookMetadataFromSheets(decoded.sheets),
+      direct.workbookMetadata,
+    )
+  }
+
+  // 14. Structured error classification and main-thread fallback error propagation
+  {
+    assert.equal(
+      classifyXlsxImportError(new Error('The spreadsheet file exceeds the maximum allowed size')).code,
+      'file-too-large',
+    )
+    assert.equal(
+      classifyXlsxImportError(new Error('The spreadsheet layout is too large to display')).code,
+      'file-too-large',
+    )
+    assert.equal(
+      classifyXlsxImportError(new Error('XLSX archive entry exceeds maximum compression ratio (100:1)')).code,
+      'file-too-large',
+    )
+    assert.equal(
+      classifyXlsxImportError(new Error('Invalid XLSX archive: missing ZIP end of central directory')).code,
+      'conversion-failed',
+    )
+
+    const invalidBuf = new Uint8Array([1, 2, 3, 4]).buffer
+    await assert.rejects(
+      () => importXlsxWorkbook(invalidBuf, { forceWorker: true }),
+      (err: unknown) => err instanceof AppError && err.code === 'conversion-failed',
+    )
+
+    const oversizedZip = buildSyntheticCentralDirectoryZip([
+      { name: 'xl/worksheets/sheet1.xml', compressedSize: 100, uncompressedSize: 40 * 1024 * 1024 },
+    ])
+    await assert.rejects(
+      () => importXlsxWorkbook(oversizedZip, { forceWorker: true }),
+      (err: unknown) => err instanceof AppError && err.code === 'file-too-large',
+    )
+  }
+
+  // 15. Worker constructor failure fallback and Transferable buffer ownership safety
+  {
+    const sampleBuf = await buildMinimalXlsxBuffer()
+    const fallbackResult = await importXlsxWorkbook(sampleBuf, {
+      forceWorker: true,
+      createWorker: () => {
+        throw new Error('Simulated Worker construction failure')
+      },
+    })
+    assert.equal(fallbackResult.usedWorker, false)
+    assert.equal(fallbackResult.sheets.length, 1)
+    assert.ok(fallbackResult.provisionalFingerprint.startsWith('h64:'))
+
+    const capturedTransfers: Transferable[] = []
+    let terminatedCount = 0
+    const makeFakeWorker = (): Worker => {
+      const listeners = new Map<string, Set<(event: Event) => void>>()
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          listeners.get(type)?.delete(listener)
+        },
+        postMessage(message: XlsxImportWorkerRequest, transfer?: Transferable[]) {
+          if (transfer) {
+            capturedTransfers.push(...transfer)
+          }
+          void xlsxBufferToSheetsWithMetadata(message.buffer).then((imported) => {
+            const payloadBuffer = encodeXlsxImportPayload({
+              sheets: imported.sheets,
+              definedNames: imported.definedNames,
+              workbookMetadata: imported.workbookMetadata,
+            })
+            const response: XlsxImportWorkerResponse = {
+              requestId: message.requestId,
+              ok: true,
+              payloadBuffer,
+              provisionalFingerprint: fingerprintExcelSheets(imported.sheets),
+              hasUnsupportedCharts: imported.hasUnsupportedCharts,
+              unsupportedChartCount: imported.unsupportedChartCount,
+              cellCount: countSheetCells(imported.sheets),
+            }
+            const handlers = listeners.get('message')
+            if (handlers) {
+              for (const handler of handlers) {
+                handler({ data: response } as MessageEvent<XlsxImportWorkerResponse>)
+              }
+            }
+          })
+        },
+        terminate() {
+          terminatedCount += 1
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    // Default transfer=false must pass a cloned buffer, never the caller's shared buffer.
+    const sharedBuf = await buildMinimalXlsxBuffer()
+    const resNonTransfer = await importXlsxWorkbook(sharedBuf, {
+      forceWorker: true,
+      createWorker: makeFakeWorker,
+    })
+    assert.equal(resNonTransfer.usedWorker, true)
+    assert.equal(capturedTransfers.length, 1)
+    assert.notEqual(capturedTransfers[0], sharedBuf)
+    assert.ok(resNonTransfer.serializedPayloadBuffer instanceof ArrayBuffer)
+
+    // Explicit transfer=true hands over the caller's exclusive buffer directly.
+    const ownedBuf = await buildMinimalXlsxBuffer()
+    const resTransfer = await importXlsxWorkbook(ownedBuf, {
+      forceWorker: true,
+      transfer: true,
+      createWorker: makeFakeWorker,
+    })
+    assert.equal(resTransfer.usedWorker, true)
+    assert.equal(capturedTransfers.length, 2)
+    assert.equal(capturedTransfers[1], ownedBuf)
+    assert.equal(terminatedCount, 2)
   }
 
   console.log('xlsx-import-bounds tests passed')
