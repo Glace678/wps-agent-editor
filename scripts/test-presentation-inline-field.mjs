@@ -442,11 +442,339 @@ async function testSlideChangeAndPresentingCommitDirtyDraftWhileFileChangeResets
   }
 }
 
+async function testMenuFocusTransitionScopedToEditMenuOnly() {
+  const env = createDomEnv()
+  try {
+    const { isMenuFocusTransition } = await import(
+      '../src/lightweight-office/editors/PresentationInlineField.tsx'
+    )
+
+    const menubar = document.createElement('div')
+    menubar.setAttribute('role', 'menubar')
+
+    const editTrigger = document.createElement('button')
+    editTrigger.setAttribute('data-testid', 'app-menu-edit')
+    editTrigger.setAttribute('data-preserve-inline-focus', 'true')
+    menubar.appendChild(editTrigger)
+
+    const fileTrigger = document.createElement('button')
+    fileTrigger.setAttribute('data-testid', 'app-menu-file')
+    menubar.appendChild(fileTrigger)
+
+    const editContent = document.createElement('div')
+    editContent.setAttribute('role', 'menu')
+    editContent.setAttribute('data-testid', 'app-menu-content-edit')
+    editContent.setAttribute('data-preserve-inline-focus', 'true')
+    const editCopyItem = document.createElement('div')
+    editCopyItem.setAttribute('role', 'menuitem')
+    editCopyItem.setAttribute('data-testid', 'app-menu-action-copy')
+    editContent.appendChild(editCopyItem)
+
+    const toolbarDropdown = document.createElement('div')
+    toolbarDropdown.setAttribute('role', 'menu')
+    const newSlideItem = document.createElement('div')
+    newSlideItem.setAttribute('role', 'menuitem')
+    newSlideItem.textContent = 'New Slide'
+    toolbarDropdown.appendChild(newSlideItem)
+
+    document.body.append(menubar, editContent, toolbarDropdown)
+
+    assert.equal(isMenuFocusTransition(editTrigger), true, 'top-level Edit trigger must preserve inline focus')
+    assert.equal(isMenuFocusTransition(editContent), true, 'top-level Edit menu content must preserve inline focus')
+    assert.equal(isMenuFocusTransition(editCopyItem), true, 'top-level Edit menu item must preserve inline focus')
+
+    assert.equal(isMenuFocusTransition(fileTrigger), false, 'non-Edit top-level menu trigger must NOT preserve inline focus')
+    assert.equal(isMenuFocusTransition(toolbarDropdown), false, 'toolbar Radix dropdown menu must NOT preserve inline focus')
+    assert.equal(isMenuFocusTransition(newSlideItem), false, 'toolbar Radix dropdown menuitem must NOT preserve inline focus')
+    assert.equal(isMenuFocusTransition(null), false, 'null relatedTarget must NOT preserve inline focus')
+  } finally {
+    env.cleanup()
+  }
+}
+
+async function testToolbarDropdownFlushesDirtyDraftBeforeCommandAndLeavesNoStaleSelection() {
+  const env = createDomEnv()
+  try {
+    const file = new PresentationFileSession('/mock/dropdown-flush.pptx')
+    const viewer = makeViewer([
+      { nodes: [makeShape('shape-1', 'Slide 1 title', 50, 50, 300, 100)] },
+    ])
+
+    const ops = []
+    let resolveCommit = null
+    let failCommit = false
+
+    const harness = await mountHarness({
+      viewer,
+      file,
+      currentSlide: 0,
+      executeEditOperation: (op) => {
+        ops.push(op)
+        if (op.type === 'updateNodeText') {
+          if (failCommit) return Promise.resolve(null)
+          return new Promise((resolve) => { resolveCommit = resolve })
+        }
+        return Promise.resolve({ ok: true })
+      },
+    })
+
+    // 1. Dirty draft + blur to toolbar Radix menuitem + guarded dropdown command
+    await harness.clickSlideAt(100, 80)
+    await harness.act(async () => {
+      harness.getField().change('Updated before New Slide')
+    })
+
+    const toolbarMenu = document.createElement('div')
+    toolbarMenu.setAttribute('role', 'menu')
+    const toolbarMenuItem = document.createElement('div')
+    toolbarMenuItem.setAttribute('role', 'menuitem')
+    toolbarMenu.appendChild(toolbarMenuItem)
+    document.body.appendChild(toolbarMenu)
+
+    const textarea = harness.getContainer().querySelector('textarea')
+    assert.ok(textarea, 'inline textarea should be open')
+
+    // Simulate focus moving to toolbar dropdown menuitem (blur) followed by dropdown onSelect
+    let commandPromise
+    await harness.act(async () => {
+      const blurEvent = new window.FocusEvent('blur', { relatedTarget: toolbarMenuItem })
+      textarea.dispatchEvent(blurEvent)
+      commandPromise = (async () => {
+        if (!(await harness.getField().commit())) return false
+        ops.push({ type: 'add', afterSlideIndex: 0 })
+        return true
+      })()
+    })
+
+    // Before commit resolves, only updateNodeText has been issued; add must wait
+    assert.equal(ops.length, 1, 'blur + dropdown command must deduplicate into one updateNodeText before add')
+    assert.equal(ops[0].type, 'updateNodeText')
+
+    await harness.act(async () => {
+      resolveCommit?.({ ok: true })
+      const ran = await commandPromise
+      assert.equal(ran, true)
+    })
+
+    assert.deepEqual(ops.map((op) => op.type), ['updateNodeText', 'add'], 'dirty draft must flush before dropdown command runs')
+    assert.equal(harness.getContainer().querySelector('textarea'), null, 'no stale inline overlay after dropdown command')
+    assert.equal(harness.getField().hasDraft(), false, 'no stale draft after dropdown command')
+
+    // 2. If commit fails, follow-up dropdown command must NOT run and draft remains visible for retry
+    ops.length = 0
+    failCommit = true
+    await harness.clickSlideAt(100, 80)
+    await harness.act(async () => {
+      harness.getField().change('Draft that fails to save')
+    })
+    await harness.act(async () => {
+      const committed = await harness.getField().commit()
+      assert.equal(committed, false)
+      if (committed) {
+        ops.push({ type: 'add', afterSlideIndex: 0 })
+      }
+    })
+    assert.deepEqual(ops.map((op) => op.type), ['updateNodeText'], 'failed commit must abort follow-up dropdown command')
+    const retryTextarea = harness.getContainer().querySelector('textarea')
+    assert.ok(retryTextarea, 'overlay must stay visible for retry after failed commit')
+    assert.equal(retryTextarea.value, 'Draft that fails to save')
+
+    await harness.unmount()
+  } finally {
+    env.cleanup()
+  }
+}
+
+async function testSlideReloadClosesUnmodifiedAndUncommittableOverlays() {
+  const env = createDomEnv()
+  try {
+    const file = new PresentationFileSession('/mock/reload-cleanup.pptx')
+    const viewer = makeViewer([
+      { nodes: [makeShape('shape-1', 'Slide 1 text', 50, 50, 300, 100)] },
+      { nodes: [makeShape('shape-2', 'Slide 2 text', 50, 50, 300, 100)] },
+    ])
+    const ops = []
+    const harness = await mountHarness({
+      viewer,
+      file,
+      currentSlide: 0,
+      loading: false,
+      editBusy: false,
+      executeEditOperation: async (op) => {
+        ops.push(op)
+        return { ok: true }
+      },
+    })
+
+    // 1. Unmodified overlay interrupted by slide reload (loading: true) -> closes cleanly
+    await harness.clickSlideAt(100, 80)
+    assert.ok(harness.getContainer().querySelector('textarea'))
+    await harness.render({ loading: true })
+    assert.equal(harness.getContainer().querySelector('textarea'), null, 'reload must close unmodified overlay')
+    assert.equal(harness.getField().hasDraft(), false)
+    await harness.render({ loading: false })
+
+    // 2. Dirty overlay interrupted by slide reload while no commit is in flight -> closes cleanly
+    await harness.clickSlideAt(100, 80)
+    await harness.act(async () => {
+      harness.getField().change('Interrupted by reload')
+    })
+    assert.equal(harness.getField().hasDraft(), true)
+    await harness.render({ loading: true })
+    assert.equal(harness.getContainer().querySelector('textarea'), null, 'reload must close uncommittable overlay')
+    assert.equal(harness.getField().hasDraft(), false, 'reload must clear stale draft state')
+    await harness.render({ loading: false })
+
+    // 3. Slide change while editBusy is true -> commit queues updateNodeText instead of dropping the draft
+    await harness.clickSlideAt(100, 80)
+    await harness.act(async () => {
+      harness.getField().change('Queued during busy edit')
+    })
+    await harness.render({ editBusy: true, currentSlide: 1 })
+    assert.equal(harness.getContainer().querySelector('textarea'), null, 'committed slide change must close overlay')
+    assert.equal(harness.getField().hasDraft(), false, 'committed slide change must clear draft state')
+    assert.equal(ops.length, 1, 'slide change while editBusy is true must still enqueue updateNodeText')
+    assert.deepEqual(ops[0], {
+      type: 'updateNodeText',
+      slideIndex: 0,
+      nodeId: 'shape-1',
+      text: 'Queued during busy edit',
+    })
+
+    await harness.unmount()
+  } finally {
+    env.cleanup()
+  }
+}
+
+async function testInlineCommitQueuesBehindConcurrentNotesCommitOnSlideChangeAndSave() {
+  const env = createDomEnv()
+  try {
+    const file = new PresentationFileSession('/mock/concurrent-notes-inline.pptx')
+    file.open()
+    file.bytes = new Uint8Array([1, 2, 3, 4]).buffer
+    file.setSlideState(0, 2)
+    const viewer = makeViewer([
+      { nodes: [makeShape('shape-1', 'Slide 1 original', 50, 50, 300, 100)] },
+      { nodes: [makeShape('shape-2', 'Slide 2 original', 50, 50, 300, 100)] },
+    ])
+
+    const executedOrder = []
+    let releaseNotesEdit = null
+    let busyState = false
+
+    const submitEdit = async (request) => {
+      const op = request.operation
+      executedOrder.push(`start:${op.type}`)
+      if (op.type === 'updateNotes') {
+        await new Promise((resolve) => { releaseNotesEdit = resolve })
+      }
+      executedOrder.push(`end:${op.type}`)
+      return {
+        data: new Uint8Array(request.data),
+        currentSlideIndex: op.slideIndex ?? 0,
+        slideCount: 2,
+      }
+    }
+
+    const executeEditOperation = (operation) => file.edit(
+      operation,
+      submitEdit,
+      () => {},
+      (nextBusy) => { busyState = nextBusy },
+    )
+
+    const harness = await mountHarness({
+      viewer,
+      file,
+      currentSlide: 0,
+      editBusy: false,
+      executeEditOperation,
+    })
+
+    // Scenario A: Speaker notes commit is in flight (editBusy=true) while user edits inline shape and switches slides.
+    await harness.clickSlideAt(100, 80)
+    await harness.act(async () => {
+      harness.getField().change('Inline edit during notes commit')
+    })
+
+    const notesPromiseA = executeEditOperation({
+      type: 'updateNotes',
+      slideIndex: 0,
+      notes: 'Speaker notes batch 1',
+    })
+    assert.equal(busyState, true, 'in-flight notes commit must mark editBusy true')
+
+    // Switch to slide 1 while editBusy is true -> inline commit must enqueue behind updateNotes instead of bailing out.
+    await harness.render({ currentSlide: 1, editBusy: true })
+    assert.deepEqual(executedOrder, ['start:updateNotes'], 'updateNodeText must wait behind in-flight updateNotes')
+
+    await harness.act(async () => {
+      releaseNotesEdit?.()
+      releaseNotesEdit = null
+      await notesPromiseA
+    })
+    await harness.render({ editBusy: busyState })
+
+    assert.deepEqual(
+      executedOrder,
+      ['start:updateNotes', 'end:updateNotes', 'start:updateNodeText', 'end:updateNodeText'],
+      'inline commit must execute sequentially after in-flight notes commit on slide change',
+    )
+    assert.equal(harness.getField().hasDraft(), false, 'inline draft must clear after queued commit succeeds')
+
+    // Scenario B: Concurrent Promise.all([inline.commit(), notesCommit]) (beforeSave path) while editBusy=true.
+    executedOrder.length = 0
+    await harness.clickSlideAt(100, 80)
+    await harness.act(async () => {
+      harness.getField().change('Inline edit before Ctrl+S')
+    })
+
+    const notesPromiseB = executeEditOperation({
+      type: 'updateNotes',
+      slideIndex: 1,
+      notes: 'Speaker notes before save',
+    })
+    await harness.render({ editBusy: true })
+
+    let saveCommitsPromise
+    await harness.act(async () => {
+      saveCommitsPromise = Promise.all([
+        harness.getField().commit(),
+        notesPromiseB.then((res) => Boolean(res)),
+      ])
+    })
+
+    await harness.act(async () => {
+      releaseNotesEdit?.()
+      releaseNotesEdit = null
+      const [inlineCommitted, notesCommitted] = await saveCommitsPromise
+      assert.equal(inlineCommitted, true, 'inline.commit() must succeed under editBusy during beforeSave')
+      assert.equal(notesCommitted, true, 'notes commit must succeed during beforeSave')
+    })
+
+    assert.deepEqual(
+      executedOrder,
+      ['start:updateNotes', 'end:updateNotes', 'start:updateNodeText', 'end:updateNodeText'],
+      'beforeSave must serialize notes and inline commits through PresentationFileSession.enqueue',
+    )
+    assert.equal(harness.getField().hasDraft(), false)
+
+    await harness.unmount()
+  } finally {
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testOverlappingShapesSelectsTopmost()
   await testResizeObserverUpdatesOverlayMetricsWithoutReopening()
   await testFailedCommitPreservesDraftAndDeduplicatesConcurrentSubmits()
   await testSlideChangeAndPresentingCommitDirtyDraftWhileFileChangeResets()
+  await testMenuFocusTransitionScopedToEditMenuOnly()
+  await testToolbarDropdownFlushesDirtyDraftBeforeCommandAndLeavesNoStaleSelection()
+  await testSlideReloadClosesUnmodifiedAndUncommittableOverlays()
+  await testInlineCommitQueuesBehindConcurrentNotesCommitOnSlideChangeAndSave()
   console.log('Presentation inline field regressions passed')
 }
 

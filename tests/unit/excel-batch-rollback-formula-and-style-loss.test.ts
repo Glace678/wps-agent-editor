@@ -165,7 +165,7 @@ function createMockWorkbook(
   assert.equal(res.failedIndex, 5)
   assert.match(res.error ?? '', /BATCH_WRITE_FAILED/)
 
-  // Styled empty cell A1 must keep bg and font properties and must NOT invoke clearCell.
+  // Styled empty cell A1 must keep bg and font properties (pre-cleared before object restore so stale v/m is dropped).
   assert.deepEqual(sheet1.data![0][0], {
     bg: '#fff3cd',
     fc: '#856404',
@@ -196,9 +196,13 @@ function createMockWorkbook(
     bg: '#e6f4ea',
   })
 
-  // Truly absent cell D1 must still be rolled back via clearCell.
+  // Truly absent cell D1 stays null; v==null object restores (B1 rich-text, A1 styled-empty) pre-clear before setCellValue.
   assert.equal(sheet1.data![0][3], null)
-  assert.deepEqual(clearCellCalls, [{ row: 0, col: 3, id: 's1' }])
+  assert.deepEqual(clearCellCalls, [
+    { row: 0, col: 3, id: 's1' },
+    { row: 0, col: 1, id: 's1' },
+    { row: 0, col: 0, id: 's1' },
+  ])
 
   // Sheet2!A1 must also be restored with its currency format and bold style.
   assert.deepEqual(sheet2.data![0][0], {
@@ -289,7 +293,7 @@ function createMockWorkbook(
 
   assert.equal(res.success, false)
   assert.match(res.error ?? '', /BATCH_WRITE_FAILED/)
-  assert.deepEqual(clearCellCalls, [])
+  assert.deepEqual(clearCellCalls, [{ row: 0, col: 0, id: 'c1' }])
   assert.deepEqual(calculateFormulaCalls, ['c1'])
   assert.deepEqual(sheet.celldata, [
     { r: 0, c: 0, v: { bg: '#fce8e6', bl: 1, ff: 'Calibri', fs: 11 } },
@@ -406,7 +410,7 @@ function createMockWorkbook(
   assert.ok(entries && entries.length === 1)
   workbook.setCellValue(0, 0, 'TEMP', { id: 'br1' })
   assert.equal(rollbackExcelCellWrites(workbook, entries), true)
-  assert.deepEqual(clearCellCalls, [])
+  assert.deepEqual(clearCellCalls, [{ row: 0, col: 0, id: 'br1' }])
   assert.deepEqual(calculateFormulaCalls, ['br1'])
   assert.deepEqual(sheet.data![0][0], { bg: '#d2e3fc', bl: 1, fc: '#174ea6' })
 }
