@@ -3933,6 +3933,244 @@ async function assertPageSetupAndHeaderFooterRoundtrip(): Promise<void> {
   assert.equal(reopenedWs.headerFooter.firstFooter, '&LFirst Page Footer')
 }
 
+async function assertHighOrderCfAndX14CrossSheetRoundtrip(): Promise<void> {
+  // Cases 1-3: iconSet formula cfvo + gte, aboveAverage equalAverage/stdDev + controls, stopIfTrue + non-increasing priority.
+  const baseWb = new ExcelJS.Workbook()
+  const baseWs = baseWb.addWorksheet('HighOrderCF')
+  for (let row = 2; row <= 6; row += 1) {
+    baseWs.getCell(`A${row}`).value = row * 10
+    baseWs.getCell(`B${row}`).value = row * 20
+    baseWs.getCell(`C${row}`).value = row * 5
+    baseWs.getCell(`D${row}`).value = row * 15
+    baseWs.getCell(`E${row}`).value = row * 30
+  }
+  baseWs.getCell('D2').value = 35
+  // Seed a dummy rule so ExcelJS generates valid dxfs in styles.xml.
+  baseWs.addConditionalFormatting({
+    ref: 'A2:A6',
+    rules: [{
+      type: 'cellIs',
+      operator: 'greaterThan',
+      priority: 1,
+      formulae: ['0'],
+      style: {
+        font: { color: { argb: 'FF9C0006' } },
+        fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' }, bgColor: { argb: 'FFFFC7CE' } },
+      },
+    }],
+  })
+  const baseZip = await JSZip.loadAsync((await baseWb.xlsx.writeBuffer()) as ArrayBuffer)
+  const baseSheetXml = await baseZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  baseZip.file(
+    'xl/worksheets/sheet1.xml',
+    baseSheetXml.replace(
+      /<conditionalFormatting\b[^>]*>[\s\S]*?<\/conditionalFormatting>/,
+      '<conditionalFormatting sqref="A2:A6">'
+        + '<cfRule type="iconSet" priority="1">'
+        + '<iconSet iconSet="3TrafficLights1">'
+        + '<cfvo type="percent" val="0"/>'
+        + '<cfvo type="formula" val="=$D$2" gte="0"/>'
+        + '<cfvo type="percent" val="67"/>'
+        + '</iconSet>'
+        + '</cfRule>'
+        + '</conditionalFormatting>'
+        + '<conditionalFormatting sqref="B2:B6">'
+        + '<cfRule type="aboveAverage" dxfId="0" priority="2" aboveAverage="1" equalAverage="1" stdDev="1"/>'
+        + '</conditionalFormatting>'
+        + '<conditionalFormatting sqref="C2:C6">'
+        + '<cfRule type="aboveAverage" dxfId="0" priority="3" aboveAverage="0"/>'
+        + '</conditionalFormatting>'
+        + '<conditionalFormatting sqref="D2:D6">'
+        + '<cfRule type="aboveAverage" dxfId="0" priority="5"/>'
+        + '</conditionalFormatting>'
+        + '<conditionalFormatting sqref="E2:E6">'
+        + '<cfRule type="cellIs" dxfId="0" priority="10" stopIfTrue="1" operator="greaterThan"><formula>100</formula></cfRule>'
+        + '<cfRule type="cellIs" dxfId="0" priority="4" stopIfTrue="1" operator="greaterThan"><formula>50</formula></cfRule>'
+        + '</conditionalFormatting>',
+    ),
+  )
+
+  const importedHighOrder = await xlsxBufferToSheets(await baseZip.generateAsync({ type: 'arraybuffer' }))
+  // Edit an unrelated cell before saving.
+  importedHighOrder[0].celldata = [
+    ...(importedHighOrder[0].celldata ?? []),
+    { r: 0, c: 25, v: { v: 'unrelated-edit', m: 'unrelated-edit' } },
+  ]
+  const exportedHighOrderBuf = await sheetsToXlsxBuffer(importedHighOrder)
+  const exportedHighOrderXml = await (await JSZip.loadAsync(exportedHighOrderBuf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')
+
+  // Case 1 assertions: formula cfvo val and gte="0" preserved, never empty <cfvo type="formula"/>.
+  assert.ok(
+    exportedHighOrderXml.includes('<cfvo type="formula" val="=$D$2" gte="0"/>'),
+    `expected formula cfvo with val and gte="0", got: ${exportedHighOrderXml}`,
+  )
+  assert.ok(
+    !exportedHighOrderXml.includes('<cfvo type="formula"/>'),
+    'exported XML must never emit empty <cfvo type="formula"/>',
+  )
+
+  // Case 2 assertions: aboveAverage equalAverage="1" and stdDev="1" preserved, controls intact.
+  const b2BlockMatch = /<conditionalFormatting sqref="B2:B6">([\s\S]*?)<\/conditionalFormatting>/.exec(exportedHighOrderXml)
+  assert.ok(b2BlockMatch, 'missing B2:B6 aboveAverage block')
+  assert.ok(b2BlockMatch[1].includes('equalAverage="1"'), 'missing equalAverage="1" on B2:B6')
+  assert.ok(b2BlockMatch[1].includes('stdDev="1"'), 'missing stdDev="1" on B2:B6')
+
+  const c2BlockMatch = /<conditionalFormatting sqref="C2:C6">([\s\S]*?)<\/conditionalFormatting>/.exec(exportedHighOrderXml)
+  assert.ok(c2BlockMatch, 'missing C2:C6 belowAverage block')
+  assert.ok(c2BlockMatch[1].includes('aboveAverage="0"'), 'missing aboveAverage="0" on C2:C6')
+  assert.ok(!c2BlockMatch[1].includes('equalAverage='), 'unexpected equalAverage on C2:C6')
+  assert.ok(!c2BlockMatch[1].includes('stdDev='), 'unexpected stdDev on C2:C6')
+
+  const d2BlockMatch = /<conditionalFormatting sqref="D2:D6">([\s\S]*?)<\/conditionalFormatting>/.exec(exportedHighOrderXml)
+  assert.ok(d2BlockMatch, 'missing D2:D6 default aboveAverage block')
+  assert.ok(!d2BlockMatch[1].includes('aboveAverage="0"'), 'unexpected aboveAverage="0" on D2:D6')
+  assert.ok(!d2BlockMatch[1].includes('equalAverage='), 'unexpected equalAverage on D2:D6')
+  assert.ok(!d2BlockMatch[1].includes('stdDev='), 'unexpected stdDev on D2:D6')
+
+  // Case 3 assertions: both E2:E6 cellIs rules preserve stopIfTrue="1" and relative priority order (4 < 10).
+  const e2Matches = Array.from(
+    exportedHighOrderXml.matchAll(/<conditionalFormatting sqref="E2:E6">([\s\S]*?)<\/conditionalFormatting>/g),
+  ).map((match) => match[1])
+  assert.ok(e2Matches.length >= 1, 'missing E2:E6 conditionalFormatting blocks')
+  const e2RulesXml = e2Matches.join('')
+  const rule100Match = /<cfRule\b([^>]*?)><formula>100<\/formula><\/cfRule>/.exec(e2RulesXml)
+  const rule50Match = /<cfRule\b([^>]*?)><formula>50<\/formula><\/cfRule>/.exec(e2RulesXml)
+  assert.ok(rule100Match, 'missing E2:E6 rule for >100')
+  assert.ok(rule50Match, 'missing E2:E6 rule for >50')
+  assert.ok(rule100Match[1].includes('stopIfTrue="1"'), 'missing stopIfTrue="1" on >100 rule')
+  assert.ok(rule50Match[1].includes('stopIfTrue="1"'), 'missing stopIfTrue="1" on >50 rule')
+  const prio100Match = /\bpriority="(\d+)"/.exec(rule100Match[1])
+  const prio50Match = /\bpriority="(\d+)"/.exec(rule50Match[1])
+  assert.ok(prio100Match && prio50Match, 'missing priority attributes on E2:E6 rules')
+  assert.ok(
+    Number(prio50Match[1]) < Number(prio100Match[1]),
+    `expected priority of >50 (${prio50Match[1]}) < priority of >100 (${prio100Match[1]})`,
+  )
+
+  // Case 4: x14:conditionalFormattings cross-sheet formula rule + inline x14:dxf alongside x14:iconSet 3Triangles & top10.
+  const x14Wb = new ExcelJS.Workbook()
+  const dataWs = x14Wb.addWorksheet('Data')
+  const refWs = x14Wb.addWorksheet('Ref')
+  refWs.getCell('B2').value = 50
+  for (let row = 2; row <= 6; row += 1) {
+    dataWs.getCell(`B${row}`).value = row * 15
+    dataWs.getCell(`F${row}`).value = row * 10
+    dataWs.getCell(`G${row}`).value = row * 20
+  }
+  dataWs.addConditionalFormatting({
+    ref: 'F2:F6',
+    rules: [{
+      type: 'top10',
+      priority: 2,
+      rank: 3,
+      percent: false,
+      bottom: false,
+      style: {
+        font: { color: { argb: 'FF006100' } },
+        fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC6EFCE' }, bgColor: { argb: 'FFC6EFCE' } },
+      },
+    }],
+  })
+  dataWs.addConditionalFormatting({
+    ref: 'G2:G6',
+    rules: [{
+      type: 'iconSet',
+      priority: 3,
+      iconSet: '3Triangles',
+      cfvo: [
+        { type: 'percent', value: 0 },
+        { type: 'percent', value: 33 },
+        { type: 'percent', value: 67 },
+      ],
+    }],
+  })
+  const x14Zip = await JSZip.loadAsync((await x14Wb.xlsx.writeBuffer()) as ArrayBuffer)
+  const x14SheetXml = await x14Zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const crossSheetX14Xml = '<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">'
+    + '<x14:cfRule type="expression" priority="1" stopIfTrue="1" id="{11111111-2222-3333-4444-555555555555}">'
+    + '<xm:f>B2&gt;Ref!$B$2</xm:f>'
+    + '<x14:dxf>'
+    + '<font><color rgb="FF9C0006"/></font>'
+    + '<fill><patternFill patternType="solid"><bgColor rgb="FFFFC7CE"/></patternFill></fill>'
+    + '</x14:dxf>'
+    + '</x14:cfRule>'
+    + '<xm:sqref>B2:B6</xm:sqref>'
+    + '</x14:conditionalFormatting>'
+  assert.ok(x14SheetXml.includes('</x14:conditionalFormattings>'), 'expected 3Triangles x14 block in fixture')
+  x14Zip.file(
+    'xl/worksheets/sheet1.xml',
+    x14SheetXml.replace('</x14:conditionalFormattings>', () => `${crossSheetX14Xml}</x14:conditionalFormattings>`),
+  )
+
+  const importedX14Sheets = await xlsxBufferToSheets(await x14Zip.generateAsync({ type: 'arraybuffer' }))
+  const dataRules = (importedX14Sheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    conditionName?: string
+    conditionValue?: string[]
+    format?: { textColor: string | null; cellColor: string | null }
+    _xlsxIconSet?: string
+  }>
+  assert.equal(dataRules.length, 3, `expected 3 rules (top10, 3Triangles, x14 cross-sheet), got ${dataRules.length}`)
+  const crossSheetRule = dataRules.find((rule) => rule.conditionValue?.[0]?.includes('B2>Ref!$B$2'))
+  assert.ok(crossSheetRule, 'missing imported x14 cross-sheet formula rule')
+  assert.equal(crossSheetRule.format?.textColor, '#9C0006')
+  assert.equal(crossSheetRule.format?.cellColor, '#FFC7CE')
+
+  // Edit an unrelated cell on Data and export.
+  importedX14Sheets[0].celldata = [
+    ...(importedX14Sheets[0].celldata ?? []),
+    { r: 0, c: 10, v: { v: 'edited', m: 'edited' } },
+  ]
+  const exportedX14Buf = await sheetsToXlsxBuffer(importedX14Sheets)
+  const exportedX14Xml = await (await JSZip.loadAsync(exportedX14Buf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')
+  assert.ok(exportedX14Xml.includes('<x14:conditionalFormattings>'), 'missing <x14:conditionalFormattings> in export')
+  assert.ok(exportedX14Xml.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'missing cross-sheet <xm:f> in export')
+  assert.ok(exportedX14Xml.includes('<x14:dxf>'), 'missing inline <x14:dxf> in export')
+  assert.ok(exportedX14Xml.includes('iconSet="3Triangles"'), '3Triangles x14:iconSet regressed')
+  assert.ok(exportedX14Xml.includes('type="top10"') && exportedX14Xml.includes('rank="3"'), 'top10 control regressed')
+
+  // Second round-trip verifies idempotency.
+  const reimportedX14Sheets = await xlsxBufferToSheets(exportedX14Buf)
+  const reDataRules = (reimportedX14Sheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+    conditionValue?: string[]
+    format?: { textColor: string | null; cellColor: string | null }
+    _xlsxIconSet?: string
+  }>
+  assert.equal(reDataRules.length, 3)
+  const reCrossSheetRule = reDataRules.find((rule) => rule.conditionValue?.[0]?.includes('B2>Ref!$B$2'))
+  assert.ok(reCrossSheetRule, 'x14 cross-sheet rule lost on second round-trip')
+  assert.equal(reCrossSheetRule.format?.textColor, '#9C0006')
+  assert.equal(reCrossSheetRule.format?.cellColor, '#FFC7CE')
+  assert.ok(reDataRules.some((rule) => rule._xlsxIconSet === '3Triangles'), '3Triangles lost on second round-trip')
+
+  // Standalone x14-only sheet (no pre-existing <extLst> or main <conditionalFormatting>).
+  const soloWb = new ExcelJS.Workbook()
+  const soloDataWs = soloWb.addWorksheet('SoloData')
+  const soloRefWs = soloWb.addWorksheet('SoloRef')
+  soloDataWs.getCell('B2').value = 80
+  soloRefWs.getCell('B2').value = 50
+  const soloZip = await JSZip.loadAsync((await soloWb.xlsx.writeBuffer()) as ArrayBuffer)
+  const soloXml = await soloZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const soloExtLst = '<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">'
+    + '<x14:conditionalFormattings>'
+    + crossSheetX14Xml
+    + '</x14:conditionalFormattings></ext></extLst>'
+  soloZip.file('xl/worksheets/sheet1.xml', soloXml.replace('</worksheet>', () => `${soloExtLst}</worksheet>`))
+  const soloImported = await xlsxBufferToSheets(await soloZip.generateAsync({ type: 'arraybuffer' }))
+  const soloExportedBuf = await sheetsToXlsxBuffer(soloImported)
+  const soloExportedXml = await (await JSZip.loadAsync(soloExportedBuf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')
+  assert.ok(soloExportedXml.includes('xmlns:x14='), 'missing xmlns:x14 on standalone x14 worksheet')
+  assert.ok(soloExportedXml.includes('xmlns:xm='), 'missing xmlns:xm on standalone x14 worksheet')
+  assert.ok(soloExportedXml.includes('<x14:conditionalFormattings>'), 'missing <x14:conditionalFormattings> on standalone sheet')
+  assert.ok(soloExportedXml.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'missing <xm:f> on standalone sheet')
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -3951,6 +4189,7 @@ async function main() {
   await assertConditionalFormatDxfAndRulesRoundtrip()
   await assertTop10AverageAndUniqueCfRoundtrip()
   await assertConditionalFormatColorScaleRulesAndStylesRoundtrip()
+  await assertHighOrderCfAndX14CrossSheetRoundtrip()
   await assertMergedCellEdgeBordersAndBorderNone()
   await assertWorkbookCacheEvictionAndByteAccounting()
   assertAgentExcelMergedCellsAndBatchRollback()
