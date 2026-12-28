@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import * as monaco from 'monaco-editor'
+import * as monaco from '../utils/code-monaco'
 import { isSamePath } from '@/lib/path'
 
 interface CodeBreakpointDecorationsOptions {
