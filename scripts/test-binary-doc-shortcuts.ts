@@ -2,14 +2,18 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
 import { setLanguage } from '../src/lib/i18n'
 import { t } from '../src/lib/i18n/translate'
 import { AppError } from '../src/platform/app-error'
+import { alertDialog, configureDialogHandlers } from '../src/platform/dialogs'
 import {
   formatBinarySaveError,
   handleBinaryDocSave,
   isSaveCancelledError,
+  type BinaryDocKind,
 } from '../src/lightweight-office/utils/binary-doc-save'
+import type { ShortcutHandlerMap } from '../src/lib/office-shortcuts/types'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -184,6 +188,256 @@ async function main() {
     /!file\.canRedo[\s\S]*?isEditableTarget\(active\)/,
     'PresentationViewer redo handler must check file.canRedo and yield on isEditableTarget',
   )
+
+async function flushAsyncTasks(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+async function testUseBinaryDocShortcutsSaveAs(): Promise<void> {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const env: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    CustomEvent: dom.window.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const savedGlobals = new Map<string, PropertyDescriptor | undefined>()
+  for (const [key, value] of Object.entries(env)) {
+    savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+
+  const originalConsoleError = console.error
+  const loggedErrors: unknown[][] = []
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args)
+  }
+
+  const alerts: string[] = []
+  configureDialogHandlers({
+    alert: (message) => {
+      alerts.push(message)
+    },
+  })
+
+  try {
+    const { act, createElement, useRef } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const shortcutsModulePath = '../src/lightweight-office/document-shortcuts'
+    const officeShortcutsModulePath = '../src/lib/office-shortcuts'
+    const { registerActiveEditorCommands, useBinaryDocShortcuts } = await import(shortcutsModulePath)
+    const { invokeOfficeAction } = await import(officeShortcutsModulePath)
+
+    const host = dom.window.document.getElementById('root')!
+    const rootNode = createRoot(host)
+
+    function Harness({
+      kind,
+      editorHandlers,
+      onSaveError,
+    }: {
+      kind: BinaryDocKind
+      editorHandlers?: ShortcutHandlerMap | null
+      onSaveError?: (error: unknown) => void
+    }) {
+      const saveRef = useRef<(() => Promise<void>) | null>(null)
+      const editorHandlersRef = useRef<ShortcutHandlerMap | null>(editorHandlers ?? null)
+      editorHandlersRef.current = editorHandlers ?? null
+      useBinaryDocShortcuts(
+        kind,
+        saveRef,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        editorHandlersRef,
+        undefined,
+        onSaveError,
+      )
+      return null
+    }
+
+    const mount = async (props: {
+      kind: BinaryDocKind
+      editorHandlers?: ShortcutHandlerMap | null
+      onSaveError?: (error: unknown) => void
+    }) => {
+      await act(async () => {
+        rootNode.render(createElement(Harness, props))
+      })
+    }
+
+    try {
+      // 10. Word delegated saveAs rejecting with disk/permission error shows alertDialog
+      {
+        alerts.length = 0
+        loggedErrors.length = 0
+        const permissionErr = new AppError({
+          code: 'permission-denied',
+          messageKey: 'errors.permission-denied',
+          message: 'EACCES: read-only target',
+        })
+        await mount({
+          kind: 'word',
+          editorHandlers: {
+            saveAs: () => Promise.reject(permissionErr),
+          },
+        })
+        assert.equal(invokeOfficeAction('saveAs', { source: 'menu' }), true)
+        await flushAsyncTasks()
+        assert.equal(alerts.length, 1, 'word saveAs disk/permission error must show alertDialog')
+        assert.equal(
+          alerts[0],
+          `${t('recentFiles.errorOperationFailed')}\n${t('errors.permission-denied')}`,
+        )
+        assert.equal(loggedErrors.length, 1, 'word saveAs rejection must be logged once without double logging')
+      }
+
+      // 11. Word delegated saveAs rejecting with user cancellation does not show alertDialog
+      {
+        alerts.length = 0
+        loggedErrors.length = 0
+        await mount({
+          kind: 'word',
+          editorHandlers: {
+            saveAs: () => Promise.reject(new Error(t('errors.cancelled'))),
+          },
+        })
+        assert.equal(invokeOfficeAction('saveAs', { source: 'keyboard' }), true)
+        await flushAsyncTasks()
+        assert.equal(alerts.length, 0, 'cancelled word saveAs must not show alertDialog')
+      }
+
+      // 12. Word delegated saveAs returning false remains unhandled without alerting
+      {
+        alerts.length = 0
+        await mount({
+          kind: 'word',
+          editorHandlers: {
+            saveAs: () => false,
+          },
+        })
+        assert.equal(invokeOfficeAction('saveAs', { source: 'keyboard' }), false)
+        await flushAsyncTasks()
+        assert.equal(alerts.length, 0)
+      }
+
+      // 13. Excel active-editor saveAs rejecting with disk error shows alertDialog
+      {
+        alerts.length = 0
+        loggedErrors.length = 0
+        const diskErr = new Error('ENOSPC: no space left on device')
+        const unregister = registerActiveEditorCommands({
+          saveAs: () => Promise.reject(diskErr),
+        })
+        try {
+          await mount({ kind: 'excel' })
+          assert.equal(invokeOfficeAction('saveAs', { source: 'menu' }), true)
+          await flushAsyncTasks()
+          assert.equal(alerts.length, 1, 'excel saveAs disk error must show alertDialog')
+          assert.ok(alerts[0].includes(t('recentFiles.errorOperationFailed')))
+          assert.ok(alerts[0].includes('ENOSPC: no space left on device'))
+        } finally {
+          unregister()
+        }
+      }
+
+      // 14. Excel active-editor saveAs rejecting with user cancellation does not show alertDialog
+      {
+        alerts.length = 0
+        const unregister = registerActiveEditorCommands({
+          saveAs: () => Promise.reject(new Error(t('errors.cancelled'))),
+        })
+        try {
+          await mount({ kind: 'excel' })
+          assert.equal(invokeOfficeAction('saveAs', { source: 'keyboard' }), true)
+          await flushAsyncTasks()
+          assert.equal(alerts.length, 0, 'cancelled excel saveAs must not show alertDialog')
+        } finally {
+          unregister()
+        }
+      }
+
+      // 15. PDF saveAs already alerts inside use-pdf-save and must not produce a duplicate dialog
+      {
+        alerts.length = 0
+        const unregister = registerActiveEditorCommands({
+          saveAs: async () => {
+            const pdfErr = new Error('PDF write failed')
+            await alertDialog(pdfErr.message)
+            throw pdfErr
+          },
+        })
+        try {
+          await mount({ kind: 'pdf' })
+          assert.equal(invokeOfficeAction('saveAs', { source: 'menu' }), true)
+          await flushAsyncTasks()
+          assert.deepEqual(alerts, ['PDF write failed'], 'pdf saveAs must not show duplicate alertDialog')
+        } finally {
+          unregister()
+        }
+      }
+
+      // 16. Slide saveAs preserves PresentationViewer inline error handling (no default alertDialog)
+      {
+        alerts.length = 0
+        const unregister = registerActiveEditorCommands({
+          saveAs: () => Promise.reject(new Error('slide write failed')),
+        })
+        try {
+          await mount({ kind: 'slide' })
+          assert.equal(invokeOfficeAction('saveAs', { source: 'menu' }), true)
+          await flushAsyncTasks()
+          assert.equal(alerts.length, 0, 'slide saveAs must not trigger default alertDialog')
+        } finally {
+          unregister()
+        }
+      }
+
+      // 17. Custom onSaveError overrides default alertDialog for Word and Excel
+      {
+        alerts.length = 0
+        const customErrors: unknown[] = []
+        const wordErr = new Error('custom word err')
+        await mount({
+          kind: 'word',
+          editorHandlers: {
+            saveAs: () => Promise.reject(wordErr),
+          },
+          onSaveError: (error) => customErrors.push(error),
+        })
+        assert.equal(invokeOfficeAction('saveAs', { source: 'menu' }), true)
+        await flushAsyncTasks()
+        assert.deepEqual(customErrors, [wordErr])
+        assert.equal(alerts.length, 0, 'custom onSaveError must override default alertDialog')
+      }
+    } finally {
+      await act(async () => {
+        rootNode.unmount()
+      })
+    }
+  } finally {
+    configureDialogHandlers(undefined)
+    console.error = originalConsoleError
+    for (const [key, descriptor] of savedGlobals.entries()) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor)
+      } else {
+        delete (globalThis as Record<string, unknown>)[key]
+      }
+    }
+    dom.window.close()
+  }
+}
+
+  await testUseBinaryDocShortcutsSaveAs()
 
   console.log('binary doc shortcuts save error handling and slide undo/redo wiring: ok')
 }
