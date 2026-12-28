@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import {
   api,
   defaultContext,
@@ -18,6 +20,11 @@ import {
   type Context,
   type Sheet,
 } from '@fortune-sheet/core'
+import {
+  sheetsToXlsxBuffer,
+  xlsxBufferToSheetsWithMetadata,
+} from '../src/lightweight-office/utils/xlsx-convert'
+import { asArrayBuffer } from '../src/lightweight-office/utils/xlsx-coordinates'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -275,7 +282,7 @@ function run(): void {
   api.setSheetName(apiCtx, "O'Brien", { id: 'sheet-my-data' })
   assertSummaryAfterPrimaryRenames(apiCtx)
 
-  // 3. Verify both ESM and CJS @fortune-sheet/core bundles contain the patched helper
+  // 3. Verify both ESM and CJS @fortune-sheet/core bundles contain the patched helpers
   for (const distFile of ['index.esm.js', 'index.js']) {
     const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
     const source = readFileSync(bundlePath, 'utf8')
@@ -291,9 +298,165 @@ function run(): void {
       source.includes('function renameSheetReferences(ctx, oldName, newName)'),
       `${distFile} must include renameSheetReferences`,
     )
+    assert.ok(
+      source.includes('delete sheetData.__waeWorkbookMetadata;'),
+      `${distFile} must strip __waeWorkbookMetadata in copySheet`,
+    )
+    assert.ok(
+      source.includes('sheetData.__copiedFromSheetId = sourceSheet.__copiedFromSheetId || sheetId;'),
+      `${distFile} must record __copiedFromSheetId in copySheet`,
+    )
   }
+}
 
+async function buildCopySheetDefinedNamesFixture(): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 10
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 0.15
+  ws2.getCell('B1').value = 100
+  ws2.getCell('C1').value = { formula: 'Sheet1!A1', result: 10 }
+  ws2.getCell('D1').value = { formula: 'B1*2', result: 200 }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="TaxRate" localSheetId="1">Sheet2!$A$1</definedName>'
+      + '<definedName name="NetFactor" localSheetId="1">Sheet2!$A$1+Sheet1!$A$1</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+async function testCopySheetCalcChainAndLocalDefinedNames(): Promise<void> {
+  const fixtureBuf = await buildCopySheetDefinedNamesFixture()
+  const imported = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  assert.equal(imported.sheets.length, 2)
+
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheet2 = ctx.luckysheetfile[1]
+  assert.equal(sheet1.name, 'Sheet1')
+  assert.equal(sheet2.name, 'Sheet2')
+
+  // Probe P4 step 1: copy Sheet2 -> Sheet2(Copy)
+  api.copySheet(ctx, sheet2.id!)
+  const sheet2Copy = ctx.luckysheetfile.find((s) => s.name === 'Sheet2(Copy)')
+  assert.ok(sheet2Copy && sheet2Copy.id, 'Sheet2(Copy) must be created by copySheet')
+  assert.notEqual(sheet2Copy.id, sheet2.id, 'Sheet2(Copy) must receive a distinct sheet id')
+
+  // Verify calcChain IDs rebound to newSheetId and __copiedFromSheetId recorded
+  assert.ok(
+    Array.isArray(sheet2Copy.calcChain) && sheet2Copy.calcChain.length >= 2,
+    'Sheet2(Copy) must retain calcChain entries',
+  )
+  for (const entry of sheet2Copy.calcChain) {
+    assert.equal(
+      entry.id,
+      sheet2Copy.id,
+      'copied sheet calcChain entry id must be rebound to newSheetId',
+    )
+  }
+  assert.equal(
+    (sheet2Copy as unknown as Record<string, unknown>).__copiedFromSheetId,
+    sheet2.id,
+    'copied sheet must record __copiedFromSheetId',
+  )
+  assert.equal(
+    (sheet2Copy as unknown as Record<string, unknown>).__waeWorkbookMetadata,
+    undefined,
+    'copied sheet must not carry __waeWorkbookMetadata',
+  )
+
+  // Copying sheets[0] must strip inherited __waeWorkbookMetadata while keeping it on sheets[0]
+  api.copySheet(ctx, sheet1.id!)
+  const sheet1Copy = ctx.luckysheetfile.find((s) => s.name === 'Sheet1(Copy)')
+  assert.ok(sheet1Copy, 'Sheet1(Copy) must be created')
+  assert.ok(
+    (sheet1 as unknown as Record<string, unknown>).__waeWorkbookMetadata,
+    'original sheets[0] must retain __waeWorkbookMetadata',
+  )
+  assert.equal(
+    (sheet1Copy as unknown as Record<string, unknown>).__waeWorkbookMetadata,
+    undefined,
+    'copy of sheets[0] must strip __waeWorkbookMetadata',
+  )
+  // Remove Sheet1(Copy) so sheet order matches Probe P4 cleanly
+  ctx.luckysheetfile = ctx.luckysheetfile.filter((s) => s.id !== sheet1Copy.id)
+  ctx.luckysheetfile.forEach((s, idx) => {
+    s.order = idx
+  })
+
+  // Probe P4 step 2: rename Sheet1 -> SrcData
+  api.setSheetName(ctx, 'SrcData', { id: sheet1.id })
+  assert.equal(sheet1.name, 'SrcData')
+  assert.equal(sheet2.data![0][2]?.f, '=SrcData!A1')
+  assert.equal(sheet2Copy.data![0][2]?.f, '=SrcData!A1')
+
+  // Probe P4 step 3: edit Sheet2(Copy)!B1 = 500 -> assert Sheet2(Copy)!D1 === 1000, Sheet2!D1 untouched (200)
+  editCellAndRecalc(ctx, sheet2Copy.id!, 0, 1, 500)
+  assert.equal(sheet2Copy.data![0][3]?.v, 1000, 'Sheet2(Copy)!D1 must recalculate to 1000')
+  assert.equal(sheet2.data![0][3]?.v, 200, 'Sheet2!D1 must remain 200')
+
+  // Cross-sheet edit on renamed SrcData!A1 = 25 must recalculate both Sheet2!C1 and Sheet2(Copy)!C1
+  editCellAndRecalc(ctx, sheet1.id!, 0, 0, 25)
+  assert.equal(sheet2.data![0][2]?.v, 25, 'Sheet2!C1 must recalculate to 25')
+  assert.equal(sheet2Copy.data![0][2]?.v, 25, 'Sheet2(Copy)!C1 must recalculate to 25')
+
+  // Probe P4 step 4: export and assert 2 local TaxRate entries pointing to Sheet2!$A$1 and 'Sheet2(Copy)'!$A$1
+  const exported = await sheetsToXlsxBuffer(ctx.luckysheetfile)
+  const exportedZip = await JSZip.loadAsync(exported)
+  const exportedWbXml = await exportedZip.file('xl/workbook.xml')!.async('string')
+  assert.match(
+    exportedWbXml,
+    /<definedName name="TaxRate" localSheetId="1">Sheet2!\$A\$1<\/definedName>/,
+    'original Sheet2 must retain local TaxRate pointing to Sheet2!$A$1',
+  )
+  assert.match(
+    exportedWbXml,
+    /<definedName name="TaxRate" localSheetId="2">'Sheet2\(Copy\)'!\$A\$1<\/definedName>/,
+    'copied Sheet2(Copy) must have cloned local TaxRate pointing to \'Sheet2(Copy)\'!$A$1',
+  )
+  const taxRateMatches = exportedWbXml.match(/<definedName name="TaxRate"[^>]*>[^<]*<\/definedName>/g) ?? []
+  assert.equal(taxRateMatches.length, 2, 'exported workbook must contain exactly 2 local TaxRate entries')
+
+  // Single-pass rewrite must also update cross-sheet ref Sheet1 -> SrcData on both original and cloned local names
+  assert.match(
+    exportedWbXml,
+    /<definedName name="NetFactor" localSheetId="1">Sheet2!\$A\$1\+SrcData!\$A\$1<\/definedName>/,
+  )
+  assert.match(
+    exportedWbXml,
+    /<definedName name="NetFactor" localSheetId="2">'Sheet2\(Copy\)'!\$A\$1\+SrcData!\$A\$1<\/definedName>/,
+  )
+
+  // Deleting original Sheet2 after copying must still preserve Sheet2(Copy)'s cloned local TaxRate
+  const withoutOriginalSheet2 = ctx.luckysheetfile.filter((s) => s.id !== sheet2.id)
+  const exportedAfterDelete = await sheetsToXlsxBuffer(withoutOriginalSheet2)
+  const deletedZip = await JSZip.loadAsync(exportedAfterDelete)
+  const deletedWbXml = await deletedZip.file('xl/workbook.xml')!.async('string')
+  assert.match(
+    deletedWbXml,
+    /<definedName name="TaxRate" localSheetId="1">'Sheet2\(Copy\)'!\$A\$1<\/definedName>/,
+    'copied sheet must retain cloned local TaxRate even after source sheet is deleted',
+  )
+  const taxRateAfterDelete = deletedWbXml.match(/<definedName name="TaxRate"[^>]*>[^<]*<\/definedName>/g) ?? []
+  assert.equal(taxRateAfterDelete.length, 1)
+}
+
+async function main(): Promise<void> {
+  run()
+  await testCopySheetCalcChainAndLocalDefinedNames()
   console.log('test-excel-sheet-rename-formulas passed')
 }
 
-run()
+main().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})

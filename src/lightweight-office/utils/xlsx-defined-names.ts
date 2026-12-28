@@ -41,9 +41,11 @@ export interface ImportedSheetIdentity {
 }
 
 const WORKBOOK_METADATA_CARRIER_KEY = '__waeWorkbookMetadata'
+const COPIED_FROM_SHEET_ID_KEY = '__copiedFromSheetId'
 
 type SheetWithWorkbookMetadata = Sheet & {
   [WORKBOOK_METADATA_CARRIER_KEY]?: XlsxWorkbookMetadata
+  [COPIED_FROM_SHEET_ID_KEY]?: string
 }
 
 function escapeXmlAttr(value: string): string {
@@ -456,6 +458,12 @@ function resolveDefinedNamesForExport(
   const idToNewIndex = new Map<string, number>()
   const nameToNewIndex = new Map<string, number>()
   const renamedSheets = new Map<string, string>()
+  const copiedSheets: Array<{
+    index: number
+    sheet: Sheet
+    exportedName: string
+    copiedFromSheetId: string
+  }> = []
 
   for (let index = 0; index < orderedSheets.length; index += 1) {
     const sheet = orderedSheets[index]
@@ -466,6 +474,15 @@ function resolveDefinedNamesForExport(
       if (originalName && exportedName && originalName !== exportedName) {
         renamedSheets.set(originalName, exportedName)
       }
+    }
+    const copiedFromSheetId = (sheet as SheetWithWorkbookMetadata)[COPIED_FROM_SHEET_ID_KEY]
+    if (typeof copiedFromSheetId === 'string' && copiedFromSheetId.length > 0 && exportedName) {
+      copiedSheets.push({
+        index,
+        sheet,
+        exportedName,
+        copiedFromSheetId,
+      })
     }
     if (exportedName) {
       nameToNewIndex.set(exportedName.toLowerCase(), index)
@@ -522,6 +539,50 @@ function resolveDefinedNamesForExport(
       formula,
       localSheetId: remappedLocalSheetId,
     })
+  }
+
+  if (copiedSheets.length > 0) {
+    for (const copyInfo of copiedSheets) {
+      const sourceIndex = idToNewIndex.get(copyInfo.copiedFromSheetId)
+      const sourceOriginalName = metadata?.importedSheetNames?.[copyInfo.copiedFromSheetId]
+        ?? (sourceIndex !== undefined ? orderedSheets[sourceIndex]?.name : undefined)
+
+      for (const raw of source) {
+        if (raw?.localSheetId === undefined) continue
+        const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+        const rawFormula = typeof raw.formula === 'string' ? raw.formula.trim() : ''
+        if (!name || !rawFormula) continue
+
+        const matchesSource = raw.localSheetRefId
+          ? raw.localSheetRefId === copyInfo.copiedFromSheetId
+          : (
+            (raw.localSheetRefName !== undefined
+              && sourceOriginalName !== undefined
+              && raw.localSheetRefName.toLowerCase() === sourceOriginalName.toLowerCase())
+            || (sourceIndex !== undefined && raw.localSheetId === sourceIndex)
+          )
+        if (!matchesSource) continue
+
+        const dedupeKey = `${name.toLowerCase()}::${copyInfo.index}`
+        if (seenKeys.has(dedupeKey)) continue
+        seenKeys.add(dedupeKey)
+
+        const cloneRenameMap = new Map(renamedSheets)
+        const sourceNameForRewrite = sourceOriginalName ?? raw.localSheetRefName
+        if (sourceNameForRewrite && sourceNameForRewrite !== copyInfo.exportedName) {
+          cloneRenameMap.set(sourceNameForRewrite, copyInfo.exportedName)
+        }
+        const formula = rewriteSheetNamesInFormula(rawFormula, cloneRenameMap)
+        resolved.push({
+          ...raw,
+          name,
+          formula,
+          localSheetId: copyInfo.index,
+          localSheetRefId: copyInfo.sheet.id,
+          localSheetRefName: copyInfo.exportedName,
+        })
+      }
+    }
   }
 
   return resolved
