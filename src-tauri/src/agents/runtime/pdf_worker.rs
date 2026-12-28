@@ -7,13 +7,13 @@ use std::{
     time::Duration,
 };
 
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     agents::provider,
     error::{codes, AppError, AppResult},
-    process::reaper,
+    process::{join_capped_output, read_capped_stream, reaper},
 };
 
 use super::{truncate_chars, MAX_ATTACHMENT_CHARS_PER_FILE, MAX_ATTACHMENT_EXTRACTION_TIME};
@@ -208,11 +208,11 @@ async fn run_pdf_worker_command(
     let stdout_task = child
         .stdout
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream, max_stdout_bytes)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, max_stdout_bytes)));
     let stderr_task = child
         .stderr
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream, MAX_PDF_WORKER_STDERR_BYTES)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, MAX_PDF_WORKER_STDERR_BYTES)));
 
     let mut guard = WorkerChildGuard::new(child, pid, stdout_task, stderr_task);
 
@@ -241,8 +241,9 @@ async fn run_pdf_worker_command(
     };
 
     let (stdout_task, stderr_task) = guard.disarm_after_exit();
-    let (stdout_bytes, stdout_truncated) = join_capped_stream(stdout_task).await;
-    let (stderr_bytes, _) = join_capped_stream(stderr_task).await;
+    let (stdout_bytes, stdout_truncated) =
+        join_capped_output(stdout_task, PDF_WORKER_DRAIN_TIMEOUT).await;
+    let (stderr_bytes, _) = join_capped_output(stderr_task, PDF_WORKER_DRAIN_TIMEOUT).await;
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -259,42 +260,6 @@ async fn run_pdf_worker_command(
 
     let extracted = decode_capped_utf8(&stdout_bytes, stdout_truncated);
     Ok((extracted, stdout_truncated))
-}
-
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    limit_bytes: usize,
-) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = limit_bytes.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..count.min(remaining)]);
-                truncated |= count > remaining;
-            }
-        }
-    }
-    (kept, truncated)
-}
-
-async fn join_capped_stream(
-    task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
-) -> (Vec<u8>, bool) {
-    let Some(mut task) = task else {
-        return (Vec::new(), false);
-    };
-    match tokio::time::timeout(PDF_WORKER_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            task.abort();
-            (Vec::new(), true)
-        }
-    }
 }
 
 fn decode_capped_utf8(bytes: &[u8], truncated: bool) -> String {

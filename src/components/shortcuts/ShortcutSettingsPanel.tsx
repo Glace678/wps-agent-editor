@@ -9,10 +9,12 @@ import {
   getLocalizedShortcutCommandLabel,
   getOfficeShortcutCatalog,
   getShortcutSettingsRows,
+  isMacPlatform,
   parseChord,
   saveChordOverrides,
   type ShortcutBinding,
   type ShortcutCategory,
+  type ShortcutContext,
   type ShortcutModifier,
 } from '@/lib/office-shortcuts'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
@@ -57,11 +59,37 @@ const CATEGORY_KEY = {
   help: 'shortcutSettings.categoryHelp',
 } as const
 
+function formatShortcutContext(
+  context: ShortcutContext | 'all',
+  t: TranslationApi['t'],
+): string {
+  switch (context) {
+    case 'word':
+      return 'Word'
+    case 'excel':
+      return 'Excel'
+    case 'all':
+      return t('shortcutSettings.allContexts')
+    case 'text':
+      return t('shortcutSettings.textContext')
+  }
+}
+
 function contextLabel(binding: ShortcutBinding, t: TranslationApi['t']): string {
   if (binding.contexts.includes('all')) return t('shortcutSettings.allContexts')
   return binding.contexts
-    .map((c) => (c === 'word' ? 'Word' : c === 'excel' ? 'Excel' : t('shortcutSettings.textContext')))
+    .map((context) => formatShortcutContext(context, t))
     .join(' / ')
+}
+
+function getRecorderBorderClass(hasConflict: boolean, isRecording: boolean): string {
+  if (hasConflict) {
+    return 'border-[#c42b1c] text-[#c42b1c] focus:border-[#c42b1c] focus:ring-1 focus:ring-[#c42b1c]/30 dark:border-[#ff7b72] dark:text-[#ff7b72] dark:focus:border-[#ff7b72] dark:focus:ring-[#ff7b72]/35'
+  }
+  if (isRecording) {
+    return 'border-[#0067c0] ring-1 ring-[#0067c0]/30 dark:border-[#6cb6ff] dark:ring-[#6cb6ff]/35'
+  }
+  return 'border-black/15 hover:border-black/30 focus:border-[#0067c0] focus:ring-1 focus:ring-[#0067c0]/25 dark:border-white/15 dark:hover:border-white/30 dark:focus:border-[#6cb6ff] dark:focus:ring-[#6cb6ff]/30'
 }
 
 /**
@@ -125,11 +153,15 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     return map
   }, [rows])
 
-  const resetAll = () => {
+  const clearRecordingState = () => {
     setRecordingId(null)
     setDraftChord('')
     setConflicts(null)
     latchedModifiers.current = []
+  }
+
+  const resetAll = () => {
+    clearRecordingState()
     setOverrides({})
     saveChordOverrides({})
     flashSaved()
@@ -139,10 +171,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     const next = { ...overrides }
     delete next[id]
     if (recordingId === id) {
-      setRecordingId(null)
-      setDraftChord('')
-      setConflicts(null)
-      latchedModifiers.current = []
+      clearRecordingState()
     }
     setOverrides(next)
     saveChordOverrides(next)
@@ -158,16 +187,25 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
 
   const stopRecording = (id: string) => {
     if (recordingId !== id) return
-    setRecordingId(null)
-    setDraftChord('')
-    setConflicts(null)
-    latchedModifiers.current = []
+    clearRecordingState()
   }
 
   const recordKeyDown = (
     event: ReactKeyboardEvent<HTMLInputElement>,
     binding: ShortcutBinding,
   ) => {
+    const hasCommandModifier =
+      (isMacPlatform() ? event.metaKey : event.ctrlKey)
+      || event.altKey
+      || latchedModifiers.current.includes('Ctrl')
+      || latchedModifiers.current.includes('Alt')
+
+    // Release Tab / Shift+Tab so keyboard focus moves normally and modal focus trap works.
+    if (event.key === 'Tab' && !hasCommandModifier) {
+      stopRecording(binding.id)
+      return
+    }
+
     // #9: Escape cancels recording instead of being captured as a binding.
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -245,7 +283,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                 </tr>
                 {bindings.map((b) => {
                   const chord = resolveChord(overrides, b)
-                  const customized = typeof overrides[b.id] === 'string' && Boolean(overrides[b.id])
+                  const customized = Boolean(overrides[b.id])
                   const localizedLabel = getLocalizedShortcutCommandLabel(b, t)
                   const isRecording = recordingId === b.id
                   const rowConflicts = conflicts?.bindingId === b.id ? conflicts.bindings : []
@@ -270,13 +308,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                           readOnly
                           spellCheck={false}
                           value={formatChordDisplay(shownChord)}
-                          className={`h-8 w-full max-w-[180px] cursor-text rounded-[4px] border bg-white px-2.5 text-center font-mono text-[12px] font-semibold outline-none transition-colors dark:bg-[#202020] ${
-                            rowConflicts.length > 0
-                              ? 'border-[#c42b1c] text-[#c42b1c] focus:border-[#c42b1c] focus:ring-1 focus:ring-[#c42b1c]/30 dark:border-[#ff7b72] dark:text-[#ff7b72] dark:focus:border-[#ff7b72] dark:focus:ring-[#ff7b72]/35'
-                              : isRecording
-                                ? 'border-[#0067c0] ring-1 ring-[#0067c0]/30 dark:border-[#6cb6ff] dark:ring-[#6cb6ff]/35'
-                                : 'border-black/15 hover:border-black/30 focus:border-[#0067c0] focus:ring-1 focus:ring-[#0067c0]/25 dark:border-white/15 dark:hover:border-white/30 dark:focus:border-[#6cb6ff] dark:focus:ring-[#6cb6ff]/30'
-                          }`}
+                          className={`h-8 w-full max-w-[180px] cursor-text rounded-[4px] border bg-white px-2.5 text-center font-mono text-[12px] font-semibold outline-none transition-colors dark:bg-[#202020] ${getRecorderBorderClass(rowConflicts.length > 0, isRecording)}`}
                           aria-label={t('shortcutSettings.editShortcut', { command: localizedLabel })}
                           aria-invalid={rowConflicts.length > 0}
                           aria-describedby={rowConflicts.length > 0 ? conflictDescriptionId : undefined}
