@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url'
 // Anchor to this script's location (scripts/ -> repo root) rather than the
 // caller's cwd, so the scan covers the right tree when invoked directly.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-
 const ENV_SCAN_SKIP_DIRS = new Set(['.git', 'node_modules', '.vite', 'out', 'dist', 'target'])
 
 const sensitiveFile = /(^|\/)(?:auth|recent-files|agents|custom-providers|provider-base-urls)\.json$|(^|\/)file-history\//i
@@ -59,7 +58,6 @@ const RULES_SOURCE = [
   'environment-file',
   'key-file',
 ]
-
 export function collectIgnoredEnvFiles(baseDir, seenFiles = new Set()) {
   const collected = []
   function walk(relativeDir, depth) {
@@ -194,10 +192,6 @@ async function main() {
 
   if (!git) throw new Error('Git was not found; sensitive-data check could not run.')
 
-  // Enumerate tracked/untracked files. A large repository can produce more output
-  // than execFileSync's default 1 MiB buffer; give it a generous headroom. If the
-  // enumeration itself fails, fail closed with an explicit message rather than
-  // silently scanning zero files (which would look like a clean run).
   let files
   try {
     files = execFileSync(
@@ -210,11 +204,6 @@ async function main() {
     process.exit(2)
   }
 
-  // B4: git ls-files excludes .gitignore'd files — precisely where local
-  // secrets end up. Explicitly cover (a) known build-output directories and
-  // (b) ignored .env* files anywhere in the repo. node_modules is intentionally
-  // not content-scanned (postinstall patches are verified separately by
-  // scripts/check-engine-patches.mjs).
   const gitVisibleCount = files.length
   const seenFiles = new Set(files.map((file) => file.replaceAll('\\', '/')))
   function walkDirectory(relativeDir, list, depth = 0) {
@@ -226,11 +215,8 @@ async function main() {
       return
     }
     for (const entry of entries) {
-      const entryRelative = path
-        .join(relativeDir, entry.name)
-        .replaceAll('\\', '/')
+      const entryRelative = path.join(relativeDir, entry.name).replaceAll('\\', '/')
       if (entry.isDirectory()) {
-        // Skip Vite caches and dependency trees inside build output.
         if (depth < 12 && entry.name !== 'node_modules' && entry.name !== '.vite') {
           walkDirectory(entryRelative, list, depth + 1)
         }
@@ -253,42 +239,42 @@ async function main() {
   }
 
   for (const file of files) {
-    const normalized = file.replaceAll('\\', '/')
-    // B3: review-doc exemptions anchored to the repo root (the old regex also
-    // matched any nested path). Those directories keep full token/key scanning;
-    // only their legitimately quoted host paths skip the personal-path rule.
-    const exemptPersonalPath = /^(?:code-review-fixes|code-review-fixes-2)\//.test(normalized)
-      || normalized === '全量审查修复对账文档.md'
-    // B4: build output and third-party patch files get token/key scanning only;
-    // heuristic literal/path rules stay reserved for source files.
-    const isBuildOutput = /^(?:out|dist)\//.test(normalized)
-    const isPatchFile = /^patches\/.+\.(?:patch|diff)$/.test(normalized)
-    // UI locale message catalogs contain translated labels like `customApiKey`
-    // and `passwordRetry`; keep token/key/path rules active but skip heuristic
-    // literal-credential matching on those catalogs.
-    const isLocaleCatalog = /^src\/lib\/i18n\/locales\/[^/]+\.ts$/.test(normalized)
-      || normalized === 'src/lightweight-office/pdf/pdf-messages.ts'
-    const rules = isBuildOutput || isPatchFile
-      ? RULES_TOKENS
-      : isLocaleCatalog
-        ? RULES_SOURCE.filter((rule) => rule !== 'literal-credential')
-        : RULES_SOURCE
+  const normalized = file.replaceAll('\\', '/')
+  // B3: review-doc exemptions anchored to the repo root (the old regex also
+  // matched any nested path). Those directories keep full token/key scanning;
+  // only their legitimately quoted host paths skip the personal-path rule.
+  const exemptPersonalPath = /^(?:code-review-fixes|code-review-fixes-2)\//.test(normalized)
+    || normalized === '全量审查修复对账文档.md'
+  // B4: build output and third-party patch files get token/key scanning only;
+  // heuristic literal/path rules stay reserved for source files.
+  const isBuildOutput = /^(?:out|dist)\//.test(normalized)
+  const isPatchFile = /^patches\/.+\.(?:patch|diff)$/.test(normalized)
+  // UI locale message catalogs contain translated labels like `customApiKey`
+  // and `passwordRetry`; keep token/key/path rules active but skip heuristic
+  // literal-credential matching on those catalogs.
+  const isLocaleCatalog = /^src\/lib\/i18n\/locales\/[^/]+\.ts$/.test(normalized)
+    || normalized === 'src/lightweight-office/pdf/pdf-messages.ts'
+  const rules = isBuildOutput || isPatchFile
+    ? RULES_TOKENS
+    : isLocaleCatalog
+      ? RULES_SOURCE.filter((rule) => rule !== 'literal-credential')
+      : RULES_SOURCE
 
-    if (rules.includes('user-data-file') && sensitiveFile.test(normalized)) {
-      report(normalized, 'user-data-file')
-    }
-    if (rules.includes('environment-file')
-      && environmentFile.test(normalized)
-      && !allowedEnvironmentExample.test(normalized)) {
-      report(normalized, 'environment-file')
-    }
-    if (rules.includes('key-file') && keyFile.test(normalized)) {
-      report(normalized, 'private-key-file')
-    }
+  if (rules.includes('user-data-file') && sensitiveFile.test(normalized)) {
+    report(normalized, 'user-data-file')
+  }
+  if (rules.includes('environment-file')
+    && environmentFile.test(normalized)
+    && !allowedEnvironmentExample.test(normalized)) {
+    report(normalized, 'environment-file')
+  }
+  if (rules.includes('key-file') && keyFile.test(normalized)) {
+    report(normalized, 'private-key-file')
+  }
 
-    const absolute = path.join(root, file)
-    if (!existsSync(absolute) || !statSync(absolute).isFile()) continue
-    await scanFileContent(absolute, normalized, { exemptPersonalPath, rules }, findings)
+  const absolute = path.join(root, file)
+  if (!existsSync(absolute) || !statSync(absolute).isFile()) continue
+  await scanFileContent(absolute, normalized, { exemptPersonalPath, rules }, findings)
   }
 
   const unique = [...new Map(findings.map((finding) => (

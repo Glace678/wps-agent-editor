@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
+import { __resetImeCompositionStateForTests } from '../src/lib/ime'
 import { installWordFontSizeApplyOnBlur } from '../src/lightweight-office/word-font-size-input'
 
 function createHarness(initialValue = '11') {
@@ -44,24 +45,39 @@ function createHarness(initialValue = '11') {
   const blurInput = () => {
     input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
   }
-  const pressKey = (key: string) => {
-    input.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+  const pressKey = (key: string, opts?: { isComposing?: boolean; keyCode?: number }) => {
+    const ev = new dom.window.KeyboardEvent('keydown', {
       key,
       code: key,
       bubbles: true,
       cancelable: true,
+      isComposing: opts?.isComposing ?? false,
       view: dom.window,
-    }))
+    })
+    if (typeof opts?.keyCode === 'number') {
+      Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+    }
+    input.dispatchEvent(ev)
+  }
+  const startComposition = () => {
+    input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
+  }
+  const endComposition = () => {
+    input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
   }
 
   return {
+    dom,
     input,
     committed,
     focusInput,
     typeValue,
     blurInput,
     pressKey,
+    startComposition,
+    endComposition,
     cleanup: () => {
+      __resetImeCompositionStateForTests(dom.window.document)
       uninstall()
       dom.window.close()
     },
@@ -171,6 +187,52 @@ function createHarness(initialValue = '11') {
     h.blurInput()
     assert.equal(h.committed.length, 1, 'Chinese font size must commit on blur')
     assert.deepEqual(h.committed, ['12'])
+  } finally {
+    h.cleanup()
+  }
+}
+
+// 6. During IME composition, Escape must not revert the field and Enter/Tab must
+// not normalize early or set keyboardSubmitted=true (so blur still commits).
+{
+  const h = createHarness('11')
+  try {
+    h.focusInput()
+    h.typeValue('小四')
+    h.startComposition()
+
+    // Composing Escape via active compositionstart, isComposing, and keyCode 229
+    h.pressKey('Escape', { isComposing: true, keyCode: 27 })
+    assert.equal(h.input.value, '小四', 'composing Escape must not revert typed Chinese font size')
+    h.pressKey('Escape', { isComposing: false, keyCode: 229 })
+    assert.equal(h.input.value, '小四', 'keyCode 229 Escape must not revert typed Chinese font size')
+
+    // Composing Enter and Tab must not normalize '小四' to '12' or mark keyboardSubmitted
+    const commitsBeforeComposing = h.committed.length
+    h.pressKey('Enter', { isComposing: true, keyCode: 13 })
+    assert.equal(h.input.value, '小四', 'composing Enter must not normalize input value early')
+    h.pressKey('Tab', { isComposing: false, keyCode: 229 })
+    assert.equal(h.input.value, '小四', 'keyCode 229 Tab must not normalize input value early')
+
+    // End composition; within the Safari post-compositionend grace window,
+    // trailing Escape and Enter must still be ignored.
+    h.endComposition()
+    h.pressKey('Escape', { isComposing: false, keyCode: 27 })
+    assert.equal(h.input.value, '小四', 'trailing post-compositionend Escape must not revert value')
+    h.pressKey('Enter', { isComposing: false, keyCode: 13 })
+    assert.equal(h.input.value, '小四', 'trailing post-compositionend Enter must not normalize early')
+
+    // Blur after composition finishes must still normalize '小四' -> '12' and dispatch synthetic Enter.
+    const commitsBeforeBlur = h.committed.length
+    assert.ok(commitsBeforeBlur >= commitsBeforeComposing)
+    h.blurInput()
+    assert.equal(h.input.value, '12', 'blur after IME composition must normalize Chinese font size to pt')
+    assert.equal(
+      h.committed.length,
+      commitsBeforeBlur + 1,
+      'blur must still commit because composing Enter/Tab did not set keyboardSubmitted',
+    )
+    assert.equal(h.committed.at(-1), '12')
   } finally {
     h.cleanup()
   }
