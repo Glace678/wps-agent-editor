@@ -4,15 +4,16 @@ use crate::{
     files::{access::GrantSource, ensure_file_can_be_opened, models::GrantedPath},
     state::{AppState, RecoveryNotice},
     update_health::UpdateHealthTransaction,
-    window_guard::ExitMode,
+    window_guard::{DeferredRestartOutcome, ExitMode},
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 #[cfg(target_os = "macos")]
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, MenuItemKind, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::Wry;
 use tauri::{
@@ -93,7 +94,7 @@ fn open_url_with_windows_shell(url: &str) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
+pub async fn app_open_url(url: String) -> AppResult<SuccessResult> {
     let parsed = url::Url::parse(&url).map_err(|error| {
         AppError::new(
             crate::error::codes::INVALID_ARGUMENT,
@@ -108,40 +109,45 @@ pub fn app_open_url(url: String) -> AppResult<SuccessResult> {
         ));
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        open_url_with_windows_shell(parsed.as_str())?;
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let status = if cfg!(target_os = "macos") {
-            std::process::Command::new("open")
-                .arg(parsed.as_str())
-                .status()
-        } else {
-            std::process::Command::new("xdg-open")
-                .arg(parsed.as_str())
-                .status()
-        };
-        let status = status.map_err(|error| {
-            AppError::new(
-                crate::error::codes::OPEN_FAILED,
-                format!("Failed to open URL: {error}"),
-            )
-        })?;
-        if !status.success() {
-            let code = status.code().unwrap_or(-1);
-            log::warn!(
-                "External opener exited unsuccessfully for {} with exit code {code}",
-                parsed.as_str()
-            );
-            return Err(AppError::new(
-                crate::error::codes::OPEN_FAILED,
-                format!("External opener exited with status {code}"),
-            ));
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        #[cfg(target_os = "windows")]
+        {
+            open_url_with_windows_shell(parsed.as_str())?;
         }
-    }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let status = if cfg!(target_os = "macos") {
+                std::process::Command::new("open")
+                    .arg(parsed.as_str())
+                    .status()
+            } else {
+                std::process::Command::new("xdg-open")
+                    .arg(parsed.as_str())
+                    .status()
+            };
+            let status = status.map_err(|error| {
+                AppError::new(
+                    crate::error::codes::OPEN_FAILED,
+                    format!("Failed to open URL: {error}"),
+                )
+            })?;
+            if !status.success() {
+                let code = status.code().unwrap_or(-1);
+                log::warn!(
+                    "External opener exited unsuccessfully for {} with exit code {code}",
+                    parsed.as_str()
+                );
+                return Err(AppError::new(
+                    crate::error::codes::OPEN_FAILED,
+                    format!("External opener exited with status {code}"),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("External URL open task failed: {error}")))??;
     Ok(SuccessResult { success: true })
 }
 
@@ -190,6 +196,7 @@ pub(crate) const QUIT_CANCEL_EVENT: &str = "app:quit-cancel";
 pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
 pub(crate) const WINDOW_SCALE_FACTOR_CHANGED_EVENT: &str = "app:window-scale-factor-changed";
 pub(crate) const WINDOW_OCCLUDED_EVENT: &str = "app:window-occluded";
+pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -270,10 +277,10 @@ pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
         .theme(config.theme)
 }
 
-/// If a WebView does not answer a quit request at all within this timeout every
-/// renderer is unresponsive (dead/hung), so no save prompt can ever be shown.
-/// Any single human interaction disarms this fallback (see
-/// [`crate::window_guard::WindowGuard::quit_completely_unanswered`]).
+/// If a WebView does not acknowledge a quit request within this timeout its
+/// renderer is unresponsive (dead/hung or still initializing), so only the
+/// unacknowledged window is expired while acknowledged windows keep their save
+/// prompts active (see [`crate::window_guard::WindowGuard::expire_unacknowledged_quit`]).
 const QUIT_UNRESPONSIVE_RENDERER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Minimum interval between `download` progress events emitted to the renderer.
@@ -324,21 +331,32 @@ pub fn app_window_close(window: WebviewWindow) -> AppResult<SuccessResult> {
     Ok(success())
 }
 
+fn close_window_with_confirmation<F>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    label: &str,
+    close: F,
+) -> AppResult<SuccessResult>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    guard.lock().mark_close_confirmed(label);
+    // Do not revoke explicitly: revoke_window would consume the one-shot token
+    // above. The Destroyed event performs the identical cleanup after close.
+    if let Err(error) = close() {
+        guard.lock().take_close_allowed(label);
+        return Err(AppError::internal(error));
+    }
+    Ok(success())
+}
+
 #[tauri::command]
 pub fn app_close_confirmed(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state
-        .window_guard
-        .lock()
-        .mark_close_confirmed(window.label());
-    // Do not revoke explicitly: revoke_window would consume the one-shot token
-    // above. The Destroyed event performs the identical cleanup after close.
-    window
-        .close()
-        .map_err(|error| AppError::internal(error.to_string()))?;
-    Ok(success())
+    close_window_with_confirmation(&state.window_guard, window.label(), || {
+        window.close().map_err(|error| error.to_string())
+    })
 }
 
 fn ensure_new_window_allowed(
@@ -380,8 +398,69 @@ fn derive_window_startup_grant(
     )
 }
 
+fn create_window_guarded<W, FBuild, FDestroy, FRevoke>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    label: &str,
+    build: FBuild,
+    destroy: FDestroy,
+    revoke: FRevoke,
+) -> AppResult<W>
+where
+    FBuild: FnOnce() -> AppResult<W>,
+    FDestroy: FnOnce(&W),
+    FRevoke: FnOnce(&str),
+{
+    ensure_new_window_allowed(guard)?;
+    let window = build()?;
+    let finalize_result = guard.lock().finalize_window_creation(label);
+    if let Err(reason) = finalize_result {
+        destroy(&window);
+        revoke(label);
+        return Err(AppError::new(
+            crate::error::codes::UNAVAILABLE,
+            format!("Cannot open a new window: {reason}"),
+        ));
+    }
+    Ok(window)
+}
+
+pub(crate) fn create_document_window_with_label(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    label: &str,
+) -> AppResult<WebviewWindow> {
+    create_window_guarded(
+        &state.window_guard,
+        label,
+        || {
+            let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+            apply_window_defaults(
+                WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())),
+                &window_config,
+            )
+            .build()
+            .map_err(|error| AppError::internal(error.to_string()))
+        },
+        |window| {
+            let _ = window.destroy();
+        },
+        |window_label| {
+            state.revoke_window(window_label);
+        },
+    )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn create_document_window(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> AppResult<WebviewWindow> {
+    let label = format!("document-{}", Uuid::new_v4());
+    create_document_window_with_label(app, state, &label)
+}
+
 #[tauri::command]
-pub fn app_window_new(
+pub async fn app_window_new(
     app: tauri::AppHandle,
     path: Option<String>,
     grant_id: Option<String>,
@@ -391,28 +470,28 @@ pub fn app_window_new(
     ensure_new_window_allowed(&state.window_guard)?;
     let label = format!("document-{}", Uuid::new_v4());
     if let Some(path) = path {
-        let child_grant = derive_window_startup_grant(
-            &state.files.access,
-            window.label(),
-            &label,
-            &path,
-            grant_id.as_deref(),
-        )?;
+        let app_for_grant = app.clone();
+        let source_owner = window.label().to_owned();
+        let target_owner = label.clone();
+        let child_grant = tokio::task::spawn_blocking(move || {
+            let state = app_for_grant.state::<AppState>();
+            derive_window_startup_grant(
+                &state.files.access,
+                &source_owner,
+                &target_owner,
+                &path,
+                grant_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Window startup grant task failed: {error}"))
+        })??;
         state.enqueue_startup_file(&label, child_grant);
-        if let Err(error) = ensure_new_window_allowed(&state.window_guard) {
-            state.revoke_window(&label);
-            return Err(error);
-        }
     }
-    let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
-    let result = apply_window_defaults(
-        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into())),
-        &window_config,
-    )
-    .build();
-    if let Err(error) = result {
+    if let Err(error) = create_document_window_with_label(&app, &state, &label) {
         state.revoke_window(&label);
-        return Err(AppError::internal(error.to_string()));
+        return Err(error);
     }
     Ok(success())
 }
@@ -427,6 +506,170 @@ enum QuitDispatchOutcome {
     AlreadyArmed,
     Armed(u64),
     AllConfirmed(ExitMode),
+}
+
+struct DeferredRestartGuard<'a> {
+    guard: &'a parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    generation: u64,
+}
+
+impl Drop for DeferredRestartGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.lock().release_deferred_restart(self.generation);
+    }
+}
+
+enum DeferredRestartDispatch<'a> {
+    AlreadyArmed,
+    Armed {
+        generation: u64,
+        lease: DeferredRestartGuard<'a>,
+        receiver: tokio::sync::oneshot::Receiver<DeferredRestartOutcome>,
+    },
+}
+
+fn dispatch_deferred_restart_requests<'a, F>(
+    guard: &'a parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    labels: Vec<String>,
+    mut emit: F,
+) -> AppResult<DeferredRestartDispatch<'a>>
+where
+    F: FnMut(&str) -> Result<(), String>,
+{
+    let Some((generation, receiver)) = guard.lock().arm_deferred_restart(labels.iter().cloned())
+    else {
+        return Ok(DeferredRestartDispatch::AlreadyArmed);
+    };
+    let lease = DeferredRestartGuard { guard, generation };
+
+    let mut delivered = 0usize;
+    let mut failed_labels = Vec::new();
+    let mut last_error: Option<String> = None;
+    for label in &labels {
+        match emit(label) {
+            Ok(()) => delivered += 1,
+            Err(error) => {
+                log::warn!("Failed to emit {QUIT_REQUESTED_EVENT} to window {label}: {error}");
+                failed_labels.push(label.as_str());
+                last_error = Some(error);
+            }
+        }
+    }
+
+    if delivered == 0 {
+        guard.lock().cancel_quit();
+        return Err(AppError::internal(last_error.unwrap_or_else(|| {
+            "Failed to deliver quit request to any open window".to_owned()
+        })));
+    }
+
+    if !failed_labels.is_empty() {
+        let mut locked = guard.lock();
+        for label in failed_labels {
+            let _ = locked.note_window_destroyed(label);
+        }
+    }
+
+    Ok(DeferredRestartDispatch::Armed {
+        generation,
+        lease,
+        receiver,
+    })
+}
+
+struct DeferredUpdateInstallHooks<
+    FEmit,
+    FSpawnTimeout,
+    FPrepare,
+    FInstall,
+    FAbort,
+    FInstalled,
+    FFinalize,
+> {
+    emit_quit_request: FEmit,
+    spawn_timeout: FSpawnTimeout,
+    prepare_health: FPrepare,
+    install_payload: FInstall,
+    abort_health: FAbort,
+    emit_installed: FInstalled,
+    finalize_restart: FFinalize,
+}
+
+async fn run_deferred_update_install<
+    H,
+    FEmit,
+    FSpawnTimeout,
+    FPrepare,
+    FInstall,
+    FAbort,
+    FInstalled,
+    FFinalize,
+>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    labels: Vec<String>,
+    hooks: DeferredUpdateInstallHooks<
+        FEmit,
+        FSpawnTimeout,
+        FPrepare,
+        FInstall,
+        FAbort,
+        FInstalled,
+        FFinalize,
+    >,
+) -> AppResult<SuccessResult>
+where
+    FEmit: FnMut(&str) -> Result<(), String>,
+    FSpawnTimeout: FnOnce(u64),
+    FPrepare: FnOnce() -> AppResult<H>,
+    FInstall: FnOnce() -> AppResult<()>,
+    FAbort: FnOnce(H, String),
+    FInstalled: FnOnce(),
+    FFinalize: FnOnce(),
+{
+    let _lease = if labels.is_empty() {
+        let Some(generation) = guard.lock().begin_deferred_install() else {
+            return Err(AppError::new(
+                crate::error::codes::CANCELLED,
+                "Another quit or restart flow is already in progress",
+            ));
+        };
+        DeferredRestartGuard { guard, generation }
+    } else {
+        match dispatch_deferred_restart_requests(guard, labels, hooks.emit_quit_request)? {
+            DeferredRestartDispatch::AlreadyArmed => {
+                return Err(AppError::new(
+                    crate::error::codes::CANCELLED,
+                    "Another quit or restart flow is already in progress",
+                ));
+            }
+            DeferredRestartDispatch::Armed {
+                generation,
+                lease,
+                receiver,
+            } => {
+                (hooks.spawn_timeout)(generation);
+                match receiver.await {
+                    Ok(DeferredRestartOutcome::Confirmed) => lease,
+                    Ok(DeferredRestartOutcome::Cancelled) | Err(_) => {
+                        return Err(AppError::new(
+                            crate::error::codes::CANCELLED,
+                            "Update restart was cancelled",
+                        ));
+                    }
+                }
+            }
+        }
+    };
+
+    let health = (hooks.prepare_health)()?;
+    if let Err(error) = (hooks.install_payload)() {
+        (hooks.abort_health)(health, error.to_string());
+        return Err(error);
+    }
+
+    (hooks.emit_installed)();
+    (hooks.finalize_restart)();
+    Ok(success())
 }
 
 fn dispatch_quit_requests<F>(
@@ -505,6 +748,21 @@ pub(crate) fn request_quit(app: &tauri::AppHandle, state: &AppState) -> AppResul
     request_quit_with_mode(app, state, ExitMode::Exit)
 }
 
+fn expire_unacknowledged_quit_for_timeout(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    generation: u64,
+) -> Option<ExitMode> {
+    let outcome = guard.lock().expire_unacknowledged_quit(generation);
+    if !outcome.expired_labels.is_empty() {
+        log::warn!(
+            "Expired unacknowledged window(s) after {}s quit timeout (generation={generation}): {}",
+            QUIT_UNRESPONSIVE_RENDERER_TIMEOUT.as_secs(),
+            outcome.expired_labels.join(", ")
+        );
+    }
+    outcome.completed_mode
+}
+
 /// Begin a coordinated quit or restart flow with the given final [`ExitMode`].
 pub(crate) fn request_quit_with_mode(
     app: &tauri::AppHandle,
@@ -540,7 +798,8 @@ pub(crate) fn request_quit_with_mode(
         let Some(state) = handle.try_state::<AppState>() else {
             return;
         };
-        let completed_mode = state.window_guard.lock().take_unanswered_quit(generation);
+        let completed_mode =
+            expire_unacknowledged_quit_for_timeout(&state.window_guard, generation);
         if let Some(completed_mode) = completed_mode {
             finalize_exit(&handle, &state, completed_mode);
         }
@@ -572,7 +831,9 @@ pub fn app_quit_cancelled(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state.window_guard.lock().cancel_quit();
+    if !state.window_guard.lock().cancel_quit() {
+        return Ok(success());
+    }
     // Tell every window to close its save prompt.
     for window in app.webview_windows().values() {
         let _ = window.emit_to(window.label(), QUIT_CANCEL_EVENT, ());
@@ -612,7 +873,7 @@ pub fn app_reload_confirmed(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
-    state.agent_runtime.cancel_window_runs(window.label());
+    state.cleanup_window_runtime(window.label());
     if force.unwrap_or(false) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -684,8 +945,8 @@ fn route_menu_action(action: &str) -> Option<MenuActionDispatch<'_>> {
         "force-reload" => Some(MenuActionDispatch::Reload { force: true }),
         "toggle-dev-tools" => Some(MenuActionDispatch::ToggleDevTools),
         "show-about" => Some(MenuActionDispatch::ShowAbout),
-        "open-file" | "open-folder" | "save" | "print" | "undo" | "redo" | "cut" | "copy"
-        | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
+        "open-file" | "open-folder" | "save" | "save-as" | "print" | "undo" | "redo" | "cut"
+        | "copy" | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
         | "open-terminal" | "run-multi-agent" => Some(MenuActionDispatch::EmitMenuEvent(action)),
         _ => None,
     }
@@ -788,6 +1049,56 @@ fn show_about_dialog(window: &WebviewWindow, language: &str) {
         .show(|_| {});
 }
 
+fn resolve_dialog_title(title: Option<&str>) -> &str {
+    title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Office Agentic")
+}
+
+#[tauri::command]
+pub async fn app_dialog_confirm(
+    window: WebviewWindow,
+    message: String,
+    title: Option<String>,
+) -> AppResult<bool> {
+    let dialog_title = resolve_dialog_title(title.as_deref()).to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .message(message)
+        .title(dialog_title)
+        .buttons(MessageDialogButtons::OkCancel)
+        .parent(&window)
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    Ok(rx.await.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn app_dialog_alert(
+    window: WebviewWindow,
+    message: String,
+    title: Option<String>,
+) -> AppResult<SuccessResult> {
+    let dialog_title = resolve_dialog_title(title.as_deref()).to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .message(message)
+        .title(dialog_title)
+        .buttons(MessageDialogButtons::Ok)
+        .parent(&window)
+        .show(move |_| {
+            let _ = tx.send(());
+        });
+    let _ = rx.await;
+    Ok(success())
+}
+
 #[tauri::command]
 pub fn app_take_startup_files(
     window: WebviewWindow,
@@ -823,12 +1134,40 @@ pub async fn app_update_check(app: tauri::AppHandle) -> AppResult<UpdateInfo> {
     })
 }
 
+static UPDATE_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct UpdateInstallGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> UpdateInstallGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> AppResult<Self> {
+        if flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(AppError::new(
+                crate::error::codes::UNAVAILABLE,
+                "An application update installation is already in progress",
+            ));
+        }
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for UpdateInstallGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub async fn app_update_install(
     app: tauri::AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
+    let _install_guard = UpdateInstallGuard::acquire(&UPDATE_INSTALL_IN_FLIGHT)?;
     let update = app.updater()?.check().await?.ok_or_else(|| {
         AppError::new(
             crate::error::codes::UPDATE_NOT_AVAILABLE,
@@ -884,34 +1223,67 @@ pub async fn app_update_install(
             },
         );
     }
-    let health = UpdateHealthTransaction::prepare(&app, &version)?;
-    if let Err(error) = update.install(&payload) {
-        let error: AppError = error.into();
-        let _ = health.abort(error.to_string());
-        return Err(error);
-    }
-
-    if throttle
-        .lock()
-        .should_emit("installed", std::time::Instant::now())
-    {
-        let _ = window.emit_to(
-            window.label(),
-            "app:update-progress",
-            UpdateProgress {
-                event: "installed",
-                version,
-                downloaded: 0,
-                total: None,
+    let windows = app.webview_windows();
+    let labels: Vec<String> = windows.keys().cloned().collect();
+    run_deferred_update_install(
+        &state.window_guard,
+        labels,
+        DeferredUpdateInstallHooks {
+            emit_quit_request: |label: &str| {
+                let Some(target) = windows.get(label) else {
+                    return Err(format!("Window {label} is no longer available"));
+                };
+                target
+                    .emit_to(target.label(), QUIT_REQUESTED_EVENT, ())
+                    .map_err(|error| error.to_string())
             },
-        );
-    }
-    request_quit_with_mode(&app, &state, ExitMode::Restart)
+            spawn_timeout: |generation| {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(QUIT_UNRESPONSIVE_RENDERER_TIMEOUT).await;
+                    let Some(state) = handle.try_state::<AppState>() else {
+                        return;
+                    };
+                    let completed_mode =
+                        expire_unacknowledged_quit_for_timeout(&state.window_guard, generation);
+                    if let Some(completed_mode) = completed_mode {
+                        finalize_exit(&handle, &state, completed_mode);
+                    }
+                });
+            },
+            prepare_health: || UpdateHealthTransaction::prepare(&app, &version),
+            install_payload: || update.install(&payload).map_err(AppError::from),
+            abort_health: |health: UpdateHealthTransaction, reason| {
+                health.abort_logged(reason);
+            },
+            emit_installed: || {
+                if throttle
+                    .lock()
+                    .should_emit("installed", std::time::Instant::now())
+                {
+                    let _ = window.emit_to(
+                        window.label(),
+                        "app:update-progress",
+                        UpdateProgress {
+                            event: "installed",
+                            version: version.clone(),
+                            downloaded: 0,
+                            total: None,
+                        },
+                    );
+                }
+            },
+            finalize_restart: || finalize_exit(&app, &state, ExitMode::Restart),
+        },
+    )
+    .await
 }
 
 #[tauri::command]
-pub fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResult> {
-    crate::update_health::mark_startup_healthy(&app)?;
+pub async fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResult> {
+    tokio::task::spawn_blocking(move || crate::update_health::mark_startup_healthy(&app))
+        .await
+        .map_err(|error| AppError::internal(format!("Startup health task failed: {error}")))??;
     Ok(success())
 }
 
@@ -939,11 +1311,30 @@ pub(crate) fn target_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     windows.get(chosen).cloned()
 }
 
+/// Notifies a single active window (preferring focused, then `main`, then any
+/// open window) that new recovery notices are ready to drain, preventing
+/// background windows from racing to empty the shared notice queue.
+pub(crate) fn emit_recovery_notices(app: &tauri::AppHandle) {
+    let Some(window) = target_window(app) else {
+        return;
+    };
+    if let Err(error) = window.emit_to(window.label(), RECOVERY_NOTICES_EVENT, ()) {
+        log::warn!(
+            "Failed to emit {RECOVERY_NOTICES_EVENT} to window '{}': {error}",
+            window.label()
+        );
+    }
+}
+
+pub(crate) fn focus_window(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 pub(crate) fn focus_main_window(app: &tauri::AppHandle) {
     if let Some(window) = target_window(app) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        focus_window(&window);
     }
 }
 
@@ -954,6 +1345,76 @@ struct NativeMenuItemSpec {
     label: &'static str,
     accelerator: Option<&'static str>,
 }
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_MENU_TITLE: &str = "Office Agentic";
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosTopLevelSubmenu {
+    App,
+    File,
+    Edit,
+    View,
+    Agent,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacosTopLevelSubmenu {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::App => MACOS_APP_MENU_TITLE,
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Agent => "Agent",
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_TOP_LEVEL_SUBMENUS: &[MacosTopLevelSubmenu] = &[
+    MacosTopLevelSubmenu::App,
+    MacosTopLevelSubmenu::File,
+    MacosTopLevelSubmenu::Edit,
+    MacosTopLevelSubmenu::View,
+    MacosTopLevelSubmenu::Agent,
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosAppMenuEntry {
+    About,
+    Services,
+    Hide,
+    HideOthers,
+    ShowAll,
+    Separator,
+    Custom(NativeMenuItemSpec),
+}
+
+// Custom quit item (not the predefined `.quit()`): native handling must route
+// through `handle_native_menu` -> `route_menu_action` -> `request_quit` so
+// dirty documents are guarded on macOS too (wps_10 A1).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_MENU_CUSTOM_ITEMS: &[NativeMenuItemSpec] = &[NativeMenuItemSpec {
+    id: "quit-app",
+    label: "Quit Office Agentic",
+    accelerator: Some("CmdOrCtrl+Q"),
+}];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_MENU_ENTRIES: &[MacosAppMenuEntry] = &[
+    MacosAppMenuEntry::About,
+    MacosAppMenuEntry::Separator,
+    MacosAppMenuEntry::Services,
+    MacosAppMenuEntry::Separator,
+    MacosAppMenuEntry::Hide,
+    MacosAppMenuEntry::HideOthers,
+    MacosAppMenuEntry::ShowAll,
+    MacosAppMenuEntry::Separator,
+    MacosAppMenuEntry::Custom(MACOS_APP_MENU_CUSTOM_ITEMS[0]),
+];
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
@@ -973,30 +1434,28 @@ const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
         accelerator: Some("CmdOrCtrl+S"),
     },
     NativeMenuItemSpec {
+        id: "save-as",
+        label: "Save As…",
+        accelerator: Some("CmdOrCtrl+Shift+S"),
+    },
+    NativeMenuItemSpec {
         id: "print",
         label: "Print…",
         accelerator: Some("CmdOrCtrl+P"),
     },
 ];
 
-// Custom items (not the predefined close_window/quit): native handling must
-// route through request_quit / the close-requested event so dirty documents
-// are guarded on macOS too (wps_10 A1). `close-window` uses CmdOrCtrl+Shift+W
-// so Cmd+W reaches the renderer shortcut catalog (`file.close`) to close the
-// active document tab instead of closing the whole window.
+// Custom close-window item (not the predefined close_window): native handling
+// must route through the close-requested event so dirty documents are guarded
+// on macOS too (wps_10 A1). `close-window` uses CmdOrCtrl+Shift+W so Cmd+W
+// reaches the renderer shortcut catalog (`file.close`) to close the active
+// document tab instead of closing the whole window.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[
-    NativeMenuItemSpec {
-        id: "close-window",
-        label: "Close Window",
-        accelerator: Some("CmdOrCtrl+Shift+W"),
-    },
-    NativeMenuItemSpec {
-        id: "quit-app",
-        label: "Quit Office Agentic",
-        accelerator: Some("CmdOrCtrl+Q"),
-    },
-];
+const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[NativeMenuItemSpec {
+    id: "close-window",
+    label: "Close Window",
+    accelerator: Some("CmdOrCtrl+Shift+W"),
+}];
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
@@ -1008,7 +1467,24 @@ const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
     NativeMenuItemSpec {
         id: "force-reload",
         label: "Force Reload",
-        accelerator: Some("CmdOrCtrl+Alt+Shift+R"),
+        // Leave unbound natively so common custom shortcuts (e.g. Cmd+Alt+R
+        // for view.zoomReset) are not hijacked before reaching the renderer.
+        accelerator: None,
+    },
+    NativeMenuItemSpec {
+        id: "reset-zoom",
+        label: "Actual Size",
+        accelerator: Some("CmdOrCtrl+0"),
+    },
+    NativeMenuItemSpec {
+        id: "zoom-in",
+        label: "Zoom In",
+        accelerator: Some("CmdOrCtrl+="),
+    },
+    NativeMenuItemSpec {
+        id: "zoom-out",
+        label: "Zoom Out",
+        accelerator: Some("CmdOrCtrl+-"),
     },
     NativeMenuItemSpec {
         id: "open-terminal",
@@ -1050,50 +1526,273 @@ fn build_native_menu_item(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<Wry>> {
-    let mut file_builder = SubmenuBuilder::new(app, "File");
-    for &spec in MACOS_FILE_MENU_PRIMARY_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        file_builder = file_builder.item(&item);
+    let mut menu_builder = MenuBuilder::new(app);
+    for &submenu in MACOS_TOP_LEVEL_SUBMENUS {
+        let built = match submenu {
+            MacosTopLevelSubmenu::App => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &entry in MACOS_APP_MENU_ENTRIES {
+                    builder = match entry {
+                        MacosAppMenuEntry::About => builder.about(None),
+                        MacosAppMenuEntry::Services => builder.services(),
+                        MacosAppMenuEntry::Hide => builder.hide(),
+                        MacosAppMenuEntry::HideOthers => builder.hide_others(),
+                        MacosAppMenuEntry::ShowAll => builder.show_all(),
+                        MacosAppMenuEntry::Separator => builder.separator(),
+                        MacosAppMenuEntry::Custom(spec) => {
+                            let item = build_native_menu_item(app, spec)?;
+                            builder.item(&item)
+                        }
+                    };
+                }
+                builder.build()?
+            }
+            MacosTopLevelSubmenu::File => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_FILE_MENU_PRIMARY_ITEMS {
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder = builder.separator();
+                for &spec in MACOS_FILE_MENU_LIFECYCLE_ITEMS {
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
+            MacosTopLevelSubmenu::Edit => SubmenuBuilder::new(app, submenu.title())
+                .undo()
+                .redo()
+                .separator()
+                .cut()
+                .copy()
+                .paste()
+                .select_all()
+                .build()?,
+            MacosTopLevelSubmenu::View => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_VIEW_MENU_ITEMS {
+                    if matches!(
+                        spec.id,
+                        "reset-zoom" | "open-terminal" | "toggle-fullscreen"
+                    ) {
+                        builder = builder.separator();
+                    }
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
+            MacosTopLevelSubmenu::Agent => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_AGENT_MENU_ITEMS {
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
+        };
+        menu_builder = menu_builder.item(&built);
     }
-    file_builder = file_builder.separator();
-    for &spec in MACOS_FILE_MENU_LIFECYCLE_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        file_builder = file_builder.item(&item);
+    menu_builder.build()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SYNCABLE_NATIVE_MENU_IDS: &[&str] = &[
+    "open-file",
+    "save",
+    "save-as",
+    "print",
+    "reset-zoom",
+    "zoom-in",
+    "zoom-out",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeMenuAcceleratorUpdate {
+    id: &'static str,
+    accelerator: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_reserved_lifecycle_accelerator(accelerator: &str) -> bool {
+    accelerator.eq_ignore_ascii_case("CmdOrCtrl+Q")
+        || accelerator.eq_ignore_ascii_case("CmdOrCtrl+Shift+W")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_native_menu_key(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
     }
-    let file = file_builder.build()?;
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        " " | "space" | "spacebar" => "Space".to_owned(),
+        "+" | "plus" => "Plus".to_owned(),
+        "=" | "equal" | "equals" => "=".to_owned(),
+        "-" | "minus" => "-".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "esc" | "escape" => "Escape".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "del" | "delete" => "Delete".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "up" | "arrowup" => "Up".to_owned(),
+        "down" | "arrowdown" => "Down".to_owned(),
+        "left" | "arrowleft" => "Left".to_owned(),
+        "right" | "arrowright" => "Right".to_owned(),
+        "insert" => "Insert".to_owned(),
+        _ if lower.starts_with('f')
+            && lower[1..]
+                .parse::<u8>()
+                .ok()
+                .is_some_and(|n| (1..=24).contains(&n)) =>
+        {
+            lower.to_ascii_uppercase()
+        }
+        _ if trimmed.chars().count() == 1 => trimmed.to_ascii_uppercase(),
+        _ => return None,
+    };
+    Some(normalized)
+}
 
-    let edit = SubmenuBuilder::new(app, "Edit")
-        .undo()
-        .redo()
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
-
-    let mut view_builder = SubmenuBuilder::new(app, "View");
-    for &spec in MACOS_VIEW_MENU_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        view_builder = view_builder.item(&item);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_native_menu_accelerator(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
     }
-    let view = view_builder.build()?;
 
-    let mut agent_builder = SubmenuBuilder::new(app, "Agent");
-    for &spec in MACOS_AGENT_MENU_ITEMS {
-        let item = build_native_menu_item(app, spec)?;
-        agent_builder = agent_builder.item(&item);
+    let (mods_str, key_str) = match trimmed.rfind('+') {
+        Some(pos) => {
+            let after = trimmed[pos + 1..].trim();
+            if after.is_empty() {
+                (trimmed[..pos].trim_end_matches('+'), "+")
+            } else {
+                (&trimmed[..pos], after)
+            }
+        }
+        None => ("", trimmed),
+    };
+
+    let mut cmd_or_ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+
+    if !mods_str.is_empty() {
+        for token in mods_str.split('+') {
+            let part = token.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "ctrl" | "control" | "cmd" | "command"
+                | "meta" => {
+                    cmd_or_ctrl = true;
+                }
+                "alt" | "option" => {
+                    alt = true;
+                }
+                "shift" => {
+                    shift = true;
+                }
+                _ => return None,
+            }
+        }
     }
-    let agent = agent_builder.build()?;
 
-    let help = SubmenuBuilder::new(app, "Help").about(None).build()?;
-    MenuBuilder::new(app)
-        .item(&file)
-        .item(&edit)
-        .item(&view)
-        .item(&agent)
-        .item(&help)
-        .build()
+    let key = normalize_native_menu_key(key_str)?;
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if cmd_or_ctrl {
+        parts.push("CmdOrCtrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(&key);
+    let candidate = parts.join("+");
+    if is_reserved_lifecycle_accelerator(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_native_menu_accelerator_updates(
+    accelerators: &HashMap<String, Option<String>>,
+) -> Vec<NativeMenuAcceleratorUpdate> {
+    let mut updates = Vec::new();
+    for &id in SYNCABLE_NATIVE_MENU_IDS {
+        if let Some(raw) = accelerators.get(id) {
+            updates.push(NativeMenuAcceleratorUpdate {
+                id,
+                accelerator: normalize_native_menu_accelerator(raw.as_deref()),
+            });
+        }
+    }
+    updates
+}
+
+#[cfg(target_os = "macos")]
+fn collect_native_menu_items(
+    items: Vec<MenuItemKind<Wry>>,
+    out: &mut HashMap<String, MenuItem<Wry>>,
+) {
+    for kind in items {
+        match kind {
+            MenuItemKind::MenuItem(item) => {
+                out.insert(item.id().as_ref().to_owned(), item);
+            }
+            MenuItemKind::Submenu(submenu) => {
+                if let Ok(children) = submenu.items() {
+                    collect_native_menu_items(children, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tauri::command]
+pub fn sync_native_menu_accelerators(
+    accelerators: HashMap<String, Option<String>>,
+    app: tauri::AppHandle,
+) -> AppResult<SuccessResult> {
+    #[cfg(target_os = "macos")]
+    {
+        let updates = resolve_native_menu_accelerator_updates(&accelerators);
+        if let Some(menu) = app.menu() {
+            if let Ok(top_items) = menu.items() {
+                let mut by_id = HashMap::new();
+                collect_native_menu_items(top_items, &mut by_id);
+                for update in updates {
+                    if let Some(item) = by_id.get(update.id) {
+                        if let Err(error) = item.set_accelerator(update.accelerator.as_deref()) {
+                            log::warn!(
+                                "Failed to set macOS menu accelerator for '{}' to {:?}: {error}; clearing accelerator",
+                                update.id,
+                                update.accelerator
+                            );
+                            let _ = item.set_accelerator(None::<&str>);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&accelerators, &app);
+    }
+    Ok(success())
 }
 
 #[cfg(target_os = "macos")]
@@ -1259,6 +1958,64 @@ mod tests {
     }
 
     #[test]
+    fn partial_emit_failure_preserves_unresponsive_fallback_for_surviving_windows() {
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
+            |label| {
+                if label == "doc-1" {
+                    Err("webview destroyed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect("partial emit failure should still arm quit for surviving windows");
+        let QuitDispatchOutcome::Armed(generation) = outcome else {
+            panic!("expected Armed outcome, got {outcome:?}");
+        };
+        assert_eq!(
+            guard.lock().expire_unacknowledged_quit(generation),
+            crate::window_guard::QuitTimeoutOutcome {
+                expired_labels: vec!["main".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            },
+            "timeout fallback must cleanly exit when surviving window never answers"
+        );
+    }
+
+    #[test]
+    fn close_confirmed_rolls_back_one_shot_token_when_window_close_fails() {
+        let guard = Mutex::new(WindowGuard::default());
+        let error =
+            close_window_with_confirmation(
+                &guard,
+                "main",
+                || Err("native close failed".to_owned()),
+            )
+            .expect_err("close failure must propagate an error");
+        assert!(
+            error.message.contains("native close failed"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(
+            !guard.lock().take_close_allowed("main"),
+            "failed window.close() must revoke its one-shot close_confirmed token"
+        );
+
+        let result = close_window_with_confirmation(&guard, "main", || Ok(()))
+            .expect("successful close should succeed");
+        assert!(result.success);
+        assert!(
+            guard.lock().take_close_allowed("main"),
+            "successful window.close() keeps one-shot token for CloseRequested"
+        );
+    }
+
+    #[test]
     fn new_window_is_blocked_while_quit_is_armed_or_approved_and_allowed_after_cancel() {
         let guard = Mutex::new(WindowGuard::default());
         assert!(ensure_new_window_allowed(&guard).is_ok());
@@ -1276,17 +2033,174 @@ mod tests {
             error.message
         );
 
-        // Receipt ack disarms the dead-renderer timer but keeps the quit armed,
+        // Receipt ack preserves the window across timeout while keeping quit armed,
         // so new window requests remain blocked until cancel or exit.
         assert!(guard.lock().ack_quit("main"));
-        assert!(!guard.lock().quit_completely_unanswered(generation));
+        assert_eq!(
+            expire_unacknowledged_quit_for_timeout(&guard, generation),
+            None
+        );
         assert!(ensure_new_window_allowed(&guard).is_err());
 
-        guard.lock().cancel_quit();
+        assert!(guard.lock().cancel_quit());
         assert!(ensure_new_window_allowed(&guard).is_ok());
 
         guard.lock().approve_exit();
         assert!(ensure_new_window_allowed(&guard).is_err());
+    }
+
+    #[test]
+    fn create_window_guarded_destroys_and_revokes_when_quit_arms_during_build() {
+        let guard = Mutex::new(WindowGuard::default());
+        let destroyed = AtomicBool::new(false);
+        let revoked = AtomicBool::new(false);
+
+        // Normal creation succeeds without invoking destroy or revoke.
+        let created = create_window_guarded(
+            &guard,
+            "document-ok",
+            || Ok("document-ok"),
+            |_| destroyed.store(true, Ordering::SeqCst),
+            |_| revoked.store(true, Ordering::SeqCst),
+        )
+        .expect("normal window creation succeeds");
+        assert_eq!(created, "document-ok");
+        assert!(!destroyed.load(Ordering::SeqCst));
+        assert!(!revoked.load(Ordering::SeqCst));
+
+        // Quit arms while `.build()` is in flight: post-build check rejects the
+        // window, destroys it, and revokes it without holding `guard` across
+        // cleanup (verified by re-locking `guard` inside both callbacks).
+        let error = create_window_guarded(
+            &guard,
+            "document-race",
+            || {
+                assert!(
+                    guard
+                        .lock()
+                        .arm_quit_with_mode(["main"], ExitMode::Exit)
+                        .is_some(),
+                    "quit arms while build runs without holding WindowGuard"
+                );
+                Ok("document-race")
+            },
+            |window_label| {
+                assert_eq!(*window_label, "document-race");
+                destroyed.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    guard.lock().note_window_destroyed(window_label),
+                    None,
+                    "WindowEvent::Destroyed for untracked window must not disturb quit.pending"
+                );
+            },
+            |window_label| {
+                assert_eq!(window_label, "document-race");
+                revoked.store(true, Ordering::SeqCst);
+                // Mirrors `AppState::revoke_window`, which acquires `window_guard`.
+                assert!(!guard.lock().take_close_allowed(window_label));
+            },
+        )
+        .expect_err("window built during concurrent quit must be rejected");
+        assert_eq!(error.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            error.message.contains("quitting"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(destroyed.load(Ordering::SeqCst));
+        assert!(revoked.load(Ordering::SeqCst));
+        assert!(guard.lock().is_quit_armed());
+        assert_eq!(guard.lock().confirm_quit("main"), Some(ExitMode::Exit));
+    }
+
+    #[test]
+    fn quit_timeout_expires_only_unacknowledged_windows_and_clears_lockout() {
+        // Case 1: main confirms, document-1 never acknowledges -> timeout disarms and returns Exit.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "document-1".to_owned()],
+            ExitMode::Exit,
+            |_| Ok(()),
+        )
+        .expect("dispatch arms quit");
+        let QuitDispatchOutcome::Armed(generation) = outcome else {
+            panic!("expected Armed outcome, got {outcome:?}");
+        };
+        assert!(guard.lock().ack_quit("main"));
+        assert_eq!(guard.lock().confirm_quit("main"), None);
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        assert_eq!(
+            expire_unacknowledged_quit_for_timeout(&guard, generation),
+            Some(ExitMode::Exit)
+        );
+        assert!(
+            ensure_new_window_allowed(&guard).is_ok(),
+            "disarming after unacknowledged timeout must lift UNAVAILABLE lockout"
+        );
+        assert!(
+            matches!(
+                dispatch_quit_requests(&guard, vec!["main".to_owned()], ExitMode::Exit, |_| Ok(())),
+                Ok(QuitDispatchOutcome::Armed(_))
+            ),
+            "subsequent quit must not stay stuck in AlreadyArmed"
+        );
+
+        // Case 2: main acknowledges and keeps a save dialog open while document-1 is silent.
+        let guard = Mutex::new(WindowGuard::default());
+        let outcome = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "document-1".to_owned()],
+            ExitMode::Restart,
+            |_| Ok(()),
+        )
+        .expect("dispatch arms restart");
+        let QuitDispatchOutcome::Armed(generation) = outcome else {
+            panic!("expected Armed outcome, got {outcome:?}");
+        };
+        assert!(guard.lock().ack_quit("main"));
+        assert_eq!(
+            expire_unacknowledged_quit_for_timeout(&guard, generation),
+            None,
+            "acknowledged main window must not be force-exited on timeout"
+        );
+        assert!(
+            ensure_new_window_allowed(&guard).is_err(),
+            "quit stays armed while main dialog is open"
+        );
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Restart),
+            "main confirmation finalizes preserved Restart mode after document-1 expired"
+        );
+    }
+
+    #[test]
+    fn close_confirmed_rolls_back_token_when_window_close_fails() {
+        let guard = Mutex::new(WindowGuard::default());
+
+        let error = close_window_with_confirmation(&guard, "main", || {
+            Err("native close rejected".to_owned())
+        })
+        .expect_err("failed native close must return an error");
+        assert!(
+            error.message.contains("native close rejected"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(
+            !guard.lock().take_close_allowed("main"),
+            "failed window.close() must clear the one-shot close_confirmed token"
+        );
+
+        close_window_with_confirmation(&guard, "main", || Ok(()))
+            .expect("successful native close preserves one-shot token for CloseRequested");
+        assert!(
+            guard.lock().take_close_allowed("main"),
+            "CloseRequested consumes the one-shot token once"
+        );
+        assert!(!guard.lock().take_close_allowed("main"));
     }
 
     #[test]
@@ -1506,6 +2420,10 @@ mod tests {
             Some(MenuActionDispatch::EmitMenuEvent("open-file"))
         );
         assert_eq!(
+            route_menu_action("save-as"),
+            Some(MenuActionDispatch::EmitMenuEvent("save-as"))
+        );
+        assert_eq!(
             route_menu_action("open-terminal"),
             Some(MenuActionDispatch::EmitMenuEvent("open-terminal"))
         );
@@ -1514,8 +2432,9 @@ mod tests {
 
     #[test]
     fn macos_application_menu_rebinds_close_window_and_routes_view_actions_natively() {
-        let all_specs = MACOS_FILE_MENU_PRIMARY_ITEMS
+        let all_specs = MACOS_APP_MENU_CUSTOM_ITEMS
             .iter()
+            .chain(MACOS_FILE_MENU_PRIMARY_ITEMS.iter())
             .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
             .chain(MACOS_VIEW_MENU_ITEMS.iter())
             .chain(MACOS_AGENT_MENU_ITEMS.iter());
@@ -1527,12 +2446,28 @@ mod tests {
                 "macOS menu item '{}' must not bind CmdOrCtrl+W so Cmd+W reaches renderer tab close",
                 spec.id
             );
+            assert_ne!(
+                spec.accelerator,
+                Some("CmdOrCtrl+Alt+Shift+R"),
+                "macOS menu item '{}' must not bind CmdOrCtrl+Alt+Shift+R (reserved for PDF Rotate Left)",
+                spec.id
+            );
             assert!(
                 route_menu_action(spec.id).is_some(),
                 "macOS menu item '{}' must be handled by route_menu_action",
                 spec.id
             );
         }
+
+        let save_as = MACOS_FILE_MENU_PRIMARY_ITEMS
+            .iter()
+            .find(|spec| spec.id == "save-as")
+            .expect("save-as menu item must exist");
+        assert_eq!(save_as.accelerator, Some("CmdOrCtrl+Shift+S"));
+        assert_eq!(
+            route_menu_action("save-as"),
+            Some(MenuActionDispatch::EmitMenuEvent("save-as"))
+        );
 
         let close_window = MACOS_FILE_MENU_LIFECYCLE_ITEMS
             .iter()
@@ -1543,7 +2478,18 @@ mod tests {
         let view_ids: Vec<&str> = MACOS_VIEW_MENU_ITEMS.iter().map(|spec| spec.id).collect();
         assert!(view_ids.contains(&"reload"));
         assert!(view_ids.contains(&"force-reload"));
+        assert!(view_ids.contains(&"reset-zoom"));
+        assert!(view_ids.contains(&"zoom-in"));
+        assert!(view_ids.contains(&"zoom-out"));
         assert!(view_ids.contains(&"toggle-fullscreen"));
+        let force_reload = MACOS_VIEW_MENU_ITEMS
+            .iter()
+            .find(|spec| spec.id == "force-reload")
+            .expect("force-reload menu item must exist");
+        assert_eq!(
+            force_reload.accelerator, None,
+            "force-reload must not hardcode CmdOrCtrl+Alt+R so custom shortcuts can bind it"
+        );
         assert_eq!(
             route_menu_action("reload"),
             Some(MenuActionDispatch::Reload { force: false })
@@ -1555,6 +2501,140 @@ mod tests {
         assert_eq!(
             route_menu_action("toggle-fullscreen"),
             Some(MenuActionDispatch::ToggleFullscreen)
+        );
+        assert_eq!(
+            route_menu_action("reset-zoom"),
+            Some(MenuActionDispatch::EmitMenuEvent("reset-zoom"))
+        );
+        assert_eq!(
+            route_menu_action("zoom-in"),
+            Some(MenuActionDispatch::EmitMenuEvent("zoom-in"))
+        );
+        assert_eq!(
+            route_menu_action("zoom-out"),
+            Some(MenuActionDispatch::EmitMenuEvent("zoom-out"))
+        );
+    }
+
+    #[test]
+    fn macos_application_menu_places_app_submenu_first_and_exposes_view_zoom_items() {
+        let top_level_titles: Vec<&str> = MACOS_TOP_LEVEL_SUBMENUS
+            .iter()
+            .map(|submenu| submenu.title())
+            .collect();
+        assert_eq!(
+            top_level_titles,
+            vec!["Office Agentic", "File", "Edit", "View", "Agent"]
+        );
+        assert_eq!(MACOS_TOP_LEVEL_SUBMENUS[0], MacosTopLevelSubmenu::App);
+        assert_eq!(MACOS_TOP_LEVEL_SUBMENUS[1], MacosTopLevelSubmenu::File);
+
+        let quit_spec = MACOS_APP_MENU_CUSTOM_ITEMS
+            .iter()
+            .find(|spec| spec.id == "quit-app")
+            .expect("macOS application submenu must contain custom quit-app item");
+        assert_eq!(quit_spec.accelerator, Some("CmdOrCtrl+Q"));
+        assert_eq!(
+            route_menu_action(quit_spec.id),
+            Some(MenuActionDispatch::Quit)
+        );
+        assert_eq!(
+            MACOS_APP_MENU_ENTRIES,
+            &[
+                MacosAppMenuEntry::About,
+                MacosAppMenuEntry::Separator,
+                MacosAppMenuEntry::Services,
+                MacosAppMenuEntry::Separator,
+                MacosAppMenuEntry::Hide,
+                MacosAppMenuEntry::HideOthers,
+                MacosAppMenuEntry::ShowAll,
+                MacosAppMenuEntry::Separator,
+                MacosAppMenuEntry::Custom(*quit_spec),
+            ]
+        );
+
+        assert!(
+            !MACOS_FILE_MENU_PRIMARY_ITEMS
+                .iter()
+                .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
+                .any(|spec| spec.id == "quit-app"),
+            "File submenu must not contain quit-app once moved to the App submenu"
+        );
+
+        let zoom_specs: Vec<(&str, Option<&str>)> = MACOS_VIEW_MENU_ITEMS
+            .iter()
+            .filter(|spec| matches!(spec.id, "reset-zoom" | "zoom-in" | "zoom-out"))
+            .map(|spec| (spec.id, spec.accelerator))
+            .collect();
+        assert_eq!(
+            zoom_specs,
+            vec![
+                ("reset-zoom", Some("CmdOrCtrl+0")),
+                ("zoom-in", Some("CmdOrCtrl+=")),
+                ("zoom-out", Some("CmdOrCtrl+-")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_native_menu_accelerator_mapping_normalizes_clears_and_protects_lifecycle_items() {
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl+Alt+r")),
+            Some("CmdOrCtrl+Alt+R".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("CmdOrCtrl+=")),
+            Some("CmdOrCtrl+=".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl++")),
+            Some("CmdOrCtrl+Plus".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl+Shift+Space")),
+            Some("CmdOrCtrl+Shift+Space".to_owned())
+        );
+        assert_eq!(normalize_native_menu_accelerator(Some("   ")), None);
+        assert_eq!(normalize_native_menu_accelerator(None), None);
+        // Lifecycle accelerators (Cmd+Q / Cmd+Shift+W) must never be claimed by syncable items.
+        assert_eq!(normalize_native_menu_accelerator(Some("Ctrl+Q")), None);
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("CmdOrCtrl+Shift+W")),
+            None
+        );
+
+        let mut payload = HashMap::new();
+        payload.insert("save".to_owned(), Some("Ctrl+Alt+S".to_owned()));
+        payload.insert("reset-zoom".to_owned(), Some("Ctrl+Alt+R".to_owned()));
+        payload.insert("zoom-in".to_owned(), None);
+        payload.insert("zoom-out".to_owned(), Some("".to_owned()));
+        // Non-syncable / lifecycle IDs must be ignored completely.
+        payload.insert("quit-app".to_owned(), None);
+        payload.insert("close-window".to_owned(), None);
+        payload.insert("force-reload".to_owned(), Some("Ctrl+Alt+R".to_owned()));
+        payload.insert("unknown-id".to_owned(), Some("Ctrl+K".to_owned()));
+
+        let updates = resolve_native_menu_accelerator_updates(&payload);
+        assert_eq!(
+            updates,
+            vec![
+                NativeMenuAcceleratorUpdate {
+                    id: "save",
+                    accelerator: Some("CmdOrCtrl+Alt+S".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "reset-zoom",
+                    accelerator: Some("CmdOrCtrl+Alt+R".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-in",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-out",
+                    accelerator: None,
+                },
+            ]
         );
     }
 
@@ -1578,5 +2658,281 @@ mod tests {
 
         let blank = url::Url::parse("about:blank").unwrap();
         assert_eq!(build_force_reload_url(&blank, "789-3"), None);
+    }
+
+    #[tokio::test]
+    async fn deferred_update_cancel_skips_prepare_and_install_and_allows_retry() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let guard = Arc::new(Mutex::new(WindowGuard::default()));
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let install_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_calls = Arc::new(AtomicUsize::new(0));
+
+        // First attempt: user cancels the dirty-document prompt.
+        let cancel_guard = Arc::clone(&guard);
+        let first_prepare = Arc::clone(&prepare_calls);
+        let first_install = Arc::clone(&install_calls);
+        let first_finalize = Arc::clone(&finalize_calls);
+        let first_error = run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {
+                    assert!(
+                        ensure_new_window_allowed(&cancel_guard).is_err(),
+                        "new windows must be blocked while deferred restart is armed"
+                    );
+                    cancel_guard.lock().cancel_quit();
+                },
+                prepare_health: || {
+                    first_prepare.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                install_payload: || {
+                    first_install.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                abort_health: |_, _| panic!("abort must not be called when prepare never ran"),
+                emit_installed: || panic!("installed event must not emit on cancel"),
+                finalize_restart: || {
+                    first_finalize.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+        )
+        .await
+        .expect_err("cancelled restart must return CANCELLED error");
+
+        assert_eq!(first_error.code, crate::error::codes::CANCELLED);
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(install_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
+        assert!(!guard.lock().is_quit_armed());
+        assert!(!guard.lock().is_exit_approved());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+
+        // Second attempt: all windows confirm -> prepare, install, emit, finalize run in order.
+        let confirm_guard = Arc::clone(&guard);
+        let check_guard = Arc::clone(&guard);
+        let second_prepare = Arc::clone(&prepare_calls);
+        let second_install = Arc::clone(&install_calls);
+        let second_finalize = Arc::clone(&finalize_calls);
+        let installed_emitted = Arc::new(AtomicBool::new(false));
+        let installed_flag = Arc::clone(&installed_emitted);
+
+        let result = run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {
+                    assert_eq!(confirm_guard.lock().confirm_quit("main"), None);
+                    assert_eq!(confirm_guard.lock().confirm_quit("doc-1"), None);
+                },
+                prepare_health: || {
+                    assert!(
+                        ensure_new_window_allowed(&check_guard).is_err(),
+                        "new windows must remain blocked during post-confirm install"
+                    );
+                    second_prepare.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                install_payload: || {
+                    second_install.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                abort_health: |_, _| panic!("abort must not run on successful install"),
+                emit_installed: || {
+                    installed_flag.store(true, Ordering::SeqCst);
+                },
+                finalize_restart: || {
+                    check_guard.lock().approve_exit();
+                    second_finalize.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+        )
+        .await
+        .expect("second deferred update restart should succeed");
+
+        assert!(result.success);
+        assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(install_calls.load(Ordering::SeqCst), 1);
+        assert!(installed_emitted.load(Ordering::SeqCst));
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 1);
+        assert!(guard.lock().is_exit_approved());
+        assert!(ensure_new_window_allowed(&guard).is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_update_install_failure_aborts_health_and_keeps_exit_unapproved() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let guard = Arc::new(Mutex::new(WindowGuard::default()));
+        let confirm_guard = Arc::clone(&guard);
+        let aborted_reason = Arc::new(Mutex::new(None::<String>));
+        let abort_slot = Arc::clone(&aborted_reason);
+        let installed_emitted = Arc::new(AtomicBool::new(false));
+        let installed_flag = Arc::clone(&installed_emitted);
+        let finalize_calls = Arc::new(AtomicUsize::new(0));
+        let finalize_counter = Arc::clone(&finalize_calls);
+
+        let error = run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {
+                    assert_eq!(confirm_guard.lock().confirm_quit("main"), None);
+                },
+                prepare_health: || Ok("health-tx"),
+                install_payload: || Err(AppError::internal("disk write failed")),
+                abort_health: |tx, reason| {
+                    assert_eq!(tx, "health-tx");
+                    *abort_slot.lock() = Some(reason);
+                },
+                emit_installed: || {
+                    installed_flag.store(true, Ordering::SeqCst);
+                },
+                finalize_restart: || {
+                    finalize_counter.fetch_add(1, Ordering::SeqCst);
+                },
+            },
+        )
+        .await
+        .expect_err("install failure must return error");
+
+        assert_eq!(error.code, crate::error::codes::INTERNAL);
+        assert!(
+            aborted_reason
+                .lock()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disk write failed"),
+            "health transaction must be aborted with install error"
+        );
+        assert!(!installed_emitted.load(Ordering::SeqCst));
+        assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
+        assert!(!guard.lock().is_exit_approved());
+        assert!(!guard.lock().is_quit_armed());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dropping_deferred_update_future_disarms_window_guard() {
+        use std::future::Future;
+
+        let guard = Arc::new(Mutex::new(WindowGuard::default()));
+        let mut future = Box::pin(run_deferred_update_install(
+            &guard,
+            vec!["main".to_owned()],
+            DeferredUpdateInstallHooks {
+                emit_quit_request: |_: &str| Ok(()),
+                spawn_timeout: |_| {},
+                prepare_health: || Ok(()),
+                install_payload: || Ok(()),
+                abort_health: |_, _| {},
+                emit_installed: || {},
+                finalize_restart: || {},
+            },
+        ));
+
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            future.as_mut().poll(&mut cx).is_pending(),
+            "future must wait for window confirmation"
+        );
+        assert!(guard.lock().is_quit_armed());
+        assert!(ensure_new_window_allowed(&guard).is_err());
+
+        drop(future);
+        assert!(
+            !guard.lock().is_quit_armed(),
+            "dropping deferred update future must disarm WindowGuard"
+        );
+        assert!(!guard.lock().is_exit_approved());
+        assert!(ensure_new_window_allowed(&guard).is_ok());
+    }
+
+    #[test]
+    fn resolve_dialog_title_falls_back_for_missing_or_blank_titles() {
+        assert_eq!(resolve_dialog_title(None), "Office Agentic");
+        assert_eq!(resolve_dialog_title(Some("")), "Office Agentic");
+        assert_eq!(resolve_dialog_title(Some("   \t\n  ")), "Office Agentic");
+        assert_eq!(
+            resolve_dialog_title(Some("  Save Conflict  ")),
+            "Save Conflict"
+        );
+    }
+
+    #[test]
+    fn update_install_guard_enforces_single_flight_and_releases_on_drop_and_panic() {
+        let in_flight = AtomicBool::new(false);
+
+        let guard = UpdateInstallGuard::acquire(&in_flight)
+            .expect("first update install acquisition should succeed");
+        let conflict = UpdateInstallGuard::acquire(&in_flight)
+            .err()
+            .expect("concurrent update install acquisition must be rejected");
+        assert_eq!(conflict.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            conflict.message.contains("already in progress"),
+            "unexpected conflict message: {}",
+            conflict.message
+        );
+
+        drop(guard);
+        let reacquired = UpdateInstallGuard::acquire(&in_flight)
+            .expect("acquisition should succeed after guard is dropped");
+        drop(reacquired);
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = UpdateInstallGuard::acquire(&in_flight)
+                .expect("acquisition before panic should succeed");
+            panic!("simulated update install panic");
+        }));
+        assert!(panic_result.is_err());
+
+        let after_panic = UpdateInstallGuard::acquire(&in_flight)
+            .expect("acquisition must succeed after panic unwind drops the guard");
+        drop(after_panic);
+    }
+
+    #[test]
+    fn dispatch_quit_requests_upgrades_armed_exit_to_restart() {
+        let guard = Mutex::new(WindowGuard::default());
+        let first = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Exit,
+            |_| Ok(()),
+        )
+        .expect("initial Exit quit should arm");
+        assert!(matches!(first, QuitDispatchOutcome::Armed(_)));
+
+        let mut re_emitted = false;
+        let second = dispatch_quit_requests(
+            &guard,
+            vec!["main".to_owned(), "doc-1".to_owned()],
+            ExitMode::Restart,
+            |_| {
+                re_emitted = true;
+                Ok(())
+            },
+        )
+        .expect("Restart while Exit is armed should return AlreadyArmed");
+        assert_eq!(second, QuitDispatchOutcome::AlreadyArmed);
+        assert!(
+            !re_emitted,
+            "upgrading an armed quit must not re-emit quit requests"
+        );
+
+        assert_eq!(guard.lock().confirm_quit("main"), None);
+        assert_eq!(
+            guard.lock().confirm_quit("doc-1"),
+            Some(ExitMode::Restart),
+            "upgraded quit flow must finalize in Restart mode"
+        );
     }
 }

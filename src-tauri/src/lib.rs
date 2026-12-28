@@ -71,7 +71,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 if let Some(state) = webview.app_handle().try_state::<AppState>() {
-                    state.agent_runtime.cancel_window_runs(webview.label());
+                    state.cleanup_window_runtime(webview.label());
                 }
             }
         })
@@ -80,15 +80,11 @@ pub fn run() {
                 let Some(state) = window.app_handle().try_state::<AppState>() else {
                     return;
                 };
-                let mut guard = state.window_guard.lock();
-                if guard.take_close_allowed(window.label()) {
-                    // The renderer already resolved every dirty tab in this window.
-                    return;
+                if should_prevent_native_close(&state.window_guard, window.label(), || {
+                    window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ())
+                }) {
+                    api.prevent_close();
                 }
-                // Block the native close and ask the renderer to walk its dirty
-                // tabs; it closes for real via app_close_confirmed (wps_10 A1).
-                api.prevent_close();
-                let _ = window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ());
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
@@ -119,11 +115,11 @@ pub fn run() {
             // window label via `WindowGuard`.
             tauri::WindowEvent::Resized(size) => {
                 let occluded = size.width == 0 || size.height == 0;
-                emit_window_occluded_if_changed(window, occluded);
+                emit_window_occluded_if_generation(window, None, occluded);
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
-                    emit_window_occluded_if_changed(window, false);
+                    emit_window_occluded_if_generation(window, None, false);
                 } else {
                     // Querying `is_visible`/`is_minimized` dispatches onto the
                     // event loop, so probe asynchronously off the callback to
@@ -137,7 +133,7 @@ pub fn run() {
                             .bump_occlusion_generation(window.label())
                     });
                     let window_handle = window.clone();
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn_blocking(move || {
                         let visible = window_handle.is_visible().unwrap_or(true);
                         let minimized = window_handle.is_minimized().unwrap_or(false);
                         let occluded = !visible || minimized;
@@ -198,6 +194,7 @@ pub fn run() {
             register_initial_file(&state, "main");
             app.manage(state);
             documents::fonts::prewarm_catalog();
+            process::env::prewarm();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -228,6 +225,8 @@ pub fn run() {
             commands::documents::documents_save_binary,
             commands::documents::documents_save_text,
             commands::documents::documents_set_current_file,
+            commands::documents::documents_evict_idle_caches,
+            commands::documents::documents_set_open_files,
             commands::documents::documents_edit_presentation,
             commands::documents::documents_list_fonts,
             commands::documents::documents_read_font,
@@ -281,16 +280,19 @@ pub fn run() {
             commands::app::app_theme_set,
             commands::app::app_i18n_set_language,
             commands::app::app_menu_perform,
+            commands::app::sync_native_menu_accelerators,
             commands::app::app_take_startup_files,
             commands::app::app_take_recovery_notices,
             commands::app::app_update_check,
             commands::app::app_update_install,
             commands::app::app_startup_healthy,
+            commands::app::app_dialog_confirm,
+            commands::app::app_dialog_alert,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Office Agentic")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
                 let Some(state) = app.try_state::<AppState>() else {
                     return;
                 };
@@ -304,26 +306,45 @@ pub fn run() {
                     commands::app::finalize_exit(app, &state, window_guard::ExitMode::Exit);
                 }
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                handle_macos_opened(app, &urls);
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                handle_macos_reopen(app, has_visible_windows);
+            }
+            _ => {}
         });
 }
 
-fn emit_window_occluded_if_changed(window: &tauri::Window, occluded: bool) {
-    let should_emit = match window.app_handle().try_state::<AppState>() {
-        Some(state) => state
-            .window_guard
-            .lock()
-            .set_window_occluded(window.label(), occluded),
-        None => true,
-    };
-    if should_emit {
-        let _ = window.emit_to(
-            window.label(),
-            commands::app::WINDOW_OCCLUDED_EVENT,
-            commands::app::WindowOccludedPayload { occluded },
-        );
+fn should_prevent_native_close<E: std::fmt::Display>(
+    window_guard: &parking_lot::Mutex<window_guard::WindowGuard>,
+    label: &str,
+    emit: impl FnOnce() -> Result<(), E>,
+) -> bool {
+    let close_allowed = window_guard.lock().take_close_allowed(label);
+    if close_allowed {
+        // The renderer already resolved every dirty tab in this window.
+        return false;
+    }
+    // Ask the renderer to walk its dirty tabs; it closes for real via
+    // app_close_confirmed (wps_10 A1). Only prevent native close when IPC
+    // delivery succeeds so a dead or disconnected renderer never wedges the window.
+    match emit() {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "Failed to emit {} to window '{label}': {error}; allowing native close",
+                commands::app::CLOSE_REQUESTED_EVENT
+            );
+            false
+        }
     }
 }
-
 fn emit_window_occluded_if_generation(
     window: &tauri::Window,
     generation: Option<u64>,
@@ -385,10 +406,19 @@ fn handle_second_instance(
             ) {
                 Ok(grant) => {
                     state.enqueue_startup_file(window.label(), grant);
-                    let _ = window.emit_to(window.label(), "app:open-file", ());
+                    if let Err(error) = window.emit_to(window.label(), "app:open-file", ()) {
+                        log::warn!(
+                            "Failed to emit app:open-file to window '{}': {error}",
+                            window.label()
+                        );
+                    }
                 }
                 Err(error) => log::warn!("Cannot grant second-instance file: {error}"),
             }
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            return;
         }
     }
     commands::app::focus_main_window(app);
@@ -401,6 +431,102 @@ fn find_second_instance_file_argument(
     // The single-instance plugin forwards argv including argv[0]. Treating that
     // executable path as a document can make the renderer load the application binary.
     find_file_argument(arguments.into_iter().skip(1), cwd)
+}
+
+fn is_openable_document_path(path: &Path) -> bool {
+    path.is_file() && !is_executable_file(path)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn extract_openable_file_paths(urls: &[url::Url]) -> Vec<PathBuf> {
+    urls.iter()
+        .filter(|url| url.scheme() == "file")
+        .filter_map(|url| url.to_file_path().ok())
+        .filter(|path| is_openable_document_path(path))
+        .collect()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn enqueue_opened_files(state: &AppState, window_label: &str, paths: &[PathBuf]) -> usize {
+    let mut granted = 0;
+    for path in paths {
+        match state
+            .files
+            .access
+            .grant_existing(window_label, path, true, GrantSource::Startup)
+        {
+            Ok(grant) => {
+                state.enqueue_startup_file(window_label, grant);
+                granted += 1;
+            }
+            Err(error) => {
+                log::warn!("Cannot grant opened file {}: {error}", path.display());
+            }
+        }
+    }
+    granted
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReopenAction {
+    FocusExisting,
+    CreateWindow,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn decide_reopen_action(has_visible_windows: bool, has_any_window: bool) -> ReopenAction {
+    if has_visible_windows || has_any_window {
+        ReopenAction::FocusExisting
+    } else {
+        ReopenAction::CreateWindow
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_opened(app: &tauri::AppHandle, urls: &[url::Url]) {
+    let paths = extract_openable_file_paths(urls);
+    if paths.is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let window = match commands::app::target_window(app) {
+        Some(window) => window,
+        None => match commands::app::create_document_window(app, &state) {
+            Ok(window) => window,
+            Err(error) => {
+                log::warn!("Cannot create window for macOS opened files: {error}");
+                return;
+            }
+        },
+    };
+    if enqueue_opened_files(&state, window.label(), &paths) > 0 {
+        let _ = window.emit_to(window.label(), "app:open-file", ());
+    }
+    commands::app::focus_window(&window);
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_reopen(app: &tauri::AppHandle, has_visible_windows: bool) {
+    let has_any_window = !app.webview_windows().is_empty();
+    match decide_reopen_action(has_visible_windows, has_any_window) {
+        ReopenAction::FocusExisting => {
+            commands::app::focus_main_window(app);
+        }
+        ReopenAction::CreateWindow => {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            match commands::app::create_document_window(app, &state) {
+                Ok(window) => commands::app::focus_window(&window),
+                Err(error) => {
+                    log::warn!("Cannot create window on macOS reopen: {error}");
+                }
+            }
+        }
+    }
 }
 
 fn find_file_argument<I, S>(arguments: I, cwd: Option<&Path>) -> Option<PathBuf>
@@ -418,14 +544,84 @@ where
         } else {
             cwd?.join(argument)
         };
-        (candidate.is_file() && !is_executable_file(&candidate)).then_some(candidate)
+        is_openable_document_path(&candidate).then_some(candidate)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::find_second_instance_file_argument;
+    use super::{
+        decide_reopen_action, enqueue_opened_files, extract_openable_file_paths,
+        find_second_instance_file_argument, should_prevent_native_close, ReopenAction,
+    };
+    use crate::{state::AppState, window_guard::WindowGuard};
     use std::fs;
+    use url::Url;
+
+    #[test]
+    fn close_requested_skips_emit_and_allows_native_close_when_already_confirmed() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+        window_guard.lock().mark_close_confirmed("main");
+
+        let mut emitted = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || -> Result<(), &str> {
+            emitted = true;
+            Ok(())
+        });
+
+        assert!(!prevent, "confirmed close must allow native close");
+        assert!(
+            !emitted,
+            "confirmed close must not emit another close-requested event"
+        );
+        assert!(
+            !window_guard.lock().take_close_allowed("main"),
+            "close confirmation token must be consumed"
+        );
+    }
+
+    #[test]
+    fn close_requested_prevents_native_close_and_drops_lock_when_emit_succeeds() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        let mut emitted = false;
+        let mut lock_free_during_emit = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || -> Result<(), &str> {
+            emitted = true;
+            lock_free_during_emit = window_guard.try_lock().is_some();
+            Ok(())
+        });
+
+        assert!(
+            prevent,
+            "successful close-requested IPC must prevent native close"
+        );
+        assert!(emitted, "unconfirmed close must emit close-requested event");
+        assert!(
+            lock_free_during_emit,
+            "window_guard mutex must be released before emitting IPC"
+        );
+    }
+
+    #[test]
+    fn close_requested_allows_native_close_and_drops_lock_when_emit_fails() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        let mut lock_free_during_emit = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || {
+            lock_free_during_emit = window_guard.try_lock().is_some();
+            Err("ipc channel closed")
+        });
+
+        assert!(
+            !prevent,
+            "failed close-requested IPC must not prevent native close"
+        );
+        assert!(
+            lock_free_during_emit,
+            "window_guard mutex must be released before emitting IPC"
+        );
+    }
 
     #[test]
     fn second_instance_never_opens_argv_zero_as_a_document() {
@@ -483,6 +679,136 @@ mod tests {
         assert_eq!(
             find_second_instance_file_argument(arguments, Some(directory.path())),
             Some(document)
+        );
+    }
+
+    #[test]
+    fn opened_urls_extract_valid_local_documents_in_order_and_skip_non_file_schemes() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let first = directory.path().join("first note.md");
+        let second = directory.path().join("report.docx");
+        let subdir = directory.path().join("folder");
+        fs::write(&first, b"# First").expect("write first document");
+        fs::write(&second, b"docx").expect("write second document");
+        fs::create_dir(&subdir).expect("create directory fixture");
+
+        let urls = vec![
+            Url::parse("https://example.com/remote.docx").expect("https url"),
+            Url::parse("mailto:user@example.com").expect("mailto url"),
+            Url::parse("office-agentic://open?path=test").expect("custom scheme url"),
+            Url::from_file_path(&subdir).expect("dir file url"),
+            Url::from_file_path(&first).expect("first file url"),
+            Url::from_file_path(directory.path().join("missing.txt")).expect("missing file url"),
+            Url::from_file_path(&second).expect("second file url"),
+        ];
+
+        assert_eq!(extract_openable_file_paths(&urls), vec![first, second]);
+    }
+
+    #[test]
+    fn opened_urls_filter_executables_and_broken_symlinks_while_allowing_runner_scripts() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let executable = directory.path().join("tool.exe");
+        let script = directory.path().join("run.py");
+        let document = directory.path().join("notes.txt");
+        fs::write(&executable, b"binary").expect("write executable fixture");
+        fs::write(&script, b"print('hi')\n").expect("write script fixture");
+        fs::write(&document, b"notes").expect("write document fixture");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+                .expect("mark binary executable");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+                .expect("mark runner script executable");
+        }
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut urls = vec![
+            Url::from_file_path(&executable).expect("executable url"),
+            Url::from_file_path(&script).expect("script url"),
+            Url::from_file_path(&document).expect("document url"),
+        ];
+
+        #[cfg(unix)]
+        {
+            let broken_link = directory.path().join("broken.md");
+            std::os::unix::fs::symlink(directory.path().join("does-not-exist.md"), &broken_link)
+                .expect("create broken symlink");
+            urls.push(Url::from_file_path(&broken_link).expect("broken symlink url"));
+        }
+
+        assert_eq!(extract_openable_file_paths(&urls), vec![script, document]);
+    }
+
+    #[test]
+    fn enqueue_opened_files_preserves_batch_order_and_respects_startup_quota() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        let mut paths = Vec::new();
+        for index in 0..66 {
+            let path = directory.path().join(format!("doc-{index:02}.md"));
+            fs::write(&path, format!("doc {index}")).expect("write batch file");
+            paths.push(path);
+        }
+
+        let granted_count = enqueue_opened_files(&state, "main", &paths);
+        assert_eq!(granted_count, 66);
+
+        let queued = state.take_startup_files("main");
+        assert_eq!(queued.len(), 66);
+        for (index, grant) in queued.iter().enumerate() {
+            assert!(
+                grant.path.ends_with(&format!("doc-{index:02}.md")),
+                "expected doc-{index:02}.md at position {index}, got {}",
+                grant.path
+            );
+            let resolved = state.files.access.resolve_with_source(
+                "main",
+                &grant.path,
+                &grant.grant_id,
+                true,
+                Some(false),
+            );
+            if index < 2 {
+                assert!(
+                    resolved.is_err(),
+                    "oldest startup grant {index} should be evicted once MAX_STARTUP_GRANTS_PER_OWNER (64) is exceeded"
+                );
+            } else {
+                let (_, _, source) =
+                    resolved.expect("latest 64 startup grants must resolve as writable files");
+                assert_eq!(source, super::GrantSource::Startup);
+            }
+        }
+        assert!(
+            state.take_startup_files("main").is_empty(),
+            "startup queue must drain in one shot"
+        );
+    }
+
+    #[test]
+    fn reopen_routing_focuses_existing_or_creates_window_when_none_open() {
+        assert_eq!(
+            decide_reopen_action(true, true),
+            ReopenAction::FocusExisting
+        );
+        assert_eq!(
+            decide_reopen_action(false, true),
+            ReopenAction::FocusExisting
+        );
+        assert_eq!(
+            decide_reopen_action(true, false),
+            ReopenAction::FocusExisting
+        );
+        assert_eq!(
+            decide_reopen_action(false, false),
+            ReopenAction::CreateWindow
         );
     }
 }
