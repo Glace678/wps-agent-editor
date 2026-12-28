@@ -396,7 +396,17 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
-      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)')
+      && content.includes('var MEASURE_TEXT_CACHE_LIMIT = 8192;')
+      && content.includes('var MEASURE_TEXT_CELL_INFO_CACHE_LIMIT = 4096;')
+      && content.includes('var supportBoundingBoxCache = typeof WeakMap === "function" ? new WeakMap() : null;')
+      && content.includes('function storeMeasureTextCache(key, value)')
+      && content.includes('function storeMeasureTextCellInfoCache(key, info)')
+      && content.includes('var effectiveFont = fontset || renderCtx.font;')
+      && content.includes('var baseline = renderCtx.textBaseline || "alphabetic";')
+      && content.includes('var descKey = "raw_".concat(descText, "_").concat(baseline, "_").concat(effectiveFont);')
+      && content.includes('var matchKey = "raw_".concat(matchText, "_").concat(baseline, "_").concat(effectiveFont);')
+      && !/this\.measureTextCacheTimeOut = setTimeout\(function \(\) \{\r?\n\s*clearMeasureTextCache\(\);/.test(content),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

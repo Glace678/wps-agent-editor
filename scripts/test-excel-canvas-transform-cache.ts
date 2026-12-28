@@ -360,32 +360,33 @@ try {
       ctx.fillText('rotated', 10.13, 20.17)
       assert.equal(metrics.getTransformCalls, 2)
 
-      // restore() -> invalidates cache; unrotated snapping resumes
+      // restore() -> pops valid matrix from JS stack without calling getTransform(); unrotated snapping resumes
       ctx.restore()
       ctx.fillText('restored', 10.13, 20.17)
-      assert.equal(metrics.getTransformCalls, 3)
+      assert.equal(metrics.getTransformCalls, 2)
 
-      // translate() -> invalidates cache and uses updated e/f
+      // translate() -> updates e/f in-place without calling getTransform()
       ctx.translate(0.15, 0.2)
       ctx.fillText('translated', 10.13, 20.17)
-      assert.equal(metrics.getTransformCalls, 4)
+      assert.equal(metrics.getTransformCalls, 2)
 
-      // scale(), transform(), setTransform(), resetTransform() each invalidate cache
+      // scale() -> updates a/b/c/d in-place without calling getTransform()
       ctx.scale(1.5, 1.5)
       ctx.fillText('scaled', 10.13, 20.17)
-      assert.equal(metrics.getTransformCalls, 5)
+      assert.equal(metrics.getTransformCalls, 2)
 
+      // transform(), setTransform(), resetTransform() each invalidate cache
       ctx.transform(1, 0, 0, 1, 0.25, 0.25)
       ctx.fillText('transformed', 10.13, 20.17)
-      assert.equal(metrics.getTransformCalls, 6)
+      assert.equal(metrics.getTransformCalls, 3)
 
       ctx.setTransform(2, 0, 0, 2, 0, 0)
       ctx.fillText('set-transformed', 10.13, 20.17)
-      assert.equal(metrics.getTransformCalls, 7)
+      assert.equal(metrics.getTransformCalls, 4)
 
       ctx.resetTransform()
       ctx.fillText('reset', 10.13, 20.17)
-      assert.equal(metrics.getTransformCalls, 8)
+      assert.equal(metrics.getTransformCalls, 5)
     }
 
     canvas.drawMain()
@@ -634,6 +635,78 @@ try {
     assert.equal(fillRectAssignments, 1, 'fillRect wrapper re-attached once at outer frame entry')
     assert.equal(fillTextAssignments, 1, 'fillText wrapper re-attached once at outer frame entry')
     assert.equal(metrics.deleteCalls.length, 0)
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. 480x save() -> scale(z, z) -> fillText() -> restore() loop invokes
+  //    getTransform() only once per frame; rotate/setTransform/unbalanced
+  //    restore fall back cleanly and resume exact pixel snapping
+  // -------------------------------------------------------------------------
+  {
+    darkModeEnabled = false
+    const { ctx, metrics } = createMockContext({
+      initialMatrix: { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 },
+    })
+    const canvas = makeCanvasInstance(ctx)
+    const dpr = 1.5
+    const zoom = 1.25
+
+    drawMainHook = () => {
+      ctx.save()
+      ctx.scale(dpr, dpr)
+      for (let i = 0; i < 480; i += 1) {
+        ctx.save()
+        ctx.scale(zoom, zoom)
+        ctx.fillText(`cell-${i}`, 12.13 + (i % 12) * 0.17, 18.29 + Math.floor(i / 12) * 0.11)
+        ctx.restore()
+      }
+      ctx.restore()
+    }
+
+    canvas.drawMain()
+    assert.equal(
+      metrics.getTransformCalls,
+      1,
+      '480 per-cell save()/scale()/fillText()/restore() cycles must call getTransform() exactly once',
+    )
+    assert.equal(metrics.fillTexts.length, 480)
+    const effScale = dpr * zoom
+    const first = metrics.fillTexts[0]
+    const expectedX = Math.round(12.13 * effScale) / effScale
+    const expectedY = Math.round(18.29 * effScale) / effScale
+    assert.ok(Math.abs(first.x - expectedX) < 1e-12, `expected scaled snapped x=${expectedX}, got ${first.x}`)
+    assert.ok(Math.abs(first.y - expectedY) < 1e-12, `expected scaled snapped y=${expectedY}, got ${first.y}`)
+
+    // Frame with rotate() and setTransform() in the middle falls back cleanly
+    metrics.fillTexts.length = 0
+    const callsBeforeMixed = metrics.getTransformCalls
+    drawMainHook = () => {
+      ctx.save()
+      ctx.scale(2, 2)
+      ctx.save()
+      ctx.rotate(Math.PI / 6)
+      ctx.fillText('mid-rotated', 10.13, 20.17)
+      ctx.restore()
+      ctx.fillText('post-rotated', 10.13, 20.17)
+      ctx.setTransform(1, 0, 0, 1, 0.25, 0.25)
+      ctx.fillText('post-setTransform', 10.13, 20.17)
+      ctx.restore()
+    }
+    canvas.drawMain()
+    const mixedByText = new Map(metrics.fillTexts.map((entry) => [entry.text, entry]))
+    assert.equal(mixedByText.get('mid-rotated')!.x, 10.13, 'rotated text must skip x snapping')
+    assert.equal(mixedByText.get('mid-rotated')!.y, 20.17, 'rotated text must skip y snapping')
+    assert.equal(mixedByText.get('post-rotated')!.x, 10, 'post-restore unrotated text must resume snapping')
+    assert.equal(mixedByText.get('post-rotated')!.y, 20)
+    const expSetX = Math.round(10.13 + 0.25) - 0.25
+    const expSetY = Math.round(20.17 + 0.25) - 0.25
+    assert.ok(Math.abs(mixedByText.get('post-setTransform')!.x - expSetX) < 1e-12)
+    assert.ok(Math.abs(mixedByText.get('post-setTransform')!.y - expSetY) < 1e-12)
+    assert.equal(
+      metrics.getTransformCalls - callsBeforeMixed,
+      3,
+      'mixed frame should call getTransform() once on entry, once after rotate, and once after setTransform',
+    )
   }
 
   console.log('PASS  Excel canvas transform cache and zero-delete context wrappers verified')

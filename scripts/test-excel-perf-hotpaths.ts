@@ -275,6 +275,113 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     core.groupValuesRefresh(formulaCtx)
     assert.equal(formulaData[0][1].v, 50, `${label}: formula-bearing sheet must recalculate on jfrefreshgrid`)
   })
+
+  test(`@fortune-sheet/core (${label}) getMeasureText caches by zoomRatio+baseline+font and caches alphabetic reference strings`, () => {
+    core.clearMeasureTextCache()
+    const measured: string[] = []
+    const renderCtx = {
+      font: 'normal normal normal 11pt Arial',
+      textBaseline: 'alphabetic',
+      textAlign: 'start',
+      measureText(text: string) {
+        measured.push(`${text}|${this.textBaseline}|${this.font}`)
+        return {
+          width: text.length * 7,
+          actualBoundingBoxAscent: 10,
+          actualBoundingBoxDescent: text === 'gjpqy' ? 4 : 1,
+        }
+      },
+    }
+    const sheetCtx1 = { zoomRatio: 1, defaultFontSize: 11 }
+    const sheetCtx15 = { zoomRatio: 1.5, defaultFontSize: 11 }
+
+    const first = core.getMeasureText('Hello', renderCtx, sheetCtx1)
+    assert.equal(measured.length, 3, `${label}: cold alphabetic measure should measure value + gjpqy + abcdABCD`)
+    assert.equal(first.width, 35)
+    assert.equal(first.actualBoundingBoxDescent, 4)
+
+    // Repeat identical key -> 100% cache hit (0 native measureText calls)
+    const second = core.getMeasureText('Hello', renderCtx, sheetCtx1)
+    assert.equal(measured.length, 3, `${label}: repeated getMeasureText must hit cache`)
+    assert.strictEqual(second, first)
+
+    // Different value with same font+baseline -> only 1 native measureText (gjpqy & abcdABCD hit raw cache)
+    const other = core.getMeasureText('World', renderCtx, sheetCtx1)
+    assert.equal(measured.length, 4, `${label}: second value must reuse cached gjpqy/abcdABCD`)
+    assert.equal(other.actualBoundingBoxDescent, 4)
+
+    // Different zoomRatio must NOT collide with zoomRatio=1 cache
+    const zoomed = core.getMeasureText('Hello', renderCtx, sheetCtx15)
+    assert.equal(measured.length, 5, `${label}: different zoomRatio must re-measure value while reusing raw refs`)
+    assert.equal(zoomed.width, 35 * 1.5)
+    assert.equal(zoomed.actualBoundingBoxDescent, 4 * 1.5)
+
+    // Repeat zoomed -> 100% cache hit
+    const zoomedHit = core.getMeasureText('Hello', renderCtx, sheetCtx15)
+    assert.equal(measured.length, 5, `${label}: repeated zoomed getMeasureText must hit cache`)
+    assert.strictEqual(zoomedHit, zoomed)
+
+    // Different textBaseline must NOT collide
+    renderCtx.textBaseline = 'top'
+    const topMeasured = core.getMeasureText('Hello', renderCtx, sheetCtx1)
+    assert.equal(measured.length, 6, `${label}: different textBaseline must not reuse alphabetic entry`)
+    assert.equal(topMeasured.actualBoundingBoxDescent, 1)
+  })
+
+  test(`@fortune-sheet/core (${label}) isSupportBoundingBox caches per context instance and getCellTextInfo caches safely`, () => {
+    core.clearMeasureTextCache()
+    let probeCalls = 0
+    let totalMeasureCalls = 0
+    const renderCtx = {
+      font: 'normal normal normal 11pt Arial',
+      textBaseline: 'alphabetic',
+      textAlign: 'start',
+      measureText(text: string) {
+        totalMeasureCalls += 1
+        if (text === '田') {
+          probeCalls += 1
+        }
+        return {
+          width: text.length * 8,
+          actualBoundingBoxAscent: 11,
+          actualBoundingBoxDescent: text === 'gjpqy' ? 3 : 1,
+        }
+      },
+    }
+    assert.equal(core.isSupportBoundingBox(renderCtx), true)
+    assert.equal(core.isSupportBoundingBox(renderCtx), true)
+    assert.equal(core.isSupportBoundingBox(renderCtx), true)
+    assert.equal(probeCalls, 1, `${label}: isSupportBoundingBox must probe "田" only once per context`)
+
+    const sheetCtx = { zoomRatio: 1, defaultFontSize: 11 }
+    const cellA = { v: 'Alpha', m: 'Alpha' }
+    const opt1 = { r: 0, c: 0, cellWidth: 100, cellHeight: 20 }
+    const info1 = core.getCellTextInfo(cellA, renderCtx, sheetCtx, opt1)
+    assert.ok(info1 && info1.type === 'plain')
+    const callsAfterFirst = totalMeasureCalls
+
+    // Simulate header/other draw mutating textBaseline before cache hit
+    renderCtx.textBaseline = 'middle'
+    const info1Hit = core.getCellTextInfo(cellA, renderCtx, sheetCtx, opt1)
+    assert.strictEqual(info1Hit, info1, `${label}: identical cell/layout/zoom must hit measureTextCellInfoCache`)
+    assert.equal(totalMeasureCalls, callsAfterFirst, `${label}: cache hit must invoke 0 measureText calls`)
+    assert.equal(renderCtx.textBaseline, 'alphabetic', `${label}: cache hit must restore textBaseline`)
+
+    // Changing cell value must invalidate
+    const cellB = { v: 'BetaLonger', m: 'BetaLonger' }
+    const infoB = core.getCellTextInfo(cellB, renderCtx, sheetCtx, opt1)
+    assert.notStrictEqual(infoB, info1)
+    assert.equal(infoB.values[0].content, 'BetaLonger')
+
+    // Changing cellWidth must invalidate
+    const infoWide = core.getCellTextInfo(cellA, renderCtx, sheetCtx, { r: 0, c: 0, cellWidth: 200, cellHeight: 20 })
+    assert.notStrictEqual(infoWide, info1)
+
+    // Changing zoomRatio must invalidate
+    const infoZoom = core.getCellTextInfo(cellA, renderCtx, { zoomRatio: 1.5, defaultFontSize: 11 }, opt1)
+    assert.notStrictEqual(infoZoom, info1)
+    assert.equal(infoZoom.textWidthAll, info1.textWidthAll * 1.5)
+  })
 }
 
 if (process.exitCode) {

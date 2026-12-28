@@ -68,6 +68,7 @@ type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
   [ACTIVE_DARK_BASE_CONTEXT]?: CanvasRenderingContext2D | null
 }
+type AffineTransformTuple = [number, number, number, number, number, number]
 interface WorksheetContextState {
   opaqueActive: boolean
   baseFill: string
@@ -77,6 +78,8 @@ interface WorksheetContextState {
   darkHeaderActive: boolean
   inlineText: boolean
   transformDirty: boolean
+  transformStack: Array<AffineTransformTuple | null>
+  transformStackValid: boolean
   a: number
   b: number
   c: number
@@ -364,6 +367,31 @@ function withDarkCellPaint(
 
 const worksheetContextStates = new WeakMap<CanvasRenderingContext2D, WorksheetContextState>()
 
+function syncTransformFromContext(
+  context: CanvasRenderingContext2D,
+  state: WorksheetContextState,
+): void {
+  if (typeof context.getTransform === 'function') {
+    const m = context.getTransform()
+    state.a = m.a
+    state.b = m.b
+    state.c = m.c
+    state.d = m.d
+    state.e = m.e
+    state.f = m.f
+    state.transformStackValid = true
+  } else {
+    state.a = 0
+    state.b = 0
+    state.c = 0
+    state.d = 0
+    state.e = 0
+    state.f = 0
+    state.transformStackValid = false
+  }
+  state.transformDirty = false
+}
+
 function ensureWorksheetContextState(
   context: CanvasRenderingContext2D,
   reattachWrappers = false,
@@ -390,6 +418,8 @@ function ensureWorksheetContextState(
     darkHeaderActive: false,
     inlineText: false,
     transformDirty: true,
+    transformStack: [],
+    transformStackValid: false,
     a: 0,
     b: 0,
     c: 0,
@@ -526,23 +556,7 @@ function ensureWorksheetContextState(
       let drawY = y
       if (state.opaqueActive) {
         if (state.transformDirty) {
-          if (typeof this.getTransform === 'function') {
-            const m = this.getTransform()
-            state.a = m.a
-            state.b = m.b
-            state.c = m.c
-            state.d = m.d
-            state.e = m.e
-            state.f = m.f
-          } else {
-            state.a = 0
-            state.b = 0
-            state.c = 0
-            state.d = 0
-            state.e = 0
-            state.f = 0
-          }
-          state.transformDirty = false
+          syncTransformFromContext(this, state)
         }
         if (state.b === 0 && state.c === 0 && state.d > 0 && state.a > 0) {
           drawY = (Math.round(y * state.d + state.f) - state.f) / state.d
@@ -582,13 +596,107 @@ function ensureWorksheetContextState(
 
   for (const methodName of TRANSFORM_MUTATION_METHODS) {
     const original = context[methodName] as ((...args: unknown[]) => unknown) | undefined
-    if (typeof original !== 'function') continue
-    ;(context as unknown as Record<string, unknown>)[methodName] = function trackedTransformMethod(
-      this: CanvasRenderingContext2D,
-      ...args: unknown[]
-    ) {
-      state.transformDirty = true
-      return original.apply(this, args)
+    if (typeof original !== 'function') {
+      continue
+    }
+    if (methodName === 'save') {
+      ;(context as unknown as Record<string, unknown>).save = function trackedSave(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        if (state.opaqueActive) {
+          if (state.transformDirty && typeof this.getTransform === 'function') {
+            syncTransformFromContext(this, state)
+          }
+          if (!state.transformDirty && state.transformStackValid) {
+            state.transformStack.push([state.a, state.b, state.c, state.d, state.e, state.f])
+          } else {
+            state.transformStack.push(null)
+            state.transformDirty = true
+          }
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else if (methodName === 'restore') {
+      ;(context as unknown as Record<string, unknown>).restore = function trackedRestore(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        if (state.opaqueActive) {
+          const popped = state.transformStack.pop()
+          if (popped != null) {
+            state.a = popped[0]
+            state.b = popped[1]
+            state.c = popped[2]
+            state.d = popped[3]
+            state.e = popped[4]
+            state.f = popped[5]
+            state.transformDirty = false
+          } else {
+            state.transformDirty = true
+            state.transformStackValid = false
+          }
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else if (methodName === 'scale') {
+      ;(context as unknown as Record<string, unknown>).scale = function trackedScale(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        const sx = args[0]
+        const sy = args[1]
+        if (
+          state.opaqueActive
+          && !state.transformDirty
+          && typeof sx === 'number'
+          && typeof sy === 'number'
+          && Number.isFinite(sx)
+          && Number.isFinite(sy)
+        ) {
+          state.a *= sx
+          state.b *= sx
+          state.c *= sy
+          state.d *= sy
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else if (methodName === 'translate') {
+      ;(context as unknown as Record<string, unknown>).translate = function trackedTranslate(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        const tx = args[0]
+        const ty = args[1]
+        if (
+          state.opaqueActive
+          && !state.transformDirty
+          && typeof tx === 'number'
+          && typeof ty === 'number'
+          && Number.isFinite(tx)
+          && Number.isFinite(ty)
+        ) {
+          state.e += state.a * tx + state.c * ty
+          state.f += state.b * tx + state.d * ty
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else {
+      ;(context as unknown as Record<string, unknown>)[methodName] = function trackedTransformMethod(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        state.transformDirty = true
+        return original.apply(this, args)
+      }
     }
   }
 
@@ -715,14 +823,22 @@ function withOpaqueWorksheetDraw(
 
   state.opaqueActive = true
   state.baseFill = darkMode ? DARK_WORKSHEET_BACKGROUND : LIGHT_WORKSHEET_BACKGROUND
-  state.transformDirty = true
+  if (!prevOpaqueActive) {
+    state.transformDirty = true
+    state.transformStack.length = 0
+    state.transformStackValid = false
+  }
 
   try {
     return draw()
   } finally {
     state.opaqueActive = prevOpaqueActive
     state.baseFill = prevBaseFill
-    state.transformDirty = true
+    if (!prevOpaqueActive) {
+      state.transformDirty = true
+      state.transformStack.length = 0
+      state.transformStackValid = false
+    }
   }
 }
 
