@@ -34,6 +34,14 @@ function normalizeRasterExtension(extension: unknown): RasterImageFormat | undef
   return undefined
 }
 
+function parseRasterDataUri(src: string): { format: RasterImageFormat; base64: string } | undefined {
+  const match = DATA_URI_RASTER_PATTERN.exec(src)
+  if (!match) return undefined
+  const format = normalizeRasterExtension(match[1])
+  if (!format) return undefined
+  return { format, base64: match[2] }
+}
+
 function detectRasterImageFormat(bytes: Uint8Array): RasterImageFormat | undefined {
   if (
     bytes.byteLength >= 8
@@ -90,9 +98,6 @@ function base64ToBytes(encoded: string, maxBytes: number): Uint8Array | undefine
 }
 
 function bufferToBytes(buffer: unknown): Uint8Array | undefined {
-  if (buffer instanceof Uint8Array) {
-    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-  }
   if (buffer instanceof ArrayBuffer) {
     return new Uint8Array(buffer)
   }
@@ -119,14 +124,12 @@ function normalizeImagePayload(image: ExcelJS.Image | undefined): {
   if (typeof image.base64 === 'string' && image.base64.length > 0) {
     const trimmed = image.base64.trim()
     if (trimmed.toLowerCase().startsWith('data:')) {
-      const match = DATA_URI_RASTER_PATTERN.exec(trimmed)
-      if (!match) return undefined
-      const uriFormat = normalizeRasterExtension(match[1])
-      if (!uriFormat) return undefined
-      if (extensionFormat && extensionFormat !== uriFormat) return undefined
-      const bytes = base64ToBytes(match[2], MAX_IMAGE_BYTES)
+      const parsed = parseRasterDataUri(trimmed)
+      if (!parsed) return undefined
+      if (extensionFormat && extensionFormat !== parsed.format) return undefined
+      const bytes = base64ToBytes(parsed.base64, MAX_IMAGE_BYTES)
       if (!bytes) return undefined
-      return { bytes, declaredFormat: uriFormat }
+      return { bytes, declaredFormat: parsed.format }
     }
     const bytes = base64ToBytes(trimmed, MAX_IMAGE_BYTES)
     if (!bytes) return undefined
@@ -225,15 +228,12 @@ export function applyFortuneImages(workbook: ExcelJS.Workbook, worksheet: ExcelJ
       nativeRow: vertical.index, nativeRowOff: vertical.offset } as ExcelJS.Anchor
   }
   for (const { src, left, top, width, height } of sheet.images) {
-    const match = /^data:image\/(png|jpe?g|gif);base64,(.+)$/i.exec(src)
+    const parsed = parseRasterDataUri(src)
     const right = left + width
     const bottom = top + height
-    if (!match || ![left, top, right, bottom].every(Number.isFinite)
+    if (!parsed || ![left, top, right, bottom].every(Number.isFinite)
       || left < 0 || top < 0 || width <= 0 || height <= 0 || right > x.max || bottom > y.max) continue
-    const format = match[1].toLowerCase()
-    const extension = format === 'jpg' ? 'jpeg' : format
-    if (extension !== 'png' && extension !== 'gif' && extension !== 'jpeg') continue
-    const id = workbook.addImage({ extension, base64: match[2] })
+    const id = workbook.addImage({ extension: parsed.format, base64: parsed.base64 })
     worksheet.addImage(id, { tl: anchor(left, top), br: anchor(right, bottom), editAs: 'oneCell' })
   }
 }
