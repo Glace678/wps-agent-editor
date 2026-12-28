@@ -42,6 +42,10 @@ export const ru = {
   },
   appShell: {
     recoveryNotice: 'Восстановлено или изолировано локальных элементов данных: {count}. Повреждённые оригиналы сохранены.',
+    recoveryNoticeShowDetails: 'Показать подробности',
+    recoveryNoticeHideDetails: 'Скрыть подробности',
+    recoveryNoticeCopyPath: 'Копировать путь',
+    recoveryNoticeCopied: 'Скопировано',
     saveHistoryWarning: 'Документ сохранён, но локальную историю версий записать не удалось.',
     noFile: 'Файл не открыт',
     switchLightTheme: 'Переключиться на светлую тему',

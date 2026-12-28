@@ -13,11 +13,55 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub(crate) const DATA_SCHEMA_VERSION: u32 = 1;
 const MAX_VERSIONED_JSON_BYTES: usize = 32 * 1024 * 1024;
-pub(crate) type RecoveryNotices = Arc<parking_lot::Mutex<Vec<RecoveryNotice>>>;
+pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";
+
+type RecoveryNoticeListener = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub(crate) struct RecoveryNotices {
+    entries: Arc<parking_lot::Mutex<Vec<RecoveryNotice>>>,
+    listener: Arc<parking_lot::Mutex<Option<RecoveryNoticeListener>>>,
+}
+
+impl std::fmt::Debug for RecoveryNotices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryNotices")
+            .field("entries", &*self.entries.lock())
+            .finish()
+    }
+}
+
+impl RecoveryNotices {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_listener(listener: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            entries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            listener: Arc::new(parking_lot::Mutex::new(Some(Arc::new(listener)))),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, Vec<RecoveryNotice>> {
+        self.entries.lock()
+    }
+
+    pub(crate) fn take(&self) -> Vec<RecoveryNotice> {
+        std::mem::take(&mut *self.entries.lock())
+    }
+
+    fn notify(&self) {
+        let listener = self.listener.lock().clone();
+        if let Some(callback) = listener {
+            callback();
+        }
+    }
+}
 
 fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path)?;
@@ -111,12 +155,29 @@ impl AppState {
         let home_dir = dirs::home_dir().ok_or_else(|| {
             AppError::not_found("Cannot resolve the current user's home directory")
         })?;
-        Self::new_with_dirs(app_data_dir, home_dir)
+        let app_handle = app.clone();
+        let recovery_notices = RecoveryNotices::with_listener(move || {
+            for window in app_handle.webview_windows().values() {
+                if let Err(error) = window.emit_to(window.label(), RECOVERY_NOTICES_EVENT, ()) {
+                    log::warn!(
+                        "Failed to emit {RECOVERY_NOTICES_EVENT} to window '{}': {error}",
+                        window.label()
+                    );
+                }
+            }
+        });
+        Self::new_with_dirs_and_notices(app_data_dir, home_dir, recovery_notices)
     }
 
     fn new_with_dirs(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
-        let recovery_notices = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        Self::new_with_dirs_and_notices(app_data_dir, home_dir, new_recovery_notices())
+    }
 
+    fn new_with_dirs_and_notices(
+        app_data_dir: PathBuf,
+        home_dir: PathBuf,
+        recovery_notices: RecoveryNotices,
+    ) -> AppResult<Self> {
         Ok(Self {
             files: FileServices::new_with_recovery(
                 app_data_dir.clone(),
@@ -224,7 +285,7 @@ impl AppState {
     }
 
     pub fn take_recovery_notices(&self) -> Vec<RecoveryNotice> {
-        std::mem::take(&mut *self.recovery_notices.lock())
+        self.recovery_notices.take()
     }
 
     /// Tears down runtime processes (PTY and debugger sessions), in-flight
@@ -405,7 +466,7 @@ impl StartupFileQueue {
 }
 
 pub(crate) fn new_recovery_notices() -> RecoveryNotices {
-    Arc::new(parking_lot::Mutex::new(Vec::new()))
+    RecoveryNotices::new()
 }
 
 pub(crate) fn read_versioned_json<T>(
@@ -560,25 +621,28 @@ pub(crate) fn push_recovery_notice(
     path: &Path,
     message: impl Into<String>,
 ) {
-    let mut guard = notices.lock();
-    let path_text = path.to_string_lossy();
-    // The same damaged file can be reported repeatedly during index rebuilds;
-    // an identical (resource, action, path) notice carries no new information.
-    if guard.iter().any(|notice| {
-        notice.resource == resource && notice.action == action && notice.path == path_text
-    }) {
-        return;
+    {
+        let mut guard = notices.lock();
+        let path_text = path.to_string_lossy();
+        // The same damaged file can be reported repeatedly during index rebuilds;
+        // an identical (resource, action, path) notice carries no new information.
+        if guard.iter().any(|notice| {
+            notice.resource == resource && notice.action == action && notice.path == path_text
+        }) {
+            return;
+        }
+        // Ring eviction: drop the oldest entry once the cap is reached.
+        if guard.len() >= MAX_RECOVERY_NOTICES {
+            guard.remove(0);
+        }
+        guard.push(RecoveryNotice {
+            resource: resource.to_owned(),
+            action: action.to_owned(),
+            path: path_text.into_owned(),
+            message: message.into(),
+        });
     }
-    // Ring eviction: drop the oldest entry once the cap is reached.
-    if guard.len() >= MAX_RECOVERY_NOTICES {
-        guard.remove(0);
-    }
-    guard.push(RecoveryNotice {
-        resource: resource.to_owned(),
-        action: action.to_owned(),
-        path: path_text.into_owned(),
-        message: message.into(),
-    });
+    notices.notify();
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -1720,5 +1784,68 @@ mod tests {
         state.revoke_window("win-c");
         assert!(!state.is_file_open_in_other_window("win-a", &shared_bg));
         assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn late_recovery_notices_trigger_listener_and_deduplicate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let app_data_dir = temp.path().join("app-data");
+        std::fs::create_dir_all(&app_data_dir).unwrap();
+
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_counter = Arc::clone(&notify_count);
+        let notices = RecoveryNotices::with_listener(move || {
+            notify_counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let state = AppState::new_with_dirs_and_notices(
+            app_data_dir.clone(),
+            temp.path().to_path_buf(),
+            notices.clone(),
+        )
+        .unwrap();
+
+        // Simulate mount-time initial drain returning empty.
+        assert!(state.take_recovery_notices().is_empty());
+        assert_eq!(notify_count.load(Ordering::SeqCst), 0);
+
+        // Simulate late recovery notice written after mount (t07 scenario: corrupt session file).
+        let session_path = app_data_dir.join("file-session.json");
+        std::fs::write(&session_path, b"{corrupt-session").unwrap();
+        let _ = state.files.session.load();
+
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+        let drained = state.take_recovery_notices();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].resource, "file session");
+        assert_eq!(drained[0].action, "quarantined");
+        assert!(state.take_recovery_notices().is_empty());
+
+        // Duplicate (resource, action, path) within the queue must not re-notify.
+        let dup_path = app_data_dir.join("dup.json.corrupt.1");
+        push_recovery_notice(&notices, "recent files", "quarantined", &dup_path, "first");
+        push_recovery_notice(&notices, "recent files", "quarantined", &dup_path, "second");
+        assert_eq!(notify_count.load(Ordering::SeqCst), 2);
+        assert_eq!(state.take_recovery_notices().len(), 1);
+    }
+
+    #[test]
+    fn headless_app_state_recovery_notices_work_without_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data_dir = temp.path().join("app-data");
+        let state = AppState::for_test(app_data_dir.clone(), temp.path().to_path_buf()).unwrap();
+        assert!(state.take_recovery_notices().is_empty());
+
+        let session_path = app_data_dir.join("file-session.json");
+        std::fs::write(&session_path, b"{corrupt").unwrap();
+        let _ = state.files.session.load();
+
+        let notices = state.take_recovery_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].resource, "file session");
+        assert_eq!(notices[0].action, "quarantined");
+        assert!(state.take_recovery_notices().is_empty());
     }
 }

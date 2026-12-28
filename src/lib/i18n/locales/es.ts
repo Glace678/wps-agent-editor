@@ -42,6 +42,10 @@ export const es = {
   },
   appShell: {
     recoveryNotice: 'Se recuperaron o aislaron {count} elementos de datos locales. Se conservaron los originales dañados.',
+    recoveryNoticeShowDetails: 'Mostrar detalles',
+    recoveryNoticeHideDetails: 'Ocultar detalles',
+    recoveryNoticeCopyPath: 'Copiar ruta',
+    recoveryNoticeCopied: 'Copiado',
     saveHistoryWarning: 'El documento se guardó, pero no se pudo registrar el historial local de versiones.',
     noFile: 'Ningún archivo abierto',
     switchLightTheme: 'Cambiar al tema claro',

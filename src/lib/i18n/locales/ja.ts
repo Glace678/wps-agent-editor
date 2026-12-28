@@ -42,6 +42,10 @@ export const ja = {
   },
   appShell: {
     recoveryNotice: 'ローカルデータ {count} 件を復元または隔離しました。破損した元ファイルは保持されています。',
+    recoveryNoticeShowDetails: '詳細を表示',
+    recoveryNoticeHideDetails: '詳細を隠す',
+    recoveryNoticeCopyPath: 'パスをコピー',
+    recoveryNoticeCopied: 'コピーしました',
     saveHistoryWarning: 'ドキュメントは保存されましたが、ローカル履歴を記録できませんでした。',
     noFile: 'ファイルが開かれていません',
     switchLightTheme: 'ライトテーマに切り替える',

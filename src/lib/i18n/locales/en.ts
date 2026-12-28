@@ -40,6 +40,10 @@ export const en = {
   },
   appShell: {
     recoveryNotice: 'Recovered or isolated {count} local data item(s). Damaged originals were preserved.',
+    recoveryNoticeShowDetails: 'Show details',
+    recoveryNoticeHideDetails: 'Hide details',
+    recoveryNoticeCopyPath: 'Copy path',
+    recoveryNoticeCopied: 'Copied',
     saveHistoryWarning: 'Document saved, but local version history could not be recorded.',
     noFile: 'No file open',
     switchLightTheme: 'Switch to light theme',

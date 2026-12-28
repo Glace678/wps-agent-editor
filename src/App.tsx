@@ -1,8 +1,8 @@
 import { parentDirectory } from '@/lib/path'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
-import { useEffect, useState } from 'react'
-import { TriangleAlert, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, ChevronDown, ChevronUp, Copy, TriangleAlert, X } from 'lucide-react'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { useFileStore } from '@/stores/file.store'
 import { useEditorStore } from '@/stores/editor.store'
@@ -28,6 +28,11 @@ import {
   APP_MENU_RUN_MULTI_AGENT_EVENT,
 } from '@/lib/app-menu-events'
 import type { RecoveryNotice } from '@/types/desktop-api'
+import {
+  mergeRecoveryNotices,
+  RECOVERY_NOTICES_EVENT,
+  recoveryNoticeKey,
+} from '@/lib/recovery-notices'
 
 type EditMenuAction = Extract<
   OfficeActionId,
@@ -127,6 +132,10 @@ export default function App() {
   const setSaveWarning = useEditorStore((state) => state.setSaveWarning)
   const { t, language } = useTranslation()
   const [recoveryNotices, setRecoveryNotices] = useState<RecoveryNotice[]>([])
+  const [recoveryDetailsExpanded, setRecoveryDetailsExpanded] = useState(false)
+  const [copiedRecoveryPath, setCopiedRecoveryPath] = useState<string | null>(null)
+  const dismissedRecoveryKeysRef = useRef<Set<string>>(new Set())
+  const copyFeedbackTimerRef = useRef<number | null>(null)
   useAgentBridge()
   useNativeCloseGuard()
 
@@ -141,10 +150,80 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriAvailable()) return
-    void desktopApi.app.takeRecoveryNotices()
-      .then(setRecoveryNotices)
-      .catch((error) => console.error('[state-recovery] Failed to read recovery notices', error))
+    let disposed = false
+    let unlisten: (() => void) | undefined
+
+    const drainRecoveryNotices = async (): Promise<void> => {
+      const incoming = await desktopApi.app.takeRecoveryNotices()
+      if (disposed || incoming.length === 0) return
+      setRecoveryNotices((current) =>
+        mergeRecoveryNotices(current, incoming, dismissedRecoveryKeysRef.current),
+      )
+    }
+
+    void (async () => {
+      // Subscribe before draining so late notices (file session, lazy stores,
+      // background conversation reconcile) cannot be missed between mount drain
+      // and listener registration.
+      const registeredUnlisten = await desktopApi.app
+        .listen(RECOVERY_NOTICES_EVENT, () => {
+          if (disposed) return
+          void drainRecoveryNotices().catch((error) => {
+            console.error('[state-recovery] Failed to drain recovery notices', error)
+          })
+        })
+        .catch((error) => {
+          console.error('[state-recovery] Failed to listen for recovery notices', error)
+          return undefined
+        })
+      unlisten = registeredUnlisten
+      if (disposed) {
+        unlisten?.()
+        return
+      }
+      await drainRecoveryNotices().catch((error) => {
+        console.error('[state-recovery] Failed to read recovery notices', error)
+      })
+    })()
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
   }, [])
+
+  useEffect(() => () => {
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current)
+    }
+  }, [])
+
+  const handleDismissRecoveryNotices = (): void => {
+    for (const notice of recoveryNotices) {
+      dismissedRecoveryKeysRef.current.add(recoveryNoticeKey(notice))
+    }
+    setRecoveryNotices([])
+    setRecoveryDetailsExpanded(false)
+    setCopiedRecoveryPath(null)
+  }
+
+  const handleCopyRecoveryPath = (path: string): void => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
+    void navigator.clipboard.writeText(path)
+      .then(() => {
+        setCopiedRecoveryPath(path)
+        if (copyFeedbackTimerRef.current !== null) {
+          window.clearTimeout(copyFeedbackTimerRef.current)
+        }
+        copyFeedbackTimerRef.current = window.setTimeout(() => {
+          setCopiedRecoveryPath((current) => (current === path ? null : current))
+          copyFeedbackTimerRef.current = null
+        }, 2000)
+      })
+      .catch((error: unknown) => {
+        console.error('[state-recovery] Failed to copy recovery path', error)
+      })
+  }
 
   // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
   useEffect(() => prewarmSystemFonts(language), [language])
@@ -411,20 +490,102 @@ export default function App() {
         <div className="fixed right-4 top-12 z-[12000] flex max-w-md flex-col gap-2">
           {recoveryNotices.length > 0 && (
             <div
-              className="flex items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
+              className="flex flex-col gap-2 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
               role="status"
               data-testid="recovery-notice"
             >
-              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-              <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
-              <button
-                type="button"
-                className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
-                onClick={() => setRecoveryNotices([])}
-                aria-label={t('appShell.close')}
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-start gap-3">
+                <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 flex-1">
+                  <span>{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
+                  <div className="mt-1">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 hover:underline dark:text-amber-400"
+                      onClick={() => setRecoveryDetailsExpanded((expanded) => !expanded)}
+                      aria-expanded={recoveryDetailsExpanded}
+                      data-testid="recovery-notice-toggle"
+                    >
+                      {recoveryDetailsExpanded ? (
+                        <>
+                          <ChevronUp className="h-3.5 w-3.5" />
+                          <span>{t('appShell.recoveryNoticeHideDetails')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="h-3.5 w-3.5" />
+                          <span>{t('appShell.recoveryNoticeShowDetails')}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
+                  onClick={handleDismissRecoveryNotices}
+                  aria-label={t('appShell.close')}
+                  data-testid="recovery-notice-close"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              {recoveryDetailsExpanded && (
+                <ul
+                  className="max-h-64 space-y-2 overflow-y-auto border-t border-border/60 pt-2 text-xs"
+                  data-testid="recovery-notice-details"
+                >
+                  {recoveryNotices.map((notice) => {
+                    const key = recoveryNoticeKey(notice)
+                    const isCopied = copiedRecoveryPath === notice.path
+                    return (
+                      <li
+                        key={key}
+                        className="space-y-1 rounded border border-border/50 bg-muted/40 p-2"
+                        data-testid="recovery-notice-item"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground" data-testid="recovery-notice-resource">
+                            {notice.resource}
+                          </span>
+                          <span
+                            className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300"
+                            data-testid="recovery-notice-action"
+                          >
+                            {notice.action}
+                          </span>
+                        </div>
+                        <p className="break-words text-muted-foreground" data-testid="recovery-notice-message">
+                          {notice.message}
+                        </p>
+                        <div className="flex items-start gap-1.5">
+                          <code
+                            className="min-w-0 flex-1 break-all rounded bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                            data-testid="recovery-notice-path"
+                          >
+                            {notice.path}
+                          </code>
+                          <button
+                            type="button"
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-border/60 px-1.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                            onClick={() => handleCopyRecoveryPath(notice.path)}
+                            aria-label={isCopied ? t('appShell.recoveryNoticeCopied') : t('appShell.recoveryNoticeCopyPath')}
+                            title={isCopied ? t('appShell.recoveryNoticeCopied') : t('appShell.recoveryNoticeCopyPath')}
+                            data-testid="recovery-notice-copy-path"
+                          >
+                            {isCopied ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{isCopied ? t('appShell.recoveryNoticeCopied') : t('appShell.recoveryNoticeCopyPath')}</span>
+                          </button>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
             </div>
           )}
           {saveWarning && (

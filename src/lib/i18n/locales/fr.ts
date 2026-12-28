@@ -42,6 +42,10 @@ export const fr = {
   },
   appShell: {
     recoveryNotice: '{count} élément(s) de données locales récupéré(s) ou isolé(s). Les originaux endommagés ont été conservés.',
+    recoveryNoticeShowDetails: 'Afficher les détails',
+    recoveryNoticeHideDetails: 'Masquer les détails',
+    recoveryNoticeCopyPath: 'Copier le chemin',
+    recoveryNoticeCopied: 'Copié',
     saveHistoryWarning: 'Document enregistré, mais l’historique local des versions n’a pas pu être enregistré.',
     noFile: 'Aucun fichier ouvert',
     switchLightTheme: 'Passer au thème clair',

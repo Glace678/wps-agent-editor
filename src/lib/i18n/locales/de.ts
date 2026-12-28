@@ -42,6 +42,10 @@ export const de = {
   },
   appShell: {
     recoveryNotice: '{count} lokale Datenelemente wurden wiederhergestellt oder isoliert. Beschädigte Originale wurden aufbewahrt.',
+    recoveryNoticeShowDetails: 'Details anzeigen',
+    recoveryNoticeHideDetails: 'Details ausblenden',
+    recoveryNoticeCopyPath: 'Pfad kopieren',
+    recoveryNoticeCopied: 'Kopiert',
     saveHistoryWarning: 'Dokument gespeichert, aber der lokale Versionsverlauf konnte nicht aufgezeichnet werden.',
     noFile: 'Keine Datei geöffnet',
     switchLightTheme: 'Zum hellen Design wechseln',
