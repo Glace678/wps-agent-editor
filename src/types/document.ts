@@ -133,8 +133,15 @@ export type DocumentEventType =
   | 'operation-undone'
   | 'revision-changed'
   | 'conflict'
+  | 'approval-required'
+  | 'run-paused'
   | 'run-cancelled'
 
+/**
+ * Renderer-local document event emitted on in-memory editor event buses.
+ * May omit `runId` for local-only events and carries UI-local `eventId`/`text`.
+ * IPC calls to Rust (`agents_document_event`) use {@link WireDocumentEvent}.
+ */
 export interface DocumentEvent {
   eventId: string
   type: DocumentEventType
@@ -150,7 +157,57 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  phase?: string
   message?: string
+}
+
+/**
+ * Wire payload sent over IPC to Rust `AgentDocumentEvent`
+ * (`src/types/generated/AgentDocumentEvent.ts`), where `runId` is required.
+ */
+export interface WireDocumentEvent {
+  type: DocumentEventType
+  runId: string
+  timestamp?: number
+  operationId?: string
+  agentId?: string
+  agentName?: string
+  documentId?: string
+  engine?: DocumentEngine
+  revision?: number
+  baseRevision?: number
+  position?: DocumentPosition
+  range?: DocumentRange
+  message?: string
+}
+
+export interface DocumentLocateTarget {
+  filePath?: string
+  engine?: DocumentEngine
+  position?: DocumentPosition
+  range?: DocumentRange
+  searchText?: string
+  blockIndex?: number
+}
+
+export interface DocumentDiffHunk {
+  label?: string
+  before: string
+  after: string
+  target?: DocumentLocateTarget
+}
+
+export interface DocumentOperationPreview {
+  canApply: boolean
+  action: AgentEditCommand['action']
+  filePath: string | null
+  engine?: DocumentEngine
+  baseRevision: number
+  locationLabel: string
+  summary: string
+  hunks: DocumentDiffHunk[]
+  target?: DocumentLocateTarget
+  error?: string
 }
 
 export interface DocumentOperationResult {
@@ -194,4 +251,7 @@ export interface PdfDocumentBridgeAdapter {
     count: number,
     mutatedBodyPages?: number[],
   ) => Promise<boolean> | boolean
+  beginBatch?: () => Promise<void> | void
+  endBatch?: () => Promise<void> | void
+  goToPage?: (page: number) => void
 }

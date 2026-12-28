@@ -3,14 +3,16 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{codes, AppResult};
 
 use super::{
     access::AccessRegistry,
-    app_error,
+    app_error, is_reparse_point,
     models::{FileEntry, FileOperationResult, FileStatInfo},
     path_string,
 };
@@ -29,6 +31,7 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     "csv",
     "odt",
     "ods",
+    "odp",
     "log",
     "c",
     "h",
@@ -153,17 +156,13 @@ pub fn list_directory(
         if output.len() >= MAX_LIST_DIRECTORY_ENTRIES {
             break;
         }
-        if entry
-            .file_type()
-            .map(|kind| kind.is_symlink())
-            .unwrap_or(true)
-        {
-            continue;
-        }
         let entry_path = entry.path();
-        let Ok(metadata) = std::fs::metadata(&entry_path) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&entry_path) else {
             continue;
         };
+        if is_reparse_point(&metadata) {
+            continue;
+        }
         if !metadata.is_dir() && !is_supported(&entry_path) {
             continue;
         }
@@ -182,6 +181,50 @@ pub fn list_directory(
     Ok(output)
 }
 
+pub const DEFAULT_SEARCH_MAX_RESULTS: usize = 100;
+pub const DEFAULT_SEARCH_MAX_DEPTH: u8 = 4;
+pub const DEFAULT_SEARCH_MAX_QUEUED_DIRS: usize = 2_000;
+pub const DEFAULT_SEARCH_MAX_VISITED_ENTRIES: usize = 20_000;
+pub const DEFAULT_SEARCH_MAX_DURATION: Duration = Duration::from_millis(1_500);
+
+const IGNORED_SEARCH_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "__pycache__",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    pub max_results: usize,
+    pub max_depth: u8,
+    pub max_queued_dirs: usize,
+    pub max_visited_entries: usize,
+    pub max_duration: Duration,
+}
+
+impl Default for SearchLimits {
+    fn default() -> Self {
+        Self {
+            max_results: DEFAULT_SEARCH_MAX_RESULTS,
+            max_depth: DEFAULT_SEARCH_MAX_DEPTH,
+            max_queued_dirs: DEFAULT_SEARCH_MAX_QUEUED_DIRS,
+            max_visited_entries: DEFAULT_SEARCH_MAX_VISITED_ENTRIES,
+            max_duration: DEFAULT_SEARCH_MAX_DURATION,
+        }
+    }
+}
+
+fn is_ignored_search_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || IGNORED_SEARCH_DIRS
+            .iter()
+            .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
 pub fn search_files(
     owner: &str,
     parent_grant_id: &str,
@@ -189,46 +232,98 @@ pub fn search_files(
     query: &str,
     access: &AccessRegistry,
 ) -> AppResult<Vec<FileEntry>> {
+    search_files_cancellable(
+        owner,
+        parent_grant_id,
+        root,
+        query,
+        access,
+        SearchLimits::default(),
+        &CancellationToken::new(),
+    )
+}
+
+pub fn search_files_cancellable(
+    owner: &str,
+    parent_grant_id: &str,
+    root: &Path,
+    query: &str,
+    access: &AccessRegistry,
+    limits: SearchLimits,
+    cancel_token: &CancellationToken,
+) -> AppResult<Vec<FileEntry>> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    if query.is_empty()
+        || cancel_token.is_cancelled()
+        || limits.max_results == 0
+        || limits.max_visited_entries == 0
+    {
         return Ok(Vec::new());
     }
 
+    let started_at = Instant::now();
     let mut output = Vec::new();
+    let mut visited_entries: usize = 0;
+    let mut enqueued_dirs: usize = 0;
     let mut queue = VecDeque::from([(root.to_path_buf(), 0_u8)]);
     while let Some((directory, depth)) = queue.pop_front() {
-        if output.len() >= 100 || depth > 4 {
+        if cancel_token.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        if output.len() >= limits.max_results
+            || depth > limits.max_depth
+            || visited_entries >= limits.max_visited_entries
+            || started_at.elapsed() >= limits.max_duration
+        {
             break;
         }
         let Ok(entries) = std::fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.flatten() {
-            if output.len() >= 100 {
-                break;
+            if cancel_token.is_cancelled() {
+                return Ok(Vec::new());
             }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry
-                .file_type()
-                .map(|kind| kind.is_symlink())
-                .unwrap_or(true)
+            if output.len() >= limits.max_results
+                || visited_entries >= limits.max_visited_entries
+                || started_at.elapsed() >= limits.max_duration
             {
-                continue;
+                return Ok(output);
             }
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            visited_entries += 1;
+
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if is_reparse_point(&metadata) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
             if metadata.is_dir() {
-                if depth < 4 && !name.starts_with('.') && name != "node_modules" {
+                if depth < limits.max_depth
+                    && !is_ignored_search_dir(&name)
+                    && enqueued_dirs < limits.max_queued_dirs
+                    && queue.len() < limits.max_queued_dirs
+                {
+                    enqueued_dirs += 1;
                     queue.push_back((path, depth + 1));
                 }
-            } else if name.to_lowercase().contains(&query) && is_supported(&path) {
+            } else if metadata.is_file() && name.to_lowercase().contains(&query) {
+                if !is_supported(&path) {
+                    continue;
+                }
+                let Ok(metadata) = std::fs::metadata(&path) else {
+                    continue;
+                };
                 if let Ok(granted) = access.grant_child(owner, parent_grant_id, root, &path) {
                     output.push(to_entry(path, metadata, granted.grant_id)?);
                 }
             }
         }
+    }
+    if cancel_token.is_cancelled() {
+        return Ok(Vec::new());
     }
     Ok(output)
 }
@@ -259,28 +354,23 @@ pub fn stat_file(path: &Path) -> AppResult<FileStatInfo> {
 /// Renaming must not turn a writable document into a launcher. This check is
 /// independent of the native open policy (which allows editing existing scripts).
 fn ensure_rename_destination(source: &Path, target: &Path) -> AppResult<()> {
-    let extension = target
-        .extension()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
     let blocked = || {
         app_error(
             codes::EXECUTABLE_FILE_BLOCKED,
             "Cannot rename a document into an executable",
         )
     };
-    if source != target
-        && matches!(
-            extension.as_str(),
-            "exe" | "msi" | "scr" | "com" | "pif" | "cpl" | "bat" | "cmd"
-        )
-    {
+    if source != target && super::is_blocked_launcher_extension(target) {
         return Err(blocked());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let extension = target
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         if !crate::process::runner::is_runner_supported_extension(&extension)
             && std::fs::metadata(source)?.permissions().mode() & 0o111 != 0
         {
@@ -314,6 +404,7 @@ pub fn rename_file(
                 path: Some(path_string(path)?),
                 grant_id: None,
                 recent: None,
+                history_warning: None,
             },
             Some(path.to_path_buf()),
         ));
@@ -331,6 +422,7 @@ pub fn rename_file(
                 path: Some(path_string(&target)?),
                 grant_id: None,
                 recent: None,
+                history_warning: None,
             },
             Some(target),
         )),
@@ -346,6 +438,7 @@ pub fn trash_file(path: &Path) -> AppResult<FileOperationResult> {
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: None,
         });
     }
     if !path.is_file() {
@@ -358,25 +451,46 @@ pub fn trash_file(path: &Path) -> AppResult<FileOperationResult> {
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: None,
         }),
         Err(_) => Ok(FileOperationResult::failure("failed")),
     }
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_explorer_select_arg(path: &Path) -> AppResult<String> {
+    let simplified = path_string(path)?;
+    if simplified.chars().any(|ch| ch == '"' || ch.is_control()) {
+        return Err(app_error(
+            codes::INVALID_PATH,
+            "The path contains characters that cannot be passed to explorer.exe",
+        ));
+    }
+    Ok(format!("/select,\"{simplified}\""))
 }
 
 pub fn show_in_folder(path: &Path) -> AppResult<()> {
     if !path.exists() {
         return Err(app_error(codes::NOT_FOUND, "The file no longer exists"));
     }
-    let command = if cfg!(target_os = "windows") {
+    #[cfg(target_os = "windows")]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let select_arg = build_windows_explorer_select_arg(path)?;
         let mut command = Command::new("explorer.exe");
-        // explorer.exe /select fails to highlight files given as `\\?\` verbatim paths.
-        command.arg(format!("/select,{}", dunce::simplified(path).display()));
+        // explorer.exe /select fails to highlight files given as `\\?\` verbatim paths
+        // and splits unquoted paths on commas, so pass a pre-quoted raw argument.
+        command.raw_arg(select_arg);
         command
-    } else if cfg!(target_os = "macos") {
+    };
+    #[cfg(target_os = "macos")]
+    let command = {
         let mut command = Command::new("open");
         command.arg("-R").arg(path);
         command
-    } else {
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let command = {
         let mut command = Command::new("xdg-open");
         command.arg(path.parent().unwrap_or(path));
         command
@@ -455,7 +569,43 @@ fn is_supported(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn is_case_only_rename(path: &Path, target: &Path, _target_meta: &std::fs::Metadata) -> bool {
-    path.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+    if path.to_string_lossy().to_lowercase() != target.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    is_same_file_identity(path, target)
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+#[cfg(windows)]
+fn is_same_file_identity(path: &Path, target: &Path) -> bool {
+    match (file_identity(path), file_identity(target)) {
+        (Some(source_id), Some(target_id)) => source_id == target_id,
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -496,7 +646,8 @@ fn valid_file_name(name: &str) -> bool {
             name.split('.')
                 .next()
                 .unwrap_or_default()
-                .to_uppercase()
+                .trim_end_matches(' ')
+                .to_ascii_uppercase()
                 .as_str(),
             "CON"
                 | "PRN"
@@ -674,5 +825,426 @@ mod rename_tests {
         let unicode_258 = "文".repeat(86);
         assert_eq!(unicode_258.len(), 258);
         assert!(!valid_file_name(&unicode_258));
+    }
+
+    #[test]
+    fn list_directory_and_search_files_include_odp() {
+        let dir = tempfile::tempdir().unwrap();
+        let odp = dir.path().join("slides.odp");
+        std::fs::write(&odp, b"synthetic odp").unwrap();
+
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing(
+                "main",
+                dir.path(),
+                false,
+                super::super::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        let listed =
+            list_directory("main", &granted.grant_id, Path::new(&granted.path), &access).unwrap();
+        assert!(
+            listed.iter().any(|entry| entry.name == "slides.odp"),
+            "expected slides.odp in list_directory, got: {listed:?}"
+        );
+
+        let found = search_files(
+            "main",
+            &granted.grant_id,
+            Path::new(&granted.path),
+            "slides",
+            &access,
+        )
+        .unwrap();
+        assert!(
+            found.iter().any(|entry| entry.name == "slides.odp"),
+            "expected slides.odp in search_files, got: {found:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::access::GrantSource;
+
+    fn setup_root_grant(root: &Path) -> (AccessRegistry, String, PathBuf) {
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing("main", root, false, GrantSource::Home)
+            .unwrap();
+        let canonical = std::fs::canonicalize(root).unwrap();
+        (access, granted.grant_id, canonical)
+    }
+
+    #[test]
+    fn search_files_enforces_max_queued_dirs_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..8 {
+            let subdir = temp.path().join(format!("dir-{idx:02}"));
+            std::fs::create_dir(&subdir).unwrap();
+            std::fs::write(subdir.join(format!("report-{idx:02}.md")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let limits = SearchLimits {
+            max_queued_dirs: 3,
+            ..SearchLimits::default()
+        };
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "report",
+            &access,
+            limits,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            results.len(),
+            3,
+            "only 3 subdirectories should be queued and searched"
+        );
+    }
+
+    #[test]
+    fn search_files_enforces_max_visited_entries_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..20 {
+            std::fs::write(temp.path().join(format!("doc-{idx:02}.txt")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let limits = SearchLimits {
+            max_visited_entries: 5,
+            ..SearchLimits::default()
+        };
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "doc",
+            &access,
+            limits,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            results.len(),
+            5,
+            "search must stop after visiting max_visited_entries items"
+        );
+    }
+
+    #[test]
+    fn search_files_exits_early_when_duration_limit_is_reached() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..10 {
+            std::fs::write(temp.path().join(format!("memo-{idx:02}.txt")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let limits = SearchLimits {
+            max_duration: Duration::ZERO,
+            ..SearchLimits::default()
+        };
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "memo",
+            &access,
+            limits,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert!(
+            results.is_empty(),
+            "zero wall-clock duration budget must abort traversal immediately"
+        );
+    }
+
+    #[test]
+    fn search_files_aborts_immediately_when_cancellation_token_is_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        for idx in 0..10 {
+            std::fs::write(temp.path().join(format!("plan-{idx:02}.md")), "body").unwrap();
+        }
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let results = search_files_cancellable(
+            "main",
+            &grant_id,
+            &root,
+            "plan",
+            &access,
+            SearchLimits::default(),
+            &token,
+        )
+        .unwrap();
+
+        assert!(
+            results.is_empty(),
+            "cancelled token must return an empty result immediately"
+        );
+    }
+
+    #[test]
+    fn search_files_skips_hidden_and_generated_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        for ignored_dir in [".git", ".hidden", "node_modules", "target", "dist", "build"] {
+            let dir = temp.path().join(ignored_dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("needle.md"), "ignored").unwrap();
+        }
+        let visible_dir = temp.path().join("docs");
+        std::fs::create_dir(&visible_dir).unwrap();
+        std::fs::write(visible_dir.join("needle.md"), "visible").unwrap();
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let results = search_files("main", &grant_id, &root, "needle", &access).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "needle.md");
+        assert!(
+            results[0].path.ends_with("docs/needle.md")
+                || results[0].path.ends_with(r"docs\needle.md"),
+            "unexpected matched path: {}",
+            results[0].path
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_files_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret-needle.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+        symlink(&outside_file, temp.path().join("linked-needle.txt")).unwrap();
+        symlink(outside.path(), temp.path().join("linked-dir")).unwrap();
+        std::fs::write(temp.path().join("real-needle.txt"), "real").unwrap();
+
+        let (access, grant_id, root) = setup_root_grant(temp.path());
+        let results = search_files("main", &grant_id, &root, "needle", &access).unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "real-needle.txt");
+    }
+
+    #[test]
+    fn valid_file_name_rejects_reserved_device_names_with_trailing_spaces() {
+        for blocked in [
+            "CON .txt",
+            "con  .txt",
+            "LPT1  .md",
+            "PRN .docx",
+            "AUX .log",
+            "NUL .tar.gz",
+            "COM1 .txt",
+            "COM9   .md",
+        ] {
+            assert!(
+                !valid_file_name(blocked),
+                "{blocked:?} should be rejected as a Windows reserved device name"
+            );
+        }
+
+        assert!(valid_file_name("console.txt"));
+        assert!(valid_file_name("notes .txt"));
+        assert!(valid_file_name("my con.txt"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, "keep").unwrap();
+        let (result, renamed_path) = rename_file(&original, "CON .txt").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("invalid-name"));
+        assert!(renamed_path.is_none());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_directory_and_search_files_skip_symlinks() {
+        use crate::files::access::GrantSource;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("visible.txt"), "ok").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            root.path().join("linked-secret.txt"),
+        )
+        .unwrap();
+        symlink(outside.path(), root.path().join("linked-dir")).unwrap();
+
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing("main", root.path(), false, GrantSource::Dialog)
+            .unwrap();
+
+        let listed = list_directory("main", &granted.grant_id, root.path(), &access).unwrap();
+        let listed_names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(listed_names, vec!["visible.txt"]);
+
+        let searched =
+            search_files("main", &granted.grant_id, root.path(), "secret", &access).unwrap();
+        assert!(
+            searched.is_empty(),
+            "search_files must not traverse or return symlinked targets"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_same_file_identity_distinguishes_same_file_from_distinct_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Notes.txt");
+        let second = dir.path().join("other.txt");
+        let missing = dir.path().join("missing.txt");
+        std::fs::write(&first, "first").unwrap();
+        std::fs::write(&second, "second").unwrap();
+
+        assert!(is_same_file_identity(&first, &first));
+        assert!(!is_same_file_identity(&first, &second));
+        assert!(!is_same_file_identity(&first, &missing));
+        assert!(!is_same_file_identity(&missing, &first));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_rejects_case_only_collision_in_case_sensitive_directory_when_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("fsutil")
+            .args([
+                "file",
+                "setCaseSensitiveInfo",
+                &dir.path().to_string_lossy(),
+                "enable",
+            ])
+            .status();
+        if !status.is_ok_and(|result| result.success()) {
+            return;
+        }
+
+        let upper = dir.path().join("Notes.txt");
+        let lower = dir.path().join("notes.txt");
+        std::fs::write(&upper, "upper").unwrap();
+        std::fs::write(&lower, "lower").unwrap();
+
+        assert!(!is_same_file_identity(&upper, &lower));
+        let (result, renamed_path) = rename_file(&upper, "notes.txt").unwrap();
+        assert!(!result.success);
+        assert_eq!(result.error_code, Some("name-exists"));
+        assert!(renamed_path.is_none());
+        assert_eq!(std::fs::read_to_string(&upper).unwrap(), "upper");
+        assert_eq!(std::fs::read_to_string(&lower).unwrap(), "lower");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_directory_and_search_files_skip_ntfs_directory_junctions() {
+        use crate::files::access::GrantSource;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("visible.txt"), "ok").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+
+        let junction = root.path().join("linked-dir");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .expect("cmd /C mklink /J should launch");
+        assert!(
+            status.success(),
+            "mklink /J should create a directory junction"
+        );
+
+        let access = AccessRegistry::default();
+        let granted = access
+            .grant_existing("main", root.path(), false, GrantSource::Dialog)
+            .unwrap();
+
+        let listed = list_directory("main", &granted.grant_id, root.path(), &access).unwrap();
+        let listed_names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(listed_names, vec!["visible.txt"]);
+
+        let searched =
+            search_files("main", &granted.grant_id, root.path(), "secret", &access).unwrap();
+        assert!(
+            searched.is_empty(),
+            "search_files must not traverse NTFS directory junctions"
+        );
+    }
+
+    #[test]
+    fn rename_policy_blocks_all_launcher_extensions_and_preserves_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("notes.txt");
+        std::fs::write(&original, "notes").unwrap();
+
+        for blocked_name in [
+            "notes.vbs",
+            "notes.VbS",
+            "notes.hta",
+            "notes.lnk",
+            "notes.LnK",
+            "notes.ps1",
+            "notes.js",
+            "notes.wsf",
+            "notes.jar",
+            "notes.msc",
+            "notes.reg",
+        ] {
+            let error = rename_file(&original, blocked_name).unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::EXECUTABLE_FILE_BLOCKED,
+                "renaming to {blocked_name} must be blocked"
+            );
+            assert_eq!(std::fs::read_to_string(&original).unwrap(), "notes");
+            assert!(
+                !dir.path().join(blocked_name).exists(),
+                "blocked target {blocked_name} must not be created"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_explorer_select_arg_quotes_commas_and_rejects_unsafe_chars() {
+        let comma_path = Path::new(r"C:\dir\a,b.txt");
+        assert_eq!(
+            build_windows_explorer_select_arg(comma_path).unwrap(),
+            r#"/select,"C:\dir\a,b.txt""#
+        );
+
+        let quote_err =
+            build_windows_explorer_select_arg(Path::new(r#"C:\dir\a"b.txt"#)).unwrap_err();
+        assert_eq!(quote_err.code, codes::INVALID_PATH);
+
+        let control_err =
+            build_windows_explorer_select_arg(Path::new("C:\\dir\\a\nb.txt")).unwrap_err();
+        assert_eq!(control_err.code, codes::INVALID_PATH);
     }
 }
