@@ -1,10 +1,7 @@
 use crate::{
     error::{AppError, AppResult},
     providers::{
-        catalog::{
-            builtin_provider, builtin_providers, has_unresolved_url_template, remote_catalog_cache,
-            CatalogCache,
-        },
+        catalog::{builtin_provider, builtin_providers, has_unresolved_url_template, CatalogCache},
         store::{
             is_loopback_base_url, validate_base_url, AuthStatus, CustomProviderConfig,
             ProviderDefinition, ProviderModel, ProviderProtocol, ProviderStore,
@@ -76,7 +73,7 @@ pub async fn providers_list(
     providers_list_with_cache(
         force_refresh,
         &state.providers,
-        remote_catalog_cache(),
+        state.providers.catalog(),
         || fetch_models_dev(&state.providers.client),
     )
     .await
@@ -94,7 +91,7 @@ where
 {
     let mut providers = if force_refresh.unwrap_or(false) {
         cache
-            .refresh_with(|| async move {
+            .force_refresh_with(|| async move {
                 match fetch_remote().await {
                     Ok(remote) if !remote.is_empty() => Some(merge_with_builtins(remote)),
                     _ => None,
@@ -119,7 +116,7 @@ pub async fn providers_get(
     Ok(providers_get_with_cache(
         &provider_id,
         &state.providers,
-        remote_catalog_cache(),
+        state.providers.catalog(),
     ))
 }
 
@@ -203,7 +200,8 @@ pub async fn providers_set_base_url(
 ) -> AppResult<ProviderBaseUrlResult> {
     let base_url = state
         .providers
-        .set_base_url(&input.provider_id, &input.base_url)?;
+        .set_base_url(&input.provider_id, &input.base_url)
+        .await?;
     Ok(ProviderBaseUrlResult {
         success: true,
         base_url,
@@ -247,7 +245,7 @@ pub async fn providers_custom_save(
     provider: CustomProviderConfig,
     state: State<'_, AppState>,
 ) -> AppResult<CustomProviderConfig> {
-    state.providers.custom_save(provider)
+    state.providers.custom_save(provider).await
 }
 
 #[tauri::command]
@@ -1278,6 +1276,253 @@ mod tests {
                 "8 concurrent callers must coalesce to 1 fetch"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn providers_list_force_refresh_bypasses_ttl_and_updates_persisted_snapshot() {
+        use crate::providers::catalog::REMOTE_CATALOG_TTL;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ProviderStore::new_for_test(temp.path().to_path_buf()).expect("provider store");
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+
+        let first_count = Arc::clone(&fetch_count);
+        let first = providers_list_with_cache(Some(true), &store, store.catalog(), || async move {
+            first_count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![ProviderDefinition {
+                id: "remote-fireworks-test".into(),
+                name: "Fireworks Test".into(),
+                api: "https://api.fireworks-test.example/v1".into(),
+                npm: String::new(),
+                doc: None,
+                env: vec![],
+                protocol: ProviderProtocol::OpenaiCompatible,
+                models: vec![ProviderModel {
+                    id: "fw-model-v1".into(),
+                    name: "FW Model v1".into(),
+                    family: None,
+                    reasoning: None,
+                }],
+                default_model: None,
+                default_api: None,
+                is_api_overridden: false,
+                is_custom: false,
+                is_local: false,
+            }])
+        })
+        .await
+        .expect("first force refresh succeeds");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(store.catalog().fresh_providers().is_some());
+        let first_fw = first
+            .iter()
+            .find(|p| p.id == "remote-fireworks-test")
+            .expect("first remote provider present");
+        assert_eq!(first_fw.models.len(), 1);
+        assert_eq!(first_fw.models[0].id, "fw-model-v1");
+
+        // Second force refresh within REMOTE_CATALOG_TTL must bypass TTL and fetch updated data.
+        let second_count = Arc::clone(&fetch_count);
+        let second =
+            providers_list_with_cache(Some(true), &store, store.catalog(), || async move {
+                second_count.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![ProviderDefinition {
+                    id: "remote-fireworks-test".into(),
+                    name: "Fireworks Test".into(),
+                    api: "https://api.fireworks-test.example/v1".into(),
+                    npm: String::new(),
+                    doc: None,
+                    env: vec![],
+                    protocol: ProviderProtocol::OpenaiCompatible,
+                    models: vec![
+                        ProviderModel {
+                            id: "fw-model-v1".into(),
+                            name: "FW Model v1".into(),
+                            family: None,
+                            reasoning: None,
+                        },
+                        ProviderModel {
+                            id: "fw-model-v2".into(),
+                            name: "FW Model v2".into(),
+                            family: None,
+                            reasoning: None,
+                        },
+                    ],
+                    default_model: None,
+                    default_api: None,
+                    is_api_overridden: false,
+                    is_custom: false,
+                    is_local: false,
+                }])
+            })
+            .await
+            .expect("second force refresh succeeds");
+        assert_eq!(
+            fetch_count.load(Ordering::SeqCst),
+            2,
+            "two force_refresh=Some(true) calls within {REMOTE_CATALOG_TTL:?} must perform two remote fetches"
+        );
+        let second_fw = second
+            .iter()
+            .find(|p| p.id == "remote-fireworks-test")
+            .expect("updated remote provider present");
+        assert_eq!(second_fw.models.len(), 2);
+        assert_eq!(second_fw.models[1].id, "fw-model-v2");
+
+        // Cold restart hydrates the updated snapshot from disk without network access.
+        let restarted =
+            ProviderStore::new_for_test(temp.path().to_path_buf()).expect("restarted store");
+        assert!(
+            restarted.catalog().fresh_providers().is_none(),
+            "hydrated snapshot must start with an expired TTL"
+        );
+        let offline_list =
+            providers_list_with_cache(Some(false), &restarted, restarted.catalog(), || async {
+                panic!("offline providers_list(Some(false)) must not fetch remotely")
+            })
+            .await
+            .expect("offline list succeeds");
+        let hydrated_fw = offline_list
+            .iter()
+            .find(|p| p.id == "remote-fireworks-test")
+            .expect("restarted store must hydrate remote provider from disk");
+        assert_eq!(hydrated_fw.models.len(), 2);
+        assert_eq!(hydrated_fw.models[1].id, "fw-model-v2");
+    }
+
+    #[tokio::test]
+    async fn providers_list_force_refresh_coalesces_concurrent_warm_callers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).expect("store"));
+        let cache = Arc::new(CatalogCache::new(Duration::from_secs(15 * 60)));
+
+        // Warm the cache first so all subsequent callers hit within TTL.
+        let _ = providers_list_with_cache(Some(true), &store, &cache, || async {
+            Ok(vec![builtin(
+                "remote-warm-v1",
+                "Warm v1",
+                "https://api.warm-v1.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            )])
+        })
+        .await
+        .expect("initial warm refresh succeeds");
+        assert!(cache.fresh_providers().is_some());
+
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            let cache = Arc::clone(&cache);
+            let fetch_count = Arc::clone(&fetch_count);
+            handles.push(tokio::spawn(async move {
+                providers_list_with_cache(Some(true), &store, &cache, || async move {
+                    fetch_count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(vec![builtin(
+                        "remote-warm-v2",
+                        "Warm v2",
+                        "https://api.warm-v2.example/v1",
+                        ProviderProtocol::OpenaiCompatible,
+                        false,
+                    )])
+                })
+                .await
+                .expect("concurrent warm force refresh succeeds")
+            }));
+        }
+
+        for handle in handles {
+            let list = handle.await.expect("task joined");
+            assert!(list.iter().any(|p| p.id == "remote-warm-v2"));
+        }
+        assert_eq!(
+            fetch_count.load(Ordering::SeqCst),
+            1,
+            "8 concurrent force_refresh=Some(true) callers on a warm cache must coalesce to 1 fetch"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn providers_list_and_get_stay_responsive_during_async_store_writes() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).expect("store"));
+        let cache = Arc::new(CatalogCache::new(Duration::from_secs(60)));
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        let reader_store = Arc::clone(&store);
+        let reader_cache = Arc::clone(&cache);
+        let reader_done = Arc::clone(&done);
+        let reader_reads = Arc::clone(&reads);
+        let reader_task = tokio::spawn(async move {
+            while !reader_done.load(Ordering::Relaxed) {
+                let list = providers_list_with_cache(
+                    Some(false),
+                    &reader_store,
+                    &reader_cache,
+                    || async { panic!("force_refresh=false must not fetch remotely") },
+                )
+                .await
+                .expect("providers_list succeeds");
+                assert!(!list.is_empty());
+                let _ = providers_get_with_cache("openai", &reader_store, &reader_cache);
+                reader_reads.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        });
+
+        for i in 0..4 {
+            store
+                .custom_save(CustomProviderConfig {
+                    id: format!("custom-cmd-{i}"),
+                    name: format!("Custom Command {i}"),
+                    base_url: format!("https://custom-cmd-{i}.example.com/v1"),
+                    default_model: "model-1".into(),
+                    models: vec![],
+                    protocol: ProviderProtocol::OpenaiCompatible,
+                    created_at: 0,
+                })
+                .await
+                .expect("custom_save succeeds");
+            store
+                .set_base_url("openai", &format!("https://gateway-{i}.example.com/v1"))
+                .await
+                .expect("set_base_url succeeds");
+        }
+
+        done.store(true, Ordering::Relaxed);
+        reader_task.await.expect("reader task joined");
+
+        assert!(reads.load(Ordering::Relaxed) > 0);
+        let final_list = providers_list_with_cache(Some(false), &store, &cache, || async {
+            panic!("force_refresh=false must not fetch remotely")
+        })
+        .await
+        .expect("final list succeeds");
+        for i in 0..4 {
+            assert!(final_list.iter().any(|p| p.id == format!("custom-cmd-{i}")));
+        }
+        let openai = providers_get_with_cache("openai", &store, &cache).expect("openai present");
+        assert_eq!(openai.api, "https://gateway-3.example.com/v1");
+        assert!(openai.is_api_overridden);
     }
 
     #[test]
