@@ -122,6 +122,15 @@ function isOpenCodeGoProvider(provider: Pick<ProviderDefinition, 'id' | 'name'>)
   return /opencode[-_ ]?go/i.test(`${provider.id} ${provider.name}`)
 }
 
+function isOpenRouterProvider(
+  provider: Pick<ProviderDefinition, 'id' | 'name' | 'api'>,
+  identity: string,
+): boolean {
+  return /openrouter/i.test(`${provider.id} ${provider.name}`)
+    || /openrouter\.ai/i.test(provider.api)
+    || /openrouter/.test(identity)
+}
+
 function curatedReasoningOptions(
   provider: Pick<ProviderDefinition, 'id' | 'name'>,
   identity: string,
@@ -232,7 +241,7 @@ function buildBudgetSelections(min: number, max: number, canDisable: boolean): A
   const candidates = [min, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, max]
   const budgets = [...new Set(candidates
     .map((value) => Math.round(value))
-    .filter((value) => value >= min && value <= max))]
+    .filter((value) => value >= min && value <= max && !(canDisable && value === 0)))]
     .sort((left, right) => left - right)
   return [
     { kind: 'auto' },
@@ -253,6 +262,7 @@ function reasoningTransport(
   if (provider.protocol === 'google') {
     return mode === 'budget' ? 'google-budget' : 'google-level'
   }
+  if (isOpenRouterProvider(provider, identity)) return 'openrouter'
   // DashScope uses enable_thinking/thinking_budget for hosted models from
   // several vendors. MiniMax M3 is the documented exception.
   if (isAlibabaProvider(provider)) {
@@ -262,7 +272,6 @@ function reasoningTransport(
   if (/(?:moonshot|kimi)/.test(identity)) return 'kimi'
   if (/minimax/.test(identity)) return 'minimax'
   if (/(?:alibaba|dashscope|qwen)/.test(identity)) return 'qwen'
-  if (/openrouter/.test(identity)) return 'openrouter'
   if (mode === 'toggle' || mode === 'budget') return 'generic-toggle'
   return 'openai'
 }
@@ -275,8 +284,15 @@ export function resolveAgentReasoningProfile(
     return { mode: 'unsupported', transport: 'none', selections: [{ kind: 'auto' }] }
   }
 
+  const providerPrefix = `${provider.id}/`
+  const strippedModelId = provider.id && modelId.startsWith(providerPrefix) && modelId.length > providerPrefix.length
+    ? modelId.slice(providerPrefix.length)
+    : modelId
   const model = provider.models.find((item) => item.id === modelId)
-    ?? { id: modelId, name: modelId }
+    ?? (strippedModelId !== modelId
+      ? provider.models.find((item) => item.id === strippedModelId)
+      : undefined)
+    ?? { id: strippedModelId, name: strippedModelId }
   const identity = modelIdentity(provider, model)
   const curated = curatedReasoningOptions(provider, identity)
   // Curated rules are maintained from provider documentation and take

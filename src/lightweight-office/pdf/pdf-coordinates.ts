@@ -1,8 +1,22 @@
 import type {
+  PdfNormalizedQuad,
   PdfNormalizedRect,
   PdfPageInfo,
   PdfRotation,
+  PdfTextLine,
 } from './mupdf-protocol'
+
+export interface PdfNormalizedPoint {
+  x: number
+  y: number
+}
+
+export interface PdfNormalizedSegment {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
 
 function clampUnit(value: number): number {
   return Math.min(Math.max(value, 0), 1)
@@ -114,4 +128,173 @@ export function rotateResizeCorner(corner: string, rotation: PdfRotation): strin
     else horizontal = dir
   }
   return `${vertical}${horizontal}`
+}
+
+/** Axis-aligned bounding box of a normalized 4-vertex quad (used for hit targets and selection rings). */
+export function pdfQuadToRect(quad: PdfNormalizedQuad): PdfNormalizedRect {
+  const minX = clampUnit(Math.min(quad[0], quad[2], quad[4], quad[6]))
+  const maxX = clampUnit(Math.max(quad[0], quad[2], quad[4], quad[6]))
+  const minY = clampUnit(Math.min(quad[1], quad[3], quad[5], quad[7]))
+  const maxY = clampUnit(Math.max(quad[1], quad[3], quad[5], quad[7]))
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(0.002, maxX - minX),
+    height: Math.max(0.002, maxY - minY),
+  }
+}
+
+/** Quad vertices in perimeter polygon order (TL -> TR -> BR -> BL) for SVG highlight fill. */
+export function pdfQuadPolygonPoints(
+  quad: PdfNormalizedQuad,
+): [PdfNormalizedPoint, PdfNormalizedPoint, PdfNormalizedPoint, PdfNormalizedPoint] {
+  return [
+    { x: quad[0], y: quad[1] },
+    { x: quad[2], y: quad[3] },
+    { x: quad[6], y: quad[7] },
+    { x: quad[4], y: quad[5] },
+  ]
+}
+
+/**
+ * Underline segment along the quad's baseline edge `(P2 -> P3)`, optionally inset
+ * slightly toward the top edge `(P0 -> P1)` to align with MuPDF's underline position.
+ */
+export function pdfQuadUnderlineSegment(
+  quad: PdfNormalizedQuad,
+  insetRatio = 0.1,
+): PdfNormalizedSegment {
+  const inset = Math.min(Math.max(insetRatio, 0), 0.5)
+  return {
+    x1: clampUnit(quad[4] + inset * (quad[0] - quad[4])),
+    y1: clampUnit(quad[5] + inset * (quad[1] - quad[5])),
+    x2: clampUnit(quad[6] + inset * (quad[2] - quad[6])),
+    y2: clampUnit(quad[7] + inset * (quad[3] - quad[7])),
+  }
+}
+
+/** StrikeOut midline connecting the left-edge midpoint `(P0+P2)/2` to the right-edge midpoint `(P1+P3)/2`. */
+export function pdfQuadStrikeoutSegment(quad: PdfNormalizedQuad): PdfNormalizedSegment {
+  return {
+    x1: clampUnit((quad[0] + quad[4]) / 2),
+    y1: clampUnit((quad[1] + quad[5]) / 2),
+    x2: clampUnit((quad[2] + quad[6]) / 2),
+    y2: clampUnit((quad[3] + quad[7]) / 2),
+  }
+}
+
+export function pdfViewToCanonicalPoint(
+  point: PdfNormalizedPoint,
+  rotation: PdfRotation,
+): PdfNormalizedPoint {
+  const x = clampUnit(point.x)
+  const y = clampUnit(point.y)
+  switch (rotation) {
+    case 90:
+      return { x: y, y: 1 - x }
+    case 180:
+      return { x: 1 - x, y: 1 - y }
+    case 270:
+      return { x: 1 - y, y: x }
+    default:
+      return { x, y }
+  }
+}
+
+export function pdfViewToCanonicalQuad(
+  quad: PdfNormalizedQuad,
+  rotation: PdfRotation,
+): PdfNormalizedQuad {
+  const p0 = pdfViewToCanonicalPoint({ x: quad[0], y: quad[1] }, rotation)
+  const p1 = pdfViewToCanonicalPoint({ x: quad[2], y: quad[3] }, rotation)
+  const p2 = pdfViewToCanonicalPoint({ x: quad[4], y: quad[5] }, rotation)
+  const p3 = pdfViewToCanonicalPoint({ x: quad[6], y: quad[7] }, rotation)
+  return [p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y]
+}
+
+/**
+ * Build an ISO 32000-1 / MuPDF `QuadPoints` vertex sequence `[TL, TR, BL, BR]`
+ * for a normalized bounding box whose text runs at cardinal angle `0 | 90 | 180 | 270`.
+ */
+export function pdfRectToOrientedQuad(
+  value: PdfNormalizedRect,
+  angle: PdfRotation = 0,
+): PdfNormalizedQuad {
+  const rect = normalizePdfRect(value)
+  const x0 = rect.x
+  const y0 = rect.y
+  const x1 = Math.min(1, rect.x + rect.width)
+  const y1 = Math.min(1, rect.y + rect.height)
+  switch (angle) {
+    case 90:
+      return [x1, y0, x1, y1, x0, y0, x0, y1]
+    case 180:
+      return [x1, y1, x0, y1, x1, y0, x0, y0]
+    case 270:
+      return [x0, y1, x0, y0, x1, y1, x1, y0]
+    default:
+      return [x0, y0, x1, y0, x0, y1, x1, y1]
+  }
+}
+
+export type PdfTextLineOrientationSource = Pick<
+  PdfTextLine,
+  'x' | 'y' | 'width' | 'height' | 'angle' | 'vertical'
+>
+
+/**
+ * Resolve the canonical text orientation (`0 | 90 | 180 | 270`) for a selection
+ * rect by finding the text line with the largest positive overlap area.
+ */
+export function resolvePdfTextAngleForRect(
+  canonicalRect: PdfNormalizedRect,
+  lines: readonly PdfTextLineOrientationSource[] | undefined,
+): PdfRotation | undefined {
+  if (!lines || lines.length === 0) {
+    return undefined
+  }
+  const rx0 = canonicalRect.x
+  const ry0 = canonicalRect.y
+  const rx1 = rx0 + canonicalRect.width
+  const ry1 = ry0 + canonicalRect.height
+  let bestLine: PdfTextLineOrientationSource | null = null
+  let bestOverlap = 0
+  for (const line of lines) {
+    const overlapW = Math.min(rx1, line.x + line.width) - Math.max(rx0, line.x)
+    const overlapH = Math.min(ry1, line.y + line.height) - Math.max(ry0, line.y)
+    if (overlapW <= 0 || overlapH <= 0) {
+      continue
+    }
+    const overlapArea = overlapW * overlapH
+    if (overlapArea > bestOverlap) {
+      bestOverlap = overlapArea
+      bestLine = line
+    }
+  }
+  if (!bestLine) {
+    return undefined
+  }
+  if (bestLine.angle === 0 || bestLine.angle === 90 || bestLine.angle === 180 || bestLine.angle === 270) {
+    return bestLine.angle
+  }
+  if (bestLine.vertical === true) {
+    return 90
+  }
+  return 0
+}
+
+/**
+ * Convert a viewport-space selection rectangle into a canonical `PdfNormalizedQuad`
+ * honoring both temporary view rotation and the underlying text line orientation.
+ */
+export function pdfSelectionViewRectToCanonicalQuad(
+  viewRect: PdfNormalizedRect,
+  viewRotation: PdfRotation,
+  textAngle?: PdfRotation,
+): PdfNormalizedQuad {
+  const viewAngle: PdfRotation = textAngle === undefined
+    ? 0
+    : (((textAngle + viewRotation) % 360) as PdfRotation)
+  const viewQuad = pdfRectToOrientedQuad(viewRect, viewAngle)
+  return pdfViewToCanonicalQuad(viewQuad, viewRotation)
 }
