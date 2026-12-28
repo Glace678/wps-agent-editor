@@ -473,7 +473,7 @@ index ec3156b..b1490de 100644
  	}
  	getFileExtension(fileName) {
 diff --git a/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs b/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs
-index 939b56f..fa3e892 100644
+index 939b56f..eb6b017 100644
 --- a/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs
 +++ b/node_modules/superdoc/dist/chunks/SuperConverter-BvRRLlhT.cjs
 @@ -9922,13 +9922,26 @@ var LINE_NUMBER_RESTARTS = [
@@ -1405,7 +1405,258 @@ index 939b56f..fa3e892 100644
  };
  var createNumbering = (values, lvlText) => {
  	if (typeof lvlText !== "string") return "";
-@@ -63607,6 +64045,80 @@ const generateSdtPrTagForDocumentSection = (id, title, tag, sdtPr) => {
+@@ -51468,6 +51906,9 @@ function normalizeCssValue(value) {
+ 	return trimmedValue;
+ }
+ const extractListLevelStyles = (cssText, listId, level, numId) => {
++	if (!cssText) {
++		return null;
++	}
+ 	const pattern = new RegExp(`@list\\s+l${listId}:level${level}(?:\\s+lfo${numId})?\\s*\\{([^}]+)\\}`, "i");
+ 	const match = cssText.match(pattern);
+ 	if (!match) return null;
+@@ -51480,6 +51921,9 @@ const extractListLevelStyles = (cssText, listId, level, numId) => {
+ 	return styleMap;
+ };
+ const extractParagraphStyles = (cssText, selector) => {
++	if (!cssText || !selector) {
++		return null;
++	}
+ 	const pattern = new RegExp(`(${selector})\\s*\\{([^}]+)\\}`, "i");
+ 	const match = cssText.match(pattern);
+ 	if (!match) return null;
+@@ -51612,20 +52056,25 @@ const handleDocxPaste = (html, editor, view) => {
+ 		9
+ 	].map((n) => `h${n}`).join(", "));
+ 	const startMap = {};
++	const styleEl = tempDiv.querySelector("style");
++	const css = styleEl ? styleEl.innerHTML : "";
++	const normalStyles = css ? extractParagraphStyles(css, ".MsoNormal") : null;
+ 	data.forEach((item) => {
+ 		let type;
+ 		if (item.localName === "li") type = "listItem";
+ 		else type = "p";
+ 		const msoListMatch = (item.getAttribute("style") || "").match(/mso-list:\s*l(\d+)\s+level(\d+)\s+lfo(\d+)/);
+-		const css = tempDiv.querySelector("style").innerHTML;
+-		const normalStyles = extractParagraphStyles(css, ".MsoNormal");
+ 		let styleId = item.getAttribute("class");
+ 		let charStyles = {};
+ 		if (item.localName.startsWith("h") && !styleId) {
+ 			styleId = item.localName;
+-			charStyles = extractParagraphStyles(css, `.Heading${styleId.substring(1)}Char`);
+-		} else if (styleId) styleId = `.${styleId}`;
+-		const paragraphStyles = extractParagraphStyles(css, styleId);
++			if (css) {
++				charStyles = extractParagraphStyles(css, `.Heading${styleId.substring(1)}Char`);
++			}
++		} else if (styleId) {
++			styleId = `.${styleId}`;
++		}
++		const paragraphStyles = css && styleId ? extractParagraphStyles(css, styleId) : null;
+ 		let styleChain = {
+ 			...normalStyles,
+ 			...paragraphStyles,
+@@ -51634,7 +52083,7 @@ const handleDocxPaste = (html, editor, view) => {
+ 		const numberingDefinedInline = !paragraphStyles || !paragraphStyles["mso-list"];
+ 		if (msoListMatch) {
+ 			const [, abstractId, level, numId] = msoListMatch;
+-			const numberingStyles = extractListLevelStyles(css, abstractId, level, numId) || {};
++			const numberingStyles = (css ? extractListLevelStyles(css, abstractId, level, numId) : null) || {};
+ 			const markerFontFamily = numberingStyles?.["font-family"] ?? normalStyles?.["font-family"];
+ 			delete numberingStyles["font-family"];
+ 			if (numberingDefinedInline) styleChain = {
+@@ -52822,6 +53271,9 @@ const inputRulesPlugin = ({ editor, rules }) => {
+ 			},
+ 			handlePaste(view, event, slice) {
+ 				const clipboard = event.clipboardData;
++				if (!clipboard) {
++					return false;
++				}
+ 				if (slice.content.content.filter((item) => item.type.name === "fieldAnnotation").length) return false;
+ 				const rawHtml = clipboard.getData("text/html");
+ 				const isSuperdocHtml = isSuperdocOriginClipboardHtml(rawHtml);
+@@ -52841,6 +53293,16 @@ const inputRulesPlugin = ({ editor, rules }) => {
+ 					if (ok && embeddedBodySectPr) tryApplyEmbeddedBodySectPr(editor, view, embeddedBodySectPr);
+ 					return ok;
+ 				}
++				const imagePasteHandled = handleClipboardImagePaste({
++					editor,
++					view,
++					clipboard,
++					html,
++					plainText
++				});
++				if (imagePasteHandled !== null) {
++					return imagePasteHandled;
++				}
+ 				return handleClipboardPaste({
+ 					editor,
+ 					view
+@@ -52851,6 +53313,163 @@ const inputRulesPlugin = ({ editor, rules }) => {
+ 	});
+ 	return plugin;
+ };
++const ALLOWED_CLIPBOARD_IMAGE_MIME_TYPES = new Set([
++	"image/png",
++	"image/jpeg",
++	"image/webp",
++	"image/gif"
++]);
++const MAX_CLIPBOARD_IMAGE_BYTES = 25 * 1024 * 1024;
++const CLIPBOARD_IMAGE_REJECTED_EVENT = "superdoc-clipboard-image-rejected";
++function normalizeClipboardImageMime(rawType) {
++	if (typeof rawType !== "string") {
++		return "";
++	}
++	return rawType.split(";")[0].trim().toLowerCase();
++}
++function collectClipboardImageFiles(clipboard, includeItemsFallback) {
++	const files = [];
++	const directFiles = clipboard?.files;
++	if (directFiles && typeof directFiles.length === "number") {
++		for (let i = 0; i < directFiles.length; i += 1) {
++			const file = directFiles[i];
++			if (file && normalizeClipboardImageMime(file.type).startsWith("image/")) {
++				files.push(file);
++			}
++		}
++	}
++	if (files.length === 0 && includeItemsFallback) {
++		const items = clipboard?.items;
++		if (items && typeof items.length === "number") {
++			for (let i = 0; i < items.length; i += 1) {
++				const item = items[i];
++				if (!item) {
++					continue;
++				}
++				const isFileItem = item.kind === "file" || typeof item.getAsFile === "function";
++				if (!isFileItem || typeof item.getAsFile !== "function") {
++					continue;
++				}
++				const file = item.getAsFile();
++				if (file && normalizeClipboardImageMime(file.type || item.type).startsWith("image/")) {
++					files.push(file);
++				}
++			}
++		}
++	}
++	return files;
++}
++function notifyClipboardImageRejected(view, detail) {
++	if (typeof CustomEvent !== "function" || !view?.dom || typeof view.dom.dispatchEvent !== "function") {
++		return;
++	}
++	view.dom.dispatchEvent(new CustomEvent(CLIPBOARD_IMAGE_REJECTED_EVENT, {
++		bubbles: true,
++		detail
++	}));
++}
++function readImageFileAsDataUrl(file) {
++	return new Promise((resolve, reject) => {
++		if (typeof FileReader !== "function") {
++			reject(new Error("FileReader is unavailable"));
++			return;
++		}
++		const reader = new FileReader();
++		reader.onload = () => {
++			if (typeof reader.result === "string" && reader.result.startsWith("data:image/")) {
++				resolve(reader.result);
++				return;
++			}
++			reject(new Error("Invalid clipboard image data URI"));
++		};
++		reader.onerror = () => {
++			reject(reader.error || new Error("Failed to read clipboard image file"));
++		};
++		reader.readAsDataURL(file);
++	});
++}
++function handleClipboardImagePaste({ editor, view, clipboard, html, plainText }) {
++	const isEmptyTextAndHtml = html === "" && plainText === "";
++	const imageFiles = collectClipboardImageFiles(clipboard, isEmptyTextAndHtml);
++	if (imageFiles.length === 0) {
++		return null;
++	}
++	const validFiles = [];
++	let firstRejection = null;
++	for (const file of imageFiles) {
++		const mimeType = normalizeClipboardImageMime(file.type);
++		if (!ALLOWED_CLIPBOARD_IMAGE_MIME_TYPES.has(mimeType)) {
++			if (!firstRejection) {
++				firstRejection = {
++					reason: "unsupported-type",
++					mimeType,
++					size: typeof file.size === "number" ? file.size : 0,
++					maxBytes: MAX_CLIPBOARD_IMAGE_BYTES
++				};
++			}
++			continue;
++		}
++		if (typeof file.size !== "number" || file.size <= 0 || file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
++			if (!firstRejection) {
++				firstRejection = {
++					reason: "too-large",
++					mimeType,
++					size: typeof file.size === "number" ? file.size : 0,
++					maxBytes: MAX_CLIPBOARD_IMAGE_BYTES
++				};
++			}
++			continue;
++		}
++		validFiles.push(file);
++	}
++	if (firstRejection) {
++		notifyClipboardImageRejected(view, firstRejection);
++	}
++	if (validFiles.length === 0) {
++		if (isEmptyTextAndHtml) {
++			return true;
++		}
++		return null;
++	}
++	void Promise.all(validFiles.map(async (file) => {
++		const dataUri = await readImageFileAsDataUrl(file);
++		const dims = readImageDimensionsFromDataUri(dataUri);
++		return {
++			src: dataUri,
++			alt: typeof file.name === "string" && file.name.trim() ? file.name : "Pasted image",
++			size: dims && dims.width > 0 && dims.height > 0 ? dims : null
++		};
++	})).then((entries) => {
++		if (!entries.length || view.isDestroyed || editor?.isDestroyed) {
++			return;
++		}
++		const currentState = view.state;
++		const imageType = currentState?.schema?.nodes?.image;
++		if (!imageType || typeof view.dispatch !== "function") {
++			return;
++		}
++		const imageNodes = entries.map((entry) => {
++			const attrs = {
++				src: entry.src,
++				alt: entry.alt
++			};
++			if (entry.size) {
++				attrs.size = entry.size;
++			}
++			return imageType.create(attrs);
++		});
++		let tr;
++		if (imageNodes.length === 1) {
++			tr = currentState.tr.replaceSelectionWith(imageNodes[0], false);
++		} else {
++			tr = currentState.tr.replaceSelection(new Slice(Fragment.fromArray(imageNodes), 0, 0));
++		}
++		view.dispatch(tr.scrollIntoView());
++	}).catch((err$1) => {
++		console.warn("Failed to paste clipboard image:", err$1);
++	});
++	return true;
++}
+ function isWordHtml(html) {
+ 	return /class=["']?Mso|xmlns:o=["']?urn:schemas-microsoft-com|<!--\[if gte mso|<meta[^>]+name=["']?Generator["']?[^>]+Word/i.test(html);
+ }
+@@ -63607,6 +64226,80 @@ const generateSdtPrTagForDocumentSection = (id, title, tag, sdtPr) => {
  		elements: coreElements
  	};
  };
@@ -1486,7 +1737,7 @@ index 939b56f..fa3e892 100644
  function translateDocumentPartObj(params) {
  	const { node } = params;
  	const { attrs = {} } = node;
-@@ -63614,6 +64126,8 @@ function translateDocumentPartObj(params) {
+@@ -63614,6 +64307,8 @@ function translateDocumentPartObj(params) {
  		...params,
  		nodes: node.content
  	});
@@ -1495,7 +1746,7 @@ index 939b56f..fa3e892 100644
  	const result = {
  		name: "w:sdt",
  		elements: [generateSdtPrForDocPartObj(attrs), {
-@@ -65974,7 +66488,7 @@ var encode$15 = (params) => {
+@@ -65974,7 +66669,7 @@ var encode$15 = (params) => {
  	return {
  		type: "tableOfContents",
  		attrs: {
@@ -1504,7 +1755,7 @@ index 939b56f..fa3e892 100644
  			rightAlignPageNumbers: deriveRightAlignPageNumbers(normalizedContent)
  		},
  		content: normalizedContent
-@@ -66167,7 +66681,14 @@ var PAGE_VALUE_FORMAT_SWITCHES = {
+@@ -66167,7 +66862,14 @@ var PAGE_VALUE_FORMAT_SWITCHES = {
  	roman: "lowerRoman",
  	ALPHABETIC: "upperLetter",
  	alphabetic: "lowerLetter",
@@ -1520,7 +1771,7 @@ index 939b56f..fa3e892 100644
  };
  function pageNumberFormatToInstructionSwitch(pageNumberFormat) {
  	for (const [switchName, format] of Object.entries(PAGE_VALUE_FORMAT_SWITCHES)) if (format === pageNumberFormat) return switchName;
-@@ -68587,6 +69108,154 @@ const mathNodeHandlerEntity = {
+@@ -68587,6 +69289,154 @@ const mathNodeHandlerEntity = {
  	handlerName: "mathNodeHandler",
  	handler: handleMathNode
  };
@@ -1675,7 +1926,7 @@ index 939b56f..fa3e892 100644
  var PARAGRAPH_IDENTITY_ATTRS = ["sdBlockId", "paraId"];
  var TABLE_IDENTITY_ATTRS = [
  	"sdBlockId",
-@@ -69089,6 +69758,8 @@ const defaultNodeListHandler = () => {
+@@ -69089,6 +69939,8 @@ const defaultNodeListHandler = () => {
  		permStartHandlerEntity,
  		permEndHandlerEntity,
  		mathNodeHandlerEntity,
@@ -1684,7 +1935,7 @@ index 939b56f..fa3e892 100644
  		passthroughNodeHandlerEntity
  	];
  	return {
-@@ -69785,14 +70456,23 @@ var isStOnOffEnabled = (element) => {
+@@ -69785,14 +70637,23 @@ var isStOnOffEnabled = (element) => {
  	if (rawValue == null) return true;
  	return ST_ON_OFF_TRUE_VALUES.has(String(rawValue).trim().toLowerCase());
  };
@@ -1712,7 +1963,7 @@ index 939b56f..fa3e892 100644
  };
  const isAlternatingHeadersOddEven = (docx) => {
  	const settings = docx["word/settings.xml"];
-@@ -70973,6 +71653,8 @@ function exportSchemaToJson(params) {
+@@ -70973,6 +71834,8 @@ function exportSchemaToJson(params) {
  		indexEntry: translator$26,
  		mathBlock: translatePassthroughNode,
  		mathInline: translatePassthroughNode,
@@ -1721,7 +1972,7 @@ index 939b56f..fa3e892 100644
  		passthroughBlock: translatePassthroughNode,
  		passthroughInline: translatePassthroughNode
  	}[type];
-@@ -75089,7 +75771,8 @@ function extractFallbackMargins(elements, currentHeader, currentFooter) {
+@@ -75089,7 +75952,8 @@ function extractFallbackMargins(elements, currentHeader, currentFooter) {
  		topPx: a["w:top"] != null ? twipsToPixels$1(a["w:top"]) : void 0,
  		rightPx: a["w:right"] != null ? twipsToPixels$1(a["w:right"]) : void 0,
  		bottomPx: a["w:bottom"] != null ? twipsToPixels$1(a["w:bottom"]) : void 0,
@@ -1731,7 +1982,7 @@ index 939b56f..fa3e892 100644
  	};
  }
  function extractHeaderFooterRefs(elements, refName) {
-@@ -75114,7 +75797,8 @@ function extractPageNumbering(elements) {
+@@ -75114,7 +75978,8 @@ function extractPageNumbering(elements) {
  		"upperLetter",
  		"lowerRoman",
  		"upperRoman",
@@ -1741,7 +1992,7 @@ index 939b56f..fa3e892 100644
  	].includes(fmtRaw) ? fmtRaw : void 0;
  	const startRaw = pgNumType.attributes["w:start"];
  	const startNum = startRaw != null ? Number(startRaw) : void 0;
-@@ -75168,6 +75852,15 @@ function extractVerticalAlign(elements) {
+@@ -75168,6 +76033,15 @@ function extractVerticalAlign(elements) {
  	const val = vAlign.attributes["w:val"];
  	if (val === "top" || val === "center" || val === "bottom" || val === "both") return val;
  }
@@ -1757,7 +2008,7 @@ index 939b56f..fa3e892 100644
  function extractSectionData(para) {
  	const attrs = para.attrs ?? {};
  	let { headerPx, footerPx } = extractNormalizedMargins(attrs);
-@@ -75184,12 +75877,14 @@ function extractSectionData(para) {
+@@ -75184,12 +76058,14 @@ function extractSectionData(para) {
  	const fallbackMargins = extractFallbackMargins(sectPrElements, headerPx, footerPx);
  	headerPx = fallbackMargins.headerPx;
  	footerPx = fallbackMargins.footerPx;
@@ -1773,7 +2024,7 @@ index 939b56f..fa3e892 100644
  	return {
  		headerPx,
  		footerPx,
-@@ -75197,6 +75892,7 @@ function extractSectionData(para) {
+@@ -75197,6 +76073,7 @@ function extractSectionData(para) {
  		rightPx,
  		bottomPx,
  		leftPx,
@@ -1781,7 +2032,7 @@ index 939b56f..fa3e892 100644
  		type,
  		typeIsExplicit,
  		pageSizePx,
-@@ -75206,7 +75902,10 @@ function extractSectionData(para) {
+@@ -75206,7 +76083,10 @@ function extractSectionData(para) {
  		headerRefs,
  		footerRefs,
  		numbering,
@@ -1793,7 +2044,7 @@ index 939b56f..fa3e892 100644
  	};
  }
  function isSectPrElement$1(value) {
-@@ -75247,15 +75946,34 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
+@@ -75247,15 +76127,34 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
  		...section.numbering ? { numbering: section.numbering } : {},
  		...section.headerRefs && { headerRefs: section.headerRefs },
  		...section.footerRefs && { footerRefs: section.footerRefs },
@@ -1829,7 +2080,7 @@ index 939b56f..fa3e892 100644
  	return false;
  }
  function hasIntrinsicBoundarySignals(_) {
-@@ -75269,8 +75987,9 @@ function maybeEmitNextSectionBreakForNode(args) {
+@@ -75269,8 +76168,9 @@ function maybeEmitNextSectionBreakForNode(args) {
  	if (!nextSection) return;
  	if (sectionState.currentNodeIndex !== nextSection.startNodeIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -1840,7 +2091,7 @@ index 939b56f..fa3e892 100644
  }
  function emitPendingSectionBreakForParagraph(args) {
  	const { sectionState, nextBlockId, blocks, recordBlockKind } = args;
-@@ -75278,10 +75997,11 @@ function emitPendingSectionBreakForParagraph(args) {
+@@ -75278,10 +76178,11 @@ function emitPendingSectionBreakForParagraph(args) {
  	const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  	if (!nextSection || sectionState.currentParagraphIndex !== nextSection.startParagraphIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -1853,7 +2104,7 @@ index 939b56f..fa3e892 100644
  }
  var DEFAULT_HEADER_FOOTER_MARGIN_PX = 0;
  function shouldIgnoreSectionBreak(paragraph, index, total, hasBodySectPr) {
-@@ -75345,7 +76065,7 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75345,7 +76246,7 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  		const sectionData = extractSectionData(item.node);
  		if (!sectionData) return;
  		const sectPr = getSectPrFromNode(item.node);
@@ -1862,7 +2113,7 @@ index 939b56f..fa3e892 100644
  		const range = {
  			sectionIndex: idx,
  			startNodeIndex: currentStartNode,
-@@ -75359,7 +76079,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75359,7 +76260,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  				top: sectionData.topPx,
  				right: sectionData.rightPx,
  				bottom: sectionData.bottomPx,
@@ -1872,7 +2123,7 @@ index 939b56f..fa3e892 100644
  			} : null,
  			pageSize: sectionData.pageSizePx ?? null,
  			orientation: sectionData.orientation ?? null,
-@@ -75370,7 +76091,10 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75370,7 +76272,10 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  			headerRefs: sectionData.headerRefs,
  			footerRefs: sectionData.footerRefs,
  			numbering: sectionData.numbering,
@@ -1884,7 +2135,7 @@ index 939b56f..fa3e892 100644
  		};
  		ranges.push(range);
  		currentStart = item.index + 1;
-@@ -75390,7 +76114,9 @@ function publishSectionMetadata(sectionRanges, options) {
+@@ -75390,7 +76295,9 @@ function publishSectionMetadata(sectionRanges, options) {
  			titlePg: section.titlePg,
  			vAlign: section.vAlign,
  			margins: section.margins,
@@ -1895,7 +2146,7 @@ index 939b56f..fa3e892 100644
  		});
  	});
  }
-@@ -75401,7 +76127,7 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75401,7 +76308,7 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  		attrs: { paragraphProperties: { sectPr: bodySectPr } }
  	});
  	if (!bodySectionData) return null;
@@ -1904,7 +2155,7 @@ index 939b56f..fa3e892 100644
  	const totalNodes = nodeBounds?.totalNodeCount ?? totalParagraphs;
  	const startNodeIndex = nodeBounds ? Math.max(0, Math.min(nodeBounds.startNodeIndex, Math.max(totalNodes - 1, 0))) : clampedStart;
  	return {
-@@ -75417,7 +76143,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75417,7 +76324,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  			top: bodySectionData.topPx,
  			right: bodySectionData.rightPx,
  			bottom: bodySectionData.bottomPx,
@@ -1914,7 +2165,7 @@ index 939b56f..fa3e892 100644
  		} : null,
  		pageSize: bodySectionData.pageSizePx ?? null,
  		orientation: bodySectionData.orientation ?? null,
-@@ -75428,7 +76155,10 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75428,7 +76336,10 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  		headerRefs: bodySectionData.headerRefs,
  		footerRefs: bodySectionData.footerRefs,
  		numbering: bodySectionData.numbering,
@@ -1926,7 +2177,7 @@ index 939b56f..fa3e892 100644
  	};
  }
  function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex, nodeBounds) {
-@@ -75449,7 +76179,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
+@@ -75449,7 +76360,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
  		typeIsExplicit: false,
  		titlePg: false,
  		headerRefs: void 0,
@@ -1936,7 +2187,7 @@ index 939b56f..fa3e892 100644
  	};
  }
  function analyzeSectionRanges(doc$2, bodySectPr) {
-@@ -75505,6 +76236,7 @@ var writingModeFromTextDirection$1 = (val) => {
+@@ -75505,6 +76417,7 @@ var writingModeFromTextDirection$1 = (val) => {
  const resolveSectionDirection = (sectPr) => {
  	let pageDirection = DEFAULT_PAGE_DIRECTION;
  	let writingMode = DEFAULT_WRITING_MODE;
@@ -1944,7 +2195,7 @@ index 939b56f..fa3e892 100644
  	let rtlGutter = false;
  	if (sectPr && typeof sectPr === "object") {
  		const elements = sectPr.elements;
-@@ -75517,7 +76249,10 @@ const resolveSectionDirection = (sectPr) => {
+@@ -75517,7 +76430,10 @@ const resolveSectionDirection = (sectPr) => {
  			}
  			if (el.name === "w:textDirection") {
  				const mode = writingModeFromTextDirection$1(val);
@@ -1956,7 +2207,7 @@ index 939b56f..fa3e892 100644
  				continue;
  			}
  			if (el.name === "w:rtlGutter" && isToggleOn(val)) {
-@@ -75529,6 +76264,7 @@ const resolveSectionDirection = (sectPr) => {
+@@ -75529,6 +76445,7 @@ const resolveSectionDirection = (sectPr) => {
  	return {
  		pageDirection,
  		writingMode,
@@ -1964,7 +2215,7 @@ index 939b56f..fa3e892 100644
  		rtlGutter
  	};
  };
-@@ -75562,6 +76298,8 @@ const ATOMIC_INLINE_TYPES = new Set([
+@@ -75562,6 +76479,8 @@ const ATOMIC_INLINE_TYPES = new Set([
  	"noBreakHyphen",
  	"footnoteReference",
  	"mathInline",
@@ -1973,7 +2224,7 @@ index 939b56f..fa3e892 100644
  	"passthroughInline",
  	"bookmarkEnd",
  	"fieldAnnotation",
-@@ -76806,13 +77544,13 @@ var AUTO_SPACING_LINE_DEFAULT = 240;
+@@ -76806,13 +77725,13 @@ var AUTO_SPACING_LINE_DEFAULT = 240;
  const normalizeAlignment = (value, isRtl = false) => {
  	switch (value) {
  		case "center":
@@ -1992,7 +2243,7 @@ index 939b56f..fa3e892 100644
  		case "lowKashida":
  		case "mediumKashida":
  		case "highKashida": return "justify";
-@@ -76821,8 +77559,8 @@ const normalizeAlignment = (value, isRtl = false) => {
+@@ -76821,8 +77740,8 @@ const normalizeAlignment = (value, isRtl = false) => {
  		default: return;
  	}
  };
@@ -2003,7 +2254,7 @@ index 939b56f..fa3e892 100644
  	const spacing = {};
  	let before = pickNumber(value.before);
  	let after = pickNumber(value.after);
-@@ -76831,14 +77569,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
+@@ -76831,14 +77750,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
  	const beforeAutospacing = value.beforeAutospacing;
  	const afterAutospacing = value.afterAutospacing;
  	const { value: line, unit: lineUnit } = normalizeLineValue(lineRaw, lineRule);
@@ -2025,7 +2276,7 @@ index 939b56f..fa3e892 100644
  	if (lineRule != null) spacing.lineRule = lineRule;
  	if (beforeAutospacing != null) spacing.beforeAutospacing = beforeAutospacing;
  	if (afterAutospacing != null) spacing.afterAutospacing = afterAutospacing;
-@@ -77107,10 +77850,13 @@ const resolveParagraphDirection = (paragraphProperties, parentSection, parentCel
+@@ -77107,10 +78031,13 @@ const resolveParagraphDirection = (paragraphProperties, parentSection, parentCel
  	let inlineDirection;
  	if (paragraphProperties?.rightToLeft === true) inlineDirection = "rtl";
  	else if (paragraphProperties?.rightToLeft === false) inlineDirection = "ltr";
@@ -2041,7 +2292,7 @@ index 939b56f..fa3e892 100644
  	};
  };
  const numberingDefinesMarkerFontFamily = (numberingProperties, converterContext) => {
-@@ -77256,10 +78002,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -77256,10 +78183,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  	if (!converterContext) resolvedParagraphProperties = paragraphProperties;
  	else resolvedParagraphProperties = resolveParagraphProperties(converterContext, paragraphProperties, converterContext.tableInfo);
  	const sectionContext = converterContext?.sectionDirectionContext ?? resolveSectionDirection(void 0);
@@ -2054,7 +2305,7 @@ index 939b56f..fa3e892 100644
  	const normalizedIndentBase = normalizeIndentTwipsToPx(resolveLogicalIndentToPhysical(resolvedParagraphProperties.indent, normalizedDirection));
  	const normalizedIndent = isRtl && normalizedIndentBase ? mirrorIndentForRtl(normalizedIndentBase) : normalizedIndentBase;
  	const normalizedTabStops = normalizeOoxmlTabs(resolvedParagraphProperties.tabStops);
-@@ -77290,6 +78036,8 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -77290,6 +78217,8 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  		tabIntervalTwips,
  		keepNext: resolvedParagraphProperties.keepNext,
  		keepLines: resolvedParagraphProperties.keepLines,
@@ -2063,7 +2314,7 @@ index 939b56f..fa3e892 100644
  		floatAlignment,
  		pageBreakBefore: resolvedParagraphProperties.pageBreakBefore,
  		directionContext
-@@ -77315,10 +78063,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -77315,10 +78244,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  		resolvedParagraphProperties
  	};
  };
@@ -2077,7 +2328,7 @@ index 939b56f..fa3e892 100644
  	const vertAlign = runProps.vertAlign;
  	const baselineShift = normalizeBaselineShift(runProps.position != null && Number.isFinite(runProps.position) ? runProps.position / 2 : void 0);
  	const fontSize = scaleFontSizeForVerticalText(runProps.fontSize ? ptToPx(runProps.fontSize / 2) : defaultFontSizePx, {
-@@ -77812,9 +78560,17 @@ var normalizeLengthPx = (value) => {
+@@ -77812,9 +78741,17 @@ var normalizeLengthPx = (value) => {
  const applyTextStyleMark = (run$1, attrs, themeColors) => {
  	const resolvedColor = resolveColorFromAttributes(attrs, themeColors);
  	if (resolvedColor) run$1.color = resolvedColor;
@@ -2098,7 +2349,7 @@ index 939b56f..fa3e892 100644
  	}
  	const fontSizePx = normalizeLengthPx(attrs.fontSize);
  	if (fontSizePx !== void 0 && fontSizePx >= 1 && fontSizePx <= 1e3) run$1.fontSize = fontSizePx;
-@@ -77966,7 +78722,7 @@ var buildScriptContext = (runProperties) => {
+@@ -77966,7 +78903,7 @@ var buildScriptContext = (runProperties) => {
  };
  const applyInlineRunProperties = (run$1, runProperties, converterContext, inlineRunProperties) => {
  	if (!runProperties) return run$1;
@@ -2107,7 +2358,7 @@ index 939b56f..fa3e892 100644
  	const merged = { ...run$1 };
  	for (const key of Object.keys(runAttrs)) if (runAttrs[key] !== void 0) merged[key] = runAttrs[key];
  	if (inlineRunProperties) {
-@@ -78157,7 +78913,9 @@ var SUPPORTED_FORMATS = new Set([
+@@ -78157,7 +79094,9 @@ var SUPPORTED_FORMATS = new Set([
  	"lowerRoman",
  	"upperLetter",
  	"lowerLetter",
@@ -2118,7 +2369,7 @@ index 939b56f..fa3e892 100644
  ]);
  function toUpperRoman(num) {
  	if (num < 1 || num > 3999) return String(num);
-@@ -78213,6 +78971,8 @@ function toUpperLetter(num) {
+@@ -78213,6 +79152,8 @@ function toUpperLetter(num) {
  const formatFootnoteCardinal = (cardinal, numFmt) => {
  	const fmt = numFmt && SUPPORTED_FORMATS.has(numFmt) ? numFmt : "decimal";
  	const num = Math.max(1, cardinal);
@@ -2127,7 +2378,7 @@ index 939b56f..fa3e892 100644
  	switch (fmt) {
  		case "decimal": return String(num);
  		case "upperRoman": return toUpperRoman(num);
-@@ -78220,6 +78980,7 @@ const formatFootnoteCardinal = (cardinal, numFmt) => {
+@@ -78220,6 +79161,7 @@ const formatFootnoteCardinal = (cardinal, numFmt) => {
  		case "upperLetter": return toUpperLetter(num);
  		case "lowerLetter": return toUpperLetter(num).toLowerCase();
  		case "numberInDash": return `-${num}-`;
@@ -2135,7 +2386,7 @@ index 939b56f..fa3e892 100644
  		default: return String(num);
  	}
  };
-@@ -78536,7 +79297,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
+@@ -78536,7 +79478,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
  				sectionState: context.sectionState,
  				nextBlockId: context.nextBlockId,
  				blocks,
@@ -2145,7 +2396,7 @@ index 939b56f..fa3e892 100644
  			});
  			const paragraphBlocks = paragraphConverter({
  				para: child,
-@@ -78617,10 +79379,11 @@ function handleParagraphContainerNode(node, context) {
+@@ -78617,10 +79560,11 @@ function handleParagraphContainerNode(node, context) {
  			const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  			if (nextSection && sectionState.currentParagraphIndex === nextSection.startParagraphIndex) {
  				const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -2158,7 +2409,7 @@ index 939b56f..fa3e892 100644
  			}
  		}
  		paragraphToFlowBlocks$1({
-@@ -79030,7 +79793,8 @@ function handleDocumentPartObjectNode(node, context) {
+@@ -79030,7 +79974,8 @@ function handleDocumentPartObjectNode(node, context) {
  				sectionState,
  				nextBlockId,
  				blocks,
@@ -2168,7 +2419,7 @@ index 939b56f..fa3e892 100644
  			});
  			const childBlocks = paragraphToFlowBlocks$1({
  				para: child,
-@@ -79624,6 +80388,179 @@ function mathInlineNodeToRun({ node, positions, sdtMetadata }) {
+@@ -79624,6 +80569,179 @@ function mathInlineNodeToRun({ node, positions, sdtMetadata }) {
  	if (sdtMetadata) run$1.sdt = sdtMetadata;
  	return run$1;
  }
@@ -2348,7 +2599,7 @@ index 939b56f..fa3e892 100644
  function lineBreakNodeToRun({ node, positions, sdtMetadata }) {
  	const attrs = node.attrs ?? {};
  	const breakType = attrs.pageBreakType ?? attrs.lineBreakType ?? "line";
-@@ -80102,7 +81039,8 @@ function shapeGroupNodeToDrawingBlock(node, nextBlockId, positions) {
+@@ -80102,7 +81220,8 @@ function shapeGroupNodeToDrawingBlock(node, nextBlockId, positions) {
  var resolveWrapperAlignment = (justification) => {
  	switch (justification) {
  		case "center":
@@ -2358,7 +2609,7 @@ index 939b56f..fa3e892 100644
  		case "right":
  		case "end": return "right";
  		default: return;
-@@ -80914,10 +81852,17 @@ var parseTableCell = (args) => {
+@@ -80914,10 +82033,17 @@ var parseTableCell = (args) => {
  		});
  		if (resolved) cellBackgroundColor = resolved.startsWith("#") ? resolved : `#${resolved}`;
  	}
@@ -2378,7 +2629,7 @@ index 939b56f..fa3e892 100644
  	} : context.converterContext;
  	const paragraphToFlowBlocks$1 = context.converters.paragraphToFlowBlocks;
  	const tableNodeToBlock$1 = context.converters?.tableNodeToBlock;
-@@ -81106,6 +82051,10 @@ var parseTableCell = (args) => {
+@@ -81106,6 +82232,10 @@ var parseTableCell = (args) => {
  	} else if (cellBackgroundColor) cellAttrs.background = cellBackgroundColor;
  	const tableCellProperties = cellNode.attrs?.tableCellProperties;
  	if (tableCellProperties && typeof tableCellProperties === "object") cellAttrs.tableCellProperties = tableCellProperties;
@@ -2389,7 +2640,7 @@ index 939b56f..fa3e892 100644
  	const rowSpan = pickNumber(cellNode.attrs?.rowspan);
  	const colSpan = pickNumber(cellNode.attrs?.colspan);
  	return {
-@@ -81597,6 +82546,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
+@@ -81597,6 +82727,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
  	updateGhostListMarkerOffsets(node, paragraphBlocks, context);
  	applyGhostListMarkerOffsets(node, paragraphBlocks, context);
  };
@@ -2401,7 +2652,7 @@ index 939b56f..fa3e892 100644
  function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, trackedChangesConfig, bookmarks, hyperlinkConfig = DEFAULT_HYPERLINK_CONFIG, themeColors, converters: converters$1, converterContext, enableComments = true, stableBlockId, previousParagraphFont }) {
  	const baseBlockId = stableBlockId ?? nextBlockId("paragraph");
  	let inlineBlockCounter = 0;
-@@ -81634,7 +82588,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
+@@ -81634,7 +82769,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
  		const emptyRun = {
  			text: "",
  			fontFamily: defaultFont,
@@ -2410,7 +2661,7 @@ index 939b56f..fa3e892 100644
  		};
  		if (paragraphMarkTrackedChange) emptyRun.trackedChange = paragraphMarkTrackedChange;
  		if (paraPos) {
-@@ -81689,7 +82643,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
+@@ -81689,7 +82824,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
  		const drawingBlock = block;
  		const rawWrap = drawingBlock.attrs?.wrap;
  		if (drawingBlock.drawingKind !== "shapeGroup" || rawWrap?.type !== "Inline") return block;
@@ -2419,7 +2670,7 @@ index 939b56f..fa3e892 100644
  		if (effectiveAlignment === "center" || effectiveAlignment === "right") {
  			if (!drawingBlock.attrs) drawingBlock.attrs = {};
  			drawingBlock.attrs.inlineParagraphAlignment = effectiveAlignment;
-@@ -81898,7 +82852,9 @@ var INLINE_CONVERTERS_REGISTRY = {
+@@ -81898,7 +83033,9 @@ var INLINE_CONVERTERS_REGISTRY = {
  		blockConverter: lineBreakNodeToBreakBlock
  	},
  	table: { blockConverter: tableNodeToBlock },
@@ -2430,7 +2681,7 @@ index 939b56f..fa3e892 100644
  };
  for (const type of TOKEN_INLINE_TYPES.keys()) INLINE_CONVERTERS_REGISTRY[type] = { inlineConverter: tokenNodeToRun };
  var SHAPE_CONVERTERS_REGISTRY = {
-@@ -81932,11 +82888,13 @@ function handleParagraphNode(node, context) {
+@@ -81932,11 +83069,13 @@ function handleParagraphNode(node, context) {
  		const nextSection = sectionRanges[currentSectionIndex + 1];
  		if (nextSection && currentParagraphIndex === nextSection.startParagraphIndex) {
  			const currentSection = sectionRanges[currentSectionIndex];
@@ -2445,7 +2696,7 @@ index 939b56f..fa3e892 100644
  		}
  	}
  	const paragraphToFlowBlocks$1 = converters$1.paragraphToFlowBlocks;
-@@ -82129,6 +83087,7 @@ function toFlowBlocks(pmDoc, options) {
+@@ -82129,6 +83268,7 @@ function toFlowBlocks(pmDoc, options) {
  	const firstSectPr = sectionRanges[0]?.sectPr ?? bodySectionProps;
  	converterContext.sectionDirection = converterContext.sectionDirection ?? resolveSectionDirectionFromSectPr(firstSectPr);
  	converterContext.sectionDirectionContext = resolveSectionDirection(firstSectPr);
@@ -2453,7 +2704,7 @@ index 939b56f..fa3e892 100644
  	publishSectionMetadata(sectionRanges, options);
  	if (sectionRanges.length > 0 && sectionRanges[0]) {
  		const sectionBreak = createSectionBreakBlock(sectionRanges[0], nextBlockId, { isFirstSection: true });
-@@ -82168,7 +83127,8 @@ function toFlowBlocks(pmDoc, options) {
+@@ -82168,7 +83308,8 @@ function toFlowBlocks(pmDoc, options) {
  			pushBlock: (block) => {
  				blocks.push(block);
  				recordBlockKind(block.kind);
@@ -2463,7 +2714,7 @@ index 939b56f..fa3e892 100644
  		});
  		const handler$1 = nodeHandlers[node.type];
  		if (handler$1) handler$1(node, handlerContext);
-@@ -82189,6 +83149,21 @@ function toFlowBlocks(pmDoc, options) {
+@@ -82189,6 +83330,21 @@ function toFlowBlocks(pmDoc, options) {
  		bookmarks: bookmarks.size
  	});
  	const mergedBlocks = mergeFusedParagraphs(mergeDropCapParagraphs(hydrateImageBlocks(blocks, options?.mediaFiles)));
@@ -2485,7 +2736,7 @@ index 939b56f..fa3e892 100644
  	stampTrackedChangeColors(mergedBlocks, options?.resolveTrackedChangeColor);
  	resolveSequenceFieldTokens(mergedBlocks);
  	flowBlockCache?.commit();
-@@ -83334,7 +84309,8 @@ var PAGE_NUMBER_FORMAT_VALUES = [
+@@ -83334,7 +84490,8 @@ var PAGE_NUMBER_FORMAT_VALUES = [
  	"upperLetter",
  	"lowerRoman",
  	"upperRoman",
@@ -2495,7 +2746,7 @@ index 939b56f..fa3e892 100644
  ];
  var PAGE_NUMBER_CHAPTER_SEPARATOR_VALUES = [
  	"hyphen",
-@@ -83738,7 +84714,8 @@ var SECTION_PAGE_NUMBER_FORMATS = [
+@@ -83738,7 +84895,8 @@ var SECTION_PAGE_NUMBER_FORMATS = [
  	"upperLetter",
  	"lowerRoman",
  	"upperRoman",
@@ -2505,7 +2756,7 @@ index 939b56f..fa3e892 100644
  ];
  function pxToInches(value) {
  	if (typeof value !== "number" || !Number.isFinite(value)) return void 0;
-@@ -83874,6 +84851,7 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
+@@ -83874,6 +85032,7 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
  	const parsedLineNumbering = sectPr ? readSectPrLineNumbering(sectPr) : void 0;
  	const parsedPageNumbering = sectPr ? readSectPrPageNumbering(sectPr) : void 0;
  	const parsedDirection = sectPr ? readSectPrDirection(sectPr) : void 0;
@@ -2513,7 +2764,7 @@ index 939b56f..fa3e892 100644
  	const parsedVerticalAlign = sectPr ? readSectPrVerticalAlign(sectPr) : void 0;
  	const parsedBorders = sectPr ? readSectPrPageBorders(sectPr) : void 0;
  	const parsedMargins = sectPr ? readSectPrMargins(sectPr) : {};
-@@ -83924,6 +84902,8 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
+@@ -83924,6 +85083,8 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
  		oddEvenHeadersFooters,
  		verticalAlign: range.vAlign ?? parsedVerticalAlign,
  		sectionDirection: parsedDirection,
@@ -2522,7 +2773,7 @@ index 939b56f..fa3e892 100644
  		headerRefs: toRefs(range.headerRefs),
  		footerRefs: toRefs(range.footerRefs),
  		pageBorders: parsedBorders
-@@ -92327,6 +93307,18 @@ Object.defineProperty(exports, "resolveEvenAndOddHeadersFromSettingsPart", {
+@@ -92327,6 +93488,18 @@ Object.defineProperty(exports, "resolveEvenAndOddHeadersFromSettingsPart", {
  		return resolveEvenAndOddHeadersFromSettingsPart;
  	}
  });
@@ -2542,7 +2793,7 @@ index 939b56f..fa3e892 100644
  	enumerable: true,
  	get: function() {
 diff --git a/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js b/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js
-index 98d47d9..de485eb 100644
+index 98d47d9..611a06a 100644
 --- a/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js
 +++ b/node_modules/superdoc/dist/chunks/SuperConverter-SsIUcBUk.es.js
 @@ -9880,13 +9880,26 @@ var LINE_NUMBER_RESTARTS = [
@@ -2908,8 +3159,8 @@ index 98d47d9..de485eb 100644
 +		if (typeof value === "string") {
 +			const trimmed = value.trim();
 +			if (trimmed) return trimmed;
- 		}
- 	}
++		}
++	}
 +	return null;
 +}
 +function cleanMarkFontFamilyName(value) {
@@ -3032,7 +3283,7 @@ index 98d47d9..de485eb 100644
 +		for (const script of eaOrder) {
 +			const scriptFont = readTypeface(fontGroup.find((el) => el?.name === "a:font" && el?.attributes?.script === script));
 +			if (scriptFont) return scriptFont;
-+		}
+ 		}
 +		return null;
 +	}
 +	if (effectiveSlot === "cs") {
@@ -3043,7 +3294,7 @@ index 98d47d9..de485eb 100644
 +			if (scriptFont) return scriptFont;
 +		}
 +		return null;
-+	}
+ 	}
 +	return null;
 +}
 +function resolveDocxFontSlots(attributes, docx) {
@@ -3474,7 +3725,258 @@ index 98d47d9..de485eb 100644
  };
  var createNumbering = (values, lvlText) => {
  	if (typeof lvlText !== "string") return "";
-@@ -63350,6 +63788,80 @@ const generateSdtPrTagForDocumentSection = (id, title, tag, sdtPr) => {
+@@ -51212,6 +51650,9 @@ function normalizeCssValue(value) {
+ 	return trimmedValue;
+ }
+ const extractListLevelStyles = (cssText, listId, level, numId) => {
++	if (!cssText) {
++		return null;
++	}
+ 	const pattern = new RegExp(`@list\\s+l${listId}:level${level}(?:\\s+lfo${numId})?\\s*\\{([^}]+)\\}`, "i");
+ 	const match = cssText.match(pattern);
+ 	if (!match) return null;
+@@ -51224,6 +51665,9 @@ const extractListLevelStyles = (cssText, listId, level, numId) => {
+ 	return styleMap;
+ };
+ const extractParagraphStyles = (cssText, selector) => {
++	if (!cssText || !selector) {
++		return null;
++	}
+ 	const pattern = new RegExp(`(${selector})\\s*\\{([^}]+)\\}`, "i");
+ 	const match = cssText.match(pattern);
+ 	if (!match) return null;
+@@ -51356,20 +51800,25 @@ const handleDocxPaste = (html, editor, view) => {
+ 		9
+ 	].map((n) => `h${n}`).join(", "));
+ 	const startMap = {};
++	const styleEl = tempDiv.querySelector("style");
++	const css = styleEl ? styleEl.innerHTML : "";
++	const normalStyles = css ? extractParagraphStyles(css, ".MsoNormal") : null;
+ 	data.forEach((item) => {
+ 		let type;
+ 		if (item.localName === "li") type = "listItem";
+ 		else type = "p";
+ 		const msoListMatch = (item.getAttribute("style") || "").match(/mso-list:\s*l(\d+)\s+level(\d+)\s+lfo(\d+)/);
+-		const css = tempDiv.querySelector("style").innerHTML;
+-		const normalStyles = extractParagraphStyles(css, ".MsoNormal");
+ 		let styleId = item.getAttribute("class");
+ 		let charStyles = {};
+ 		if (item.localName.startsWith("h") && !styleId) {
+ 			styleId = item.localName;
+-			charStyles = extractParagraphStyles(css, `.Heading${styleId.substring(1)}Char`);
+-		} else if (styleId) styleId = `.${styleId}`;
+-		const paragraphStyles = extractParagraphStyles(css, styleId);
++			if (css) {
++				charStyles = extractParagraphStyles(css, `.Heading${styleId.substring(1)}Char`);
++			}
++		} else if (styleId) {
++			styleId = `.${styleId}`;
++		}
++		const paragraphStyles = css && styleId ? extractParagraphStyles(css, styleId) : null;
+ 		let styleChain = {
+ 			...normalStyles,
+ 			...paragraphStyles,
+@@ -51378,7 +51827,7 @@ const handleDocxPaste = (html, editor, view) => {
+ 		const numberingDefinedInline = !paragraphStyles || !paragraphStyles["mso-list"];
+ 		if (msoListMatch) {
+ 			const [, abstractId, level, numId] = msoListMatch;
+-			const numberingStyles = extractListLevelStyles(css, abstractId, level, numId) || {};
++			const numberingStyles = (css ? extractListLevelStyles(css, abstractId, level, numId) : null) || {};
+ 			const markerFontFamily = numberingStyles?.["font-family"] ?? normalStyles?.["font-family"];
+ 			delete numberingStyles["font-family"];
+ 			if (numberingDefinedInline) styleChain = {
+@@ -52566,6 +53015,9 @@ const inputRulesPlugin = ({ editor, rules }) => {
+ 			},
+ 			handlePaste(view, event, slice) {
+ 				const clipboard = event.clipboardData;
++				if (!clipboard) {
++					return false;
++				}
+ 				if (slice.content.content.filter((item) => item.type.name === "fieldAnnotation").length) return false;
+ 				const rawHtml = clipboard.getData("text/html");
+ 				const isSuperdocHtml = isSuperdocOriginClipboardHtml(rawHtml);
+@@ -52585,6 +53037,16 @@ const inputRulesPlugin = ({ editor, rules }) => {
+ 					if (ok && embeddedBodySectPr) tryApplyEmbeddedBodySectPr(editor, view, embeddedBodySectPr);
+ 					return ok;
+ 				}
++				const imagePasteHandled = handleClipboardImagePaste({
++					editor,
++					view,
++					clipboard,
++					html,
++					plainText
++				});
++				if (imagePasteHandled !== null) {
++					return imagePasteHandled;
++				}
+ 				return handleClipboardPaste({
+ 					editor,
+ 					view
+@@ -52595,6 +53057,163 @@ const inputRulesPlugin = ({ editor, rules }) => {
+ 	});
+ 	return plugin;
+ };
++const ALLOWED_CLIPBOARD_IMAGE_MIME_TYPES = new Set([
++	"image/png",
++	"image/jpeg",
++	"image/webp",
++	"image/gif"
++]);
++const MAX_CLIPBOARD_IMAGE_BYTES = 25 * 1024 * 1024;
++const CLIPBOARD_IMAGE_REJECTED_EVENT = "superdoc-clipboard-image-rejected";
++function normalizeClipboardImageMime(rawType) {
++	if (typeof rawType !== "string") {
++		return "";
++	}
++	return rawType.split(";")[0].trim().toLowerCase();
++}
++function collectClipboardImageFiles(clipboard, includeItemsFallback) {
++	const files = [];
++	const directFiles = clipboard?.files;
++	if (directFiles && typeof directFiles.length === "number") {
++		for (let i = 0; i < directFiles.length; i += 1) {
++			const file = directFiles[i];
++			if (file && normalizeClipboardImageMime(file.type).startsWith("image/")) {
++				files.push(file);
++			}
++		}
++	}
++	if (files.length === 0 && includeItemsFallback) {
++		const items = clipboard?.items;
++		if (items && typeof items.length === "number") {
++			for (let i = 0; i < items.length; i += 1) {
++				const item = items[i];
++				if (!item) {
++					continue;
++				}
++				const isFileItem = item.kind === "file" || typeof item.getAsFile === "function";
++				if (!isFileItem || typeof item.getAsFile !== "function") {
++					continue;
++				}
++				const file = item.getAsFile();
++				if (file && normalizeClipboardImageMime(file.type || item.type).startsWith("image/")) {
++					files.push(file);
++				}
++			}
++		}
++	}
++	return files;
++}
++function notifyClipboardImageRejected(view, detail) {
++	if (typeof CustomEvent !== "function" || !view?.dom || typeof view.dom.dispatchEvent !== "function") {
++		return;
++	}
++	view.dom.dispatchEvent(new CustomEvent(CLIPBOARD_IMAGE_REJECTED_EVENT, {
++		bubbles: true,
++		detail
++	}));
++}
++function readImageFileAsDataUrl(file) {
++	return new Promise((resolve, reject) => {
++		if (typeof FileReader !== "function") {
++			reject(new Error("FileReader is unavailable"));
++			return;
++		}
++		const reader = new FileReader();
++		reader.onload = () => {
++			if (typeof reader.result === "string" && reader.result.startsWith("data:image/")) {
++				resolve(reader.result);
++				return;
++			}
++			reject(new Error("Invalid clipboard image data URI"));
++		};
++		reader.onerror = () => {
++			reject(reader.error || new Error("Failed to read clipboard image file"));
++		};
++		reader.readAsDataURL(file);
++	});
++}
++function handleClipboardImagePaste({ editor, view, clipboard, html, plainText }) {
++	const isEmptyTextAndHtml = html === "" && plainText === "";
++	const imageFiles = collectClipboardImageFiles(clipboard, isEmptyTextAndHtml);
++	if (imageFiles.length === 0) {
++		return null;
++	}
++	const validFiles = [];
++	let firstRejection = null;
++	for (const file of imageFiles) {
++		const mimeType = normalizeClipboardImageMime(file.type);
++		if (!ALLOWED_CLIPBOARD_IMAGE_MIME_TYPES.has(mimeType)) {
++			if (!firstRejection) {
++				firstRejection = {
++					reason: "unsupported-type",
++					mimeType,
++					size: typeof file.size === "number" ? file.size : 0,
++					maxBytes: MAX_CLIPBOARD_IMAGE_BYTES
++				};
++			}
++			continue;
++		}
++		if (typeof file.size !== "number" || file.size <= 0 || file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
++			if (!firstRejection) {
++				firstRejection = {
++					reason: "too-large",
++					mimeType,
++					size: typeof file.size === "number" ? file.size : 0,
++					maxBytes: MAX_CLIPBOARD_IMAGE_BYTES
++				};
++			}
++			continue;
++		}
++		validFiles.push(file);
++	}
++	if (firstRejection) {
++		notifyClipboardImageRejected(view, firstRejection);
++	}
++	if (validFiles.length === 0) {
++		if (isEmptyTextAndHtml) {
++			return true;
++		}
++		return null;
++	}
++	void Promise.all(validFiles.map(async (file) => {
++		const dataUri = await readImageFileAsDataUrl(file);
++		const dims = readImageDimensionsFromDataUri(dataUri);
++		return {
++			src: dataUri,
++			alt: typeof file.name === "string" && file.name.trim() ? file.name : "Pasted image",
++			size: dims && dims.width > 0 && dims.height > 0 ? dims : null
++		};
++	})).then((entries) => {
++		if (!entries.length || view.isDestroyed || editor?.isDestroyed) {
++			return;
++		}
++		const currentState = view.state;
++		const imageType = currentState?.schema?.nodes?.image;
++		if (!imageType || typeof view.dispatch !== "function") {
++			return;
++		}
++		const imageNodes = entries.map((entry) => {
++			const attrs = {
++				src: entry.src,
++				alt: entry.alt
++			};
++			if (entry.size) {
++				attrs.size = entry.size;
++			}
++			return imageType.create(attrs);
++		});
++		let tr;
++		if (imageNodes.length === 1) {
++			tr = currentState.tr.replaceSelectionWith(imageNodes[0], false);
++		} else {
++			tr = currentState.tr.replaceSelection(new Slice(Fragment.fromArray(imageNodes), 0, 0));
++		}
++		view.dispatch(tr.scrollIntoView());
++	}).catch((err$1) => {
++		console.warn("Failed to paste clipboard image:", err$1);
++	});
++	return true;
++}
+ function isWordHtml(html) {
+ 	return /class=["']?Mso|xmlns:o=["']?urn:schemas-microsoft-com|<!--\[if gte mso|<meta[^>]+name=["']?Generator["']?[^>]+Word/i.test(html);
+ }
+@@ -63350,6 +63969,80 @@ const generateSdtPrTagForDocumentSection = (id, title, tag, sdtPr) => {
  		elements: coreElements
  	};
  };
@@ -3555,7 +4057,7 @@ index 98d47d9..de485eb 100644
  function translateDocumentPartObj(params) {
  	const { node } = params;
  	const { attrs = {} } = node;
-@@ -63357,6 +63869,8 @@ function translateDocumentPartObj(params) {
+@@ -63357,6 +64050,8 @@ function translateDocumentPartObj(params) {
  		...params,
  		nodes: node.content
  	});
@@ -3564,7 +4066,7 @@ index 98d47d9..de485eb 100644
  	const result = {
  		name: "w:sdt",
  		elements: [generateSdtPrForDocPartObj(attrs), {
-@@ -65710,7 +66224,7 @@ var encode$15 = (params) => {
+@@ -65710,7 +66405,7 @@ var encode$15 = (params) => {
  	return {
  		type: "tableOfContents",
  		attrs: {
@@ -3573,7 +4075,7 @@ index 98d47d9..de485eb 100644
  			rightAlignPageNumbers: deriveRightAlignPageNumbers(normalizedContent)
  		},
  		content: normalizedContent
-@@ -65903,7 +66417,14 @@ var PAGE_VALUE_FORMAT_SWITCHES = {
+@@ -65903,7 +66598,14 @@ var PAGE_VALUE_FORMAT_SWITCHES = {
  	roman: "lowerRoman",
  	ALPHABETIC: "upperLetter",
  	alphabetic: "lowerLetter",
@@ -3589,7 +4091,7 @@ index 98d47d9..de485eb 100644
  };
  function pageNumberFormatToInstructionSwitch(pageNumberFormat) {
  	for (const [switchName, format] of Object.entries(PAGE_VALUE_FORMAT_SWITCHES)) if (format === pageNumberFormat) return switchName;
-@@ -68323,6 +68844,154 @@ const mathNodeHandlerEntity = {
+@@ -68323,6 +69025,154 @@ const mathNodeHandlerEntity = {
  	handlerName: "mathNodeHandler",
  	handler: handleMathNode
  };
@@ -3744,7 +4246,7 @@ index 98d47d9..de485eb 100644
  var PARAGRAPH_IDENTITY_ATTRS = ["sdBlockId", "paraId"];
  var TABLE_IDENTITY_ATTRS = [
  	"sdBlockId",
-@@ -68825,6 +69494,8 @@ const defaultNodeListHandler = () => {
+@@ -68825,6 +69675,8 @@ const defaultNodeListHandler = () => {
  		permStartHandlerEntity,
  		permEndHandlerEntity,
  		mathNodeHandlerEntity,
@@ -3753,7 +4255,7 @@ index 98d47d9..de485eb 100644
  		passthroughNodeHandlerEntity
  	];
  	return {
-@@ -69521,14 +70192,23 @@ var isStOnOffEnabled = (element) => {
+@@ -69521,14 +70373,23 @@ var isStOnOffEnabled = (element) => {
  	if (rawValue == null) return true;
  	return ST_ON_OFF_TRUE_VALUES.has(String(rawValue).trim().toLowerCase());
  };
@@ -3781,7 +4283,7 @@ index 98d47d9..de485eb 100644
  };
  const isAlternatingHeadersOddEven = (docx) => {
  	const settings = docx["word/settings.xml"];
-@@ -70709,6 +71389,8 @@ function exportSchemaToJson(params) {
+@@ -70709,6 +71570,8 @@ function exportSchemaToJson(params) {
  		indexEntry: translator$26,
  		mathBlock: translatePassthroughNode,
  		mathInline: translatePassthroughNode,
@@ -3790,7 +4292,7 @@ index 98d47d9..de485eb 100644
  		passthroughBlock: translatePassthroughNode,
  		passthroughInline: translatePassthroughNode
  	}[type];
-@@ -74824,7 +75506,8 @@ function extractFallbackMargins(elements, currentHeader, currentFooter) {
+@@ -74824,7 +75687,8 @@ function extractFallbackMargins(elements, currentHeader, currentFooter) {
  		topPx: a["w:top"] != null ? twipsToPixels$1(a["w:top"]) : void 0,
  		rightPx: a["w:right"] != null ? twipsToPixels$1(a["w:right"]) : void 0,
  		bottomPx: a["w:bottom"] != null ? twipsToPixels$1(a["w:bottom"]) : void 0,
@@ -3800,7 +4302,7 @@ index 98d47d9..de485eb 100644
  	};
  }
  function extractHeaderFooterRefs(elements, refName) {
-@@ -74849,7 +75532,8 @@ function extractPageNumbering(elements) {
+@@ -74849,7 +75713,8 @@ function extractPageNumbering(elements) {
  		"upperLetter",
  		"lowerRoman",
  		"upperRoman",
@@ -3810,7 +4312,7 @@ index 98d47d9..de485eb 100644
  	].includes(fmtRaw) ? fmtRaw : void 0;
  	const startRaw = pgNumType.attributes["w:start"];
  	const startNum = startRaw != null ? Number(startRaw) : void 0;
-@@ -74903,6 +75587,15 @@ function extractVerticalAlign(elements) {
+@@ -74903,6 +75768,15 @@ function extractVerticalAlign(elements) {
  	const val = vAlign.attributes["w:val"];
  	if (val === "top" || val === "center" || val === "bottom" || val === "both") return val;
  }
@@ -3826,7 +4328,7 @@ index 98d47d9..de485eb 100644
  function extractSectionData(para) {
  	const attrs = para.attrs ?? {};
  	let { headerPx, footerPx } = extractNormalizedMargins(attrs);
-@@ -74919,12 +75612,14 @@ function extractSectionData(para) {
+@@ -74919,12 +75793,14 @@ function extractSectionData(para) {
  	const fallbackMargins = extractFallbackMargins(sectPrElements, headerPx, footerPx);
  	headerPx = fallbackMargins.headerPx;
  	footerPx = fallbackMargins.footerPx;
@@ -3842,7 +4344,7 @@ index 98d47d9..de485eb 100644
  	return {
  		headerPx,
  		footerPx,
-@@ -74932,6 +75627,7 @@ function extractSectionData(para) {
+@@ -74932,6 +75808,7 @@ function extractSectionData(para) {
  		rightPx,
  		bottomPx,
  		leftPx,
@@ -3850,7 +4352,7 @@ index 98d47d9..de485eb 100644
  		type,
  		typeIsExplicit,
  		pageSizePx,
-@@ -74941,7 +75637,10 @@ function extractSectionData(para) {
+@@ -74941,7 +75818,10 @@ function extractSectionData(para) {
  		headerRefs,
  		footerRefs,
  		numbering,
@@ -3862,7 +4364,7 @@ index 98d47d9..de485eb 100644
  	};
  }
  function isSectPrElement$1(value) {
-@@ -74982,15 +75681,34 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
+@@ -74982,15 +75862,34 @@ function createSectionBreakBlock(section, blockIdGen, extraAttrs) {
  		...section.numbering ? { numbering: section.numbering } : {},
  		...section.headerRefs && { headerRefs: section.headerRefs },
  		...section.footerRefs && { footerRefs: section.footerRefs },
@@ -3898,7 +4400,7 @@ index 98d47d9..de485eb 100644
  	return false;
  }
  function hasIntrinsicBoundarySignals(_) {
-@@ -75004,8 +75722,9 @@ function maybeEmitNextSectionBreakForNode(args) {
+@@ -75004,8 +75903,9 @@ function maybeEmitNextSectionBreakForNode(args) {
  	if (!nextSection) return;
  	if (sectionState.currentNodeIndex !== nextSection.startNodeIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -3909,7 +4411,7 @@ index 98d47d9..de485eb 100644
  }
  function emitPendingSectionBreakForParagraph(args) {
  	const { sectionState, nextBlockId, blocks, recordBlockKind } = args;
-@@ -75013,10 +75732,11 @@ function emitPendingSectionBreakForParagraph(args) {
+@@ -75013,10 +75913,11 @@ function emitPendingSectionBreakForParagraph(args) {
  	const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  	if (!nextSection || sectionState.currentParagraphIndex !== nextSection.startParagraphIndex) return;
  	const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -3922,7 +4424,7 @@ index 98d47d9..de485eb 100644
  }
  var DEFAULT_HEADER_FOOTER_MARGIN_PX = 0;
  function shouldIgnoreSectionBreak(paragraph, index, total, hasBodySectPr) {
-@@ -75080,7 +75800,7 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75080,7 +75981,7 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  		const sectionData = extractSectionData(item.node);
  		if (!sectionData) return;
  		const sectPr = getSectPrFromNode(item.node);
@@ -3931,7 +4433,7 @@ index 98d47d9..de485eb 100644
  		const range = {
  			sectionIndex: idx,
  			startNodeIndex: currentStartNode,
-@@ -75094,7 +75814,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75094,7 +75995,8 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  				top: sectionData.topPx,
  				right: sectionData.rightPx,
  				bottom: sectionData.bottomPx,
@@ -3941,7 +4443,7 @@ index 98d47d9..de485eb 100644
  			} : null,
  			pageSize: sectionData.pageSizePx ?? null,
  			orientation: sectionData.orientation ?? null,
-@@ -75105,7 +75826,10 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
+@@ -75105,7 +76007,10 @@ function buildSectionRangesFromParagraphs(paragraphs, hasBodySectPr) {
  			headerRefs: sectionData.headerRefs,
  			footerRefs: sectionData.footerRefs,
  			numbering: sectionData.numbering,
@@ -3953,7 +4455,7 @@ index 98d47d9..de485eb 100644
  		};
  		ranges.push(range);
  		currentStart = item.index + 1;
-@@ -75125,7 +75849,9 @@ function publishSectionMetadata(sectionRanges, options) {
+@@ -75125,7 +76030,9 @@ function publishSectionMetadata(sectionRanges, options) {
  			titlePg: section.titlePg,
  			vAlign: section.vAlign,
  			margins: section.margins,
@@ -3964,7 +4466,7 @@ index 98d47d9..de485eb 100644
  		});
  	});
  }
-@@ -75136,7 +75862,7 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75136,7 +76043,7 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  		attrs: { paragraphProperties: { sectPr: bodySectPr } }
  	});
  	if (!bodySectionData) return null;
@@ -3973,7 +4475,7 @@ index 98d47d9..de485eb 100644
  	const totalNodes = nodeBounds?.totalNodeCount ?? totalParagraphs;
  	const startNodeIndex = nodeBounds ? Math.max(0, Math.min(nodeBounds.startNodeIndex, Math.max(totalNodes - 1, 0))) : clampedStart;
  	return {
-@@ -75152,7 +75878,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75152,7 +76059,8 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  			top: bodySectionData.topPx,
  			right: bodySectionData.rightPx,
  			bottom: bodySectionData.bottomPx,
@@ -3983,7 +4485,7 @@ index 98d47d9..de485eb 100644
  		} : null,
  		pageSize: bodySectionData.pageSizePx ?? null,
  		orientation: bodySectionData.orientation ?? null,
-@@ -75163,7 +75890,10 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
+@@ -75163,7 +76071,10 @@ function createFinalSectionFromBodySectPr(bodySectPr, currentStart, totalParagra
  		headerRefs: bodySectionData.headerRefs,
  		footerRefs: bodySectionData.footerRefs,
  		numbering: bodySectionData.numbering,
@@ -3995,7 +4497,7 @@ index 98d47d9..de485eb 100644
  	};
  }
  function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex, nodeBounds) {
-@@ -75184,7 +75914,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
+@@ -75184,7 +76095,8 @@ function createDefaultFinalSection(currentStart, totalParagraphs, sectionIndex,
  		typeIsExplicit: false,
  		titlePg: false,
  		headerRefs: void 0,
@@ -4005,7 +4507,7 @@ index 98d47d9..de485eb 100644
  	};
  }
  function analyzeSectionRanges(doc$2, bodySectPr) {
-@@ -75240,6 +75971,7 @@ var writingModeFromTextDirection$1 = (val) => {
+@@ -75240,6 +76152,7 @@ var writingModeFromTextDirection$1 = (val) => {
  const resolveSectionDirection = (sectPr) => {
  	let pageDirection = DEFAULT_PAGE_DIRECTION;
  	let writingMode = DEFAULT_WRITING_MODE;
@@ -4013,7 +4515,7 @@ index 98d47d9..de485eb 100644
  	let rtlGutter = false;
  	if (sectPr && typeof sectPr === "object") {
  		const elements = sectPr.elements;
-@@ -75252,7 +75984,10 @@ const resolveSectionDirection = (sectPr) => {
+@@ -75252,7 +76165,10 @@ const resolveSectionDirection = (sectPr) => {
  			}
  			if (el.name === "w:textDirection") {
  				const mode = writingModeFromTextDirection$1(val);
@@ -4025,7 +4527,7 @@ index 98d47d9..de485eb 100644
  				continue;
  			}
  			if (el.name === "w:rtlGutter" && isToggleOn(val)) {
-@@ -75264,6 +75999,7 @@ const resolveSectionDirection = (sectPr) => {
+@@ -75264,6 +76180,7 @@ const resolveSectionDirection = (sectPr) => {
  	return {
  		pageDirection,
  		writingMode,
@@ -4033,7 +4535,7 @@ index 98d47d9..de485eb 100644
  		rtlGutter
  	};
  };
-@@ -75288,6 +76024,8 @@ const ATOMIC_INLINE_TYPES = new Set([
+@@ -75288,6 +76205,8 @@ const ATOMIC_INLINE_TYPES = new Set([
  	"noBreakHyphen",
  	"footnoteReference",
  	"mathInline",
@@ -4042,7 +4544,7 @@ index 98d47d9..de485eb 100644
  	"passthroughInline",
  	"bookmarkEnd",
  	"fieldAnnotation",
-@@ -76532,13 +77270,13 @@ var AUTO_SPACING_LINE_DEFAULT = 240;
+@@ -76532,13 +77451,13 @@ var AUTO_SPACING_LINE_DEFAULT = 240;
  const normalizeAlignment = (value, isRtl = false) => {
  	switch (value) {
  		case "center":
@@ -4061,7 +4563,7 @@ index 98d47d9..de485eb 100644
  		case "lowKashida":
  		case "mediumKashida":
  		case "highKashida": return "justify";
-@@ -76547,8 +77285,8 @@ const normalizeAlignment = (value, isRtl = false) => {
+@@ -76547,8 +77466,8 @@ const normalizeAlignment = (value, isRtl = false) => {
  		default: return;
  	}
  };
@@ -4072,7 +4574,7 @@ index 98d47d9..de485eb 100644
  	const spacing = {};
  	let before = pickNumber(value.before);
  	let after = pickNumber(value.after);
-@@ -76557,14 +77295,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
+@@ -76557,14 +77476,19 @@ const normalizeParagraphSpacing = (value, isList$2) => {
  	const beforeAutospacing = value.beforeAutospacing;
  	const afterAutospacing = value.afterAutospacing;
  	const { value: line, unit: lineUnit } = normalizeLineValue(lineRaw, lineRule);
@@ -4094,7 +4596,7 @@ index 98d47d9..de485eb 100644
  	if (lineRule != null) spacing.lineRule = lineRule;
  	if (beforeAutospacing != null) spacing.beforeAutospacing = beforeAutospacing;
  	if (afterAutospacing != null) spacing.afterAutospacing = afterAutospacing;
-@@ -76826,10 +77569,13 @@ const resolveParagraphDirection = (paragraphProperties, parentSection, parentCel
+@@ -76826,10 +77750,13 @@ const resolveParagraphDirection = (paragraphProperties, parentSection, parentCel
  	let inlineDirection;
  	if (paragraphProperties?.rightToLeft === true) inlineDirection = "rtl";
  	else if (paragraphProperties?.rightToLeft === false) inlineDirection = "ltr";
@@ -4110,7 +4612,7 @@ index 98d47d9..de485eb 100644
  	};
  };
  const numberingDefinesMarkerFontFamily = (numberingProperties, converterContext) => {
-@@ -76975,10 +77721,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -76975,10 +77902,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  	if (!converterContext) resolvedParagraphProperties = paragraphProperties;
  	else resolvedParagraphProperties = resolveParagraphProperties(converterContext, paragraphProperties, converterContext.tableInfo);
  	const sectionContext = converterContext?.sectionDirectionContext ?? resolveSectionDirection(void 0);
@@ -4123,7 +4625,7 @@ index 98d47d9..de485eb 100644
  	const normalizedIndentBase = normalizeIndentTwipsToPx(resolveLogicalIndentToPhysical(resolvedParagraphProperties.indent, normalizedDirection));
  	const normalizedIndent = isRtl && normalizedIndentBase ? mirrorIndentForRtl(normalizedIndentBase) : normalizedIndentBase;
  	const normalizedTabStops = normalizeOoxmlTabs(resolvedParagraphProperties.tabStops);
-@@ -77009,6 +77755,8 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -77009,6 +77936,8 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  		tabIntervalTwips,
  		keepNext: resolvedParagraphProperties.keepNext,
  		keepLines: resolvedParagraphProperties.keepLines,
@@ -4132,7 +4634,7 @@ index 98d47d9..de485eb 100644
  		floatAlignment,
  		pageBreakBefore: resolvedParagraphProperties.pageBreakBefore,
  		directionContext
-@@ -77034,10 +77782,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
+@@ -77034,10 +77963,10 @@ const computeParagraphAttrs = (para, converterContext, previousParagraphFont) =>
  		resolvedParagraphProperties
  	};
  };
@@ -4146,7 +4648,7 @@ index 98d47d9..de485eb 100644
  	const vertAlign = runProps.vertAlign;
  	const baselineShift = normalizeBaselineShift(runProps.position != null && Number.isFinite(runProps.position) ? runProps.position / 2 : void 0);
  	const fontSize = scaleFontSizeForVerticalText(runProps.fontSize ? ptToPx(runProps.fontSize / 2) : defaultFontSizePx, {
-@@ -77531,9 +78279,17 @@ var normalizeLengthPx = (value) => {
+@@ -77531,9 +78460,17 @@ var normalizeLengthPx = (value) => {
  const applyTextStyleMark = (run$1, attrs, themeColors) => {
  	const resolvedColor = resolveColorFromAttributes(attrs, themeColors);
  	if (resolvedColor) run$1.color = resolvedColor;
@@ -4167,7 +4669,7 @@ index 98d47d9..de485eb 100644
  	}
  	const fontSizePx = normalizeLengthPx(attrs.fontSize);
  	if (fontSizePx !== void 0 && fontSizePx >= 1 && fontSizePx <= 1e3) run$1.fontSize = fontSizePx;
-@@ -77685,7 +78441,7 @@ var buildScriptContext = (runProperties) => {
+@@ -77685,7 +78622,7 @@ var buildScriptContext = (runProperties) => {
  };
  const applyInlineRunProperties = (run$1, runProperties, converterContext, inlineRunProperties) => {
  	if (!runProperties) return run$1;
@@ -4176,7 +4678,7 @@ index 98d47d9..de485eb 100644
  	const merged = { ...run$1 };
  	for (const key of Object.keys(runAttrs)) if (runAttrs[key] !== void 0) merged[key] = runAttrs[key];
  	if (inlineRunProperties) {
-@@ -77876,7 +78632,9 @@ var SUPPORTED_FORMATS = new Set([
+@@ -77876,7 +78813,9 @@ var SUPPORTED_FORMATS = new Set([
  	"lowerRoman",
  	"upperLetter",
  	"lowerLetter",
@@ -4187,7 +4689,7 @@ index 98d47d9..de485eb 100644
  ]);
  function toUpperRoman(num) {
  	if (num < 1 || num > 3999) return String(num);
-@@ -77932,6 +78690,8 @@ function toUpperLetter(num) {
+@@ -77932,6 +78871,8 @@ function toUpperLetter(num) {
  const formatFootnoteCardinal = (cardinal, numFmt) => {
  	const fmt = numFmt && SUPPORTED_FORMATS.has(numFmt) ? numFmt : "decimal";
  	const num = Math.max(1, cardinal);
@@ -4196,7 +4698,7 @@ index 98d47d9..de485eb 100644
  	switch (fmt) {
  		case "decimal": return String(num);
  		case "upperRoman": return toUpperRoman(num);
-@@ -77939,6 +78699,7 @@ const formatFootnoteCardinal = (cardinal, numFmt) => {
+@@ -77939,6 +78880,7 @@ const formatFootnoteCardinal = (cardinal, numFmt) => {
  		case "upperLetter": return toUpperLetter(num);
  		case "lowerLetter": return toUpperLetter(num).toLowerCase();
  		case "numberInDash": return `-${num}-`;
@@ -4204,7 +4706,7 @@ index 98d47d9..de485eb 100644
  		default: return String(num);
  	}
  };
-@@ -78255,7 +79016,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
+@@ -78255,7 +79197,8 @@ function processTocChildren(children, metadata, context, outputArrays) {
  				sectionState: context.sectionState,
  				nextBlockId: context.nextBlockId,
  				blocks,
@@ -4214,7 +4716,7 @@ index 98d47d9..de485eb 100644
  			});
  			const paragraphBlocks = paragraphConverter({
  				para: child,
-@@ -78336,10 +79098,11 @@ function handleParagraphContainerNode(node, context) {
+@@ -78336,10 +79279,11 @@ function handleParagraphContainerNode(node, context) {
  			const nextSection = sectionState.ranges[sectionState.currentSectionIndex + 1];
  			if (nextSection && sectionState.currentParagraphIndex === nextSection.startParagraphIndex) {
  				const currentSection = sectionState.ranges[sectionState.currentSectionIndex];
@@ -4227,7 +4729,7 @@ index 98d47d9..de485eb 100644
  			}
  		}
  		paragraphToFlowBlocks$1({
-@@ -78749,7 +79512,8 @@ function handleDocumentPartObjectNode(node, context) {
+@@ -78749,7 +79693,8 @@ function handleDocumentPartObjectNode(node, context) {
  				sectionState,
  				nextBlockId,
  				blocks,
@@ -4237,7 +4739,7 @@ index 98d47d9..de485eb 100644
  			});
  			const childBlocks = paragraphToFlowBlocks$1({
  				para: child,
-@@ -79340,6 +80104,179 @@ function mathInlineNodeToRun({ node, positions, sdtMetadata }) {
+@@ -79340,6 +80285,179 @@ function mathInlineNodeToRun({ node, positions, sdtMetadata }) {
  	if (sdtMetadata) run$1.sdt = sdtMetadata;
  	return run$1;
  }
@@ -4417,7 +4919,7 @@ index 98d47d9..de485eb 100644
  function lineBreakNodeToRun({ node, positions, sdtMetadata }) {
  	const attrs = node.attrs ?? {};
  	const breakType = attrs.pageBreakType ?? attrs.lineBreakType ?? "line";
-@@ -79818,7 +80755,8 @@ function shapeGroupNodeToDrawingBlock(node, nextBlockId, positions) {
+@@ -79818,7 +80936,8 @@ function shapeGroupNodeToDrawingBlock(node, nextBlockId, positions) {
  var resolveWrapperAlignment = (justification) => {
  	switch (justification) {
  		case "center":
@@ -4427,7 +4929,7 @@ index 98d47d9..de485eb 100644
  		case "right":
  		case "end": return "right";
  		default: return;
-@@ -80630,10 +81568,17 @@ var parseTableCell = (args) => {
+@@ -80630,10 +81749,17 @@ var parseTableCell = (args) => {
  		});
  		if (resolved) cellBackgroundColor = resolved.startsWith("#") ? resolved : `#${resolved}`;
  	}
@@ -4447,7 +4949,7 @@ index 98d47d9..de485eb 100644
  	} : context.converterContext;
  	const paragraphToFlowBlocks$1 = context.converters.paragraphToFlowBlocks;
  	const tableNodeToBlock$1 = context.converters?.tableNodeToBlock;
-@@ -80822,6 +81767,10 @@ var parseTableCell = (args) => {
+@@ -80822,6 +81948,10 @@ var parseTableCell = (args) => {
  	} else if (cellBackgroundColor) cellAttrs.background = cellBackgroundColor;
  	const tableCellProperties = cellNode.attrs?.tableCellProperties;
  	if (tableCellProperties && typeof tableCellProperties === "object") cellAttrs.tableCellProperties = tableCellProperties;
@@ -4458,7 +4960,7 @@ index 98d47d9..de485eb 100644
  	const rowSpan = pickNumber(cellNode.attrs?.rowspan);
  	const colSpan = pickNumber(cellNode.attrs?.colspan);
  	return {
-@@ -81313,6 +82262,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
+@@ -81313,6 +82443,11 @@ var applyTrackedGhostListAdjustments = (node, paragraphBlocks, context) => {
  	updateGhostListMarkerOffsets(node, paragraphBlocks, context);
  	applyGhostListMarkerOffsets(node, paragraphBlocks, context);
  };
@@ -4470,7 +4972,7 @@ index 98d47d9..de485eb 100644
  function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, trackedChangesConfig, bookmarks, hyperlinkConfig = DEFAULT_HYPERLINK_CONFIG, themeColors, converters: converters$1, converterContext, enableComments = true, stableBlockId, previousParagraphFont }) {
  	const baseBlockId = stableBlockId ?? nextBlockId("paragraph");
  	let inlineBlockCounter = 0;
-@@ -81350,7 +82304,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
+@@ -81350,7 +82485,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
  		const emptyRun = {
  			text: "",
  			fontFamily: defaultFont,
@@ -4479,7 +4981,7 @@ index 98d47d9..de485eb 100644
  		};
  		if (paragraphMarkTrackedChange) emptyRun.trackedChange = paragraphMarkTrackedChange;
  		if (paraPos) {
-@@ -81405,7 +82359,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
+@@ -81405,7 +82540,7 @@ function paragraphToFlowBlocks({ para, nextBlockId, positions, storyKey, tracked
  		const drawingBlock = block;
  		const rawWrap = drawingBlock.attrs?.wrap;
  		if (drawingBlock.drawingKind !== "shapeGroup" || rawWrap?.type !== "Inline") return block;
@@ -4488,7 +4990,7 @@ index 98d47d9..de485eb 100644
  		if (effectiveAlignment === "center" || effectiveAlignment === "right") {
  			if (!drawingBlock.attrs) drawingBlock.attrs = {};
  			drawingBlock.attrs.inlineParagraphAlignment = effectiveAlignment;
-@@ -81614,7 +82568,9 @@ var INLINE_CONVERTERS_REGISTRY = {
+@@ -81614,7 +82749,9 @@ var INLINE_CONVERTERS_REGISTRY = {
  		blockConverter: lineBreakNodeToBreakBlock
  	},
  	table: { blockConverter: tableNodeToBlock },
@@ -4499,7 +5001,7 @@ index 98d47d9..de485eb 100644
  };
  for (const type of TOKEN_INLINE_TYPES.keys()) INLINE_CONVERTERS_REGISTRY[type] = { inlineConverter: tokenNodeToRun };
  var SHAPE_CONVERTERS_REGISTRY = {
-@@ -81648,11 +82604,13 @@ function handleParagraphNode(node, context) {
+@@ -81648,11 +82785,13 @@ function handleParagraphNode(node, context) {
  		const nextSection = sectionRanges[currentSectionIndex + 1];
  		if (nextSection && currentParagraphIndex === nextSection.startParagraphIndex) {
  			const currentSection = sectionRanges[currentSectionIndex];
@@ -4514,7 +5016,7 @@ index 98d47d9..de485eb 100644
  		}
  	}
  	const paragraphToFlowBlocks$1 = converters$1.paragraphToFlowBlocks;
-@@ -81845,6 +82803,7 @@ function toFlowBlocks(pmDoc, options) {
+@@ -81845,6 +82984,7 @@ function toFlowBlocks(pmDoc, options) {
  	const firstSectPr = sectionRanges[0]?.sectPr ?? bodySectionProps;
  	converterContext.sectionDirection = converterContext.sectionDirection ?? resolveSectionDirectionFromSectPr(firstSectPr);
  	converterContext.sectionDirectionContext = resolveSectionDirection(firstSectPr);
@@ -4522,7 +5024,7 @@ index 98d47d9..de485eb 100644
  	publishSectionMetadata(sectionRanges, options);
  	if (sectionRanges.length > 0 && sectionRanges[0]) {
  		const sectionBreak = createSectionBreakBlock(sectionRanges[0], nextBlockId, { isFirstSection: true });
-@@ -81884,7 +82843,8 @@ function toFlowBlocks(pmDoc, options) {
+@@ -81884,7 +83024,8 @@ function toFlowBlocks(pmDoc, options) {
  			pushBlock: (block) => {
  				blocks.push(block);
  				recordBlockKind(block.kind);
@@ -4532,7 +5034,7 @@ index 98d47d9..de485eb 100644
  		});
  		const handler$1 = nodeHandlers[node.type];
  		if (handler$1) handler$1(node, handlerContext);
-@@ -81905,6 +82865,21 @@ function toFlowBlocks(pmDoc, options) {
+@@ -81905,6 +83046,21 @@ function toFlowBlocks(pmDoc, options) {
  		bookmarks: bookmarks.size
  	});
  	const mergedBlocks = mergeFusedParagraphs(mergeDropCapParagraphs(hydrateImageBlocks(blocks, options?.mediaFiles)));
@@ -4554,7 +5056,7 @@ index 98d47d9..de485eb 100644
  	stampTrackedChangeColors(mergedBlocks, options?.resolveTrackedChangeColor);
  	resolveSequenceFieldTokens(mergedBlocks);
  	flowBlockCache?.commit();
-@@ -83050,7 +84025,8 @@ var PAGE_NUMBER_FORMAT_VALUES = [
+@@ -83050,7 +84206,8 @@ var PAGE_NUMBER_FORMAT_VALUES = [
  	"upperLetter",
  	"lowerRoman",
  	"upperRoman",
@@ -4564,7 +5066,7 @@ index 98d47d9..de485eb 100644
  ];
  var PAGE_NUMBER_CHAPTER_SEPARATOR_VALUES = [
  	"hyphen",
-@@ -83454,7 +84430,8 @@ var SECTION_PAGE_NUMBER_FORMATS = [
+@@ -83454,7 +84611,8 @@ var SECTION_PAGE_NUMBER_FORMATS = [
  	"upperLetter",
  	"lowerRoman",
  	"upperRoman",
@@ -4574,7 +5076,7 @@ index 98d47d9..de485eb 100644
  ];
  function pxToInches(value) {
  	if (typeof value !== "number" || !Number.isFinite(value)) return void 0;
-@@ -83590,6 +84567,7 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
+@@ -83590,6 +84748,7 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
  	const parsedLineNumbering = sectPr ? readSectPrLineNumbering(sectPr) : void 0;
  	const parsedPageNumbering = sectPr ? readSectPrPageNumbering(sectPr) : void 0;
  	const parsedDirection = sectPr ? readSectPrDirection(sectPr) : void 0;
@@ -4582,7 +5084,7 @@ index 98d47d9..de485eb 100644
  	const parsedVerticalAlign = sectPr ? readSectPrVerticalAlign(sectPr) : void 0;
  	const parsedBorders = sectPr ? readSectPrPageBorders(sectPr) : void 0;
  	const parsedMargins = sectPr ? readSectPrMargins(sectPr) : {};
-@@ -83640,6 +84618,8 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
+@@ -83640,6 +84799,8 @@ function sectionRangeToSectionDomain(range, address, oddEvenHeadersFooters) {
  		oddEvenHeadersFooters,
  		verticalAlign: range.vAlign ?? parsedVerticalAlign,
  		sectionDirection: parsedDirection,
@@ -4591,7 +5093,7 @@ index 98d47d9..de485eb 100644
  		headerRefs: toRefs(range.headerRefs),
  		footerRefs: toRefs(range.footerRefs),
  		pageBorders: parsedBorders
-@@ -89506,3 +90486,4 @@ function hasBodyNumberingReferences(documentXml) {
+@@ -89506,3 +90667,4 @@ function hasBodyNumberingReferences(documentXml) {
  	return false;
  }
  export { resolveTrackedChangeType as $, CommandService as $a, createDocumentApi as $c, createDocFromMarkdown as $i, addDiagnostic as $n, defaultBlockAt as $o, FlowBlockCache as $r, resolveAnchoredGraphicY as $s, registerStaticInvalidationHandlers as $t, buildTarget as A, createRelationshipsPart as Aa, getFragmentZIndex as Ac, TRACKED_CHANGE_SOURCE_ID_MAP_PROPERTY as Ai, sectionsListAdapter as An, inSameTable as Ao, isTextBlockCandidate as Ar, encodeMarksFromRPr as As, ensureExplicitHeaderFooterSlot as At, updateSdtPrSubElementAttr as B, planError as Ba, OOXML_PCT_DIVISOR as Bc, translator$146 as Bi, readSectPrTitlePage as Bn, keymap as Bo, toId as Br, formatChapterPageNumberText as Bs, registerExistingHeaderFooterDescriptors as Bt, buildMutationFailure as C, removeLvlOverride as Ca, adjustAvailableWidthForTextIndent as Cc, resolveFontFamily as Ci, DOMSerializer as Cl, setOddEvenHeadersFooters as Cn, columnResizing as Co, getInlineIndex as Cr, liftTarget as Cs, removeNoteReferenceAt as Ct, assertNotSdtLocked as D, docxNumberingHelpers as Da, getOuterShadowPaintExtent as Dc, installBundledSubstitutes as Di, minMax as Dl, getDefaultSectionAddress as Dn, findTable as Do, findBlockByNodeIdOnly as Dr, decodeRPrFromMarks as Ds, NOTE_TOMBSTONE_EVENT as Dt, assertNotContentLocked as E, isList as Ea, shouldApplyJustify as Ec, deriveBundledActivation as Ei, Slice as El, getBodySectPrFromEditor as En, deleteTable as Eo, findBlockByIdStrict as Er, isLegacySchemaDefaultBorders as Es, normalizeNotePmJson as Et, applyAttrsUpdate as F, getRevision as Fa, getCellSpacingPx as Fc, groupIdentityEntriesByValue as Fi, ensureSectPrElement as Fn, tableEditing as Fo, buildFallbackBlockNodeId as Fr, isKnownTableStyleId as Fs, rejectTrackedMode as Ft, isSdtNode as G, ySyncPluginKey as Ga, computeTabStops as Gc, normalizeSeqIdentifier as Gi, writeSectPrHeaderFooterMargins as Gn, isActive as Go, isInlineQueryType as Gr, getSdtContainerKey as Gs, ensureHeaderFooterDescriptor as Gt, SDT_BLOCK_NAME as H, hasPart as Ha, getParagraphInlineDirection as Hc, translator$61 as Hi, writeSectPrBreakType as Hn, DecorationSet as Ho, buildInlineIndex as Hr, formatPageNumber as Hs, resolveHeaderFooterRelsPartIdFromRefId as Ht, findSdtPrChild as I, incrementRevision as Ia, rescaleColumnWidths as Ic, getListOrdinalFromPath as Ii, getSectPrHeaderFooterRef as In, tableNodeTypes as Io, resolvePublicTocNodeId as Ir, resolvePreferredNewTableStyleId as Is, requireEditorCommand as It, getTrackedChangeMarkAlias as J, history as Ja, TrackFormatMarkName as Jc, helpers_exports as Ji, writeSectPrPageMargins as Jn, isMarkActive as Jo, formatFootnoteCardinal as Jr, composeAuthorColorResolver as Js, resolveEffectiveRef as Jt, resolveSdtByTarget as K, yUndoPluginKey as Ka, getUnderlineCssString as Kc, parseSeqInstruction as Ki, writeSectPrLineNumbering as Kn, isNodeActive as Ko, CommentMarkName as Kr, getSdtContainerMetadata as Ks, isHeaderFooterPartId as Kt, removeSdtPrChild as L, initRevision as La, resolveEffectiveHeaderFooterRef as Lc, getListRendering as Li, readSectPrHeaderFooterRefs as Ln, toggleHeader as Lo, normalizeExcerpt as Lr, EMPTY_SDT_PLACEHOLDER_TEXT as Ls, applyDirectMutationMeta as Lt, readChoiceListData as M, mutatePart as Ma, getBorderBandProfile as Mc, isDecimalWordId as Mi, clearSectPrPageBorders as Mn, selectedRect as Mo, resolveBlockAlias as Mr, resolveRunProperties as Ms, applySectPrToProjection as Mt, resolveBinding as N, mutateParts as Na, getBorderBandWidthPx as Nc, createDeterministicDocxIdAllocator as Ni, cloneXmlElement as Nn, setCellAttr as No, resolveBlockNodeId as Nr, TABLE_FALLBACK_BORDERS as Ns, sectionMutationBySectPr as Nt, buildContentControlInfoFromAttrs as O, generateOrderedListIndex as Oa, getOuterShadowStdDeviation as Oc, resolveEvenAndOddHeadersFromSettingsPart as Oi, callOrGet as Ol, resolveSectionProjections as On, fixTables as Oo, findBlockByPos as Or, encodeCSSFromPPr as Os, endnotesPartDescriptor as Ot, resolveControlType as P, checkRevision as Pa, isNativeCssDoubleStyle as Pc, getExplicitIdentityEntries as Pi, createSectPrElement as Pn, splitCell as Po, toBlockAddress as Pr, TABLE_FALLBACK_CELL_PADDING as Ps, ensureTrackedCapability as Pt, resolveTrackedChangeNavigationSelection as Q, undoDepth as Qa, generateRandomSigned32BitIntStrId as Qc, processContent as Qi, writeSectPrVerticalAlign as Qn, findParentNodeClosestToPos as Qo, toCssFontFamily as Qr, resolveAnchoredGraphicX as Qs, getWordPartRelsPath as Qt, replaceSdtPrSubElements as R, trackRevisions as Ra, selectHeaderFooterVariantForPage as Rc, kebabCase as Ri, readSectPrMargins as Rn, toggleHeaderCell as Ro, resolveCommentIdFromAttrs as Rr, engines_exports as Rs, applyTrackedMutationMeta as Rt, applyPagination as S, syncNumberingToXmlTree as Sa, SPACE_CHARS as Sc, createFontResolver as Si, DOMParser$1 as Sl, setDocumentProtection as Sn, cellAround as So, getBlockIndex as Sr, joinPoint as Ss, footnotesUpdateWrapper as St, assertControlType as T, updateNumberingProperties as Ta, getFirstLineIndentOffset as Tc, BASELINE_BUNDLED as Ti, Schema as Tl, readTargetSectPr as Tn, deleteRow as To, findBlockById as Tr, convertBordersToOoxmlFormat as Ts, findNoteEntryById as Tt, SDT_INLINE_NAME as U, registerPartDescriptor as Ua, getTableVisualDirection as Uc, parseXmlToJson as Ui, writeSectPrColumns as Un, EditorView as Uo, findInlineByAnchor as Ur, formatPageNumberFieldValue as Us, resolveRIdFromRelsData as Ut, upsertSdtPrChild as V, getPart as Va, resolveTableWidthAttr as Vc, translator$94 as Vi, setSectPrHeaderFooterRef as Vn, Decoration as Vo, toNonEmptyString as Vr, formatIntegerWithNumericPicture as Vs, resolveHeaderFooterRId as Vt, findAllSdtNodes as W, yCursorPluginKey as Wa, calculateTabWidth as Wc, isSeqInstruction as Wi, writeSectPrDirection as Wn, __endComposition as Wo, findInlineByType as Wr, formatSectionPageNumberText as Ws, SOURCE_HEADER_FOOTER_LOCAL as Wt, resolveTrackedChange as X, redoDepth as Xa, TrackedFormatMarkNames as Xc, isStructuredContentNodeType as Xi, writeSectPrPageSetup as Xn, isTextSelection as Xo, resolveParagraphHeadingLevel as Xr, buildLayoutSourceIdentityForFragment as Xs, setLinkedToPreviousMutation as Xt, groupTrackedChanges as Y, redo as Ya, TrackInsertMarkName as Yc, getViewModeSelectionWithoutStructuredContent as Yi, writeSectPrPageNumbering as Yn, getMarkRange as Yo, getPageNumberFieldFormat as Yr, LAYOUT_BOUNDARY_SCHEMA as Ys, setHeaderFooterRefMutation as Yt, resolveTrackedChangeInStory as Z, undo as Za, generateDocxRandomId as Zc, updateDOMAttributes as Zi, writeSectPrTitlePage as Zn, findParentNode as Zo, twipsToPixels as Zr, namedStoryLocator as Zs, createHeaderFooterPart as Zt, getContiguousSequence as _, ListHelpers as _a, SUBSCRIPT_SUPERSCRIPT_SCALE as _c, buildFaceReport as _i, SELECTION_EDGE_NODE_TYPES as _l, readFootnotePosition as _n, resolveHypotheticalParagraphProperties as _o, computeTextContentLength as _r, ReplaceStep as _s, footnotesConfigureWrapper as _t, resolveMainBodyEditor as a, handleClipboardPaste as aa, getColumnWidth as ac, parseStoryKey as ai, CAPABILITY_REASON_CODES as al, clearDocumentProtectionEnforcement as an, getFormattingStateAtPos as ao, resolveDefaultInsertTarget as ar, parsePageNumberFieldSwitches as as, resolveStoryRuntime as at, resolveBlock as b, rebuildRawNumberingFromTranslated as ba, formatInsetClipPathTransform as bc, getFontConfigVersion as bi, DEFAULT_DOCX_DEFS as bl, removeDefaultTableStyle as bn, addColumnAfter as bo, textContentInBlock as br, canSplit as bs, footnotesListWrapper as bt, listListItems as c, annotateFragmentDomWithClipboardData as ca, resolveColumnCount as cc, buildFontFamilyOptions as ci, INLINE_PROPERTY_KEY_SET as cl, parseProtectionState as cn, normalizeRunProperties as co, resolveWithinScope as cr, NodeSelection as cs, resolveLiveStorySessionRuntime as ct, evaluateCanContinuePrevious as d, bodySectPrShouldEmbed as da, computeFragmentPmRange as dc, fontOfferingStack as di, storyLocatorToKey as dl, readEndnoteNumberRestart as dn, extractTableInfo as do, validatePaginationInput as dr, Selection as ds, TrackChangesBasePluginKey as dt, markdownToPmDoc as ea, cloneColumnLayout as ec, SequenceFieldEvaluator as ei, DEFAULT_PROTECTION_STATE as el, applyEffectiveEditability as en, isInTable as eo, dedupeDiagnostics as er, getMarkType as es, splitProjectedTrackedChangeId as et, evaluateCanJoin as f, collectReferencedImageMediaForClipboard as fa, computeLinePmRange as fc, getBuiltInToolbarFontOfferings as fi, DEFAULT_NESTING_POLICY as fl, readEndnoteNumberStart as fn, clampRange as fo, buildTextMutationResolution as fr, TextSelection as fs, enumerateStructuralRowChanges as ft, getAllListItemProjections as g, unflattenListsInHtml as ga, sliceRunsForLine as gc, getFontRegistryFor as gi, buildResolvedHandle as gl, readFootnoteNumberStart as gn, getResolvedParagraphProperties as go, textBetweenWithTabs as gr, ReplaceAroundStep as gs, findMarkPosition as gt, getAbstractNumId as h, updateSectionMargins as ha, isEmptySdtPlaceholderRun as hc, DEFAULT_FONT_LOAD_TIMEOUT_MS as hi, buildDiscoveryResult as hl, readFootnoteNumberRestart as hn, calculateResolvedParagraphProperties as ho, parentAllowsNodeAt as hr, RemoveMarkStep as hs, findInlineNodes as ht, resolveDocumentStatFieldValue as i, InputRule as ia, getColumnSeparatorPositions as ic, buildStoryKey as ii, textReceiptToSDReceipt as il, SETTINGS_PART_PATH as in, findMark as io, resolveBlockCreatePosition as ir, createDocument as is, getStoryRuntimeCache as it, readCheckboxChecked as j, getRelationshipsRoot as ja, normalizeZIndex as jc, createWordIdAllocator as ji, clearSectPrHeaderFooterRef as jn, mergeCells as jo, mapBlockNodeType as jr, DEFAULT_TBL_LOOK as js, normalizeVariant as jt, buildContentControlInfoFromNode as k, findOrCreateRelationship as ka, resolveOuterShadowOffset as kc, translateStyleDefinitions as ki, getExtensionConfigField as kl, sectionsGetAdapter as kn, goToNextCell as ko, getHeadingLevel as kr, encodeCSSFromRPr as ks, footnotesPartDescriptor as kt, resolveListItem as l, mergeSerializedClipboardMetadataIntoDomContainer as la, resolveColumnLayout as lc, deriveBundledActivationForConfig as li, INLINE_PROPERTY_REGISTRY as ll, readDefaultTableStyle as ln, TRANSIENT_HYPERLINK_STYLE_IDS as lo, resolveWriteTarget as lr, Plugin as ls, initStoryRevisionStore as lt, findPreviousCompatibleSequence as m, getSectPrMargins as ma, isEmptyInlineSdtPlaceholderRun as mc, warnUnknownBundledSelection as mi, buildDiscoveryItem as ml, readFootnoteNumberFormat as mn, mergeRanges as mo, buildTextWithTabs as mr, Mapping as ms, documentHelpers_exports as mt, hasBodyNumberingReferences as n, readImageDimensionsFromDataUri as na, getColumnAtX as nc, DocumentApiAdapterError as ni, isStructuralInsertInput as nl, getProtectionStorage as nn, findChildren$1 as no, insertParagraphAtEnd as nr, cleanSchemaItem as ns, enumeratePprChanges as nt, getLiveDocumentCounts as o, htmlHandler as oa, getColumnX as oc, pruneSessionDeletedNotesPart as oi, PROPERTY_REGISTRY as ol, ensureSettingsRoot as on, getMarksFromSelection as oo, resolveInlineInsertPosition as or, AllSelection as os, commitLiveStorySessionRuntimes as ot, findAdjacentSequence as p, embedSliceInHtml as pa, expandRunsForInlineNewlines as pc, getDefaultFontFamilyOptions as pi, DEFAULT_PLACEMENT as pl, readEndnotePosition as pn, collectChangedRangesThroughTransactions as po, readTextAtResolvedRange as pr, AddMarkStep as ps, getTrackChanges as pt, buildTrackedChangeCanonicalIdMap as q, closeHistory as qa, TrackDeleteMarkName as qc, sequenceFieldAttrsFromParsed as qi, writeSectPrPageBorders as qn, getSchemaTypeNameByName as qo, toFlowBlocks as qr, hasExplicitSdtContainerKey as qs, clearHeaderFooterRefMutation as qt, getWordStatistics as r, createDocFromHTML as ra, getColumnGeometry as rc, BODY_STORY_KEY as ri, buildStructuralReceipt as rl, isReadOnlyProtectionRuntimeEnforced as rn, getActiveFormatting as ro, paginate as rr, getSchemaTypeByName as rs, getTextAdapter as rt, listItemProjectionToInfo as s, inputRulesPlugin as sa, normalizeColumnLayout as sc, buildDocumentFontOptions as si, INLINE_PROPERTY_BY_KEY as sl, hasOddEvenHeadersFooters as sn, getSelectionFormattingState as so, resolveTextTarget as sr, EditorState as ss, registerLiveStorySessionRuntime as st, SuperConverter as t, markdownToPmFragment as ta, columnRenderLayoutsEqual as tc, createStoryEditor as ti, isStructuralReplaceInput as tl, buildAllowedIdentifierSetFromEditor as tn, posToDOMRect as to, findCandidateByPos as tr, getNodeType as ts, projectInternalTrackChangeType as tt, computeSequenceId as u, SUPERDOC_MEDIA_MIME as ua, resolveColumnMode as uc, fontOfferingRenderStack as ui, isStoryLocator as ul, readEndnoteNumberFormat as un, calculateInlineRunPropertiesPlugin as uo, scopeByRange as ur, PluginKey as us, TrackChangesBasePlugin as ut, getSequenceFromTarget as v, markerTextToBulletStyle as va, normalizeBaselineShift as vc, buildFontReport as vi, DELETABLE_BLOCK_NODE_TYPES as vl, readSectionNoteConfigs as vn, CellSelection as vo, pmPositionToTextOffset as vr, Transform as vs, footnotesGetWrapper as vt, buildMutationSuccess as w, changeListLevel as wa, calculateJustifySpacing as wc, resolvePhysicalFamily as wi, Fragment as wl, compoundMutation as wn, deleteColumn as wo, buildBlockIndex as wr, replaceStep as ws, enumerateEffectiveNoteEntries as wt, resolveBlocksInRange as x, numberingPartDescriptor as xa, parseInsetClipPathForScale as xc, DEFAULT_FONT_MEASURE_CONTEXT as xi, simpleStringHash as xl, setDefaultTableStyle as xn, addColumnBefore as xo, clearIndexCache as xr, dropPoint as xs, footnotesRemoveWrapper as xt, isFirstInSequence as y, numberingInfoToOrderedStyle as ya, resolveBaseFontSizeForVerticalText as yc, bumpFontConfigVersion as yi, DocumentApiValidationError as yl, readSettingsRoot as yn, TableMap as yo, resolveTextRangeInBlock as yr, canJoin as ys, footnotesInsertWrapper as yt, updateSdtPrChild as z, PlanError as za, effectiveTableCellSpacing as zc, registeredHandlers as zi, readSectPrPageSetup as zn, keydownHandler as zo, toFiniteNumber as zr, buildPageRefAnchorMap as zs, exportSubEditorToPart as zt };

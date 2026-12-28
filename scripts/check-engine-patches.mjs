@@ -246,7 +246,12 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && source.includes('const styleEl = tempDiv.querySelector("style");')
+      && source.includes('const css = styleEl ? styleEl.innerHTML : "";')
+      && source.includes('function handleClipboardImagePaste(')
+      && source.includes('const ALLOWED_CLIPBOARD_IMAGE_MIME_TYPES = new Set([')
+      && source.includes('const MAX_CLIPBOARD_IMAGE_BYTES = 25 * 1024 * 1024;'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
