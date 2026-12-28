@@ -114,6 +114,9 @@ for (const chunk of layoutChunks) {
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('if (nodeBefore?.type.name === "image") return null;')
+      && source.includes('var isDeletableInlineNodeBefore =')
+      && source.includes('var deletableInlineDeleteRangeInRun =')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
