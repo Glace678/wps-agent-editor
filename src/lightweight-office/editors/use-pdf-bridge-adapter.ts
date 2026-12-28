@@ -60,6 +60,8 @@ export interface UsePdfBridgeAdapterOptions {
   setTextLayerVersion: Dispatch<SetStateAction<number>>
   setRenderDispatchTick: Dispatch<SetStateAction<number>>
   applyMutationResult: (result: PdfMutationResult) => void
+  setDirty?: (dirty: boolean) => void
+  onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
   eligibleFontFaces: SystemFontFace[]
   selectFontFace: (family: string, bold: boolean, italic: boolean) => SystemFontFace
   upsertText: (client: MuPdfWorkerClient, record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
@@ -581,10 +583,29 @@ export function createPdfBridgeAdapter(
       .catch(() => { /* best effort refresh */ })
   }
 
+  const syncJournalDirty = async (
+    ctx: UsePdfBridgeAdapterOptions,
+    client: MuPdfWorkerClient,
+  ): Promise<void> => {
+    if (!ctx.setDirty || typeof client.getJournalState !== 'function') {
+      return
+    }
+    try {
+      const state = await client.getJournalState()
+      if (ctx.clientRef.current !== client) {
+        return
+      }
+      ctx.onJournalState?.({ canUndo: state.canUndo, canRedo: state.canRedo })
+      ctx.setDirty(state.dirty)
+    } catch {
+      // Best-effort sync on queue drain; must not mask the primary operation result.
+    }
+  }
+
   const enqueueAgentMutation = (
     ctx: UsePdfBridgeAdapterOptions,
     client: MuPdfWorkerClient,
-    work: () => Promise<DocumentEditResult>,
+    work: (applyResult: (result: PdfMutationResult) => void) => Promise<DocumentEditResult>,
   ): Promise<DocumentEditResult> => {
     let resolveOuter!: (value: DocumentEditResult) => void
     let rejectOuter!: (reason: unknown) => void
@@ -594,16 +615,32 @@ export function createPdfBridgeAdapter(
     })
     ctx.queuedEditsRef.current += 1
     const run = async () => {
+      let appliedMutation = false
+      const applyResult = (result: PdfMutationResult) => {
+        appliedMutation = true
+        ctx.applyMutationResult(result)
+      }
+      let settled: { ok: true; value: DocumentEditResult } | { ok: false; error: unknown }
       try {
         if (ctx.clientRef.current !== client) {
-          resolveOuter({ success: false, changed: false, error: 'PDF changed before edit could run' })
-          return
+          settled = { ok: true, value: { success: false, changed: false, error: 'PDF changed before edit could run' } }
+        } else {
+          settled = { ok: true, value: await work(applyResult) }
         }
-        resolveOuter(await work())
       } catch (cause) {
-        rejectOuter(cause)
+        settled = { ok: false, error: cause }
       } finally {
-        if (ctx.clientRef.current === client) ctx.queuedEditsRef.current -= 1
+        if (ctx.clientRef.current === client) {
+          ctx.queuedEditsRef.current -= 1
+          if (ctx.queuedEditsRef.current === 0 && !appliedMutation) {
+            await syncJournalDirty(ctx, client)
+          }
+        }
+      }
+      if (settled.ok) {
+        resolveOuter(settled.value)
+      } else {
+        rejectOuter(settled.error)
       }
     }
     // Chain back onto mutationQueueRef so concurrent UI edits and Ctrl+S save
@@ -637,10 +674,10 @@ export function createPdfBridgeAdapter(
       const ctx = getOptions()
       const client = ctx.clientRef.current
       if (!client || typeof client.endBatch !== 'function') return
-      await enqueueAgentMutation(ctx, client, async () => {
+      await enqueueAgentMutation(ctx, client, async (applyResult) => {
         const result = await client.endBatch()
         if (ctx.clientRef.current === client) {
-          ctx.applyMutationResult(result)
+          applyResult(result)
         }
         return { success: true, changed: false }
       })
@@ -652,16 +689,20 @@ export function createPdfBridgeAdapter(
       const client = ctx.clientRef.current
       if (!client || typeof client.undo !== 'function') return false
 
-      const res = await enqueueAgentMutation(ctx, client, async () => {
+      const res = await enqueueAgentMutation(ctx, client, async (applyResult) => {
         let remaining = count
         let lastUndoResult: PdfMutationResult | null = null
         while (remaining > 0) {
           if (ctx.clientRef.current !== client) break
           try {
             ctx.editEpochRef.current += 1
-            const undoResult = await client.undo()
+            const undoResult = await client.undo({ discardRedo: true, rollbackActiveBatch: true })
             if (!undoResult) break
             lastUndoResult = undoResult
+            if (undoResult.batchRolledBack === true) {
+              remaining = 0
+              break
+            }
             remaining -= 1
             if (remaining > 0 && undoResult.canUndo === false) break
           } catch {
@@ -669,7 +710,7 @@ export function createPdfBridgeAdapter(
           }
         }
         if (ctx.clientRef.current === client) {
-          if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
+          if (lastUndoResult) applyResult(lastUndoResult)
           for (const pageIndex of new Set(mutatedBodyPages)) {
             refreshPage(client, pageIndex)
           }
@@ -719,7 +760,7 @@ export function createPdfBridgeAdapter(
       if (!ctx.canAnnotate) return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
       if (!search) return Promise.resolve({ success: false, changed: false, error: 'Empty search string' })
 
-      return enqueueAgentMutation(ctx, client, async () => {
+      return enqueueAgentMutation(ctx, client, async (applyResult) => {
         // Phase 1: Pre-scan all non-draft text annotations and target page paragraphs with zero mutations.
         const blockFilter = typeof options?.blockIndex === 'number' && Number.isFinite(options.blockIndex)
           ? Math.floor(options.blockIndex)
@@ -1109,7 +1150,7 @@ export function createPdfBridgeAdapter(
                 error: 'PDF changed during edit',
               }
             }
-            ctx.applyMutationResult(result)
+            applyResult(result)
             for (const pageIndex of mutatedBodyPages) {
               refreshPage(client, pageIndex)
             }
@@ -1148,7 +1189,7 @@ export function createPdfBridgeAdapter(
               if (ctx.clientRef.current === client) {
                 ctx.editEpochRef.current += 1
               }
-              const undoResult = await client.undo()
+              const undoResult = await client.undo({ discardRedo: true })
               if (!undoResult) break
               lastUndoResult = undoResult
               remaining -= 1
@@ -1158,7 +1199,7 @@ export function createPdfBridgeAdapter(
             }
           }
           if (ctx.clientRef.current === client) {
-            if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
+            if (lastUndoResult) applyResult(lastUndoResult)
             for (const pageIndex of mutatedBodyPages) {
               refreshPage(client, pageIndex)
             }
@@ -1198,7 +1239,7 @@ export function createPdfBridgeAdapter(
                   error: 'PDF changed during edit',
                 }
               }
-              ctx.applyMutationResult(result)
+              applyResult(result)
               totalReplaced += step.count
               updatedPages.add(step.pageIndex + 1)
             } else {
@@ -1218,7 +1259,7 @@ export function createPdfBridgeAdapter(
                   error: 'PDF changed during edit',
                 }
               }
-              ctx.applyMutationResult(result)
+              applyResult(result)
               refreshPage(client, step.pageIndex)
               totalReplaced += step.count
               updatedPages.add(step.pageIndex + 1)
@@ -1254,7 +1295,7 @@ export function createPdfBridgeAdapter(
       const trimmed = text.trim()
       if (!trimmed) return Promise.resolve({ success: false, changed: false, error: 'Empty text' })
 
-      return enqueueAgentMutation(ctx, client, async () => {
+      return enqueueAgentMutation(ctx, client, async (applyResult) => {
         const total = ctx.pagesRef.current.length
         const pageIndex = position === 'start'
           ? 0
@@ -1304,7 +1345,7 @@ export function createPdfBridgeAdapter(
             error: 'PDF changed during edit',
           }
         }
-        ctx.applyMutationResult(result)
+        applyResult(result)
         cachedExtractRef.current = null
         return { success: true, changed: true, page: pageIndex + 1, appliedSteps: 1 }
       })

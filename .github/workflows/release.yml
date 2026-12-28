@@ -101,6 +101,7 @@ jobs:
             libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
             libxdo-dev patchelf xvfb dbus-x11 xdg-utils
       - run: npm ci
+      - run: npm run check:engine-patches
       - name: Prepare target esbuild sidecar
         run: npm run prepare:sidecar -- --target ${{ matrix.target }}
       - name: Audit package inputs and size budgets

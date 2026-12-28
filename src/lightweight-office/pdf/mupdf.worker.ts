@@ -2,9 +2,9 @@ import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type Pd
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
-import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
+import { canRedoJournal, getJournalStepCount, journalState, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractPagesFromBuffer, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, undoJournalOperation, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -26,8 +26,10 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
     && request.type !== 'searchText'
     && request.type !== 'renderStampPreview'
     && request.type !== 'warmup'
+    && request.type !== 'trimStore'
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
+    && request.type !== 'cancelPageLinks'
     && request.type !== 'cancelSearch'
     && request.type !== 'cancelExtractText'
 }
@@ -35,12 +37,13 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
 function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'render') return request.priority === 'low' ? 2 : 0
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
-  if (request.type === 'loadPageLinks') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'loadPageLinks') return request.priority === 'low' ? 4 : 2
   if (request.type === 'loadOutline') return 2
   if (request.type === 'renderStampPreview') return 2
-  if (request.type === 'searchText') return 4
-  if (request.type === 'extractText') return 5
-  return 6
+  if (request.type === 'searchText') return 5
+  if (request.type === 'extractText') return 6
+  if (request.type === 'trimStore') return 7
+  return 7
 }
 
 function scheduleMacrotask(callback: () => void): void {
@@ -98,6 +101,15 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   await initializeMuPdf()
   if (request.type === 'warmup') {
     return { result: { ready: true } }
+  }
+  if (request.type === 'trimStore') {
+    const percent = typeof request.percent === 'number' && Number.isFinite(request.percent)
+      ? Math.min(Math.max(Math.round(request.percent), 0), 100)
+      : 0
+    const trimmed = trimStore(percent)
+    renderedPixelsSinceTrim = 0
+    renderCountSinceTrim = 0
+    return { result: { trimmed } }
   }
   if (request.type === 'optimizeSavedPdf') {
     let secret = request.password
@@ -494,20 +506,21 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+    let batchRolledBack = false
     if (request.type === 'undo') {
-      if (!state.document.canUndo()) {
-        throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
-      }
-      state.document.undo()
-      state.hasSelectableText = 'unknown'
-      state.selectableTextProbedThroughPage = 0
+      const undoOutcome = undoJournalOperation(state, {
+        discardRedo: request.discardRedo,
+        rollbackActiveBatch: request.rollbackActiveBatch,
+      })
+      batchRolledBack = undoOutcome.batchRolledBack
     }
-    if (request.type === 'redo' && state.document.canRedo()) {
+    if (request.type === 'redo' && canRedoJournal(state)) {
       state.document.redo()
       state.hasSelectableText = 'unknown'
       state.selectableTextProbedThroughPage = 0
     }
-    const result = mutationResult(state, { fullRebuild: true, includePages: true })
+    const baseResult = mutationResult(state, { fullRebuild: true, includePages: true })
+    const result = batchRolledBack ? { ...baseResult, batchRolledBack: true } : baseResult
     return {
       result,
       transfer: mutationTransfer(result),
@@ -524,6 +537,9 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       result,
       transfer: mutationTransfer(result),
     }
+  }
+  if (request.type === 'getJournalState') {
+    return { result: journalState(state) }
   }
   if (request.type === 'save') {
     const result = saveDocument(state, {
@@ -667,6 +683,26 @@ function cancelQueuedTextLayers(
   }
 }
 
+function cancelQueuedPageLinks(
+  documentId: string,
+  pages?: readonly number[],
+  keepPages?: readonly number[],
+): void {
+  const cancelSet = pages !== undefined ? new Set(pages) : null
+  const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'loadPageLinks' || existing.documentId !== documentId) continue
+    const shouldCancel = (cancelSet !== null && cancelSet.has(existing.pageIndex))
+      || (keepSet !== null && !keepSet.has(existing.pageIndex))
+      || (cancelSet === null && keepSet === null)
+    if (shouldCancel) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'page-links-cancelled', 'Cancelled by a newer viewport')
+    }
+  }
+}
+
 function isBetterReadCandidate(candidate: PdfWorkerRequest, best: PdfWorkerRequest): boolean {
   const candidatePriority = readRequestPriority(candidate)
   const bestPriority = readRequestPriority(best)
@@ -786,6 +822,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     cancelQueuedTextLayers(request.documentId, request.pages, request.keepPages)
     return
   }
+  if (request.type === 'cancelPageLinks') {
+    cancelQueuedPageLinks(request.documentId, request.pages, request.keepPages)
+    return
+  }
   if (request.type === 'cancelSearch') {
     recordLatestSearchEpoch(request.documentId, request.minEpoch)
     cancelQueuedSearches(request.documentId, request.minEpoch)
@@ -826,6 +866,18 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       ) {
         pendingQueue.splice(i, 1)
         postError(existing, 'text-layer-cancelled', 'Superseded by a newer text layer request')
+      }
+    }
+  } else if (request.type === 'loadPageLinks') {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      const existing = pendingQueue[i]
+      if (
+        existing.type === 'loadPageLinks'
+        && existing.documentId === request.documentId
+        && existing.pageIndex === request.pageIndex
+      ) {
+        pendingQueue.splice(i, 1)
+        postError(existing, 'page-links-cancelled', 'Superseded by a newer page links request')
       }
     }
   } else if (request.type === 'open') {

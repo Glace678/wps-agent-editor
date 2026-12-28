@@ -25,6 +25,15 @@ export interface OpenDocumentState {
   saveCheckpointJournalSteps?: number
   /** Active batch nesting depth; while > 0 automatic journal checkpoints are deferred until endBatch. */
   journalCheckpointDeferDepth?: number
+  /** True while an outer compound MuPDF journal operation is open for the active batch. */
+  journalBatchOperationOpen?: boolean
+  /** Journal position recorded when the outermost batch began. */
+  journalBatchStartPosition?: number
+  /**
+   * Logical upper bound on redoable journal position after a rolled-back batch.
+   * Clamps `canRedo` and `redo` until the next committed mutation natively truncates the tail.
+   */
+  maxJournalRedoPosition?: number | null
   fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>

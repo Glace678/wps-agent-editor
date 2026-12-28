@@ -4,6 +4,7 @@ import type {
   PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
+  PdfJournalState,
   PdfMarkupAnnotationRecord,
   PdfMutationResult,
   PdfNoteAnnotationRecord,
@@ -111,6 +112,15 @@ function stitchExtractTextChunks(
     if (i === 0) flagSuffix = parsed.flagSuffix
     totalMatches += parsed.matchCount
     if (parsed.body.length > 0) bodies.push(parsed.body)
+  }
+  if (totalPages <= 0) {
+    return '[PDF Document: 0 pages]'
+  }
+  if (startPage > endPage) {
+    if (searchQuery) {
+      return `[PDF Search "${searchQuery}": 0 matching page(s) in 0 pages of ${totalPages}${flagSuffix}]`
+    }
+    return `[PDF Document: 0 pages of ${totalPages}${flagSuffix}]`
   }
   if (searchQuery) {
     const header = `[PDF Search "${searchQuery}": ${totalMatches} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
@@ -804,7 +814,8 @@ export class MuPdfWorkerClient {
     }
     const searchQuery = options?.search?.trim() ?? ''
     const chunks: string[] = []
-    for (let chunkStart = startPage; chunkStart <= endPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
+    let effectiveEndPage = endPage
+    for (let chunkStart = startPage; chunkStart <= effectiveEndPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
       if (signal?.aborted) {
         throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
       }
@@ -814,7 +825,14 @@ export class MuPdfWorkerClient {
       if (this.documentEpoch !== startEpoch) {
         throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
       }
-      const chunkEnd = Math.min(endPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
+      const currentTotalPages = this.documentPageCount
+      if (currentTotalPages !== null) {
+        effectiveEndPage = Math.min(effectiveEndPage, currentTotalPages)
+      }
+      if (chunkStart > effectiveEndPage) {
+        break
+      }
+      const chunkEnd = Math.min(effectiveEndPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
       const chunk = await this.request<string>(
         {
           type: 'extractText',
@@ -841,7 +859,9 @@ export class MuPdfWorkerClient {
     if (plain) {
       return chunks.filter((chunk) => chunk.length > 0).join('\n\n')
     }
-    return stitchExtractTextChunks(chunks, startPage, endPage, totalPages, searchQuery)
+    const finalTotalPages = this.documentPageCount !== null ? this.documentPageCount : totalPages
+    const finalEndPage = Math.min(effectiveEndPage, finalTotalPages)
+    return stitchExtractTextChunks(chunks, startPage, finalEndPage, finalTotalPages, searchQuery)
   }
 
   private isSearchCancelled(epoch: number | undefined, startCancelGen: number, mySeq: number): boolean {
@@ -1152,6 +1172,71 @@ export class MuPdfWorkerClient {
     }
   }
 
+  cancelPageLinks(options?: { pages?: number[]; keepPages?: number[] }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const cancelSet = options?.pages !== undefined ? new Set(options.pages) : null
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'loadPageLinks' || pending.pageIndex === undefined) continue
+      const shouldCancel = (cancelSet !== null && cancelSet.has(pending.pageIndex))
+        || (keepSet !== null && !keepSet.has(pending.pageIndex))
+        || (cancelSet === null && keepSet === null)
+      if (shouldCancel) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        if (pending.promise && this.pageLinksCache.get(pending.pageIndex) === pending.promise) {
+          this.pageLinksCache.delete(pending.pageIndex)
+        }
+        pending.reject(new MuPdfClientError('page-links-cancelled', 'Cancelled by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelPageLinks',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        pages: options?.pages,
+        keepPages: options?.keepPages,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
+  }
+
+  /**
+   * Prune client-side cached text-layer and page-link promises for off-screen
+   * pages so hidden eviction frees their retained JS objects as well.
+   */
+  evictOffscreenCaches(keepPages?: readonly number[]): number {
+    const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+    let evicted = 0
+    for (const pageIndex of [...this.textLayerCache.keys()]) {
+      if (keepSet && keepSet.has(pageIndex)) continue
+      this.textLayerCache.delete(pageIndex)
+      evicted += 1
+    }
+    for (const pageIndex of [...this.pageLinksCache.keys()]) {
+      if (keepSet && keepSet.has(pageIndex)) continue
+      this.pageLinksCache.delete(pageIndex)
+      evicted += 1
+    }
+    return evicted
+  }
+
+  /**
+   * Ask the MuPDF worker to shrink its shared internal decode/resource store
+   * via a lightweight, low-priority, non-barrier read request.
+   */
+  trimStore(percent = 0): Promise<{ trimmed: boolean }> {
+    if (this.disposed || this.workerFailed || this.degraded) {
+      return Promise.resolve({ trimmed: false })
+    }
+    const clampedPercent = Number.isFinite(percent)
+      ? Math.min(Math.max(Math.round(percent), 0), 100)
+      : 0
+    return this.request<{ trimmed: boolean }>({ type: 'trimStore', percent: clampedPercent })
+  }
+
   /** 正文行被替换后，该页文字层已失效，必须丢弃缓存以便重新提取。 */
   invalidateTextLayer(pageIndex: number): void {
     this.textLayerCache.delete(pageIndex)
@@ -1354,8 +1439,16 @@ export class MuPdfWorkerClient {
     }
   }
 
-  async undo(): Promise<PdfMutationResult> {
-    const result = await this.request<PdfMutationResult>({ type: 'undo' }, [], true)
+  async undo(options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      {
+        type: 'undo',
+        ...(options?.discardRedo ? { discardRedo: true } : {}),
+        ...(options?.rollbackActiveBatch ? { rollbackActiveBatch: true } : {}),
+      },
+      [],
+      true,
+    )
     this.invalidateAllTextLayers()
     return result
   }
@@ -1599,6 +1692,10 @@ export class MuPdfWorkerClient {
 
   endBatch(): Promise<PdfMutationResult> {
     return this.request({ type: 'endBatch' }, [], true)
+  }
+
+  getJournalState(): Promise<PdfJournalState> {
+    return this.request({ type: 'getJournalState' })
   }
 
   dispose(): void {

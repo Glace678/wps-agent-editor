@@ -1,4 +1,55 @@
 use super::*;
+use tauri::Manager;
+
+/// Computes the serialization key for `AgentRuntime::document_locks`.
+/// Uses the window's normalized canonical active document path (`doc:<path_key>`)
+/// so multiple windows editing the same physical document serialize, falling
+/// back to `win:<window_label>` for untitled drafts without a registered path.
+pub(super) fn document_lock_key_for_path(
+    window_label: &str,
+    active_path_key: Option<&str>,
+) -> String {
+    match active_path_key.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(path_key) => format!("doc:{path_key}"),
+        None => format!("win:{window_label}"),
+    }
+}
+
+/// Resolves `(lock_key, active_path_key)` synchronously from `AppState` so no
+/// `AppState::current_files` lock is ever held across an `.await`.
+pub(super) fn resolve_document_lock_key(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+) -> (String, Option<String>) {
+    let active_path_key =
+        state.and_then(|app_state| app_state.active_document_path_key(window_label));
+    let lock_key = document_lock_key_for_path(window_label, active_path_key.as_deref());
+    (lock_key, active_path_key)
+}
+
+pub(super) fn is_document_write_tool(tool: &str) -> bool {
+    is_document_tool(tool) && tool != "read_document"
+}
+
+pub(super) fn should_notify_peer_windows_after_tool(
+    tool: &str,
+    outcome: &AppResult<Value>,
+) -> bool {
+    if !is_document_write_tool(tool) {
+        return false;
+    }
+    let Ok(value) = outcome else {
+        return false;
+    };
+    let succeeded = value
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !succeeded {
+        return false;
+    }
+    value.get("changed").and_then(Value::as_bool) != Some(false)
+}
 
 /// How the wait for a renderer document result ended (wps_06 B1).
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -234,13 +285,18 @@ impl AgentRuntime {
     }
 
     /// Serialization primitive shared by every agent editing the same
-    /// document (wps_06 C3).
-    pub(super) async fn document_lock(&self, window_label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.document_locks
-            .lock()
-            .entry(window_label.to_owned())
-            .or_default()
-            .clone()
+    /// document (wps_06 C3). Uses weak references and prunes dead entries on
+    /// acquisition so opening many documents never grows `document_locks`
+    /// without bound.
+    pub(super) async fn document_lock(&self, lock_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.document_locks.lock();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(lock_key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(lock_key.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Time the renderer is given to execute and confirm a document command.
@@ -281,13 +337,13 @@ impl AgentRuntime {
 
     async fn acquire_document_lock(
         &self,
-        window_label: &str,
+        lock_key: &str,
         cancellation: &CancellationToken,
     ) -> AppResult<tokio::sync::OwnedMutexGuard<()>> {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
-        let lock = self.document_lock(window_label).await;
+        let lock = self.document_lock(lock_key).await;
         let queued = lock.lock_owned();
         tokio::pin!(queued);
         tokio::select! {
@@ -341,11 +397,16 @@ impl AgentRuntime {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
-        // Queue behind any other agent's tool call on this document so
-        // concurrent edits cannot interleave or lose updates (wps_06 C3).
-        let document_guard = self
-            .acquire_document_lock(window.label(), cancellation)
-            .await?;
+        // Read the active document path synchronously and drop AppState's
+        // current_files lock before awaiting the async document lock.
+        let (lock_key, active_path_key) = {
+            let state = window.try_state::<crate::state::AppState>();
+            resolve_document_lock_key(state.as_deref(), window.label())
+        };
+        // Queue behind any other agent's tool call on this physical document
+        // (or window fallback for untitled drafts) so concurrent edits across
+        // windows cannot interleave or lose updates (wps_06 C3).
+        let document_guard = self.acquire_document_lock(&lock_key, cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
@@ -379,7 +440,7 @@ impl AgentRuntime {
         let result = await_document_result(receiver, approval_wait_rx, cancellation).await;
         drop(_pending_guard);
 
-        finalize_document_tool_outcome(
+        let outcome = finalize_document_tool_outcome(
             document_guard,
             result,
             DocumentOperationMeta {
@@ -400,7 +461,20 @@ impl AgentRuntime {
                     log::debug!("ignoring lw:agent-cancel emit failure for {target:?}: {error}");
                 }
             },
-        )
+        );
+        if should_notify_peer_windows_after_tool(&call.tool, &outcome) {
+            if let Some(path_key) = active_path_key.as_deref() {
+                if let Some(state) = window.try_state::<crate::state::AppState>() {
+                    state.notify_peer_windows_by_path_key(
+                        window,
+                        path_key,
+                        "agent-write",
+                        Some(&call.tool),
+                    );
+                }
+            }
+        }
+        outcome
     }
 }
 
@@ -1236,5 +1310,282 @@ mod tests {
             .expect_err("oversized result should still return RESPONSE_TOO_LARGE");
         assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
         assert!(runtime.pending_documents.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cross_window_same_canonical_path_shares_mutex_with_max_concurrency_one() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+        let shared = temp.path().join("shared.docx");
+        std::fs::write(&shared, b"docx-content").unwrap();
+        let canonical = std::fs::canonicalize(&shared).unwrap();
+        // Register window-1 with canonical path and window-2 with a non-normalized
+        // equivalent path (`./shared.docx`) to verify normalization unifies keys.
+        let non_canonical = temp.path().join(".").join("shared.docx");
+
+        state.set_window_current_file(
+            "window-1",
+            Some(crate::files::models::GrantedPath {
+                path: canonical.to_string_lossy().into_owned(),
+                grant_id: "g-1".to_owned(),
+            }),
+        );
+        state.set_window_current_file(
+            "window-2",
+            Some(crate::files::models::GrantedPath {
+                path: non_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-2".to_owned(),
+            }),
+        );
+
+        let (key_1, path_1) = resolve_document_lock_key(Some(&state), "window-1");
+        let (key_2, path_2) = resolve_document_lock_key(Some(&state), "window-2");
+        assert!(key_1.starts_with("doc:"));
+        assert_eq!(key_1, key_2);
+        assert_eq!(path_1, path_2);
+
+        // AppState::current_files must not be locked after key resolution.
+        assert!(state.current_files.try_lock().is_some());
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let lock_1 = runtime.document_lock(&key_1).await;
+        let lock_2 = runtime.document_lock(&key_2).await;
+        assert!(
+            Arc::ptr_eq(&lock_1, &lock_2),
+            "different window labels pointing to the same canonical path must share one mutex"
+        );
+        drop(lock_1);
+        drop(lock_2);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let run_window = |rt: Arc<AgentRuntime>,
+                          key: String,
+                          active: Arc<AtomicUsize>,
+                          peak: Arc<AtomicUsize>| async move {
+            let cancel = CancellationToken::new();
+            let _guard = rt.acquire_document_lock(&key, &cancel).await.unwrap();
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+        };
+
+        let t1 = tokio::spawn(run_window(
+            Arc::clone(&runtime),
+            key_1,
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+        ));
+        let t2 = tokio::spawn(run_window(
+            Arc::clone(&runtime),
+            key_2,
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+        ));
+        let (r1, r2) = tokio::join!(t1, t2);
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "max concurrent document tool executions on the same physical file must be 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_filename_in_different_directories_do_not_block_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+        let dir_a = temp.path().join("dirA");
+        let dir_b = temp.path().join("dirB");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let doc_a = dir_a.join("doc.docx");
+        let doc_b = dir_b.join("doc.docx");
+        std::fs::write(&doc_a, b"a").unwrap();
+        std::fs::write(&doc_b, b"b").unwrap();
+
+        state.set_window_current_file(
+            "window-a",
+            Some(crate::files::models::GrantedPath {
+                path: doc_a.to_string_lossy().into_owned(),
+                grant_id: "ga".to_owned(),
+            }),
+        );
+        state.set_window_current_file(
+            "window-b",
+            Some(crate::files::models::GrantedPath {
+                path: doc_b.to_string_lossy().into_owned(),
+                grant_id: "gb".to_owned(),
+            }),
+        );
+
+        let (key_a, _) = resolve_document_lock_key(Some(&state), "window-a");
+        let (key_b, _) = resolve_document_lock_key(Some(&state), "window-b");
+        assert_ne!(key_a, key_b);
+
+        let runtime = AgentRuntime::default();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let _guard_a = runtime
+            .acquire_document_lock(&key_a, &cancel_a)
+            .await
+            .unwrap();
+        // Second window pointing to /dirB/doc.docx acquires immediately without blocking.
+        let guard_b = tokio::time::timeout(
+            Duration::from_millis(100),
+            runtime.acquire_document_lock(&key_b, &cancel_b),
+        )
+        .await
+        .expect("different directories with same filename must not block each other")
+        .unwrap();
+        drop(guard_b);
+    }
+
+    #[tokio::test]
+    async fn untitled_draft_falls_back_to_window_scoped_lock_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let (key_1, path_1) = resolve_document_lock_key(Some(&state), "draft-1");
+        let (key_2, path_2) = resolve_document_lock_key(Some(&state), "draft-2");
+        assert_eq!(key_1, "win:draft-1");
+        assert_eq!(key_2, "win:draft-2");
+        assert!(path_1.is_none());
+        assert!(path_2.is_none());
+
+        let runtime = AgentRuntime::default();
+        let cancel = CancellationToken::new();
+        let _guard_1 = runtime
+            .acquire_document_lock(&key_1, &cancel)
+            .await
+            .unwrap();
+        let _guard_2 = tokio::time::timeout(
+            Duration::from_millis(100),
+            runtime.acquire_document_lock(&key_2, &cancel),
+        )
+        .await
+        .expect("different untitled windows must not block each other")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_second_window_waiting_for_shared_doc_lock_returns_cancelled_without_leak() {
+        let runtime = Arc::new(AgentRuntime::default());
+        let shared_key = document_lock_key_for_path("win-1", Some("/ws/shared.docx"));
+        let cancel_1 = CancellationToken::new();
+        let cancel_2 = CancellationToken::new();
+
+        let guard_1 = runtime
+            .acquire_document_lock(&shared_key, &cancel_1)
+            .await
+            .unwrap();
+
+        let rt_2 = Arc::clone(&runtime);
+        let key_2 = shared_key.clone();
+        let cancel_2_clone = cancel_2.clone();
+        let waiter =
+            tokio::spawn(async move { rt_2.acquire_document_lock(&key_2, &cancel_2_clone).await });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "second window must wait while first window holds shared document lock"
+        );
+
+        // Cancel the waiting second window -> must immediately return cancelled_error().
+        cancel_2.cancel();
+        let waiter_err = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("cancelled waiter must exit promptly")
+            .expect("waiter task should not panic")
+            .expect_err("cancelled waiter must return error");
+        assert_eq!(waiter_err.code, provider::cancelled_error().code);
+
+        // Release first window's lock -> lock must not be leaked; a third caller acquires immediately.
+        drop(guard_1);
+        let cancel_3 = CancellationToken::new();
+        let guard_3 = tokio::time::timeout(
+            Duration::from_millis(200),
+            runtime.acquire_document_lock(&shared_key, &cancel_3),
+        )
+        .await
+        .expect("lock must not leak after cancelling a waiter")
+        .unwrap();
+        drop(guard_3);
+    }
+
+    #[tokio::test]
+    async fn unused_document_locks_are_pruned_via_weak_references() {
+        let runtime = AgentRuntime::default();
+        let key_a = document_lock_key_for_path("win-1", Some("/ws/doc-a.docx"));
+        let key_b = document_lock_key_for_path("win-2", Some("/ws/doc-b.docx"));
+        let cancel = CancellationToken::new();
+
+        {
+            let _guard_a = runtime
+                .acquire_document_lock(&key_a, &cancel)
+                .await
+                .unwrap();
+            assert!(runtime.document_locks.lock().contains_key(&key_a));
+        }
+
+        // Once guard_a is dropped, acquiring another lock prunes the dead weak entry for key_a.
+        let _guard_b = runtime
+            .acquire_document_lock(&key_b, &cancel)
+            .await
+            .unwrap();
+        {
+            let locks = runtime.document_locks.lock();
+            assert!(
+                !locks.contains_key(&key_a),
+                "dead weak document_locks entry must be pruned on subsequent lock acquisition"
+            );
+            assert!(locks.contains_key(&key_b));
+        }
+    }
+
+    #[test]
+    fn should_notify_peer_windows_only_on_successful_write_tools() {
+        assert!(!should_notify_peer_windows_after_tool(
+            "read_document",
+            &Ok(json!({ "success": true })),
+        ));
+        assert!(!should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Ok(json!({ "success": false, "outcomeUnknown": true })),
+        ));
+        assert!(!should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Ok(json!({ "success": true, "changed": false })),
+        ));
+        assert!(!should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Err(provider::cancelled_error()),
+        ));
+        assert!(should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Ok(json!({ "success": true })),
+        ));
+        assert!(should_notify_peer_windows_after_tool(
+            "set_cell_value",
+            &Ok(json!({ "success": true, "changed": true })),
+        ));
     }
 }
