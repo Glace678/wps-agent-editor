@@ -859,3 +859,236 @@ fn guardian_startup_loads_secret_from_key_file_and_rejects_missing_or_invalid_ke
     write_guardian_secret(&paths, TEST_SECRET).unwrap();
     assert!(load_guardian_secret_from_state_path(&wrong_name).is_err());
 }
+
+#[test]
+fn backup_cleanup_target_falls_back_safely_for_non_payload_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    let tx_dir = paths.backups.join(&state.transaction_id);
+
+    assert_eq!(backup_cleanup_target(&state.backup_path), tx_dir.as_path());
+    assert_ne!(
+        backup_cleanup_target(&state.backup_path),
+        paths.backups.as_path()
+    );
+
+    let non_payload = tx_dir.join("other");
+    assert_eq!(backup_cleanup_target(&non_payload), non_payload.as_path());
+    assert_eq!(
+        backup_cleanup_target(&paths.backups),
+        paths.backups.as_path()
+    );
+    assert_eq!(
+        backup_cleanup_target(Path::new("payload")),
+        Path::new("payload")
+    );
+}
+
+#[test]
+fn prepared_transaction_guard_aborts_unaborted_persisted_state_on_implicit_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"backup-payload").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+    persist(&paths, &state);
+
+    {
+        let mut guard = PreparedTransactionGuard::new(&paths);
+        guard.track_backup(state.backup_path.clone());
+        guard.track_guardian(state.guardian_path.clone());
+        guard.mark_secret_written();
+        guard.track_state(state.clone(), TEST_SECRET.to_owned());
+        // Simulate an early `?` return (e.g. validate_storage_scope or verify_guardian_payload).
+    }
+
+    let stored = read_state(&paths.state).unwrap();
+    assert_eq!(stored.stage, HealthStage::Aborted);
+    assert!(paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(paths.backups.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn prepared_transaction_guard_cleans_backup_guardian_and_secret_on_early_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"backup-payload").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+    write_guardian_secret(&paths, TEST_SECRET).unwrap();
+
+    {
+        let mut guard = PreparedTransactionGuard::new(&paths);
+        guard.track_backup(state.backup_path.clone());
+        guard.track_guardian(state.guardian_path.clone());
+        guard.mark_secret_written();
+        // Simulate an early `?` return before write_initial_state.
+    }
+
+    assert!(!state.backup_path.exists());
+    assert!(!tx_dir.exists());
+    assert!(paths.backups.exists());
+    assert!(!state.guardian_path.exists());
+    assert!(!paths.secret.exists());
+    assert!(!paths.state.exists());
+}
+
+#[test]
+fn prepared_transaction_guard_aborts_persisted_state_and_cleans_payloads_on_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"backup-payload").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+    persist(&paths, &state);
+
+    #[cfg(unix)]
+    let child_identity = {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let identity = wait_for_process_identity(child.id()).unwrap();
+        assert!(is_same_process(&identity));
+        {
+            let mut guard = PreparedTransactionGuard::new(&paths);
+            guard.track_backup(state.backup_path.clone());
+            guard.track_guardian(state.guardian_path.clone());
+            guard.mark_secret_written();
+            guard.track_state(state.clone(), TEST_SECRET.to_owned());
+            guard.track_guardian_child(child);
+            guard.abort_prepare_state(
+                "final state commit failure",
+                Some("simulated commit failure".to_owned()),
+            );
+        }
+        identity
+    };
+    #[cfg(not(unix))]
+    {
+        let mut guard = PreparedTransactionGuard::new(&paths);
+        guard.track_backup(state.backup_path.clone());
+        guard.track_guardian(state.guardian_path.clone());
+        guard.mark_secret_written();
+        guard.track_state(state.clone(), TEST_SECRET.to_owned());
+        guard.abort_prepare_state(
+            "final state commit failure",
+            Some("simulated commit failure".to_owned()),
+        );
+    }
+
+    #[cfg(unix)]
+    assert!(!is_same_process(&child_identity));
+
+    let stored = read_state(&paths.state).unwrap();
+    assert_eq!(stored.stage, HealthStage::Aborted);
+    assert_eq!(stored.error.as_deref(), Some("simulated commit failure"));
+    assert!(paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(paths.backups.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn prepared_transaction_guard_commit_preserves_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"backup-payload").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+    persist(&paths, &state);
+
+    {
+        let mut guard = PreparedTransactionGuard::new(&paths);
+        guard.track_backup(state.backup_path.clone());
+        guard.track_guardian(state.guardian_path.clone());
+        guard.mark_secret_written();
+        guard.track_state(state.clone(), TEST_SECRET.to_owned());
+        guard.commit();
+    }
+
+    let stored = read_state(&paths.state).unwrap();
+    assert_eq!(stored.stage, HealthStage::AwaitingHealth);
+    assert!(state.backup_path.exists());
+    assert!(tx_dir.exists());
+    assert!(state.guardian_path.exists());
+    assert!(paths.secret.exists());
+}
+
+#[test]
+fn terminal_cleanup_paths_remove_empty_transaction_backup_directories() {
+    // 1. finalize_healthy removes <backups>/<tx_id>
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+        let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+        make_started(&mut state, identity(root.path(), 71, "startup"), 2);
+        state.stage = HealthStage::Healthy;
+        state.healthy_at_unix_ms = Some(3);
+        state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::write(&state.backup_path, b"backup").unwrap();
+        fs::write(&state.guardian_path, b"guardian").unwrap();
+        persist(&paths, &state);
+
+        finalize_healthy(&paths.state, state, TEST_SECRET).unwrap();
+
+        assert!(!tx_dir.exists());
+        assert!(paths.backups.exists());
+        assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
+    }
+
+    // 2. clean_terminal_transaction removes <backups>/<tx_id>
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+        let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+        state.stage = HealthStage::Aborted;
+        state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::write(&state.backup_path, b"backup").unwrap();
+        fs::write(&state.guardian_path, b"guardian").unwrap();
+        persist(&paths, &state);
+
+        clean_terminal_transaction(&paths).unwrap();
+
+        assert!(!tx_dir.exists());
+        assert!(paths.backups.exists());
+        assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
+    }
+
+    // 3. cleanup_terminal_payloads removes <backups>/<tx_id>
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+        let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+        make_started(&mut state, identity(root.path(), 72, "startup"), 2);
+        state.stage = HealthStage::Finalized;
+        state.healthy_at_unix_ms = Some(3);
+        state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::write(&state.backup_path, b"backup").unwrap();
+        fs::write(&state.guardian_path, b"guardian").unwrap();
+        persist(&paths, &state);
+
+        assert!(cleanup_terminal_payloads(&paths.state, &state.transaction_id).unwrap());
+
+        assert!(!tx_dir.exists());
+        assert!(paths.backups.exists());
+        assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
+        assert!(!state.guardian_path.exists());
+    }
+}

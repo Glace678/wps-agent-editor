@@ -198,6 +198,17 @@ fn create_symlink(_target: &Path, _destination: &Path, _directory: bool) -> AppR
     Err(AppError::unsupported("symbolic-link rollback backup"))
 }
 
+pub(super) fn backup_cleanup_target(backup_path: &Path) -> &Path {
+    if backup_path.file_name() == Some(OsStr::new("payload")) {
+        backup_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(backup_path)
+    } else {
+        backup_path
+    }
+}
+
 pub(super) fn remove_path(path: &Path) -> AppResult<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata_is_symlink_or_reparse(&metadata) && metadata.is_dir() => {

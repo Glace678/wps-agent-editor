@@ -4,6 +4,8 @@ use startup::awaiting_health_deadline;
 pub(crate) use startup::{mark_startup_healthy, record_startup, verify_rollback};
 #[cfg(test)]
 use startup::{transition_to_healthy, transition_to_started};
+#[cfg(test)]
+use transaction::PreparedTransactionGuard;
 mod storage_lock;
 use storage_lock::*;
 mod guardian;
@@ -982,7 +984,7 @@ fn cleanup_terminal_payloads(state_path: &Path, transaction_id: &str) -> AppResu
     {
         return Ok(false);
     }
-    remove_path(&state.backup_path)?;
+    remove_path(backup_cleanup_target(&state.backup_path))?;
     remove_path(&state.guardian_path)?;
     Ok(true)
 }
