@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { applyPatches, enablePatches, produceWithPatches } from 'immer'
 import * as coreEsm from '@fortune-sheet/core'
+
+enablePatches()
 
 const require = createRequire(import.meta.url)
 const coreCjs = require('@fortune-sheet/core')
@@ -335,6 +338,72 @@ function runSuite(label, core) {
       'A2*3',
       `${label}: valid left shift still works`,
     )
+  }
+
+  // 6. Cross-sheet cut-paste with merged cells, error propagation, and Immer undo/redo restoration
+  {
+    const s1 = makeSheet('sheet-1', 'Sheet1', 0)
+    const s2 = makeSheet('sheet-2', 'Sheet2', 1)
+    s1.config.merge = { '0_0': { r: 0, c: 0, rs: 2, cs: 1 } }
+    s1.data[0][0] = { v: 20, m: '20', mc: { r: 0, c: 0, rs: 2, cs: 1 } }
+    s1.data[1][0] = { mc: { r: 0, c: 0 } }
+    s1.data[0][1] = { v: 0, m: '0' }
+    const baseCtx = makeCtx([s1, s2])
+    baseCtx.formulaCache = new core.FormulaCache()
+
+    setFormula(core, baseCtx, 'sheet-1', 2, 0, '=A1*3') // Sheet1!A3 = 60
+    setFormula(core, baseCtx, 'sheet-2', 0, 2, '=Sheet1!A1/Sheet1!B1') // Sheet2!C1 = #DIV/0!
+    assert.equal(s1.data[2][0].v, 60, `${label}: initial Sheet1!A3 = 60`)
+    assert.equal(s2.data[0][2].v, '#DIV/0!', `${label}: initial Sheet2!C1 = #DIV/0!`)
+
+    const html = core.rangeValueToHtml(baseCtx, 'sheet-1', [{ row: [0, 1], column: [0, 0] }])
+    const [afterCut, patches, inversePatches] = produceWithPatches(baseCtx, (draftCtx) => {
+      draftCtx.formulaCache = new core.FormulaCache()
+      for (const sf of draftCtx.luckysheetfile) {
+        core.setFormulaCellInfoMap(draftCtx, sf.calcChain, sf.data)
+      }
+      draftCtx.luckysheet_copy_save = {
+        dataSheetId: 'sheet-1',
+        copyRange: [{ row: [0, 1], column: [0, 0] }],
+        RowlChange: false,
+        HasMC: true,
+      }
+      draftCtx.luckysheet_paste_iscut = true
+      draftCtx.currentSheetId = 'sheet-2'
+      draftCtx.config = draftCtx.luckysheetfile[1].config
+      draftCtx.luckysheet_select_save = [{ row: [3, 3], column: [1, 1], row_focus: 3, column_focus: 1 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(draftCtx, makeCutPasteEvent(html, '20\n'))
+    })
+
+    assert.ok(patches.length > 0 && inversePatches.length > 0, `${label}: Immer patches recorded`)
+    assert.equal(afterCut.luckysheetfile[0].data[0][0], null, `${label}: source merge anchor cleared`)
+    assert.equal(afterCut.luckysheetfile[0].data[1][0], null, `${label}: source merge slave cleared`)
+    assert.equal(afterCut.luckysheetfile[0].config.merge['0_0'], undefined, `${label}: source merge removed`)
+    assert.equal(afterCut.luckysheetfile[1].data[3][1].v, 20, `${label}: target merge anchor received value`)
+    assert.deepEqual(
+      afterCut.luckysheetfile[1].config.merge['3_1'],
+      { r: 3, c: 1, rs: 2, cs: 1 },
+      `${label}: target merge registered`,
+    )
+    assert.equal(afterCut.luckysheetfile[0].data[2][0].f, '=Sheet2!B4*3', `${label}: Sheet1 dependent rewritten`)
+    assert.equal(afterCut.luckysheetfile[0].data[2][0].v, 60, `${label}: Sheet1 dependent value preserved`)
+    assert.equal(afterCut.luckysheetfile[1].data[0][2].f, '=B4/Sheet1!B1', `${label}: Sheet2 error formula rewritten`)
+    assert.equal(afterCut.luckysheetfile[1].data[0][2].v, '#DIV/0!', `${label}: Sheet2 error propagation preserved`)
+
+    // Undo restores both source and target sheets completely
+    const afterUndo = applyPatches(afterCut, inversePatches)
+    assert.equal(afterUndo.luckysheetfile[0].data[0][0].v, 20, `${label}: undo restored source A1`)
+    assert.deepEqual(afterUndo.luckysheetfile[0].config.merge['0_0'], { r: 0, c: 0, rs: 2, cs: 1 }, `${label}: undo restored source merge`)
+    assert.equal(afterUndo.luckysheetfile[0].data[2][0].f, '=A1*3', `${label}: undo restored Sheet1 formula`)
+    assert.equal(afterUndo.luckysheetfile[1].data[3][1], null, `${label}: undo cleared target B4`)
+    assert.equal(afterUndo.luckysheetfile[1].data[0][2].f, '=Sheet1!A1/Sheet1!B1', `${label}: undo restored Sheet2 formula`)
+
+    // Redo reapplies cleanly
+    const afterRedo = applyPatches(afterUndo, patches)
+    assert.equal(afterRedo.luckysheetfile[0].data[0][0], null, `${label}: redo cleared source A1`)
+    assert.equal(afterRedo.luckysheetfile[1].data[3][1].v, 20, `${label}: redo restored target B4`)
+    assert.equal(afterRedo.luckysheetfile[0].data[2][0].f, '=Sheet2!B4*3', `${label}: redo restored Sheet1 formula`)
   }
 }
 

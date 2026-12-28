@@ -14,7 +14,18 @@ import {
 import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
+  xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import {
+  extractXlsxExportSnapshot,
+  type XlsxExportWorkerRequest,
+  type XlsxExportWorkerResponse,
+} from '../src/lightweight-office/utils/xlsx-export-snapshot'
+import {
+  XlsxExportWorkerError,
+  exportSheetsToXlsxBuffer,
+  type XlsxExportWorkerLike,
+} from '../src/lightweight-office/utils/xlsx-export-worker-client'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -259,11 +270,226 @@ function verifySourceContracts(): void {
     /patchDuplicateValueRulesInXlsxBuffer|patchVisibleCommentsInXlsxBuffer|patchCommentsInXlsxBuffer|patchAutoFilterCriteriaInXlsxBuffer|patchHyperlinksInXlsxBuffer|patchDefinedNamesInXlsxBuffer/,
     'sheetsToXlsxBuffer must use fused single-pass ZIP patching instead of sequential buffer patchers',
   )
+
+  const workerSrc = read('src/lightweight-office/utils/xlsx-export.worker.ts')
+  assert.match(
+    workerSrc,
+    /self\.postMessage\(response, \{ transfer \}\)/,
+    'xlsx-export.worker.ts must transfer the exported ArrayBuffer zero-copy',
+  )
+  assert.match(
+    workerSrc,
+    /\[buffer\]/,
+    'xlsx-export.worker.ts must pass [buffer] in the Transferable list',
+  )
+
+  const editorSrc = read('src/lightweight-office/editors/ExcelEditor.tsx')
+  assert.match(
+    editorSrc,
+    /await exportSheetsToXlsxBuffer\(/,
+    'ExcelEditor.tsx must delegate XLSX export to exportSheetsToXlsxBuffer',
+  )
+  assert.match(
+    editorSrc,
+    /sheetsToCsvBuffer\(snapshot\)/,
+    'ExcelEditor.tsx must keep CSV export path intact',
+  )
+}
+
+async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
+  // 1. Sparse snapshot pruning strips volatile UI fields & dense data while keeping export metadata.
+  const denseData: (Cell | null)[][] = [
+    [
+      { v: 'Title', m: 'Title', bl: 1, bg: '#D9E1F2' },
+      null,
+      { v: 46127, m: '2026-04-15', ct: { fa: 'yyyy-mm-dd', t: 'd' } },
+    ],
+    [
+      { v: 100, m: '100', ct: { fa: '#,##0.00', t: 'n' } },
+      { f: '=A2*2', v: 200, m: '200' },
+      {
+        v: 'NoteCell',
+        m: 'NoteCell',
+        ps: { left: 10, top: 10, width: 120, height: 60, value: 'Export note', isShow: false },
+      },
+    ],
+    [null, null, null],
+  ]
+
+  const noisySheet: Sheet & Record<string, unknown> = {
+    name: 'Report',
+    id: 'sheet_report',
+    order: 0,
+    status: 1,
+    hide: 0,
+    row: 100,
+    column: 30,
+    color: '#1F4E79',
+    showGridLines: 0,
+    defaultRowHeight: 24,
+    defaultColWidth: 88,
+    data: denseData,
+    config: {
+      merge: {
+        '0_0': { r: 0, c: 0, rs: 1, cs: 2 },
+      },
+    },
+    frozen: { type: 'row' },
+    visibledatarow: [20, 40, 60],
+    visibledatacolumn: [80, 160, 240],
+    ch_width: 2400,
+    rh_height: 2000,
+    scrollLeft: 120,
+    scrollTop: 340,
+    zoomRatio: 1.25,
+    luckysheet_select_save: [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }],
+    luckysheet_selection_range: [],
+    jfgird_select_save: [],
+    pageSetup: { orientation: 'landscape' },
+    headerFooter: { oddHeader: 'Quarterly Report' },
+  }
+
+  const pruned = extractXlsxExportSnapshot([noisySheet])
+  assert.equal(pruned.length, 1)
+  const prunedRecord = pruned[0] as Sheet & Record<string, unknown>
+  assert.equal(prunedRecord.data, undefined, 'dense data matrix must be stripped')
+  assert.equal(prunedRecord.visibledatarow, undefined, 'visibledatarow must be stripped')
+  assert.equal(prunedRecord.visibledatacolumn, undefined, 'visibledatacolumn must be stripped')
+  assert.equal(prunedRecord.ch_width, undefined, 'ch_width must be stripped')
+  assert.equal(prunedRecord.rh_height, undefined, 'rh_height must be stripped')
+  assert.equal(prunedRecord.scrollLeft, undefined, 'scrollLeft must be stripped')
+  assert.equal(prunedRecord.scrollTop, undefined, 'scrollTop must be stripped')
+  assert.equal(prunedRecord.zoomRatio, undefined, 'zoomRatio must be stripped')
+  assert.equal(prunedRecord.luckysheet_select_save, undefined, 'luckysheet_select_save must be stripped')
+  assert.equal(pruned[0].celldata?.length, 5, 'only the 5 authored cells should be kept')
+  assert.equal(pruned[0].color, '#1F4E79')
+  assert.equal(pruned[0].showGridLines, 0)
+  assert.deepEqual(prunedRecord.pageSetup, { orientation: 'landscape' })
+  assert.deepEqual(prunedRecord.headerFooter, { oddHeader: 'Quarterly Report' })
+
+  const metadata = {
+    definedNames: [{ name: 'BaseAmount', formula: 'Report!$A$2' }],
+    importedSheetNames: { sheet_report: 'Report' },
+  }
+
+  // 2. No-Worker fallback (Node environment) exports identically and round-trips cleanly.
+  const fallbackBuffer = await exportSheetsToXlsxBuffer([noisySheet], { workbookMetadata: metadata })
+  const reimported = await xlsxBufferToSheetsWithMetadata(fallbackBuffer)
+  assert.equal(reimported.sheets.length, 1)
+  assert.ok(reimported.definedNames, 'reimported definedNames must be present')
+  assert.equal(reimported.definedNames.length, 1)
+  assert.equal(reimported.definedNames[0].name, 'BaseAmount')
+  const formulaCell = reimported.sheets[0].celldata?.find((c) => c.r === 1 && c.c === 1)?.v
+  assert.equal(formulaCell?.f, '=A2*2')
+  const noteCell = reimported.sheets[0].celldata?.find((c) => c.r === 1 && c.c === 2)?.v
+  assert.equal(noteCell?.ps?.value, 'Export note')
+
+  // 3. Mock worker verifies sparse snapshot delivery, zero-copy result handoff, and error/timeout recovery.
+  const createMockWorker = (
+    handler: (
+      request: XlsxExportWorkerRequest,
+      emit: (type: 'message' | 'error' | 'messageerror', event: Event) => void,
+    ) => void,
+  ): { worker: XlsxExportWorkerLike; isTerminated: () => boolean } => {
+    const listeners: Record<'message' | 'error' | 'messageerror', Set<(event: Event) => void>> = {
+      message: new Set(),
+      error: new Set(),
+      messageerror: new Set(),
+    }
+    let terminated = false
+    const emit = (type: 'message' | 'error' | 'messageerror', event: Event): void => {
+      for (const listener of listeners[type]) {
+        listener(event)
+      }
+    }
+    const worker: XlsxExportWorkerLike = {
+      postMessage(message: unknown) {
+        handler(message as XlsxExportWorkerRequest, emit)
+      },
+      terminate() {
+        terminated = true
+      },
+      addEventListener(type, listener) {
+        listeners[type].add(listener)
+      },
+      removeEventListener(type, listener) {
+        listeners[type].delete(listener)
+      },
+    }
+    return { worker, isTerminated: () => terminated }
+  }
+
+  // 3a. Successful worker export.
+  let capturedRequest: XlsxExportWorkerRequest | null = null
+  const okMock = createMockWorker((request, emit) => {
+    capturedRequest = request
+    void sheetsToXlsxBuffer(
+      request.sheets,
+      request.workbookMetadata ? { workbookMetadata: request.workbookMetadata } : undefined,
+    ).then((buffer) => {
+      const response: XlsxExportWorkerResponse = {
+        type: 'export-xlsx-result',
+        requestId: request.requestId,
+        ok: true,
+        buffer,
+      }
+      emit('message', { data: response } as MessageEvent<XlsxExportWorkerResponse>)
+    })
+  })
+  const workerBuffer = await exportSheetsToXlsxBuffer([noisySheet], {
+    workbookMetadata: metadata,
+    workerFactory: () => okMock.worker,
+  })
+  assert.ok(workerBuffer.byteLength > 0, 'worker export must return non-empty ArrayBuffer')
+  assert.ok(capturedRequest, 'worker must receive export request')
+  assert.equal((capturedRequest as XlsxExportWorkerRequest).sheets[0].data, undefined)
+  assert.equal(okMock.isTerminated(), true, 'non-shared injected worker must be cleaned up')
+
+  // 3b. Worker export-failed error response.
+  const failMock = createMockWorker((request, emit) => {
+    const response: XlsxExportWorkerResponse = {
+      type: 'export-xlsx-result',
+      requestId: request.requestId,
+      ok: false,
+      error: { code: 'export-failed', message: 'Simulated ExcelJS failure' },
+    }
+    emit('message', { data: response } as MessageEvent<XlsxExportWorkerResponse>)
+  })
+  await assert.rejects(
+    () => exportSheetsToXlsxBuffer([noisySheet], { workerFactory: () => failMock.worker }),
+    (err: unknown) => err instanceof XlsxExportWorkerError
+      && err.code === 'export-failed'
+      && err.message.includes('Simulated ExcelJS failure'),
+  )
+
+  // 3c. Worker crash error event terminates worker and throws worker-error.
+  const crashMock = createMockWorker((_request, emit) => {
+    emit('error', { message: 'Worker crashed unexpectedly' } as ErrorEvent)
+  })
+  await assert.rejects(
+    () => exportSheetsToXlsxBuffer([noisySheet], { workerFactory: () => crashMock.worker }),
+    (err: unknown) => err instanceof XlsxExportWorkerError && err.code === 'worker-error',
+  )
+  assert.equal(crashMock.isTerminated(), true, 'crashed worker must be terminated')
+
+  // 3d. Worker timeout terminates worker and throws worker-timeout.
+  const hangMock = createMockWorker(() => {
+    // Intentionally never respond.
+  })
+  await assert.rejects(
+    () => exportSheetsToXlsxBuffer([noisySheet], {
+      workerFactory: () => hangMock.worker,
+      timeoutMs: 25,
+    }),
+    (err: unknown) => err instanceof XlsxExportWorkerError && err.code === 'worker-timeout',
+  )
+  assert.equal(hangMock.isTerminated(), true, 'timed-out worker must be terminated')
 }
 
 async function main(): Promise<void> {
   await verifyUnstyledCellFastPath()
   await verifyFusedPostExportZipPatchesAndSharedImport()
+  await verifySparseSnapshotAndWorkerClient()
   verifySourceContracts()
   console.log('xlsx-export-fast-path tests passed')
 }

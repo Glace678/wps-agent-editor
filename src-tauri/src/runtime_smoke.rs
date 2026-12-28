@@ -316,16 +316,19 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
 
     let smoke_window = "runtime-smoke-drag-drop";
     let other_window = "runtime-smoke-other-window";
-    let mut batch = vec![nested_dir, dropped_file.clone()];
     #[cfg(unix)]
-    {
+    let batch = {
+        let mut items = vec![nested_dir, dropped_file.clone()];
         let etc_passwd = Path::new("/etc/passwd");
         if etc_passwd.is_file() {
             let link = drop_dir.join("passwd-link.txt");
             let _ = std::os::unix::fs::symlink(etc_passwd, &link);
-            batch.push(link);
+            items.push(link);
         }
-    }
+        items
+    };
+    #[cfg(not(unix))]
+    let batch = vec![nested_dir, dropped_file.clone()];
 
     let granted_count = crate::enqueue_drag_drop_files(state, smoke_window, &batch);
     if granted_count != 1 {

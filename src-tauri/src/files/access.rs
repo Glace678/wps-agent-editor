@@ -247,6 +247,15 @@ impl AccessRegistryState {
     }
 }
 
+/// Read-only descriptor for a workspace root directory explicitly authorized
+/// for a window via `GrantSource::Dialog` or `GrantSource::Session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedWorkspaceDirectory {
+    pub grant_id: String,
+    pub path: PathBuf,
+    pub source: GrantSource,
+}
+
 #[derive(Default)]
 pub struct AccessRegistry {
     state: RwLock<AccessRegistryState>,
@@ -721,6 +730,66 @@ impl AccessRegistry {
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         let current = normalize_requested(&grant.path)?;
         validate_current_grant_path(&grant, &current, write, expect_directory, false)?;
+        Ok(current)
+    }
+
+    /// Lists live workspace directory grants owned by `owner` whose source is
+    /// `GrantSource::Dialog` or `GrantSource::Session`. Explicitly excludes
+    /// `GrantSource::Home`, derived child grants, non-directory grants, and
+    /// grants belonging to other windows.
+    pub fn list_authorized_workspace_directories(
+        &self,
+        owner: &str,
+    ) -> AppResult<Vec<AuthorizedWorkspaceDirectory>> {
+        validate_owner(owner)?;
+        let now = Instant::now();
+        let state = self.state.read().map_err(lock_error)?;
+        let mut by_path_key: HashMap<String, AuthorizedWorkspaceDirectory> = HashMap::new();
+        for (grant_id, grant) in &state.grants {
+            if grant.owner != owner
+                || !grant.is_directory
+                || !matches!(grant.source, GrantSource::Dialog | GrantSource::Session)
+            {
+                continue;
+            }
+            if grant.expires_at.is_some_and(|deadline| deadline <= now) {
+                continue;
+            }
+            by_path_key
+                .entry(grant.path_key.clone())
+                .and_modify(|existing| {
+                    if grant.source == GrantSource::Dialog && existing.source != GrantSource::Dialog
+                    {
+                        existing.grant_id = grant_id.clone();
+                        existing.source = grant.source;
+                    }
+                })
+                .or_insert_with(|| AuthorizedWorkspaceDirectory {
+                    grant_id: grant_id.clone(),
+                    path: grant.path.clone(),
+                    source: grant.source,
+                });
+        }
+        let mut entries: Vec<(String, AuthorizedWorkspaceDirectory)> =
+            by_path_key.into_iter().collect();
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    /// Resolves a workspace directory grant owned by `owner` for read-only
+    /// reference traversal. Only `GrantSource::Dialog` and `GrantSource::Session`
+    /// directory grants are permitted; `GrantSource::Home`, other sources, and
+    /// cross-window grants are rejected with `ACCESS_DENIED`.
+    pub fn resolve_workspace_directory(&self, owner: &str, grant_id: &str) -> AppResult<PathBuf> {
+        let grant = self.checked_grant(owner, grant_id, false, Some(true))?;
+        if !matches!(grant.source, GrantSource::Dialog | GrantSource::Session) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "Only dialog or session workspace directories may be used for reference access",
+            ));
+        }
+        let current = normalize_requested(&grant.path)?;
+        validate_current_grant_path(&grant, &current, false, Some(true), false)?;
         Ok(current)
     }
 
@@ -2844,5 +2913,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn list_and_resolve_workspace_directories_exclude_home_and_other_windows() {
+        let dir = temp_dir();
+        let dialog_dir = dir.path().join("project-dialog");
+        let session_dir = dir.path().join("project-session");
+        let home_dir = dir.path().join("fake-home");
+        let other_dir = dir.path().join("other-window");
+        let file_path = dialog_dir.join("notes.md");
+        std::fs::create_dir_all(&dialog_dir).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let access = AccessRegistry::default();
+        let dialog_grant = access
+            .grant_existing("window-a", &dialog_dir, true, GrantSource::Dialog)
+            .unwrap();
+        let session_grant = access
+            .grant_existing("window-a", &session_dir, false, GrantSource::Session)
+            .unwrap();
+        let home_grant = access
+            .grant_existing("window-a", &home_dir, false, GrantSource::Home)
+            .unwrap();
+        let _file_grant = access
+            .grant_existing("window-a", &file_path, false, GrantSource::Dialog)
+            .unwrap();
+        let other_grant = access
+            .grant_existing("window-b", &other_dir, true, GrantSource::Dialog)
+            .unwrap();
+
+        let listed = access
+            .list_authorized_workspace_directories("window-a")
+            .unwrap();
+        let listed_ids: Vec<&str> = listed.iter().map(|entry| entry.grant_id.as_str()).collect();
+        assert_eq!(listed.len(), 2);
+        assert!(listed_ids.contains(&dialog_grant.grant_id.as_str()));
+        assert!(listed_ids.contains(&session_grant.grant_id.as_str()));
+        assert!(!listed_ids.contains(&home_grant.grant_id.as_str()));
+        assert!(!listed_ids.contains(&other_grant.grant_id.as_str()));
+
+        assert!(access
+            .resolve_workspace_directory("window-a", &dialog_grant.grant_id)
+            .is_ok());
+        assert!(access
+            .resolve_workspace_directory("window-a", &session_grant.grant_id)
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve_workspace_directory("window-a", &home_grant.grant_id)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            access
+                .resolve_workspace_directory("window-a", &other_grant.grant_id)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
     }
 }

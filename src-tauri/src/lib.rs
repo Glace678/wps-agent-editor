@@ -76,6 +76,11 @@ pub fn run() {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 if let Some(state) = webview.app_handle().try_state::<AppState>() {
                     state.cleanup_window_runtime(webview.label());
+                    commands::app::cancel_quit_for_reloading_window(
+                        webview.app_handle(),
+                        &state,
+                        webview.label(),
+                    );
                 }
             }
         })
@@ -123,6 +128,12 @@ pub fn run() {
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state
+                            .window_guard
+                            .lock()
+                            .note_window_focused(window.label());
+                    }
                     emit_window_occluded_if_generation(window, None, false);
                 } else {
                     // Querying `is_visible`/`is_minimized` dispatches onto the
@@ -204,6 +215,9 @@ pub fn run() {
                 app.manage(state);
                 runtime_smoke::start(app.handle().clone(), spec);
                 return Ok(());
+            }
+            if let Some(main_window) = app.get_webview_window("main") {
+                commands::app::apply_main_window_geometry(&main_window);
             }
             register_initial_file(&state, "main");
             app.manage(state);
