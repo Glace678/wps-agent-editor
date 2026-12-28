@@ -741,9 +741,124 @@ function testEphemeralExtractPagesFidelity(): void {
   }
 }
 
+function testMergeEncryptionAndPermissionGates(): void {
+  const destBase = createMultiPagePdf(['Destination Page 1'])
+  const destState = openState(destBase, 'merge-security-dest')
+  try {
+    const initialPages = destState.document.countPages()
+    const initialEnc = destState.document.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase() ?? ''
+    const initialJournal = destState.document.getJournal()
+
+    // 1. [1A Owner-Only Deny-All]: AES-256 owner-password-only with permissions=0
+    //    needsPassword() returns false, so mergePdf must reject via META_ENCRYPTION.
+    const denyAllOwner = `o-${crypto.randomUUID().slice(0, 8)}`
+    const ownerDenyAllBytes = createMultiPagePdf(
+      ['Page 1 Secret Content: Alpha 100'],
+      `encrypt=aes-256,owner-password=${denyAllOwner},permissions=0`,
+    )
+    withPdfHandles((own) => {
+      const probe = own(new mupdf.PDFDocument(new Uint8Array(ownerDenyAllBytes)))
+      assert.equal(probe.needsPassword(), false, 'owner-only deny-all PDF opens without user password')
+      assert.equal(probe.hasPermission('copy'), false, 'owner-only deny-all PDF denies copy')
+      assert.equal(probe.hasPermission('assemble'), false, 'owner-only deny-all PDF denies assemble')
+    })
+    assert.throws(
+      () => {
+        withOperation(destState, 'Merge owner-only deny-all PDF', () => {
+          mergePdf(destState, ownerDenyAllBytes)
+        })
+      },
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'password-required',
+      'owner-only deny-all encrypted PDF must be rejected with password-required',
+    )
+    assert.equal(destState.document.countPages(), initialPages, 'rejected deny-all merge must not add pages')
+    assert.equal(
+      destState.document.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase() ?? '',
+      initialEnc,
+      'rejected deny-all merge must not alter destination encryption metadata',
+    )
+    assert.deepEqual(
+      destState.document.getJournal(),
+      initialJournal,
+      'rejected deny-all merge must leave undo journal unchanged',
+    )
+
+    // 2. Owner-password-only with permissions=-1 (all permissions granted):
+    //    must still be rejected to prevent silent plaintext downgrade.
+    const allowAllOwner = `o-${crypto.randomUUID().slice(0, 8)}`
+    const ownerAllowAllBytes = createMultiPagePdf(
+      ['Owner Allow-All Secret Page'],
+      `encrypt=aes-256,owner-password=${allowAllOwner},permissions=-1`,
+    )
+    withPdfHandles((own) => {
+      const probe = own(new mupdf.PDFDocument(new Uint8Array(ownerAllowAllBytes)))
+      assert.equal(probe.needsPassword(), false, 'owner-only allow-all PDF opens without user password')
+      assert.equal(probe.hasPermission('copy'), true, 'owner-only allow-all PDF grants copy')
+      assert.equal(probe.hasPermission('assemble'), true, 'owner-only allow-all PDF grants assemble')
+    })
+    assert.throws(
+      () => {
+        withOperation(destState, 'Merge owner-only allow-all PDF', () => {
+          mergePdf(destState, ownerAllowAllBytes)
+        })
+      },
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'password-required',
+      'owner-only allow-all encrypted PDF must be rejected to prevent silent plaintext downgrade',
+    )
+    assert.equal(destState.document.countPages(), initialPages, 'rejected allow-all merge must not add pages')
+    assert.deepEqual(
+      destState.document.getJournal(),
+      initialJournal,
+      'rejected allow-all merge must leave undo journal unchanged',
+    )
+  } finally {
+    destroyState(destState)
+  }
+
+  // 3. Target document with annotate=true but assemble=false (permissions=32):
+  //    mergePdf must fail closed with annotation-denied and leave target untouched.
+  const targetOwner = `o-${crypto.randomUUID().slice(0, 8)}`
+  const assembleDeniedTargetBytes = createMultiPagePdf(
+    ['Target Annotate-Only Page'],
+    `encrypt=aes-256,owner-password=${targetOwner},permissions=32`,
+  )
+  const plainSourceBytes = createMultiPagePdf(['Plain Source Page'])
+  const targetState = openState(assembleDeniedTargetBytes, 'merge-target-assemble-denied', {
+    ownerPasswordOnly: true,
+  })
+  try {
+    assert.equal(targetState.document.hasPermission('annotate'), true, 'permissions=32 must allow annotate')
+    assert.equal(targetState.document.hasPermission('assemble'), false, 'permissions=32 must deny assemble')
+    const targetPagesBefore = targetState.document.countPages()
+    const targetJournalBefore = targetState.document.getJournal()
+    assert.throws(
+      () => {
+        withOperation(targetState, 'Merge into assemble-denied target', () => {
+          mergePdf(targetState, plainSourceBytes)
+        })
+      },
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'annotation-denied',
+      'mergePdf must reject when destination document lacks assemble permission',
+    )
+    assert.equal(
+      targetState.document.countPages(),
+      targetPagesBefore,
+      'rejected target assemble-denied merge must not add pages',
+    )
+    assert.deepEqual(
+      targetState.document.getJournal(),
+      targetJournalBefore,
+      'rejected target assemble-denied merge must leave undo journal unchanged',
+    )
+  } finally {
+    destroyState(targetState)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
+  testMergeEncryptionAndPermissionGates()
   testSelfMergeUuidDeduplication()
   testUnencryptedExtractPagesFidelity()
   testEncryptedExtractPagesFidelity()
