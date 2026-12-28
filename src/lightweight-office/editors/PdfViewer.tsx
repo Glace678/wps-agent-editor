@@ -2560,6 +2560,7 @@ export function PdfViewer({
   }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, queueMutation, refreshPagesAfterHistory])
 
   const redoEdit = useCallback(() => {
+    if (!canRedoEditRef.current) return
     discardFreshAnnotations()
     blurActiveTextEditor()
     flushBodyDrafts()

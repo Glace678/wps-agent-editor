@@ -2,9 +2,9 @@ import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type Pd
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
-import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
+import { canRedoJournal, getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, undoJournalOperation, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -468,20 +468,21 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+    let batchRolledBack = false
     if (request.type === 'undo') {
-      if (!state.document.canUndo()) {
-        throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
-      }
-      state.document.undo()
-      state.hasSelectableText = 'unknown'
-      state.selectableTextProbedThroughPage = 0
+      const undoOutcome = undoJournalOperation(state, {
+        discardRedo: request.discardRedo,
+        rollbackActiveBatch: request.rollbackActiveBatch,
+      })
+      batchRolledBack = undoOutcome.batchRolledBack
     }
-    if (request.type === 'redo' && state.document.canRedo()) {
+    if (request.type === 'redo' && canRedoJournal(state)) {
       state.document.redo()
       state.hasSelectableText = 'unknown'
       state.selectableTextProbedThroughPage = 0
     }
-    const result = mutationResult(state, { fullRebuild: true, includePages: true })
+    const baseResult = mutationResult(state, { fullRebuild: true, includePages: true })
+    const result = batchRolledBack ? { ...baseResult, batchRolledBack: true } : baseResult
     return {
       result,
       transfer: mutationTransfer(result),

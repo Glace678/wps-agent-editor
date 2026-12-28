@@ -1343,23 +1343,73 @@ function closeWordHistoryGroup(editor: any): boolean {
   }
 }
 
-function getWordUndoDepth(editor: any): number | null {
+function getWordHistoryPluginState(editor: any): any {
   const state = editor?.state
   if (!state || typeof state !== 'object') return null
-  const directCount = state[HISTORY_PLUGIN_KEY]?.done?.eventCount
-  if (typeof directCount === 'number' && Number.isFinite(directCount) && directCount >= 0) {
-    return directCount
+  if (state[HISTORY_PLUGIN_KEY]?.done) {
+    return state[HISTORY_PLUGIN_KEY]
   }
   if (Array.isArray(state.plugins)) {
     for (const plugin of state.plugins) {
       const key = typeof plugin?.key === 'string' ? plugin.key : ''
       if (key !== HISTORY_PLUGIN_KEY && !key.startsWith(HISTORY_PLUGIN_KEY)) continue
       const pluginState = typeof plugin.getState === 'function' ? plugin.getState(state) : state[key]
-      const count = pluginState?.done?.eventCount
-      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) return count
+      if (pluginState?.done) return pluginState
     }
   }
   return null
+}
+
+function getWordUndoDepth(editor: any): number | null {
+  const pluginState = getWordHistoryPluginState(editor)
+  const count = pluginState?.done?.eventCount
+  if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+    return count
+  }
+  return null
+}
+
+function clearWordRedoBranch(editor: any, emptyUndoneHint: any): void {
+  const postUndoHistory = getWordHistoryPluginState(editor)
+  if (!postUndoHistory?.undone) return
+  const undoneCount = typeof postUndoHistory.undone.eventCount === 'number'
+    ? postUndoHistory.undone.eventCount
+    : 0
+  if (undoneCount <= 0) return
+
+  const emptyBranch = (emptyUndoneHint && emptyUndoneHint.eventCount === 0)
+    ? emptyUndoneHint
+    : postUndoHistory.undone?.constructor?.empty
+  const HistoryStateCtor = postUndoHistory.constructor
+  const tr = editor?.state?.tr
+  if (
+    !emptyBranch
+    || typeof HistoryStateCtor !== 'function'
+    || !tr
+    || typeof tr.setMeta !== 'function'
+    || typeof editor?.view?.dispatch !== 'function'
+  ) {
+    console.warn('[WordOps] Unable to clear ProseMirror redo branch after rollback: history$ state or view.dispatch unavailable')
+    return
+  }
+
+  try {
+    const trimmedHistoryState = new HistoryStateCtor(
+      postUndoHistory.done,
+      emptyBranch,
+      null,
+      0,
+      -1,
+    )
+    tr.setMeta(HISTORY_PLUGIN_KEY, {
+      redo: false,
+      historyState: trimmedHistoryState,
+    })
+    tr.setMeta(AGENT_EDIT_META_KEY, true)
+    editor.view.dispatch(tr)
+  } catch (error) {
+    console.warn('[WordOps] Failed to clear ProseMirror redo branch after rollback:', error)
+  }
 }
 
 export interface WordBatchRollbackTracker {
@@ -1450,6 +1500,7 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   const tryUndo = (): boolean | null => {
     if (typeof editor.commands?.undo !== 'function') return null
     try {
+      const preUndoUndone = getWordHistoryPluginState(editor)?.undone ?? null
       const currentUndoDepth = tracker.initialUndoDepth !== null
         ? getWordUndoDepth(editor)
         : null
@@ -1469,6 +1520,7 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
         }
         if (editor.commands.undo() === false) return false
       }
+      clearWordRedoBranch(editor, preUndoUndone)
       restoreWordSelection(editor, tracker.initialSelection)
       return true
     } catch {

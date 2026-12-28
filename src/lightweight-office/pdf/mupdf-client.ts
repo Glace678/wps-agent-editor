@@ -1319,8 +1319,16 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'extractPages', pageIndices })
   }
 
-  async undo(): Promise<PdfMutationResult> {
-    const result = await this.request<PdfMutationResult>({ type: 'undo' }, [], true)
+  async undo(options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      {
+        type: 'undo',
+        ...(options?.discardRedo ? { discardRedo: true } : {}),
+        ...(options?.rollbackActiveBatch ? { rollbackActiveBatch: true } : {}),
+      },
+      [],
+      true,
+    )
     this.invalidateAllTextLayers()
     return result
   }

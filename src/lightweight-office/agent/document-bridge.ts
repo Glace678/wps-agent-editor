@@ -36,10 +36,11 @@ import {
   captureExcelCommandRollbackEntries,
   EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
   formatA1Ref,
+  getExcelUndoDepth,
   isExcelWorkbookEditingCell,
   parseA1Ref,
   readExcelDocument,
-  rollbackExcelCellWrites,
+  rollbackExcelBatch,
   setExcelCellsBatch,
   setExcelCellValue,
   validateExcelBatchCommand,
@@ -76,6 +77,11 @@ export interface CodeEditorAdapter {
   }>) => void
   setPosition: (position: { lineNumber: number; column: number }) => void
   revealPositionInCenter: (position: { lineNumber: number; column: number }) => void
+  pushUndoStop?: () => void
+  getAlternativeVersionId?: () => number
+  undo?: () => void
+  captureHistorySnapshot?: () => unknown
+  truncateRedoToSnapshot?: (snapshot: unknown) => boolean
 }
 
 interface BridgeState {
@@ -1255,11 +1261,19 @@ async function executeBatchEdits(
   const batchGeneration = documentGeneration
   const codeEditorSnapshot = batchKind === 'text' ? state.codeEditor : null
   const plainTextSnapshot = batchKind === 'text' ? state.plainText : null
+  if (codeEditorSnapshot) {
+    codeEditorSnapshot.pushUndoStop?.()
+  }
   const codeValueSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getValue() : null
   const codePositionSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getPosition() : null
+  const codeVersionSnapshot = codeEditorSnapshot?.getAlternativeVersionId?.() ?? null
+  const codeHistorySnapshot = codeEditorSnapshot?.captureHistorySnapshot?.() ?? null
+  let codeAppliedSteps = 0
   const bufferPlainTextNotifications = batchKind === 'text'
 
   const excelRollbackEntries: ExcelCellRollbackEntry[] = []
+  const excelUndoDepthBefore = batchKind === 'excel' ? getExcelUndoDepth(state.workbook) : null
+  let excelAppliedSteps = 0
   let excelRollbackSupported = Boolean(
     batchKind === 'excel' && state.workbook && typeof state.workbook.setCellValue === 'function',
   )
@@ -1290,17 +1304,58 @@ async function executeBatchEdits(
       if (codeEditorSnapshot && codeValueSnapshot !== null) {
         if (state.codeEditor !== codeEditorSnapshot) return false
         if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
-          const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
-          const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
-          codeEditorSnapshot.executeEdits('agent-rollback', [{
-            range: {
-              startLineNumber: 1,
-              startColumn: 1,
-              endLineNumber: lastLine,
-              endColumn: lastCol,
-            },
-            text: codeValueSnapshot,
-          }])
+          let restoredViaUndo = false
+          if (typeof codeEditorSnapshot.undo === 'function') {
+            const maxUndoSteps = Math.max(codeAppliedSteps + 2, 16)
+            const hasVersionId = codeVersionSnapshot !== null
+              && typeof codeEditorSnapshot.getAlternativeVersionId === 'function'
+            for (let step = 0; step < maxUndoSteps; step++) {
+              if (hasVersionId) {
+                if (codeEditorSnapshot.getAlternativeVersionId!() === codeVersionSnapshot) break
+              } else if (codeEditorSnapshot.getValue() === codeValueSnapshot) {
+                break
+              }
+              const beforeVer = hasVersionId ? codeEditorSnapshot.getAlternativeVersionId!() : null
+              const beforeVal = codeEditorSnapshot.getValue()
+              codeEditorSnapshot.undo()
+              const afterVer = hasVersionId ? codeEditorSnapshot.getAlternativeVersionId!() : null
+              const afterVal = codeEditorSnapshot.getValue()
+              if (afterVal === beforeVal && (!hasVersionId || afterVer === beforeVer)) {
+                break
+              }
+            }
+            const versionMatches = !hasVersionId
+              || codeEditorSnapshot.getAlternativeVersionId!() === codeVersionSnapshot
+            if (codeEditorSnapshot.getValue() === codeValueSnapshot && versionMatches) {
+              restoredViaUndo = true
+              if (typeof codeEditorSnapshot.truncateRedoToSnapshot === 'function') {
+                try {
+                  const truncated = codeEditorSnapshot.truncateRedoToSnapshot(codeHistorySnapshot)
+                  if (!truncated) {
+                    console.warn('[DocumentBridge] CodeEditor redo branch truncation returned false after rollback')
+                  }
+                } catch (error) {
+                  console.warn('[DocumentBridge] CodeEditor redo branch truncation failed after rollback:', error)
+                }
+              }
+              codeEditorSnapshot.pushUndoStop?.()
+            } else {
+              console.warn('[DocumentBridge] CodeEditor native undo rollback was incomplete; falling back to forward edit restoration')
+            }
+          }
+          if (!restoredViaUndo) {
+            const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
+            const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
+            codeEditorSnapshot.executeEdits('agent-rollback', [{
+              range: {
+                startLineNumber: 1,
+                startColumn: 1,
+                endLineNumber: lastLine,
+                endColumn: lastCol,
+              },
+              text: codeValueSnapshot,
+            }])
+          }
         }
         if (codePositionSnapshot) {
           codeEditorSnapshot.setPosition(codePositionSnapshot)
@@ -1326,7 +1381,10 @@ async function executeBatchEdits(
       ) {
         return false
       }
-      return rollbackExcelCellWrites(liveWorkbook, excelRollbackEntries)
+      return rollbackExcelBatch(liveWorkbook, excelRollbackEntries, {
+        undoDepthBefore: excelUndoDepthBefore,
+        appliedSteps: excelAppliedSteps,
+      })
     }
 
     if (batchKind === 'word') {
@@ -1428,6 +1486,9 @@ async function executeBatchEdits(
         if (stepExcelEntries && stepExcelEntries.length > 0) {
           excelRollbackEntries.push(...stepExcelEntries)
         }
+        if (batchKind === 'text' && codeEditorSnapshot) {
+          codeAppliedSteps += 1
+        }
         const catchCancelError = checkCancelled()
         const hasMutated = anyChanged
           || excelRollbackEntries.length > 0
@@ -1457,8 +1518,14 @@ async function executeBatchEdits(
       if (!normalized.success) {
         if (normalized.changed === true) {
           anyChanged = true
-          if (batchKind === 'excel' && stepExcelEntries && stepExcelEntries.length > 0) {
-            excelRollbackEntries.push(...stepExcelEntries)
+          if (batchKind === 'text' && codeEditorSnapshot) {
+            codeAppliedSteps += 1
+          }
+          if (batchKind === 'excel') {
+            excelAppliedSteps += 1
+            if (stepExcelEntries && stepExcelEntries.length > 0) {
+              excelRollbackEntries.push(...stepExcelEntries)
+            }
           }
           if (batchKind === 'pdf') {
             pdfRollbackDegraded = true
@@ -1488,8 +1555,14 @@ async function executeBatchEdits(
       if (normalized.changed !== false && sub.action !== 'readDocument') {
         anyChanged = true
         appliedCount += 1
-        if (batchKind === 'excel' && stepExcelEntries && stepExcelEntries.length > 0) {
-          excelRollbackEntries.push(...stepExcelEntries)
+        if (batchKind === 'text' && codeEditorSnapshot) {
+          codeAppliedSteps += 1
+        }
+        if (batchKind === 'excel') {
+          excelAppliedSteps += 1
+          if (stepExcelEntries && stepExcelEntries.length > 0) {
+            excelRollbackEntries.push(...stepExcelEntries)
+          }
         }
         if (batchKind === 'pdf') {
           const stepCount = typeof normalized.appliedSteps === 'number'
@@ -1516,6 +1589,9 @@ async function executeBatchEdits(
       }
     }
 
+    if (codeEditorSnapshot && isSameGeneration()) {
+      codeEditorSnapshot.pushUndoStop?.()
+    }
     if (bufferPlainTextNotifications && isSameGeneration()) {
       suppressPlainTextNotifications = false
       const shouldNotify = plainTextNotificationPending && state.plainText !== plainTextSnapshot

@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..a066c8c 100644
+index c4486a2..31717d9 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -671,7 +671,7 @@ index c4486a2..a066c8c 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11249,7 +11508,52 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11508,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -683,6 +683,20 @@ index c4486a2..a066c8c 100644
 +      },
 +      isEditingCell: function isEditingCell() {
 +        return Array.isArray(context.luckysheetCellUpdate) && context.luckysheetCellUpdate.length > 0;
++      },
++      getHistoryDepth: function getHistoryDepth() {
++        return {
++          undo: Array.isArray(globalCache.current.undoList) ? globalCache.current.undoList.length : 0,
++          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0
++        };
++      },
++      clearRedoHistory: function clearRedoHistory() {
++        globalCache.current.redoList = [];
++      },
++      trimUndoHistory: function trimUndoHistory(targetLength) {
++        if (typeof targetLength === "number" && Number.isInteger(targetLength) && targetLength >= 0 && Array.isArray(globalCache.current.undoList) && globalCache.current.undoList.length > targetLength) {
++          globalCache.current.undoList.length = targetLength;
++        }
 +      },
 +      runToolbarCommand: function runToolbarCommand(command) {
 +        if (!command) return false;
@@ -725,7 +739,7 @@ index c4486a2..a066c8c 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11583,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11597,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -740,7 +754,7 @@ index c4486a2..a066c8c 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..541da20 100644
+index e404551..1c5cfa6 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -1412,7 +1426,7 @@ index e404551..541da20 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11260,7 +11519,52 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11519,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -1424,6 +1438,20 @@ index e404551..541da20 100644
 +      },
 +      isEditingCell: function isEditingCell() {
 +        return Array.isArray(context.luckysheetCellUpdate) && context.luckysheetCellUpdate.length > 0;
++      },
++      getHistoryDepth: function getHistoryDepth() {
++        return {
++          undo: Array.isArray(globalCache.current.undoList) ? globalCache.current.undoList.length : 0,
++          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0
++        };
++      },
++      clearRedoHistory: function clearRedoHistory() {
++        globalCache.current.redoList = [];
++      },
++      trimUndoHistory: function trimUndoHistory(targetLength) {
++        if (typeof targetLength === "number" && Number.isInteger(targetLength) && targetLength >= 0 && Array.isArray(globalCache.current.undoList) && globalCache.current.undoList.length > targetLength) {
++          globalCache.current.undoList.length = targetLength;
++        }
 +      },
 +      runToolbarCommand: function runToolbarCommand(command) {
 +        if (!command) return false;
@@ -1466,7 +1494,7 @@ index e404551..541da20 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11594,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11608,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

@@ -194,6 +194,7 @@ export interface PdfMutationResult {
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
+  batchRolledBack?: boolean
 }
 
 export interface PdfAuxFontPayload {
@@ -525,7 +526,14 @@ export type PdfWorkerRequest =
       journalEpoch?: number
     }
   | {
-      type: 'undo' | 'redo' | 'beginBatch' | 'endBatch' | 'close'
+      type: 'undo'
+      requestId: string
+      documentId: string
+      discardRedo?: boolean
+      rollbackActiveBatch?: boolean
+    }
+  | {
+      type: 'redo' | 'beginBatch' | 'endBatch' | 'close'
       requestId: string
       documentId: string
     }
@@ -718,6 +726,7 @@ export function isPdfMutationResult(value: unknown): value is PdfMutationResult 
   return record(value) && typeof value.canUndo === 'boolean' && typeof value.canRedo === 'boolean'
     && typeof value.dirty === 'boolean' && Array.isArray(value.annotations) && value.annotations.every(annotation)
     && (value.pages === undefined || (Array.isArray(value.pages) && value.pages.every(validPageInfo)))
+    && (value.batchRolledBack === undefined || typeof value.batchRolledBack === 'boolean')
 }
 
 function openResult(value: unknown): boolean {

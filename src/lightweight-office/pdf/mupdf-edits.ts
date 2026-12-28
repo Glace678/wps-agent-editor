@@ -96,7 +96,14 @@ export function maybeCheckpointDocumentJournal(state: OpenDocumentState): boolea
 }
 
 export function beginJournalBatch(state: OpenDocumentState): void {
-  state.journalCheckpointDeferDepth = (state.journalCheckpointDeferDepth ?? 0) + 1
+  const prevDepth = state.journalCheckpointDeferDepth ?? 0
+  state.journalCheckpointDeferDepth = prevDepth + 1
+  if (prevDepth === 0) {
+    state.journalBatchOperationOpen = false
+    state.journalBatchStartPosition = state.journalEnabled && typeof state.document.getJournal === 'function'
+      ? state.document.getJournal().position
+      : 0
+  }
 }
 
 export function endJournalBatch(state: OpenDocumentState): boolean {
@@ -105,9 +112,41 @@ export function endJournalBatch(state: OpenDocumentState): boolean {
     state.journalCheckpointDeferDepth = depth - 1
   }
   if ((state.journalCheckpointDeferDepth ?? 0) === 0) {
+    if (state.journalBatchOperationOpen) {
+      state.document.endOperation()
+      state.journalBatchOperationOpen = false
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
+    state.journalBatchStartPosition = undefined
     return maybeCheckpointDocumentJournal(state)
   }
   return false
+}
+
+export function undoJournalOperation(
+  state: OpenDocumentState,
+  options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean },
+): { batchRolledBack: boolean } {
+  if (!state.journalEnabled) {
+    throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+  }
+  let batchRolledBack = false
+  if (options?.rollbackActiveBatch && state.journalBatchOperationOpen) {
+    state.document.endOperation()
+    state.journalBatchOperationOpen = false
+    batchRolledBack = true
+  }
+  if (!state.document.canUndo()) {
+    throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
+  }
+  state.document.undo()
+  state.hasSelectableText = 'unknown'
+  state.selectableTextProbedThroughPage = 0
+  if (options?.discardRedo && typeof state.document.getJournal === 'function') {
+    state.maxJournalRedoPosition = state.document.getJournal().position
+  }
+  return { batchRolledBack }
 }
 
 export function withOperation(
@@ -118,15 +157,24 @@ export function withOperation(
   if (!state.journalEnabled || !state.document.hasPermission('annotate')) {
     throw new PdfWorkerError('annotation-denied', 'This PDF does not permit annotation changes')
   }
-  const previousJournal = typeof state.document.getJournal === 'function'
+  const canReadJournal = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
+  const previousJournal = canReadJournal
     ? state.document.getJournal()
     : null
-  const previousPosition = previousJournal?.position ?? 0
-  const previousStepCount = previousJournal?.steps.length ?? 0
+  const previousPosition = previousJournal?.position ?? (state.journalBatchStartPosition ?? 0)
+  const previousStepCount = previousJournal?.steps.length ?? previousPosition
+  const inBatch = (state.journalCheckpointDeferDepth ?? 0) > 0
+  let openedBatchOperation = false
+  if (inBatch && !state.journalBatchOperationOpen) {
+    state.document.beginOperation('Agent batch')
+    state.journalBatchOperationOpen = true
+    openedBatchOperation = true
+  }
   state.document.beginOperation(name)
   try {
     operation()
     state.document.endOperation()
+    state.maxJournalRedoPosition = null
     state.hasSelectableText = 'unknown'
     state.selectableTextProbedThroughPage = 0
     if (previousPosition < previousStepCount) {
@@ -141,9 +189,13 @@ export function withOperation(
     }
   } catch (error) {
     state.document.abandonOperation()
+    if (openedBatchOperation && state.journalBatchOperationOpen) {
+      state.document.abandonOperation()
+      state.journalBatchOperationOpen = false
+    }
     state.hasSelectableText = 'unknown'
     state.selectableTextProbedThroughPage = 0
-    const currentStepCount = typeof state.document.getJournal === 'function'
+    const currentStepCount = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
       ? state.document.getJournal().steps.length
       : previousStepCount
     if (currentStepCount < previousStepCount) {

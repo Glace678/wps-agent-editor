@@ -4,9 +4,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getShrinkStoreCalls, initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { canRedoJournal, journalState, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { optimizeSavedPdfBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
-import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { beginJournalBatch, endJournalBatch, undoJournalOperation, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import type { PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
@@ -723,11 +723,88 @@ function verifyRawBufferDestroyedBeforeFinalBuffer(userPassword: string, ownerPa
   }
 }
 
+function verifyBatchJournalAtomicityAndRollbackRedoIsolation(pdfBytes: ArrayBuffer): void {
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const state: OpenDocumentState = {
+    documentId: 'test-pdf-batch-journal-isolation',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+
+  try {
+    openResult(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0)
+
+    // Batch 1: 2 steps wrapped in beginJournalBatch/endJournalBatch must merge into 1 journal op.
+    beginJournalBatch(state)
+    withOperation(state, 'Batch 1 step 1', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('B1-STEP-1'))
+    })
+    withOperation(state, 'Batch 1 step 2', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('B1-STEP-2'))
+    })
+    endJournalBatch(state)
+
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+    assert.equal(state.document.getJournal().steps.length, 1, '2-step Batch 1 must merge into 1 compound journal op')
+    assert.equal(journalState(state).canUndo, true)
+    assert.equal(journalState(state).canRedo, false)
+
+    // Single undo() must revert the entire 2-step Batch 1 back to 0 annotations.
+    undoJournalOperation(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0, '1x undo must revert entire 2-step Batch 1')
+    assert.equal(journalState(state).canUndo, false)
+    assert.equal(journalState(state).canRedo, true)
+
+    // Redo restores Batch 1 cleanly.
+    assert.equal(canRedoJournal(state), true)
+    state.document.redo()
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+    assert.equal(journalState(state).canRedo, false)
+
+    // Batch 2: 1 step mutates, then fails and rolls back with discardRedo + rollbackActiveBatch.
+    beginJournalBatch(state)
+    withOperation(state, 'Batch 2 partial step', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('B2-FAILED-PARTIAL'))
+    })
+    assert.equal(countPageAnnotations(state.document, 0), 3)
+
+    const rollbackOutcome = undoJournalOperation(state, {
+      discardRedo: true,
+      rollbackActiveBatch: true,
+    })
+    endJournalBatch(state)
+
+    assert.equal(rollbackOutcome.batchRolledBack, true)
+    assert.equal(countPageAnnotations(state.document, 0), 2, 'Batch 2 rollback must preserve Batch 1 annotations')
+    assert.equal(journalState(state).canRedo, false, 'Batch 2 rollback must leave canRedo === false')
+    assert.equal(canRedoJournal(state), false, 'canRedoJournal must block replaying failed Batch 2')
+    assert.equal(journalState(state).canUndo, true, 'Batch 1 must remain undoable after Batch 2 rollback')
+
+    // Undoing Batch 1 in 1 step still works, and redoing Batch 1 stops before failed Batch 2.
+    undoJournalOperation(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0)
+    assert.equal(canRedoJournal(state), true, 'Batch 1 remains redoable after user undoes Batch 1')
+    state.document.redo()
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+    assert.equal(canRedoJournal(state), false, 'redo ceiling must still block failed Batch 2 after redoing Batch 1')
+  } finally {
+    for (const font of state.fonts.values()) destroyObject(font)
+    destroyObject(state.document)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
 
   const unencryptedBytes = createSamplePdf()
   verifySaveUndoRedo('unencrypted', unencryptedBytes)
+  verifyBatchJournalAtomicityAndRollbackRedoIsolation(unencryptedBytes)
 
   const userPassword = `user-${crypto.randomUUID()}`
   const ownerPassword = `owner-${crypto.randomUUID()}`

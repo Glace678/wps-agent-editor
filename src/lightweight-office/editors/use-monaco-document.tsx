@@ -878,6 +878,30 @@ export function useMonacoDocument({
           },
           setPosition: (position) => editor?.setPosition(position),
           revealPositionInCenter: (position) => editor?.revealPositionInCenter(position),
+          pushUndoStop: () => {
+            model.pushStackElement()
+          },
+          getAlternativeVersionId: () => model.getAlternativeVersionId(),
+          undo: () => {
+            editor?.trigger('agent-rollback', 'undo', null)
+          },
+          captureHistorySnapshot: () => {
+            const service = (model as unknown as {
+              _undoRedoService?: { createSnapshot?: (resource: unknown) => unknown }
+            })._undoRedoService
+            return typeof service?.createSnapshot === 'function'
+              ? service.createSnapshot(model.uri)
+              : null
+          },
+          truncateRedoToSnapshot: (snapshot) => {
+            if (!snapshot) return false
+            const service = (model as unknown as {
+              _undoRedoService?: { restoreSnapshot?: (snap: unknown) => void }
+            })._undoRedoService
+            if (typeof service?.restoreSnapshot !== 'function') return false
+            service.restoreSnapshot(snapshot)
+            return true
+          },
         }, filePath)
         decorationsRef.current = editor.createDecorationsCollection([])
         disposables.push(installFixedVerticalScrollbar(editor, host))

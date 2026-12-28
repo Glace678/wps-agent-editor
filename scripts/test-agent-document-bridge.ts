@@ -5605,6 +5605,410 @@ async function verifyCase01RevisionAndRollbackGuards(): Promise<void> {
   }
 }
 
+async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
+  // 1. CASE-05 (CodeEditor): Batch 1 -> failed Batch 2 rollback via native undo + redo truncation.
+  // Pressing Ctrl+Z once after Batch 2 rollback must undo Batch 1 directly (never revive B2_FAILED_PARTIAL),
+  // and Redo must not replay B2_FAILED_PARTIAL.
+  {
+    type StackEntry = { id: number; before: string; after: string; beforeVer: number; afterVer: number }
+    let nextId = 1
+    let versionId = 1
+    let value = 'INITIAL_CODE'
+    let cursor = { lineNumber: 1, column: 1 }
+    let past: StackEntry[] = []
+    let future: StackEntry[] = []
+    let openElement = false
+    const sources: string[] = []
+
+    const lines = () => value.split('\n')
+    const offsetOf = (line: number, col: number) => {
+      const arr = lines()
+      let off = 0
+      for (let i = 0; i < line - 1; i++) off += arr[i].length + 1
+      return off + (col - 1)
+    }
+
+    const monacoAdapter: CodeEditorAdapter & { redo: () => void; getStacks: () => { past: number; future: number } } = {
+      getValue: () => value,
+      getPosition: () => cursor,
+      getLineCount: () => lines().length,
+      getLineMaxColumn: (ln) => (lines()[ln - 1]?.length ?? 0) + 1,
+      pushUndoStop: () => {
+        openElement = false
+      },
+      getAlternativeVersionId: () => versionId,
+      captureHistorySnapshot: () => ({
+        ids: [...past.map((e) => e.id), ...future.slice().reverse().map((e) => e.id)],
+      }),
+      truncateRedoToSnapshot: (snapshot) => {
+        const snap = snapshot as { ids?: number[] } | null
+        if (!snap || !Array.isArray(snap.ids)) return false
+        const allowed = new Set(snap.ids)
+        future = future.filter((entry) => allowed.has(entry.id))
+        return true
+      },
+      executeEdits: (source, edits) => {
+        sources.push(source)
+        const before = value
+        const beforeVer = versionId
+        let next = value
+        for (const e of edits) {
+          const start = offsetOf(e.range.startLineNumber, e.range.startColumn)
+          const end = offsetOf(e.range.endLineNumber, e.range.endColumn)
+          next = next.slice(0, start) + e.text + next.slice(end)
+        }
+        value = next
+        versionId += 1
+        future = []
+        if (openElement && past.length > 0) {
+          past[past.length - 1].after = value
+          past[past.length - 1].afterVer = versionId
+        } else {
+          past.push({ id: nextId++, before, after: value, beforeVer, afterVer: versionId })
+          openElement = true
+        }
+      },
+      undo: () => {
+        openElement = false
+        const entry = past.pop()
+        if (!entry) return
+        value = entry.before
+        versionId = entry.beforeVer
+        future.push(entry)
+      },
+      redo: () => {
+        openElement = false
+        const entry = future.pop()
+        if (!entry) return
+        value = entry.after
+        versionId = entry.afterVer
+        past.push(entry)
+      },
+      setPosition: (pos) => { cursor = { ...pos } },
+      revealPositionInCenter: () => {},
+      getStacks: () => ({ past: past.length, future: future.length }),
+    }
+
+    documentBridge.setPlainText(value, 'case-05-code.ts', 'system')
+    documentBridge.setCodeEditor(monacoAdapter, 'case-05-code.ts')
+
+    // Batch 1 succeeds
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'INITIAL_CODE', replace: 'B1_COMMITTED' } },
+      ],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+    assert.equal(monacoAdapter.getValue(), 'B1_COMMITTED')
+
+    // Batch 2 partially mutates then fails -> rolled back via native undo + redo truncation
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'B1_COMMITTED', replace: 'B2_FAILED_PARTIAL' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_SYMBOL', replace: 'X' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    assert.equal(monacoAdapter.getValue(), 'B1_COMMITTED')
+    assert.equal(sources.includes('agent-rollback'), false, 'CodeEditor rollback must not push forward agent-rollback edit')
+    assert.deepEqual(monacoAdapter.getStacks(), { past: 1, future: 0 }, 'failed Batch 2 must not remain on Redo stack')
+
+    // Redo must be a no-op (must never replay B2_FAILED_PARTIAL)
+    monacoAdapter.redo()
+    assert.equal(monacoAdapter.getValue(), 'B1_COMMITTED')
+
+    // Single Ctrl+Z must directly undo Batch 1 back to INITIAL_CODE (never revive B2_FAILED_PARTIAL)
+    monacoAdapter.undo!()
+    assert.equal(monacoAdapter.getValue(), 'INITIAL_CODE')
+    documentBridge.clear()
+  }
+
+  // 2. CASE-05 (Excel): Batch 1 -> failed Batch 2 rollback via native handleUndo + clearRedoHistory.
+  // Pressing Ctrl+Z once after Batch 2 rollback must undo Batch 1 directly (never revive B2_FAILED_PARTIAL).
+  {
+    const sheetData: any[][] = [[{ v: 'INITIAL_CELL', m: 'INITIAL_CELL' }]]
+    const sheets = [{ id: 'sheet-1', name: 'Sheet1', status: 1, data: sheetData }]
+    const undoList: Array<{ prev: unknown; next: unknown }> = []
+    let redoList: Array<{ prev: unknown; next: unknown }> = []
+    let forwardRollbackWrites = 0
+
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        const prev = sheetData[r]?.[c] ? { ...sheetData[r][c] } : null
+        const nextCell = typeof v === 'string' && v.startsWith('=')
+          ? { f: v, v: 2, m: '2' }
+          : { v, m: String(v) }
+        undoList.push({ prev, next: nextCell })
+        redoList = []
+        if (v === 'B1_COMMITTED' && prev?.f === '=1+1') {
+          forwardRollbackWrites += 1
+        }
+        sheetData[r][c] = nextCell
+      },
+      handleUndo: () => {
+        const entry = undoList.pop()
+        if (!entry) return
+        redoList.push(entry)
+        sheetData[0][0] = entry.prev ? { ...(entry.prev as Record<string, unknown>) } : null
+      },
+      handleRedo: () => {
+        const entry = redoList.pop()
+        if (!entry) return
+        undoList.push(entry)
+        sheetData[0][0] = entry.next ? { ...(entry.next as Record<string, unknown>) } : null
+      },
+      getHistoryDepth: () => ({ undo: undoList.length, redo: redoList.length }),
+      clearRedoHistory: () => { redoList = [] },
+      trimUndoHistory: (target: number) => { if (undoList.length > target) undoList.length = target },
+      calculateFormula: () => {},
+    }
+
+    documentBridge.setExcel(workbook as never, 'case-05-excel.xlsx')
+
+    // Batch 1 succeeds
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'B1_COMMITTED' } }],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+    assert.equal(sheetData[0][0].v, 'B1_COMMITTED')
+
+    // Batch 2 writes formula then fails formula guard on step 2 -> rolled back via handleUndo + clearRedoHistory
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'OVERWRITE_BLOCKED' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    assert.equal(sheetData[0][0].v, 'B1_COMMITTED')
+    assert.equal(forwardRollbackWrites, 0, 'Excel rollback must use native handleUndo rather than forward write-back')
+    assert.deepEqual(workbook.getHistoryDepth(), { undo: 1, redo: 0 })
+
+    // Redo must be a no-op
+    workbook.handleRedo()
+    assert.equal(sheetData[0][0].v, 'B1_COMMITTED')
+
+    // Single Ctrl+Z must directly undo Batch 1 back to INITIAL_CELL
+    workbook.handleUndo()
+    assert.equal(sheetData[0][0].v, 'INITIAL_CELL')
+    documentBridge.clear()
+  }
+
+  // 3. CASE-06 (Word): Preserve Batch 1 protection boundary (CASE-06-CONTROL) AND clear ProseMirror history$.undone
+  // so editor.commands.redo() never replays P2-B2-FAILED (CASE-06-DEFECT).
+  {
+    class MockBranch {
+      static empty = new MockBranch([])
+      readonly events: string[][]
+      constructor(events: string[][]) {
+        this.events = events
+      }
+      get eventCount(): number {
+        return this.events.length
+      }
+      push(snapshot: string[]): MockBranch {
+        return new MockBranch([...this.events, snapshot])
+      }
+      pop(): { snapshot: string[]; remaining: MockBranch } | null {
+        if (this.events.length === 0) return null
+        return {
+          snapshot: this.events[this.events.length - 1],
+          remaining: new MockBranch(this.events.slice(0, -1)),
+        }
+      }
+    }
+
+    class MockHistoryState {
+      constructor(
+        public done: MockBranch,
+        public undone: MockBranch,
+        public prevRanges: unknown,
+        public prevTime: number,
+        public prevComposition: number,
+      ) {}
+    }
+
+    const makeWordDoc = (paras: string[]) => {
+      const blocks = paras.map((text) => ({
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: text.length + 2,
+        childCount: 1,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+        },
+      }))
+      const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+      return {
+        childCount: blocks.length,
+        content: { size: contentSize },
+        textContent: paras.join('\n'),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < blocks.length; i++) {
+            fn(blocks[i], offset, i)
+            offset += blocks[i].nodeSize
+          }
+        },
+      }
+    }
+
+    let paragraphs = ['P1-B1']
+    let historyState = new MockHistoryState(MockBranch.empty.push([]), MockBranch.empty, null, 0, -1)
+
+    const wordEditor = {
+      state: {
+        get doc() { return makeWordDoc(paragraphs) },
+        selection: { from: 1, to: 1 },
+        get history$() { return historyState },
+        get tr() {
+          const metas = new Map<string, any>()
+          return {
+            setMeta(key: string, val: any) {
+              metas.set(key, val)
+              return this
+            },
+            getMeta(key: string) {
+              return metas.get(key)
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { getMeta: (k: string) => any }) {
+          const histMeta = tr.getMeta('history$')
+          if (histMeta?.historyState) {
+            historyState = histMeta.historyState
+          } else if (tr.getMeta('closeHistory$')) {
+            historyState = new MockHistoryState(historyState.done, historyState.undone, null, 0, -1)
+          }
+        },
+      },
+      commands: {
+        insertContentAt(_pos: number, html: string) {
+          const plain = html.replace(/<[^>]+>/g, '')
+          historyState = new MockHistoryState(historyState.done.push([...paragraphs]), MockBranch.empty, null, Date.now(), -1)
+          paragraphs = [...paragraphs, plain]
+        },
+        insertContent(html: string) {
+          const plain = html.replace(/<[^>]+>/g, '')
+          historyState = new MockHistoryState(historyState.done.push([...paragraphs]), MockBranch.empty, null, Date.now(), -1)
+          paragraphs = [...paragraphs, plain]
+        },
+        setTextSelection() {},
+        undo() {
+          const popped = historyState.done.pop()
+          if (!popped) return false
+          const current = [...paragraphs]
+          paragraphs = popped.snapshot
+          historyState = new MockHistoryState(popped.remaining, historyState.undone.push(current), null, 0, -1)
+          return true
+        },
+        redo() {
+          const popped = historyState.undone.pop()
+          if (!popped) return false
+          const current = [...paragraphs]
+          paragraphs = popped.snapshot
+          historyState = new MockHistoryState(historyState.done.push(current), popped.remaining, null, 0, -1)
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'case-06-word.docx')
+
+    // Batch 2 inserts P2-B2-FAILED then fails on step 2
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'P2-B2-FAILED', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PHRASE', replace: 'X' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    // CASE-06-CONTROL: Batch 1 ('P1-B1') is preserved and undo depth for Batch 1 stays 1.
+    assert.deepEqual(paragraphs, ['P1-B1'])
+    assert.equal(historyState.done.eventCount, 1)
+    // CASE-06-DEFECT fixed: Redo stack is empty, so redo() does NOT replay P2-B2-FAILED.
+    assert.equal(historyState.undone.eventCount, 0)
+    assert.equal(wordEditor.commands.redo(), false)
+    assert.deepEqual(paragraphs, ['P1-B1'])
+
+    documentBridge.clear()
+  }
+
+  // 4. PDF adapter undoSteps passes { discardRedo: true, rollbackActiveBatch: true } and stops after 1 call when batchRolledBack === true.
+  {
+    const undoArgs: Array<{ discardRedo?: boolean; rollbackActiveBatch?: boolean } | undefined> = []
+    const compoundClient = {
+      async undo(opts?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }) {
+        undoArgs.push(opts)
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true, batchRolledBack: true }
+      },
+    } as unknown as MuPdfWorkerClient
+    const fallbackFace: SystemFontFace = {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      displayName: 'Helvetica',
+      faceName: 'Regular',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal',
+      stretch: 100,
+      embedding: 'installable',
+      subsetAllowed: true,
+      outlineEmbeddingAllowed: true,
+    }
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: 'compound-rollback.pdf',
+      pages: [{ index: 0, width: 612, height: 792 }],
+      canAnnotate: true,
+      clientRef: { current: compoundClient },
+      pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef: { current: 1 },
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }))
+
+    const undone = await adapter.undoSteps!(3, [])
+    assert.equal(undone, true)
+    assert.equal(undoArgs.length, 1, 'compound batch rollback must undo once instead of over-undoing into Batch 1')
+    assert.deepEqual(undoArgs[0], { discardRedo: true, rollbackActiveBatch: true })
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -5630,6 +6034,7 @@ async function main(): Promise<void> {
   await verifyExcelCellEditGuardAndFormulaPrefixAlignment()
   await verifyPreviewLocateAndConfirmGate()
   await verifyCase01RevisionAndRollbackGuards()
+  await verifyCase05And06RollbackHistoryIsolation()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

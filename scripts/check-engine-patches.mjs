@@ -277,7 +277,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange)')
       && content.includes('function resolveFilterFrozenAxes(frozenState)')
       && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
-      && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1'),
+      && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1')
+      && content.includes('getHistoryDepth: function getHistoryDepth()')
+      && content.includes('clearRedoHistory: function clearRedoHistory()'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
