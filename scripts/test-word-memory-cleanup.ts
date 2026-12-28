@@ -5,10 +5,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import esbuild from 'esbuild'
 import JSZip from 'jszip'
 import {
+  clearAllRegisteredCaches,
+  evictIdleCaches,
+  getRegisteredCacheParticipantIds,
+} from '../src/lib/cache-lifecycle'
+import {
   clearPreparedFileCache,
   getPreparedFileCacheStats,
   readWordBuffer,
 } from '../src/lightweight-office/utils/file-io'
+import { registerWordEditorCacheEviction } from '../src/lightweight-office/editors/word-cache-lifecycle'
 import { desktopApi } from '../src/platform'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -389,6 +395,11 @@ async function main() {
       /documentRef\.current\s*=\s*document/,
       'WordEditor must preserve documentRef identity so validateWordExportBlob prevents unedited fallback overwrites',
     )
+    assert.match(
+      wordEditorSrc,
+      /registerWordEditorCacheEviction\(/,
+      'WordEditor must register its clean-state original File eviction participant with cache-lifecycle',
+    )
 
     const zipperSrc = readFileSync(path.join(chunksDir, zipperFile), 'utf8')
     assert.match(zipperSrc, /var DOCX_UNZIP_CONCURRENCY = 4;/, 'DocxZipper must define DOCX_UNZIP_CONCURRENCY = 4')
@@ -417,6 +428,122 @@ async function main() {
         `CJS DocxZipper chunk (${cjsZipperFiles[0]}) must match ESM marker: ${marker}`,
       )
     }
+  }
+
+  // 6. WordEditor cache-lifecycle clean-state original File release & safety guards.
+  {
+    const testPath = '/tmp/word-clean-evict.docx'
+    let isReady = false
+    let isDirty = false
+    let isSaving = false
+    let hasPendingConflictReload = false
+    let isAgentMutating = false
+    let cachedOriginalFile: File | null = new File(
+      [new Uint8Array([0x50, 0x4b, 0x03, 0x04])],
+      'word-clean-evict.docx',
+      { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    )
+    let releaseCalls = 0
+
+    const unregister = registerWordEditorCacheEviction({
+      filePath: testPath,
+      isReady: () => isReady,
+      isDirty: () => isDirty,
+      isSaving: () => isSaving,
+      hasPendingConflictReload: () => hasPendingConflictReload,
+      isAgentMutating: () => isAgentMutating,
+      hasCachedOriginalFile: () => cachedOriginalFile !== null,
+      releaseOriginalFile: () => {
+        releaseCalls += 1
+        cachedOriginalFile = null
+      },
+    })
+
+    try {
+      const participantId = getRegisteredCacheParticipantIds().find((id) => id.endsWith(`:${testPath}`))
+      assert.ok(participantId, 'WordEditor cache participant must register in cache-lifecycle')
+
+      // Not ready yet -> hidden eviction must skip.
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 0, 'must not release original File before WordEditor is ready')
+      assert.ok(cachedOriginalFile !== null)
+
+      // Ready but dirty -> hidden eviction must skip to protect unsaved edits.
+      isReady = true
+      isDirty = true
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 0, 'must not release original File while Word document is dirty')
+      assert.ok(cachedOriginalFile !== null)
+
+      // Clean but save/export in flight -> hidden eviction must skip.
+      isDirty = false
+      isSaving = true
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 0, 'must not release original File while save/export is in flight')
+      assert.ok(cachedOriginalFile !== null)
+
+      // Clean but conflict reload pending -> hidden eviction must skip.
+      isSaving = false
+      hasPendingConflictReload = true
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 0, 'must not release original File during pending conflict reload')
+      assert.ok(cachedOriginalFile !== null)
+
+      // Clean but agent mutation active -> hidden eviction must skip.
+      hasPendingConflictReload = false
+      isAgentMutating = true
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 0, 'must not release original File while agent is mutating document')
+      assert.ok(cachedOriginalFile !== null)
+
+      // Visible periodic idle sweep must not disturb active editor.
+      isAgentMutating = false
+      evictIdleCaches(0, Date.now() + 60_000)
+      assert.equal(releaseCalls, 0, 'idle sweep while visible must not evict Word original File')
+      assert.ok(cachedOriginalFile !== null)
+
+      // Clean, ready, and idle on hidden eviction -> releases cached original File reference.
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 1, 'hidden eviction must release original File when Word document is clean and ready')
+      assert.equal(cachedOriginalFile, null)
+
+      // Repeated hidden eviction is idempotent when File is already released.
+      clearAllRegisteredCaches()
+      assert.equal(releaseCalls, 1, 'repeated hidden eviction must be a no-op once original File is released')
+
+      // Subsequent reload after release still reads cleanly via readWordBuffer without revoking grant.
+      const prevPrepareWord = desktopApi.documents.prepareWord
+      let reloadReads = 0
+      const reloadedBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00])
+      desktopApi.documents.prepareWord = async () => {
+        reloadReads += 1
+        return {
+          data: new Uint8Array(reloadedBytes),
+          encoding: 'binary',
+          convertedFromLegacy: false,
+          converter: null,
+          nativeConversionFailed: false,
+          normalizedLegacyImageCount: 0,
+          normalizedTableCount: 0,
+          removedUnderlineRunCount: 0,
+        }
+      }
+      try {
+        const reloaded = await readWordBuffer(testPath, { skipCache: true })
+        assert.equal(reloadReads, 1, 'reload after clean hidden eviction must re-read via readWordBuffer')
+        assert.equal(reloaded.buffer.byteLength, reloadedBytes.byteLength)
+      } finally {
+        desktopApi.documents.prepareWord = prevPrepareWord
+      }
+    } finally {
+      unregister()
+    }
+
+    assert.equal(
+      getRegisteredCacheParticipantIds().some((id) => id.endsWith(`:${testPath}`)),
+      false,
+      'unregister must remove WordEditor cache participant',
+    )
   }
 
   console.log('word memory cleanup regression tests passed')
