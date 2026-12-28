@@ -436,3 +436,71 @@ test('guards AgentModelPicker Escape and ArrowDown and AgentProviderPicker Arrow
   await page.keyboard.press('Escape')
   await expect(providerMenu).toBeHidden()
 })
+
+test('TextEditor commits >600ms Chinese IME composition as a single undo step and leaves no dirty state on cancel', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-history.txt',
+    extension: 'txt',
+    content: '初始文本 ',
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const editorTextarea = page.getByTestId('text-editor-input')
+  await editorTextarea.waitFor({ state: 'visible', timeout: 30_000 })
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+  await editorTextarea.click()
+
+  // 1. Cancel IME composition after >600ms: no ghost history entry and document must not become dirty.
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: '' }))
+    setter.call(textarea, '初始文本 pinyin')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: 'pinyin' }))
+  })
+  await page.waitForTimeout(700)
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    setter.call(textarea, '初始文本 ')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '' }))
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false, data: '' }))
+  })
+
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+  await expect(page.locator('[data-testid="document-tab-dirty-dot"]')).toHaveCount(0)
+  await page.keyboard.press('Control+z')
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+
+  // 2. Commit Chinese IME word spanning >600ms: single Ctrl+Z must undo the whole word.
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: '' }))
+    setter.call(textarea, '初始文本 zhong')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: 'zhong' }))
+  })
+  await page.waitForTimeout(700)
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    setter.call(textarea, '初始文本 中文')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '中文' }))
+    textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '中文' }))
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false, data: '中文' }))
+  })
+
+  await expect(editorTextarea).toHaveValue('初始文本 中文')
+  if (process.env.WAE_TEXT_IME_HISTORY_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_TEXT_IME_HISTORY_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Control+z')
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+})

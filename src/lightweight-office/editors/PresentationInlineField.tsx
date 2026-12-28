@@ -98,7 +98,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
       close()
       return true
     }
-    if (editBusy || loading) return false
+    if (loading) return false
 
     let resolveCommit!: (value: boolean) => void
     const promise = new Promise<boolean>((resolve) => { resolveCommit = resolve })
@@ -132,7 +132,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     })()
 
     return promise
-  }, [close, editBusy, executeEditOperation, file, loading])
+  }, [close, executeEditOperation, file, loading])
 
   const commitRef = useRef(commit)
   commitRef.current = commit
@@ -187,7 +187,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
         close()
       }
     }
-  }, [close, commitAndClearIfHidden, currentSlide, editBusy, file, isPresenting, loading, viewer])
+  }, [close, commitAndClearIfHidden, currentSlide, file, isPresenting, loading, viewer])
 
   const isOverlayActive = Boolean(edit && edit.slideIndex === currentSlide && !isPresenting)
 
