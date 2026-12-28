@@ -329,15 +329,21 @@ export function usePdfSave({
             }
             let isCleanAfterSave = epoch === editEpochRef.current
             if (typeof client.markSaved === 'function') {
-              const marked = await client.markSaved({
-                journalPosition: result.journalPosition,
-                journalEpoch: result.journalEpoch,
-              })
-              if (!current()) return { saved: false, epoch, needsFollowUp: false }
-              if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
-                onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
+              try {
+                const marked = await client.markSaved({
+                  journalPosition: result.journalPosition,
+                  journalEpoch: result.journalEpoch,
+                })
+                if (!current()) return { saved: false, epoch, needsFollowUp: false }
+                if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
+                  onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
+                }
+                isCleanAfterSave = marked?.dirty === false
+              } catch (cause) {
+                console.warn('[PdfViewer] Post-save markSaved failed:', cause)
+                if (!current()) return { saved: false, epoch, needsFollowUp: false }
+                isCleanAfterSave = epoch === editEpochRef.current
               }
-              isCleanAfterSave = marked?.dirty === false
             }
             if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
               return { saved: false, epoch, needsFollowUp: false }
@@ -434,15 +440,21 @@ export function usePdfSave({
           }
           let isCleanAfterSave = epoch === editEpochRef.current
           if (typeof client.markSaved === 'function') {
-            const marked = await client.markSaved({
-              journalPosition: result.journalPosition,
-              journalEpoch: result.journalEpoch,
-            })
-            if (!current()) return { saved: false, epoch, needsFollowUp: false }
-            if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
-              onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
+            try {
+              const marked = await client.markSaved({
+                journalPosition: result.journalPosition,
+                journalEpoch: result.journalEpoch,
+              })
+              if (!current()) return { saved: false, epoch, needsFollowUp: false }
+              if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
+                onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
+              }
+              isCleanAfterSave = marked?.dirty === false
+            } catch (cause) {
+              console.warn('[PdfViewer] Post-save markSaved failed:', cause)
+              if (!current()) return { saved: false, epoch, needsFollowUp: false }
+              isCleanAfterSave = epoch === editEpochRef.current
             }
-            isCleanAfterSave = marked?.dirty === false
           }
           if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
             return { saved: false, epoch, needsFollowUp: false }
