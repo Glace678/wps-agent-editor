@@ -4,6 +4,7 @@ import { documentBridge } from '../../src/lightweight-office/agent/document-brid
 import {
   createPdfBridgeAdapter,
   usePdfBridgeAdapter,
+  type PdfCachedExtractEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../../src/lightweight-office/editors/use-pdf-bridge-adapter'
 import type { MuPdfWorkerClient } from '../../src/lightweight-office/pdf/mupdf-client'
@@ -209,7 +210,12 @@ async function testCase08BatchEditsRollbackAcrossPageCountGrowth(): Promise<void
   const fixture = createOptionsFixture({ filePath: 'case-08.pdf', pageCount: 1, canAnnotate: true })
 
   let currentOptions: UsePdfBridgeAdapterOptions = fixture.options
+  let upsertCallCount = 0
   fixture.options.upsertText = async (_c, record) => {
+    upsertCallCount += 1
+    if (upsertCallCount === 2) {
+      throw new Error('simulated step 2 runtime failure')
+    }
     fixture.pushUndoSnapshot()
     const result = fixture.appendAnnotation(record)
     // Simulate page count growing from 1 -> 2 during step 1 and React re-rendering usePdfBridgeAdapter.
@@ -237,7 +243,7 @@ async function testCase08BatchEditsRollbackAcrossPageCountGrowth(): Promise<void
     action: 'batchEdits',
     edits: [
       { tool: 'insert_text', args: { text: 'STEP1_NOTE', position: 'end' } },
-      { tool: 'replace_text', args: { search: 'MISSING_MATCH_CASE_08', replace: 'X' } },
+      { tool: 'insert_text', args: { text: 'STEP2_FAIL', position: 'end' } },
     ],
   }) as {
     success: boolean
@@ -322,12 +328,8 @@ async function testInsertTextRollbackOnClientSwitch(): Promise<void> {
       fixture.options.clientRef.current = newClient
       return { annotations: [], canUndo: true, canRedo: false, dirty: true }
     }
-    const cachedExtractRef = {
-      current: { client: oldClient, epoch: 1, text: 'cached pdf text' } as {
-        client: MuPdfWorkerClient
-        epoch: number
-        text: string
-      } | null,
+    const cachedExtractRef: { current: PdfCachedExtractEntry | null } = {
+      current: { client: oldClient, epoch: 1, text: 'cached pdf text', lastAccessedAt: Date.now() },
     }
     const adapter = createPdfBridgeAdapter(() => fixture.options, cachedExtractRef)
     const result = await adapter.insertText('Inserted note', 'end')
@@ -358,12 +360,8 @@ async function testInsertTextRollbackOnClientSwitch(): Promise<void> {
       fixture.options.clientRef.current = newClient
       return { annotations: [], canUndo: true, canRedo: false, dirty: true }
     }
-    const cachedExtractRef = {
-      current: { client: oldClient, epoch: 1, text: 'cached pdf text' } as {
-        client: MuPdfWorkerClient
-        epoch: number
-        text: string
-      } | null,
+    const cachedExtractRef: { current: PdfCachedExtractEntry | null } = {
+      current: { client: oldClient, epoch: 1, text: 'cached pdf text', lastAccessedAt: Date.now() },
     }
     const adapter = createPdfBridgeAdapter(() => fixture.options, cachedExtractRef)
     const result = await adapter.insertText('Inserted note', 'end')
@@ -388,12 +386,8 @@ async function testInsertTextRollbackOnClientSwitch(): Promise<void> {
       fixture.options.clientRef.current = newClient
       return { annotations: [], canUndo: true, canRedo: false, dirty: true }
     }
-    const cachedExtractRef = {
-      current: { client: oldClient, epoch: 1, text: 'cached pdf text' } as {
-        client: MuPdfWorkerClient
-        epoch: number
-        text: string
-      } | null,
+    const cachedExtractRef: { current: PdfCachedExtractEntry | null } = {
+      current: { client: oldClient, epoch: 1, text: 'cached pdf text', lastAccessedAt: Date.now() },
     }
     const adapter = createPdfBridgeAdapter(() => fixture.options, cachedExtractRef)
     const result = await adapter.insertText('Inserted note', 'end')
