@@ -18,6 +18,7 @@ pub const MAX_SESSION_FILES: usize = 100;
 #[serde(rename_all = "camelCase")]
 pub struct StoredSessionPath {
     pub path: String,
+    #[serde(default)]
     pub writable: bool,
 }
 
@@ -37,6 +38,7 @@ pub struct StoredFileSession {
 #[serde(rename_all = "camelCase")]
 struct FileSessionStoreFile {
     version: u32,
+    #[serde(default)]
     session: StoredFileSession,
 }
 
@@ -145,5 +147,83 @@ mod tests {
         assert_eq!(store.load().unwrap(), StoredFileSession::default());
         std::fs::write(&path, br#"{"version":2,"session":{}}"#).unwrap();
         assert_eq!(store.load().unwrap_err().code, "unsupported-data-version");
+    }
+
+    fn has_quarantined_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt.")
+        })
+    }
+
+    #[test]
+    fn session_store_loads_versioned_file_missing_session_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file-session.json");
+        let notices = new_recovery_notices();
+        let store = FileSessionStore::new_with_recovery(path.clone(), notices.clone());
+
+        std::fs::write(&path, br#"{"version":1}"#).unwrap();
+
+        assert_eq!(store.load().unwrap(), StoredFileSession::default());
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+    }
+
+    #[test]
+    fn session_store_defaults_missing_writable_to_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file-session.json");
+        let notices = new_recovery_notices();
+        let store = FileSessionStore::new_with_recovery(path.clone(), notices.clone());
+
+        let main_dir = temp.path().to_string_lossy().into_owned();
+        let open_file = temp.path().join("legacy.md").to_string_lossy().into_owned();
+        let payload = serde_json::json!({
+            "version": 1,
+            "session": {
+                "mainDirectory": { "path": main_dir },
+                "openFiles": [{ "path": open_file }]
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.main_directory,
+            Some(StoredSessionPath {
+                path: main_dir,
+                writable: false,
+            })
+        );
+        assert_eq!(
+            loaded.open_files,
+            vec![StoredSessionPath {
+                path: open_file,
+                writable: false,
+            }]
+        );
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+    }
+
+    #[test]
+    fn session_store_rejects_future_version_without_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file-session.json");
+        let notices = new_recovery_notices();
+        let store = FileSessionStore::new_with_recovery(path.clone(), notices.clone());
+
+        std::fs::write(&path, br#"{"version":2}"#).unwrap();
+
+        assert_eq!(store.load().unwrap_err().code, "unsupported-data-version");
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
     }
 }

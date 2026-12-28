@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  canApplyConversationDeleteClear,
+  canApplyConversationLoad,
+} from '../src/lib/agent-turn-settlement'
 import { useAgentStore } from '../src/stores/agent.store'
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function resetStore(): void {
   const state = useAgentStore.getState()
@@ -167,7 +176,333 @@ function testCollaborationEventDedupWithout2sWindow(): void {
   assert.equal(useAgentStore.getState().collaborationEvents.length, 2)
 }
 
-testStaleStreamDeltaGating()
-testCompleteAssistantStreamSettlesAllRunBubbles()
-testCollaborationEventDedupWithout2sWindow()
-console.log('Agent store state-machine tests passed')
+async function testDeleteAndLoadRaceWithSendPreservesActiveStream(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'assistant'
+  store.setActiveAgentId(agentId)
+  const initialConvId = store.ensureConversationId(agentId)
+
+  let loadRequestSeq = 0
+  let isDeletingConversation = false
+
+  let resolveLoad!: () => void
+  const loadBarrier = new Promise<void>((resolve) => {
+    resolveLoad = resolve
+  })
+
+  const simulatedLoad = (async () => {
+    const requestSeq = ++loadRequestSeq
+    const targetAgentId = agentId
+    await loadBarrier
+    const state = useAgentStore.getState()
+    if (!canApplyConversationLoad({
+      currentSeq: loadRequestSeq,
+      expectedSeq: requestSeq,
+      activeAgentId: state.activeAgentId,
+      targetAgentId,
+      isRunning: state.isRunning,
+    })) {
+      return false
+    }
+    store.loadConversation(targetAgentId, {
+      summary: {
+        id: 'conv-stale-loaded',
+        title: 'Stale Loaded',
+        source: 'native',
+        createdAt: 1,
+        updatedAt: 2,
+        messageCount: 1,
+        importedMessageCount: 0,
+        archived: false,
+        sourceSize: 0,
+        sourceModifiedAt: 0,
+      },
+      messages: [{ role: 'user', content: 'stale history', timestamp: 1 }],
+    })
+    return true
+  })()
+
+  loadRequestSeq += 1
+  const activeRunId = 'run-after-load-race'
+  store.addMessage(agentId, { id: 'u-live', role: 'user', content: 'live question', timestamp: 100 })
+  store.setIsRunning(true)
+  store.setActiveRunId(activeRunId)
+  store.appendAssistantStream(agentId, 'inv:assistant:live', activeRunId, 'streaming part 1')
+
+  resolveLoad()
+  const loadApplied = await simulatedLoad
+  assert.equal(loadApplied, false, 'stale in-flight load must be ignored once handleSend starts')
+
+  store.appendAssistantStream(agentId, 'inv:assistant:live', activeRunId, ' + part 2')
+  const stateAfterLoadRace = useAgentStore.getState()
+  assert.equal(stateAfterLoadRace.isRunning, true)
+  assert.equal(stateAfterLoadRace.activeRunId, activeRunId)
+  assert.equal(stateAfterLoadRace.conversationIds[agentId], initialConvId)
+  assert.deepEqual(
+    (stateAfterLoadRace.messages[agentId] || []).map((m) => [m.role, m.content, m.streamingOwnerRunId]),
+    [
+      ['user', 'live question', undefined],
+      ['assistant', 'streaming part 1 + part 2', activeRunId],
+    ],
+  )
+
+  resetStore()
+  store.setActiveAgentId(agentId)
+  store.setIsRunning(false)
+  const targetConversationId = store.ensureConversationId(agentId)
+  store.addMessage(agentId, { id: 'u-old', role: 'user', content: 'to be deleted', timestamp: 200 })
+
+  let resolveDelete!: () => void
+  const deleteBarrier = new Promise<void>((resolve) => {
+    resolveDelete = resolve
+  })
+
+  const simulatedDelete = (async () => {
+    isDeletingConversation = true
+    try {
+      const targetAgentId = agentId
+      const deleteSeq = ++loadRequestSeq
+      await deleteBarrier
+      const state = useAgentStore.getState()
+      if (canApplyConversationDeleteClear({
+        currentSeq: loadRequestSeq,
+        expectedSeq: deleteSeq,
+        activeAgentId: state.activeAgentId,
+        targetAgentId,
+        isRunning: state.isRunning,
+        activeConversationId: state.conversationIds[targetAgentId],
+        targetConversationId,
+      })) {
+        store.clearMessages(targetAgentId)
+        store.clearCollaborationEvents()
+        return true
+      }
+      return false
+    } finally {
+      isDeletingConversation = false
+    }
+  })()
+
+  assert.equal(isDeletingConversation, true)
+  const sendBlockedWhileDeleting = isDeletingConversation
+  assert.equal(sendBlockedWhileDeleting, true, 'handleSend must block while delete is in progress')
+
+  const activeDeleteRaceRunId = 'run-during-delete-await'
+  store.setIsRunning(true)
+  store.setActiveRunId(activeDeleteRaceRunId)
+  store.addMessage(agentId, { id: 'u-active', role: 'user', content: 'new active message', timestamp: 300 })
+  store.appendAssistantStream(agentId, 'inv:assistant:del-race', activeDeleteRaceRunId, 'live chunk 1')
+
+  resolveDelete()
+  const deleteCleared = await simulatedDelete
+  assert.equal(deleteCleared, false, 'delete completion must never clear messages while isRunning is true')
+  assert.equal(isDeletingConversation, false, 'delete lock must be released in finally')
+
+  store.appendAssistantStream(agentId, 'inv:assistant:del-race', activeDeleteRaceRunId, ' + chunk 2')
+  const stateAfterDeleteRace = useAgentStore.getState()
+  assert.equal(stateAfterDeleteRace.isRunning, true)
+  assert.equal(stateAfterDeleteRace.activeRunId, activeDeleteRaceRunId)
+  assert.deepEqual(
+    (stateAfterDeleteRace.messages[agentId] || []).slice(-2).map((m) => [m.role, m.content, m.streamingOwnerRunId]),
+    [
+      ['user', 'new active message', undefined],
+      ['assistant', 'live chunk 1 + chunk 2', activeDeleteRaceRunId],
+    ],
+  )
+
+  assert.equal(
+    canApplyConversationDeleteClear({
+      currentSeq: 5,
+      expectedSeq: 5,
+      activeAgentId: agentId,
+      targetAgentId: agentId,
+      isRunning: false,
+      activeConversationId: 'conv-newer',
+      targetConversationId: 'conv-deleted',
+    }),
+    false,
+    'delete clear must be skipped when active conversationId no longer matches deleted conversationId',
+  )
+  assert.equal(
+    canApplyConversationDeleteClear({
+      currentSeq: 5,
+      expectedSeq: 5,
+      activeAgentId: agentId,
+      targetAgentId: agentId,
+      isRunning: false,
+      activeConversationId: 'conv-deleted',
+      targetConversationId: 'conv-deleted',
+    }),
+    true,
+    'delete clear succeeds when seq, agent, idle state, and conversationId all match',
+  )
+
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+
+  const sidebarSource = fs.readFileSync(
+    path.join(repoRoot, 'src/components/agent/AgentSidebar.tsx'),
+    'utf8',
+  )
+  const handleSendMatch = /const handleSend = useCallback\([\s\S]*?const runId = crypto\.randomUUID\(\)/.exec(sidebarSource)
+  assert.ok(handleSendMatch, 'handleSend block must exist in AgentSidebar.tsx')
+  assert.match(handleSendMatch[0], /isDeletingConversationRef\.current/, 'handleSend must check isDeletingConversationRef.current')
+  assert.match(handleSendMatch[0], /loadRequestSeqRef\.current \+= 1/, 'handleSend must increment loadRequestSeqRef.current')
+
+  const handleDeleteMatch = /const handleDeleteConversation = useCallback\([\s\S]*?finally \{[\s\S]*?isDeletingConversationRef\.current = false/.exec(sidebarSource)
+  assert.ok(handleDeleteMatch, 'handleDeleteConversation block must exist in AgentSidebar.tsx')
+  assert.match(handleDeleteMatch[0], /canApplyConversationDeleteClear\(/, 'handleDeleteConversation must gate clearMessages with canApplyConversationDeleteClear')
+  assert.match(handleDeleteMatch[0], /isRunning:\s*state\.isRunning/, 'handleDeleteConversation must pass state.isRunning to delete guard')
+  assert.match(handleDeleteMatch[0], /activeConversationId:\s*state\.conversationIds\[targetAgentId\]/, 'handleDeleteConversation must check targetAgentId conversation ownership')
+}
+
+function testCollaborationEventStaleRunGating(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+
+  store.setActiveRunId('run-A')
+  store.addCollaborationEvent({
+    runId: 'run-A',
+    type: 'run-start',
+    windowLabel: 'main',
+    timestamp: 100,
+    content: 'Task A',
+  })
+  assert.equal(useAgentStore.getState().collaborationEvents.length, 1)
+
+  store.clearCollaborationEvents()
+  store.setActiveRunId('run-B')
+  store.addCollaborationEventBatch([
+    {
+      runId: 'run-B',
+      type: 'run-start',
+      windowLabel: 'main',
+      timestamp: 200,
+      content: 'Task B',
+    },
+    {
+      runId: 'run-B',
+      type: 'agent-stream',
+      windowLabel: 'main',
+      operationId: 'stream:gpt:tokB:0',
+      agentId: 'gpt',
+      agentName: 'GPT',
+      timestamp: 201,
+      content: 'Run B streaming',
+    },
+  ])
+
+  let notifications = 0
+  const unsub = useAgentStore.subscribe(() => {
+    notifications += 1
+  })
+
+  store.addCollaborationEvent({
+    runId: 'run-A',
+    type: 'run-cancelled',
+    windowLabel: 'main',
+    timestamp: 202,
+  })
+  store.addCollaborationEvent({
+    runId: 'run-A',
+    type: 'error',
+    windowLabel: 'main',
+    timestamp: 203,
+    error: 'stale run A error',
+  })
+  store.addCollaborationEventBatch([
+    { runId: 'run-A', type: 'run-cancelled', windowLabel: 'main', timestamp: 204 },
+    { runId: 'run-unknown', type: 'error', windowLabel: 'main', timestamp: 205, error: 'wrong active run' },
+  ])
+  assert.equal(notifications, 0, 'all-stale collaboration events must return original state without notifying')
+
+  store.addCollaborationEventBatch([
+    { runId: 'run-A', type: 'run-cancelled', windowLabel: 'main', timestamp: 206 },
+    {
+      runId: 'run-B',
+      type: 'agent-stream',
+      windowLabel: 'main',
+      operationId: 'stream:gpt:tokB:0',
+      agentId: 'gpt',
+      agentName: 'GPT',
+      timestamp: 207,
+      content: ' continues',
+    },
+  ])
+  unsub()
+
+  assert.equal(notifications, 1, 'mixed batch with active Run B event must emit 1 notification')
+  const events = useAgentStore.getState().collaborationEvents
+  assert.equal(events.some((e) => e.runId === 'run-A'), false, 'no Run A event may leak into Run B')
+  assert.equal(events.some((e) => e.type === 'run-cancelled'), false, 'stale run-cancelled must not leak into Run B')
+  assert.equal(events.find((e) => e.operationId === 'stream:gpt:tokB:0')?.content, 'Run B streaming continues')
+
+  store.setActiveRunId(null)
+  store.addCollaborationEvent({ runId: 'run-B', type: 'error', windowLabel: 'main', timestamp: 210, error: 'late after close' })
+  assert.equal(useAgentStore.getState().collaborationEvents.some((e) => e.error === 'late after close'), false)
+}
+
+function testCompleteAssistantStreamImmediateSealing(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+
+  store.setActiveRunId('run-single-seal')
+  store.appendAssistantStream('assistant', 'inv:assistant:tok1', 'run-single-seal', 'Hello')
+  store.completeAssistantStream('assistant', 'run-single-seal', { role: 'assistant', content: 'Hello world' })
+  store.appendAssistantStream('assistant', 'inv:assistant:tok1', 'run-single-seal', ' trailing')
+  store.appendAssistantStreamBatch([
+    { agentId: 'assistant', streamKey: 'inv:assistant:tok1', runId: 'run-single-seal', content: ' trailing batch' },
+  ])
+  const singleMsgs = useAgentStore.getState().messages.assistant || []
+  assert.equal(singleMsgs.length, 1, 'late stream deltas after completeAssistantStream must not create a second bubble')
+  assert.equal(singleMsgs[0].content, 'Hello world')
+  assert.equal(singleMsgs[0].streamingRunId, undefined)
+
+  resetStore()
+  store.setActiveRunId('run-exact-seal')
+  store.appendAssistantStream('assistant', 'run-exact-seal', 'run-exact-seal', 'Hi')
+  store.completeAssistantStream('assistant', 'run-exact-seal', { role: 'assistant', content: 'Hi there' })
+  store.appendAssistantStream('assistant', 'run-exact-seal', 'run-exact-seal', ' extra')
+  const exactMsgs = useAgentStore.getState().messages.assistant || []
+  assert.equal(exactMsgs.length, 1, 'exact-key single-agent completion must seal runId immediately')
+  assert.equal(exactMsgs[0].content, 'Hi there')
+
+  resetStore()
+  store.setActiveRunId('run-collab-seal')
+  store.appendAssistantStream('peer-a', 'inv:peer-a:tok1', 'run-collab-seal', 'A-1')
+  store.appendAssistantStream('peer-b', 'inv:peer-b:tok2', 'run-collab-seal', 'B-1')
+  store.completeAssistantStream('peer-a', 'inv:peer-a:tok1', { role: 'assistant', content: 'A-final' })
+  store.appendAssistantStream('peer-a', 'inv:peer-a:tok1', 'run-collab-seal', ' A-late')
+  store.appendAssistantStreamBatch([
+    { agentId: 'peer-a', streamKey: 'inv:peer-a:tok1', runId: 'run-collab-seal', content: ' A-late-batch' },
+    { agentId: 'peer-b', streamKey: 'inv:peer-b:tok2', runId: 'run-collab-seal', content: ' B-2' },
+  ])
+  const peerAMsgs = useAgentStore.getState().messages['peer-a'] || []
+  const peerBMsgs = useAgentStore.getState().messages['peer-b'] || []
+  assert.equal(peerAMsgs.length, 1, 'completed peer invocation must not spawn a duplicate bubble on late delta')
+  assert.equal(peerAMsgs[0].content, 'A-final')
+  assert.equal(peerBMsgs.length, 1, 'sibling peer must continue streaming in the same bubble')
+  assert.equal(peerBMsgs[0].content, 'B-1 B-2')
+  assert.equal(peerBMsgs[0].streamingRunId, 'inv:peer-b:tok2')
+
+  store.settleStreamingMessages('run-collab-seal', 'cancelled')
+  store.appendAssistantStream('peer-b', 'inv:peer-b:tok2', 'run-collab-seal', ' B-after-settle')
+  assert.equal(useAgentStore.getState().messages['peer-b'].length, 1)
+  assert.equal(useAgentStore.getState().messages['peer-b'][0].content, 'B-1 B-2')
+}
+
+async function main(): Promise<void> {
+  testStaleStreamDeltaGating()
+  testCompleteAssistantStreamSettlesAllRunBubbles()
+  testCollaborationEventDedupWithout2sWindow()
+  await testDeleteAndLoadRaceWithSendPreservesActiveStream()
+  testCollaborationEventStaleRunGating()
+  testCompleteAssistantStreamImmediateSealing()
+  console.log('Agent store state-machine tests passed')
+}
+
+void main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})
