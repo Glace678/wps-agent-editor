@@ -226,6 +226,10 @@ pub enum PresentationEditOperation {
         after_slide_index: isize,
         source_path: String,
     },
+    MoveSlide {
+        from_index: isize,
+        to_index: isize,
+    },
 }
 
 impl PresentationEditOperation {
@@ -257,6 +261,13 @@ impl PresentationEditOperation {
             | Self::ReuseSlides {
                 after_slide_index, ..
             } => require_non_negative(*after_slide_index, "afterSlideIndex"),
+            Self::MoveSlide {
+                from_index,
+                to_index,
+            } => {
+                require_non_negative(*from_index, "fromIndex")?;
+                require_non_negative(*to_index, "toIndex")
+            }
         }
     }
 }
@@ -317,6 +328,7 @@ struct ContentTypes {
 
 #[derive(Debug, Clone)]
 struct ShapeInfo {
+    shape_index: usize,
     id: String,
     placeholder_type: Option<String>,
     text: String,
@@ -394,7 +406,11 @@ pub fn edit_bytes(
             let index = require_slide_index(slide_index, initial_order.len())?;
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
-            package.set_part(path, update_slide_text(&xml, &title, &body)?);
+            let slide_size = parse_slide_size(package.part(package.presentation_part())?)?;
+            package.set_part(
+                path,
+                update_slide_text_with_size(&xml, &title, &body, slide_size)?,
+            );
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::UpdateNodeText {
@@ -406,20 +422,22 @@ pub fn edit_bytes(
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
             let shapes = parse_shapes(&xml)?;
-            let target = shapes.iter().find(|shape| shape.id == node_id);
-            if target.is_none() {
+            let Some(target) = shapes.iter().find(|shape| shape.id == node_id) else {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
                     format!("PRESENTATION_NODE_NOT_FOUND: shape {node_id} does not exist"),
                 ));
-            }
-            if !target.is_some_and(|shape| shape.has_text_body) {
+            };
+            if !target.has_text_body {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_TEXT,
                     format!("PRESENTATION_NODE_NOT_TEXT: shape {node_id} has no text body"),
                 ));
             }
-            package.set_part(path, rewrite_shape_text(&xml, &[(node_id, text)])?);
+            package.set_part(
+                path,
+                rewrite_shape_text_by_index(&xml, &[(target.shape_index, text)])?,
+            );
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::UpdateNotes { slide_index, notes } => {
@@ -594,6 +612,18 @@ pub fn edit_bytes(
                 initial_order.len() + inserted_count,
                 first_inserted,
             )
+        }
+        PresentationEditOperation::MoveSlide {
+            from_index,
+            to_index,
+        } => {
+            let from = require_slide_index(from_index, initial_order.len())?;
+            let to = require_slide_index(to_index, initial_order.len())?;
+            if from == to {
+                return Ok(result(None, initial_order.len(), to, None));
+            }
+            move_slide(&mut package, from, to)?;
+            finish_result(package, initial_order.len(), to)
         }
     }
 }
