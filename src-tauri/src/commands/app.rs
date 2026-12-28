@@ -396,19 +396,56 @@ fn derive_window_startup_grant(
     )
 }
 
+fn create_window_guarded<W, FBuild, FDestroy, FRevoke>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    label: &str,
+    build: FBuild,
+    destroy: FDestroy,
+    revoke: FRevoke,
+) -> AppResult<W>
+where
+    FBuild: FnOnce() -> AppResult<W>,
+    FDestroy: FnOnce(&W),
+    FRevoke: FnOnce(&str),
+{
+    ensure_new_window_allowed(guard)?;
+    let window = build()?;
+    let finalize_result = guard.lock().finalize_window_creation(label);
+    if let Err(reason) = finalize_result {
+        destroy(&window);
+        revoke(label);
+        return Err(AppError::new(
+            crate::error::codes::UNAVAILABLE,
+            format!("Cannot open a new window: {reason}"),
+        ));
+    }
+    Ok(window)
+}
+
 pub(crate) fn create_document_window_with_label(
     app: &tauri::AppHandle,
     state: &AppState,
     label: &str,
 ) -> AppResult<WebviewWindow> {
-    ensure_new_window_allowed(&state.window_guard)?;
-    let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
-    apply_window_defaults(
-        WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())),
-        &window_config,
+    create_window_guarded(
+        &state.window_guard,
+        label,
+        || {
+            let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+            apply_window_defaults(
+                WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())),
+                &window_config,
+            )
+            .build()
+            .map_err(|error| AppError::internal(error.to_string()))
+        },
+        |window| {
+            let _ = window.destroy();
+        },
+        |window_label| {
+            state.revoke_window(window_label);
+        },
     )
-    .build()
-    .map_err(|error| AppError::internal(error.to_string()))
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1793,6 +1830,70 @@ mod tests {
 
         guard.lock().approve_exit();
         assert!(ensure_new_window_allowed(&guard).is_err());
+    }
+
+    #[test]
+    fn create_window_guarded_destroys_and_revokes_when_quit_arms_during_build() {
+        let guard = Mutex::new(WindowGuard::default());
+        let destroyed = AtomicBool::new(false);
+        let revoked = AtomicBool::new(false);
+
+        // Normal creation succeeds without invoking destroy or revoke.
+        let created = create_window_guarded(
+            &guard,
+            "document-ok",
+            || Ok("document-ok"),
+            |_| destroyed.store(true, Ordering::SeqCst),
+            |_| revoked.store(true, Ordering::SeqCst),
+        )
+        .expect("normal window creation succeeds");
+        assert_eq!(created, "document-ok");
+        assert!(!destroyed.load(Ordering::SeqCst));
+        assert!(!revoked.load(Ordering::SeqCst));
+
+        // Quit arms while `.build()` is in flight: post-build check rejects the
+        // window, destroys it, and revokes it without holding `guard` across
+        // cleanup (verified by re-locking `guard` inside both callbacks).
+        let error = create_window_guarded(
+            &guard,
+            "document-race",
+            || {
+                assert!(
+                    guard
+                        .lock()
+                        .arm_quit_with_mode(["main"], ExitMode::Exit)
+                        .is_some(),
+                    "quit arms while build runs without holding WindowGuard"
+                );
+                Ok("document-race")
+            },
+            |window_label| {
+                assert_eq!(*window_label, "document-race");
+                destroyed.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    guard.lock().note_window_destroyed(window_label),
+                    None,
+                    "WindowEvent::Destroyed for untracked window must not disturb quit.pending"
+                );
+            },
+            |window_label| {
+                assert_eq!(window_label, "document-race");
+                revoked.store(true, Ordering::SeqCst);
+                // Mirrors `AppState::revoke_window`, which acquires `window_guard`.
+                assert!(!guard.lock().take_close_allowed(window_label));
+            },
+        )
+        .expect_err("window built during concurrent quit must be rejected");
+        assert_eq!(error.code, crate::error::codes::UNAVAILABLE);
+        assert!(
+            error.message.contains("quitting"),
+            "unexpected error message: {}",
+            error.message
+        );
+        assert!(destroyed.load(Ordering::SeqCst));
+        assert!(revoked.load(Ordering::SeqCst));
+        assert!(guard.lock().is_quit_armed());
+        assert_eq!(guard.lock().confirm_quit("main"), Some(ExitMode::Exit));
     }
 
     #[test]
