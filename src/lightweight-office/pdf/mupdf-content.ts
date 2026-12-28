@@ -809,6 +809,436 @@ export function saveDocument(
 }
 
 const EXPORT_GRAFT_SHRINK_INTERVAL = 10
+const MAX_ACROFORM_DEPTH = 64
+const MAX_OUTLINE_DEPTH = 32
+const MAX_OUTLINE_NODES = 10_000
+const MAX_PAGE_LINKS = 1_000
+const EXTERNAL_URI_SCHEME_RE = /^\w[\w+-.]*:/
+
+type RawMuPdfOutlineItem = {
+  title?: string
+  uri?: string
+  open?: boolean
+  page?: number
+  down?: RawMuPdfOutlineItem[]
+}
+
+const EXTRACT_INFO_KEYS = [
+  'Title',
+  'Author',
+  'Subject',
+  'Keywords',
+  'Creator',
+  'Producer',
+  'CreationDate',
+  'ModDate',
+] as const
+
+interface PrunedOutlineNode {
+  title: string
+  destPageIndex: number | null
+  open?: boolean
+  children: PrunedOutlineNode[]
+}
+
+function collectPrunedOutlines(
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndices: readonly number[],
+): { hadOutlines: boolean; nodes: PrunedOutlineNode[] } {
+  const raw = sourceDoc.loadOutline() as RawMuPdfOutlineItem[] | null
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { hadOutlines: false, nodes: [] }
+  }
+  const sourcePageCount = sourceDoc.countPages()
+  const sourceToDestPage = new Map<number, number>()
+  for (let destIdx = 0; destIdx < pageIndices.length; destIdx += 1) {
+    const srcIdx = pageIndices[destIdx]!
+    if (!sourceToDestPage.has(srcIdx)) {
+      sourceToDestPage.set(srcIdx, destIdx)
+    }
+  }
+
+  let visitedNodes = 0
+  const prune = (items: RawMuPdfOutlineItem[], depth: number): PrunedOutlineNode[] => {
+    if (depth > MAX_OUTLINE_DEPTH || visitedNodes >= MAX_OUTLINE_NODES) {
+      return []
+    }
+    const out: PrunedOutlineNode[] = []
+    for (const item of items) {
+      if (visitedNodes >= MAX_OUTLINE_NODES) {
+        break
+      }
+      if (!item || typeof item !== 'object') {
+        continue
+      }
+      visitedNodes += 1
+      const title = typeof item.title === 'string' ? item.title.trim() : ''
+      let srcPageIndex: number | null = null
+      if (
+        typeof item.page === 'number'
+        && Number.isInteger(item.page)
+        && item.page >= 0
+        && item.page < sourcePageCount
+      ) {
+        srcPageIndex = item.page
+      } else if (
+        typeof item.uri === 'string'
+        && item.uri.length > 0
+        && !EXTERNAL_URI_SCHEME_RE.test(item.uri)
+      ) {
+        try {
+          const resolved = sourceDoc.resolveLink(item.uri)
+          if (Number.isInteger(resolved) && resolved >= 0 && resolved < sourcePageCount) {
+            srcPageIndex = resolved
+          }
+        } catch (error) {
+          console.warn('Could not resolve outline destination during page extraction', error)
+        }
+      }
+
+      const destPageIndex = srcPageIndex !== null && sourceToDestPage.has(srcPageIndex)
+        ? sourceToDestPage.get(srcPageIndex)!
+        : null
+      const children = Array.isArray(item.down) && item.down.length > 0
+        ? prune(item.down, depth + 1)
+        : []
+      if (destPageIndex === null && children.length === 0) {
+        continue
+      }
+      out.push({
+        title,
+        destPageIndex,
+        ...(typeof item.open === 'boolean' ? { open: item.open } : {}),
+        children,
+      })
+    }
+    return out
+  }
+
+  return { hadOutlines: true, nodes: prune(raw, 0) }
+}
+
+function writePrunedOutlines(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  destRoot: InstanceType<typeof mupdf.PDFObject>,
+  nodes: readonly PrunedOutlineNode[],
+): void {
+  if (nodes.length === 0) {
+    destRoot.delete('Outlines')
+    return
+  }
+  withPdfHandles((own) => {
+    const outlinesRoot = own(destDoc.addObject(own(destDoc.newDictionary())))
+    outlinesRoot.put('Type', own(destDoc.newName('Outlines')))
+
+    const buildSiblings = (
+      items: readonly PrunedOutlineNode[],
+      parentRef: InstanceType<typeof mupdf.PDFObject>,
+    ): {
+      first: InstanceType<typeof mupdf.PDFObject>
+      last: InstanceType<typeof mupdf.PDFObject>
+      visibleCount: number
+    } => {
+      const refs = items.map(() => own(destDoc.addObject(own(destDoc.newDictionary()))))
+      let totalVisible = 0
+      for (let i = 0; i < items.length; i += 1) {
+        const node = items[i]!
+        const itemRef = refs[i]!
+        itemRef.put('Title', own(destDoc.newString(node.title)))
+        itemRef.put('Parent', parentRef)
+        if (i > 0) {
+          itemRef.put('Prev', refs[i - 1]!)
+        }
+        if (i + 1 < refs.length) {
+          itemRef.put('Next', refs[i + 1]!)
+        }
+        if (node.destPageIndex !== null) {
+          const destPageRef = own(destDoc.findPage(node.destPageIndex))
+          const destArr = own(destDoc.newArray())
+          destArr.push(destPageRef)
+          destArr.push(own(destDoc.newName('Fit')))
+          itemRef.put('Dest', destArr)
+        }
+        totalVisible += 1
+        if (node.children.length > 0) {
+          const childResult = buildSiblings(node.children, itemRef)
+          itemRef.put('First', childResult.first)
+          itemRef.put('Last', childResult.last)
+          if (node.open === false) {
+            itemRef.put('Count', own(destDoc.newInteger(-childResult.visibleCount)))
+          } else {
+            itemRef.put('Count', own(destDoc.newInteger(childResult.visibleCount)))
+            totalVisible += childResult.visibleCount
+          }
+        }
+      }
+      return {
+        first: refs[0]!,
+        last: refs[refs.length - 1]!,
+        visibleCount: totalVisible,
+      }
+    }
+
+    const topLevel = buildSiblings(nodes, outlinesRoot)
+    outlinesRoot.put('First', topLevel.first)
+    outlinesRoot.put('Last', topLevel.last)
+    outlinesRoot.put('Count', own(destDoc.newInteger(topLevel.visibleCount)))
+    destRoot.put('Outlines', outlinesRoot)
+  })
+}
+
+function copyExtractedDocumentStructure(
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndices: readonly number[],
+): void {
+  const graftMap = destDoc.newGraftMap()
+  try {
+    withPdfHandles((own) => {
+      const srcTrailer = own(sourceDoc.getTrailer())
+      const destTrailer = own(destDoc.getTrailer())
+
+      // Copy allowlisted scalar /Info metadata entries.
+      const srcInfo = own(srcTrailer.get('Info'))
+      if (srcInfo.isDictionary()) {
+        const destInfo = own(destDoc.newDictionary())
+        let hasInfo = false
+        for (const key of EXTRACT_INFO_KEYS) {
+          const val = own(srcInfo.get(key))
+          if (
+            !val.isNull()
+            && (val.isString() || val.isName() || val.isNumber() || val.isBoolean())
+          ) {
+            destInfo.put(key, own(graftMap.graftObject(val)))
+            hasInfo = true
+          }
+        }
+        if (hasInfo) {
+          destTrailer.put('Info', own(destDoc.addObject(destInfo)))
+        }
+      }
+
+      const srcRoot = own(srcTrailer.get('Root'))
+      const destRoot = own(destTrailer.get('Root'))
+      if (!destRoot.isDictionary()) {
+        return
+      }
+
+      // Copy XMP /Metadata stream when present.
+      if (srcRoot.isDictionary()) {
+        const srcMetadata = own(srcRoot.get('Metadata'))
+        if (!srcMetadata.isNull() && srcMetadata.isStream()) {
+          destRoot.put('Metadata', own(graftMap.graftObject(srcMetadata)))
+        }
+      }
+
+      // Copy pruned /Outlines mapped to extracted page indices.
+      const pruned = collectPrunedOutlines(sourceDoc, pageIndices)
+      if (pruned.nodes.length > 0) {
+        writePrunedOutlines(destDoc, destRoot, pruned.nodes)
+      }
+    })
+  } finally {
+    destroyObject(graftMap)
+  }
+}
+
+function pruneAcroFormFieldInPlace(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  fieldObj: InstanceType<typeof mupdf.PDFObject>,
+  keptAnnotIndirects: ReadonlySet<number>,
+  keptFieldIndirects: Set<number>,
+  visited: Set<number>,
+  depth: number,
+): boolean {
+  if (depth >= MAX_ACROFORM_DEPTH || !fieldObj.isDictionary()) {
+    return false
+  }
+  const indirect = fieldObj.isIndirect() ? fieldObj.asIndirect() : null
+  if (indirect !== null) {
+    if (visited.has(indirect)) {
+      return false
+    }
+    visited.add(indirect)
+  }
+  try {
+    return withPdfHandles((own) => {
+      const kids = own(fieldObj.get('Kids'))
+      if (kids.isArray()) {
+        const newKids = own(doc.newArray())
+        for (let i = 0; i < kids.length; i += 1) {
+          const kid = own(kids.get(i))
+          if (pruneAcroFormFieldInPlace(doc, kid, keptAnnotIndirects, keptFieldIndirects, visited, depth + 1)) {
+            newKids.push(kid)
+          }
+        }
+        if (newKids.length > 0) {
+          fieldObj.put('Kids', newKids)
+          if (indirect !== null) {
+            keptFieldIndirects.add(indirect)
+          }
+          return true
+        }
+        if (indirect !== null && keptAnnotIndirects.has(indirect)) {
+          fieldObj.delete('Kids')
+          keptFieldIndirects.add(indirect)
+          return true
+        }
+        return false
+      }
+      if (indirect !== null && keptAnnotIndirects.has(indirect)) {
+        keptFieldIndirects.add(indirect)
+        return true
+      }
+      return false
+    })
+  } finally {
+    if (indirect !== null) {
+      visited.delete(indirect)
+    }
+  }
+}
+
+function breakParentCycle(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  startObj: InstanceType<typeof mupdf.PDFObject>,
+): void {
+  if (!startObj.isIndirect()) {
+    return
+  }
+  const visited = new Set<number>([startObj.asIndirect()])
+  let currentIndirect: number | null = startObj.asIndirect()
+  let depth = 0
+  while (currentIndirect !== null && depth < MAX_ACROFORM_DEPTH) {
+    depth += 1
+    const nextIndirect = withPdfHandles((own) => {
+      const currentObj = own(doc.newIndirect(currentIndirect!))
+      if (!currentObj.isDictionary()) {
+        return null
+      }
+      const parentObj = own(currentObj.get('Parent'))
+      if (!parentObj.isIndirect()) {
+        return null
+      }
+      const parentNum = parentObj.asIndirect()
+      if (visited.has(parentNum)) {
+        currentObj.delete('Parent')
+        return null
+      }
+      visited.add(parentNum)
+      return parentNum
+    })
+    currentIndirect = nextIndirect
+  }
+}
+
+function rearrangeEncryptedPagesPreservingStructure(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndices: number[],
+): void {
+  const prunedOutlines = collectPrunedOutlines(doc, pageIndices)
+  withPdfHandles((own) => {
+    const oldRoot = own(doc.getTrailer().get('Root'))
+    let savedMetadata: InstanceType<typeof mupdf.PDFObject> | null = null
+    let savedAcroForm: InstanceType<typeof mupdf.PDFObject> | null = null
+    if (oldRoot.isDictionary()) {
+      const metaObj = own(oldRoot.get('Metadata'))
+      if (!metaObj.isNull() && metaObj.isStream()) {
+        savedMetadata = metaObj
+      }
+      const acroObj = own(oldRoot.get('AcroForm'))
+      if (!acroObj.isNull() && acroObj.isDictionary()) {
+        savedAcroForm = acroObj
+      }
+    }
+
+    // Break any malformed /Parent cycles on annotations before MuPDF's rearrangePages
+    // traverses them, preventing infinite loops on cyclic /Parent widgets.
+    const initialPageCount = doc.countPages()
+    for (let pageIndex = 0; pageIndex < initialPageCount; pageIndex += 1) {
+      withPdfHandles((ownPage) => {
+        const pageObj = ownPage(doc.findPage(pageIndex))
+        const annots = ownPage(pageObj.get('Annots'))
+        if (!annots.isArray()) {
+          return
+        }
+        for (let i = 0; i < annots.length; i += 1) {
+          const annot = ownPage(annots.get(i))
+          if (annot.isIndirect()) {
+            breakParentCycle(doc, annot)
+          }
+        }
+      })
+    }
+
+    doc.rearrangePages(pageIndices)
+
+    const newRoot = own(doc.getTrailer().get('Root'))
+    if (!newRoot.isDictionary()) {
+      return
+    }
+
+    if (savedMetadata !== null) {
+      newRoot.put('Metadata', savedMetadata)
+    }
+
+    if (prunedOutlines.hadOutlines) {
+      writePrunedOutlines(doc, newRoot, prunedOutlines.nodes)
+    }
+
+    if (savedAcroForm !== null) {
+      const keptAnnotIndirects = new Set<number>()
+      const pageCount = doc.countPages()
+      for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+        withPdfHandles((ownPage) => {
+          const pageObj = ownPage(doc.findPage(pageIndex))
+          const annots = ownPage(pageObj.get('Annots'))
+          if (!annots.isArray()) {
+            return
+          }
+          for (let i = 0; i < annots.length; i += 1) {
+            const annot = ownPage(annots.get(i))
+            if (annot.isIndirect()) {
+              keptAnnotIndirects.add(annot.asIndirect())
+            }
+          }
+        })
+      }
+
+      const srcFields = own(savedAcroForm.get('Fields'))
+      const keptFieldIndirects = new Set<number>()
+      const newFields = own(doc.newArray())
+      if (srcFields.isArray()) {
+        for (let i = 0; i < srcFields.length; i += 1) {
+          const field = own(srcFields.get(i))
+          if (pruneAcroFormFieldInPlace(doc, field, keptAnnotIndirects, keptFieldIndirects, new Set(), 0)) {
+            newFields.push(field)
+          }
+        }
+      }
+
+      if (newFields.length > 0) {
+        savedAcroForm.put('Fields', newFields)
+        const srcCo = own(savedAcroForm.get('CO'))
+        if (srcCo.isArray()) {
+          const newCo = own(doc.newArray())
+          for (let i = 0; i < srcCo.length; i += 1) {
+            const entry = own(srcCo.get(i))
+            if (entry.isIndirect() && keptFieldIndirects.has(entry.asIndirect())) {
+              newCo.push(entry)
+            }
+          }
+          if (newCo.length > 0) {
+            savedAcroForm.put('CO', newCo)
+          } else {
+            savedAcroForm.delete('CO')
+          }
+        }
+        newRoot.put('AcroForm', savedAcroForm)
+      }
+    }
+  })
+}
 
 export interface ExtractPagesOptions {
   ephemeralThresholdBytes?: number
@@ -858,7 +1288,7 @@ export function extractPagesFromBuffer(
     validateExtractPageIndices(pageIndices, source.countPages())
 
     if (encrypted) {
-      source.rearrangePages(pageIndices)
+      rearrangeEncryptedPagesPreservingStructure(source, pageIndices)
       try {
         source.subsetFonts()
       } catch (error) {
@@ -878,6 +1308,7 @@ export function extractPagesFromBuffer(
         })),
         shrinkInterval: EXPORT_GRAFT_SHRINK_INTERVAL,
       })
+      copyExtractedDocumentStructure(source, output, pageIndices)
       destroyObject(source)
       source = undefined
       try {
@@ -979,7 +1410,7 @@ export function extractPages(
           throw new PdfWorkerError('password-required', 'Could not authenticate encrypted PDF for page export')
         }
       }
-      scratch.rearrangePages(pageIndices)
+      rearrangeEncryptedPagesPreservingStructure(scratch, pageIndices)
       try {
         scratch.subsetFonts()
       } catch (error) {
@@ -1018,6 +1449,7 @@ export function extractPages(
       })),
       shrinkInterval: EXPORT_GRAFT_SHRINK_INTERVAL,
     })
+    copyExtractedDocumentStructure(state.document, output, pageIndices)
     try {
       output.subsetFonts()
     } catch (error) {
@@ -1041,19 +1473,6 @@ export function extractPages(
     destroyObject(output)
     trimStore(0)
   }
-}
-
-const MAX_OUTLINE_DEPTH = 32
-const MAX_OUTLINE_NODES = 10_000
-const MAX_PAGE_LINKS = 1_000
-const EXTERNAL_URI_SCHEME_RE = /^\w[\w+-.]*:/
-
-type RawMuPdfOutlineItem = {
-  title?: string
-  uri?: string
-  open?: boolean
-  page?: number
-  down?: RawMuPdfOutlineItem[]
 }
 
 export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
