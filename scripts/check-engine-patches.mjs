@@ -246,7 +246,13 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && !source.includes('"xmlns:custom": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"')
+      && source.includes('const buildCommentsNormalizedSignature = (comments = []) => {')
+      && source.includes('const hydrateExportCommentsWithImportedMetadata = (comments = [], metadataByKey = null) => {')
+      && source.includes('const assignStableExportWordCommentIds = (comments = []) => {')
+      && source.includes('const canPassthroughOriginalCommentParts = Boolean(')
+      && source.includes('if (contentElements.length > 0 && contentElements.every((el) => el?.name === "w:commentReference")) {'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
