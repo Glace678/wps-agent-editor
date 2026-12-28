@@ -337,6 +337,10 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
               needsPassword: false,
               encrypted: false,
               canAnnotate: true,
+              canEdit: true,
+              canAssemble: true,
+              canPrint: true,
+              canCopy: true,
               hasSignatures: false,
               pages: [
                 { index: 0, width: 612, height: 792 },
