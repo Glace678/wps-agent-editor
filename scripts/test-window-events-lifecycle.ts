@@ -134,6 +134,7 @@ async function main() {
   const appTsx = readSource('src/App.tsx')
   const pdfViewer = readSource('src/lightweight-office/editors/PdfViewer.tsx')
   const excelEditor = readSource('src/lightweight-office/editors/ExcelEditor.tsx')
+  const fortuneRendering = readSource('src/lightweight-office/utils/fortune-rendering.ts')
 
   assert.ok(rustLib.includes('tauri::WindowEvent::ScaleFactorChanged'))
   assert.ok(rustLib.includes('WINDOW_OCCLUDED_EVENT'))
@@ -143,6 +144,16 @@ async function main() {
   assert.ok(appTsx.includes('installNativeWindowEvents'))
   assert.ok(pdfViewer.includes('subscribeWindowScaleFactor'))
   assert.ok(excelEditor.includes('subscribeWindowScaleFactor'))
+  assert.match(
+    excelEditor,
+    /subscribeWindowScaleFactor\(\(scaleFactor\)\s*=>\s*\{\s*updateDprAndRedraw\(scaleFactor\)\s*\}\)/,
+    'ExcelEditor must forward native scaleFactor payload into updateDprAndRedraw',
+  )
+  assert.doesNotMatch(
+    fortuneRendering,
+    /window\.dispatchEvent\(new Event\('resize'\)\)/,
+    'fortune-rendering.ts must not blindly dispatch global window resize events',
+  )
 }
 
 main().catch((error) => {

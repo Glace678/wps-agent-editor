@@ -575,6 +575,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const watchInitialEditsRef = useRef(true)
   const [loadError, setLoadError] = useState<AppError | null>(null)
   const [devicePixelRatio, setDevicePixelRatio] = useState(getCappedExcelDevicePixelRatio)
+  const devicePixelRatioRef = useRef(devicePixelRatio)
+  devicePixelRatioRef.current = devicePixelRatio
   const [unsupportedChartCount, setUnsupportedChartCount] = useState(0)
   const [chartWarningDismissed, setChartWarningDismissed] = useState(false)
   const hasUnsupportedChartsRef = useRef(false)
@@ -1251,11 +1253,26 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // shell and never re-attaches.
   }, [sheets, fontLibraryReady])
 
+  const syncExcelDpr = useCallback((overrideScaleFactor?: number) => {
+    const nextDpr = getCappedExcelDevicePixelRatio(overrideScaleFactor)
+    if (Math.abs(devicePixelRatioRef.current - nextDpr) > 0.001) {
+      devicePixelRatioRef.current = nextDpr
+      setDevicePixelRatio(nextDpr)
+      return
+    }
+    const api = workbookRef.current
+    if (api?.syncViewportSize) {
+      api.syncViewportSize(false)
+    }
+  }, [])
+
   useEffect(() => {
     const shell = shellRef.current
-    if (!shell || !sheets || !fontLibraryReady) return
-    return registerExcelRenderingShell(shell)
-  }, [sheets, fontLibraryReady])
+    if (!shell || !sheets || !fontLibraryReady) {
+      return
+    }
+    return registerExcelRenderingShell(shell, syncExcelDpr)
+  }, [sheets, fontLibraryReady, syncExcelDpr])
 
   useEffect(() => {
     const shell = shellRef.current
@@ -1451,47 +1468,45 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
    * �?effect �?workbook 挂载后启动（通过 handleWorkbookRef 手动调度）�?
    */
   const startDprWatcher = useCallback((): (() => void) | null => {
-    if (typeof window.matchMedia !== 'function') return null
     let mql: MediaQueryList | null = null
     let disposed = false
 
-    const updateDprAndRedraw = () => {
-      if (disposed) return
-      setDevicePixelRatio(getCappedExcelDevicePixelRatio())
-      const api = workbookRef.current
-      if (!api) {
-        attach()
-        return
-      }
-      try {
-        // Never mutate Immer-frozen liveCtx directly; force a viewport resync
-        // so Sheet updates draftCtx.devicePixelRatio and rebuilds the canvas.
-        if (api.syncViewportSize) api.syncViewportSize(true)
-        else window.dispatchEvent(new Event('resize'))
-      } catch {
-        /* 内部结构变化时安全兜底 */
-      }
-      attach()
+    const handleMediaChange = () => {
+      updateDprAndRedraw()
     }
 
     const attach = () => {
-      if (disposed) return
-      if (mql) mql.removeEventListener('change', updateDprAndRedraw)
+      if (disposed || typeof window.matchMedia !== 'function') {
+        return
+      }
+      if (mql) {
+        mql.removeEventListener('change', handleMediaChange)
+      }
       mql = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
-      mql.addEventListener('change', updateDprAndRedraw)
+      mql.addEventListener('change', handleMediaChange)
     }
 
-    const unsubscribeScale = subscribeWindowScaleFactor(() => {
-      updateDprAndRedraw()
+    const updateDprAndRedraw = (overrideScaleFactor?: number) => {
+      if (disposed) {
+        return
+      }
+      syncExcelDpr(overrideScaleFactor)
+      attach()
+    }
+
+    const unsubscribeScale = subscribeWindowScaleFactor((scaleFactor) => {
+      updateDprAndRedraw(scaleFactor)
     })
 
     attach()
     return () => {
       disposed = true
       unsubscribeScale()
-      mql?.removeEventListener('change', updateDprAndRedraw)
+      if (mql) {
+        mql.removeEventListener('change', handleMediaChange)
+      }
     }
-  }, [])
+  }, [syncExcelDpr])
 
   // 启动 DPR 监听（组件卸载时清理）；必须放在所�?early return 之前
   useEffect(() => {

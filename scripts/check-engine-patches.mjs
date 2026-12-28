@@ -286,6 +286,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('fortune-toolbar-more-button')
       && content.includes('api.setSelection(draftCtx, initialRange, {})')
       && content.includes('Math.min(rawDpr || 1, 2)')
+      && content.includes('Math.abs((contextRef.current.devicePixelRatio || 0) - nextDpr) > 0.001')
       && content.includes('target.width = 0;')
       && content.includes('var hydratedSheets = [];')
       && content.includes('setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined)')

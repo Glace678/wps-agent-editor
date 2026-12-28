@@ -649,25 +649,63 @@ function withDarkWorksheetHeader(
   }
 }
 
+const MAX_CANVAS_DPR_RESYNC_RETRIES = 2
+
+type CanvasDprResyncCallback = (liveDpr: number) => void
+
+interface CanvasDprResyncRetryState {
+  targetDpr: number
+  attempts: number
+}
+
 const dprResyncFrames = new Map<HTMLCanvasElement, number>()
+const dprResyncCallbacksByShell = new Map<HTMLElement, CanvasDprResyncCallback>()
+const dprResyncRetryState = new WeakMap<HTMLCanvasElement, CanvasDprResyncRetryState>()
 
 function cancelCanvasDprResyncForShell(shell: HTMLElement) {
   for (const [canvas, frameId] of Array.from(dprResyncFrames)) {
     if (shell.contains(canvas) || !canvas.isConnected) {
       cancelAnimationFrame(frameId)
       dprResyncFrames.delete(canvas)
+      dprResyncRetryState.delete(canvas)
     }
   }
 }
 
-function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
+export function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
   const liveDpr = getCappedExcelDevicePixelRatio()
-  if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) return
-  if (dprResyncFrames.has(canvas)) return
+  if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) {
+    dprResyncRetryState.delete(canvas)
+    return
+  }
+  if (dprResyncFrames.has(canvas)) {
+    return
+  }
+  const prevState = dprResyncRetryState.get(canvas)
+  const sameTarget = prevState !== undefined && Math.abs(prevState.targetDpr - liveDpr) <= 0.001
+  if (sameTarget && prevState.attempts >= MAX_CANVAS_DPR_RESYNC_RETRIES) {
+    return
+  }
+  const shell = canvas.closest<HTMLElement>('.excel-editor-shell')
+  const onDprResync = shell ? dprResyncCallbacksByShell.get(shell) : undefined
+  if (!onDprResync) {
+    return
+  }
+  dprResyncRetryState.set(canvas, {
+    targetDpr: liveDpr,
+    attempts: sameTarget ? prevState.attempts + 1 : 1,
+  })
   const frameId = requestAnimationFrame(() => {
     dprResyncFrames.delete(canvas)
-    if (!canvas.isConnected) return
-    window.dispatchEvent(new Event('resize'))
+    if (!canvas.isConnected) {
+      return
+    }
+    const activeShell = canvas.closest<HTMLElement>('.excel-editor-shell')
+    const activeCallback = activeShell ? dprResyncCallbacksByShell.get(activeShell) : undefined
+    if (!activeCallback) {
+      return
+    }
+    activeCallback(getCappedExcelDevicePixelRatio())
   })
   dprResyncFrames.set(canvas, frameId)
 }
@@ -800,8 +838,14 @@ function ensureContainerOriginInvalidation(container: HTMLElement): void {
  * `ResizeObserver` registrations, and pending DPR resync animation frames
  * are cleanly released when the tab unmounts (ref-counted across open tabs).
  */
-export function registerExcelRenderingShell(shell: HTMLElement): () => void {
+export function registerExcelRenderingShell(
+  shell: HTMLElement,
+  onDprResync?: CanvasDprResyncCallback,
+): () => void {
   activeRenderingShells.add(shell)
+  if (onDprResync) {
+    dprResyncCallbacksByShell.set(shell, onDprResync)
+  }
   installContainerViewportResizeListener()
 
   let disposed = false
@@ -809,6 +853,7 @@ export function registerExcelRenderingShell(shell: HTMLElement): () => void {
     if (disposed) return
     disposed = true
 
+    dprResyncCallbacksByShell.delete(shell)
     cancelCanvasDprResyncForShell(shell)
 
     const trackedNodes = observedContainersByShell.get(shell)
