@@ -230,8 +230,8 @@ export interface DocumentsApi {
     width: number
     height: number
   }>
-  setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
-  setOpenFiles: (filePaths: string[]) => Promise<{ success: boolean }>
+  setCurrentFile: (filePath: string | null, seq?: number) => Promise<{ success: boolean }>
+  setOpenFiles: (filePaths: string[], seq?: number) => Promise<{ success: boolean }>
   evictIdleCaches: () => Promise<{ success: boolean }>
 }
 

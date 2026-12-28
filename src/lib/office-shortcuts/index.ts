@@ -30,12 +30,16 @@ export {
   findShortcutConflicts,
   formatChordDisplay,
   getDefaultActionChordMap,
+  isMacPlatform,
   matchKeyEvent,
   normalizeEventKey,
   parseChord,
   resolveActionFromEvent,
   shortcutChordsConflict,
   shortcutContextsOverlap,
+  type CaptureShortcutChordOptions,
+  type MatchKeyEventOptions,
+  type ResolveOptions,
 } from './match'
 
 export {
