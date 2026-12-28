@@ -164,7 +164,8 @@ for (const chunk of layoutChunks) {
       && source.includes('widowControlEnabled')
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
-      && source.includes('a.widowControl !== b$1.widowControl'),
+      && source.includes('a.widowControl !== b$1.widowControl')
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
