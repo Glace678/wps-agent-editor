@@ -419,6 +419,475 @@ async function main() {
     }
   }
 
+  // 6. Embedded font <style> & blob: URL tracking and per-instance cleanup on destroy.
+  {
+    const buildObfuscatedEmbeddableTtf = (guidHex: string): Uint8Array => {
+      const buf = new ArrayBuffer(96)
+      const view = new DataView(buf)
+      view.setUint32(0, 0x00010000)
+      view.setUint16(4, 1)
+      view.setUint8(12, 'O'.charCodeAt(0))
+      view.setUint8(13, 'S'.charCodeAt(0))
+      view.setUint8(14, '/'.charCodeAt(0))
+      view.setUint8(15, '2'.charCodeAt(0))
+      view.setUint32(20, 32)
+      view.setUint32(24, 64)
+      view.setUint16(36, 400)
+      view.setUint16(40, 0)
+      view.setUint16(94, 0)
+
+      const bytes = new Uint8Array(buf)
+      const cleanGuid = guidHex.replace(/[-{}]/g, '')
+      const guidBytes = new Uint8Array(16)
+      for (let i = 0; i < 16; i += 1) {
+        guidBytes[i] = Number.parseInt(cleanGuid.slice(i * 2, i * 2 + 2), 16)
+      }
+      for (let i = 0; i < 32; i += 1) {
+        bytes[i] ^= guidBytes[15 - (i % 16)]
+      }
+      return bytes
+    }
+
+    const converterFiles = readdirSync(chunksDir)
+      .filter((name) => /^SuperConverter-.*\.es\.js$/.test(name))
+      .sort()
+    assert.equal(converterFiles.length, 1, `Expected one ESM SuperConverter chunk, found ${converterFiles.length}`)
+    const converterMod = await import(pathToFileURL(path.join(chunksDir, converterFiles[0])).href)
+    interface FontFaceImportResult {
+      styleString: string
+      fontsImported: string[]
+      fontBlobUrls: string[]
+    }
+    interface SuperConverterCtor {
+      prototype: {
+        getFontFaceImportString: (this: {
+          convertedXml: Record<string, unknown>
+          fonts: Record<string, Uint8Array>
+        }) => FontFaceImportResult | undefined
+      }
+    }
+    const SuperConverter = Object.values(converterMod).find(
+      (entry: unknown): entry is SuperConverterCtor =>
+        typeof entry === 'function' && entry.name === 'SuperConverter',
+    )
+    assert.ok(SuperConverter, 'SuperConverter class must be exported from SuperConverter ESM chunk')
+
+    const srcFiles = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.es\.js$/.test(name))
+      .sort()
+    assert.equal(srcFiles.length, 1, `Expected one ESM src chunk, found ${srcFiles.length}`)
+    const srcCode = readFileSync(path.join(chunksDir, srcFiles[0]), 'utf8')
+    const rendererStart = srcCode.indexOf('var ProseMirrorRenderer = class {')
+    assert.ok(rendererStart >= 0, 'ProseMirrorRenderer class definition must exist in ESM src chunk')
+    const rendererEnd = srcCode.indexOf('\n\tupdateEditorStyles(', rendererStart)
+    assert.ok(rendererEnd > rendererStart, 'ProseMirrorRenderer.updateEditorStyles marker must exist')
+    const rendererClassSnippet = `${srcCode.slice(rendererStart, rendererEnd)}\n};\nreturn ProseMirrorRenderer;`
+
+    interface MockStyleNode {
+      tagName: string
+      textContent: string
+      remove: () => void
+    }
+    interface MockHead {
+      children: MockStyleNode[]
+      appendChild: (node: MockStyleNode) => MockStyleNode
+    }
+    interface MockRendererInstance {
+      initFonts: (editor: {
+        converter: { getFontFaceImportString: () => FontFaceImportResult | undefined }
+        fontsImported?: string[]
+      }) => void
+      destroy: () => void
+    }
+
+    const headStyles: MockStyleNode[] = []
+    let throwOnAppend = false
+    const mockHead: MockHead = {
+      children: headStyles,
+      appendChild(node: MockStyleNode) {
+        if (throwOnAppend) {
+          throw new Error('simulated head append failure')
+        }
+        headStyles.push(node)
+        return node
+      },
+    }
+    const mockDocument = {
+      head: mockHead,
+      createElement(tagName: string): MockStyleNode {
+        const node: MockStyleNode = {
+          tagName,
+          textContent: '',
+          remove() {
+            const idx = headStyles.indexOf(node)
+            if (idx >= 0) {
+              headStyles.splice(idx, 1)
+            }
+          },
+        }
+        return node
+      },
+    }
+
+    const activeFontUrls = new Set<string>()
+    const createdFontUrls: string[] = []
+    const revokedFontUrls: string[] = []
+    let fontUrlSeq = 0
+    const mockUrlApi = {
+      createObjectURL(blob: Blob): string {
+        assert.ok(blob instanceof Blob, 'Embedded font URL creation must pass a Blob')
+        const url = `blob:test-font/${++fontUrlSeq}`
+        activeFontUrls.add(url)
+        createdFontUrls.push(url)
+        return url
+      },
+      revokeObjectURL(url: string): void {
+        revokedFontUrls.push(url)
+        activeFontUrls.delete(url)
+      },
+    }
+
+    const createRendererCtor = new Function(
+      'document',
+      'URL',
+      'canUseDOM',
+      'applyStyleIsolationClass',
+      'EditorView',
+      rendererClassSnippet,
+    ) as (
+      doc: typeof mockDocument,
+      urlApi: typeof mockUrlApi,
+      canUseDomFn: () => boolean,
+      applyIsolationFn: () => void,
+      editorViewCtor: new () => unknown,
+    ) => new () => MockRendererInstance
+    const ProseMirrorRenderer = createRendererCtor(
+      mockDocument,
+      mockUrlApi,
+      () => true,
+      () => {},
+      class StubEditorView {},
+    )
+
+    const fontGuid = '{11223344-5566-7788-99AA-BBCCDDEEFF00}'
+    const obfuscatedFont = buildObfuscatedEmbeddableTtf(fontGuid)
+    const buildFontConverter = () => ({
+      convertedXml: {
+        'word/fontTable.xml': {
+          elements: [
+            {
+              name: 'w:fonts',
+              elements: [
+                {
+                  name: 'w:font',
+                  attributes: { 'w:name': 'EmbeddedTestSans' },
+                  elements: [
+                    {
+                      name: 'w:embedRegular',
+                      attributes: { 'r:id': 'rIdFont1', 'w:fontKey': fontGuid },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        'word/_rels/fontTable.xml.rels': {
+          elements: [
+            {
+              name: 'Relationships',
+              elements: [
+                {
+                  attributes: { Id: 'rIdFont1', Target: 'fonts/font1.odttf' },
+                },
+              ],
+            },
+          ],
+        },
+      },
+      fonts: {
+        'word/fonts/font1.odttf': obfuscatedFont,
+      },
+    })
+
+    const originalCreate = URL.createObjectURL
+    const originalRevoke = URL.revokeObjectURL
+    URL.createObjectURL = mockUrlApi.createObjectURL as typeof URL.createObjectURL
+    URL.revokeObjectURL = mockUrlApi.revokeObjectURL as typeof URL.revokeObjectURL
+    try {
+      const converterA = buildFontConverter()
+      const converterB = buildFontConverter()
+      const editorA = {
+        converter: {
+          getFontFaceImportString: () => SuperConverter.prototype.getFontFaceImportString.call(converterA),
+        },
+        fontsImported: [] as string[],
+      }
+      const editorB = {
+        converter: {
+          getFontFaceImportString: () => SuperConverter.prototype.getFontFaceImportString.call(converterB),
+        },
+        fontsImported: [] as string[],
+      }
+
+      const rendererA = new ProseMirrorRenderer()
+      const rendererB = new ProseMirrorRenderer()
+
+      rendererA.initFonts(editorA)
+      rendererB.initFonts(editorB)
+
+      assert.equal(headStyles.length, 2, 'Two Word instances with embedded fonts should append 2 isolated <style> nodes')
+      assert.equal(createdFontUrls.length, 2, 'Two embedded font imports should create 2 blob: URLs')
+      assert.equal(activeFontUrls.size, 2, 'Both embedded font blob: URLs should be live before destroy')
+      assert.deepEqual(editorA.fontsImported, ['EmbeddedTestSans'])
+      assert.deepEqual(editorB.fontsImported, ['EmbeddedTestSans'])
+
+      const styleA = headStyles[0]
+      const styleB = headStyles[1]
+      const urlA = createdFontUrls[0]
+      const urlB = createdFontUrls[1]
+
+      // Destroying instance A must only remove A's <style> and revoke A's blob: URL.
+      rendererA.destroy()
+      assert.equal(headStyles.length, 1, 'Destroying instance A must leave instance B <style> intact')
+      assert.equal(headStyles[0], styleB)
+      assert.ok(!headStyles.includes(styleA))
+      assert.equal(activeFontUrls.size, 1)
+      assert.ok(!activeFontUrls.has(urlA), 'Instance A font blob: URL must be revoked')
+      assert.ok(activeFontUrls.has(urlB), 'Instance B font blob: URL must remain active')
+
+      // Repeated destroy() calls must be idempotent without duplicate revocations.
+      rendererA.destroy()
+      assert.deepEqual(revokedFontUrls, [urlA])
+
+      // Destroying instance B must drop both <style> and active blob: URL counts to 0.
+      rendererB.destroy()
+      rendererB.destroy()
+      assert.equal(headStyles.length, 0, 'All injected font <style> nodes must be removed after all instances destroy')
+      assert.equal(activeFontUrls.size, 0, 'All embedded font blob: URLs must be revoked after all instances destroy')
+      assert.deepEqual(revokedFontUrls, [urlA, urlB])
+
+      // Failure during document.head.appendChild must immediately revoke created font blob: URLs.
+      const prevWarn = console.warn
+      const warnCalls: unknown[][] = []
+      console.warn = (...args: unknown[]) => {
+        warnCalls.push(args)
+      }
+      throwOnAppend = true
+      try {
+        const rendererC = new ProseMirrorRenderer()
+        rendererC.initFonts(editorA)
+        assert.equal(headStyles.length, 0)
+        assert.equal(activeFontUrls.size, 0, 'Failed initFonts must revoke created font blob: URLs immediately')
+        assert.equal(warnCalls.length, 1)
+      } finally {
+        throwOnAppend = false
+        console.warn = prevWarn
+      }
+    } finally {
+      URL.createObjectURL = originalCreate
+      URL.revokeObjectURL = originalRevoke
+    }
+  }
+
+  // 7. Local image resize (processUploadedImage) revokes temporary blob: URL on onload, throw, and onerror.
+  {
+    const toolbarFiles = readdirSync(chunksDir)
+      .filter((name) => /^create-headless-toolbar-.*\.es\.js$/.test(name))
+      .sort()
+    assert.equal(toolbarFiles.length, 1, `Expected one ESM create-headless-toolbar chunk, found ${toolbarFiles.length}`)
+    const toolbarCode = readFileSync(path.join(chunksDir, toolbarFiles[0]), 'utf8')
+    const fnStart = toolbarCode.indexOf('const processUploadedImage = (fileData, getMaxContentSize) => {')
+    assert.ok(fnStart >= 0, 'processUploadedImage must exist in create-headless-toolbar ESM chunk')
+    const fnEnd = toolbarCode.indexOf('\nconst getAllowedImageDimensions = ', fnStart)
+    assert.ok(fnEnd > fnStart, 'getAllowedImageDimensions marker must follow processUploadedImage')
+    const processUploadedImageSnippet = `${toolbarCode.slice(fnStart, fnEnd)}\nreturn processUploadedImage;`
+
+    const activeImgUrls = new Set<string>()
+    const createdImgUrls: string[] = []
+    const revokedImgUrls: string[] = []
+    let imgUrlSeq = 0
+    const mockImgUrlApi = {
+      createObjectURL(file: Blob): string {
+        assert.ok(file instanceof Blob)
+        const url = `blob:test-upload-img/${++imgUrlSeq}`
+        activeImgUrls.add(url)
+        createdImgUrls.push(url)
+        return url
+      },
+      revokeObjectURL(url: string): void {
+        revokedImgUrls.push(url)
+        activeImgUrls.delete(url)
+      },
+    }
+
+    let imageBehavior: 'load' | 'load-throw' | 'error' = 'load'
+    class StubImage {
+      width = 40
+      height = 20
+      onload: (() => void) | null = null
+      onerror: ((err: unknown) => void) | null = null
+      set src(_value: string) {
+        queueMicrotask(() => {
+          if (imageBehavior === 'error') {
+            if (this.onerror) {
+              this.onerror(new Error('image decode failed'))
+            }
+            return
+          }
+          if (this.onload) {
+            this.onload()
+          }
+        })
+      }
+    }
+
+    const mockWin = {
+      Image: StubImage,
+      devicePixelRatio: 1,
+    }
+    const mockDoc = {
+      createElement(tag: string) {
+        assert.equal(tag, 'canvas')
+        return {
+          width: 0,
+          height: 0,
+          getContext() {
+            return {
+              imageSmoothingEnabled: false,
+              imageSmoothingQuality: 'low',
+              drawImage() {
+                if (imageBehavior === 'load-throw') {
+                  throw new Error('canvas draw failed')
+                }
+              },
+            }
+          },
+          toDataURL() {
+            return 'data:image/png;base64,AA=='
+          },
+          toBlob(cb: (blob: Blob) => void) {
+            cb(new Blob([SAMPLE_PNG_BYTES], { type: 'image/png' }))
+          },
+        }
+      },
+    }
+
+    type ProcessUploadedImageFn = (
+      fileData: File | string,
+      getMaxContentSize: () => { width: number; height: number },
+    ) => Promise<string | { file: File; width: number; height: number }>
+
+    const buildProcessUploadedImage = new Function(
+      'window',
+      'document',
+      'URL',
+      'getAllowedImageDimensions',
+      'multiStepResize',
+      processUploadedImageSnippet,
+    ) as (
+      win: typeof mockWin,
+      doc: typeof mockDoc,
+      urlApi: typeof mockImgUrlApi,
+      getAllowedDims: (w: number, h: number) => { width: number; height: number },
+      resizeFn: () => void,
+    ) => ProcessUploadedImageFn
+
+    const processUploadedImage = buildProcessUploadedImage(
+      mockWin,
+      mockDoc,
+      mockImgUrlApi,
+      (width: number, height: number) => ({ width, height }),
+      () => {},
+    )
+
+    const sampleFile = new File([SAMPLE_PNG_BYTES], 'chart.png', { type: 'image/png' })
+    const getMaxSize = () => ({ width: 500, height: 500 })
+
+    // 7a. Normal File load revokes objectUrl immediately after drawImage/toBlob.
+    imageBehavior = 'load'
+    const resized = await processUploadedImage(sampleFile, getMaxSize)
+    assert.ok(typeof resized === 'object' && resized.file instanceof File)
+    assert.equal(resized.width, 40)
+    assert.equal(resized.height, 20)
+    assert.equal(createdImgUrls.length, 1)
+    assert.equal(activeImgUrls.size, 0, 'Temporary image blob: URL must be revoked after onload completes')
+    assert.deepEqual(revokedImgUrls, [createdImgUrls[0]])
+
+    // 7b. Exception inside onload rejects without swallowing and still revokes objectUrl.
+    imageBehavior = 'load-throw'
+    await assert.rejects(
+      () => processUploadedImage(sampleFile, getMaxSize),
+      /canvas draw failed/,
+    )
+    assert.equal(createdImgUrls.length, 2)
+    assert.equal(activeImgUrls.size, 0, 'Temporary image blob: URL must be revoked on onload exception')
+    assert.deepEqual(revokedImgUrls, [createdImgUrls[0], createdImgUrls[1]])
+
+    // 7c. Image load error rejects and revokes objectUrl.
+    imageBehavior = 'error'
+    await assert.rejects(
+      () => processUploadedImage(sampleFile, getMaxSize),
+      /image decode failed/,
+    )
+    assert.equal(createdImgUrls.length, 3)
+    assert.equal(activeImgUrls.size, 0, 'Temporary image blob: URL must be revoked on onerror')
+    assert.deepEqual(revokedImgUrls, [createdImgUrls[0], createdImgUrls[1], createdImgUrls[2]])
+
+    // 7d. String URL input bypasses createObjectURL / revokeObjectURL.
+    imageBehavior = 'load'
+    const dataUrl = await processUploadedImage('data:image/png;base64,AA==', getMaxSize)
+    assert.equal(dataUrl, 'data:image/png;base64,AA==')
+    assert.equal(createdImgUrls.length, 3)
+    assert.equal(revokedImgUrls.length, 3)
+  }
+
+  // 8. ESM/CJS parity checks for embedded font cleanup and image upload URL revocation.
+  {
+    const chunkChecks: Array<{ pattern: RegExp; markers: string[]; label: string }> = [
+      {
+        pattern: /^SuperConverter-.*\.(?:es\.js|cjs)$/,
+        markers: ['const fontBlobUrls = [];', 'fontBlobUrls.push(fontUrl);', 'fontBlobUrls'],
+        label: 'SuperConverter fontBlobUrls',
+      },
+      {
+        pattern: /^src-.*\.(?:es\.js|cjs)$/,
+        markers: [
+          '#injectedFontStyles = [];',
+          '#injectedFontBlobUrls = [];',
+          '#cleanupInjectedFonts()',
+          'this.#cleanupInjectedFonts();',
+        ],
+        label: 'ProseMirrorRenderer font cleanup',
+      },
+      {
+        pattern: /^create-headless-toolbar-.*\.(?:es\.js|cjs)$/,
+        markers: [
+          'const objectUrl = typeof fileData === "string" ? null : URL.createObjectURL(fileData);',
+          'URL.revokeObjectURL(objectUrl);',
+          'revokeObjectUrl();',
+        ],
+        label: 'create-headless-toolbar image URL revocation',
+      },
+    ]
+
+    for (const checkSpec of chunkChecks) {
+      const matched = readdirSync(chunksDir)
+        .filter((name) => checkSpec.pattern.test(name))
+        .sort()
+      assert.equal(matched.length, 2, `Expected ESM + CJS chunks for ${checkSpec.label}, found ${matched.length}`)
+      for (const fileName of matched) {
+        const content = readFileSync(path.join(chunksDir, fileName), 'utf8')
+        for (const marker of checkSpec.markers) {
+          assert.ok(
+            content.includes(marker),
+            `${checkSpec.label} marker missing from ${fileName}: ${marker}`,
+          )
+        }
+      }
+    }
+  }
+
   console.log('word memory cleanup regression tests passed')
 }
 
