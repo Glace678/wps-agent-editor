@@ -97,6 +97,8 @@ export const pt = {
     editSlideText: 'Editar texto do slide',
     duplicateSlide: 'Duplicar slide',
     deleteSlide: 'Excluir slide',
+    moveSlideUp: 'Mover slide para cima',
+    moveSlideDown: 'Mover slide para baixo',
     slideTitle: 'Título',
     slideBody: 'Conteúdo',
     outline: 'Esquema',

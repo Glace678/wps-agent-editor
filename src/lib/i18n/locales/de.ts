@@ -97,6 +97,8 @@ export const de = {
     editSlideText: 'Folientext bearbeiten',
     duplicateSlide: 'Folie duplizieren',
     deleteSlide: 'Folie löschen',
+    moveSlideUp: 'Folie nach oben verschieben',
+    moveSlideDown: 'Folie nach unten verschieben',
     slideTitle: 'Titel',
     slideBody: 'Inhalt',
     outline: 'Gliederung',

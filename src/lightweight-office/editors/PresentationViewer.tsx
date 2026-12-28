@@ -2,7 +2,7 @@ import { usePresentationThumbnailResize } from './use-presentation-thumbnail-res
 import { PresentationInlineField, usePresentationInlineField } from './PresentationInlineField'
 import { desktopApi } from '@/platform'
 import { PptxViewer } from '@aiden0z/pptx-renderer'
-import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -349,6 +349,21 @@ export function PresentationViewer({
     [filePath, inline.hasDraft],
   )
 
+  const canReorderSlides = !isPresenting && editDialogMode === null && !loading && !editBusy && slideCount > 1
+
+  const moveSlide = useCallback(async (fromIndex: number, toIndex: number) => {
+    if (isPresenting || editDialogMode !== null || loading || slideCount <= 1) return
+    if (fromIndex < 0 || fromIndex >= slideCount || toIndex < 0 || toIndex >= slideCount) return
+    if (fromIndex === toIndex) return
+    if (inline.hasDraft()) {
+      const committed = await inline.commit()
+      if (!committed) return
+    } else if (editBusy) {
+      return
+    }
+    await executeEditOperation({ type: 'moveSlide', fromIndex, toIndex })
+  }, [editBusy, editDialogMode, executeEditOperation, inline, isPresenting, loading, slideCount])
+
   const addSlide = useCallback(() => {
     void executeEditOperation({ type: 'add', afterSlideIndex: currentSlide })
   }, [currentSlide, executeEditOperation])
@@ -574,6 +589,16 @@ export function PresentationViewer({
 
       const hasZoomModifier = (event.ctrlKey || event.metaKey) && !event.altKey
       if (hasZoomModifier && !isPresenting) {
+        if (event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+          if (canReorderSlides) {
+            event.preventDefault()
+            const targetIndex = event.key === 'ArrowUp' ? currentSlide - 1 : currentSlide + 1
+            if (targetIndex >= 0 && targetIndex < slideCount) {
+              void moveSlide(currentSlide, targetIndex)
+            }
+          }
+          return
+        }
         const zoomInPressed = event.key === '+'
           || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
         if (zoomInPressed) {
@@ -612,7 +637,7 @@ export function PresentationViewer({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [adjustZoom, advancePresentation, currentSlide, editDialogMode, goToSlide, isPresenting, slideCount, startPresentation, stopPresentation])
+  }, [adjustZoom, advancePresentation, canReorderSlides, currentSlide, editDialogMode, goToSlide, isPresenting, moveSlide, slideCount, startPresentation, stopPresentation])
 
   useEffect(() => {
     return () => {
@@ -785,6 +810,36 @@ export function PresentationViewer({
                 <Trash2 />
               </button>
             </PresentationToolbarTooltip>
+            <PresentationToolbarTooltip label={t('presentationViewer.moveSlideUp')}>
+              <button
+                type="button"
+                className="presentation-icon-button"
+                disabled={!canReorderSlides || currentSlide <= 0}
+                aria-label={t('presentationViewer.moveSlideUp')}
+                data-testid="presentation-move-slide-up"
+                onMouseDown={(event) => {
+                  if (inline.hasDraft()) event.preventDefault()
+                }}
+                onClick={() => void moveSlide(currentSlide, currentSlide - 1)}
+              >
+                <ArrowUp />
+              </button>
+            </PresentationToolbarTooltip>
+            <PresentationToolbarTooltip label={t('presentationViewer.moveSlideDown')}>
+              <button
+                type="button"
+                className="presentation-icon-button"
+                disabled={!canReorderSlides || currentSlide >= slideCount - 1}
+                aria-label={t('presentationViewer.moveSlideDown')}
+                data-testid="presentation-move-slide-down"
+                onMouseDown={(event) => {
+                  if (inline.hasDraft()) event.preventDefault()
+                }}
+                onClick={() => void moveSlide(currentSlide, currentSlide + 1)}
+              >
+                <ArrowDown />
+              </button>
+            </PresentationToolbarTooltip>
           </>
         ) : null}
 
@@ -853,6 +908,7 @@ export function PresentationViewer({
               thumbnailPaneRef={thumbnailPaneRef} thumbnailPaneStyle={thumbnailPaneStyle}
               sidebarView={sidebarView} setSidebarView={setSidebarView} presentationOutline={presentationOutline}
               viewer={viewer} slideCount={slideCount} currentSlide={currentSlide} aspectRatio={aspectRatio} goToSlide={goToSlide}
+              canReorderSlides={canReorderSlides} onMoveSlide={moveSlide}
             />
             <div
               role="separator"

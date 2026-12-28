@@ -97,6 +97,8 @@ export const ru = {
     editSlideText: 'Изменить текст слайда',
     duplicateSlide: 'Дублировать слайд',
     deleteSlide: 'Удалить слайд',
+    moveSlideUp: 'Переместить слайд вверх',
+    moveSlideDown: 'Переместить слайд вниз',
     slideTitle: 'Заголовок',
     slideBody: 'Содержимое',
     outline: 'Структура',

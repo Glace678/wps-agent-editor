@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type KeyboardEvent, type RefObject } from 'react'
 import type { PptxViewer } from '@aiden0z/pptx-renderer'
 import { useTranslation } from '@/lib/i18n/runtime'
+import {
+  computeDragAutoScrollDelta,
+  computeDropPlacement,
+  computeMoveTargetIndex,
+  type SlideDropTarget,
+} from '../utils/presentation-slide-reorder'
 import {
   areNumberSetsEqual,
   computeFallbackThumbnailWindow,
@@ -24,16 +30,21 @@ interface SlideNavigatorProps {
   currentSlide: number
   aspectRatio: number
   goToSlide: (index: number) => void
+  canReorderSlides?: boolean
+  onMoveSlide?: (fromIndex: number, toIndex: number) => void | Promise<void>
   maxRenderedThumbnails?: number
 }
 
 export function PresentationSlideNavigator({
   thumbnailPaneRef, thumbnailPaneStyle, sidebarView, setSidebarView, presentationOutline,
   viewer, slideCount, currentSlide, aspectRatio, goToSlide,
+  canReorderSlides = false,
+  onMoveSlide,
   maxRenderedThumbnails = THUMBNAIL_LRU_CAPACITY,
 }: SlideNavigatorProps) {
   const { t } = useTranslation()
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const outlineScrollContainerRef = useRef<HTMLDivElement>(null)
   const observerRef = useRef<IntersectionObserver | null>(null)
   const observedElementsRef = useRef<Map<number, HTMLButtonElement>>(new Map())
   const elementToIndexRef = useRef<WeakMap<Element, number>>(new WeakMap())
@@ -43,6 +54,135 @@ export function PresentationSlideNavigator({
   latestStateRef.current = { currentSlide, slideCount, maxRenderedThumbnails }
 
   const [mountedSlides, setMountedSlides] = useState<ReadonlySet<number>>(() => new Set())
+  const [draggingIndex, setDraggingIndex] = useState<number | null>(null)
+  const [dropTarget, setDropTarget] = useState<SlideDropTarget | null>(null)
+  const draggingIndexRef = useRef<number | null>(null)
+  const dropTargetRef = useRef<SlideDropTarget | null>(null)
+  const dragCancelledRef = useRef(false)
+  const reorderEnabled = canReorderSlides && slideCount > 1 && Boolean(onMoveSlide)
+
+  const clearDragState = useCallback(() => {
+    draggingIndexRef.current = null
+    dropTargetRef.current = null
+    setDraggingIndex(null)
+    setDropTarget(null)
+  }, [])
+
+  useEffect(() => {
+    if (!reorderEnabled) {
+      dragCancelledRef.current = false
+      clearDragState()
+    }
+  }, [clearDragState, reorderEnabled, sidebarView])
+
+  useEffect(() => {
+    if (draggingIndex === null) return
+    const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      dragCancelledRef.current = true
+      clearDragState()
+    }
+    window.addEventListener('keydown', onWindowKeyDown, true)
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true)
+  }, [clearDragState, draggingIndex])
+
+  const autoScrollPanel = useCallback((clientY: number) => {
+    const container = sidebarView === 'slides'
+      ? scrollContainerRef.current
+      : outlineScrollContainerRef.current
+    if (!container) return
+    const rect = container.getBoundingClientRect()
+    const delta = computeDragAutoScrollDelta(clientY, rect.top, rect.bottom)
+    if (delta !== 0) {
+      container.scrollTop += delta
+    }
+  }, [sidebarView])
+
+  const updateDropTarget = useCallback((fromIndex: number, candidate: SlideDropTarget | null) => {
+    const valid = candidate && computeMoveTargetIndex(fromIndex, candidate, slideCount) !== null
+      ? candidate
+      : null
+    dropTargetRef.current = valid
+    setDropTarget((prev) => {
+      if (prev === valid) return prev
+      if (prev && valid && prev.index === valid.index && prev.placement === valid.placement) return prev
+      return valid
+    })
+  }, [slideCount])
+
+  const handleItemDragStart = useCallback((index: number, event: ReactDragEvent<HTMLButtonElement>) => {
+    if (!reorderEnabled) {
+      event.preventDefault()
+      return
+    }
+    dragCancelledRef.current = false
+    draggingIndexRef.current = index
+    dropTargetRef.current = null
+    setDraggingIndex(index)
+    setDropTarget(null)
+    try {
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move'
+        event.dataTransfer.setData('text/plain', String(index))
+      }
+    } catch {
+      /* ignore synthetic or restricted dataTransfer implementations */
+    }
+  }, [reorderEnabled])
+
+  const handleItemDragOver = useCallback((index: number, event: ReactDragEvent<HTMLButtonElement>) => {
+    const from = draggingIndexRef.current
+    if (!reorderEnabled || from === null || dragCancelledRef.current) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    autoScrollPanel(event.clientY)
+    const rect = event.currentTarget.getBoundingClientRect()
+    const placement = computeDropPlacement(event.clientY, rect.top, rect.height)
+    updateDropTarget(from, { index, placement })
+  }, [autoScrollPanel, reorderEnabled, updateDropTarget])
+
+  const handlePanelDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    const from = draggingIndexRef.current
+    if (!reorderEnabled || from === null || dragCancelledRef.current) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+    autoScrollPanel(event.clientY)
+    if (event.target === event.currentTarget && slideCount > 0) {
+      updateDropTarget(from, { index: slideCount - 1, placement: 'after' })
+    }
+  }, [autoScrollPanel, reorderEnabled, slideCount, updateDropTarget])
+
+  const handlePanelDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (draggingIndexRef.current === null) return
+    const related = event.relatedTarget
+    if (related instanceof Node && event.currentTarget.contains(related)) return
+    dropTargetRef.current = null
+    setDropTarget(null)
+  }, [])
+
+  const handleDrop = useCallback((event: ReactDragEvent<HTMLElement>) => {
+    const from = draggingIndexRef.current
+    const target = dropTargetRef.current
+    const cancelled = dragCancelledRef.current
+    dragCancelledRef.current = false
+    clearDragState()
+    if (!reorderEnabled || cancelled || from === null || !target) return
+    event.preventDefault()
+    event.stopPropagation()
+    const toIndex = computeMoveTargetIndex(from, target, slideCount)
+    if (toIndex === null) return
+    void onMoveSlide?.(from, toIndex)
+  }, [clearDragState, onMoveSlide, reorderEnabled, slideCount])
+
+  const handleItemDrop = useCallback((_index: number, event: ReactDragEvent<HTMLButtonElement>) => {
+    handleDrop(event)
+  }, [handleDrop])
+
+  const handleDragEnd = useCallback(() => {
+    dragCancelledRef.current = false
+    clearDragState()
+  }, [clearDragState])
 
   const syncMountedSlides = useCallback(() => {
     const {
@@ -202,6 +342,9 @@ export function PresentationSlideNavigator({
           role="tabpanel"
           aria-labelledby="presentation-slides-tab"
           data-testid="presentation-thumbnails"
+          onDragOver={handlePanelDragOver}
+          onDragLeave={handlePanelDragLeave}
+          onDrop={handleDrop}
         >
           {viewer
             ? Array.from({ length: slideCount }, (_, index) => (
@@ -215,17 +358,28 @@ export function PresentationSlideNavigator({
                   onSelect={handleSelectSlide}
                   shouldRender={mountedSlides.has(index)}
                   registerElement={registerThumbnailElement}
+                  draggable={reorderEnabled}
+                  isDragging={draggingIndex === index}
+                  dropIndicator={dropTarget?.index === index ? dropTarget.placement : null}
+                  onDragStart={handleItemDragStart}
+                  onDragOver={handleItemDragOver}
+                  onDrop={handleItemDrop}
+                  onDragEnd={handleDragEnd}
                 />
               ))
             : null}
         </div>
       ) : (
         <div
+          ref={outlineScrollContainerRef}
           id="presentation-outline-panel"
           className="presentation-sidebar-panel presentation-outline-panel"
           role="tabpanel"
           aria-labelledby="presentation-outline-tab"
           data-testid="presentation-outline"
+          onDragOver={handlePanelDragOver}
+          onDragLeave={handlePanelDragLeave}
+          onDrop={handleDrop}
         >
           {Array.from({ length: slideCount }, (_, index) => {
             const slide = presentationOutline[index]
@@ -238,7 +392,14 @@ export function PresentationSlideNavigator({
                 title={slide?.title ?? ''}
                 body={slide?.body ?? ''}
                 fallbackTitle={fallbackTitle}
-                onSelect={(next) => void goToSlide(next)}
+                onSelect={handleSelectSlide}
+                draggable={reorderEnabled}
+                isDragging={draggingIndex === index}
+                dropIndicator={dropTarget?.index === index ? dropTarget.placement : null}
+                onDragStart={handleItemDragStart}
+                onDragOver={handleItemDragOver}
+                onDrop={handleItemDrop}
+                onDragEnd={handleDragEnd}
               />
             )
           })}

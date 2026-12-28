@@ -97,6 +97,8 @@ export const es = {
     editSlideText: 'Editar texto de la diapositiva',
     duplicateSlide: 'Duplicar diapositiva',
     deleteSlide: 'Eliminar diapositiva',
+    moveSlideUp: 'Subir diapositiva',
+    moveSlideDown: 'Bajar diapositiva',
     slideTitle: 'Título',
     slideBody: 'Contenido',
     outline: 'Esquema',

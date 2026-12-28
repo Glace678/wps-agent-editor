@@ -97,6 +97,8 @@ export const ar = {
     editSlideText: 'تحرير نص الشريحة',
     duplicateSlide: 'تكرار الشريحة',
     deleteSlide: 'حذف الشريحة',
+    moveSlideUp: 'نقل الشريحة لأعلى',
+    moveSlideDown: 'نقل الشريحة لأسفل',
     slideTitle: 'العنوان',
     slideBody: 'المحتوى',
     outline: 'المخطط',

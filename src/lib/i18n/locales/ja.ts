@@ -97,6 +97,8 @@ export const ja = {
     editSlideText: 'スライドのテキストを編集',
     duplicateSlide: 'スライドを複製',
     deleteSlide: 'スライドを削除',
+    moveSlideUp: 'スライドを上へ移動',
+    moveSlideDown: 'スライドを下へ移動',
     slideTitle: 'タイトル',
     slideBody: '内容',
     outline: 'アウトライン',

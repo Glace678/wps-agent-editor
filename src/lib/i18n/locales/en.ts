@@ -95,6 +95,8 @@ export const en = {
     editSlideText: 'Edit slide text',
     duplicateSlide: 'Duplicate slide',
     deleteSlide: 'Delete slide',
+    moveSlideUp: 'Move slide up',
+    moveSlideDown: 'Move slide down',
     slideTitle: 'Title',
     slideBody: 'Content',
     outline: 'Outline',

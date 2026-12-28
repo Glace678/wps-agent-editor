@@ -314,6 +314,169 @@ pub(super) fn delete_slide(package: &mut Package<'_>, index: usize) -> AppResult
     Ok(())
 }
 
+pub(super) fn move_slide(
+    package: &mut Package<'_>,
+    from_index: usize,
+    to_index: usize,
+) -> AppResult<()> {
+    if from_index == to_index {
+        return Ok(());
+    }
+    let presentation_part = package.presentation_part().to_owned();
+    let xml = package.part(&presentation_part)?;
+    let list = parse_slide_refs(xml)?;
+    let moved_ref = list
+        .refs
+        .get(from_index)
+        .ok_or_else(|| invalid_presentation("Moved slide index is out of range"))?;
+    let target_ref = list
+        .refs
+        .get(to_index)
+        .ok_or_else(|| invalid_presentation("Target slide index is out of range"))?;
+    let insert_after = from_index < to_index;
+    let insert_offset = if insert_after {
+        target_ref.span.end
+    } else {
+        target_ref.span.start
+    };
+    let presentation = relocate_xml_span(xml, moved_ref.span.clone(), insert_offset)?;
+    let presentation =
+        reorder_section_slide_id(&presentation, moved_ref.id, target_ref.id, insert_after)?;
+    package.try_set_part(presentation_part, presentation)?;
+    Ok(())
+}
+
+fn relocate_xml_span(
+    xml: &[u8],
+    span: std::ops::Range<usize>,
+    insert_offset: usize,
+) -> AppResult<Vec<u8>> {
+    if span.start > span.end || span.end > xml.len() || insert_offset > xml.len() {
+        return Err(invalid_presentation("Slide XML span is out of bounds"));
+    }
+    if insert_offset > span.start && insert_offset < span.end {
+        return Ok(xml.to_vec());
+    }
+    let mut output = Vec::with_capacity(xml.len());
+    if insert_offset <= span.start {
+        output.extend_from_slice(&xml[..insert_offset]);
+        output.extend_from_slice(&xml[span.start..span.end]);
+        output.extend_from_slice(&xml[insert_offset..span.start]);
+        output.extend_from_slice(&xml[span.end..]);
+    } else {
+        output.extend_from_slice(&xml[..span.start]);
+        output.extend_from_slice(&xml[span.end..insert_offset]);
+        output.extend_from_slice(&xml[span.start..span.end]);
+        output.extend_from_slice(&xml[insert_offset..]);
+    }
+    ensure_xml_limit(&output)?;
+    Ok(output)
+}
+
+fn reorder_section_slide_id(
+    xml: &[u8],
+    moved_slide_id: u32,
+    target_slide_id: u32,
+    insert_after: bool,
+) -> AppResult<Vec<u8>> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    let mut depth = 0_usize;
+    let mut stack: Vec<(bool, Vec<u8>)> = Vec::new();
+    let mut moved_span: Option<std::ops::Range<usize>> = None;
+    let mut target_span: Option<std::ops::Range<usize>> = None;
+    let mut open_slide: Option<(usize, u32, usize)> = None;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let ns = reader.resolver().resolve_element(tag.name()).0;
+                let in_p14_ns = bound_namespace(ns, P14_PRESENTATION_NS);
+                let local = tag.local_name().as_ref().to_vec();
+
+                if open_slide.is_none()
+                    && in_p14_ns
+                    && local.as_slice() == b"sldId"
+                    && stack
+                        .last()
+                        .is_some_and(|(p14, name)| *p14 && name.as_slice() == b"sldIdLst")
+                    && stack
+                        .iter()
+                        .any(|(p14, name)| *p14 && name.as_slice() == b"sectionLst")
+                {
+                    if let Some(id) = optional_attribute_exact(tag, b"id", reader.decoder())?
+                        .and_then(|value| value.parse::<u32>().ok())
+                    {
+                        if id == moved_slide_id || id == target_slide_id {
+                            if is_start {
+                                open_slide = Some((depth + 1, id, start));
+                            } else {
+                                let span = start..reader.buffer_position() as usize;
+                                if id == moved_slide_id && moved_span.is_none() {
+                                    moved_span = Some(span);
+                                } else if id == target_slide_id && target_span.is_none() {
+                                    target_span = Some(span);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation(
+                            "Presentation XML depth limit exceeded",
+                        ));
+                    }
+                    stack.push((in_p14_ns, local));
+                }
+            }
+            Event::End(_) => {
+                if let Some((target_depth, id, span_start)) = open_slide {
+                    if depth == target_depth {
+                        let span = span_start..reader.buffer_position() as usize;
+                        if id == moved_slide_id && moved_span.is_none() {
+                            moved_span = Some(span);
+                        } else if id == target_slide_id && target_span.is_none() {
+                            target_span = Some(span);
+                        }
+                        open_slide = None;
+                    }
+                }
+                stack.pop();
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in presentation XML")
+                })?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                let (Some(moved), Some(target)) = (moved_span, target_span) else {
+                    return Ok(xml.to_vec());
+                };
+                let insert_offset = if insert_after {
+                    target.end
+                } else {
+                    target.start
+                };
+                return relocate_xml_span(xml, moved, insert_offset);
+            }
+            Event::Eof => return Err(invalid_presentation("Unexpected end of presentation XML")),
+            _ => {}
+        }
+    }
+    Err(invalid_presentation(
+        "Presentation XML event limit exceeded",
+    ))
+}
+
 fn scrub_deleted_slide_references(
     xml: &[u8],
     slide_id: u32,

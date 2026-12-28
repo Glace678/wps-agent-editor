@@ -142,6 +142,10 @@ pub enum PresentationEditOperation {
         after_slide_index: isize,
         source_path: String,
     },
+    MoveSlide {
+        from_index: isize,
+        to_index: isize,
+    },
 }
 
 impl PresentationEditOperation {
@@ -172,6 +176,13 @@ impl PresentationEditOperation {
             | Self::ReuseSlides {
                 after_slide_index, ..
             } => require_non_negative(*after_slide_index, "afterSlideIndex"),
+            Self::MoveSlide {
+                from_index,
+                to_index,
+            } => {
+                require_non_negative(*from_index, "fromIndex")?;
+                require_non_negative(*to_index, "toIndex")
+            }
         }
     }
 }
@@ -451,6 +462,18 @@ pub fn edit_bytes(
                 initial_order.len() + inserted_count,
                 first_inserted,
             )
+        }
+        PresentationEditOperation::MoveSlide {
+            from_index,
+            to_index,
+        } => {
+            let from = require_slide_index(from_index, initial_order.len())?;
+            let to = require_slide_index(to_index, initial_order.len())?;
+            if from == to {
+                return Ok(result(None, initial_order.len(), to, None));
+            }
+            move_slide(&mut package, from, to)?;
+            finish_result(package, initial_order.len(), to)
         }
     }
 }

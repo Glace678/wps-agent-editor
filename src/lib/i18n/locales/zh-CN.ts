@@ -97,6 +97,8 @@ export const zhCN = {
     editSlideText: '编辑幻灯片文字',
     duplicateSlide: '复制幻灯片',
     deleteSlide: '删除幻灯片',
+    moveSlideUp: '上移幻灯片',
+    moveSlideDown: '下移幻灯片',
     slideTitle: '标题',
     slideBody: '正文',
     outline: '文字大纲',
