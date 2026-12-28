@@ -3,6 +3,7 @@ pub use agent_turn::run_agent_chat;
 mod team_task;
 pub use team_task::run_multi_agent_task;
 mod collaboration;
+pub mod coordinated_edit;
 mod document_tools;
 use collaboration::*;
 mod delegation;

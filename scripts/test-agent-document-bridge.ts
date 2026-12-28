@@ -16,7 +16,12 @@ import {
 import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
-import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createAgentCommandHandler,
+  createExecutionLedger,
+  recordLedgerEntry,
+  rollbackLedgerFile,
+} from '../src/lightweight-office/agent/useAgentBridge'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
@@ -7095,6 +7100,141 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyMultiTargetRunBindingsExecutionLedgerAndRollback(): Promise<void> {
+  const runId = 'multi-target-ledger-run'
+  const fileA = '/tmp/wae-multi/doc-a.md'
+  const fileB = '/tmp/wae-multi/doc-b.md'
+  const fileC = '/tmp/wae-multi/doc-c.md'
+  const deckPath = '/tmp/wae-multi/slides.pptx'
+
+  // 1. Mount Tab A, begin run on A, and bind additional target B for the same run.
+  documentBridge.setPlainText('Initial A content', fileA)
+  documentBridge.beginRun(runId, fileA)
+  documentBridge.bindRunTarget(runId, fileB)
+
+  const editA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Updated A',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated A content')
+  assert.ok(
+    typeof editA.rollbackToken === 'string' && editA.rollbackToken.startsWith('bridge-rb-'),
+    'applied active-tab text write must return a rollbackToken',
+  )
+
+  // 2. Active-tab per-file rollback restores exact pre-edit content.
+  const ledger = createExecutionLedger(runId)
+  recordLedgerEntry(ledger, {
+    path: fileA,
+    role: 'write_target',
+    status: 'applied',
+    baseRevision: '0',
+    newRevision: String(editA.revision ?? 1),
+    rollbackToken: editA.rollbackToken,
+  })
+  recordLedgerEntry(ledger, {
+    path: fileB,
+    role: 'write_target',
+    status: 'failed',
+    errorCode: 'REVISION_CONFLICT',
+    errorMessage: 'Document revision conflict',
+  })
+  recordLedgerEntry(ledger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'skipped',
+  })
+  assert.equal(ledger.partialSuccess, true, 'applied + failed/skipped must set partialSuccess=true')
+
+  const rolledBackA = await rollbackLedgerFile(ledger, fileA)
+  assert.equal(rolledBackA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Initial A content')
+  assert.equal(ledger.entries[0].status, 'rolled_back')
+
+  // 3. Switch active tab to B: targeting A returns STALE_DOCUMENT_TARGET while
+  // targeting B succeeds with its own independent generation and revision!
+  documentBridge.setPlainText('Initial B content', fileB)
+  const staleA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Should Fail',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a-stale',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleA.success, false)
+  assert.equal(staleA.stale, true)
+  assert.equal(staleA.error, 'STALE_DOCUMENT_TARGET')
+
+  const editB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial B',
+    replace: 'Updated B',
+    runId,
+    targetPath: fileB,
+    operationId: 'multi-op-b1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editB.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated B content')
+
+  // 4. Revision drift on B returns structured errorCode: 'REVISION_CONFLICT'.
+  documentBridge.markUserEdit()
+  const conflictB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Updated B',
+    replace: 'Drift Overwrite',
+    runId,
+    targetPath: fileB,
+    baseRevision: editB.revision,
+    operationId: 'multi-op-b-conflict',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(conflictB.success, false)
+  assert.equal(conflictB.errorCode, 'REVISION_CONFLICT')
+  assert.match(conflictB.error ?? '', /revision conflict/i)
+
+  // 5. Inactive file rollback routes through restoreInactiveFile callback.
+  const inactiveLedger = createExecutionLedger('inactive-rb-run')
+  recordLedgerEntry(inactiveLedger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'applied',
+    rollbackToken: 'hist-snap-v1',
+  })
+  const restoredCalls: Array<{ filePath: string; versionId: string }> = []
+  const rbInactive = await rollbackLedgerFile(inactiveLedger, fileC, {
+    restoreInactiveFile: async (filePath, versionId) => {
+      restoredCalls.push({ filePath, versionId })
+      return { success: true }
+    },
+  })
+  assert.equal(rbInactive.success, true)
+  assert.deepEqual(restoredCalls, [{ filePath: fileC, versionId: 'hist-snap-v1' }])
+  assert.equal(inactiveLedger.entries[0].status, 'rolled_back')
+
+  // 6. Presentation (.pptx) write explicitly returns READ_ONLY_PRESENTATION + errorCode.
+  documentBridge.setPresentation('Slide 1', deckPath)
+  documentBridge.bindRunTarget(runId, deckPath)
+  const pptWrite = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Slide 1',
+    replace: 'Hacked',
+    runId,
+    targetPath: deckPath,
+    operationId: 'multi-op-ppt',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(pptWrite.success, false)
+  assert.equal(pptWrite.errorCode, 'READ_ONLY_PRESENTATION')
+  assert.equal(pptWrite.error, 'READ_ONLY_PRESENTATION')
+
+  documentBridge.endRun(runId)
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -7124,6 +7264,7 @@ async function main(): Promise<void> {
   await verifyPreviewCancelBarrierAndEndRunCleanup()
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
+  await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

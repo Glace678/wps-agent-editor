@@ -403,6 +403,27 @@ impl AppState {
         })
     }
 
+    /// Returns the `(path, grant_id)` registered for `window_label`'s active
+    /// document, dropping all internal locks synchronously before returning so
+    /// callers never hold `AppState` locks across `.await`.
+    pub fn active_document_grant(
+        &self,
+        window_label: &str,
+    ) -> Option<crate::files::models::GrantedPath> {
+        let active_key = self.active_files.lock().get(window_label).cloned();
+        let current = self.current_files.lock();
+        let open_files = current.get(window_label)?;
+        if let Some(key) = active_key.filter(|key| !key.is_empty()) {
+            if let Some(granted) = open_files.get(&key) {
+                return Some(granted.clone());
+            }
+        }
+        if open_files.len() == 1 {
+            return open_files.values().next().cloned();
+        }
+        None
+    }
+
     /// Returns sorted labels of all other windows that currently have
     /// `path_key` open in any tab, without performing disk I/O under lock.
     pub fn peer_windows_with_path_key(&self, owner: &str, path_key: &str) -> Vec<String> {

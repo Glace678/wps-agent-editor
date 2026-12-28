@@ -1,20 +1,26 @@
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, Weak},
 };
+
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{codes, AppError, AppResult};
 
 /// Serializes overlapping cross-command mutations (text/binary saves, history
 /// restores, renames, and deletes) on the same canonical path across disk I/O
 /// and `PrepareCache` updates so an earlier operation cannot overwrite or leave
 /// stale bytes in the cache after a later operation commits to disk.
 ///
-/// Lock-ordering invariant: always acquire this async mutex before entering
-/// `HistoryStore`'s blocking mutex or `PrepareCache`'s synchronous mutex.
+/// Global lock-ordering invariant:
+/// `AgentRuntime::document_locks` -> `files::path_locks::PATH_LOCKS` ->
+/// `HistoryStore` / `PrepareCache` synchronous mutexes.
 /// Never hold a `parking_lot::Mutex` or `std::sync::Mutex` across `.await`.
-/// When acquiring locks for two paths simultaneously (such as rename), always
-/// use `path_locks_ordered` / `lock_paths_ordered` so locks are acquired in
-/// deterministic `path_key` order without deadlocking.
+/// When acquiring locks for multiple paths simultaneously (such as rename or
+/// multi-document coordinated edits), always use `path_locks_ordered` /
+/// `lock_paths_ordered` / `lock_paths_ordered_cancellable` so locks are
+/// acquired in deterministic `path_key` order without deadlocking.
 static PATH_LOCKS: OnceLock<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
@@ -86,6 +92,61 @@ pub(crate) async fn lock_paths_ordered(first: &Path, second: &Path) -> OrderedPa
         _first: first_guard,
         _second: second_guard,
     }
+}
+
+/// Returns mutexes for all `paths`, normalized via `path_key`, deduplicated,
+/// and sorted in strict lexicographical `path_key` order so concurrent
+/// N-path operations never deadlock or self-deadlock on duplicate paths.
+/// Drops `PATH_LOCKS`'s synchronous mutex before returning.
+pub(crate) fn path_locks_ordered_many(paths: &[PathBuf]) -> Vec<Arc<tokio::sync::Mutex<()>>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut keys: Vec<String> = paths.iter().map(|path| super::path_key(path)).collect();
+    keys.sort();
+    keys.dedup();
+    let mut locks = PATH_LOCKS
+        .get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+        .lock();
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    keys.into_iter()
+        .map(|key| get_or_insert_lock(&mut locks, key))
+        .collect()
+}
+
+/// RAII guard holding N ordered `PATH_LOCKS` mutex guards. Dropping this guard
+/// (including on cancellation or early error) releases all acquired locks.
+pub(crate) struct OrderedPathsGuard {
+    _guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// Acquires `PATH_LOCKS` for all `paths` in deterministic `path_key` order,
+/// deduplicating identical keys and honoring `cancellation` via `biased;`
+/// `tokio::select!` at every step. If cancelled mid-way, all previously
+/// acquired guards are dropped immediately via RAII (0 lock leaks).
+pub(crate) async fn lock_paths_ordered_cancellable(
+    paths: &[PathBuf],
+    cancellation: &CancellationToken,
+) -> AppResult<OrderedPathsGuard> {
+    if cancellation.is_cancelled() {
+        return Err(AppError::new(codes::CANCELLED, "Operation was cancelled"));
+    }
+    let ordered_locks = path_locks_ordered_many(paths);
+    let mut guards = Vec::with_capacity(ordered_locks.len());
+    for lock in ordered_locks {
+        let queued = lock.lock_owned();
+        tokio::pin!(queued);
+        let guard = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                // `guards` is dropped here, releasing all prior locks immediately.
+                return Err(AppError::new(codes::CANCELLED, "Operation was cancelled"));
+            }
+            guard = &mut queued => guard,
+        };
+        guards.push(guard);
+    }
+    Ok(OrderedPathsGuard { _guards: guards })
 }
 
 #[cfg(test)]
@@ -174,5 +235,120 @@ mod tests {
         })
         .await
         .expect("ordered dual-path locking must never deadlock");
+    }
+
+    #[tokio::test]
+    async fn lock_paths_ordered_cancellable_concurrent_n_paths_never_deadlocks_and_dedups() {
+        use std::time::Duration;
+
+        let path_a = PathBuf::from("/tmp/wae-n-ordered-a.txt");
+        let path_b = PathBuf::from("/tmp/wae-n-ordered-b.txt");
+        let path_c = PathBuf::from("/tmp/wae-n-ordered-c.txt");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..48 {
+                let barrier = Arc::new(tokio::sync::Barrier::new(3));
+                let t1 = {
+                    let b = Arc::clone(&barrier);
+                    let paths = vec![
+                        path_a.clone(),
+                        path_b.clone(),
+                        path_c.clone(),
+                        path_a.clone(),
+                    ];
+                    tokio::spawn(async move {
+                        let cancel = CancellationToken::new();
+                        b.wait().await;
+                        let _guard = lock_paths_ordered_cancellable(&paths, &cancel)
+                            .await
+                            .expect("ordered lock [A,B,C,A] should succeed");
+                        tokio::task::yield_now().await;
+                    })
+                };
+                let t2 = {
+                    let b = Arc::clone(&barrier);
+                    let paths = vec![path_c.clone(), path_b.clone(), path_a.clone()];
+                    tokio::spawn(async move {
+                        let cancel = CancellationToken::new();
+                        b.wait().await;
+                        let _guard = lock_paths_ordered_cancellable(&paths, &cancel)
+                            .await
+                            .expect("ordered lock [C,B,A] should succeed");
+                        tokio::task::yield_now().await;
+                    })
+                };
+                let t3 = {
+                    let b = Arc::clone(&barrier);
+                    let paths = vec![path_b.clone(), path_c.clone(), path_a.clone()];
+                    tokio::spawn(async move {
+                        let cancel = CancellationToken::new();
+                        b.wait().await;
+                        let _guard = lock_paths_ordered_cancellable(&paths, &cancel)
+                            .await
+                            .expect("ordered lock [B,C,A] should succeed");
+                        tokio::task::yield_now().await;
+                    })
+                };
+                t1.await.unwrap();
+                t2.await.unwrap();
+                t3.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent N-path ordered locking must never deadlock");
+    }
+
+    #[tokio::test]
+    async fn lock_paths_ordered_cancellable_mid_wait_cancel_releases_prior_locks_with_zero_leak() {
+        use std::time::Duration;
+
+        let path_a = PathBuf::from("/tmp/wae-cancel-release-a.txt");
+        let path_b = PathBuf::from("/tmp/wae-cancel-release-b.txt");
+        let path_c = PathBuf::from("/tmp/wae-cancel-release-c.txt");
+
+        // Hold lock B externally so a task requesting [A, B, C] acquires A then blocks on B.
+        let lock_b = path_lock(&path_b);
+        let guard_b = lock_b.clone().lock_owned().await;
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let paths = vec![path_c.clone(), path_a.clone(), path_b.clone()];
+        let waiter =
+            tokio::spawn(
+                async move { lock_paths_ordered_cancellable(&paths, &cancel_clone).await },
+            );
+
+        // Give waiter time to acquire A and block on B.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let lock_a = path_lock(&path_a);
+        assert!(
+            lock_a.try_lock().is_err(),
+            "waiter should hold earlier lock A while blocked on B"
+        );
+
+        // Cancel waiter -> must exit immediately with CANCELLED and release A via RAII Drop.
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("cancelled waiter must return promptly")
+            .expect("waiter task should not panic")
+            .expect_err("cancelled waiter must return Err(CANCELLED)");
+        assert_eq!(err.code, codes::CANCELLED);
+
+        assert!(
+            lock_a.try_lock().is_ok(),
+            "lock A must be released immediately after mid-acquisition cancellation (0 lock leaks)"
+        );
+
+        // Release B and verify a fresh caller can acquire all three paths cleanly.
+        drop(guard_b);
+        let fresh_cancel = CancellationToken::new();
+        let _guard_all = tokio::time::timeout(
+            Duration::from_millis(500),
+            lock_paths_ordered_cancellable(&[path_a, path_b, path_c], &fresh_cancel),
+        )
+        .await
+        .expect("subsequent caller must acquire all paths without leak")
+        .expect("fresh ordered lock should succeed");
     }
 }

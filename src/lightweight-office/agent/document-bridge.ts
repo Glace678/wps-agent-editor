@@ -17,7 +17,7 @@ import { generateDocumentPreview } from './document-preview'
 import { LiveOperationQueue } from './live-operation-queue'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
 import { fingerprintExcelSheets } from '../utils/excel-dirty'
 import {
@@ -183,14 +183,65 @@ function notifyRunEndListeners(runId: string): void {
   }
 }
 // Run targets outlive the editor adapter. Closing or switching the editor is
-// not permission to bind a running conversation to a different document.
-interface RunTarget {
+// not permission to bind a running conversation to an unauthorized document.
+// Multi-target runs map `runId -> Map<pathKey, TargetBinding>` so each target
+// tracks its own `generation` and `baseRevision` independently.
+const UNTITLED_TARGET_KEY = '__untitled__'
+const MAX_ROLLBACK_SNAPSHOTS = 64
+
+export interface TargetBinding {
   filePath: string | null
+  pathKey: string
   generation: number | null
+  baseRevision?: number
 }
-const runTargets = new Map<string, RunTarget>()
-const runRevisions = new Map<string, number>()
+
+interface ActiveTabRollbackSnapshot {
+  filePath: string | null
+  pathKey: string
+  generation: number
+  kind: 'text'
+  plainText: string
+  codeText?: string
+}
+
+const runTargetBindings = new Map<string, Map<string, TargetBinding>>()
+const rollbackSnapshots = new Map<string, ActiveTabRollbackSnapshot>()
 let documentGeneration = 0
+
+function targetBindingKey(filePath: string | null): string {
+  return filePath === null ? UNTITLED_TARGET_KEY : pathKey(filePath)
+}
+
+function resolveBoundTarget(
+  runId: string,
+  requestedTargetPath?: string,
+): TargetBinding | undefined {
+  const targets = runTargetBindings.get(runId)
+  if (!targets || targets.size === 0) return undefined
+  if (typeof requestedTargetPath === 'string' && requestedTargetPath.trim().length > 0) {
+    return targets.get(targetBindingKey(requestedTargetPath))
+  }
+  if (state.filePath !== null) {
+    const activeMatch = targets.get(targetBindingKey(state.filePath))
+    if (activeMatch) return activeMatch
+  }
+  if (targets.size === 1) {
+    return targets.values().next().value
+  }
+  return undefined
+}
+
+function recordRollbackSnapshot(snapshot: ActiveTabRollbackSnapshot): string {
+  const token = `bridge-rb-${crypto.randomUUID()}`
+  rollbackSnapshots.set(token, snapshot)
+  while (rollbackSnapshots.size > MAX_ROLLBACK_SNAPSHOTS) {
+    const oldest = rollbackSnapshots.keys().next().value
+    if (oldest === undefined) break
+    rollbackSnapshots.delete(oldest)
+  }
+  return token
+}
 
 function changeIdentity(kind: DocKind, filePath: string | null): void {
   const samePath = state.filePath === filePath
@@ -198,7 +249,13 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   if (state.kind === kind && samePath) return
   documentGeneration += 1
   operationQueue.clear()
-  runRevisions.clear()
+  for (const targets of runTargetBindings.values()) {
+    for (const binding of targets.values()) {
+      if (binding.generation !== null && binding.generation !== documentGeneration) {
+        binding.baseRevision = undefined
+      }
+    }
+  }
   agentMutating = false
   suppressUserRevision = false
   suppressPlainTextNotifications = false
@@ -844,22 +901,115 @@ export const documentBridge = {
     const mountedSameFile = Boolean(
       filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
     )
-    runTargets.set(runId, {
+    const key = targetBindingKey(filePath)
+    const targets = new Map<string, TargetBinding>()
+    targets.set(key, {
       filePath,
+      pathKey: key,
       generation: mountedSameFile ? documentGeneration : null,
+      ...(mountedSameFile ? { baseRevision: state.revision } : {}),
     })
-    if (mountedSameFile) {
-      runRevisions.set(runId, state.revision)
-    } else {
-      runRevisions.delete(runId)
+    runTargetBindings.set(runId, targets)
+  },
+
+  bindRunTarget(runId: string, filePath: string | null, baseRevision?: number): void {
+    const mountedSameFile = Boolean(
+      filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
+    )
+    const key = targetBindingKey(filePath)
+    let targets = runTargetBindings.get(runId)
+    if (!targets) {
+      targets = new Map<string, TargetBinding>()
+      runTargetBindings.set(runId, targets)
+    }
+    const resolvedRevision = baseRevision !== undefined
+      ? baseRevision
+      : mountedSameFile
+        ? state.revision
+        : undefined
+    targets.set(key, {
+      filePath,
+      pathKey: key,
+      generation: mountedSameFile ? documentGeneration : null,
+      ...(resolvedRevision !== undefined ? { baseRevision: resolvedRevision } : {}),
+    })
+  },
+
+  getRunTargetBinding(runId: string, filePath?: string | null): TargetBinding | undefined {
+    const targets = runTargetBindings.get(runId)
+    if (!targets) return undefined
+    if (filePath !== undefined) {
+      return targets.get(targetBindingKey(filePath))
+    }
+    return resolveBoundTarget(runId)
+  },
+
+  rollbackOperation(rollbackToken: string): DocumentOperationResult {
+    const snapshot = rollbackSnapshots.get(rollbackToken)
+    if (!snapshot) {
+      return {
+        success: false,
+        changed: false,
+        errorCode: 'ROLLBACK_TOKEN_NOT_FOUND',
+        error: 'Rollback token not found or already consumed',
+      }
+    }
+    if (
+      snapshot.generation !== documentGeneration
+      || !snapshot.filePath
+      || !state.filePath
+      || !isSamePath(snapshot.filePath, state.filePath)
+    ) {
+      return {
+        success: false,
+        changed: false,
+        stale: true,
+        errorCode: 'STALE_DOCUMENT_TARGET',
+        error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+    rollbackSnapshots.delete(rollbackToken)
+    if (snapshot.kind === 'text') {
+      invokeWithSyncSuppression(() => {
+        if (state.codeEditor && snapshot.codeText !== undefined) {
+          const endLineNumber = Math.max(1, state.codeEditor.getLineCount())
+          const endColumn = Math.max(1, state.codeEditor.getLineMaxColumn(endLineNumber))
+          state.codeEditor.executeEdits('agent-rollback', [
+            {
+              range: { startLineNumber: 1, startColumn: 1, endLineNumber, endColumn },
+              text: snapshot.codeText,
+            },
+          ])
+          state.codeEditor.pushUndoStop?.()
+        }
+        state.plainText = snapshot.plainText
+        notifyPlainTextListeners()
+      })
+      state.revision += 1
+      emitDocumentEvent('operation-undone', { action: 'replaceText' }, {
+        revision: state.revision,
+      })
+      emitDocumentEvent('revision-changed', { action: 'replaceText' }, {
+        revision: state.revision,
+      })
+      return {
+        success: true,
+        changed: true,
+        rolledBack: true,
+        revision: state.revision,
+      }
+    }
+    return {
+      success: false,
+      changed: false,
+      error: 'Unsupported rollback kind',
     }
   },
 
   endRun(runId: string): void {
     // A queued callback must not resurrect an already settled run.
     operationQueue.cancelRun(runId)
-    runTargets.delete(runId)
-    runRevisions.delete(runId)
+    runTargetBindings.delete(runId)
     notifyRunEndListeners(runId)
   },
 
@@ -887,7 +1037,7 @@ export const documentBridge = {
     const operation = { ...command, operationId }
     const runId = operation.runId
     const hasRunId = typeof runId === 'string' && runId.trim().length > 0
-    const boundTarget = hasRunId && runTargets.has(runId) ? runTargets.get(runId) : undefined
+    const boundTarget = hasRunId ? resolveBoundTarget(runId, operation.targetPath) : undefined
     const stale = () => ({ success: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' })
     if (hasRunId && !boundTarget && !operationQueue.isCancelled(runId)) {
       return stale()
@@ -920,9 +1070,7 @@ export const documentBridge = {
         if (!stillCurrent()) return stale()
         const expectedRevision = operation.baseRevision !== undefined
           ? operation.baseRevision
-          : operation.runId
-            ? runRevisions.get(operation.runId)
-            : undefined
+          : boundTarget?.baseRevision
         if (
           operation.action !== 'readDocument'
           && expectedRevision !== undefined
@@ -933,7 +1081,13 @@ export const documentBridge = {
             baseRevision: expectedRevision,
             message,
           })
-          return { success: false, operationId, revision: state.revision, error: message }
+          return {
+            success: false,
+            operationId,
+            revision: state.revision,
+            errorCode: 'REVISION_CONFLICT',
+            error: message,
+          }
         }
         if (
           operation.action !== 'readDocument'
@@ -953,8 +1107,8 @@ export const documentBridge = {
             error: message,
           }
         }
-        if (operation.runId && !runRevisions.has(operation.runId)) {
-          runRevisions.set(operation.runId, state.revision)
+        if (boundTarget && boundTarget.baseRevision === undefined) {
+          boundTarget.baseRevision = state.revision
         }
         emitDocumentEvent('operation-prepared', operation, {
           baseRevision: state.revision,
@@ -963,6 +1117,17 @@ export const documentBridge = {
         let appliedMutation = false
         let excelMutatedOrRolledBack = false
         const isMutatingOp = operation.action !== 'readDocument'
+        const preEditSnapshot: ActiveTabRollbackSnapshot | null =
+          isMutatingOp && state.kind === 'text' && state.filePath !== null
+            ? {
+                filePath: state.filePath,
+                pathKey: targetBindingKey(state.filePath),
+                generation: documentGeneration,
+                kind: 'text',
+                plainText: state.plainText,
+                ...(state.codeEditor ? { codeText: state.codeEditor.getValue() } : {}),
+              }
+            : null
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
@@ -1016,9 +1181,13 @@ export const documentBridge = {
           }
           const userEditedDuringExec = state.revision !== revisionBeforeExec
           appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
+          let rollbackToken: string | undefined
           if (appliedMutation) {
             excelMutatedOrRolledBack = true
             state.revision += 1
+            if (preEditSnapshot) {
+              rollbackToken = recordRollbackSnapshot(preEditSnapshot)
+            }
           }
           const appliedPosition = appliedMutation
             ? (positionFromResult(normalized) ?? positionForCommand(operation))
@@ -1030,10 +1199,15 @@ export const documentBridge = {
             ...(appliedRange ? { range: appliedRange } : {}),
           })
           if (appliedMutation) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-          if (operation.runId && !operationQueue.isCancelled(operation.runId) && !userEditedDuringExec) {
-            runRevisions.set(operation.runId, state.revision)
+          if (boundTarget && operation.runId && !operationQueue.isCancelled(operation.runId) && !userEditedDuringExec) {
+            boundTarget.baseRevision = state.revision
           }
-          return { ...normalized, operationId, revision: state.revision }
+          return {
+            ...normalized,
+            operationId,
+            revision: state.revision,
+            ...(rollbackToken ? { rollbackToken } : {}),
+          }
         } catch (error) {
           if (operation.action !== 'readDocument' && state.kind === 'excel') {
             excelMutatedOrRolledBack = true
@@ -1062,7 +1236,12 @@ export const documentBridge = {
 
   cancelRun(runId: string): void {
     operationQueue.cancelRun(runId)
-    runRevisions.delete(runId)
+    const targets = runTargetBindings.get(runId)
+    if (targets) {
+      for (const binding of targets.values()) {
+        binding.baseRevision = undefined
+      }
+    }
     emitDocumentEvent('run-cancelled', { action: 'readDocument', runId }, { message: 'AGENT_RUN_CANCELLED' })
   },
 
@@ -1706,7 +1885,12 @@ async function executeVisibleCommand(
     if (command.action === 'readDocument') {
       return readDocument(command)
     }
-    return { success: false, changed: false, error: 'READ_ONLY_PRESENTATION' }
+    return {
+      success: false,
+      changed: false,
+      errorCode: 'READ_ONLY_PRESENTATION',
+      error: 'READ_ONLY_PRESENTATION',
+    }
   }
   if (command.action === 'batchEdits') {
     return executeBatchEdits(command, guard)
