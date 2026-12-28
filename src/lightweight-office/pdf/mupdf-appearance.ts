@@ -1,10 +1,10 @@
-import type { PdfAuxFontPayload, PdfFontDescriptor, PdfImageAnnotationRecord, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAuxFontPayload, PdfFontDescriptor, PdfImageAnnotationRecord, PdfRotation, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { PDF_TEXT_WRAP_TOLERANCE } from './pdf-text-paragraphs'
 import { BUILTIN_PDF_FONTS, MAX_FONT_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, mupdf, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeRect, normalizeRect, pageBounds } from './mupdf-geometry'
-import { writeMetadata } from './mupdf-annotations'
+import { denormalizeRect, getPageRotation, normalizeRect, pageBounds } from './mupdf-geometry'
+import { readWaeRecord, writeMetadata } from './mupdf-annotations'
 
 function colorComponents(value: string): [number, number, number] {
   const match = /^#([0-9a-f]{6})$/i.exec(value)
@@ -171,19 +171,12 @@ export function wrapText(
   return lines
 }
 
-function getPageRotation(page: InstanceType<typeof mupdf.PDFPage>): number {
-  return withPdfHandles((own) => {
-    const rotateObj = own(own(page.getObject()).getInheritable('Rotate'))
-    const rawRotate = rotateObj.isNumber() ? rotateObj.asNumber() : 0
-    return ((rawRotate % 360) + 360) % 360
-  })
-}
-
 export function buildAppearanceMatrix(
   page: InstanceType<typeof mupdf.PDFPage>,
   rect: [number, number, number, number],
+  appearanceRotation?: PdfRotation,
 ): [number, number, number, number, number, number] {
-  const rotation = getPageRotation(page)
+  const rotation = appearanceRotation ?? getPageRotation(page)
   const translateMatrix = mupdf.Matrix.translate(rect[0], rect[1])
   return rotation !== 0
     ? mupdf.Matrix.concat(mupdf.Matrix.rotate(rotation), translateMatrix)
@@ -403,8 +396,13 @@ export function applyTextAppearance(
         rect[3] = rect[1] + height
       }
     }
+    const appearanceRotation = getPageRotation(page)
     const normalizedRect = normalizeRect(page, rect)
-    const storedRecord: PdfTextAnnotationRecord = { ...record, rect: normalizedRect }
+    const storedRecord: PdfTextAnnotationRecord = {
+      ...record,
+      rect: normalizedRect,
+      appearanceRotation,
+    }
     withPdfHandles((own) => {
       const displayList = own(new mupdf.DisplayList([0, 0, width, height]))
       const device = own(new mupdf.DisplayListDevice(displayList))
@@ -500,7 +498,7 @@ export function applyTextAppearance(
       annotation.setAppearanceFromDisplayList(
         null,
         null,
-        buildAppearanceMatrix(page, rect),
+        buildAppearanceMatrix(page, rect, appearanceRotation),
         displayList,
       )
     })
@@ -520,7 +518,12 @@ export function applyStampAppearance(
   const rect = denormalizeRect(page, record.rect)
   const width = Math.max(1, rect[2] - rect[0])
   const height = Math.max(1, rect[3] - rect[1])
-  const storedRecord: PdfImageAnnotationRecord = { ...record, rect: normalizeRect(page, rect) }
+  const appearanceRotation = getPageRotation(page)
+  const storedRecord: PdfImageAnnotationRecord = {
+    ...record,
+    rect: normalizeRect(page, rect),
+    appearanceRotation,
+  }
   withPdfHandles((own) => {
     const displayList = own(new mupdf.DisplayList([0, 0, width, height]))
     const device = own(new mupdf.DisplayListDevice(displayList))
@@ -533,20 +536,28 @@ export function applyStampAppearance(
     annotation.setAppearanceFromDisplayList(
       null,
       null,
-      buildAppearanceMatrix(page, rect),
+      buildAppearanceMatrix(page, rect, appearanceRotation),
       displayList,
     )
   })
 }
 
-export function updateStampAppearanceRect(
+function repositionAnnotationAppearance(
   state: OpenDocumentState,
   page: InstanceType<typeof mupdf.PDFPage>,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
-  record: PdfImageAnnotationRecord,
+  record: PdfTextAnnotationRecord | PdfImageAnnotationRecord,
 ): void {
+  const existing = record.appearanceRotation === undefined
+    ? readWaeRecord(page, record.pageIndex, annotation, false)
+    : null
+  const appearanceRotation = record.appearanceRotation ?? existing?.appearanceRotation ?? getPageRotation(page)
   const rect = denormalizeRect(page, record.rect)
-  const storedRecord: PdfImageAnnotationRecord = { ...record, rect: normalizeRect(page, rect) }
+  const storedRecord: PdfTextAnnotationRecord | PdfImageAnnotationRecord = {
+    ...record,
+    rect: normalizeRect(page, rect),
+    appearanceRotation,
+  }
   withPdfHandles((own) => {
     const annotObj = own(annotation.getObject())
     const ap = own(annotObj.get('AP'))
@@ -578,7 +589,7 @@ export function updateStampAppearanceRect(
       annotation.setAppearance(
         null,
         null,
-        buildAppearanceMatrix(page, rect),
+        buildAppearanceMatrix(page, rect, appearanceRotation),
         bbox,
         resources,
         streamBuf,
@@ -590,60 +601,20 @@ export function updateStampAppearanceRect(
   })
 }
 
-/**
- * Re-apply an existing WAE annotation's appearance stream matrix for a page's
- * current `/Rotate` value without requiring custom font bytes to be cached.
- */
-export function reorientExistingAnnotationAppearance(
+export function updateStampAppearanceRect(
   state: OpenDocumentState,
   page: InstanceType<typeof mupdf.PDFPage>,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
-  record: PdfTextAnnotationRecord | PdfImageAnnotationRecord,
+  record: PdfImageAnnotationRecord,
 ): void {
-  if (record.type === 'image') {
-    updateStampAppearanceRect(state, page, annotation, record)
-    return
-  }
-  if (record.font.fontId.startsWith('builtin:') || state.fonts.has(record.font.fontId)) {
-    applyTextAppearance(state, page, annotation, record)
-    return
-  }
-  const rect = denormalizeRect(page, record.rect)
-  const storedRecord: PdfTextAnnotationRecord = { ...record, rect: normalizeRect(page, rect) }
-  withPdfHandles((own) => {
-    const annotObj = own(annotation.getObject())
-    const ap = own(annotObj.get('AP'))
-    const normal = ap.isDictionary() ? own(ap.get('N')) : null
-    if (normal && normal.isStream()) {
-      const bboxObj = own(normal.get('BBox'))
-      const resObj = own(normal.get('Resources'))
-      if (bboxObj.isArray() && bboxObj.length === 4 && resObj.isDictionary()) {
-        const coords: number[] = []
-        for (let i = 0; i < 4; i += 1) {
-          const item = own(bboxObj.get(i))
-          if (!item.isNumber()) break
-          coords.push(item.asNumber())
-        }
-        if (coords.length === 4) {
-          const streamBuf = own(normal.readStream())
-          annotation.setRect(rect)
-          annotation.setModificationDate(new Date())
-          annotation.setAppearance(
-            null,
-            null,
-            buildAppearanceMatrix(page, rect),
-            [coords[0], coords[1], coords[2], coords[3]],
-            resObj,
-            streamBuf,
-          )
-          writeMetadata(state, annotation, storedRecord)
-          return
-        }
-      }
-    }
-    annotation.setRect(rect)
-    annotation.setModificationDate(new Date())
-    annotation.update()
-    writeMetadata(state, annotation, storedRecord)
-  })
+  repositionAnnotationAppearance(state, page, annotation, record)
+}
+
+export function updateTextAppearanceRect(
+  state: OpenDocumentState,
+  page: InstanceType<typeof mupdf.PDFPage>,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfTextAnnotationRecord,
+): void {
+  repositionAnnotationAppearance(state, page, annotation, record)
 }

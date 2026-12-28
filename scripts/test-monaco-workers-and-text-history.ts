@@ -579,6 +579,125 @@ function testNotepadHistoryDeltaAndAggregateCap(): void {
   const initSnap = initialNotepadHistory(largeBase)
   assert.equal(initSnap.characters, 0)
   assert.equal(initSnap.currentText, largeBase)
+
+  // Regression coverage for detached SlicedString deltas (>= 13 chars), emoji/CJK,
+  // lone UTF-16 surrogates, large (> chunk size) paste/delete, and trimmed multi-tab undo/redo.
+  const loneHigh = '\uD800'
+  const loneLow = '\uDC00'
+  const detachedPairs: [string, string][] = [
+    [
+      'header-' + 'a'.repeat(40) + '-tail',
+      'header-' + 'b'.repeat(40) + '-tail',
+    ],
+    [
+      'prefix-🚀🎉中文字符测试片段甲乙丙丁戊己-suffix',
+      'prefix-🔥✨汉字替换内容子丑寅卯辰巳-suffix',
+    ],
+    [
+      `before-boundary-${loneHigh}孤立高代理甲乙丙${loneLow}孤立低代理丁戊己-after-boundary`,
+      `before-boundary-${loneLow}替换低代理子丑寅${loneHigh}替换高代理卯辰巳-after-boundary`,
+    ],
+    [
+      'start-' + 'X'.repeat(25_000) + '-end',
+      'start-' + 'Y'.repeat(25_000) + '-end',
+    ],
+    [
+      'start-' + 'Z'.repeat(25_000) + '-end',
+      'start--end',
+    ],
+    [
+      'start--end',
+      'start-' + `W${loneHigh}中🚀${loneLow}`.repeat(5_000) + '-end',
+    ],
+  ]
+  for (const [before, after] of detachedPairs) {
+    const d = computeTextDelta(before, after)
+    assert.ok(d.removed.length >= 13 || d.inserted.length >= 13)
+    const forward = before.slice(0, d.offset) + d.inserted + before.slice(d.offset + d.removed.length)
+    const backward = after.slice(0, d.offset) + d.removed + after.slice(d.offset + d.inserted.length)
+    assert.equal(forward, after)
+    assert.equal(backward, before)
+    // Verify lone UTF-16 surrogates are preserved verbatim without U+FFFD replacement.
+    if (before.includes(loneHigh) || after.includes(loneHigh)) {
+      assert.equal(forward.includes('\uFFFD'), false)
+      assert.equal(backward.includes('\uFFFD'), false)
+    }
+  }
+
+  // NotepadHistory undo/redo & coalescing with lone surrogates and >20,000-char paste/delete.
+  const edgeHistory = new NotepadHistory(200_000, 600)
+  const edgeBase = `doc-start-${loneHigh}alpha-beta-gamma${loneLow}-doc-end`
+  const edgeStep1 = `doc-start-${loneLow}delta-epsilon-zeta-🚀中文${loneHigh}-doc-end`
+  const edgeStep1Coalesced = `doc-start-${loneLow}delta-epsilon-zeta-🚀中文-coalesced-burst${loneHigh}-doc-end`
+  const largePaste = 'P'.repeat(24_576) + loneHigh + '🚀中文' + loneLow
+  const edgeStep2 = `doc-start-${largePaste}-doc-end`
+  const edgeStep3 = 'doc-start--doc-end'
+
+  edgeHistory.reset(edgeBase)
+  edgeHistory.record(edgeStep1, 10, 10, 1000)
+  edgeHistory.record(edgeStep1Coalesced, 20, 20, 1200) // coalesced
+  edgeHistory.record(edgeStep2, 30, 30, 2000) // > 20,000 char paste
+  edgeHistory.record(edgeStep3, 10, 10, 3000) // > 20,000 char delete
+
+  assert.equal(edgeHistory.current?.text, edgeStep3)
+  assert.equal(edgeHistory.move(-1)?.text, edgeStep2)
+  assert.equal(edgeHistory.move(-1)?.text, edgeStep1Coalesced)
+  assert.equal(edgeHistory.move(-1)?.text, edgeBase)
+  assert.equal(edgeHistory.move(-1), undefined)
+  assert.equal(edgeHistory.move(1)?.text, edgeStep1Coalesced)
+  assert.equal(edgeHistory.move(1)?.text, edgeStep2)
+  assert.equal(edgeHistory.move(1)?.text, edgeStep3)
+  assert.equal(edgeHistory.move(1), undefined)
+
+  // Multi-tab enforceAggregateHistoryBudget + trimNotepadHistorySnapshot undo/redo consistency
+  // when deltas are detached strings >= 13 chars.
+  const detachedTab1 = new NotepadHistory(5_000, 600)
+  const dt1Base = 'prefix-' + 'A'.repeat(64) + '-suffix'
+  const dt1Step1 = 'prefix-' + 'B'.repeat(64) + '-suffix'
+  const dt1Step2 = 'prefix-' + 'C'.repeat(64) + '-suffix'
+  detachedTab1.reset(dt1Base)
+  detachedTab1.record(dt1Step1, 71, 71, 1000) // 128 chars
+  detachedTab1.record(dt1Step2, 71, 71, 2000) // 128 chars, total 256
+
+  const detachedTab2 = new NotepadHistory(5_000, 600)
+  const dt2Base = 'header-' + 'D'.repeat(64) + '-footer'
+  const dt2Step1 = 'header-' + 'E'.repeat(64) + '-footer'
+  detachedTab2.reset(dt2Base)
+  detachedTab2.record(dt2Step1, 71, 71, 1000) // 128 chars
+
+  const boundedDetached = enforceAggregateHistoryBudget(
+    [
+      { id: 'dt-1', history: detachedTab1.snapshot },
+      { id: 'dt-2', history: detachedTab2.snapshot },
+    ],
+    'dt-2',
+    256,
+    detachedTab2.snapshot.characters,
+  )
+  assert.equal(boundedDetached[0].history.characters, 128)
+  assert.equal(boundedDetached[0].history.deltas.length, 1)
+  assert.equal(boundedDetached[0].history.position, 1)
+  // Restoring trimmed snapshot still undoes cleanly to dt1Step1 and redoes to dt1Step2.
+  const restoredTab1 = new NotepadHistory(5_000, 600)
+  restoredTab1.restore(boundedDetached[0].history)
+  assert.equal(restoredTab1.current?.text, dt1Step2)
+  assert.equal(restoredTab1.move(-1)?.text, dt1Step1)
+  assert.equal(restoredTab1.move(-1), undefined)
+  assert.equal(restoredTab1.move(1)?.text, dt1Step2)
+
+  // trimNotepadHistorySnapshot drops redo tail first while keeping undo chain valid.
+  const dt1ForTrim = new NotepadHistory(5_000, 600)
+  dt1ForTrim.restore(detachedTab1.snapshot)
+  assert.equal(dt1ForTrim.move(-1)?.text, dt1Step1)
+  const trimmedDetached = trimNotepadHistorySnapshot(dt1ForTrim.snapshot, 128)
+  assert.equal(trimmedDetached.characters, 128)
+  assert.equal(trimmedDetached.position, 1)
+  assert.equal(trimmedDetached.deltas.length, 1)
+  const restoredTrimmed = new NotepadHistory(5_000, 600)
+  restoredTrimmed.restore(trimmedDetached)
+  assert.equal(restoredTrimmed.canRedo, false)
+  assert.equal(restoredTrimmed.move(-1)?.text, dt1Base)
+  assert.equal(restoredTrimmed.move(1)?.text, dt1Step1)
 }
 
 // ---------------------------------------------------------------------------

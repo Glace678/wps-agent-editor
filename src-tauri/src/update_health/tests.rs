@@ -878,6 +878,11 @@ fn backup_cleanup_target_falls_back_safely_for_non_payload_paths() {
         backup_cleanup_target(&paths.backups),
         paths.backups.as_path()
     );
+    let direct_under_backups = paths.backups.join("payload");
+    assert_eq!(
+        backup_cleanup_target(&direct_under_backups),
+        direct_under_backups.as_path()
+    );
     assert_eq!(
         backup_cleanup_target(Path::new("payload")),
         Path::new("payload")
@@ -1091,4 +1096,28 @@ fn terminal_cleanup_paths_remove_empty_transaction_backup_directories() {
         assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
         assert!(!state.guardian_path.exists());
     }
+}
+
+#[test]
+fn abort_logged_transitions_to_aborted_and_handles_missing_state_without_panic() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    persist(&paths, &state);
+    let transaction = UpdateHealthTransaction {
+        state_path: paths.state.clone(),
+        transaction_id: state.transaction_id.clone(),
+    };
+
+    transaction.abort_logged("install failed");
+
+    let stored = read_state(&paths.state).unwrap();
+    assert_eq!(stored.stage, HealthStage::Aborted);
+    assert_eq!(stored.error.as_deref(), Some("install failed"));
+
+    fs::remove_file(&paths.state).unwrap();
+    transaction.abort_logged("install failed after state removed");
+    assert_eq!(
+        transaction.abort("still missing").unwrap_err().code,
+        codes::NOT_FOUND
+    );
 }

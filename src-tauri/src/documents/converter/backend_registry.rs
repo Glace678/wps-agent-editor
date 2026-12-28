@@ -22,6 +22,22 @@ pub(super) fn invalidate_backend_cache_for(kind: DocumentKind) {
     backend_cache().lock().remove(&kind);
 }
 
+#[cfg(test)]
+pub(super) fn seed_backend_cache_for_test(kind: DocumentKind, backends: Vec<ConverterBackend>) {
+    backend_cache().lock().insert(
+        kind,
+        CachedBackends {
+            discovered_at: std::time::Instant::now(),
+            backends,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(super) fn has_cached_backends_for_test(kind: DocumentKind) -> bool {
+    backend_cache().lock().contains_key(&kind)
+}
+
 pub(super) fn discover_backends(kind: DocumentKind) -> Vec<ConverterBackend> {
     discover_backends_in_cache(backend_cache(), kind, discover_backends_uncached)
 }

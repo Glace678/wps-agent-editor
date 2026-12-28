@@ -2,7 +2,9 @@ import { verifyBundleProvenance } from './lib/web-bundle-provenance.mjs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import {
+  collectInitialChunks,
   collectInitialFiles,
+  fail,
   listFiles,
   makePathResolver,
   measureGzip,
@@ -11,10 +13,6 @@ import {
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const outputRoot = path.join(projectRoot, 'out', 'renderer')
-
-function fail(message) {
-  throw new Error(`[web-bundle] ${message}`)
-}
 
 const [manifest, contract, baseline] = await Promise.all([
   readJson(path.join(outputRoot, '.vite', 'manifest.json')),
@@ -75,19 +73,7 @@ const resolveBundlePath = makePathResolver({ outputRoot, outputFileSet }, fail)
 
 // Assert no heavy engine entered the initial graph, and each known engine is
 // emitted only via lazy chunks.
-const initialChunks = (() => {
-  const chunks = new Set()
-  const pending = [contract.entry]
-  while (pending.length > 0) {
-    const fileName = pending.pop()
-    if (chunks.has(fileName)) continue
-    const chunk = contract.chunks[fileName]
-    if (!chunk) fail(`Missing chunk metadata for ${fileName}`)
-    chunks.add(fileName)
-    pending.push(...chunk.imports)
-  }
-  return chunks
-})()
+const initialChunks = collectInitialChunks(contract, fail)
 
 const initialEngines = new Map()
 for (const fileName of initialChunks) {
@@ -129,7 +115,7 @@ if (!outputFiles.some((file) => /^assets\/mupdf-wasm-[^/]+\.wasm$/.test(file))) 
 }
 
 const initialFiles = collectInitialFiles(
-  { manifest, contract, outputFileSet, resolveBundlePath },
+  { manifest, contract, initialChunks, resolveBundlePath },
   fail,
 )
 const { total: initialGzipBytes, files: gzipSizes } = await measureGzip(

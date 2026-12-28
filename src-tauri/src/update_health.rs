@@ -838,8 +838,12 @@ impl Drop for MacosTreeProcess {
     fn drop(&mut self) {
         if self.suspended && !self.terminated && is_same_process(&self.identity) {
             if let Ok(pid) = libc::pid_t::try_from(self.identity.pid) {
-                unsafe {
-                    libc::kill(pid, libc::SIGCONT);
+                if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
+                    log::debug!(
+                        "SIGCONT resume failed for macOS rollback pid {}: {}",
+                        self.identity.pid,
+                        std::io::Error::last_os_error()
+                    );
                 }
             }
         }
@@ -951,8 +955,12 @@ struct WindowsTreeProcess {
 impl Drop for WindowsTreeProcess {
     fn drop(&mut self) {
         if self.suspended && !self.terminated {
-            unsafe {
-                NtResumeProcess(self.handle);
+            let status = unsafe { NtResumeProcess(self.handle) };
+            if status < 0 {
+                log::debug!(
+                    "NtResumeProcess failed for Windows rollback pid {} (NTSTATUS 0x{status:08x})",
+                    self.identity.pid
+                );
             }
         }
         unsafe {

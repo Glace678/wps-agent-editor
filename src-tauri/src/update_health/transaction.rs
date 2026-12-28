@@ -218,8 +218,17 @@ impl UpdateHealthTransaction {
         state.authentication_tag = state_authentication_tag(&state, &guardian_secret)?;
         write_initial_state(&paths.state, &state, &guardian_secret)?;
         guard.track_state(state.clone(), guardian_secret.clone());
-        validate_storage_scope(&paths.state, &state)?;
-        verify_guardian_payload(&state)?;
+        if let Err(error) = validate_storage_scope(&paths.state, &state) {
+            guard.abort_prepare_state("storage scope validation failure", Some(error.to_string()));
+            return Err(error);
+        }
+        if let Err(error) = verify_guardian_payload(&state) {
+            guard.abort_prepare_state(
+                "guardian payload verification failure",
+                Some(error.to_string()),
+            );
+            return Err(error);
+        }
 
         let child = match spawn_guardian(
             &guardian.launch_path,
@@ -276,6 +285,15 @@ impl UpdateHealthTransaction {
         state.stage = HealthStage::Aborted;
         state.error = Some(message.into());
         commit_state(&self.state_path, &mut state, &guardian_secret)
+    }
+
+    pub(crate) fn abort_logged(&self, message: impl Into<String>) {
+        if let Err(abort_error) = self.abort(message) {
+            log::error!(
+                "failed to abort update-health transaction {}: {abort_error}",
+                self.transaction_id
+            );
+        }
     }
 
     pub(crate) fn id(&self) -> &str {
