@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -637,6 +637,67 @@ fn quarantine_with_token(
     Ok(destination)
 }
 
+/// Non-destructively copies `path` to a unique timestamped snapshot using
+/// `O_CREAT | O_EXCL` (`create_new(true)`) + `sync_all()` so callers can safely
+/// rewrite the primary file afterward without ever risking loss of the original
+/// contents or leaving the primary path missing on write failure.
+pub(crate) fn backup_original_snapshot(path: &Path) -> AppResult<PathBuf> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    backup_original_snapshot_with_token(path, timestamp, || {
+        uuid::Uuid::new_v4().simple().to_string()
+    })
+}
+
+fn backup_original_snapshot_with_token(
+    path: &Path,
+    timestamp: u128,
+    mut next_token: impl FnMut() -> String,
+) -> AppResult<PathBuf> {
+    let bytes = read_bounded_regular_file(path, MAX_VERSIONED_JSON_BYTES)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.json".to_owned());
+
+    let mut attempts = 0_u32;
+    let (destination, mut file) = loop {
+        let candidate = if attempts == 0 {
+            path.with_file_name(format!("{name}.migrated.{timestamp}.{}.bak", next_token()))
+        } else {
+            path.with_file_name(format!(
+                "{name}.migrated.{timestamp}.{}.{attempts}.bak",
+                next_token()
+            ))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempts += 1;
+                if attempts >= MAX_QUARANTINE_ATTEMPTS {
+                    return Err(AppError::internal(format!(
+                        "Could not allocate an unused backup snapshot path for {name}"
+                    )));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&destination);
+        return Err(error.into());
+    }
+    Ok(destination)
+}
+
 pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> AppResult<()> {
     atomic_write_json_with_limit(path, value, MAX_VERSIONED_JSON_BYTES)
 }
@@ -887,6 +948,33 @@ mod tests {
             .is_symlink());
         assert_eq!(std::fs::read(&quarantined).unwrap(), b"corrupt-payload");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn backup_original_snapshot_copies_bytes_non_destructively_and_avoids_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("custom-providers.json");
+        let original = br#"{"version":1,"providers":[{"id":"bad/id"}]}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let existing = temp
+            .path()
+            .join("custom-providers.json.migrated.12345.tok1.bak");
+        std::fs::write(&existing, b"pre-existing").unwrap();
+
+        let mut tokens = ["tok1", "tok2"].into_iter();
+        let snapshot =
+            backup_original_snapshot_with_token(&path, 12345, || tokens.next().unwrap().to_owned())
+                .unwrap();
+
+        assert_eq!(
+            snapshot,
+            temp.path()
+                .join("custom-providers.json.migrated.12345.tok2.1.bak")
+        );
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"pre-existing");
     }
 
     #[test]
