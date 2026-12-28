@@ -20,6 +20,7 @@ export const WEB_CANARY_STEPS = [
   'npm run test:agent-document-bridge',
   'npm run test:agent-reasoning',
   'npm run test:agent-model-display',
+  'npm run test:xlsx-convert-loader',
   'npm run test:collaboration-transcript',
   'npm run test:document-zoom-wheel',
   'npm run test:binary-doc-shortcuts',

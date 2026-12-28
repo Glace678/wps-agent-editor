@@ -33,14 +33,10 @@ import {
   type LoadedExcelWorkbook,
 } from '../utils/excel-workbook-identity'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
-import {
-  DEFAULT_SPREADSHEET_FONT_SIZE,
-  csvBufferToSheets,
-  sheetsToCsvBuffer,
-  sheetsToXlsxBuffer,
-  xlsxBufferToSheetsWithMetadata,
-  type XlsxWorkbookMetadata,
-} from '../utils/xlsx-convert'
+import type { XlsxWorkbookMetadata } from '../utils/xlsx-convert'
+import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-defaults'
+import { csvBufferToSheets, sheetsToCsvBuffer } from '../utils/xlsx-csv'
+import { loadXlsxConvert } from '../utils/xlsx-convert-loader'
 import {
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
@@ -63,7 +59,7 @@ import { useExcelInputStyle } from './use-excel-input-style'
 import { useExcelViewportLayout } from './use-excel-viewport-layout'
 import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { useExcelFontPickers } from './use-excel-font-pickers'
-import { createExcelPrintController } from '../excel-print'
+import type { ExcelPrintController } from '../excel-print'
 import { isEditable, showPasteHint } from '@/lib/clipboard-paste'
 import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
@@ -82,6 +78,22 @@ interface ExcelEditorProps {
 }
 
 const LEGACY_SPREADSHEET_EXTENSIONS = new Set(['xls', 'ods'])
+
+let excelPrintModulePromise: Promise<typeof import('../excel-print')> | null = null
+
+function loadExcelPrint(): Promise<typeof import('../excel-print')> {
+  if (excelPrintModulePromise !== null) {
+    return excelPrintModulePromise
+  }
+  const pending = import('../excel-print').catch((error: unknown) => {
+    if (excelPrintModulePromise === pending) {
+      excelPrintModulePromise = null
+    }
+    throw error
+  })
+  excelPrintModulePromise = pending
+  return pending
+}
 
 function isLegacySpreadsheetFile(filePath: string): boolean {
   return LEGACY_SPREADSHEET_EXTENSIONS.has(getExtension(filePath))
@@ -812,6 +824,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
             if (sourceExtension === 'csv') {
               loaded = csvBufferToSheets(buffer)
             } else {
+              const { xlsxBufferToSheetsWithMetadata } = await loadXlsxConvert()
               const imported = await xlsxBufferToSheetsWithMetadata(buffer)
               loaded = imported.sheets
               chartCount = imported.unsupportedChartCount
@@ -1045,14 +1058,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
       }
       const writtenFingerprint = fingerprintExcelSheets(snapshot)
-      let buffer: ArrayBuffer | null = isCsvTarget
-        ? sheetsToCsvBuffer(snapshot)
-        : await sheetsToXlsxBuffer(
-            snapshot,
-            workbookMetadataRef.current
-              ? { workbookMetadata: workbookMetadataRef.current }
-              : undefined,
-          )
+      let buffer: ArrayBuffer | null
+      if (isCsvTarget) {
+        buffer = sheetsToCsvBuffer(snapshot)
+      } else {
+        const { sheetsToXlsxBuffer } = await loadXlsxConvert()
+        const exportOptions = workbookMetadataRef.current
+          ? { workbookMetadata: workbookMetadataRef.current }
+          : undefined
+        buffer = await sheetsToXlsxBuffer(snapshot, exportOptions)
+      }
       if (!isCurrent()) {
         buffer = null
         throw new Error(t('errors.cancelled'))
@@ -1200,19 +1215,75 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       onRegisterPrint?.(null)
       return
     }
-    const controller = createExcelPrintController({
-      getActiveSheet: () => {
-        try {
-          const active = workbookRef.current?.getSheet?.()
-          if (active) return active
-        } catch {
-          // Fall back to the latest sheet snapshot if Fortune Sheet is mid-transition.
+    let disposed = false
+    let activeController: ExcelPrintController | null = null
+    let pendingController: Promise<ExcelPrintController | null> | null = null
+
+    const getActiveSheet = () => {
+      try {
+        const active = workbookRef.current?.getSheet?.()
+        if (active) {
+          return active
         }
-        const liveSheets = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
-        if (!liveSheets?.length) return null
-        return liveSheets.find((sheet) => sheet.status === 1) ?? liveSheets[0] ?? null
+      } catch {
+        // Fall back to the latest sheet snapshot if Fortune Sheet is mid-transition.
+      }
+      const liveSheets = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
+      if (!liveSheets?.length) {
+        return null
+      }
+      return liveSheets.find((sheet) => sheet.status === 1) ?? liveSheets[0] ?? null
+    }
+
+    const ensurePrintController = (): Promise<ExcelPrintController | null> => {
+      if (disposed) {
+        return Promise.resolve(null)
+      }
+      if (activeController !== null) {
+        return Promise.resolve(activeController)
+      }
+      if (pendingController !== null) {
+        return pendingController
+      }
+      const loading = loadExcelPrint()
+        .then(({ createExcelPrintController }) => {
+          if (disposed) {
+            return null
+          }
+          const created = createExcelPrintController({ getActiveSheet })
+          activeController = created
+          return created
+        })
+        .catch((error: unknown) => {
+          if (pendingController === loading) {
+            pendingController = null
+          }
+          throw error
+        })
+      pendingController = loading
+      return loading
+    }
+
+    const controller = {
+      triggerPrint: () => {
+        void ensurePrintController()
+          .then((resolved) => {
+            if (!disposed && resolved !== null) {
+              resolved.triggerPrint()
+            }
+          })
+          .catch((error: unknown) => {
+            console.error('[ExcelEditor] 加载打印模块失败:', error)
+          })
       },
-    })
+      dispose: () => {
+        disposed = true
+        pendingController = null
+        activeController?.dispose()
+        activeController = null
+      },
+    }
+
     onRegisterPrint?.(controller.triggerPrint)
     return () => {
       onRegisterPrint?.(null)
