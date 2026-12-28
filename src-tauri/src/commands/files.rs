@@ -53,7 +53,7 @@ fn read_binary_limited(path: &Path) -> AppResult<Vec<u8>> {
     Ok(data)
 }
 
-async fn run_blocking_file_task<T, F>(task_name: &'static str, f: F) -> AppResult<T>
+pub(crate) async fn run_blocking_file_task<T, F>(task_name: &'static str, f: F) -> AppResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> AppResult<T> + Send + 'static,
@@ -823,6 +823,23 @@ where
     Ok(finalize_rename_result(files, agent_runtime, result, renamed, grant_recent_entries).await)
 }
 
+fn rename_file_for_state(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    new_name: &str,
+    state: &AppState,
+) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
+    let (result, renamed) =
+        rename_file_with_grant(owner, path, grant_id, new_name, &state.files, |p| {
+            state.is_file_open_in_other_window(owner, p)
+        })?;
+    if let Some(ref info) = renamed {
+        state.migrate_window_renamed_file(owner, &info.old_path, info.granted.as_ref());
+    }
+    Ok((result, renamed))
+}
+
 #[tauri::command]
 pub async fn files_rename(
     path: String,
@@ -859,14 +876,7 @@ pub async fn files_rename(
         || async move {
             run_blocking_file_task("File rename task", move || {
                 let state = app_for_rename.state::<AppState>();
-                rename_file_with_grant(
-                    &owner,
-                    &path,
-                    &grant_id,
-                    &new_name_for_task,
-                    &state.files,
-                    |p| state.is_file_open_in_other_window(&owner, p),
-                )
+                rename_file_for_state(&owner, &path, &grant_id, &new_name_for_task, &state)
             })
             .await
         },
@@ -2796,7 +2806,10 @@ mod tests {
             .grant_existing("main", &canonical, true, GrantSource::CurrentDocument)
             .unwrap();
 
-        for _ in 0..10 {
+        // `HistoryStore` retains at most `MAX_VERSIONS = 10` snapshots per file.
+        // Keep the race loop to 9 rounds (1 initial + at most 9 alternating
+        // restore snapshots = 10) so `v1_id` cannot be evicted before `final_restore`.
+        for _ in 0..9 {
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
 
             let save_services = std::sync::Arc::clone(&services);
@@ -4699,5 +4712,172 @@ mod tests {
                 .is_empty(),
             "history must be moved to new_path"
         );
+    }
+
+    #[tokio::test]
+    async fn files_rename_atomically_migrates_active_current_file_protection() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let old_file = workspace.join("foo.txt");
+        let other_tab = workspace.join("keep-open.txt");
+        std::fs::write(&old_file, b"v1").unwrap();
+        std::fs::write(&other_tab, b"stay").unwrap();
+
+        let state = AppState::for_test(temp.path().join("app-data"), workspace.clone()).unwrap();
+        let canonical_old = std::fs::canonicalize(&old_file).unwrap();
+        let canonical_other = std::fs::canonicalize(&other_tab).unwrap();
+
+        // Seed history on old_file so we can verify history restore blocking after rename.
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical_old, b"v2")
+            .await
+            .unwrap();
+        let versions_before = state.files.history.list(&canonical_old).await.unwrap();
+        let v1_id = versions_before[0].id.clone();
+
+        // window-1 opens both old_file and other_tab.
+        let grant_w1_old = state
+            .files
+            .access
+            .grant_existing(
+                "window-1",
+                &canonical_old,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_w1_other = state
+            .files
+            .access
+            .grant_existing(
+                "window-1",
+                &canonical_other,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        crate::commands::documents::set_open_files_for_owner(
+            "window-1",
+            vec![
+                PathAccessRequest {
+                    path: grant_w1_old.path.clone(),
+                    grant_id: grant_w1_old.grant_id.clone(),
+                },
+                PathAccessRequest {
+                    path: grant_w1_other.path.clone(),
+                    grant_id: grant_w1_other.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+
+        // window-1 renames foo.txt -> bar.txt. No frontend setCurrentFile/setOpenFiles call follows.
+        let (rename_result, renamed) = rename_file_for_state(
+            "window-1",
+            &grant_w1_old.path,
+            &grant_w1_old.grant_id,
+            "bar.txt",
+            &state,
+        )
+        .unwrap();
+        assert!(rename_result.success);
+        let renamed_info = renamed.expect("renamed grant info");
+        let new_path = renamed_info.new_path.clone();
+        let new_grant_id = renamed_info
+            .granted
+            .as_ref()
+            .expect("renamed grant")
+            .grant_id
+            .clone();
+
+        // Immediately after rename_file_for_state (even before finalize_rename_result):
+        // - new_path is protected against other windows
+        // - old_path is no longer protected
+        // - other_tab remains protected
+        // - window-1's current_files entry holds the new grant_id
+        assert!(state.is_file_open_in_other_window("window-2", &new_path));
+        assert!(!state.is_file_open_in_other_window("window-2", &canonical_old));
+        assert!(state.is_file_open_in_other_window("window-2", &canonical_other));
+        {
+            let current = state.current_files.lock();
+            let w1_tabs = current.get("window-1").expect("window-1 open files");
+            assert_eq!(w1_tabs.len(), 2);
+            assert!(w1_tabs.values().any(|entry| entry.grant_id == new_grant_id));
+        }
+
+        // Move history as files_rename finalize does, then verify window-2 is blocked
+        // on rename, delete, and history restore for new_path.
+        let _ = finalize_rename_result(
+            &state.files,
+            &state.agent_runtime,
+            rename_result,
+            Some(renamed_info),
+            |entries| async { Ok(grant_recent("window-1", &state.files, entries)) },
+        )
+        .await;
+
+        let grant_w2_new = state
+            .files
+            .access
+            .grant_existing("window-2", &new_path, true, GrantSource::Dialog)
+            .unwrap();
+
+        let (w2_rename, _) = rename_file_with_grant(
+            "window-2",
+            &grant_w2_new.path,
+            &grant_w2_new.grant_id,
+            "stolen.txt",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .unwrap();
+        assert!(!w2_rename.success);
+        assert_eq!(w2_rename.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let (_, w2_delete) = delete_file_with_resolve(
+            "window-2",
+            &grant_w2_new.path,
+            &grant_w2_new.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .unwrap();
+        assert!(!w2_delete.success);
+        assert_eq!(w2_delete.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let w2_restore = restore_file_history_for_owner(
+            "window-2",
+            &grant_w2_new.path,
+            &grant_w2_new.grant_id,
+            &v1_id,
+            &state.files,
+            &state.agent_runtime,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .await
+        .unwrap();
+        assert!(!w2_restore.success);
+        assert_eq!(w2_restore.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        // Recreating a file at old_path is NOT blocked for window-2 because old_path was released.
+        std::fs::write(&canonical_old, b"fresh").unwrap();
+        let grant_w2_old = state
+            .files
+            .access
+            .grant_existing("window-2", &canonical_old, true, GrantSource::Dialog)
+            .unwrap();
+        let (_, w2_delete_old) = delete_file_with_resolve(
+            "window-2",
+            &grant_w2_old.path,
+            &grant_w2_old.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .unwrap();
+        assert!(w2_delete_old.success);
     }
 }

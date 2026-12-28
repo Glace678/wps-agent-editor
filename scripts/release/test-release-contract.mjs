@@ -384,15 +384,35 @@ try {
     assert.ok(job.indexOf('node scripts/release/ensure-web-bundle-history.mjs') < job.indexOf('npm run build:web'))
   }
 
-  const heapRows = ciWorkflow.split('\n').filter((line) => line.includes('renderer_node_options:'))
-  assert.equal(heapRows.length, 2)
-  assert.ok(heapRows.some((row) => /aarch64-apple-darwin.*--max-old-space-size=4096/.test(row)))
-  assert.ok(heapRows.some((row) => /x86_64-apple-darwin.*--max-old-space-size=4096/.test(row)))
-  for (const jobName of ['Build and audit renderer', 'Build unsigned test bundle']) {
-    const offset = ciWorkflow.indexOf('- name: ' + jobName)
-    const block = ciWorkflow.slice(offset).split(/\n +(?:- name:|- uses:)/)[0]
-    assert.ok(offset >= 0 && block.includes('NODE_OPTIONS: ${{ matrix.renderer_node_options }}'))
+  assert.doesNotMatch(ciWorkflow, /renderer_node_options/)
+  const ciBuildJobs = ciWorkflow
+    .replace(/\r\n/g, '\n')
+    .split(/^  [\w-]+:\s*$/m)
+    .filter((job) => /npm run build:web/.test(job))
+  assert.equal(ciBuildJobs.length, 2)
+  for (const job of ciBuildJobs) {
+    assert.match(job, /NODE_OPTIONS:\s+--max-old-space-size=4096/)
   }
+
+  for (const [name, workflow] of [
+    ['release.yml', signedWorkflow],
+    ['unsigned-prerelease.yml', unsignedWorkflow],
+  ]) {
+    const buildJob = workflow.replace(/\r\n/g, '\n').split(/^  [\w-]+:\s*$/m).find((job) => /npm run prepare:sidecar/.test(job))
+    assert.ok(buildJob, `${name} must have a build job that prepares the sidecar`)
+    const npmCiIndex = buildJob.indexOf('- run: npm ci')
+    const enginePatchesIndex = buildJob.indexOf('- run: npm run check:engine-patches')
+    const sidecarIndex = buildJob.indexOf('npm run prepare:sidecar')
+    assert.ok(
+      npmCiIndex >= 0 && enginePatchesIndex > npmCiIndex && enginePatchesIndex < sidecarIndex,
+      `${name} build job must run npm run check:engine-patches after npm ci and before prepare:sidecar`,
+    )
+  }
+  assert.match(
+    ciWorkflow,
+    /^  package:\r?\n    if: github\.event_name == 'pull_request' \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)/m,
+    'ci.yml package job must run on pull_request and pushes to main',
+  )
 
   console.log('Release contract tests passed')
 } finally {
