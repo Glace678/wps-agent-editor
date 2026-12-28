@@ -8,6 +8,7 @@ import { applyPatches, enablePatches, produce, produceWithPatches } from 'immer'
 import {
   api,
   defaultContext,
+  deleteSheet,
   editSheetName,
   ensureSheetIndex,
   execFunctionGroup,
@@ -27,6 +28,7 @@ import {
 import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheetsWithMetadata,
+  type CseArrayFormulaMeta,
 } from '../src/lightweight-office/utils/xlsx-convert'
 import { asArrayBuffer } from '../src/lightweight-office/utils/xlsx-coordinates'
 
@@ -542,6 +544,181 @@ function runProbeP3UndoRedoFormulaCache(): void {
   assert.equal(crossUndoneCtx.formulaCache.formulaCellInfoMap?.['r1c2isheet-2']?.calc_funcStr, '=Sheet1!A1*3')
 }
 
+async function testCseArrayAndConditionalFormatOnSheetRename(): Promise<void> {
+  type CellWithCse = Cell & { cseArrayFormula?: CseArrayFormulaMeta }
+  type CfRuleShape = {
+    conditionName?: string
+    conditionValue?: unknown[]
+    _xlsxCfvo?: Array<{ type: string; value?: number | string }>
+  }
+
+  const wb = new ExcelJS.Workbook()
+  const wsSummary = wb.addWorksheet('Summary')
+  wsSummary.getCell('B2').value = { formula: 'Q1!B2+Q2!B2', result: 150 }
+  wsSummary.getCell('B4').value = { formula: 'SUM(Q1!B2:B4*Q2!B2:B4)', result: 130000 }
+  wsSummary.getCell('B7').value = { formula: 'Q1!B2:B4-Q2!B2:B4', result: 50 }
+  wsSummary.getCell('B8').value = 100
+  wsSummary.getCell('B9').value = -50
+  wsSummary.getCell('B10').value = { formula: 'Q1!B2:B4+Q2!B2:B4', result: 200 }
+  wsSummary.getCell('B11').value = 300
+  wsSummary.getCell('B12').value = 650
+
+  const wsQ1 = wb.addWorksheet('Q1')
+  wsQ1.getCell('B2').value = 100
+  wsQ1.getCell('B3').value = 200
+  wsQ1.getCell('B4').value = 300
+  wsQ1.addConditionalFormatting({
+    ref: 'B2:B4',
+    rules: [
+      {
+        type: 'expression',
+        priority: 1,
+        formulae: ['B2>Q2!$B$2'],
+        style: {
+          fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: 'FFFFC7CE' } },
+        },
+      },
+      {
+        type: 'cellIs',
+        operator: 'greaterThan',
+        priority: 2,
+        formulae: ['100'],
+        style: {
+          font: { bold: true },
+        },
+      },
+    ],
+  })
+
+  const wsQ2 = wb.addWorksheet('Q2')
+  wsQ2.getCell('B2').value = 50
+  wsQ2.getCell('B3').value = 100
+  wsQ2.getCell('B4').value = 350
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const rawZip = await JSZip.loadAsync(rawBuf)
+  let summaryXml = await rawZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  summaryXml = summaryXml
+    .replace('<f>SUM(Q1!B2:B4*Q2!B2:B4)</f>', '<f t="array" ref="B4">SUM(Q1!B2:B4*Q2!B2:B4)</f>')
+    .replace('<f>Q1!B2:B4-Q2!B2:B4</f>', '<f t="array" ref="B7:B9">Q1!B2:B4-Q2!B2:B4</f>')
+    .replace('<f>Q1!B2:B4+Q2!B2:B4</f>', '<f t="array" ref="B10:B12">Q1!B2:B4+Q2!B2:B4</f>')
+  rawZip.file('xl/worksheets/sheet1.xml', summaryXml)
+  const fixtureBuf = asArrayBuffer(await rawZip.generateAsync({ type: 'arraybuffer' }))
+
+  const { sheets, workbookMetadata } = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  const ctx = mountWorkbook(sheets)
+  const summarySheet = ctx.luckysheetfile[0]
+  const q1Sheet = ctx.luckysheetfile[1]
+  const q2Sheet = ctx.luckysheetfile[2]
+  assert.equal(summarySheet.name, 'Summary')
+  assert.equal(q1Sheet.name, 'Q1')
+  assert.equal(q2Sheet.name, 'Q2')
+
+  // Attach synthetic _xlsxCfvo formula thresholds to verify both leading-'=' and no-'=' preservation
+  const q1CfRules = q1Sheet.luckysheet_conditionformat_save as unknown as CfRuleShape[]
+  assert.ok(Array.isArray(q1CfRules) && q1CfRules.length >= 2, 'Q1 must have imported CF rules')
+  q1CfRules[0]._xlsxCfvo = [
+    { type: 'formula', value: 'Q2!$B$2' },
+    { type: 'formula', value: '=Q2!$B$4' },
+    { type: 'num', value: 100 },
+  ]
+
+  // Rename Q2 -> Q2_Renamed via UI editSheetName, then Q1 -> Q1_Renamed via api.setSheetName
+  ctx.currentSheetId = q2Sheet.id!
+  editSheetName(ctx, makeEditable('Q2', 'Q2_Renamed'))
+  api.setSheetName(ctx, 'Q1_Renamed', { id: q1Sheet.id })
+  assert.equal(q2Sheet.name, 'Q2_Renamed')
+  assert.equal(q1Sheet.name, 'Q1_Renamed')
+
+  const summaryData = summarySheet.data!
+  // Scalar formula still rewrites and preserves numeric value
+  assert.equal(summaryData[1][1]?.f, '=Q1_Renamed!B2+Q2_Renamed!B2')
+  assert.equal(summaryData[1][1]?.v, 150)
+
+  // Single-cell CSE formula (B4): synced cseArrayFormula + preserved cache 130000
+  const b4 = summaryData[3][1] as CellWithCse | null
+  assert.ok(b4, 'Summary!B4 must exist')
+  assert.equal(b4.f, '=SUM(Q1_Renamed!B2:B4*Q2_Renamed!B2:B4)')
+  assert.deepEqual(b4.cseArrayFormula, {
+    ref: 'B4',
+    formula: 'SUM(Q1_Renamed!B2:B4*Q2_Renamed!B2:B4)',
+  })
+  assert.equal(b4.v, 130000, 'Summary!B4 cached value must be preserved on sheet rename')
+  const b4Calc = summarySheet.calcChain?.find((e) => e.r === 3 && e.c === 1)
+  assert.equal(b4Calc?.func?.[2], '=SUM(Q1_Renamed!B2:B4*Q2_Renamed!B2:B4)')
+  assert.equal(b4Calc?.func?.[1], 130000)
+
+  // Dynamic array formula (B7, ref B7:B9): synced cseArrayFormula + preserved cache 50
+  const b7 = summaryData[6][1] as CellWithCse | null
+  assert.ok(b7, 'Summary!B7 must exist')
+  assert.equal(b7.f, '=Q1_Renamed!B2:B4-Q2_Renamed!B2:B4')
+  assert.deepEqual(b7.cseArrayFormula, {
+    ref: 'B7:B9',
+    formula: 'Q1_Renamed!B2:B4-Q2_Renamed!B2:B4',
+  })
+  assert.equal(b7.v, 50, 'Summary!B7 cached value must be preserved on sheet rename')
+
+  // Multi-cell CSE formula (B10, ref B10:B12): synced cseArrayFormula + preserved cache 200
+  const b10 = summaryData[9][1] as CellWithCse | null
+  assert.ok(b10, 'Summary!B10 must exist')
+  assert.equal(b10.f, '=Q1_Renamed!B2:B4+Q2_Renamed!B2:B4')
+  assert.deepEqual(b10.cseArrayFormula, {
+    ref: 'B10:B12',
+    formula: 'Q1_Renamed!B2:B4+Q2_Renamed!B2:B4',
+  })
+  assert.equal(b10.v, 200, 'Summary!B10 cached value must be preserved on sheet rename')
+
+  // Conditional formatting on Q1_Renamed: cross-sheet formula rewritten without adding '='; literal threshold untouched
+  const renamedCfRules = q1Sheet.luckysheet_conditionformat_save as unknown as CfRuleShape[]
+  const exprRule = renamedCfRules.find((r) => r.conditionName === 'formula')
+  const cellIsRule = renamedCfRules.find((r) => r.conditionName === 'greaterThan')
+  assert.equal(exprRule?.conditionValue?.[0], 'B2>Q2_Renamed!$B$2')
+  assert.equal(cellIsRule?.conditionValue?.[0], '100')
+  assert.deepEqual(renamedCfRules[0]._xlsxCfvo, [
+    { type: 'formula', value: 'Q2_Renamed!$B$2' },
+    { type: 'formula', value: '=Q2_Renamed!$B$4' },
+    { type: 'num', value: 100 },
+  ])
+
+  // Exported XLSX XML preserves t="array", ref, cached values, and rewritten CF formula
+  const exportedBuf = await sheetsToXlsxBuffer(ctx.luckysheetfile, { workbookMetadata })
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const exportedSummaryXml = await exportedZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.match(
+    exportedSummaryXml,
+    /<f t="array" ref="B4">SUM\(Q1_Renamed!B2:B4\*Q2_Renamed!B2:B4\)<\/f><v>130000<\/v>/,
+    'Exported Summary!B4 must preserve t="array", ref="B4", rewritten formula, and cached 130000',
+  )
+  assert.match(
+    exportedSummaryXml,
+    /<f t="array" ref="B7:B9">Q1_Renamed!B2:B4-Q2_Renamed!B2:B4<\/f><v>50<\/v>/,
+    'Exported Summary!B7 must preserve t="array", ref="B7:B9", rewritten formula, and cached 50',
+  )
+  assert.match(
+    exportedSummaryXml,
+    /<f t="array" ref="B10:B12">Q1_Renamed!B2:B4\+Q2_Renamed!B2:B4<\/f><v>200<\/v>/,
+    'Exported Summary!B10 must preserve t="array", ref="B10:B12", rewritten formula, and cached 200',
+  )
+  const exportedQ1Xml = await exportedZip.file('xl/worksheets/sheet2.xml')!.async('string')
+  assert.match(
+    exportedQ1Xml,
+    /<formula>B2&gt;Q2_Renamed!\$B\$2<\/formula>/,
+    'Exported Q1_Renamed conditional formatting must reference Q2_Renamed',
+  )
+
+  // Control test: deleting a referenced sheet still invalidates CSE formula to #REF! and recalculates
+  deleteSheet(ctx, q2Sheet.id!)
+  const b4AfterDelete = ctx.luckysheetfile[0].data![3][1] as CellWithCse | null
+  assert.ok(b4AfterDelete, 'Summary!B4 must still exist after deleting Q2_Renamed')
+  assert.equal(b4AfterDelete.f, '=SUM(Q1_Renamed!B2:B4*#REF!)')
+  assert.equal(b4AfterDelete.cseArrayFormula?.formula, 'SUM(Q1_Renamed!B2:B4*#REF!)')
+  assert.notEqual(
+    b4AfterDelete.v,
+    130000,
+    'Summary!B4 must recalculate and invalidate cached value when referenced sheet is deleted',
+  )
+}
+
 async function run(): Promise<void> {
   // 1. UI path: editSheetName
   const uiCtx = mountWorkbook(createWorkbookFixture())
@@ -592,10 +769,11 @@ async function run(): Promise<void> {
   api.setSheetName(apiCtx, "O'Brien", { id: 'sheet-my-data' })
   assertSummaryAfterPrimaryRenames(apiCtx)
 
-  // 3. Probe P3 (undo/redo cache rebuild), Probe P5 (3D refs), and Probe P4 (copySheet)
+  // 3. Probe P3 (undo/redo cache rebuild), Probe P5 (3D refs), Probe P4 (copySheet), and CSE/CF sheet rename
   runProbeP3UndoRedoFormulaCache()
   await runProbeP5ThreeDSheetRefs()
   await testCopySheetCalcChainAndLocalDefinedNames()
+  await testCseArrayAndConditionalFormatOnSheetRename()
 
   // 4. Verify both ESM and CJS @fortune-sheet/core and @fortune-sheet/react bundles contain the patched helpers
   for (const distFile of ['index.esm.js', 'index.js']) {
@@ -606,6 +784,9 @@ async function run(): Promise<void> {
     assert.ok(source.includes('function rewriteFormulaSheetNames(formula, renamedSheets, options)'), `${distFile} must include rewriteFormulaSheetNames`)
     assert.ok(source.includes('function rewriteFormulaSheetName(formula, oldName, newName)'), `${distFile} must include rewriteFormulaSheetName`)
     assert.ok(source.includes('function renameSheetReferences(ctx, oldName, newName)'), `${distFile} must include renameSheetReferences`)
+    assert.ok(source.includes('function syncCseArrayFormula(cell, rewriteFn)'), `${distFile} must include syncCseArrayFormula`)
+    assert.ok(source.includes('function rewriteSheetConditionalFormatReferences(ctx, rewriteFn)'), `${distFile} must include rewriteSheetConditionalFormatReferences`)
+    assert.ok(source.includes('skipRecalcForCseArray: true'), `${distFile} must pass skipRecalcForCseArray in renameSheetReferences`)
     assert.ok(source.includes('delete sheetData.__waeWorkbookMetadata;'), `${distFile} must strip __waeWorkbookMetadata in copySheet`)
     assert.ok(source.includes('sheetData.__copiedFromSheetId = sourceSheet.__copiedFromSheetId || sheetId;'), `${distFile} must record __copiedFromSheetId in copySheet`)
     assert.ok(source.includes('var hasSheetNamePatch = changesHistory.some('), `core ${distFile} must rebuild formulaCellInfoMap on sheet name patches`)
