@@ -210,6 +210,36 @@ export function usePdfSave({
     [editEpochRef, hasUncommittedText, queuedEditsRef],
   )
 
+  const drainAndSyncSavedDirty = useCallback(async (
+    client: MuPdfWorkerClient,
+    current: () => boolean,
+    savedEpoch: number,
+  ) => {
+    while (current() && queuedEditsRef.current > 0) {
+      await mutationQueueRef.current
+    }
+    if (!current() || hasUncommittedText() || !dirtyRef.current) {
+      return
+    }
+    let actualDirty: boolean | null = null
+    if (typeof client.getJournalState === 'function') {
+      try {
+        const state = await client.getJournalState()
+        if (!current()) {
+          return
+        }
+        onJournalState?.({ canUndo: state.canUndo, canRedo: state.canRedo })
+        actualDirty = state.dirty
+      } catch {
+        actualDirty = null
+      }
+    }
+    if (actualDirty === false || (actualDirty === null && savedEpoch === editEpochRef.current)) {
+      dirtyRef.current = false
+      onSaveSuccess()
+    }
+  }, [dirtyRef, editEpochRef, hasUncommittedText, mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef])
+
   const releaseUnusedTargetGrant = useCallback((targetPath: string) => {
     if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
       releaseDocumentGrant(targetPath)
@@ -308,7 +338,7 @@ export function usePdfSave({
       const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
         if (!current()) throw staleDocument()
         if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
-        if (!dirtyRef.current) return { saved: false, epoch: editEpochRef.current, needsFollowUp: false }
+        if (!dirtyRef.current) return { saved: false, epoch: editEpochRef.current, needsFollowUp: false, pendingDrain: false }
         const epoch = editEpochRef.current
         try {
           const result = await client.save()
@@ -316,12 +346,12 @@ export function usePdfSave({
           await saveFileBuffer(target.path, result.data)
           if (!current()) {
             if (!sameTarget) releaseUnusedTargetGrant(target.path)
-            return { saved: false, epoch, needsFollowUp: false }
+            return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
           }
           if (sameTarget) {
             try {
               const stat = await desktopApi.files.stat(filePath)
-              if (!current()) return { saved: false, epoch, needsFollowUp: false }
+              if (!current()) return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
               baselineRef.current = stat.exists ? stat : null
             } catch (cause) {
               console.warn('[PdfViewer] Post-save stat failed:', cause)
@@ -333,29 +363,36 @@ export function usePdfSave({
                 journalPosition: result.journalPosition,
                 journalEpoch: result.journalEpoch,
               })
-              if (!current()) return { saved: false, epoch, needsFollowUp: false }
+              if (!current()) return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
               if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
                 onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
               }
               isCleanAfterSave = marked?.dirty === false
             }
-            if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
-              return { saved: false, epoch, needsFollowUp: false }
+            if (!isCleanAfterSave || hasUncommittedText()) {
+              return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
+            }
+            if (queuedEditsRef.current > 0) {
+              return { saved: true, epoch, needsFollowUp: false, pendingDrain: true }
             }
             dirtyRef.current = false
             onSaveSuccess()
-            return { saved: true, epoch, needsFollowUp: false }
+            return { saved: true, epoch, needsFollowUp: false, pendingDrain: false }
           }
-          return { saved: true, epoch, needsFollowUp: !isCleanAtEpoch(epoch) }
+          return { saved: true, epoch, needsFollowUp: !isCleanAtEpoch(epoch), pendingDrain: false }
         } catch (cause) {
           if (!sameTarget) releaseUnusedTargetGrant(target.path)
           throw cause
         }
       })
       if (!outcome.saved) return
-      if (!sameTarget) {
-        await commitSaveAsTarget(target.path, client, current, outcome.epoch, outcome.needsFollowUp)
+      if (sameTarget) {
+        if (outcome.pendingDrain) {
+          await drainAndSyncSavedDirty(client, current, outcome.epoch)
+        }
+        return
       }
+      await commitSaveAsTarget(target.path, client, current, outcome.epoch, outcome.needsFollowUp)
     } catch (cause) {
       if (!awaitingConflictReload && current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
         void alertDialog(errorMessage(cause))
@@ -367,9 +404,10 @@ export function usePdfSave({
         setSavingClient(null)
       }
     }
-  }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations, editEpochRef,
-    filePath, flushBodyDrafts, hasSignatures, hasUncommittedText, isCleanAtEpoch, language, mutationQueueRef, onJournalState,
-    onSaveSuccess, pendingConflictReloadRef, preserveViewForReload, queuedEditsRef, releaseUnusedTargetGrant, requestReload])
+  }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations,
+    drainAndSyncSavedDirty, editEpochRef, filePath, flushBodyDrafts, hasSignatures, hasUncommittedText, isCleanAtEpoch,
+    language, mutationQueueRef, onJournalState, onSaveSuccess, pendingConflictReloadRef, preserveViewForReload,
+    queuedEditsRef, releaseUnusedTargetGrant, requestReload])
 
   useEffect(() => {
     onRegisterSave(saveDocument)
@@ -420,10 +458,10 @@ export function usePdfSave({
           await saveFileBuffer(targetPath, result.data)
           if (!current()) {
             if (!sameTarget) releaseUnusedTargetGrant(targetPath)
-            return { saved: false, epoch, needsFollowUp: false }
+            return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
           }
           if (!sameTarget) {
-            return { saved: true, epoch, needsFollowUp: !isCleanAtEpoch(epoch) }
+            return { saved: true, epoch, needsFollowUp: !isCleanAtEpoch(epoch), pendingDrain: false }
           }
           try {
             const stat = await desktopApi.files.stat(filePath)
@@ -438,27 +476,34 @@ export function usePdfSave({
               journalPosition: result.journalPosition,
               journalEpoch: result.journalEpoch,
             })
-            if (!current()) return { saved: false, epoch, needsFollowUp: false }
+            if (!current()) return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
             if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
               onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
             }
             isCleanAfterSave = marked?.dirty === false
           }
-          if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
-            return { saved: false, epoch, needsFollowUp: false }
+          if (!isCleanAfterSave || hasUncommittedText()) {
+            return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
+          }
+          if (queuedEditsRef.current > 0) {
+            return { saved: true, epoch, needsFollowUp: false, pendingDrain: true }
           }
           dirtyRef.current = false
           onSaveSuccess()
-          return { saved: true, epoch, needsFollowUp: false }
+          return { saved: true, epoch, needsFollowUp: false, pendingDrain: false }
         } catch (cause) {
           if (!sameTarget) releaseUnusedTargetGrant(targetPath)
           throw cause
         }
       })
       if (!outcome.saved) return
-      if (!sameTarget) {
-        await commitSaveAsTarget(targetPath, client, current, outcome.epoch, outcome.needsFollowUp)
+      if (sameTarget) {
+        if (outcome.pendingDrain) {
+          await drainAndSyncSavedDirty(client, current, outcome.epoch)
+        }
+        return
       }
+      await commitSaveAsTarget(targetPath, client, current, outcome.epoch, outcome.needsFollowUp)
     } catch (cause) {
       if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
         void alertDialog(errorMessage(cause))
@@ -470,9 +515,9 @@ export function usePdfSave({
         setSavingClient(null)
       }
     }
-  }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations, editEpochRef,
-    filePath, flushBodyDrafts, hasUncommittedText, isCleanAtEpoch, language, mutationQueueRef, onJournalState,
-    onSaveSuccess, queuedEditsRef, releaseUnusedTargetGrant])
+  }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations,
+    drainAndSyncSavedDirty, editEpochRef, filePath, flushBodyDrafts, hasUncommittedText, isCleanAtEpoch, language,
+    mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef, releaseUnusedTargetGrant])
 
   const exportDocument = useCallback(async ({ format, pageIndices, signal, maxTotalBytes }: PdfExportOptions) => {
     const client = clientRef.current

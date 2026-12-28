@@ -140,6 +140,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-annotation-incremental-index.ts',
   'test-pdf-appearance-wrap.ts',
   'test-pdf-bridge-reregister-rollback.ts',
+  'test-pdf-concurrent-save-dirty-sync.ts',
   'test-pdf-edited-text-search-select.ts',
   'test-pdf-encrypted-save-and-png-cap.ts',
   'test-pdf-find-search.ts',

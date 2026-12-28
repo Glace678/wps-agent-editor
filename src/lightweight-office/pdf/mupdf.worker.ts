@@ -2,7 +2,7 @@ import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type Pd
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
-import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
+import { getJournalStepCount, journalState, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
 import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
@@ -498,6 +498,9 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       result,
       transfer: mutationTransfer(result),
     }
+  }
+  if (request.type === 'getJournalState') {
+    return { result: journalState(state) }
   }
   if (request.type === 'save') {
     const result = saveDocument(state, {

@@ -188,6 +188,12 @@ export interface PdfOpenResult {
   dirty: boolean
 }
 
+export interface PdfJournalState {
+  canUndo: boolean
+  canRedo: boolean
+  dirty: boolean
+}
+
 export interface PdfMutationResult {
   annotations: PdfAnnotationRecord[]
   pages?: PdfPageInfo[]
@@ -525,7 +531,7 @@ export type PdfWorkerRequest =
       journalEpoch?: number
     }
   | {
-      type: 'undo' | 'redo' | 'beginBatch' | 'endBatch' | 'close'
+      type: 'undo' | 'redo' | 'beginBatch' | 'endBatch' | 'getJournalState' | 'close'
       requestId: string
       documentId: string
     }
@@ -831,6 +837,10 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'loadPageLinks': return Array.isArray(value) && value.every(validPageLink)
     case 'warmup': return record(value) && value.ready === true
     case 'beginBatch': return record(value) && value.active === true
+    case 'getJournalState': return record(value)
+      && typeof value.canUndo === 'boolean'
+      && typeof value.canRedo === 'boolean'
+      && typeof value.dirty === 'boolean'
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':

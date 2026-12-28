@@ -4,6 +4,7 @@ import type {
   PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
+  PdfJournalState,
   PdfMarkupAnnotationRecord,
   PdfMutationResult,
   PdfNoteAnnotationRecord,
@@ -1510,6 +1511,10 @@ export class MuPdfWorkerClient {
 
   endBatch(): Promise<PdfMutationResult> {
     return this.request({ type: 'endBatch' }, [], true)
+  }
+
+  getJournalState(): Promise<PdfJournalState> {
+    return this.request({ type: 'getJournalState' })
   }
 
   dispose(): void {

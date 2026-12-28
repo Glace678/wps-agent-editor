@@ -3252,7 +3252,8 @@ export function PdfViewer({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
-    setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
+    setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
+    onJournalState: handleSaveJournalState, eligibleFontFaces,
     selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage,
   })
 
