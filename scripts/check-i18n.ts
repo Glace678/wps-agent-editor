@@ -291,8 +291,14 @@ const englishKeys = [...english.keys()].sort()
 // 986 -> 988: #672 added taskStatus.retry and taskStatus.restoreDraft (+2).
 // 988 -> 989: #679 added appShell.saveAsDirtyTabBlocked (+1).
 // 989 -> 995: #683 added presentationViewer speaker notes & printWithNotes keys (+6).
-// 995 -> 997: added agentUi.messageIncompleteError and agentUi.messageIncompleteCancelled (+2).
-assert(englishKeys.length === 997, `Expected 997 translation keys, received ${englishKeys.length}.`)
+// 995 -> 999: #685 added single-agent streaming tool & document progress keys under agentUi (+4).
+// 999 -> 1001: #686 added presentationViewer.moveSlideUp and presentationViewer.moveSlideDown for PPTX slide reordering (+2).
+// 1001 -> 1002: #698 added codeEditor.saveAsKeptEdits for in-flight Save As edit retention (+1).
+// 1002 -> 1004: #705 added agentUi.messageIncompleteError and agentUi.messageIncompleteCancelled (+2).
+// 1004 -> 1006: #722 added presentationViewer.reuseConformanceMismatch and errors.presentation-reuse-conformance-mismatch (+2).
+// 1006 -> 1010: #725 added appShell recoveryNotice detail toggle & copy-path keys (+4).
+// 1010 -> 1019: added excelEditor unmodeled OOXML parts banner, confirm & category label keys (+9).
+assert(englishKeys.length === 1019, `Expected 1019 translation keys, received ${englishKeys.length}.`)
 
 const flattenedByLocale = new Map<LanguageCode, Map<string, string>>()
 const localeBodies = {} as Record<LanguageCode, string>

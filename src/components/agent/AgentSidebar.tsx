@@ -26,6 +26,7 @@ import {
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
+  shouldIgnoreNativeMenuAction,
 } from '@/lib/app-menu-events'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { AgentList } from './AgentList'
@@ -36,10 +37,12 @@ import {
   canApplyConversationDeleteClear,
   canApplyConversationLoad,
   createStopIntentLatch,
-  parseStreamOperationKey,
+  isCollaborationRunAlreadyFinished,
+  parseStreamOperation,
   persistedMessages,
   prepareRetryHistory,
   resolveAgentError,
+  resolveSingleAgentToolStatus,
   restoreFailedDraftToStore,
   routeAgentEventTarget,
   settleSingleAgentTurn,
@@ -120,6 +123,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     agentId: string
     streamKey: string
     runId: string
+    round?: string
     content: string
   }>>(new Map())
   const streamFlushRafRef = useRef<number | null>(null)
@@ -172,7 +176,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       getIsRunning: () => useAgentStore.getState().isRunning,
       getIsStopping: () => useAgentStore.getState().isStopping,
       latchStop: (runId) => stopLatchRef.current.latch(runId),
-      endRun: (runId) => documentBridge.endRun(runId),
+      endRun: (runId) => {
+        documentBridge.endRun(runId)
+        useAgentStore.getState().cancelDocumentProposalsForRun(runId)
+      },
       settleStreamingMessages: (runId, outcome) => useAgentStore.getState().settleStreamingMessages(runId, outcome),
       setActiveRunId: (runId) => useAgentStore.getState().setActiveRunId(runId),
       setIsRunning: (running) => useAgentStore.getState().setIsRunning(running),
@@ -312,7 +319,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId,
       latchStop: (runId) => stopLatchRef.current.latch(runId),
       setIsStopping,
-      endRun: (runId) => documentBridge.endRun(runId),
+      endRun: (runId) => {
+        documentBridge.endRun(runId)
+        useAgentStore.getState().cancelDocumentProposalsForRun(runId)
+      },
       cancelRun: async (runId) => {
         if (pendingCancelRef.current?.runId === runId) {
           await pendingCancelRef.current.promise
@@ -481,10 +491,25 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const handleSingleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
     if (collaborationModeRef.current !== null) return
+    if (event.runId === useAgentStore.getState().activeRunId) {
+      const statusText = resolveSingleAgentToolStatus(event, {
+        runningTool: (tool) => t('agentUi.runningTool', { tool }),
+        preparingDocumentOperation: t('agentUi.preparingDocumentOperation'),
+        documentOperationApplied: (action) => t('agentUi.documentOperationApplied', { action }),
+        documentOperationRejected: (action) => t('agentUi.documentOperationRejected', { action }),
+      })
+      if (statusText) {
+        setTaskStatus(statusText, 'running')
+      }
+    }
     if (routeAgentEventTarget('single', event) !== 'single-stream') return
     if (!event.agentId || !event.content) return
-    const streamKey = parseStreamOperationKey(event.operationId, event.runId)
-    const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
+    // wps_06 E1: key per invocation so concurrent delegations to the same
+    // peer do not interleave into one bubble. operationId form:
+    // `stream:{agentId}:{invocationToken}:{round}` (right-aligned so colons
+    // inside `agentId` remain intact).
+    const { streamKey, round } = parseStreamOperation(event.operationId, event.runId)
+    const bucketKey = `${event.agentId}\0${streamKey}\0${round ?? ''}\0${event.runId}`
     const existing = pendingStreamDeltasRef.current.get(bucketKey)
     if (existing) {
       existing.content += event.content
@@ -493,6 +518,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         agentId: event.agentId,
         streamKey,
         runId: event.runId,
+        round,
         content: event.content,
       })
     }
@@ -506,7 +532,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     } else {
       flushPendingStreamDeltas()
     }
-  }, [flushPendingStreamDeltas])
+  }, [flushPendingStreamDeltas, setTaskStatus, t])
 
   const handleCollaborationEvent = useCallback((event: AgentCollaborationEvent) => {
     if (collaborationModeRef.current === null) return
@@ -680,6 +706,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     } finally {
       flushPendingStreamDeltas()
       documentBridge.endRun(runId)
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
       // wps_06 A4: settle any streaming placeholder the result paths did
       // not — user stop and the outer catch used to leave it spinning.
       const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
@@ -881,8 +908,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       if (stopLatchRef.current.isLatched(runId) && pendingCancelRef.current?.runId === runId) {
         await pendingCancelRef.current.promise.catch(() => {})
       }
+      const alreadyFinished = isCollaborationRunAlreadyFinished({
+        runId,
+        cancelAlreadyFinished: stopLatchRef.current.isAlreadyFinished(runId),
+        events: useAgentStore.getState().collaborationEvents,
+      })
       const stoppedBeforeCompletion = (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping)
-        && !stopLatchRef.current.isAlreadyFinished(runId)
+        && !alreadyFinished
       if (stoppedBeforeCompletion) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
         ensureRunCancelledEvent()
@@ -933,6 +965,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     } finally {
       flushPendingCollaborationEvents()
       documentBridge.endRun(runId)
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
       stopLatchRef.current.clear(runId)
       if (activeRunMetaRef.current?.runId === runId) {
         activeRunMetaRef.current = null
@@ -1004,8 +1037,14 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [t])
 
   useEffect(() => {
-    const openNewAgent = () => handleNewAgent()
-    const runMultiAgent = () => setShowCollaborationConfig(true)
+    const openNewAgent = () => {
+      if (shouldIgnoreNativeMenuAction()) return
+      handleNewAgent()
+    }
+    const runMultiAgent = () => {
+      if (shouldIgnoreNativeMenuAction()) return
+      setShowCollaborationConfig(true)
+    }
     window.addEventListener(APP_MENU_NEW_AGENT_EVENT, openNewAgent)
     if (AGENT_COLLABORATION_ENABLED) {
       window.addEventListener(APP_MENU_RUN_MULTI_AGENT_EVENT, runMultiAgent)

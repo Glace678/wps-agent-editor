@@ -81,6 +81,40 @@ export const AGENT_BRIDGE_SETTLED_CACHE_BUDGETS: CacheBudgetTable = Object.freez
   high: Object.freeze({ maxEntries: 128, maxBytes: 4 * MIB, maxEntryBytes: 1 * MIB }),
 })
 
+export const PPT_MEDIA_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 16, maxBytes: 16 * MIB }),
+  medium: Object.freeze({ maxEntries: 32, maxBytes: 32 * MIB }),
+  high: Object.freeze({ maxEntries: 64, maxBytes: 64 * MIB }),
+})
+
+export const PPT_THUMBNAIL_LRU_CAPACITY: Readonly<Record<MemoryTier, number>> = Object.freeze({
+  low: 12,
+  medium: 20,
+  high: 28,
+})
+
+export function getPptThumbnailLruCapacity(deviceMemoryGb?: number | null): number {
+  return PPT_THUMBNAIL_LRU_CAPACITY[detectMemoryTier(deviceMemoryGb)]
+}
+
+export const PPT_HISTORY_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 8, maxBytes: 16 * MIB }),
+  medium: Object.freeze({ maxEntries: 14, maxBytes: 32 * MIB }),
+  high: Object.freeze({ maxEntries: 20, maxBytes: 64 * MIB }),
+})
+
+export const PDF_RENDERED_BITMAP_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 10, maxBytes: 32 * MIB }),
+  medium: Object.freeze({ maxEntries: 16, maxBytes: 64 * MIB }),
+  high: Object.freeze({ maxEntries: 20, maxBytes: 96 * MIB }),
+})
+
+export const PDF_WARM_WORKER_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 4, maxBytes: 64 * MIB }),
+  medium: Object.freeze({ maxEntries: 6, maxBytes: 96 * MIB }),
+  high: Object.freeze({ maxEntries: 8, maxBytes: 128 * MIB }),
+})
+
 export const CACHE_IDLE_TTL_MS: Readonly<Record<MemoryTier, number>> = Object.freeze({
   low: 2 * 60 * 1000,
   medium: 5 * 60 * 1000,

@@ -356,7 +356,15 @@ test('owns document zoom, uses non-passive wheel, and isolates edit modal keys a
 
   await page.evaluate(() => {
     const stage = document.querySelector('[data-testid="presentation-stage"]')
-    stage?.dispatchEvent(new KeyboardEvent('keydown', { key: '=', code: 'Equal', metaKey: true, bubbles: true, cancelable: true }))
+    const isMac = /mac/i.test(navigator.platform)
+    stage?.dispatchEvent(new KeyboardEvent('keydown', {
+      key: '=',
+      code: 'Equal',
+      ctrlKey: !isMac,
+      metaKey: isMac,
+      bubbles: true,
+      cancelable: true,
+    }))
   })
   await expect(id('presentation-zoom-value')).toHaveText('150%')
   await expect(documentZoomRoot).toHaveAttribute('data-document-zoom', '1')

@@ -3,6 +3,7 @@ import { AlertCircle, Bot, Brain, Database, Square, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { FileIcon } from '@/components/file-manager/FileIcon'
+import { shouldShowDocumentOperationBadge } from '@/lib/agent-turn-settlement'
 import { useAgentStore } from '@/stores/agent.store'
 import type { ChatMessage } from '@/types/agent'
 import { AgentMarkdown } from './AgentMarkdown'
@@ -111,12 +112,8 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
           </div>
         )}
 
-        {/* Document operation badge. ChatMessage (types/agent.ts) currently
-            has no structured toolCalls field, so a content sniff is the
-            only available signal. Once the wire message carries structured
-            tool metadata, switch this to `msg.toolCalls?.length`
-            (review §07-26B). */}
-        {!isUser && content.includes('```tool') && (
+        {/* Document operation badge driven by structured toolCalls metadata. */}
+        {shouldShowDocumentOperationBadge(msg) && (
           <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
             <Wrench className="h-3 w-3 text-amber-500" />
             <span>{t('agentUi.documentOperationExecuted')}</span>
@@ -137,7 +134,7 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
             {msg.incomplete === 'error' ? (
               <AlertCircle className="h-2.5 w-2.5 shrink-0" />
             ) : (
-              <Square className="h-2 w-2 shrink-0 fill-current" />
+              <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
             )}
             <span>
               {msg.incomplete === 'error'

@@ -19,6 +19,7 @@ import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import type { AgentRunMode, TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
+import { stripToolFencesLive } from '@/lib/tool-fence-sanitizer'
 
 export const MAX_MESSAGES_PER_AGENT = 200
 export const MAX_DOCUMENT_PROPOSALS = 50
@@ -156,6 +157,17 @@ function sameConversationMessage(
     if (
       leftAttachments[i]!.name !== rightAttachments[i]!.name
       || leftAttachments[i]!.path !== rightAttachments[i]!.path
+    ) {
+      return false
+    }
+  }
+  const leftTools = left.toolCalls ?? []
+  const rightTools = right.toolCalls ?? []
+  if (leftTools.length !== rightTools.length) return false
+  for (let i = 0; i < leftTools.length; i++) {
+    if (
+      leftTools[i]!.tool !== rightTools[i]!.tool
+      || (leftTools[i]!.action ?? undefined) !== (rightTools[i]!.action ?? undefined)
     ) {
       return false
     }
@@ -349,9 +361,9 @@ interface AgentState {
   setAgents: (agents: AgentConfig[]) => void
   setActiveAgentId: (id: string | null) => void
   addMessage: (agentId: string, message: ChatMessage) => void
-  appendAssistantStream: (agentId: string, streamKey: string, runId: string, content: string) => void
+  appendAssistantStream: (agentId: string, streamKey: string, runId: string, content: string, round?: string) => void
   appendAssistantStreamBatch: (
-    entries: ReadonlyArray<{ agentId: string; streamKey: string; runId: string; content: string }>,
+    entries: ReadonlyArray<{ agentId: string; streamKey: string; runId: string; content: string; round?: string }>,
   ) => void
   completeAssistantStream: (agentId: string, runIdOrKey: string, message: ChatMessage) => void
   /**
@@ -589,7 +601,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
       }
     }),
-  appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
+  appendAssistantStream: (agentId, streamKey, runId, content, round) => set((state) => {
     if (
       !content
       || state.activeRunMode === 'collaboration'
@@ -605,13 +617,23 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       next.push({
         id: crypto.randomUUID(),
         role: 'assistant',
-        content,
+        content: stripToolFencesLive(content),
         timestamp: Date.now(),
         streamingRunId: streamKey,
         streamingOwnerRunId: runId,
+        streamingRound: round,
+        streamingRawContent: content,
       })
     } else {
-      next[index] = { ...next[index], content: `${next[index].content}${content}` }
+      const existing = next[index]
+      const isNewRound = round !== undefined && existing.streamingRound !== undefined && round !== existing.streamingRound
+      const nextRaw = isNewRound ? content : `${existing.streamingRawContent ?? existing.content}${content}`
+      next[index] = {
+        ...existing,
+        content: stripToolFencesLive(nextRaw),
+        streamingRound: round ?? existing.streamingRound,
+        streamingRawContent: nextRaw,
+      }
     }
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(next)
     return {
@@ -638,13 +660,23 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         nextList.push({
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: entry.content,
+          content: stripToolFencesLive(entry.content),
           timestamp: now,
           streamingRunId: entry.streamKey,
           streamingOwnerRunId: entry.runId,
+          streamingRound: entry.round,
+          streamingRawContent: entry.content,
         })
       } else {
-        nextList[index] = { ...nextList[index], content: `${nextList[index].content}${entry.content}` }
+        const existing = nextList[index]
+        const isNewRound = entry.round !== undefined && existing.streamingRound !== undefined && entry.round !== existing.streamingRound
+        const nextRaw = isNewRound ? entry.content : `${existing.streamingRawContent ?? existing.content}${entry.content}`
+        nextList[index] = {
+          ...existing,
+          content: stripToolFencesLive(nextRaw),
+          streamingRound: entry.round ?? existing.streamingRound,
+          streamingRawContent: nextRaw,
+        }
       }
       if (!nextMessages) nextMessages = { ...state.messages }
       nextMessages[entry.agentId] = nextList
@@ -712,6 +744,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       timestamp: message.timestamp ?? Date.now(),
       streamingRunId: undefined,
       streamingOwnerRunId: undefined,
+      streamingRound: undefined,
+      streamingRawContent: undefined,
       incomplete: undefined,
     }
     let nextList: ChatMessage[]
@@ -724,8 +758,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       nextList = current.flatMap((entry, candidate) => {
         if (candidate === index) return [completed]
         if (entry.streamingOwnerRunId !== runIdOrKey) return [entry]
-        if (!entry.content.trim()) return []
-        return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+        const cleaned = stripToolFencesLive(entry.streamingRawContent ?? entry.content)
+        if (!cleaned.trim()) return []
+        return [{
+          ...entry,
+          content: cleaned,
+          streamingRunId: undefined,
+          streamingOwnerRunId: undefined,
+          streamingRound: undefined,
+          streamingRawContent: undefined,
+        }]
       })
     }
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(nextList)
@@ -745,11 +787,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       changed = true
       messages[agentId] = current.flatMap((message) => {
         if (!targets(message)) return [message]
-        if (!message.content.trim()) return []
+        const cleaned = stripToolFencesLive(message.streamingRawContent ?? message.content)
+        if (!cleaned.trim()) return []
         return [{
           ...message,
+          content: cleaned,
           streamingRunId: undefined,
           streamingOwnerRunId: undefined,
+          streamingRound: undefined,
+          streamingRawContent: undefined,
           incomplete: outcome,
         }]
       })

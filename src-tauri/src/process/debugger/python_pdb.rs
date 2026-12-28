@@ -6,6 +6,8 @@ pub(super) fn start_python(
     id: String,
     file_path: PathBuf,
     breakpoints: Vec<DebugBreakpoint>,
+    captured_epoch: u64,
+    my_gen: u64,
 ) -> AppResult<DebugStartResult> {
     let candidates: &[&str] = if cfg!(windows) {
         &["python", "py"]
@@ -76,19 +78,12 @@ pub(super) fn start_python(
         output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         started: Instant::now(),
     });
-    // P8: duplicate check + insert under one lock; loser rolls back its child.
+    // Lifecycle epoch + debug generation fence + duplicate check + insert
+    // happen under one lock so a stale/superseded start rolls back cleanly.
     let inserted = {
-        let mut active = sessions().lock();
-        match active.entry(session_key(&label, &id)) {
-            std::collections::hash_map::Entry::Occupied(_) => Err(AppError::new(
-                codes::SESSION_ALREADY_ACTIVE,
-                "A debug session with this id is already active",
-            )),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(session.clone());
-                Ok(())
-            }
-        }
+        use tauri::Manager;
+        let state = window.state::<crate::state::AppState>();
+        register_debug_session(&session, state.inner(), captured_epoch, my_gen)
     };
     if let Err(error) = inserted {
         stop_session(&session);

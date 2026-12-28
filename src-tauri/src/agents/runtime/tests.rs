@@ -368,6 +368,124 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
     run.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_completing_and_stream_buffer_drain_returns_already_finished() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = Arc::new(AgentRuntime::default());
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(AtomicBool::new(true));
+
+    let channel = Channel::new(move |body| {
+        if first_event.swap(false, Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let run = runtime
+        .begin_run("run-cancel-completing-race", "main", channel)
+        .unwrap();
+    let run_id = run.run_id().to_owned();
+    let cancellation = run.cancellation().clone();
+
+    // Stall the forwarder on the initial event so subsequent stream deltas stay
+    // buffered in `StreamBuffer` until the gate is released.
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    let mut delta = AgentCollaborationEvent::new(&run_id, "agent-stream");
+    delta.agent_id = Some("agent-1".to_owned());
+    delta.operation_id = Some("stream:agent-1:tok-1:0".to_owned());
+    delta.content = Some("buffered-final-chunk".to_owned());
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &delta)
+        .unwrap();
+
+    let mut complete = AgentCollaborationEvent::new(&run_id, "agent-complete");
+    complete.agent_id = Some("agent-1".to_owned());
+    complete.content = Some("buffered-final-chunk".to_owned());
+    runtime
+        .emit_terminal_event_for_window("main", run.instance_id(), &complete)
+        .await
+        .unwrap();
+
+    // Model `run_agent_chat` returning `Ok(result)`: mark completing before
+    // `run.finish().await` starts draining `StreamBuffer`.
+    run.mark_completing();
+
+    // Cross-window cancel must still be rejected even while completing.
+    let cross_window = runtime.cancel_run_with_emitter(&run_id, "other-window", || {
+        unreachable!("cross-window cancel must not emit")
+    });
+    assert!(cross_window.is_err());
+
+    // Owning-window cancel after `Ok(result)` and before `StreamBuffer` drains
+    // must return `Ok(false)` (mapping to `already_finished: Some(true)`).
+    let emitted_before_finish = AtomicBool::new(false);
+    let cancelled_before_finish = runtime
+        .cancel_run_with_emitter(&run_id, "main", || {
+            emitted_before_finish.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!cancelled_before_finish);
+    assert_eq!((!cancelled_before_finish).then_some(true), Some(true));
+    assert!(!emitted_before_finish.load(Ordering::SeqCst));
+    assert!(!cancellation.is_cancelled());
+
+    // Concurrently call `cancel_run_with_emitter` while `run.finish().await` is
+    // actively waiting for `StreamBuffer` / forwarder drain to finish.
+    let runtime_for_cancel = Arc::clone(&runtime);
+    let run_id_for_cancel = run_id.clone();
+    let gate_for_release = Arc::clone(&gate);
+    let cancel_task = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        let emitted_during_finish = AtomicBool::new(false);
+        let cancelled_during_finish = runtime_for_cancel
+            .cancel_run_with_emitter(&run_id_for_cancel, "main", || {
+                emitted_during_finish.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!cancelled_during_finish);
+        assert_eq!((!cancelled_during_finish).then_some(true), Some(true));
+        assert!(!emitted_during_finish.load(Ordering::SeqCst));
+
+        // Release the stalled channel so `run.finish().await` completes drain.
+        let (lock, cvar) = &*gate_for_release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    });
+
+    run.finish().await;
+    cancel_task.await.unwrap();
+
+    assert!(!cancellation.is_cancelled());
+    let frames = delivered.lock().clone();
+    let types: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(types, vec!["agent-start", "agent-stream", "agent-complete"]);
+}
+
 #[tokio::test]
 async fn finish_run_aborts_stalled_forwarder_and_cancel_window_cleans_up() {
     let runtime = AgentRuntime::default();
@@ -1713,6 +1831,42 @@ async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_documen
 }
 
 #[tokio::test]
+async fn cancel_all_runs_cancels_every_window_and_unblocks_pending_documents() {
+    let runtime = Arc::new(AgentRuntime::default());
+    let run_a = runtime
+        .begin_run("run-quit-a", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    let run_b = runtime
+        .begin_run("run-quit-b", "doc-1", Channel::new(|_| Ok(())))
+        .unwrap();
+    let cancel_a = run_a.cancellation().clone();
+    let cancel_b = run_b.cancellation().clone();
+
+    let (tx, rx) = oneshot::channel();
+    let (wait_tx, _wait_rx) = watch::channel(document_tools::ApprovalWaitSignal::Resumed);
+    runtime.pending_documents.lock().insert(
+        "req-quit-all".to_owned(),
+        PendingDocumentCommand {
+            run_id: run_a.run_id().to_owned(),
+            instance_id: run_a.instance_id(),
+            window_label: "main".to_owned(),
+            operation_id: "op-quit-all".to_owned(),
+            sender: tx,
+            approval_wait_tx: wait_tx,
+        },
+    );
+
+    assert_eq!(runtime.cancel_all_runs(), 2);
+    assert!(runtime.active_runs.lock().is_empty());
+    assert!(runtime.pending_documents.lock().is_empty());
+    assert!(cancel_a.is_cancelled());
+    assert!(cancel_b.is_cancelled());
+    let doc_result = rx.await.expect("pending document channel resolved");
+    assert!(matches!(doc_result, Err(err) if err.code == codes::CANCELLED));
+    assert_eq!(runtime.cancel_all_runs(), 0);
+}
+
+#[tokio::test]
 async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_removes_it() {
     let runtime = AgentRuntime::default();
     let first_run = runtime
@@ -2307,4 +2461,360 @@ async fn stream_delta_emitter_coalesces_burst_with_expected_payload_and_order() 
         frames[1].get("content").and_then(Value::as_str),
         Some(expected_stream.as_str())
     );
+}
+
+#[tokio::test]
+async fn reference_tools_reduce_cross_file_injection_over_50_percent_and_hit_parse_cache() {
+    use crate::agents::runtime::reference_tools::{
+        LocalWhitelistReferenceProvider, ReadOnlyReferenceProvider, ReferenceReadRequest,
+    };
+    use crate::files::access::GrantSource;
+    use crate::state::AppState;
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use zip::write::SimpleFileOptions;
+
+    assert!(is_reference_tool("list_open_documents"));
+    assert!(is_reference_tool("read_reference_document"));
+    assert!(!is_document_tool("list_open_documents"));
+    assert!(!is_document_tool("read_reference_document"));
+    assert!(DOCUMENT_PROTOCOL.contains("list_open_documents"));
+    assert!(DOCUMENT_PROTOCOL.contains("read_reference_document"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_data = temp.path().join("app-data");
+    let home_dir = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // 1. Construct a 15-page >= 40,000-char PDF contract.
+    let pdf_pages: Vec<String> = (1..=15)
+        .map(|page| {
+            let marker = if page == 12 {
+                "PENALTY_CLAUSE_P12_LIQUIDATED_DAMAGES_5PCT"
+            } else if page == 14 {
+                "GOVERNING_LAW_P14_ARBITRATION"
+            } else {
+                "STANDARD_COMMERCIAL_PROVISION"
+            };
+            format!(
+                "Page {page} {marker} {}",
+                "Clause body text for enterprise software agreement. ".repeat(60)
+            )
+        })
+        .collect();
+    let mut pdf_objects: Vec<String> = Vec::new();
+    pdf_objects.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned());
+    let kids: Vec<String> = (0..pdf_pages.len())
+        .map(|idx| format!("{} 0 R", 4 + idx * 2))
+        .collect();
+    pdf_objects.push(format!(
+        "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+        kids.join(" "),
+        pdf_pages.len()
+    ));
+    pdf_objects.push(
+        "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_owned(),
+    );
+    for (idx, text) in pdf_pages.iter().enumerate() {
+        let page_obj = 4 + idx * 2;
+        let content_obj = page_obj + 1;
+        let stream = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET\n");
+        pdf_objects.push(format!(
+            "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_obj} 0 R /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+        ));
+        pdf_objects.push(format!(
+            "{content_obj} 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+            stream.len(),
+            stream
+        ));
+    }
+    let mut pdf_bytes = Vec::new();
+    pdf_bytes.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(pdf_objects.len());
+    for obj in &pdf_objects {
+        offsets.push(pdf_bytes.len());
+        pdf_bytes.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = pdf_bytes.len();
+    pdf_bytes.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", pdf_objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf_bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf_bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            pdf_objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let pdf_path = workspace.join("master-contract.pdf");
+    std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    // 2. Construct a 4-sheet (80 rows each) Excel pricing workbook.
+    let mut xlsx_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut xlsx_buf);
+        let options = SimpleFileOptions::default();
+        let sheet_defs = [
+            ("Overview", "OV"),
+            ("Hardware", "HW"),
+            ("Services", "SV"),
+            ("Summary", "SUMMARY_TOTAL"),
+        ];
+        let mut wb_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+        );
+        let mut rels_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for (idx, (name, _)) in sheet_defs.iter().enumerate() {
+            let num = idx + 1;
+            wb_xml.push_str(&format!(
+                r#"<sheet name="{name}" sheetId="{num}" r:id="rId{num}"/>"#
+            ));
+            rels_xml.push_str(&format!(
+                r#"<Relationship Id="rId{num}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{num}.xml"/>"#
+            ));
+        }
+        wb_xml.push_str("</sheets></workbook>");
+        rels_xml.push_str("</Relationships>");
+        zip.start_file("xl/workbook.xml", options).unwrap();
+        zip.write_all(wb_xml.as_bytes()).unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", options)
+            .unwrap();
+        zip.write_all(rels_xml.as_bytes()).unwrap();
+        for (idx, (name, tag)) in sheet_defs.iter().enumerate() {
+            let num = idx + 1;
+            let mut s_xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+            );
+            for row in 1..=80usize {
+                s_xml.push_str(&format!(
+                    r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>{name}-LINE-{row}</t></is></c><c r="B{row}" t="inlineStr"><is><t>{tag}_R{row}_AMOUNT_125000_CNY_DESCRIPTION_BLOCK</t></is></c></row>"#
+                ));
+            }
+            s_xml.push_str("</sheetData></worksheet>");
+            zip.start_file(format!("xl/worksheets/sheet{num}.xml"), options)
+                .unwrap();
+            zip.write_all(s_xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let xlsx_path = workspace.join("pricing-detail.xlsx");
+    std::fs::write(&xlsx_path, xlsx_buf.into_inner()).unwrap();
+
+    // 3. Active Word document placeholder.
+    let active_docx_path = workspace.join("response-letter.docx");
+    std::fs::write(&active_docx_path, b"placeholder").unwrap();
+
+    // Measure baseline 3-turn cross-file attachment injection (each turn injects
+    // up to MAX_ATTACHMENT_CHARS_PER_FILE per file for PDF + XLSX).
+    let baseline_pdf_per_turn = attachments::extract_pdf_attachment_text(
+        &pdf_path,
+        MAX_ATTACHMENT_CHARS_PER_FILE,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .chars()
+    .count();
+    let baseline_xlsx_per_turn = attachments::extract_zipped_document_text(
+        &xlsx_path,
+        "xlsx",
+        MAX_ATTACHMENT_CHARS_PER_FILE,
+    )
+    .unwrap()
+    .chars()
+    .count();
+    let baseline_3_turn_chars = (baseline_pdf_per_turn + baseline_xlsx_per_turn) * 3;
+    assert!(
+        baseline_3_turn_chars > 100_000,
+        "expected >100k baseline chars across 3 turns, got {baseline_3_turn_chars}"
+    );
+
+    // Set up AppState with 3 open tabs (active = response-letter.docx).
+    let state = AppState::for_test(app_data, home_dir).unwrap();
+    let pdf_grant = state
+        .files
+        .access
+        .grant_existing("main", &pdf_path, false, GrantSource::CurrentDocument)
+        .unwrap();
+    let xlsx_grant = state
+        .files
+        .access
+        .grant_existing("main", &xlsx_path, false, GrantSource::CurrentDocument)
+        .unwrap();
+    let docx_grant = state
+        .files
+        .access
+        .grant_existing(
+            "main",
+            &active_docx_path,
+            true,
+            GrantSource::CurrentDocument,
+        )
+        .unwrap();
+    state.set_window_open_files(
+        "main",
+        vec![pdf_grant.clone(), xlsx_grant.clone(), docx_grant.clone()],
+    );
+    state.set_window_current_file("main", Some(docx_grant.clone()));
+
+    let provider =
+        LocalWhitelistReferenceProvider::new(&state.agent_runtime, &state.files, Some(&state));
+    let cancel = CancellationToken::new();
+
+    let mut total_ref_chars = 0usize;
+    let mut secondary_latencies_ms = Vec::new();
+
+    // Turn 1: discover open tabs + read PDF page 12 + XLSX Summary rows 55..65
+    let list_json = provider.list_sources("main").unwrap().to_json_value();
+    total_ref_chars += serde_json::to_string(&list_json).unwrap().chars().count();
+    let docs = list_json["documents"].as_array().unwrap();
+    assert_eq!(docs.len(), 3);
+    assert!(docs
+        .iter()
+        .any(|d| d["name"] == "response-letter.docx" && d["isActive"] == true));
+
+    let t1_pdf = provider
+        .read_slice(
+            "main",
+            &ReferenceReadRequest {
+                grant_id: Some(pdf_grant.grant_id.clone()),
+                start_page: Some(12),
+                end_page: Some(12),
+                ..ReferenceReadRequest::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_pdf["cacheHit"], false);
+    assert!(t1_pdf["content"]
+        .as_str()
+        .unwrap()
+        .contains("PENALTY_CLAUSE_P12_LIQUIDATED_DAMAGES_5PCT"));
+    total_ref_chars += serde_json::to_string(&t1_pdf).unwrap().chars().count();
+
+    let t1_xlsx = provider
+        .read_slice(
+            "main",
+            &ReferenceReadRequest {
+                grant_id: Some(xlsx_grant.grant_id.clone()),
+                sheet: Some("Summary".to_owned()),
+                start_row: Some(55),
+                max_rows: Some(10),
+                ..ReferenceReadRequest::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_xlsx["cacheHit"], false);
+    assert!(t1_xlsx["content"]
+        .as_str()
+        .unwrap()
+        .contains("SUMMARY_TOTAL_R60"));
+    total_ref_chars += serde_json::to_string(&t1_xlsx).unwrap().chars().count();
+
+    // Turn 2: secondary slices on PDF page 14 and XLSX Services rows 40..49 (cache hits)
+    let start = Instant::now();
+    let t2_pdf = provider
+        .read_slice(
+            "main",
+            &ReferenceReadRequest {
+                grant_id: Some(pdf_grant.grant_id.clone()),
+                start_page: Some(14),
+                end_page: Some(14),
+                ..ReferenceReadRequest::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    secondary_latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(t2_pdf["cacheHit"], true);
+    assert!(t2_pdf["content"]
+        .as_str()
+        .unwrap()
+        .contains("GOVERNING_LAW_P14_ARBITRATION"));
+    total_ref_chars += serde_json::to_string(&t2_pdf).unwrap().chars().count();
+
+    let start = Instant::now();
+    let t2_xlsx = provider
+        .read_slice(
+            "main",
+            &ReferenceReadRequest {
+                grant_id: Some(xlsx_grant.grant_id.clone()),
+                sheet: Some("Services".to_owned()),
+                start_row: Some(40),
+                max_rows: Some(10),
+                ..ReferenceReadRequest::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    secondary_latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(t2_xlsx["cacheHit"], true);
+    assert!(t2_xlsx["content"].as_str().unwrap().contains("SV_R45"));
+    total_ref_chars += serde_json::to_string(&t2_xlsx).unwrap().chars().count();
+
+    // Turn 3: keyword search across cached PDF & XLSX (cache hits)
+    let start = Instant::now();
+    let t3_pdf = provider
+        .read_slice(
+            "main",
+            &ReferenceReadRequest {
+                grant_id: Some(pdf_grant.grant_id.clone()),
+                search: Some("PENALTY_CLAUSE_P12".to_owned()),
+                ..ReferenceReadRequest::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    secondary_latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(t3_pdf["cacheHit"], true);
+    total_ref_chars += serde_json::to_string(&t3_pdf).unwrap().chars().count();
+
+    let start = Instant::now();
+    let t3_xlsx = provider
+        .read_slice(
+            "main",
+            &ReferenceReadRequest {
+                grant_id: Some(xlsx_grant.grant_id.clone()),
+                search: Some("SUMMARY_TOTAL_R60".to_owned()),
+                ..ReferenceReadRequest::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    secondary_latencies_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(t3_xlsx["cacheHit"], true);
+    total_ref_chars += serde_json::to_string(&t3_xlsx).unwrap().chars().count();
+
+    // Verify >= 50% reduction in total injected characters.
+    let reduction_ratio = 1.0 - (total_ref_chars as f64 / baseline_3_turn_chars as f64);
+    assert!(
+        reduction_ratio >= 0.50,
+        "expected >= 50% char reduction, got {:.1}% (ref={total_ref_chars}, baseline={baseline_3_turn_chars})",
+        reduction_ratio * 100.0
+    );
+
+    // Verify each file was parsed exactly once (4/4 secondary slices hit cache).
+    assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 2);
+
+    // Verify secondary cached slice latency <= 50ms.
+    for latency_ms in &secondary_latencies_ms {
+        assert!(
+            *latency_ms <= 50.0,
+            "expected secondary cached slice <= 50ms, got {latency_ms:.2}ms"
+        );
+    }
 }
