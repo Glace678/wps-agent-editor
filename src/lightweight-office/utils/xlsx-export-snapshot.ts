@@ -18,6 +18,7 @@ export interface XlsxExportWorkerRequest {
   requestId: number
   sheets: Sheet[]
   workbookMetadata?: XlsxWorkbookMetadata
+  allowDegradedPreservation?: boolean
 }
 
 export type XlsxExportWorkerResponse =

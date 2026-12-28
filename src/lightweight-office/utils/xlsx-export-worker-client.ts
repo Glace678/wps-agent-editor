@@ -1,5 +1,7 @@
 import type { Sheet } from '@fortune-sheet/core'
-import { sheetsToXlsxBuffer, type XlsxWorkbookMetadata } from './xlsx-convert'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import type { XlsxWorkbookMetadata } from './xlsx-convert'
+import { loadXlsxConvert } from './xlsx-convert-loader'
 import {
   extractXlsxExportSnapshot,
   type XlsxExportWorkerErrorCode,
@@ -28,6 +30,7 @@ export interface XlsxExportWorkerLike {
 
 export interface ExportSheetsToXlsxOptions {
   workbookMetadata?: XlsxWorkbookMetadata
+  allowDegradedPreservation?: boolean
   timeoutMs?: number
   workerFactory?: () => XlsxExportWorkerLike
 }
@@ -199,16 +202,36 @@ export function disposeXlsxExportWorker(): void {
   }
 }
 
+registerCacheEvictionParticipant({
+  id: 'xlsxExportWorker',
+  evictIdle: () => {
+    if (!sharedSession || sharedSession.pending.size > 0) return 0
+    teardownSession(sharedSession)
+    return 1
+  },
+  clear: () => {
+    if (sharedSession && sharedSession.pending.size === 0) {
+      teardownSession(sharedSession)
+    }
+  },
+})
+
 export async function exportSheetsToXlsxBuffer(
   sheets: readonly Sheet[],
   options?: ExportSheetsToXlsxOptions,
 ): Promise<ArrayBuffer> {
   const sparseSnapshot = extractXlsxExportSnapshot(sheets)
-  const fallbackOptions = options?.workbookMetadata
-    ? { workbookMetadata: options.workbookMetadata }
+  const fallbackOptions = options?.workbookMetadata || options?.allowDegradedPreservation !== undefined
+    ? {
+        ...(options.workbookMetadata ? { workbookMetadata: options.workbookMetadata } : {}),
+        ...(options.allowDegradedPreservation !== undefined
+          ? { allowDegradedPreservation: options.allowDegradedPreservation }
+          : {}),
+      }
     : undefined
 
   if (!options?.workerFactory && typeof Worker === 'undefined') {
+    const { sheetsToXlsxBuffer } = await loadXlsxConvert()
     return sheetsToXlsxBuffer(sparseSnapshot, fallbackOptions)
   }
 
@@ -247,6 +270,9 @@ export async function exportSheetsToXlsxBuffer(
       sheets: sparseSnapshot,
       ...(options?.workbookMetadata
         ? { workbookMetadata: options.workbookMetadata }
+        : {}),
+      ...(options?.allowDegradedPreservation !== undefined
+        ? { allowDegradedPreservation: options.allowDegradedPreservation }
         : {}),
     }
 

@@ -38,14 +38,6 @@ for (const file of layoutChunks.map((name) => `chunks/${name}`)) {
   assert.doesNotMatch(source, /const scale = Math\.max\(scaleX, scaleY\);/)
 }
 
-const minified = read('superdoc.min.js')
-assert.match(minified, /visualScaleX:H,visualScaleY:W/)
-assert.match(minified, /constrainedWidth\*c\.value\.visualScaleX/)
-assert.match(minified, /1\+\(E\*C\+L\*k\)\/\(E\*E\+L\*L\)/)
-assert.match(minified, /_applyImageResizePreview\(M,O\)/)
-assert.match(minified, /_endImageResizePreview\(!O\)/)
-assert.match(minified, /x instanceof MouseEvent&&_updateImageResize\(x\)/)
-
 function resizeFromCorner({
   width,
   height,

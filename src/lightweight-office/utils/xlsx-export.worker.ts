@@ -29,8 +29,13 @@ self.addEventListener('message', (event: MessageEvent<unknown>) => {
 
   void (async () => {
     try {
-      const options = request.workbookMetadata
-        ? { workbookMetadata: request.workbookMetadata }
+      const options = request.workbookMetadata || request.allowDegradedPreservation !== undefined
+        ? {
+            ...(request.workbookMetadata ? { workbookMetadata: request.workbookMetadata } : {}),
+            ...(request.allowDegradedPreservation !== undefined
+              ? { allowDegradedPreservation: request.allowDegradedPreservation }
+              : {}),
+          }
         : undefined
       const buffer = await sheetsToXlsxBuffer(request.sheets, options)
       postWorkerResponse(
