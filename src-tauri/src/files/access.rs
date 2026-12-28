@@ -24,6 +24,7 @@ const MAX_SESSION_GRANTS_PER_OWNER: usize = 128;
 const MAX_RECENT_GRANTS_PER_OWNER: usize = 64;
 const MAX_SAVE_DIALOG_GRANTS_PER_OWNER: usize = 64;
 const MAX_STARTUP_GRANTS_PER_OWNER: usize = 64;
+const MAX_DRAG_DROP_GRANTS_PER_OWNER: usize = 64;
 const MAX_HOME_GRANTS_PER_OWNER: usize = 8;
 /// Minimum `expiring` heap length before dead tombstones trigger compaction.
 const EXPIRING_COMPACT_MIN_LEN: usize = 256;
@@ -35,6 +36,7 @@ pub enum GrantSource {
     Attachment,
     Recent,
     Startup,
+    DragDrop,
     Child,
     Home,
     SaveDialog,
@@ -53,6 +55,7 @@ impl GrantSource {
             Self::Recent => MAX_RECENT_GRANTS_PER_OWNER,
             Self::SaveDialog => MAX_SAVE_DIALOG_GRANTS_PER_OWNER,
             Self::Startup => MAX_STARTUP_GRANTS_PER_OWNER,
+            Self::DragDrop => MAX_DRAG_DROP_GRANTS_PER_OWNER,
             Self::Home => MAX_HOME_GRANTS_PER_OWNER,
         }
     }
@@ -278,10 +281,34 @@ impl AccessRegistry {
         expires_after: Option<Duration>,
     ) -> AppResult<GrantedPath> {
         validate_owner(owner)?;
+        if source == GrantSource::DragDrop {
+            let link_metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| io_error("grant-existing", path, error))?;
+            if link_metadata.file_type().is_symlink() && std::fs::canonicalize(path).is_err() {
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "Dangling symlinks are not allowed",
+                ));
+            }
+        }
         let canonical =
             std::fs::canonicalize(path).map_err(|error| io_error("grant-existing", path, error))?;
         let metadata = std::fs::metadata(&canonical)
             .map_err(|error| io_error("grant-existing", &canonical, error))?;
+        if source == GrantSource::DragDrop {
+            if !metadata.is_file() {
+                return Err(app_error(
+                    codes::INVALID_PATH,
+                    "Drag-and-drop grants only allow regular files",
+                ));
+            }
+            if is_sensitive_drag_drop_path(&canonical) {
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "Sensitive system or credential paths cannot be granted via drag-and-drop",
+                ));
+            }
+        }
         self.insert(
             owner,
             canonical,
@@ -1188,7 +1215,7 @@ impl AccessRegistry {
 
 fn source_expiry(source: GrantSource) -> Option<Duration> {
     match source {
-        GrantSource::Startup => Some(Duration::from_secs(10 * 60)),
+        GrantSource::Startup | GrantSource::DragDrop => Some(Duration::from_secs(10 * 60)),
         GrantSource::SaveDialog => Some(Duration::from_secs(2 * 60 * 60)),
         GrantSource::Dialog
         | GrantSource::Attachment
@@ -1198,6 +1225,79 @@ fn source_expiry(source: GrantSource) -> Option<Duration> {
         | GrantSource::CurrentDocument
         | GrantSource::Session => None,
     }
+}
+
+/// Blocks OS system files and common user credential/key locations after
+/// canonicalization so drag-and-drop (including via symlinks) cannot mint a
+/// grant to sensitive host files.
+pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
+    let simplified = dunce::simplified(canonical);
+    let normalized = simplified.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+
+    // Unix pseudo-filesystems and privileged system credential files.
+    const BLOCKED_UNIX_PREFIXES: &[&str] = &[
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/passwd",
+        "/etc/master.passwd",
+        "/etc/sudoers",
+        "/private/etc/shadow",
+        "/private/etc/passwd",
+        "/private/etc/master.passwd",
+        "/private/etc/sudoers",
+    ];
+    if BLOCKED_UNIX_PREFIXES.iter().any(|prefix| {
+        if prefix.ends_with('/') {
+            lower.starts_with(prefix)
+        } else {
+            lower == *prefix
+                || lower.starts_with(&format!("{prefix}/"))
+                || lower.starts_with(&format!("{prefix}."))
+        }
+    }) {
+        return true;
+    }
+
+    // Windows SAM/SYSTEM/SECURITY registry hives and AD database.
+    if lower.contains("/windows/system32/config/")
+        || lower.contains("/windows/ntds/")
+        || lower.starts_with("//./")
+        || lower.starts_with("//?/")
+    {
+        return true;
+    }
+
+    // User credential directories and sensitive dotfiles on any OS.
+    let components: Vec<String> = simplified
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    if components.iter().any(|part| {
+        matches!(
+            part.as_str(),
+            ".ssh" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc"
+        )
+    }) {
+        return true;
+    }
+    for pair in components.windows(2) {
+        if matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            (".aws", "credentials")
+                | (".aws", "config")
+                | (".kube", "config")
+                | (".docker", "config.json")
+                | ("library", "keychains")
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_owner(owner: &str) -> AppResult<()> {
@@ -2667,6 +2767,152 @@ mod tests {
             access.owner_source_queue_len("main", GrantSource::Child)
                 <= MAX_CHILD_GRANTS_PER_OWNER * 2
         );
+    }
+
+    #[test]
+    fn drag_drop_grant_authorizes_only_target_file_and_rejects_sibling_and_directory() {
+        let temp = temp_dir();
+        let dropped = temp.path().join("dropped.md");
+        let sibling = temp.path().join("sibling-secret.md");
+        let subdir = temp.path().join("subdir");
+        std::fs::write(&dropped, b"# dropped").unwrap();
+        std::fs::write(&sibling, b"secret").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+
+        let access = AccessRegistry::default();
+
+        // Positive case: regular dropped file receives a single-file read-only DragDrop grant.
+        let grant = access
+            .grant_existing("main", &dropped, false, GrantSource::DragDrop)
+            .expect("regular file must be granted via DragDrop");
+        let (resolved_path, writable, source) = access
+            .resolve_with_source("main", &grant.path, &grant.grant_id, false, Some(false))
+            .expect("dropped file grant must resolve for target window");
+        assert_eq!(resolved_path, std::fs::canonicalize(&dropped).unwrap());
+        assert!(!writable);
+        assert_eq!(source, GrantSource::DragDrop);
+
+        // Negative case 1: sibling file in the same directory is rejected.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    sibling.to_str().unwrap(),
+                    &grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Negative case 2: parent directory cannot be accessed or used for grant_child.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    temp.path().to_str().unwrap(),
+                    &grant.grant_id,
+                    false,
+                    Some(true)
+                )
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+        assert!(access
+            .grant_child("main", &grant.grant_id, temp.path(), &sibling)
+            .is_err());
+
+        // Negative case 3: another window cannot reuse main's DragDrop grant.
+        assert_eq!(
+            access
+                .resolve(
+                    "document-2",
+                    &grant.path,
+                    &grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Negative case 4: directories cannot be granted via DragDrop.
+        assert_eq!(
+            access
+                .grant_existing("main", &subdir, false, GrantSource::DragDrop)
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+
+        // Negative case 5: nonexistent paths are rejected.
+        let missing = temp.path().join("does-not-exist.md");
+        assert!(access
+            .grant_existing("main", &missing, false, GrantSource::DragDrop)
+            .is_err());
+    }
+
+    #[test]
+    fn drag_drop_grant_blocks_sensitive_credential_paths_and_symlinks() {
+        let temp = temp_dir();
+        let ssh_dir = temp.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_config = ssh_dir.join("config");
+        std::fs::write(&ssh_config, b"Host example\n").unwrap();
+
+        let access = AccessRegistry::default();
+        assert_eq!(
+            access
+                .grant_existing("main", &ssh_config, false, GrantSource::DragDrop)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Dangling symlink must be rejected.
+            let dangling = temp.path().join("dangling.md");
+            symlink(temp.path().join("missing-target.md"), &dangling).unwrap();
+            assert_eq!(
+                access
+                    .grant_existing("main", &dangling, false, GrantSource::DragDrop)
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+
+            // Symlink pointing to sensitive credential directory must be rejected after canonicalize.
+            let ssh_link = temp.path().join("innocent-note.md");
+            symlink(&ssh_config, &ssh_link).unwrap();
+            assert_eq!(
+                access
+                    .grant_existing("main", &ssh_link, false, GrantSource::DragDrop)
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+
+            // Symlink pointing to /etc/passwd must be rejected.
+            let etc_passwd = Path::new("/etc/passwd");
+            if etc_passwd.is_file() {
+                let passwd_link = temp.path().join("system-link.txt");
+                symlink(etc_passwd, &passwd_link).unwrap();
+                assert_eq!(
+                    access
+                        .grant_existing("main", &passwd_link, false, GrantSource::DragDrop)
+                        .unwrap_err()
+                        .code,
+                    codes::ACCESS_DENIED
+                );
+            }
+        }
     }
 
     #[test]

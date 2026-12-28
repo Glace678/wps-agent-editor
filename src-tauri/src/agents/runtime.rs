@@ -3,6 +3,7 @@ pub use agent_turn::run_agent_chat;
 mod team_task;
 pub use team_task::run_multi_agent_task;
 mod collaboration;
+pub mod coordinated_edit;
 mod document_tools;
 use collaboration::*;
 mod delegation;
@@ -540,6 +541,29 @@ impl AgentRuntime {
         }
         emit_cancel()?;
         Ok(true)
+    }
+
+    pub fn cancel_all_runs(&self) -> usize {
+        let removed_runs = {
+            let mut runs = self.active_runs.lock();
+            runs.drain().collect::<Vec<_>>()
+        };
+        for (_, run) in &removed_runs {
+            run.cancellation.cancel();
+            run.forwarder.abort();
+        }
+
+        let pending = {
+            let mut commands = self.pending_documents.lock();
+            commands
+                .drain()
+                .map(|(_, pending)| pending)
+                .collect::<Vec<_>>()
+        };
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
+        }
+        removed_runs.len()
     }
 
     pub fn cancel_window_runs(&self, window_label: &str) -> usize {

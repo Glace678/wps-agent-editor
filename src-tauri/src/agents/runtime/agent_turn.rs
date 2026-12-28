@@ -200,8 +200,24 @@ pub async fn run_agent_chat(
         }
 
         let mut tool_entries = Vec::with_capacity(calls.len());
-        for (call_idx, call) in calls.into_iter().enumerate() {
+        let mut round_ledger = coordinated_edit::ExecutionLedger::new(run_id);
+        let mut round_aborted_index: Option<usize> = None;
+        let total_calls = calls.len();
+        let mut calls_iter = calls.into_iter().enumerate();
+        while let Some((call_idx, call)) = calls_iter.next() {
             if cancellation.is_cancelled() {
+                if round_ledger.has_applied_writes() {
+                    round_ledger.mark_skipped_from(
+                        0,
+                        Some(coordinated_edit::ERR_CANCELLED),
+                        Some("Operation was cancelled"),
+                    );
+                    let mut ledger_event =
+                        AgentCollaborationEvent::new(run_id, "document-execution-ledger")
+                            .for_agent(agent);
+                    ledger_event.result = Some(round_ledger.to_value());
+                    let _ = runtime.emit_event(window, instance_id, &ledger_event);
+                }
                 return Err(provider::cancelled_error());
             }
             ensure_json_size(
@@ -209,13 +225,23 @@ pub async fn run_agent_chat(
                 MAX_TOOL_ARGUMENT_CHARS,
                 "Tool arguments",
             )?;
-            let result = if is_document_tool(&call.tool) {
+            let is_doc_tool = is_document_tool(&call.tool);
+            let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
+            let target_path_label = call
+                .args
+                .get("targetPath")
+                .or_else(|| call.args.get("path"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("active:{}", window.label()));
+
+            let tool_outcome: AppResult<Value> = if is_doc_tool {
                 runtime
                     .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
-                    .await?
+                    .await
             } else if is_reference_tool(&call.tool) {
                 reference_tools::execute_reference_tool(runtime, files, window, &call, cancellation)
-                    .await?
+                    .await
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
                     Some(capability) => {
@@ -233,18 +259,104 @@ pub async fn run_agent_chat(
                             &call,
                             capability,
                         )
-                        .await?
+                        .await
                     }
-                    None => json!({
+                    None => Ok(json!({
                         "success": false,
                         "error": "delegate_task is not available outside a multi-agent collaboration",
-                    }),
+                    })),
                 }
             } else {
-                json!({
+                Ok(json!({
                     "success": false,
                     "error": format!("Unsupported tool: {}", call.tool)
-                })
+                }))
+            };
+
+            let result = match tool_outcome {
+                Ok(val) => {
+                    if is_doc_tool {
+                        record_doc_tool_result_in_ledger(
+                            &mut round_ledger,
+                            &target_path_label,
+                            is_write_doc_tool,
+                            &val,
+                        );
+                    }
+                    val
+                }
+                Err(error) => {
+                    if error.code == codes::CANCELLED {
+                        if round_ledger.has_applied_writes() {
+                            let mut ledger_event =
+                                AgentCollaborationEvent::new(run_id, "document-execution-ledger")
+                                    .for_agent(agent);
+                            ledger_event.result = Some(round_ledger.to_value());
+                            let _ = runtime.emit_event(window, instance_id, &ledger_event);
+                        }
+                        return Err(error);
+                    }
+                    if is_doc_tool && is_recoverable_doc_tool_error(&error) {
+                        let error_code = map_app_error_to_ledger_code(&error);
+                        let entry_idx =
+                            round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                                path_key: target_path_label.clone(),
+                                path: target_path_label.clone(),
+                                role: if is_write_doc_tool {
+                                    coordinated_edit::FileRole::WriteTarget
+                                } else {
+                                    coordinated_edit::FileRole::ReadOnlySource
+                                },
+                                status: coordinated_edit::FileExecutionStatus::Planned,
+                                base_revision: None,
+                                new_revision: None,
+                                rollback_token: None,
+                                error_code: None,
+                                error_message: None,
+                                post_commit_warnings: Vec::new(),
+                            });
+                        round_ledger.mark_failed(entry_idx, error_code, error.message.clone());
+                        // Mark all remaining unexecuted write calls in this round as skipped
+                        // so the ledger transparently reports partialSuccess without losing prior state.
+                        for (_, remaining_call) in calls_iter.by_ref() {
+                            if document_tools::is_document_write_tool(&remaining_call.tool) {
+                                let rem_path = remaining_call
+                                    .args
+                                    .get("targetPath")
+                                    .or_else(|| remaining_call.args.get("path"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("active:{}", window.label()));
+                                round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                                    path_key: rem_path.clone(),
+                                    path: rem_path,
+                                    role: coordinated_edit::FileRole::WriteTarget,
+                                    status: coordinated_edit::FileExecutionStatus::Skipped,
+                                    base_revision: None,
+                                    new_revision: None,
+                                    rollback_token: None,
+                                    error_code: None,
+                                    error_message: Some(
+                                        "Skipped due to earlier target failure in round".to_owned(),
+                                    ),
+                                    post_commit_warnings: Vec::new(),
+                                });
+                            }
+                        }
+                        round_ledger.recompute_partial_success();
+                        round_aborted_index = Some(call_idx);
+                        json!({
+                            "success": false,
+                            "changed": false,
+                            "errorCode": error_code,
+                            "error": error.message,
+                            "partialSuccess": round_ledger.partial_success,
+                            "executionLedger": round_ledger.to_value(),
+                        })
+                    } else {
+                        return Err(error);
+                    }
+                }
             };
             // Encode >2^53 integers as strings before the result is emitted over
             // IPC, stored, or echoed to the model (wps_03 D10).
@@ -263,7 +375,7 @@ pub async fn run_agent_chat(
             tool_event.result = Some(result.clone());
             runtime.emit_event(window, instance_id, &tool_event)?;
             let args_summary = summarize_tool_args(&safe_args, MAX_TOOL_ARGS_SUMMARY_CHARS);
-            if is_document_tool(&call.tool) {
+            if is_doc_tool {
                 executed_tools.push(ExecutedToolCall {
                     tool: call.tool.clone(),
                     args: safe_args,
@@ -276,6 +388,15 @@ pub async fn run_agent_chat(
                 args_summary,
                 result,
             });
+            if round_aborted_index.is_some() {
+                break;
+            }
+        }
+        if total_calls > 1 && round_ledger.partial_success {
+            let mut ledger_event =
+                AgentCollaborationEvent::new(run_id, "document-execution-ledger").for_agent(agent);
+            ledger_event.result = Some(round_ledger.to_value());
+            runtime.emit_event(window, instance_id, &ledger_event)?;
         }
         let tool_context = build_tool_context(&tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
         provider_messages.push(ProviderMessage {
@@ -310,6 +431,109 @@ pub async fn run_agent_chat(
     Ok(result)
 }
 
+fn is_recoverable_doc_tool_error(error: &AppError) -> bool {
+    matches!(
+        error.code.as_str(),
+        codes::ACCESS_DENIED
+            | codes::PERMISSION_DENIED
+            | codes::DOCUMENT_REQUEST_EXPIRED
+            | codes::NOT_FOUND
+            | codes::UNSUPPORTED
+    )
+}
+
+fn map_app_error_to_ledger_code(error: &AppError) -> &'static str {
+    match error.code.as_str() {
+        codes::ACCESS_DENIED | codes::PERMISSION_DENIED => coordinated_edit::ERR_ACCESS_DENIED,
+        codes::CANCELLED => coordinated_edit::ERR_CANCELLED,
+        codes::UNSUPPORTED => coordinated_edit::ERR_UNSUPPORTED_INACTIVE_FORMAT,
+        _ => coordinated_edit::ERR_IO_FAILURE,
+    }
+}
+
+fn record_doc_tool_result_in_ledger(
+    ledger: &mut coordinated_edit::ExecutionLedger,
+    target_path: &str,
+    is_write_tool: bool,
+    result: &Value,
+) {
+    let role = if is_write_tool {
+        coordinated_edit::FileRole::WriteTarget
+    } else {
+        coordinated_edit::FileRole::ReadOnlySource
+    };
+    let success = result
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let base_revision = result.get("baseRevision").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_str().map(str::to_owned))
+    });
+    let new_revision = result.get("revision").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_str().map(str::to_owned))
+    });
+    let rollback_token = result
+        .get("rollbackToken")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let error_code = result
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            if !success {
+                result.get("error").and_then(Value::as_str).map(|err| {
+                    if err.contains("READ_ONLY_PRESENTATION") {
+                        coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned()
+                    } else if err.to_ascii_lowercase().contains("revision conflict") {
+                        coordinated_edit::ERR_REVISION_CONFLICT.to_owned()
+                    } else {
+                        err.to_owned()
+                    }
+                })
+            } else {
+                None
+            }
+        });
+    let error_message = if !success {
+        result
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    let status = if !is_write_tool {
+        if success {
+            coordinated_edit::FileExecutionStatus::Planned
+        } else {
+            coordinated_edit::FileExecutionStatus::Failed
+        }
+    } else if success {
+        coordinated_edit::FileExecutionStatus::Applied
+    } else {
+        coordinated_edit::FileExecutionStatus::Failed
+    };
+
+    ledger.push_entry(coordinated_edit::FileExecutionEntry {
+        path_key: target_path.to_owned(),
+        path: target_path.to_owned(),
+        role,
+        status,
+        base_revision,
+        new_revision,
+        rollback_token,
+        error_code,
+        error_message,
+        post_commit_warnings: Vec::new(),
+    });
+}
+
 struct ToolContextEntry {
     index: usize,
     tool: String,
@@ -322,6 +546,7 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "grantId",
     "parentGrantId",
     "relativePath",
+    "targetPath",
     "sheet",
     "startRow",
     "maxRows",
@@ -347,6 +572,10 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "success",
     "error",
     "code",
+    "errorCode",
+    "partialSuccess",
+    "rollbackToken",
+    "executionLedger",
     "agentId",
     "agentName",
     "providerId",

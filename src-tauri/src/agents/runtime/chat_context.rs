@@ -995,6 +995,8 @@ pub(super) fn build_document_command(
     operation_id: &str,
 ) -> AppResult<Value> {
     let mut command = build_document_command_body(&call.tool, &call.args, true, None)?;
+    copy_optional_string(&call.args, &mut command, "targetPath")?;
+    copy_optional_u64(&call.args, &mut command, "baseRevision")?;
     command.insert(
         "operationId".to_owned(),
         Value::String(operation_id.to_owned()),

@@ -1831,6 +1831,42 @@ async fn cancel_window_runs_clears_active_runs_pending_docs_and_unblocks_documen
 }
 
 #[tokio::test]
+async fn cancel_all_runs_cancels_every_window_and_unblocks_pending_documents() {
+    let runtime = Arc::new(AgentRuntime::default());
+    let run_a = runtime
+        .begin_run("run-quit-a", "main", Channel::new(|_| Ok(())))
+        .unwrap();
+    let run_b = runtime
+        .begin_run("run-quit-b", "doc-1", Channel::new(|_| Ok(())))
+        .unwrap();
+    let cancel_a = run_a.cancellation().clone();
+    let cancel_b = run_b.cancellation().clone();
+
+    let (tx, rx) = oneshot::channel();
+    let (wait_tx, _wait_rx) = watch::channel(document_tools::ApprovalWaitSignal::Resumed);
+    runtime.pending_documents.lock().insert(
+        "req-quit-all".to_owned(),
+        PendingDocumentCommand {
+            run_id: run_a.run_id().to_owned(),
+            instance_id: run_a.instance_id(),
+            window_label: "main".to_owned(),
+            operation_id: "op-quit-all".to_owned(),
+            sender: tx,
+            approval_wait_tx: wait_tx,
+        },
+    );
+
+    assert_eq!(runtime.cancel_all_runs(), 2);
+    assert!(runtime.active_runs.lock().is_empty());
+    assert!(runtime.pending_documents.lock().is_empty());
+    assert!(cancel_a.is_cancelled());
+    assert!(cancel_b.is_cancelled());
+    let doc_result = rx.await.expect("pending document channel resolved");
+    assert!(matches!(doc_result, Err(err) if err.code == codes::CANCELLED));
+    assert_eq!(runtime.cancel_all_runs(), 0);
+}
+
+#[tokio::test]
 async fn cancel_window_runs_preserves_document_lock_entry_while_cancel_window_removes_it() {
     let runtime = AgentRuntime::default();
     let first_run = runtime
