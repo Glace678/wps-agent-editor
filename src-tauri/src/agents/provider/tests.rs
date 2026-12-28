@@ -110,7 +110,7 @@ async fn retains_last_delta_and_usage_when_provider_ends_without_a_separator() {
     let response = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"🌍\"}}],",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"🌍\"},\"finish_reason\":\"stop\"}],",
         "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}",
     );
     let address = serve_once(response.as_bytes(), None);
@@ -235,28 +235,31 @@ fn extracts_openai_cache_usage() {
 
 #[test]
 fn assembles_openai_sse_deltas_and_final_usage() {
-    let (text, reasoning, usage) = parse_openai_events(vec![
-        (
-            "message".to_owned(),
-            json!({ "choices": [{ "delta": { "content": "Hel" } }] }),
-        ),
-        (
-            "message".to_owned(),
-            json!({ "choices": [{ "delta": { "content": "lo" } }] }),
-        ),
-        (
-            "message".to_owned(),
-            json!({
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "total_tokens": 12,
-                    "prompt_tokens_details": { "cached_tokens": 4 }
-                }
-            }),
-        ),
-    ])
+    let (text, reasoning, usage) = parse_openai_events(
+        vec![
+            (
+                "message".to_owned(),
+                json!({ "choices": [{ "delta": { "content": "Hel" } }] }),
+            ),
+            (
+                "message".to_owned(),
+                json!({ "choices": [{ "delta": { "content": "lo" } }] }),
+            ),
+            (
+                "message".to_owned(),
+                json!({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 2,
+                        "total_tokens": 12,
+                        "prompt_tokens_details": { "cached_tokens": 4 }
+                    }
+                }),
+            ),
+        ],
+        true,
+    )
     .unwrap();
     assert_eq!(text, "Hello");
     assert_eq!(reasoning, None);
@@ -292,6 +295,7 @@ fn assembles_anthropic_sse_and_cache_usage() {
                 "usage": { "output_tokens": 4 }
             }),
         ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
     ])
     .unwrap();
     assert_eq!(text, "answer");
@@ -819,24 +823,30 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
 
 #[test]
 fn ignores_null_error_fields_across_provider_payloads() {
-    let (openai_text, _, _) = parse_openai_events(vec![(
-        "message".to_owned(),
-        json!({
-            "error": null,
-            "choices": [{ "delta": { "content": "ok-openai" } }]
-        }),
-    )])
+    let (openai_text, _, _) = parse_openai_events(
+        vec![(
+            "message".to_owned(),
+            json!({
+                "error": null,
+                "choices": [{ "delta": { "content": "ok-openai" } }]
+            }),
+        )],
+        true,
+    )
     .unwrap();
     assert_eq!(openai_text, "ok-openai");
 
-    let (anthropic_text, _) = parse_anthropic_events(vec![(
-        "content_block_delta".to_owned(),
-        json!({
-            "type": "content_block_delta",
-            "error": null,
-            "delta": { "type": "text_delta", "text": "ok-anthropic" }
-        }),
-    )])
+    let (anthropic_text, _) = parse_anthropic_events(vec![
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "error": null,
+                "delta": { "type": "text_delta", "text": "ok-anthropic" }
+            }),
+        ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
+    ])
     .unwrap();
     assert_eq!(anthropic_text, "ok-anthropic");
 
@@ -844,7 +854,10 @@ fn ignores_null_error_fields_across_provider_payloads() {
         "message".to_owned(),
         json!({
             "error": null,
-            "candidates": [{ "content": { "parts": [{ "text": "ok-google" }] } }]
+            "candidates": [{
+                "content": { "parts": [{ "text": "ok-google" }] },
+                "finishReason": "STOP"
+            }]
         }),
     )])
     .unwrap();
@@ -879,6 +892,7 @@ fn anthropic_stream_usage_gates_cache_miss_tokens_on_measured() {
                 "usage": { "output_tokens": 8 }
             }),
         ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
     ])
     .unwrap();
     assert_eq!(text, "hello");
@@ -915,6 +929,7 @@ fn anthropic_stream_usage_gates_cache_miss_tokens_on_measured() {
                 }
             }),
         ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
     ])
     .unwrap();
     assert!(measured_later.measured);
@@ -945,7 +960,10 @@ fn google_stream_merges_partial_usage_metadata_chunks() {
         (
             "message".to_owned(),
             json!({
-                "candidates": [{ "content": { "parts": [{ "text": "lo" }] } }],
+                "candidates": [{
+                    "content": { "parts": [{ "text": "lo" }] },
+                    "finishReason": "STOP"
+                }],
                 "usageMetadata": {
                     "candidatesTokenCount": 30
                 }
@@ -2188,10 +2206,10 @@ async fn sse_interleaved_keepalives_complete_and_reset_idle_deadline_on_substant
         elapsed > idle_window,
         "test stream should span longer than one idle window ({idle_window:?}), took {elapsed:?}"
     );
-    let ProviderPayload::Events(events) = payload else {
+    let ProviderPayload::Events { events, saw_done } = payload else {
         panic!("expected SSE events payload");
     };
-    let (text, _, _) = parse_openai_events(events).unwrap();
+    let (text, _, _) = parse_openai_events(events, saw_done).unwrap();
     assert_eq!(text, "Hello!");
 }
 
@@ -2375,7 +2393,10 @@ fn google_two_turn_zero_hit_then_cached_reports_accurate_cumulative_hit_rate() {
     let (_, stream_turn1) = parse_google_events(vec![(
         String::new(),
         json!({
-            "candidates": [{ "content": { "parts": [{ "text": "Turn 1 answer" }] } }],
+            "candidates": [{
+                "content": { "parts": [{ "text": "Turn 1 answer" }] },
+                "finishReason": "STOP"
+            }],
             "usageMetadata": {
                 "promptTokenCount": 10_000,
                 "candidatesTokenCount": 200
@@ -2400,7 +2421,10 @@ fn google_two_turn_zero_hit_then_cached_reports_accurate_cumulative_hit_rate() {
         (
             String::new(),
             json!({
-                "candidates": [{ "content": { "parts": [{ "text": "answer" }] } }],
+                "candidates": [{
+                    "content": { "parts": [{ "text": "answer" }] },
+                    "finishReason": "STOP"
+                }],
                 "usageMetadata": {
                     "promptTokenCount": 12_000,
                     "cachedContentTokenCount": 9_500,
@@ -2427,7 +2451,10 @@ fn google_two_turn_zero_hit_then_cached_reports_accurate_cumulative_hit_rate() {
     let (_, empty_stream_usage) = parse_google_events(vec![(
         String::new(),
         json!({
-            "candidates": [{ "content": { "parts": [{ "text": "ok" }] } }],
+            "candidates": [{
+                "content": { "parts": [{ "text": "ok" }] },
+                "finishReason": "STOP"
+            }],
             "usageMetadata": {
                 "promptTokenCount": 0,
                 "candidatesTokenCount": 5
@@ -2966,7 +2993,7 @@ async fn probe_r3_five_trial_twenty_turn_ab_preserves_cache_hits() {
                         completion_usage = Some(anthropic_usage(val.get("usage")));
                         break;
                     }
-                    Ok(ProviderPayload::Events(_)) => unreachable!(),
+                    Ok(ProviderPayload::Events { .. }) => unreachable!(),
                     Err(err) => {
                         let rejected = detect_rejected_anthropic_features(&err, &body, unsupported);
                         assert!(
