@@ -91,7 +91,7 @@ pub async fn files_list(
     .await
 }
 
-fn resolve_open_target(
+pub(crate) fn resolve_open_target(
     access: &crate::files::access::AccessRegistry,
     owner: &str,
     path: &str,
@@ -533,7 +533,10 @@ pub(super) fn resolve_session_path(
     // and legacy .doc/.odt -> .docx saves switch the active tab to the newly
     // saved path while still holding its SaveDialog grant (and the check below
     // verifies the file actually exists on disk).
-    if matches!(source, GrantSource::Attachment | GrantSource::Startup) {
+    if matches!(
+        source,
+        GrantSource::Attachment | GrantSource::Startup | GrantSource::DragDrop
+    ) {
         return Err(AppError::new(
             crate::error::codes::ACCESS_DENIED,
             "Attachment and transient startup grants cannot be persisted in the file session",
@@ -751,6 +754,8 @@ where
     crate::documents::converter::evict_prepare_cache_path(&new_path);
     agent_runtime.evict_attachment_cache_for_path(&old_path);
     agent_runtime.evict_attachment_cache_for_path(&new_path);
+    crate::documents::index::evict_document_index_for_path(&old_path);
+    crate::documents::index::evict_document_index_for_path(&new_path);
 
     if let Some(granted) = granted {
         result.path = Some(granted.path);
@@ -964,6 +969,7 @@ where
         files.access.revoke_path_all_owners(file);
         crate::documents::converter::evict_prepare_cache_path(file);
         agent_runtime.evict_attachment_cache_for_path(file);
+        crate::documents::index::evict_document_index_for_path(file);
         let recent = match files.recent.remove(file).await {
             Ok(entries) => Some(entries),
             Err(error) => {
@@ -1310,6 +1316,7 @@ async fn restore_file_history_for_owner_with_notifier(
     if outcome.restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
         agent_runtime.evict_attachment_cache_for_path(&file);
+        crate::documents::index::evict_document_index_for_path(&file);
     }
     drop(_path_guard);
     if outcome.restored {

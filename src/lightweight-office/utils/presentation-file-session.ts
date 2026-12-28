@@ -1,3 +1,4 @@
+import { PPT_HISTORY_BUDGETS, resolveCacheBudget } from '@/lib/memory-tier'
 import type { FileStatInfo } from '@/types/generated/FileStatInfo'
 import type { PresentationEditOperation, PresentationEditRequest, PresentationEditResult } from '@/types/presentation'
 import { copyBinaryData, resolvePresentationSavePath } from './presentation-viewer-constants'
@@ -32,8 +33,8 @@ export interface PresentationHistoryOptions {
   maxBytes?: number
 }
 
-export const DEFAULT_PRESENTATION_HISTORY_MAX_ENTRIES = 20
-export const DEFAULT_PRESENTATION_HISTORY_MAX_BYTES = 64 * 1024 * 1024
+export const DEFAULT_PRESENTATION_HISTORY_MAX_ENTRIES = PPT_HISTORY_BUDGETS.high.maxEntries
+export const DEFAULT_PRESENTATION_HISTORY_MAX_BYTES = PPT_HISTORY_BUDGETS.high.maxBytes
 
 /** One opening of one document. Even opening the same path again creates a different owner. */
 export class PresentationFileSession {
@@ -56,8 +57,16 @@ export class PresentationFileSession {
 
   constructor(readonly path: string, options?: PresentationHistoryOptions) {
     this.target = resolvePresentationSavePath(path)
-    this.maxHistoryEntries = Math.max(2, options?.maxEntries ?? DEFAULT_PRESENTATION_HISTORY_MAX_ENTRIES)
-    this.maxHistoryBytes = Math.max(1, options?.maxBytes ?? DEFAULT_PRESENTATION_HISTORY_MAX_BYTES)
+    const tierBudget = resolveCacheBudget(PPT_HISTORY_BUDGETS)
+    this.maxHistoryEntries = Math.max(2, options?.maxEntries ?? tierBudget.maxEntries)
+    this.maxHistoryBytes = Math.max(1, options?.maxBytes ?? tierBudget.maxBytes)
+  }
+
+  get historyBudget(): { readonly maxEntries: number; readonly maxBytes: number } {
+    return {
+      maxEntries: this.maxHistoryEntries,
+      maxBytes: this.maxHistoryBytes,
+    }
   }
 
   get targetPath(): string {

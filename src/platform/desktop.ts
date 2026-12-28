@@ -40,7 +40,6 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
-import { notifyFileMutated, setBackendIdleCacheEvictor } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -272,6 +271,30 @@ function detectPlatform(): DesktopPlatform {
 
 const platform = detectPlatform()
 
+export type DesktopFileMutationListener = (filePath: string) => void
+
+const desktopFileMutationListeners = new Set<DesktopFileMutationListener>()
+
+export function subscribeDesktopFileMutation(listener: DesktopFileMutationListener): () => void {
+  desktopFileMutationListeners.add(listener)
+  return () => {
+    desktopFileMutationListeners.delete(listener)
+  }
+}
+
+function emitDesktopFileMutation(filePath: string): void {
+  if (!filePath) {
+    return
+  }
+  for (const listener of [...desktopFileMutationListeners]) {
+    try {
+      listener(filePath)
+    } catch (error: unknown) {
+      console.error('[desktop] file mutation listener failed:', error)
+    }
+  }
+}
+
 const files: FilesApi = {
   async list(dirPath) {
     const value = await invokeDesktop<unknown>(DESKTOP_COMMANDS.files.list, accessArgs(dirPath))
@@ -382,11 +405,11 @@ const files: FilesApi = {
     )
     if (result.success) {
       forgetFileGrant(filePath)
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     const normalized = fileMutationResult(result, 'files.rename')
     if (normalized.success && normalized.path && normalized.path !== filePath) {
-      notifyFileMutated(normalized.path)
+      emitDesktopFileMutation(normalized.path)
     }
     return normalized
   },
@@ -397,7 +420,7 @@ const files: FilesApi = {
     )
     if (result.success) {
       forgetFileGrant(filePath)
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     return fileMutationResult(result, 'files.delete')
   },
@@ -456,7 +479,7 @@ const files: FilesApi = {
       throw new AppError({ code: 'invalid-response', message: 'files.historyRestore returned invalid data', details: value })
     }
     if (value.success) {
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     const historyWarning = extractHistoryWarning(value)
     const result: FileHistoryRestoreResult = {
@@ -786,10 +809,12 @@ const documents: DocumentsApi = {
   },
 }
 
-setBackendIdleCacheEvictor(() => {
-  if (!isTauriAvailable()) return
+export function evictDesktopBackendIdleCaches(): Promise<{ success: boolean }> | undefined {
+  if (!isTauriAvailable()) {
+    return undefined
+  }
   return documents.evictIdleCaches()
-})
+}
 
 const agents: AgentsApi = {
   list: async () => {

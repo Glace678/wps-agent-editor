@@ -311,6 +311,7 @@ pub(crate) async fn save_binary_and_seed_cache(
     let history_warning = history.write_with_snapshot(path, data).await?;
     converter::seed_word_cache(path, data).await;
     agent_runtime.evict_attachment_cache_for_path(path);
+    crate::documents::index::evict_document_index_for_path(path);
     Ok(history_warning)
 }
 
@@ -384,6 +385,7 @@ async fn save_binary_with_grant_resolved(
     let history_warning = files.history.write_with_snapshot(&path, data).await?;
     converter::seed_word_cache(&path, data).await;
     agent_runtime.evict_attachment_cache_for_path(&path);
+    crate::documents::index::evict_document_index_for_path(&path);
     if let Err(error) = files
         .access
         .promote_save_dialog_to_current_document(owner, grant_id)
@@ -489,6 +491,7 @@ async fn save_text_with_grant_resolved(
         .write_with_snapshot_owned(&resolved, data)
         .await?;
     agent_runtime.evict_attachment_cache_for_path(&resolved);
+    crate::documents::index::evict_document_index_for_path(&resolved);
     if let Err(error) = files
         .access
         .promote_save_dialog_to_current_document(owner, grant_id)
