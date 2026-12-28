@@ -1,5 +1,6 @@
 import type { ProviderReasoningEffort } from './provider'
 import type { DocumentEngine, DocumentPosition, DocumentRange } from './document'
+import type { ConversationToolCall } from './generated'
 
 export type AgentReasoningSelection =
   | { kind: 'auto' }
@@ -45,6 +46,8 @@ export interface ChatMessage {
   attachments?: AgentAttachment[]
   /** Display-only history, never grants access to an old file. */
   attachmentPreviews?: Array<Pick<AgentAttachment, 'name' | 'path'>>
+  /** Lightweight summary of tools executed for this assistant turn. */
+  toolCalls?: ConversationToolCall[]
   cacheUsage?: AgentCacheUsage
   /** Provider ID that produced this assistant turn (used to scope session cache metrics). */
   providerId?: string
@@ -54,6 +57,10 @@ export interface ChatMessage {
   streamingRunId?: string
   /** Owning run of this transient invocation; never persisted. */
   streamingOwnerRunId?: string
+  /** Renderer-only active tool round while streaming; never persisted. */
+  streamingRound?: string
+  /** Renderer-only unsanitized buffer for the active streaming round; never persisted. */
+  streamingRawContent?: string
 }
 
 /** Provider-reported prompt-cache usage. A rate is never estimated as measured. */

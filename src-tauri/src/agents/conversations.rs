@@ -34,6 +34,8 @@ pub(crate) const MAX_CONVERSATION_RECORD_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_MESSAGES_PER_CONVERSATION: usize = 10_000;
 pub(crate) const MAX_MESSAGE_CONTENT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
+pub(crate) const MAX_TOOL_CALLS_PER_MESSAGE: usize = 64;
+pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
 pub(crate) const MAX_STORED_CONVERSATIONS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -55,6 +57,19 @@ pub struct ConversationAttachment {
     pub path: String,
 }
 
+/// Lightweight summary of a tool executed during an assistant turn.
+/// Never persist raw tool arguments or document payloads here.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationToolCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub action: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
@@ -65,6 +80,9 @@ pub struct ConversationMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub attachments: Option<Vec<ConversationAttachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tool_calls: Option<Vec<ConversationToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub timestamp: Option<u64>,
@@ -930,6 +948,54 @@ fn validate_messages_within_caps(messages: &[ConversationMessage]) -> AppResult<
                 })));
             }
         }
+        if let Some(tool_calls) = &message.tool_calls {
+            if tool_calls.len() > MAX_TOOL_CALLS_PER_MESSAGE {
+                return Err(AppError::new(
+                    crate::error::codes::REQUEST_TOO_LARGE,
+                    format!("Message exceeds maximum of {MAX_TOOL_CALLS_PER_MESSAGE} tool calls"),
+                )
+                .with_details(serde_json::json!({
+                    "kind": "message-tool-calls",
+                    "messageIndex": index,
+                    "actualCount": tool_calls.len(),
+                    "limitCount": MAX_TOOL_CALLS_PER_MESSAGE,
+                })));
+            }
+            for (tool_index, call) in tool_calls.iter().enumerate() {
+                if call.tool.len() > MAX_TOOL_NAME_BYTES {
+                    return Err(AppError::new(
+                        crate::error::codes::REQUEST_TOO_LARGE,
+                        format!(
+                            "Tool call name exceeds maximum size of {MAX_TOOL_NAME_BYTES} bytes"
+                        ),
+                    )
+                    .with_details(serde_json::json!({
+                        "kind": "message-tool-name",
+                        "messageIndex": index,
+                        "toolIndex": tool_index,
+                        "actualBytes": call.tool.len(),
+                        "limitBytes": MAX_TOOL_NAME_BYTES,
+                    })));
+                }
+                if let Some(action) = &call.action {
+                    if action.len() > MAX_TOOL_NAME_BYTES {
+                        return Err(AppError::new(
+                            crate::error::codes::REQUEST_TOO_LARGE,
+                            format!(
+                                "Tool call action exceeds maximum size of {MAX_TOOL_NAME_BYTES} bytes"
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "kind": "message-tool-action",
+                            "messageIndex": index,
+                            "toolIndex": tool_index,
+                            "actualBytes": action.len(),
+                            "limitBytes": MAX_TOOL_NAME_BYTES,
+                        })));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1077,6 +1143,7 @@ mod concurrency_tests {
                         role: ChatRole::User,
                         content: format!("hello {index}"),
                         attachments: None,
+                        tool_calls: None,
                         timestamp: Some(1_700_000_000_000 + index as u64),
                     }],
                 })
@@ -1136,6 +1203,7 @@ mod concurrency_tests {
                     role: ChatRole::User,
                     content: "interleaved save".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                 }],
             })
@@ -1187,6 +1255,7 @@ mod concurrency_tests {
             role: ChatRole::User,
             content: "Local continuation message".into(),
             attachments: None,
+            tool_calls: None,
             timestamp: Some(1_700_000_000_999),
         });
 
@@ -1244,12 +1313,17 @@ mod concurrency_tests {
                         name: "doc.docx".into(),
                         path: "doc.docx".into(),
                     }]),
+                    tool_calls: None,
                     timestamp: Some(1_700_000_000_100),
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
                     content: "World".into(),
                     attachments: None,
+                    tool_calls: Some(vec![ConversationToolCall {
+                        tool: "read_document".into(),
+                        action: None,
+                    }]),
                     timestamp: None,
                 },
             ],

@@ -339,6 +339,7 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
             let content = extract_content(payload.get("content")?);
             (!content.trim().is_empty()).then_some(ConversationMessage {
                 attachments: None,
+                tool_calls: None,
                 role,
                 content,
                 timestamp: None,
@@ -348,6 +349,7 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
             let content = extract_content(payload.get("content")?);
             (!content.trim().is_empty()).then_some(ConversationMessage {
                 attachments: None,
+                tool_calls: None,
                 role: ChatRole::Assistant,
                 content,
                 timestamp: None,
@@ -366,6 +368,7 @@ fn event_message(payload: &Value) -> Option<ConversationMessage> {
     let content = payload.get("message").and_then(Value::as_str)?.to_owned();
     (!content.trim().is_empty()).then_some(ConversationMessage {
         attachments: None,
+        tool_calls: None,
         role,
         content,
         timestamp: None,

@@ -1,6 +1,6 @@
 import { AppError, errorMessage } from '@/platform/app-error'
-import type { ChatMessage } from '@/types/agent'
-import type { ConversationMessage } from '@/types/generated'
+import type { AgentCollaborationEvent, ChatMessage } from '@/types/agent'
+import type { ConversationMessage, ConversationToolCall } from '@/types/generated'
 
 export type TaskStatusTone = 'idle' | 'running' | 'success' | 'stopped' | 'error'
 
@@ -40,6 +40,44 @@ export function formatInvocationStreamKey(agentId: string, invocationToken: stri
   return `inv:${agentId}:${invocationToken}`
 }
 
+export interface ParsedStreamOperation {
+  streamKey: string
+  round?: string
+}
+
+/**
+ * Parses `stream:{agentId}:{invocationToken}:{round}` from the trailing two
+ * colons so agent IDs that contain colons (e.g. `team:writer`) remain intact
+ * and match `inv:${agentId}:${invocationToken}` on completion while preserving
+ * the active `round` for per-round stream buffer isolation.
+ */
+export function parseStreamOperation(
+  operationId: string | undefined,
+  fallbackRunId: string,
+): ParsedStreamOperation {
+  if (!operationId || !operationId.startsWith(STREAM_OPERATION_PREFIX)) {
+    return { streamKey: fallbackRunId }
+  }
+  const lastColon = operationId.lastIndexOf(':')
+  if (lastColon <= STREAM_OPERATION_PREFIX.length) {
+    return { streamKey: fallbackRunId }
+  }
+  const secondLastColon = operationId.lastIndexOf(':', lastColon - 1)
+  if (secondLastColon <= STREAM_OPERATION_PREFIX.length) {
+    return { streamKey: fallbackRunId }
+  }
+  const agentId = operationId.slice(STREAM_OPERATION_PREFIX.length, secondLastColon)
+  const invocationToken = operationId.slice(secondLastColon + 1, lastColon)
+  const round = operationId.slice(lastColon + 1)
+  if (!agentId || !invocationToken || !round) {
+    return { streamKey: fallbackRunId }
+  }
+  return {
+    streamKey: formatInvocationStreamKey(agentId, invocationToken),
+    round,
+  }
+}
+
 /**
  * Parses `stream:{agentId}:{invocationToken}:{round}` from the trailing two
  * colons so agent IDs that contain colons (e.g. `team:writer`) remain intact
@@ -49,24 +87,58 @@ export function parseStreamOperationKey(
   operationId: string | undefined,
   fallbackRunId: string,
 ): string {
-  if (!operationId || !operationId.startsWith(STREAM_OPERATION_PREFIX)) {
-    return fallbackRunId
+  return parseStreamOperation(operationId, fallbackRunId).streamKey
+}
+
+export function summarizeToolCalls(
+  toolCalls: readonly unknown[] | undefined,
+): ConversationToolCall[] | undefined {
+  if (!toolCalls?.length) return undefined
+  const summarized: ConversationToolCall[] = []
+  for (const entry of toolCalls) {
+    if (!entry || typeof entry !== 'object') continue
+    const candidate = entry as { tool?: unknown; action?: unknown }
+    if (typeof candidate.tool !== 'string' || !candidate.tool.trim()) continue
+    const action = typeof candidate.action === 'string' && candidate.action.trim()
+      ? candidate.action.trim()
+      : undefined
+    summarized.push(action ? { tool: candidate.tool.trim(), action } : { tool: candidate.tool.trim() })
   }
-  const lastColon = operationId.lastIndexOf(':')
-  if (lastColon <= STREAM_OPERATION_PREFIX.length) {
-    return fallbackRunId
+  return summarized.length > 0 ? summarized : undefined
+}
+
+export interface SingleAgentToolStatusLabels {
+  runningTool: (tool: string) => string
+  preparingDocumentOperation: string
+  documentOperationApplied: (action: string) => string
+  documentOperationRejected: (action: string) => string
+}
+
+export function shouldShowDocumentOperationBadge(
+  message: Pick<ChatMessage, 'role' | 'toolCalls'>,
+): boolean {
+  return message.role !== 'user' && Boolean(message.toolCalls?.length)
+}
+
+export function resolveSingleAgentToolStatus(
+  event: Pick<AgentCollaborationEvent, 'type' | 'tool' | 'action'>,
+  labels: SingleAgentToolStatusLabels,
+): string | null {
+  switch (event.type) {
+    case 'agent-tool': {
+      const tool = event.tool?.trim()
+      if (!tool || tool === 'delegate_task') return null
+      return labels.runningTool(tool)
+    }
+    case 'document-operation-prepared':
+      return labels.preparingDocumentOperation
+    case 'document-operation-applied':
+      return labels.documentOperationApplied(event.action?.trim() || event.tool?.trim() || '')
+    case 'document-operation-rejected':
+      return labels.documentOperationRejected(event.action?.trim() || event.tool?.trim() || '')
+    default:
+      return null
   }
-  const secondLastColon = operationId.lastIndexOf(':', lastColon - 1)
-  if (secondLastColon <= STREAM_OPERATION_PREFIX.length) {
-    return fallbackRunId
-  }
-  const agentId = operationId.slice(STREAM_OPERATION_PREFIX.length, secondLastColon)
-  const invocationToken = operationId.slice(secondLastColon + 1, lastColon)
-  const round = operationId.slice(lastColon + 1)
-  if (!agentId || !invocationToken || !round) {
-    return fallbackRunId
-  }
-  return formatInvocationStreamKey(agentId, invocationToken)
 }
 
 export function createStopIntentLatch(): StopIntentLatch {
@@ -118,11 +190,13 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
     if (message.streamingRunId) return []
     const previews = message.attachments ?? message.attachmentPreviews
     if (!message.content.trim() && !previews?.length) return []
+    const toolCalls = summarizeToolCalls(message.toolCalls)
     return [{
       role: message.role,
       content: message.content,
       timestamp: message.timestamp,
       attachments: previews?.map(({ name, path }) => ({ name, path })),
+      ...(toolCalls ? { toolCalls } : {}),
     }]
   })
 }
@@ -166,12 +240,14 @@ export async function settleSingleAgentTurn(
   let outcome: TurnSettlementOutcome
   try {
     const result = await params.executeChat()
+    const toolCalls = summarizeToolCalls(result.toolCalls)
     outcome = {
       kind: 'succeeded',
       toolCalls: result.toolCalls.length,
       message: {
         role: 'assistant',
         content: result.response,
+        ...(toolCalls ? { toolCalls } : {}),
         cacheUsage: result.cacheUsage,
         providerId: result.providerId,
         model: result.model,

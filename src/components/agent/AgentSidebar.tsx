@@ -33,10 +33,12 @@ import { TaskStatus } from './TaskStatus'
 import {
   createStopIntentLatch,
   formatInvocationStreamKey,
-  parseStreamOperationKey,
+  parseStreamOperation,
   persistedMessages,
   resolveAgentError,
+  resolveSingleAgentToolStatus,
   settleSingleAgentTurn,
+  summarizeToolCalls,
 } from '@/lib/agent-turn-settlement'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
@@ -91,6 +93,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     agentId: string
     streamKey: string
     runId: string
+    round?: string
     content: string
   }>>(new Map())
   const streamFlushRafRef = useRef<number | null>(null)
@@ -289,7 +292,8 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [collaborationMode, ensureProvidersLoaded, showCollaborationConfig])
 
   const handleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
-    // Skip storing collaboration timeline frames during single-agent chats.
+    // Skip storing collaboration timeline frames during single-agent chats,
+    // but surface real-time tool/document progress in TaskStatus for the active run.
     if (collaborationModeRef.current !== null) {
       pendingCollaborationEventsRef.current.push(event)
       if (typeof requestAnimationFrame === 'function') {
@@ -299,14 +303,24 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       } else {
         flushPendingCollaborationEvents()
       }
+    } else if (event.runId === useAgentStore.getState().activeRunId) {
+      const statusText = resolveSingleAgentToolStatus(event, {
+        runningTool: (tool) => t('agentUi.runningTool', { tool }),
+        preparingDocumentOperation: t('agentUi.preparingDocumentOperation'),
+        documentOperationApplied: (action) => t('agentUi.documentOperationApplied', { action }),
+        documentOperationRejected: (action) => t('agentUi.documentOperationRejected', { action }),
+      })
+      if (statusText) {
+        setTaskStatus(statusText, 'running')
+      }
     }
     if (event.type === 'agent-stream' && event.agentId && event.content) {
       // wps_06 E1: key per invocation so concurrent delegations to the same
       // peer do not interleave into one bubble. operationId form:
       // `stream:{agentId}:{invocationToken}:{round}` (right-aligned so colons
       // inside `agentId` remain intact).
-      const streamKey = parseStreamOperationKey(event.operationId, event.runId)
-      const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
+      const { streamKey, round } = parseStreamOperation(event.operationId, event.runId)
+      const bucketKey = `${event.agentId}\0${streamKey}\0${round ?? ''}\0${event.runId}`
       const existing = pendingStreamDeltasRef.current.get(bucketKey)
       if (existing) {
         existing.content += event.content
@@ -315,6 +329,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           agentId: event.agentId,
           streamKey,
           runId: event.runId,
+          round,
           content: event.content,
         })
       }
@@ -326,7 +341,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         flushPendingStreamDeltas()
       }
     }
-  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
+  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas, setTaskStatus, t])
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
@@ -530,12 +545,14 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         await pendingCancelRef.current.promise.catch(() => {})
       }
       for (const result of results) {
+        const toolCalls = summarizeToolCalls(result.toolCalls)
         completeAssistantStream(
           result.agentId,
           formatInvocationStreamKey(result.agentId, result.invocationToken),
           {
             role: 'assistant',
             content: result.response,
+            ...(toolCalls ? { toolCalls } : {}),
             cacheUsage: result.cacheUsage,
             providerId: result.providerId,
             model: result.model,

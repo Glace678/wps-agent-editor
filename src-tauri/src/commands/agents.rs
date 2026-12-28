@@ -309,6 +309,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                 }],
             })
@@ -371,6 +372,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                 }],
             })
@@ -383,6 +385,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "world".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                 }],
             })
