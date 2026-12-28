@@ -174,7 +174,10 @@ for (const chunk of layoutChunks) {
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
       && source.includes('a.widowControl !== b$1.widowControl')
-      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers =')
+      && source.includes('const useOffloadPackager =')
+      && source.includes('this.__wpsDocxPackager')
+      && source.includes('this.converter._transientExportMedia = null;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -196,7 +199,9 @@ for (const chunk of docxZipperChunks) {
       && source.includes('DOCX_UNZIP_CONCURRENCY = 4')
       && source.includes('runWithConcurrency(')
       && source.includes('readZipEntryBytesSync(')
-      && source.includes('this.zip = new import_jszip_min.default();'),
+      && source.includes('this.zip = new import_jszip_min.default();')
+      && source.includes('__sdUntouchedMediaKeys')
+      && source.includes('function isPrecompressedMediaPath('),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }
@@ -246,7 +251,10 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
+      && source.includes('this._transientExportMedia = transientMedia;')
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
@@ -262,8 +270,9 @@ for (const name of wordAppChunks) {
     'SuperDoc closed-app devtools queue cleanup missing from ' + name,
   )
   check(
-    source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")'),
-    'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) missing from ' + name,
+    source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")')
+      && source.includes('docxPackager: this.__wpsDocxPackager'),
+    'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) or docxPackager delegation missing from ' + name,
   )
 }
 const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))

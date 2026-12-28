@@ -85,6 +85,11 @@ import {
   recordWordExportException,
   type ActiveWordExport,
 } from '../word-save'
+import {
+  WordExportWorkerClient,
+  canUseWordExportWorker,
+  type WordExportSnapshotPayload,
+} from '../word/word-export-worker-client'
 import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
@@ -403,6 +408,7 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordFontColorPickerCleanup?: () => void
   __wordDocumentModeCleanup?: () => void
   __wordCommentsDirtyCleanup?: () => void
+  __wpsDocxPackager?: (payload: WordExportSnapshotPayload) => Promise<Blob | null>
   toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
     config?: { texts?: Record<string, string> }
     emitCommand?: (payload: {
@@ -628,6 +634,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const documentRef = useRef<File | null>(null)
   documentRef.current = document
   const activeExportRef = useRef<ActiveWordExport | null>(null)
+  const exportWorkerClientRef = useRef<WordExportWorkerClient | null>(null)
   const [error, setError] = useState<WordLoadError>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
@@ -1207,7 +1214,15 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         initGateTimerRef.current = null
       }
       clearViewSnapshotTimer()
-      cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
+      if (exportWorkerClientRef.current) {
+        exportWorkerClientRef.current.dispose()
+        exportWorkerClientRef.current = null
+      }
+      const prevInstance = instanceRef.current as WordSuperdocWithCleanups | null
+      if (prevInstance) {
+        prevInstance.__wpsDocxPackager = undefined
+      }
+      cleanupWordInstanceHooks(prevInstance)
       activeExportRef.current = null
       instanceRef.current = null
       editorRef.current = null
@@ -1216,6 +1231,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   }, [clearViewSnapshotTimer, filePath, reloadToken])
 
   useEffect(() => () => {
+    if (exportWorkerClientRef.current) {
+      exportWorkerClientRef.current.dispose()
+      exportWorkerClientRef.current = null
+    }
     cancelPendingConflictReload(pendingConflictReloadRef, {
       reason: 'Conflict reload cancelled because editor unmounted',
     })
@@ -1688,6 +1707,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const sourceDocument = documentRef.current
+      if (canUseWordExportWorker()) {
+        if (!exportWorkerClientRef.current) {
+          exportWorkerClientRef.current = new WordExportWorkerClient()
+        }
+        const workerClient = exportWorkerClientRef.current
+        ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager = (payload) =>
+          workerClient.packageDocx(payload)
+      }
       const blob = await exportWordDocumentForSave({
         exportDocx: () => instance.export({ triggerDownload: false }),
         tracker: activeExportRef,
