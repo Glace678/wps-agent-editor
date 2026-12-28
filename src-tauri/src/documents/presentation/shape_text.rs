@@ -409,7 +409,7 @@ pub(super) fn update_slide_notes(
         let notes_xml = package.part(&notes_path)?.to_vec();
         let shapes = parse_shapes(&notes_xml)?;
         let updated = if let Some(body_shape) = select_notes_body(&shapes) {
-            rewrite_shape_text(&notes_xml, &[(body_shape.id.clone(), notes.to_owned())])?
+            rewrite_shape_text_by_index(&notes_xml, &[(body_shape.shape_index, notes.to_owned())])?
         } else {
             let mut ids = slide_drawing_ids(&notes_xml)?;
             let id = ids
@@ -634,6 +634,7 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
     let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut shapes = Vec::new();
+    let mut next_shape_index = 0_usize;
     let mut current: Option<ShapeInfo> = None;
     let mut shape_depth = 0_usize;
     let mut in_text_body = false;
@@ -672,7 +673,10 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     && name == b"sp"
                     && current.is_none()
                 {
+                    let shape_index = next_shape_index;
+                    next_shape_index += 1;
                     current = Some(ShapeInfo {
+                        shape_index,
                         id: String::new(),
                         placeholder_type: None,
                         text: String::new(),
@@ -867,13 +871,13 @@ pub(super) fn select_title_and_body(
                     shape.placeholder_type.as_deref(),
                     Some("body" | "obj" | "subTitle")
                 )
-                && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
+                && title.map(|title| title.shape_index) != Some(shape.shape_index)
         })
         .or_else(|| {
             shapes.iter().find(|shape| {
                 shape.has_text_body
                     && !is_chrome_placeholder(shape.placeholder_type.as_deref())
-                    && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
+                    && title.map(|title| title.shape_index) != Some(shape.shape_index)
             })
         });
     (title, body)
@@ -1103,12 +1107,12 @@ pub(super) fn update_slide_text_with_size(
     let (title_shape, body_shape) = select_title_and_body(&shapes);
     let mut replacements = Vec::new();
     if let Some(shape) = title_shape {
-        replacements.push((shape.id.clone(), title.to_owned()));
+        replacements.push((shape.shape_index, title.to_owned()));
     }
     if let Some(shape) = body_shape {
-        replacements.push((shape.id.clone(), body.to_owned()));
+        replacements.push((shape.shape_index, body.to_owned()));
     }
-    let mut output = rewrite_shape_text(xml, &replacements)?;
+    let mut output = rewrite_shape_text_by_index(xml, &replacements)?;
     if title_shape.is_none() || body_shape.is_none() {
         // Pictures, graphic frames, connectors and groups also own cNvPr IDs, not just text shapes.
         let mut ids = slide_drawing_ids(xml)?;
@@ -1129,9 +1133,32 @@ pub(super) fn update_slide_text_with_size(
     Ok(output)
 }
 
+#[cfg(test)]
 pub(super) fn rewrite_shape_text(
     xml: &[u8],
     replacements: &[(String, String)],
+) -> AppResult<Vec<u8>> {
+    if replacements.is_empty() {
+        return Ok(xml.to_vec());
+    }
+    let shapes = parse_shapes(xml)?;
+    let mut used_indices = HashSet::new();
+    let mut indexed = Vec::with_capacity(replacements.len());
+    for (id, text) in replacements {
+        if let Some(shape) = shapes
+            .iter()
+            .find(|shape| shape.id == *id && !used_indices.contains(&shape.shape_index))
+        {
+            used_indices.insert(shape.shape_index);
+            indexed.push((shape.shape_index, text.clone()));
+        }
+    }
+    rewrite_shape_text_by_index(xml, &indexed)
+}
+
+pub(super) fn rewrite_shape_text_by_index(
+    xml: &[u8],
+    replacements: &[(usize, String)],
 ) -> AppResult<Vec<u8>> {
     if replacements.is_empty() {
         return Ok(xml.to_vec());
@@ -1142,7 +1169,8 @@ pub(super) fn rewrite_shape_text(
     let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len()));
-    let mut shape_id = None::<String>;
+    let mut next_shape_index = 0_usize;
+    let mut current_shape_index = None::<usize>;
     let mut shape_depth = 0_usize;
     let mut in_text_body = false;
     let mut txbody_depth = 0_usize;
@@ -1225,7 +1253,8 @@ pub(super) fn rewrite_shape_text(
                 if namespace == CapturedNamespace::Presentation && name == b"sp" && shape_depth == 0
                 {
                     shape_depth = 1;
-                    shape_id = None;
+                    current_shape_index = Some(next_shape_index);
+                    next_shape_index += 1;
                     in_text_body = false;
                     txbody_depth = 0;
                     captured_paragraphs.clear();
@@ -1234,12 +1263,6 @@ pub(super) fn rewrite_shape_text(
                 } else {
                     if shape_depth > 0 {
                         shape_depth += 1;
-                        if namespace == CapturedNamespace::Presentation
-                            && name == b"cNvPr"
-                            && shape_id.is_none()
-                        {
-                            shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
-                        }
                     }
                     if in_text_body {
                         txbody_depth += 1;
@@ -1258,9 +1281,8 @@ pub(super) fn rewrite_shape_text(
                         }
                     } else if namespace == CapturedNamespace::Presentation
                         && name == b"txBody"
-                        && shape_id
-                            .as_ref()
-                            .is_some_and(|id| replacements.contains_key(id))
+                        && current_shape_index
+                            .is_some_and(|index| replacements.contains_key(&index))
                     {
                         in_text_body = true;
                         txbody_depth = 1;
@@ -1276,13 +1298,6 @@ pub(super) fn rewrite_shape_text(
                 if shape_depth == 0 {
                     track_alt_content_empty(&mut alt_content_stack, namespace, name);
                 }
-                if shape_depth > 0
-                    && namespace == CapturedNamespace::Presentation
-                    && name == b"cNvPr"
-                    && shape_id.is_none()
-                {
-                    shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
-                }
                 if in_text_body
                     && txbody_depth == 1
                     && namespace == CapturedNamespace::Drawing
@@ -1295,11 +1310,9 @@ pub(super) fn rewrite_shape_text(
                     }]);
                 } else if namespace == CapturedNamespace::Presentation
                     && name == b"txBody"
-                    && shape_id
-                        .as_ref()
-                        .is_some_and(|id| replacements.contains_key(id))
+                    && current_shape_index.is_some_and(|index| replacements.contains_key(&index))
                 {
-                    let replacement = &replacements[shape_id.as_ref().expect("shape id")];
+                    let replacement = &replacements[&current_shape_index.expect("shape index")];
                     let element_name = String::from_utf8_lossy(event.name().as_ref()).into_owned();
                     writer
                         .write_event(Event::Start(event.to_owned()))
@@ -1327,7 +1340,7 @@ pub(super) fn rewrite_shape_text(
                         && name == b"txBody"
                         && txbody_depth == 0
                     {
-                        let replacement = &replacements[shape_id.as_ref().expect("shape id")];
+                        let replacement = &replacements[&current_shape_index.expect("shape index")];
                         write_rewritten_paragraphs(
                             &mut writer,
                             &captured_paragraphs,
@@ -1343,7 +1356,7 @@ pub(super) fn rewrite_shape_text(
                 if shape_depth > 0 {
                     shape_depth -= 1;
                     if shape_depth == 0 {
-                        shape_id = None;
+                        current_shape_index = None;
                         track_alt_content_end(&mut alt_content_stack);
                     }
                 } else {
@@ -3198,5 +3211,47 @@ mod tests {
 
         let reparsed = parse_shapes(&rewritten).unwrap();
         assert_eq!(reparsed[0].text, "X\t3 Y\nZ\tW");
+    }
+
+    #[test]
+    fn duplicate_shape_ids_target_only_selected_shape_index() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Title Old</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Body Old</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let shapes = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].shape_index, 0);
+        assert_eq!(shapes[1].shape_index, 1);
+
+        let (title, body) = select_title_and_body(&shapes);
+        assert_eq!(title.map(|s| s.shape_index), Some(0));
+        assert_eq!(body.map(|s| s.shape_index), Some(1));
+
+        let updated_both = update_slide_text(slide.as_bytes(), "Title New", "Body New").unwrap();
+        assert_valid_ns_xml(&updated_both);
+        let reparsed_both = parse_shapes(&updated_both).unwrap();
+        assert_eq!(reparsed_both.len(), 2);
+        assert_eq!(reparsed_both[0].text, "Title New");
+        assert_eq!(reparsed_both[1].text, "Body New");
+
+        let updated_second_only =
+            rewrite_shape_text_by_index(slide.as_bytes(), &[(1, "Only Body".to_owned())]).unwrap();
+        assert_valid_ns_xml(&updated_second_only);
+        let reparsed_second = parse_shapes(&updated_second_only).unwrap();
+        assert_eq!(reparsed_second.len(), 2);
+        assert_eq!(reparsed_second[0].text, "Title Old");
+        assert_eq!(reparsed_second[1].text, "Only Body");
+
+        let updated_first_compat = rewrite_shape_text(
+            slide.as_bytes(),
+            &[("2".to_owned(), "Only Title".to_owned())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&updated_first_compat);
+        let reparsed_first = parse_shapes(&updated_first_compat).unwrap();
+        assert_eq!(reparsed_first.len(), 2);
+        assert_eq!(reparsed_first[0].text, "Only Title");
+        assert_eq!(reparsed_first[1].text, "Body Old");
     }
 }

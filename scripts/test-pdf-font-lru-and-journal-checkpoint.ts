@@ -20,8 +20,9 @@ import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 import type { PdfFontDescriptor, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
-import { createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
 import { createPdfWorkerTextFontHelpers } from '../src/lightweight-office/editors/use-pdf-worker-fonts'
+import { PDF_FONT_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import {
@@ -220,7 +221,6 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
   assert.equal(errorAttempts, 1)
 
   const batchReads: string[] = []
-  const preloaded: string[] = []
   const helperTransfer = createWorkerFontTransfer(async (fontId) => {
     batchReads.push(fontId)
     return Uint8Array.from([fontId.charCodeAt(fontId.length - 1), 4, 5, 6])
@@ -231,7 +231,6 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
   const { withWorkerTextFonts, withWorkerBatchTextFonts } = createPdfWorkerTextFontHelpers(
     helperTransfer,
     (record) => (record.id === 'rec-with-aux' ? [auxBold] : []),
-    async (fontId) => { preloaded.push(fontId) },
   )
   const helperOwner = {}
 
@@ -274,8 +273,75 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
   })
   assert.equal(batchHelperResult, 'batch-helper-recovered')
   assert.equal(batchHelperAttempts, 2)
-  assert.ok(preloaded.includes('sys:batchFontB'))
-  assert.ok(preloaded.includes('sys:batchAuxBold'))
+
+  // Verify built-in concurrent fetch in withWorkerFont.withFonts and no LRU self-thrashing
+  // or redundant post-clear IPC reads under low ({ maxEntries: 1, maxBytes: 16 MiB }) and
+  // medium ({ maxEntries: 2, maxBytes: 32 MiB }) memory-tier budgets.
+  const MIB = 1024 * 1024
+  assert.deepEqual(PDF_FONT_CACHE_BUDGETS.low, { maxEntries: 1, maxBytes: 16 * MIB })
+  assert.deepEqual(PDF_FONT_CACHE_BUDGETS.medium, { maxEntries: 2, maxBytes: 32 * MIB })
+
+  for (const tier of [
+    { name: 'low', budget: PDF_FONT_CACHE_BUDGETS.low, fontByteLength: 4 * MIB },
+    { name: 'medium', budget: PDF_FONT_CACHE_BUDGETS.medium, fontByteLength: 18 * MIB },
+  ] as const) {
+    let ipcReads = 0
+    let inFlightReads = 0
+    let maxConcurrentReads = 0
+    const resolvers: Array<() => void> = []
+    const cachedReader = createCachedFontReader(async (fontId) => {
+      ipcReads += 1
+      inFlightReads += 1
+      maxConcurrentReads = Math.max(maxConcurrentReads, inFlightReads)
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve)
+        if (resolvers.length === 2) {
+          for (const done of resolvers.splice(0)) done()
+        }
+      })
+      inFlightReads -= 1
+      const payload = new Uint8Array(tier.fontByteLength)
+      payload[0] = fontId.charCodeAt(fontId.length - 1)
+      return payload
+    }, tier.budget)
+
+    const tierTransfer = createWorkerFontTransfer(cachedReader)
+    const tierHelpers = createPdfWorkerTextFontHelpers(
+      tierTransfer,
+      () => [auxBold],
+    )
+    const owner = {}
+    const multiFontRecord = makeTextAnnotation(`rec-${tier.name}`, 'Primary + Aux', fontB)
+
+    // First edit: both missing custom fonts are fetched concurrently with exactly 2 IPC reads.
+    await tierHelpers.withWorkerTextFonts(owner, multiFontRecord, async (primaryBytes, auxFonts) => {
+      assert.equal(primaryBytes?.byteLength, tier.fontByteLength, `${tier.name}: expected primary font bytes`)
+      assert.equal(auxFonts?.length, 1, `${tier.name}: expected 1 aux font`)
+      assert.equal(auxFonts?.[0]?.data?.byteLength, tier.fontByteLength, `${tier.name}: expected aux font bytes`)
+    })
+    assert.equal(ipcReads, 2, `${tier.name}: first edit must perform exactly 2 IPC reads without LRU self-thrashing`)
+    assert.equal(maxConcurrentReads, 2, `${tier.name}: missing fonts must be fetched concurrently via withFonts`)
+
+    // Clear frontend cache (simulating idle eviction / tab pressure); worker still has fonts installed.
+    cachedReader.clear()
+    assert.equal(cachedReader.size, 0)
+
+    // Second edit on same worker owner: 0 IPC reads because state.installed already tracks both fonts.
+    await tierHelpers.withWorkerTextFonts(owner, multiFontRecord, async (primaryBytes, auxFonts) => {
+      assert.equal(primaryBytes, undefined, `${tier.name}: installed primary font must not re-transfer bytes`)
+      assert.equal(auxFonts?.length, 1)
+      assert.equal(auxFonts?.[0]?.data, undefined, `${tier.name}: installed aux font must not re-transfer bytes`)
+    })
+    assert.equal(ipcReads, 2, `${tier.name}: second edit after frontend cache clear must perform 0 IPC reads`)
+
+    // Worker rebuild (new owner): state.installed is empty so both fonts are cleanly re-read once.
+    const rebuiltOwner = {}
+    await tierHelpers.withWorkerTextFonts(rebuiltOwner, multiFontRecord, async (primaryBytes, auxFonts) => {
+      assert.equal(primaryBytes?.byteLength, tier.fontByteLength)
+      assert.equal(auxFonts?.[0]?.data?.byteLength, tier.fontByteLength)
+    })
+    assert.equal(ipcReads, 4, `${tier.name}: rebuilt worker owner must re-read the 2 fonts cleanly`)
+  }
 }
 
 function testRealMuPdfFontPinningAndEviction(): void {

@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
+import { createWordDirtyState, fingerprintWordDoc } from '../src/lightweight-office/editors/word-dirty-state'
 import { hasUnreportedDraft, registerDocumentDirtyProbe } from '../src/stores/editor.store'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -293,9 +293,161 @@ test('registerDocumentDirtyProbe reports unsaved Word state and clears on save o
   assert.equal(hasUnreportedDraft(testPath), false)
 })
 
+test('CASE-07: WordDirtyState clears dirty when AI batch rollback or Undo restores saved baseline', () => {
+  const docV0 = {
+    type: { name: 'doc' },
+    childCount: 1,
+    child: () => ({
+      type: { name: 'paragraph' },
+      childCount: 1,
+      child: () => ({ type: { name: 'text' }, text: 'Original body' }),
+    }),
+  }
+  const docV1 = {
+    type: { name: 'doc' },
+    childCount: 1,
+    child: () => ({
+      type: { name: 'paragraph' },
+      childCount: 1,
+      child: () => ({ type: { name: 'text' }, text: 'Edited by AI step 1' }),
+    }),
+  }
+  const docBold = {
+    type: { name: 'doc' },
+    childCount: 1,
+    child: () => ({
+      type: { name: 'paragraph' },
+      childCount: 1,
+      child: () => ({
+        type: { name: 'text' },
+        text: 'Original body',
+        marks: [{ type: { name: 'bold' } }],
+      }),
+    }),
+  }
+
+  const fp0 = fingerprintWordDoc(docV0)
+  const fp1 = fingerprintWordDoc(docV1)
+  const fpBold = fingerprintWordDoc(docBold)
+  assert.ok(fp0 && fp1 && fpBold)
+  assert.notEqual(fp0, fp1)
+  assert.notEqual(fp0, fpBold)
+  assert.equal(fp0, fingerprintWordDoc(docV0))
+
+  const state = createWordDirtyState()
+  state.setBaselineFingerprint(fp0)
+  assert.equal(state.isDirty(), false)
+
+  // Step 1: AI batch mutates document -> dirty
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  const afterEdit = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: true,
+    docFingerprint: fp1,
+  })
+  assert.equal(afterEdit.hasDocChange, true)
+  assert.equal(afterEdit.shouldMarkDirty, true)
+  assert.equal(afterEdit.isDirty, true)
+  assert.equal(state.isDirty(), true)
+
+  // Step 2: AI batch fails and rolls back (or user presses Ctrl+Z) -> back to baseline
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  const afterRollback = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: true,
+    docFingerprint: fp0,
+  })
+  assert.equal(afterRollback.hasDocChange, true)
+  assert.equal(afterRollback.shouldMarkDirty, false)
+  assert.equal(afterRollback.isDirty, false)
+  assert.equal(state.editEpoch, 2)
+  assert.equal(state.isDirty(), false)
+})
+
+test('CASE-07: async save returns true from completeSave when mid-save AI batch fails and rolls back to save snapshot', () => {
+  const fp0 = fingerprintWordDoc({ text: 'v0' })
+  const fp1 = fingerprintWordDoc({ text: 'v1-saved' })
+  const fp2 = fingerprintWordDoc({ text: 'v2-failed-step' })
+  assert.ok(fp0 && fp1 && fp2)
+
+  const state = createWordDirtyState()
+  state.setBaselineFingerprint(fp0)
+
+  // Edit to v1
+  state.recordTransaction({ docChanged: true, isAgent: false }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: false, docFingerprint: fp1 })
+  assert.equal(state.isDirty(), true)
+
+  // Save starts at v1
+  const saveEpoch = state.captureSaveEpoch()
+  assert.equal(saveEpoch, 1)
+
+  // Mid-save: AI step 1 edits to v2, then step 2 fails and rolls back to v1
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: true, docFingerprint: fp2 })
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: true, docFingerprint: fp1 })
+  assert.equal(state.editEpoch, 3)
+
+  // Save finishes writing v1 -> content matches save snapshot, so completeSave returns true!
+  assert.equal(state.hasEditsSince(saveEpoch), false)
+  assert.equal(state.completeSave(saveEpoch), true)
+  assert.equal(state.isDirty(), false)
+})
+
+test('CASE-07: mid-save edit without rollback stays dirty, then undoing back to written snapshot clears dirty', () => {
+  const fp0 = fingerprintWordDoc({ text: 'v0' })
+  const fp1 = fingerprintWordDoc({ text: 'v1-written' })
+  const fp2 = fingerprintWordDoc({ text: 'v2-inflight' })
+  assert.ok(fp0 && fp1 && fp2)
+
+  const state = createWordDirtyState()
+  state.setBaselineFingerprint(fp0)
+  state.recordTransaction({ docChanged: true, isAgent: false }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: false, docFingerprint: fp1 })
+
+  const saveEpoch = state.captureSaveEpoch()
+  state.recordTransaction({ docChanged: true, isAgent: false }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: false, docFingerprint: fp2 })
+
+  // Save finishes while doc is at v2 -> stays dirty
+  assert.equal(state.completeSave(saveEpoch), false)
+  assert.equal(state.isDirty(), true)
+
+  // User undoes v2 -> v1 (what was just written to disk) -> clean!
+  state.recordTransaction({ docChanged: true, isAgent: false }, { isReady: true, isArmed: true })
+  const afterUndo = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: false,
+    docFingerprint: fp1,
+  })
+  assert.equal(afterUndo.isDirty, false)
+  assert.equal(state.isDirty(), false)
+})
+
+test('external comment mutations remain dirty even when ProseMirror doc fingerprint matches baseline', () => {
+  const fp0 = fingerprintWordDoc({ text: 'same-body' })
+  assert.ok(fp0)
+
+  const state = createWordDirtyState()
+  state.setBaselineFingerprint(fp0)
+  state.recordExternalMutation()
+  assert.equal(state.isDirty(), true)
+
+  const saveEpoch = state.captureSaveEpoch()
+  assert.equal(state.completeSave(saveEpoch), true)
+  assert.equal(state.isDirty(), false)
+})
+
 test('WordEditor wires WordDirtyState, dirty probe, epoch-guarded save, and reload resets', () => {
   assert.match(wordEditorSrc, /registerDocumentDirtyProbe/)
   assert.match(wordEditorSrc, /createWordDirtyState/)
+  assert.match(wordEditorSrc, /fingerprintWordDoc/)
+  assert.match(wordEditorSrc, /dirtyStateRef\.current\.setBaselineFingerprint\(/)
+  assert.match(wordEditorSrc, /dirtyStateRef\.current\.syncContentFingerprint\(/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.captureSaveEpoch\(\)/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.completeSave\(saveEpoch\)/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.hasEditsSince\(saveEpoch\)/)
@@ -304,6 +456,7 @@ test('WordEditor wires WordDirtyState, dirty probe, epoch-guarded save, and relo
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.recordExternalMutation\(/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.reset\(\)/)
   assert.match(wordEditorSrc, /onDirtyRef\.current\(\)/)
+  assert.match(wordEditorSrc, /onDirtyChangeRef\.current\?\.\(false\)/)
   assert.doesNotMatch(wordEditorSrc, /lastTransactionRef/)
 })
 
