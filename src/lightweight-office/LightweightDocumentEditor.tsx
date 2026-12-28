@@ -1,6 +1,6 @@
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { FileText, Keyboard } from 'lucide-react'
 import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
@@ -153,37 +153,40 @@ function sameDocumentPath(left: string, right: string): boolean {
 
 function registerDocumentHandler<T>(
   handlerRef: MutableRefObject<T | null>,
-  pathRef: MutableRefObject<string | null>,
-  currentFile: string | null,
+  ownerTabIdRef: MutableRefObject<string | null>,
+  activeTabIdRef: MutableRefObject<string>,
+  capturedTabId: string,
   handler: T | null,
 ): void {
-  const activePath = useEditorStore.getState().currentFile
-  if (handler && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-    handlerRef.current = handler
-    pathRef.current = currentFile
-  } else if (!handler && currentFile && pathRef.current && sameDocumentPath(pathRef.current, currentFile)) {
+  if (!capturedTabId) return
+  if (handler) {
+    if (capturedTabId === activeTabIdRef.current) {
+      handlerRef.current = handler
+      ownerTabIdRef.current = capturedTabId
+    }
+    return
+  }
+  if (ownerTabIdRef.current === capturedTabId) {
     handlerRef.current = null
-    pathRef.current = null
+    ownerTabIdRef.current = null
   }
 }
 
 function clearMismatchedDocumentHandler<T>(
   handlerRef: MutableRefObject<T | null>,
-  pathRef: MutableRefObject<string | null>,
-  currentFile: string | null,
+  ownerTabIdRef: MutableRefObject<string | null>,
+  currentTabId: string,
 ): boolean {
-  const samePath = currentFile && pathRef.current
-    ? sameDocumentPath(pathRef.current, currentFile)
-    : pathRef.current === currentFile
-  if (samePath) return false
+  const expectedOwner = currentTabId || null
+  if (ownerTabIdRef.current === expectedOwner) return false
   handlerRef.current = null
-  pathRef.current = null
+  ownerTabIdRef.current = null
   return true
 }
 
-function createTab(path: string): TabItem {
+function createTab(path: string, id = createTabId()): TabItem {
   return {
-    id: createTabId(),
+    id,
     path,
     name: path.split(/[/\\]/).pop() || path,
     kind: getDocKind(path),
@@ -334,19 +337,19 @@ export function LightweightDocumentEditor() {
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
-  const savePathRef = useRef<string | null>(null)
+  const saveTabIdRef = useRef<string | null>(null)
   const printRef = useRef<(() => void) | null>(null)
-  const printPathRef = useRef<string | null>(null)
+  const printTabIdRef = useRef<string | null>(null)
   const undoRef = useRef<(() => boolean) | null>(null)
-  const undoPathRef = useRef<string | null>(null)
+  const undoTabIdRef = useRef<string | null>(null)
   const redoRef = useRef<(() => boolean) | null>(null)
-  const redoPathRef = useRef<string | null>(null)
+  const redoTabIdRef = useRef<string | null>(null)
   const selectAllRef = useRef<(() => boolean) | null>(null)
-  const selectAllPathRef = useRef<string | null>(null)
+  const selectAllTabIdRef = useRef<string | null>(null)
   const copyRef = useRef<(() => boolean) | null>(null)
-  const copyPathRef = useRef<string | null>(null)
+  const copyTabIdRef = useRef<string | null>(null)
   const wordShortcutsRef = useRef<ShortcutHandlerMap | null>(null)
-  const wordShortcutsPathRef = useRef<string | null>(null)
+  const wordShortcutsTabIdRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
@@ -354,10 +357,29 @@ export function LightweightDocumentEditor() {
   const [activeTabId, setActiveTabId] = useState<string>('')
   const activeTabIdRef = useRef('')
   const tabsRef = useRef<TabItem[]>([])
+  const pendingTabRef = useRef<{ path: string; id: string } | null>(null)
   const sessionRestoreAppliedRef = useRef(false)
   const [sessionReadyToPersist, setSessionReadyToPersist] = useState(false)
   const sessionReadyToPersistRef = useRef(false)
   sessionReadyToPersistRef.current = sessionReadyToPersist
+
+  let resolvedTabId = ''
+  if (currentFile) {
+    const existingTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
+    if (existingTab) {
+      resolvedTabId = existingTab.id
+      if (pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)) {
+        pendingTabRef.current = null
+      }
+    } else {
+      if (!pendingTabRef.current || !sameDocumentPath(pendingTabRef.current.path, currentFile)) {
+        pendingTabRef.current = { path: currentFile, id: createTabId() }
+      }
+      resolvedTabId = pendingTabRef.current.id
+    }
+  } else {
+    pendingTabRef.current = null
+  }
 
   const activateTab = useCallback((tabId: string) => {
     activeTabIdRef.current = tabId
@@ -434,6 +456,9 @@ export function LightweightDocumentEditor() {
 
       const remaining = currentTabs.filter((t) => t.id !== tabId)
       const closedPath = currentTabs[index].path
+      if (pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, closedPath)) {
+        pendingTabRef.current = null
+      }
       tabsRef.current = remaining
       setTabs(remaining)
 
@@ -526,8 +551,7 @@ export function LightweightDocumentEditor() {
       const activePath = useEditorStore.getState().currentFile
       if (
         save
-        && savePathRef.current
-        && sameDocumentPath(savePathRef.current, tab.path)
+        && saveTabIdRef.current === tab.id
         && activePath
         && sameDocumentPath(activePath, tab.path)
         && activeTabIdRef.current === tab.id
@@ -672,28 +696,35 @@ export function LightweightDocumentEditor() {
   }, [setCurrentFile])
 
   const updateDirty = useCallback((dirty: boolean) => {
-    if (!currentFile) return
-    const target = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
-    if (target) {
-      if (dirty) draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
-      if (target.dirty !== dirty) {
-        const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
-      }
+    if (!resolvedTabId) return
+    const target = tabsRef.current.find((tab) => tab.id === resolvedTabId)
+    if (!target) return
+    if (dirty) {
+      draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
     }
-    const activePath = useEditorStore.getState().currentFile
-    if (activePath && sameDocumentPath(activePath, currentFile)) setIsDirty(dirty)
-  }, [currentFile, setIsDirty])
+    if (target.dirty !== dirty) {
+      const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
+      tabsRef.current = nextTabs
+      setTabs(nextTabs)
+    }
+    if (activeTabIdRef.current === resolvedTabId) {
+      setIsDirty(dirty)
+    }
+  }, [resolvedTabId, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
   const handleSaveSuccess = useCallback((savedPath?: string) => {
-    if (currentFile) invalidatePreparedFileCache(currentFile)
-    if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
+    if (!resolvedTabId) return
+    const sourceTab = tabsRef.current.find((tab) => tab.id === resolvedTabId)
+    if (!sourceTab) return
+    const sourcePath = sourceTab.path
+    invalidatePreparedFileCache(sourcePath)
+    if (savedPath && !sameDocumentPath(savedPath, sourcePath)) {
       invalidatePreparedFileCache(savedPath)
       const transition = applySaveAsTabTransition({
         tabs: tabsRef.current,
-        currentFile,
+        currentFile: sourcePath,
+        sourceTabId: resolvedTabId,
         savedPath,
         draftRevisions: draftRevisions.current,
         guardDiscarded: guardDiscardedRef.current,
@@ -707,21 +738,20 @@ export function LightweightDocumentEditor() {
         setEditorReset((reset) => reset + 1)
       }
 
-      if (currentFile && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, currentFile))) {
-        releaseDocumentGrant(currentFile)
+      if (!tabsRef.current.some((tab) => sameDocumentPath(tab.path, sourcePath))) {
+        releaseDocumentGrant(sourcePath)
       }
 
-      const activePath = useEditorStore.getState().currentFile
       if (
-        activePath
-        && ((currentFile && sameDocumentPath(activePath, currentFile)) || sameDocumentPath(activePath, savedPath))
+        activeTabIdRef.current === resolvedTabId
+        || (transition.mergedTargetTabId !== null && activeTabIdRef.current === transition.mergedTargetTabId)
       ) {
         setIsDirty(false)
       }
       return
     }
     updateDirty(false)
-  }, [activateTab, currentFile, setIsDirty, updateDirty])
+  }, [activateTab, resolvedTabId, setIsDirty, updateDirty])
 
   useEffect(() => {
     let pendingRequest = 0
@@ -780,7 +810,7 @@ export function LightweightDocumentEditor() {
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
-    const restoredTabs = paths.map(createTab)
+    const restoredTabs = paths.map((path) => createTab(path))
     tabsRef.current = restoredTabs
     setTabs(restoredTabs)
 
@@ -805,11 +835,15 @@ export function LightweightDocumentEditor() {
     setCurrentFile,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (currentFile) {
       const existing = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
       if (!existing) {
-        const newTab = createTab(currentFile)
+        const pendingId = pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)
+          ? pendingTabRef.current.id
+          : undefined
+        pendingTabRef.current = null
+        const newTab = createTab(currentFile, pendingId)
         const nextTabs = [...tabsRef.current, newTab]
         tabsRef.current = nextTabs
         setTabs(nextTabs)
@@ -818,7 +852,7 @@ export function LightweightDocumentEditor() {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile])
+  }, [activateTab, currentFile, resolvedTabId])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
@@ -836,66 +870,55 @@ export function LightweightDocumentEditor() {
   ])
 
   const handleRegisterSave = useCallback((fn: (() => Promise<void>) | null) => {
-    registerDocumentHandler(saveRef, savePathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(saveRef, saveTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
-    registerDocumentHandler(printRef, printPathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(printRef, printTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterUndo = useCallback((fn: (() => boolean) | null) => {
-    registerDocumentHandler(undoRef, undoPathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(undoRef, undoTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterRedo = useCallback((fn: (() => boolean) | null) => {
-    registerDocumentHandler(redoRef, redoPathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(redoRef, redoTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterSelectAll = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      selectAllRef.current = fn
-      selectAllPathRef.current = currentFile
-    } else if (!fn && currentFile && selectAllPathRef.current && sameDocumentPath(selectAllPathRef.current, currentFile)) {
-      selectAllRef.current = null
-      selectAllPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(selectAllRef, selectAllTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterCopy = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      copyRef.current = fn
-      copyPathRef.current = currentFile
-    } else if (!fn && currentFile && copyPathRef.current && sameDocumentPath(copyPathRef.current, currentFile)) {
-      copyRef.current = null
-      copyPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(copyRef, copyTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
-    registerDocumentHandler(wordShortcutsRef, wordShortcutsPathRef, currentFile, handlers)
-  }, [currentFile])
+    registerDocumentHandler(wordShortcutsRef, wordShortcutsTabIdRef, activeTabIdRef, resolvedTabId, handlers)
+  }, [resolvedTabId])
 
   const handleReady = useCallback(() => {
-    const activePath = useEditorStore.getState().currentFile
-    if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
-  }, [currentFile, setEditorReady])
+    if (resolvedTabId && resolvedTabId === activeTabIdRef.current) {
+      setEditorReady(true)
+    }
+  }, [resolvedTabId, setEditorReady])
 
   useEffect(() => {
-    // Child effects may already have registered this file's handler.
-    if (clearMismatchedDocumentHandler(saveRef, savePathRef, currentFile)) {
+    // Child effects may already have registered this tab's handler.
+    if (clearMismatchedDocumentHandler(saveRef, saveTabIdRef, resolvedTabId)) {
       setEditorReady(false)
     }
-    clearMismatchedDocumentHandler(printRef, printPathRef, currentFile)
-    clearMismatchedDocumentHandler(undoRef, undoPathRef, currentFile)
-    clearMismatchedDocumentHandler(redoRef, redoPathRef, currentFile)
-    clearMismatchedDocumentHandler(selectAllRef, selectAllPathRef, currentFile)
-    clearMismatchedDocumentHandler(copyRef, copyPathRef, currentFile)
-    clearMismatchedDocumentHandler(wordShortcutsRef, wordShortcutsPathRef, currentFile)
-    const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
+    clearMismatchedDocumentHandler(printRef, printTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(undoRef, undoTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(redoRef, redoTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(selectAllRef, selectAllTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(copyRef, copyTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(wordShortcutsRef, wordShortcutsTabIdRef, resolvedTabId)
+    const tab = resolvedTabId
+      ? tabsRef.current.find((item) => item.id === resolvedTabId)
+      : undefined
     setIsDirty(tab?.dirty ?? false)
-  }, [currentFile, setEditorReady, setIsDirty])
+  }, [resolvedTabId, setEditorReady, setIsDirty])
 
   const openFilePaths = useMemo(() => {
     const seen = new Set<string>()
