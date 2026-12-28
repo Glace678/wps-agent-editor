@@ -696,9 +696,13 @@ export function createPdfBridgeAdapter(
           if (ctx.clientRef.current !== client) break
           try {
             ctx.editEpochRef.current += 1
-            const undoResult = await client.undo()
+            const undoResult = await client.undo({ discardRedo: true, rollbackActiveBatch: true })
             if (!undoResult) break
             lastUndoResult = undoResult
+            if (undoResult.batchRolledBack === true) {
+              remaining = 0
+              break
+            }
             remaining -= 1
             if (remaining > 0 && undoResult.canUndo === false) break
           } catch {
@@ -1185,7 +1189,7 @@ export function createPdfBridgeAdapter(
               if (ctx.clientRef.current === client) {
                 ctx.editEpochRef.current += 1
               }
-              const undoResult = await client.undo()
+              const undoResult = await client.undo({ discardRedo: true })
               if (!undoResult) break
               lastUndoResult = undoResult
               remaining -= 1
