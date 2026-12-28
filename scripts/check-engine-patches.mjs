@@ -174,7 +174,8 @@ for (const chunk of layoutChunks) {
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
       && source.includes('a.widowControl !== b$1.widowControl')
-      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers =')
+      && source.includes('const reserveTablePropertyChangeIds = (attrs, path) => {'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -246,7 +247,12 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && source.includes('function createRawXmlPassthroughTranslator(xmlName, sdName)')
+      && source.includes('"w:tblPrChange", "tblPrChangeXml"')
+      && source.includes('"tblGridChangeXml"')
+      && source.includes('"w:trPrChange", "trPrChangeXml"')
+      && source.includes('"w:tcPrChange", "tcPrChangeXml"'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }

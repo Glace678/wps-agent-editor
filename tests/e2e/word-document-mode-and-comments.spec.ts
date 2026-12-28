@@ -550,3 +550,163 @@ test('Word Viewing mode blocks mutating shortcuts and Edit menu writes while pre
 
   expect(errors).toEqual([])
 })
+
+async function createTablePropertyRevisionsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>Contract table revision review intro</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tblPr>
+            <w:tblW w:w="9000" w:type="dxa"/>
+            <w:tblPrChange w:id="501" w:author="Reviewer A" w:date="2026-01-10T09:00:00Z">
+              <w:tblPr><w:tblW w:w="8200" w:type="dxa"/></w:tblPr>
+            </w:tblPrChange>
+          </w:tblPr>
+          <w:tblGrid>
+            <w:gridCol w:w="4500"/>
+            <w:gridCol w:w="4500"/>
+            <w:tblGridChange w:id="502">
+              <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4200"/></w:tblGrid>
+            </w:tblGridChange>
+          </w:tblGrid>
+          <w:tr>
+            <w:trPr>
+              <w:trHeight w:val="420" w:hRule="atLeast"/>
+              <w:ins w:id="510" w:author="Reviewer B" w:date="2026-01-10T09:05:00Z"/>
+              <w:trPrChange w:id="503" w:author="Reviewer A" w:date="2026-01-10T09:01:00Z">
+                <w:trPr><w:trHeight w:val="360" w:hRule="atLeast"/></w:trPr>
+              </w:trPrChange>
+            </w:trPr>
+            <w:tc>
+              <w:tcPr>
+                <w:tcW w:w="4500" w:type="dxa"/>
+                <w:vMerge w:val="restart"/>
+                <w:tcPrChange w:id="504" w:author="Reviewer A" w:date="2026-01-10T09:02:00Z">
+                  <w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>
+                </w:tcPrChange>
+              </w:tcPr>
+              <w:p><w:r><w:t>Clause Item A1</w:t></w:r></w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>Amount B1</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4500" w:type="dxa"/><w:vMerge/></w:tcPr>
+              <w:p/>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>Amount B2</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+        </w:tbl>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+          <w:sectPrChange w:id="505" w:author="Reviewer A" w:date="2026-01-10T09:03:00Z">
+            <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+          </w:sectPrChange>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+function expectTablePropertyRevisionsIntact(xml: string): void {
+  expect(xml).toMatch(/<w:tblPrChange\b[^>]*w:id="501"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:00:00Z"[^>]*>[\s\S]*?<w:tblW\b[^>]*w:w="8200"[^>]*\/>[\s\S]*?<\/w:tblPrChange>/)
+  expect(xml).toMatch(/<w:tblGridChange\b[^>]*w:id="502"[^>]*>[\s\S]*?<w:gridCol\b[^>]*w:w="4000"[^>]*\/>[\s\S]*?<w:gridCol\b[^>]*w:w="4200"[^>]*\/>[\s\S]*?<\/w:tblGridChange>/)
+  expect(xml).toMatch(/<w:trPrChange\b[^>]*w:id="503"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:01:00Z"[^>]*>[\s\S]*?<w:trHeight\b[^>]*w:val="360"[^>]*\/>[\s\S]*?<\/w:trPrChange>/)
+  expect(xml).toMatch(/<w:tcPrChange\b[^>]*w:id="504"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:02:00Z"[^>]*>[\s\S]*?<w:tcW\b[^>]*w:w="4000"[^>]*\/>[\s\S]*?<\/w:tcPrChange>/)
+  expect(xml).toMatch(/<w:sectPrChange\b[^>]*w:id="505"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:03:00Z"[^>]*>/)
+  expect(xml).toMatch(/<\/w:tblPrChange><\/w:tblPr>/)
+  expect(xml).toMatch(/<w:gridCol\b[^>]*\/><w:tblGridChange\b[\s\S]*?<\/w:tblGridChange><\/w:tblGrid>/)
+  const trPrMatch = xml.match(/<w:trPr>([\s\S]*?<\/w:trPrChange>)<\/w:trPr>/)
+  expect(trPrMatch).not.toBeNull()
+  const trPrInner = trPrMatch![1]
+  expect(trPrInner.indexOf('<w:ins')).toBeGreaterThanOrEqual(0)
+  expect(trPrInner.indexOf('<w:ins')).toBeLessThan(trPrInner.indexOf('<w:trPrChange'))
+  expect(xml).toMatch(/<\/w:tcPrChange><\/w:tcPr>/)
+  expect(xml.match(/<w:tcPrChange\b/g)?.length ?? 0).toBe(1)
+}
+
+test('Word preserves tblPrChange, tblGridChange, trPrChange, and tcPrChange across open, body edit, save, and reopen', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const initialDocx = await createTablePropertyRevisionsDocx()
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Pass 1: Save immediately without editing
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+  const firstZip = await JSZip.loadAsync(store.bytes)
+  const firstXml = await firstZip.file('word/document.xml')?.async('string')
+  expect(firstXml).toBeTruthy()
+  expectTablePropertyRevisionsIntact(firstXml!)
+
+  // Pass 2: Edit body paragraph text and save
+  await clickFirstWordParagraph(page)
+  const bodyEditMarker = 'BODY_EDIT_PRESERVES_TBL_REVS '
+  await page.keyboard.type(bodyEditMarker, { delay: 15 })
+  await expectDirtyDot(page, true)
+
+  const screenshotPath = process.env.WAE_TABLE_REVISIONS_SCREENSHOT_PATH
+  if (screenshotPath) {
+    await page.screenshot({ path: screenshotPath })
+  }
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+  await expectDirtyDot(page, false)
+
+  const secondZip = await JSZip.loadAsync(store.bytes)
+  const secondXml = await secondZip.file('word/document.xml')?.async('string')
+  expect(secondXml).toBeTruthy()
+  expect(secondXml).toContain(bodyEditMarker.trim())
+  expectTablePropertyRevisionsIntact(secondXml!)
+
+  // Pass 3: Reopen saved document and save once more
+  await page.reload()
+  await waitForWordReady(page)
+  await expect(page.locator('.superdoc-page').first()).toContainText(bodyEditMarker.trim())
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(3)
+  const thirdZip = await JSZip.loadAsync(store.bytes)
+  const thirdXml = await thirdZip.file('word/document.xml')?.async('string')
+  expect(thirdXml).toBeTruthy()
+  expectTablePropertyRevisionsIntact(thirdXml!)
+
+  expect(errors).toEqual([])
+})
