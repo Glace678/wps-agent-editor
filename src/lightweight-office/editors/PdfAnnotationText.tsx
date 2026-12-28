@@ -47,7 +47,6 @@ function insertPlainTextAtSelection(target: HTMLElement, text: string): void {
 export function PdfAnnotationText({
   annotation,
   fontScale,
-  editMode,
   draftBackground,
   boxPaddingPx,
   onInput,
@@ -108,7 +107,7 @@ export function PdfAnnotationText({
           textIndent: `${(annotation.firstLineIndent ?? 0) * fontScale}px`,
           transform: `translateY(${pdfTextBaselineShift(annotation, fontScale)}px)`,
           textDecoration: annotation.underline ? 'underline' : 'none',
-          userSelect: editMode ? 'text' : 'none',
+          userSelect: 'text',
         }}
         onInput={(event) => {
           // 用户一旦改过内容就不再算“新建未输入”，失焦时按实际内容提交/删除

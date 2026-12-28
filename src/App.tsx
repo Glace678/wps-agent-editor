@@ -21,6 +21,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
+import { hasActiveNonEditableDocumentOwner } from '@/lightweight-office/document-shortcuts'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
@@ -34,7 +35,27 @@ type EditMenuAction = Extract<
 >
 type ZoomMenuAction = Extract<OfficeActionId, 'zoomIn' | 'zoomOut' | 'zoomReset'>
 
-let lastFocusedEditable: HTMLElement | null = null
+let lastFocusedEditable: WeakRef<HTMLElement> | HTMLElement | null = null
+
+function setLastFocusedEditable(element: HTMLElement | null): void {
+  if (!element) {
+    lastFocusedEditable = null
+    return
+  }
+  lastFocusedEditable = typeof WeakRef === 'function' ? new WeakRef(element) : element
+}
+
+function readLastFocusedEditable(): HTMLElement | null {
+  if (!lastFocusedEditable) return null
+  if (typeof WeakRef === 'function' && lastFocusedEditable instanceof WeakRef) {
+    const element = lastFocusedEditable.deref() ?? null
+    if (!element) {
+      lastFocusedEditable = null
+    }
+    return element
+  }
+  return lastFocusedEditable as HTMLElement
+}
 
 function isMenuFocusTarget(target: EventTarget | null): boolean {
   return target instanceof Element
@@ -44,26 +65,28 @@ function isMenuFocusTarget(target: EventTarget | null): boolean {
 export function rememberFocusedEditable(target: EventTarget | null): void {
   if (isMenuFocusTarget(target)) return
   if (target instanceof HTMLElement && isEditable(target)) {
-    lastFocusedEditable = target
+    setLastFocusedEditable(target)
   } else {
-    lastFocusedEditable = null
+    setLastFocusedEditable(null)
   }
 }
 
 export function restoreFocusedEditable(): HTMLElement | null {
   const active = document.activeElement
   if (active instanceof HTMLElement && !isMenuFocusTarget(active) && isEditable(active)) {
-    lastFocusedEditable = active
+    setLastFocusedEditable(active)
     return active
   }
-  if (lastFocusedEditable && lastFocusedEditable.isConnected && isEditable(lastFocusedEditable)) {
+  const remembered = readLastFocusedEditable()
+  if (remembered && remembered.isConnected && isEditable(remembered)) {
     try {
-      lastFocusedEditable.focus({ preventScroll: true })
+      remembered.focus({ preventScroll: true })
     } catch {
-      lastFocusedEditable.focus()
+      remembered.focus()
     }
-    return lastFocusedEditable
+    return remembered
   }
+  setLastFocusedEditable(null)
   return null
 }
 
@@ -80,6 +103,11 @@ export function runEditMenuAction(
       // execCommand('paste') is rejected by Chromium: read the clipboard and
       // insert ourselves, or hint the user to press Ctrl+V.
       void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste', restoredTarget)
+      return
+    }
+    if (action === 'selectAll' && !restoredTarget && hasActiveNonEditableDocumentOwner()) {
+      // Canvas-backed editors (Excel, PDF, Presentation) own the document surface;
+      // falling back to document.execCommand('selectAll') would select app chrome text.
       return
     }
     document.execCommand(fallbackCommand)
@@ -297,9 +325,13 @@ export default function App() {
       }
     })
 
-    // File menu Save / Print → same Office action handlers as Ctrl+S / Ctrl+P
+    // File menu Save / Save As / Print → same Office action handlers as Ctrl+S / Ctrl+Shift+S / Ctrl+P
     const disposeSave = subscribeDesktopEvent('menu:save', () => {
       invokeOfficeAction('save')
+    })
+
+    const disposeSaveAs = subscribeDesktopEvent('menu:save-as', () => {
+      invokeOfficeAction('saveAs', { source: 'menu' })
     })
 
     const disposePrint = subscribeDesktopEvent('menu:print', () => {
@@ -355,6 +387,7 @@ export default function App() {
       disposeOpenFile()
       disposeOpenFolder()
       disposeSave()
+      disposeSaveAs()
       disposePrint()
       disposeUndo()
       disposeRedo()
