@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -15,7 +16,61 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 pub(crate) const DATA_SCHEMA_VERSION: u32 = 1;
+const MAX_VERSIONED_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) type RecoveryNotices = Arc<parking_lot::Mutex<Vec<RecoveryNotice>>>;
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to read non-regular or symbolic link state file {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "State file {} exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Refusing to read non-regular state file {}", path.display()),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "State file {} exceeds maximum allowed size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -38,7 +93,8 @@ pub struct AppState {
     pub theme: RwLock<String>,
     recovery_notices: RecoveryNotices,
     startup_files: parking_lot::Mutex<StartupFileQueue>,
-    pub current_files: parking_lot::Mutex<HashMap<String, crate::files::models::GrantedPath>>,
+    pub current_files:
+        parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
 }
 
@@ -93,22 +149,65 @@ impl AppState {
         Self::new_with_dirs(app_data_dir, home_dir)
     }
 
-    /// Returns `true` when another window currently has `path` open as its
-    /// active document (tracked via `documents_set_current_file`, so closing or
-    /// switching away from the tab in the other window immediately unblocks
+    /// Atomically replaces the set of open files tracked for `window_label`.
+    /// Passing an empty list removes the window entry so closing the last tab
+    /// immediately unblocks other windows.
+    pub fn set_window_open_files(
+        &self,
+        window_label: &str,
+        files: Vec<crate::files::models::GrantedPath>,
+    ) {
+        let mut current = self.current_files.lock();
+        if files.is_empty() {
+            current.remove(window_label);
+            return;
+        }
+        let mut open_map = HashMap::with_capacity(files.len());
+        for granted in files {
+            let key = simplified_canonical_key(Path::new(&granted.path));
+            open_map.insert(key, granted);
+        }
+        current.insert(window_label.to_owned(), open_map);
+    }
+
+    /// Compatibility helper for `documents_set_current_file`: merges `Some(file)`
+    /// into the window's open-file set without dropping background tabs, or
+    /// clears the window's entry on `None`.
+    pub fn set_window_current_file(
+        &self,
+        window_label: &str,
+        file: Option<crate::files::models::GrantedPath>,
+    ) {
+        let mut current = self.current_files.lock();
+        if let Some(granted) = file {
+            let key = simplified_canonical_key(Path::new(&granted.path));
+            current
+                .entry(window_label.to_owned())
+                .or_default()
+                .insert(key, granted);
+        } else {
+            current.remove(window_label);
+        }
+    }
+
+    /// Returns `true` when another window currently has `path` open in any tab
+    /// (tracked via `documents_set_open_files` / `documents_set_current_file`,
+    /// so closing the tab or destroying the window immediately unblocks
     /// mutations instead of leaving stale grant locks behind).
     pub fn is_file_open_in_other_window(&self, owner: &str, path: &Path) -> bool {
         let target_key = simplified_canonical_key(path);
         let raw_key = crate::files::path_key(dunce::simplified(path));
         let current = self.current_files.lock();
-        current.iter().any(|(other_owner, granted)| {
+        current.iter().any(|(other_owner, open_files)| {
             if other_owner == owner {
                 return false;
             }
-            let open_path = Path::new(&granted.path);
-            let open_key = simplified_canonical_key(open_path);
-            let open_raw = crate::files::path_key(dunce::simplified(open_path));
-            open_key == target_key || open_raw == target_key || open_key == raw_key
+            open_files.values().any(|granted| {
+                let open_path = Path::new(&granted.path);
+                let open_key = simplified_canonical_key(open_path);
+                let open_raw = crate::files::path_key(dunce::simplified(open_path));
+                open_key == target_key || open_raw == target_key || open_key == raw_key
+            })
         })
     }
 
@@ -128,10 +227,23 @@ impl AppState {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
 
+    /// Tears down runtime processes (PTY and debugger sessions), in-flight
+    /// agent runs, and active directory searches bound to a window's current
+    /// WebView document (used on reload and page-load start), while preserving
+    /// file access grants, startup/current file state, and document locks
+    /// needed after the page finishes reloading.
+    pub fn cleanup_window_runtime(&self, window_label: &str) {
+        crate::process::terminal::kill_window(window_label);
+        crate::process::debugger::stop_window(window_label);
+        self.agent_runtime.cancel_window_runs(window_label);
+        self.files.cancel_window_search(window_label);
+    }
+
     pub fn revoke_window(&self, window_label: &str) {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         self.agent_runtime.cancel_window(window_label);
+        self.files.cancel_window_search(window_label);
         let (unshared_paths, has_remaining_grants) = self
             .files
             .access
@@ -141,14 +253,15 @@ impl AppState {
             startup.discard(window_label);
             !startup.is_empty()
         };
-        let (removed_current_file, remaining_current_file_keys, has_remaining_current_files) = {
+        let (removed_current_files, remaining_current_file_keys, has_remaining_current_files) = {
             let mut current = self.current_files.lock();
             let removed = current.remove(window_label);
             let remaining_keys: HashSet<String> = current
                 .values()
+                .flat_map(|files| files.values())
                 .map(|granted| simplified_canonical_key(Path::new(&granted.path)))
                 .collect();
-            let has_remaining = !current.is_empty();
+            let has_remaining = current.values().any(|files| !files.is_empty());
             (removed, remaining_keys, has_remaining)
         };
         self.window_guard.lock().take_close_allowed(window_label);
@@ -168,11 +281,82 @@ impl AppState {
                 crate::documents::converter::evict_prepare_cache_path(&path);
             }
         }
-        if let Some(current) = removed_current_file {
-            let current_path = PathBuf::from(&current.path);
+        if let Some(removed_files) = removed_current_files {
+            for current in removed_files.into_values() {
+                let current_path = PathBuf::from(&current.path);
+                let current_key = simplified_canonical_key(&current_path);
+                if !remaining_current_file_keys.contains(&current_key)
+                    && !self.files.access.has_any_grant_for_path(&current_path)
+                {
+                    crate::documents::converter::evict_prepare_cache_path(&current_path);
+                }
+            }
+        }
+    }
+
+    /// Reclaims Rust `PrepareCache` and `FontBytesCache` when `window_label`
+    /// goes idle or hidden. Clears global caches when no other visible window
+    /// actively holds grants, startup files, or open documents; otherwise
+    /// preserves shared caches and evicts only `PrepareCache` paths exclusive
+    /// to `window_label`. Never revokes file access grants.
+    pub fn evict_idle_caches(&self, window_label: &str) {
+        let occluded = self.window_guard.lock().occluded_windows_snapshot();
+        let is_active_other =
+            |other_label: &str| other_label != window_label && !occluded.contains(other_label);
+
+        let (unshared_paths, has_active_other_grants) = self
+            .files
+            .access
+            .snapshot_owner_idle_eviction(window_label, |other| !occluded.contains(other));
+        let has_active_other_startup = {
+            let startup = self.startup_files.lock();
+            startup.has_other_window(is_active_other)
+        };
+        let (caller_current_paths, active_other_current_keys, has_active_other_current) = {
+            let current = self.current_files.lock();
+            let caller_paths: Vec<PathBuf> = current
+                .get(window_label)
+                .map(|tabs| {
+                    tabs.values()
+                        .map(|granted| PathBuf::from(&granted.path))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut active_keys = HashSet::new();
+            let mut has_active = false;
+            for (other_label, tabs) in current.iter() {
+                if is_active_other(other_label) && !tabs.is_empty() {
+                    has_active = true;
+                    for granted in tabs.values() {
+                        active_keys.insert(simplified_canonical_key(Path::new(&granted.path)));
+                    }
+                }
+            }
+            (caller_paths, active_keys, has_active)
+        };
+
+        let has_active_other_windows =
+            has_active_other_grants || has_active_other_startup || has_active_other_current;
+        if !has_active_other_windows {
+            crate::documents::converter::clear_prepare_cache();
+            crate::documents::fonts::clear_font_bytes_cache();
+            return;
+        }
+
+        for path in unshared_paths {
+            let key = simplified_canonical_key(&path);
+            if !active_other_current_keys.contains(&key) {
+                crate::documents::converter::evict_prepare_cache_path(&path);
+            }
+        }
+        for current_path in caller_current_paths {
             let current_key = simplified_canonical_key(&current_path);
-            if !remaining_current_file_keys.contains(&current_key)
-                && !self.files.access.has_any_grant_for_path(&current_path)
+            if !active_other_current_keys.contains(&current_key)
+                && !self.files.access.has_active_other_owner_grant_for_path(
+                    window_label,
+                    &current_path,
+                    |other| !occluded.contains(other),
+                )
             {
                 crate::documents::converter::evict_prepare_cache_path(&current_path);
             }
@@ -212,6 +396,12 @@ impl StartupFileQueue {
     fn is_empty(&self) -> bool {
         self.by_window.is_empty()
     }
+
+    fn has_other_window(&self, predicate: impl Fn(&str) -> bool) -> bool {
+        self.by_window
+            .iter()
+            .any(|(label, queue)| !queue.is_empty() && predicate(label))
+    }
 }
 
 pub(crate) fn new_recovery_notices() -> RecoveryNotices {
@@ -226,16 +416,30 @@ pub(crate) fn read_versioned_json<T>(
 where
     T: DeserializeOwned + Default,
 {
-    match std::fs::read(path) {
+    read_versioned_json_with_limit(path, resource, notices, MAX_VERSIONED_JSON_BYTES)
+}
+
+fn read_versioned_json_with_limit<T>(
+    path: &Path,
+    resource: &str,
+    notices: &RecoveryNotices,
+    max_bytes: usize,
+) -> AppResult<T>
+where
+    T: DeserializeOwned + Default,
+{
+    match read_bounded_regular_file(path, max_bytes) {
         Ok(bytes) => match decode_versioned_json(&bytes, resource) {
             Ok(value) => Ok(value),
             Err(error) if error.code == codes::UNSUPPORTED_DATA_VERSION => Err(error),
-            Err(primary_error) => recover_versioned_json(path, resource, notices, primary_error),
+            Err(primary_error) => {
+                recover_versioned_json_with_limit(path, resource, notices, primary_error, max_bytes)
+            }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A prior recovery may have quarantined the primary before an interrupted write.
             let backup = backup_path(path);
-            match std::fs::read(&backup) {
+            match read_bounded_regular_file(&backup, max_bytes) {
                 Ok(bytes) => match decode_versioned_json(&bytes, resource) {
                     Ok(value) => {
                         crate::files::atomic::write_atomic(path, &bytes)?;
@@ -295,14 +499,15 @@ pub(crate) fn decode_versioned_json<T: DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(Into::into)
 }
 
-fn recover_versioned_json<T: DeserializeOwned + Default>(
+fn recover_versioned_json_with_limit<T: DeserializeOwned + Default>(
     path: &Path,
     resource: &str,
     notices: &RecoveryNotices,
     primary_error: AppError,
+    max_bytes: usize,
 ) -> AppResult<T> {
     let backup = backup_path(path);
-    match std::fs::read(&backup) {
+    match read_bounded_regular_file(&backup, max_bytes) {
         Ok(bytes) => match decode_versioned_json::<T>(&bytes, resource) {
             Ok(value) => {
                 let quarantined = quarantine(path)?;
@@ -433,9 +638,17 @@ fn quarantine_with_token(
 }
 
 pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> AppResult<()> {
+    atomic_write_json_with_limit(path, value, MAX_VERSIONED_JSON_BYTES)
+}
+
+fn atomic_write_json_with_limit<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+    max_bytes: usize,
+) -> AppResult<()> {
     let mut data = serde_json::to_vec_pretty(value)?;
     data.push(b'\n');
-    if let Ok(existing) = std::fs::read(path) {
+    if let Ok(existing) = read_bounded_regular_file(path, max_bytes) {
         if existing == data {
             return Ok(());
         }
@@ -838,15 +1051,674 @@ mod tests {
         assert!(!state.is_file_open_in_other_window("win-a", &file));
 
         // Setting the file as active in win-b blocks win-a (but not win-b itself).
-        state
-            .current_files
-            .lock()
-            .insert("win-b".to_owned(), grant_b);
+        state.set_window_current_file("win-b", Some(grant_b));
         assert!(state.is_file_open_in_other_window("win-a", &file));
         assert!(!state.is_file_open_in_other_window("win-b", &file));
 
         // Closing the active document in win-b immediately unblocks win-a.
-        state.current_files.lock().remove("win-b");
+        state.set_window_current_file("win-b", None);
         assert!(!state.is_file_open_in_other_window("win-a", &file));
+    }
+
+    #[tokio::test]
+    async fn cleanup_window_runtime_clears_target_processes_and_runs_without_revoking_grants_or_other_windows(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let file = temp.path().join("reload-preserve.txt");
+        std::fs::write(&file, b"keep-me").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        let target = "cleanup-runtime-target";
+        let other = "cleanup-runtime-other";
+
+        // Seed file access grant, current_file, and startup_file for target window.
+        let grant = state
+            .files
+            .access
+            .grant_existing(
+                target,
+                &canonical,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state.set_window_current_file(target, Some(grant.clone()));
+        state.enqueue_startup_file(target, grant.clone());
+
+        // Seed terminal, debugger, and active agent run for both windows.
+        crate::process::terminal::insert_test_session(target, "term-target-1");
+        crate::process::terminal::insert_test_session(target, "term-target-2");
+        crate::process::terminal::insert_test_session(other, "term-other-1");
+
+        crate::process::debugger::insert_test_session(target, "dbg-target-1");
+        crate::process::debugger::insert_test_session(other, "dbg-other-1");
+
+        let target_run = state
+            .agent_runtime
+            .begin_run(
+                "run-cleanup-target",
+                target,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+            .unwrap();
+        let target_cancel = target_run.cancellation().clone();
+        let other_run = state
+            .agent_runtime
+            .begin_run(
+                "run-cleanup-other",
+                other,
+                tauri::ipc::Channel::new(|_| Ok(())),
+            )
+            .unwrap();
+        let other_cancel = other_run.cancellation().clone();
+
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(target),
+            2
+        );
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(target),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            1
+        );
+
+        // First cleanup tears down target's PTY, debugger, and agent run only.
+        state.cleanup_window_runtime(target);
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(target),
+            0
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(target),
+            0
+        );
+        assert!(target_cancel.is_cancelled());
+
+        // Other window's runtime sessions and agent run remain untouched.
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            1
+        );
+        assert!(!other_cancel.is_cancelled());
+
+        // File access grant, current_file, and startup_files are preserved for reload.
+        assert!(state.files.access.has_any_grant_for_path(&canonical));
+        assert!(state.current_files.lock().contains_key(target));
+        assert_eq!(state.take_startup_files(target).len(), 1);
+
+        // Second call (simulating app_reload_confirmed followed by PageLoadEvent::Started) is idempotent.
+        state.cleanup_window_runtime(target);
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(target),
+            0
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(target),
+            0
+        );
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            1
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            1
+        );
+        assert!(!other_cancel.is_cancelled());
+
+        // Clean up the other window's test sessions so no child processes linger.
+        state.cleanup_window_runtime(other);
+        assert_eq!(
+            crate::process::terminal::active_session_count_for_window(other),
+            0
+        );
+        assert_eq!(
+            crate::process::debugger::active_session_count_for_window(other),
+            0
+        );
+        assert!(other_cancel.is_cancelled());
+        target_run.finish().await;
+        other_run.finish().await;
+    }
+
+    #[test]
+    fn cleanup_window_runtime_prevents_orphan_accumulation_across_repeated_reloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let window = "cleanup-runtime-reload-loop";
+
+        // Simulate 5 consecutive reload cycles (exceeding MAX_SESSIONS_PER_WINDOW = 4).
+        for cycle in 0..5 {
+            crate::process::terminal::insert_test_session(window, &format!("term-cycle-{cycle}"));
+            crate::process::debugger::insert_test_session(window, &format!("dbg-cycle-{cycle}"));
+            assert_eq!(
+                crate::process::terminal::active_session_count_for_window(window),
+                1
+            );
+            assert_eq!(
+                crate::process::debugger::active_session_count_for_window(window),
+                1
+            );
+
+            state.cleanup_window_runtime(window);
+            assert_eq!(
+                crate::process::terminal::active_session_count_for_window(window),
+                0
+            );
+            assert_eq!(
+                crate::process::debugger::active_session_count_for_window(window),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_size_limit_and_regular_file_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let exact = temp.path().join("exact.json");
+        std::fs::write(&exact, b"12345678").unwrap();
+        assert_eq!(read_bounded_regular_file(&exact, 8).unwrap(), b"12345678");
+
+        let oversized = temp.path().join("oversized.json");
+        std::fs::write(&oversized, b"123456789").unwrap();
+        let err = read_bounded_regular_file(&oversized, 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let missing = temp.path().join("missing.json");
+        let missing_err = read_bounded_regular_file(&missing, 8).unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        let dir = temp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let dir_err = read_bounded_regular_file(&dir, 8).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_versioned_json_rejects_oversized_primary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let payload = format!(r#"{{"version":1,"value":"{}"}}"#, "a".repeat(128));
+        std::fs::write(&path, payload.as_bytes()).unwrap();
+        let notices = new_recovery_notices();
+
+        let err = read_versioned_json_with_limit::<TestFile>(&path, "test state", &notices, 64)
+            .unwrap_err();
+        assert_eq!(err.code, codes::IO_ERROR);
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn read_versioned_json_rejects_oversized_backup_on_missing_or_corrupt_primary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let oversized_backup = format!(r#"{{"version":1,"value":"{}"}}"#, "b".repeat(128));
+        std::fs::write(backup_path(&path), oversized_backup.as_bytes()).unwrap();
+        let notices = new_recovery_notices();
+
+        // Missing primary -> tries to read oversized .bak -> must reject.
+        let err_missing =
+            read_versioned_json_with_limit::<TestFile>(&path, "test state", &notices, 64)
+                .unwrap_err();
+        assert_eq!(err_missing.code, codes::IO_ERROR);
+        assert!(notices.lock().is_empty());
+
+        // Corrupt small primary -> recovery tries to read oversized .bak -> must reject.
+        std::fs::write(&path, b"{broken").unwrap();
+        let err_corrupt =
+            read_versioned_json_with_limit::<TestFile>(&path, "test state", &notices, 64)
+                .unwrap_err();
+        assert_eq!(err_corrupt.code, codes::IO_ERROR);
+        assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn atomic_write_json_skips_backup_read_when_existing_file_exceeds_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let oversized_existing = format!(r#"{{"version":1,"value":"{}"}}"#, "x".repeat(256));
+        std::fs::write(&path, oversized_existing.as_bytes()).unwrap();
+
+        let updated = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "small".to_owned(),
+        };
+        atomic_write_json_with_limit(&path, &updated, 64).unwrap();
+
+        // Oversized existing file was not read into a .bak backup, and new value was written.
+        assert!(!backup_path(&path).exists());
+        let saved: TestFile =
+            decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
+        assert_eq!(saved.value, "small");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_state_io_rejects_unix_symlinks_on_read_recovery_and_write() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let external = temp.path().join("external.json");
+        let external_value = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "secret".to_owned(),
+        };
+        let mut external_bytes = serde_json::to_vec_pretty(&external_value).unwrap();
+        external_bytes.push(b'\n');
+        std::fs::write(&external, &external_bytes).unwrap();
+
+        // 1. Primary symlink is rejected by read_versioned_json.
+        let primary_link = temp.path().join("primary-link.json");
+        symlink(&external, &primary_link).unwrap();
+        let notices = new_recovery_notices();
+        let primary_err =
+            read_versioned_json::<TestFile>(&primary_link, "test state", &notices).unwrap_err();
+        assert_eq!(primary_err.code, codes::IO_ERROR);
+
+        // 2. Backup symlink is rejected when primary is missing or corrupt.
+        let state_path = temp.path().join("state.json");
+        symlink(&external, backup_path(&state_path)).unwrap();
+        let missing_backup_err =
+            read_versioned_json::<TestFile>(&state_path, "test state", &notices).unwrap_err();
+        assert_eq!(missing_backup_err.code, codes::IO_ERROR);
+
+        std::fs::write(&state_path, b"corrupt").unwrap();
+        let recover_backup_err =
+            read_versioned_json::<TestFile>(&state_path, "test state", &notices).unwrap_err();
+        assert_eq!(recover_backup_err.code, codes::IO_ERROR);
+
+        // 3. atomic_write_json refuses symlink target even when bytes match, without creating .bak.
+        let write_err = atomic_write_json(&primary_link, &external_value).unwrap_err();
+        assert_eq!(write_err.code, codes::ACCESS_DENIED);
+        assert!(!backup_path(&primary_link).exists());
+        assert_eq!(std::fs::read(&external).unwrap(), external_bytes);
+    }
+
+    #[tokio::test]
+    async fn evict_idle_caches_scopes_to_visible_windows_and_preserves_grants() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let build_docx = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+
+        let shared_path = temp.path().join("idle-shared.docx");
+        let only_a_path = temp.path().join("idle-only-a.docx");
+        let only_b_path = temp.path().join("idle-only-b.docx");
+        let shared_bytes = build_docx("shared");
+        let only_a_bytes = build_docx("only-a");
+        let only_b_bytes = build_docx("only-b");
+        tokio::fs::write(&shared_path, &shared_bytes).await.unwrap();
+        tokio::fs::write(&only_a_path, &only_a_bytes).await.unwrap();
+        tokio::fs::write(&only_b_path, &only_b_bytes).await.unwrap();
+
+        let grant_a_shared = state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_a_only = state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &only_a_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_b_shared = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_b_only = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &only_b_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        crate::documents::converter::seed_word_cache(&shared_path, &shared_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_a_path, &only_a_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_b_path, &only_b_bytes).await;
+        crate::documents::fonts::insert_font_bytes_for_test("idle-font-1", vec![7u8; 16 * 1024]);
+
+        // While win-b is visible, win-a idle eviction drops only win-a's unshared path
+        // and preserves shared docs, win-b docs, FontBytesCache, and all grants.
+        state.evict_idle_caches("win-a");
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &only_a_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &only_b_path
+        ));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+
+        // Grants for both windows remain valid after idle eviction.
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-a",
+                &grant_a_only.path,
+                &grant_a_only.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-a",
+                &grant_a_shared.path,
+                &grant_a_shared.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b_shared.path,
+                &grant_b_shared.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b_only.path,
+                &grant_b_only.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+
+        // Once win-b is also occluded, no other visible window requires global caches:
+        // both PrepareCache and FontBytesCache clear to zero while grants stay intact.
+        state.window_guard.lock().set_window_occluded("win-b", true);
+        state.evict_idle_caches("win-a");
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats(), (0, 0));
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b_only.path,
+                &grant_b_only.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn evict_idle_caches_clears_global_caches_for_single_window() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>solo</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        let docx_bytes = writer.finish().unwrap().into_inner();
+        let solo_path = temp.path().join("solo.docx");
+        tokio::fs::write(&solo_path, &docx_bytes).await.unwrap();
+
+        let grant = state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &solo_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state.set_window_current_file("main", Some(grant.clone()));
+
+        crate::documents::converter::seed_word_cache(&solo_path, &docx_bytes).await;
+        crate::documents::fonts::insert_font_bytes_for_test("solo-font", vec![3u8; 8 * 1024]);
+        assert_eq!(crate::documents::converter::prepare_cache_stats().0, 1);
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats().0, 1);
+
+        state.evict_idle_caches("main");
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(crate::documents::fonts::font_bytes_cache_stats(), (0, 0));
+        assert!(state
+            .files
+            .access
+            .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
+            .is_ok());
+    }
+
+    #[test]
+    fn is_file_open_in_other_window_protects_background_tabs_after_switching_active_tab() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let file_a = temp.path().join("background.txt");
+        let file_b = temp.path().join("active.txt");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&file_b).unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &canonical_b,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        // Register [file_a, file_b] in win-b and switch active tab to file_b.
+        state.set_window_open_files("win-b", vec![grant_a, grant_b.clone()]);
+        state.set_window_current_file("win-b", Some(grant_b.clone()));
+
+        assert!(state.is_file_open_in_other_window("win-a", &file_a));
+        assert!(state.is_file_open_in_other_window("win-a", &file_b));
+        assert!(!state.is_file_open_in_other_window("win-b", &file_a));
+        assert!(!state.is_file_open_in_other_window("win-b", &file_b));
+
+        // Closing background tab file_a immediately unblocks win-a for file_a while keeping file_b protected.
+        state.set_window_open_files("win-b", vec![grant_b]);
+        assert!(!state.is_file_open_in_other_window("win-a", &file_a));
+        assert!(state.is_file_open_in_other_window("win-a", &file_b));
+
+        // Closing all tabs in win-b unblocks file_b as well.
+        state.set_window_open_files("win-b", Vec::new());
+        assert!(!state.is_file_open_in_other_window("win-a", &file_b));
+    }
+
+    #[tokio::test]
+    async fn revoke_window_clears_background_tabs_and_preserves_cache_for_other_window_background_tab(
+    ) {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let build_docx = |text: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+
+        let shared_bg = temp.path().join("shared-bg.docx");
+        let only_b_bg = temp.path().join("only-b-bg.docx");
+        let active_b = temp.path().join("active-b.docx");
+        let active_c = temp.path().join("active-c.docx");
+        let shared_bytes = build_docx("shared-bg");
+        let only_b_bytes = build_docx("only-b-bg");
+        let active_b_bytes = build_docx("active-b");
+        let active_c_bytes = build_docx("active-c");
+        tokio::fs::write(&shared_bg, &shared_bytes).await.unwrap();
+        tokio::fs::write(&only_b_bg, &only_b_bytes).await.unwrap();
+        tokio::fs::write(&active_b, &active_b_bytes).await.unwrap();
+        tokio::fs::write(&active_c, &active_c_bytes).await.unwrap();
+
+        // Register open-tab sets directly (without AccessRegistry grants on win-c)
+        // to prove remaining_current_file_keys protects win-c's background tab cache.
+        state.set_window_open_files(
+            "win-b",
+            vec![
+                GrantedPath {
+                    path: shared_bg.to_string_lossy().into_owned(),
+                    grant_id: "g-b-shared".to_owned(),
+                },
+                GrantedPath {
+                    path: only_b_bg.to_string_lossy().into_owned(),
+                    grant_id: "g-b-only".to_owned(),
+                },
+                GrantedPath {
+                    path: active_b.to_string_lossy().into_owned(),
+                    grant_id: "g-b-active".to_owned(),
+                },
+            ],
+        );
+        state.set_window_open_files(
+            "win-c",
+            vec![
+                GrantedPath {
+                    path: shared_bg.to_string_lossy().into_owned(),
+                    grant_id: "g-c-shared".to_owned(),
+                },
+                GrantedPath {
+                    path: active_c.to_string_lossy().into_owned(),
+                    grant_id: "g-c-active".to_owned(),
+                },
+            ],
+        );
+
+        crate::documents::converter::seed_word_cache(&shared_bg, &shared_bytes).await;
+        crate::documents::converter::seed_word_cache(&only_b_bg, &only_b_bytes).await;
+        crate::documents::converter::seed_word_cache(&active_b, &active_b_bytes).await;
+        crate::documents::converter::seed_word_cache(&active_c, &active_c_bytes).await;
+
+        assert!(state.is_file_open_in_other_window("win-a", &only_b_bg));
+        assert!(state.is_file_open_in_other_window("win-a", &shared_bg));
+
+        state.revoke_window("win-b");
+
+        // All of win-b's background and active tabs are cleared.
+        assert!(!state.is_file_open_in_other_window("win-a", &only_b_bg));
+        assert!(!state.is_file_open_in_other_window("win-a", &active_b));
+        // shared_bg is still open in win-c's background tab.
+        assert!(state.is_file_open_in_other_window("win-a", &shared_bg));
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &only_b_bg
+        ));
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &active_b
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_bg
+        ));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &active_c
+        ));
+
+        state.revoke_window("win-c");
+        assert!(!state.is_file_open_in_other_window("win-a", &shared_bg));
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
     }
 }

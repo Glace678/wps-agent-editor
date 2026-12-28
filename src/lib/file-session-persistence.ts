@@ -56,8 +56,8 @@ export function installFileSessionPersistence(
 
   activeFlusher = flush
 
-  const unsubscribe = useFileSessionStore.subscribe((state) => {
-    if (!state.hydrated) return
+  const unsubscribe = useFileSessionStore.subscribe((state, prevState) => {
+    if (!state.hydrated || !prevState.hydrated) return
     pending = selectFileSession(state)
     if (scheduled) return
     scheduled = true

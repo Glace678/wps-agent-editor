@@ -6,6 +6,10 @@ use std::thread::JoinHandle;
 pub(super) const NODE_REQUEST_QUEUE_CAPACITY: usize = 64;
 pub(super) const MAX_PENDING_NODE_EVALUATIONS: usize = 32;
 pub(super) const NODE_EVALUATION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const ESBUILD_TRANSPILE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const ESBUILD_STDERR_LIMIT_BYTES: usize = 64 * 1024;
+const ESBUILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ESBUILD_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct PendingNodeEvaluations {
     entries: HashMap<u64, (String, Instant)>,
@@ -331,6 +335,89 @@ pub(super) fn spawn_node_stderr_reader(
         .map_err(|error| AppError::internal(error.to_string()))
 }
 
+fn run_bounded_transpile(
+    command: &mut Command,
+    timeout: Duration,
+    stderr_limit: usize,
+) -> AppResult<()> {
+    reaper::configure_std_process_group(command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| AppError::new(codes::DEBUG_TRANSPILE_FAILED, error.to_string()))?;
+    let pid = child.id();
+    reaper::bind_std_child(&child);
+
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut reader) = child.stderr.take() {
+        let _ = std::thread::Builder::new()
+            .name("esbuild-stderr".to_owned())
+            .spawn(move || {
+                let mut kept = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let remaining = stderr_limit.saturating_sub(kept.len());
+                            if remaining > 0 {
+                                kept.extend_from_slice(&buffer[..count.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                let _ = stderr_tx.send(kept);
+            });
+    } else {
+        let _ = stderr_tx.send(Vec::new());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    // Terminate the entire process tree before reaping so the PID
+                    // cannot be recycled before signaling.
+                    reaper::terminate_process_tree_sync(Some(pid));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(AppError::new(
+                        codes::DEBUG_TRANSPILE_FAILED,
+                        format!(
+                            "TypeScript transpilation timed out after {} seconds",
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(ESBUILD_POLL_INTERVAL.min(deadline - now));
+            }
+            Err(error) => {
+                reaper::terminate_process_tree_sync(Some(pid));
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(AppError::new(
+                    codes::DEBUG_TRANSPILE_FAILED,
+                    error.to_string(),
+                ));
+            }
+        }
+    }?;
+
+    if !status.success() {
+        let stderr_bytes = stderr_rx
+            .recv_timeout(ESBUILD_STDERR_DRAIN_TIMEOUT)
+            .unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(AppError::new(
+            codes::DEBUG_TRANSPILE_FAILED,
+            stderr.chars().take(8 * 1024).collect::<String>(),
+        ));
+    }
+    Ok(())
+}
+
 struct UnregisteredNodeChild<'a> {
     child: Option<Child>,
     pid: u32,
@@ -422,27 +509,21 @@ pub(super) fn start_node(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            esbuild_cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
-        let output = esbuild_cmd
-            .output()
-            .map_err(|error| AppError::new(codes::DEBUG_TRANSPILE_FAILED, error.to_string()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AppError::new(
-                codes::DEBUG_TRANSPILE_FAILED,
-                stderr.chars().take(8 * 1024).collect::<String>(),
-            ));
-        }
+        run_bounded_transpile(
+            &mut esbuild_cmd,
+            ESBUILD_TRANSPILE_TIMEOUT,
+            ESBUILD_STDERR_LIMIT_BYTES,
+        )?;
         (compiled, Some(temp_dir))
     } else {
         (file_path.clone(), None)
     };
 
     let mut command = Command::new(executable);
+    let enriched_path = crate::process::env::enriched_path();
+    if !enriched_path.is_empty() {
+        command.env("PATH", enriched_path);
+    }
     command
         .arg("--enable-source-maps")
         .arg("--inspect-brk=0")
@@ -1483,6 +1564,71 @@ mod tests {
         drop(recorded);
 
         stop_session(&session);
+    }
+
+    #[test]
+    fn run_bounded_transpile_kills_hung_process_tree_on_timeout() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & wait"]);
+            cmd
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let error = run_bounded_transpile(
+            &mut command,
+            Duration::from_millis(150),
+            ESBUILD_STDERR_LIMIT_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, codes::DEBUG_TRANSPILE_FAILED);
+        assert!(
+            error.message.contains("timed out"),
+            "unexpected timeout error message: {}",
+            error.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung transpile must terminate promptly after timeout"
+        );
+    }
+
+    #[test]
+    fn run_bounded_transpile_caps_oversized_stderr() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.Write('x' * 4096); exit 1",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "head -c 4096 /dev/zero | tr '\\0' 'x' >&2; exit 1"]);
+            cmd
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let stderr_cap = 256;
+        let error =
+            run_bounded_transpile(&mut command, Duration::from_secs(5), stderr_cap).unwrap_err();
+        assert_eq!(error.code, codes::DEBUG_TRANSPILE_FAILED);
+        assert_eq!(error.message.len(), stderr_cap);
+        assert!(error.message.bytes().all(|b| b == b'x'));
     }
 
     #[test]

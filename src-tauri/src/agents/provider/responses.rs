@@ -38,6 +38,15 @@ pub(super) fn anthropic_event_delta<'a>(event_name: &str, value: &'a Value) -> O
     }
 }
 
+fn first_non_empty_str<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a str> {
+    pointers.iter().find_map(|pointer| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    })
+}
+
 pub(super) fn parse_openai_events(
     events: Vec<(String, Value)>,
 ) -> AppResult<(String, Option<String>, AgentCacheUsage)> {
@@ -55,12 +64,15 @@ pub(super) fn parse_openai_events(
         } else if let Some(content) = value.pointer("/choices/0/message/content") {
             append_content(&mut text, content)?;
         }
-        if let Some(delta_reasoning) = value
-            .pointer("/choices/0/delta/reasoning_content")
-            .or_else(|| value.pointer("/choices/0/delta/reasoning"))
-            .or_else(|| value.pointer("/choices/0/message/reasoning_content"))
-            .and_then(Value::as_str)
-        {
+        if let Some(delta_reasoning) = first_non_empty_str(
+            &value,
+            &[
+                "/choices/0/delta/reasoning_content",
+                "/choices/0/delta/reasoning",
+                "/choices/0/message/reasoning_content",
+                "/choices/0/message/reasoning",
+            ],
+        ) {
             if reasoning.len().saturating_add(delta_reasoning.len()) <= MAX_RESPONSE_TEXT_BYTES {
                 reasoning.push_str(delta_reasoning);
             }
@@ -299,19 +311,20 @@ pub(super) fn parse_google_events(
 
 fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
     if let Some(prompt) = uint(value.get("promptTokenCount")) {
-        usage.prompt_tokens = prompt;
+        usage.prompt_tokens = usage.prompt_tokens.max(prompt);
     }
     if let Some(cached) = uint(value.get("cachedContentTokenCount")) {
-        usage.cache_read_tokens = cached;
+        usage.cache_read_tokens = usage.cache_read_tokens.max(cached);
         usage.measured = true;
     }
     if let Some(completion) = uint(value.get("candidatesTokenCount")) {
-        usage.completion_tokens = completion;
+        usage.completion_tokens = usage.completion_tokens.max(completion);
     }
     if let Some(reasoning) = uint(value.get("thoughtsTokenCount")) {
-        usage.reasoning_tokens = reasoning;
+        usage.reasoning_tokens = usage.reasoning_tokens.max(reasoning);
     }
-    if usage.measured {
+    if usage.prompt_tokens > 0 {
+        usage.measured = true;
         usage.cache_miss_tokens = usage.prompt_tokens.saturating_sub(usage.cache_read_tokens);
     }
     let computed_total = usage
@@ -319,7 +332,7 @@ fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
         .saturating_add(usage.completion_tokens)
         .saturating_add(usage.reasoning_tokens);
     if let Some(total) = uint(value.get("totalTokenCount")) {
-        usage.total_tokens = total;
+        usage.total_tokens = usage.total_tokens.max(total).max(computed_total);
     } else {
         usage.total_tokens = usage.total_tokens.max(computed_total);
     }
@@ -333,18 +346,18 @@ fn merge_anthropic_stream_usage(
     value: &Value,
 ) {
     if let Some(input) = uint(value.get("input_tokens")) {
-        *uncached_input = input;
+        *uncached_input = (*uncached_input).max(input);
     }
     if let Some(cache_read) = uint(value.get("cache_read_input_tokens")) {
-        usage.cache_read_tokens = cache_read;
+        usage.cache_read_tokens = usage.cache_read_tokens.max(cache_read);
         usage.measured = true;
     }
     if let Some(cache_write) = uint(value.get("cache_creation_input_tokens")) {
-        usage.cache_write_tokens = cache_write;
+        usage.cache_write_tokens = usage.cache_write_tokens.max(cache_write);
         usage.measured = true;
     }
     if let Some(output) = uint(value.get("output_tokens")) {
-        usage.completion_tokens = output;
+        usage.completion_tokens = usage.completion_tokens.max(output);
     }
     usage.cache_miss_tokens = if usage.measured { *uncached_input } else { 0 };
     usage.prompt_tokens = (*uncached_input)
@@ -408,11 +421,21 @@ pub(super) fn google_text(value: &Value) -> String {
 }
 
 pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
-    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+    if let Some(error) = value
+        .get("error")
+        .filter(|error| !matches!(error, Value::Null | Value::Bool(false)))
+    {
         let message = error
             .get("message")
             .and_then(Value::as_str)
-            .or_else(|| error.as_str())
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .or_else(|| {
+                error
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+            })
             .unwrap_or("Provider reported an unspecified error");
         return Err(AppError::new(
             crate::error::codes::PROVIDER_ERROR,
@@ -429,7 +452,11 @@ pub(super) fn provider_error_message(body: &[u8]) -> String {
             value.pointer("/error/status"),
             value.get("message"),
         ] {
-            if let Some(message) = candidate.and_then(Value::as_str) {
+            if let Some(message) = candidate
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+            {
                 return truncate_chars(message, 2048);
             }
         }
@@ -453,10 +480,272 @@ pub(super) fn openai_text(value: &Value) -> Option<String> {
 }
 
 pub(super) fn openai_reasoning_text(value: &Value) -> Option<String> {
-    value
-        .pointer("/choices/0/message/reasoning_content")
-        .or_else(|| value.pointer("/choices/0/message/reasoning"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(|text| truncate_chars(text, MAX_RESPONSE_TEXT_BYTES))
+    first_non_empty_str(
+        value,
+        &[
+            "/choices/0/message/reasoning_content",
+            "/choices/0/message/reasoning",
+        ],
+    )
+    .map(|text| truncate_chars(text, MAX_RESPONSE_TEXT_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_reasoning_falls_back_when_reasoning_content_is_null_or_empty() {
+        let null_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": null,
+                    "reasoning": "fallback from null"
+                }
+            }]
+        });
+        assert_eq!(
+            openai_reasoning_text(&null_payload).as_deref(),
+            Some("fallback from null")
+        );
+
+        let empty_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": "",
+                    "reasoning": "fallback from empty"
+                }
+            }]
+        });
+        assert_eq!(
+            openai_reasoning_text(&empty_payload).as_deref(),
+            Some("fallback from empty")
+        );
+
+        let non_empty_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": "primary",
+                    "reasoning": "secondary"
+                }
+            }]
+        });
+        assert_eq!(
+            openai_reasoning_text(&non_empty_payload).as_deref(),
+            Some("primary")
+        );
+    }
+
+    #[test]
+    fn parse_openai_events_falls_back_when_reasoning_content_is_null_or_empty() {
+        let events = vec![
+            (
+                "message".to_owned(),
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "reasoning_content": null,
+                            "reasoning": "step 1; "
+                        }
+                    }]
+                }),
+            ),
+            (
+                "message".to_owned(),
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "reasoning_content": "",
+                            "reasoning": "step 2",
+                            "content": "final answer"
+                        }
+                    }]
+                }),
+            ),
+        ];
+
+        let (text, reasoning, _usage) = parse_openai_events(events).expect("valid stream");
+        assert_eq!(text, "final answer");
+        assert_eq!(reasoning.as_deref(), Some("step 1; step 2"));
+    }
+
+    #[test]
+    fn merge_google_stream_usage_preserves_nonzero_counts_on_trailing_zero_chunk() {
+        let events = vec![
+            (
+                "message".to_owned(),
+                json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "text": "hello" }] }
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 120,
+                        "cachedContentTokenCount": 80,
+                        "candidatesTokenCount": 30,
+                        "thoughtsTokenCount": 15,
+                        "totalTokenCount": 165
+                    }
+                }),
+            ),
+            (
+                "message".to_owned(),
+                json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "text": " world" }] },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 0,
+                        "cachedContentTokenCount": 0,
+                        "candidatesTokenCount": 0,
+                        "thoughtsTokenCount": 0,
+                        "totalTokenCount": 0
+                    }
+                }),
+            ),
+        ];
+
+        let (text, usage) = parse_google_events(events).expect("valid google stream");
+        assert_eq!(text, "hello world");
+        assert!(usage.measured);
+        assert_eq!(usage.prompt_tokens, 120);
+        assert_eq!(usage.cache_read_tokens, 80);
+        assert_eq!(usage.cache_miss_tokens, 40);
+        assert_eq!(usage.completion_tokens, 30);
+        assert_eq!(usage.reasoning_tokens, 15);
+        assert_eq!(usage.total_tokens, 165);
+    }
+
+    #[test]
+    fn merge_google_stream_usage_marks_measured_when_cached_is_zero() {
+        let mut usage = AgentCacheUsage::default();
+        merge_google_stream_usage(
+            &mut usage,
+            &json!({
+                "promptTokenCount": 50,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 10,
+                "totalTokenCount": 60
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.prompt_tokens, 50);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 50);
+        assert_eq!(usage.total_tokens, 60);
+    }
+
+    #[test]
+    fn merge_anthropic_stream_usage_preserves_nonzero_counts_on_trailing_zero_chunk() {
+        let events = vec![
+            (
+                "message_start".to_owned(),
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "usage": {
+                            "input_tokens": 40,
+                            "cache_read_input_tokens": 100,
+                            "cache_creation_input_tokens": 20,
+                            "output_tokens": 5
+                        }
+                    }
+                }),
+            ),
+            (
+                "content_block_delta".to_owned(),
+                json!({
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "done" }
+                }),
+            ),
+            (
+                "message_delta".to_owned(),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": {
+                        "input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                        "output_tokens": 0
+                    }
+                }),
+            ),
+        ];
+
+        let (text, usage) = parse_anthropic_events(events).expect("valid anthropic stream");
+        assert_eq!(text, "done");
+        assert!(usage.measured);
+        assert_eq!(usage.cache_miss_tokens, 40);
+        assert_eq!(usage.cache_read_tokens, 100);
+        assert_eq!(usage.cache_write_tokens, 20);
+        assert_eq!(usage.prompt_tokens, 160);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 165);
+    }
+
+    #[test]
+    fn merge_anthropic_stream_usage_marks_measured_when_cache_fields_are_zero() {
+        let mut usage = AgentCacheUsage::default();
+        let mut uncached_input = 0;
+        merge_anthropic_stream_usage(
+            &mut usage,
+            &mut uncached_input,
+            &json!({
+                "input_tokens": 25,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 10
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.cache_miss_tokens, 25);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.prompt_tokens, 25);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.total_tokens, 35);
+    }
+
+    #[test]
+    fn check_provider_error_ignores_false_and_skips_blank_messages() {
+        assert!(check_provider_error(&json!({ "error": false })).is_ok());
+        assert!(check_provider_error(&json!({ "error": null })).is_ok());
+
+        let err_true = check_provider_error(&json!({ "error": true })).unwrap_err();
+        assert_eq!(err_true.code, crate::error::codes::PROVIDER_ERROR);
+        assert_eq!(err_true.message, "Provider reported an unspecified error");
+
+        let err_blank_obj =
+            check_provider_error(&json!({ "error": { "message": "   " } })).unwrap_err();
+        assert_eq!(err_blank_obj.code, crate::error::codes::PROVIDER_ERROR);
+        assert_eq!(
+            err_blank_obj.message,
+            "Provider reported an unspecified error"
+        );
+
+        let err_blank_str = check_provider_error(&json!({ "error": "  \n\t " })).unwrap_err();
+        assert_eq!(err_blank_str.code, crate::error::codes::PROVIDER_ERROR);
+        assert_eq!(
+            err_blank_str.message,
+            "Provider reported an unspecified error"
+        );
+    }
+
+    #[test]
+    fn provider_error_message_skips_blank_message_and_falls_back() {
+        let body = br#"{"error":{"message":"   ","status":"RESOURCE_EXHAUSTED"}}"#;
+        assert_eq!(provider_error_message(body), "RESOURCE_EXHAUSTED");
+
+        let body_top_level = br#"{"error":{"message":"","status":"  "},"message":" quota hit "}"#;
+        assert_eq!(provider_error_message(body_top_level), "quota hit");
+
+        let body_all_blank = br#"{"error":{"message":"","status":""},"message":"  "}"#;
+        assert_eq!(
+            provider_error_message(body_all_blank),
+            r#"{"error":{"message":"","status":""},"message":"  "}"#
+        );
+    }
 }

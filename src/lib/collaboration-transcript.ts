@@ -50,6 +50,8 @@ export type SystemLineKey =
   | 'toolInvoked'
   | 'documentApplied'
   | 'documentRejected'
+  | 'approvalRequired'
+  | 'runPaused'
   | 'runComplete'
   | 'runCancelled'
   | 'conflict'
@@ -73,6 +75,8 @@ const SYSTEM_LINE_KEYS: readonly SystemLineKey[] = [
   'toolInvoked',
   'documentApplied',
   'documentRejected',
+  'approvalRequired',
+  'runPaused',
   'runComplete',
   'runCancelled',
   'conflict',
@@ -101,39 +105,84 @@ type InternalItem =
   | (SystemTranscriptItem & { hidden?: boolean })
 
 const TOOL_BLOCK = /```tool[\s\S]*?```/gi
-const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer):/
+const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer|complete):/
 const OPERATION_FINALIZE_SUFFIX = /:(?:stripped|limit)$/
 const OPERATION_ROUND_OR_FINALIZE_SUFFIX = /:(?:\d+|stripped|limit)$/
 
-const MAX_SANITIZE_CACHE_ENTRIES = 256
+const MAX_SANITIZE_CACHE_ENTRIES = 2048
+const MAX_SANITIZE_CACHE_BYTES = 512 * 1024
+const MAX_LIVE_SANITIZE_CACHE_BYTES = 256 * 1024
+
+interface StringCacheEntry {
+  value: string
+  bytes: number
+  lastAccessedAt: number
+}
 
 interface StringCache {
-  get(key: string): string | undefined
-  set(key: string, value: string): void
+  get(key: string, now?: number): string | undefined
+  set(key: string, value: string, now?: number): void
+  evictIdle(maxAgeMs: number, now?: number): number
   clear(): void
 }
 
-function createBoundedStringCache(maxEntries = MAX_SANITIZE_CACHE_ENTRIES): StringCache {
-  const cache = new Map<string, string>()
+function estimateStringCacheEntryBytes(key: string, value: string): number {
+  return (key.length + value.length) * 2
+}
+
+function createBoundedStringCache(
+  maxEntries = MAX_SANITIZE_CACHE_ENTRIES,
+  maxBytes = MAX_SANITIZE_CACHE_BYTES,
+): StringCache {
+  const entryCap = Math.max(0, Math.floor(maxEntries))
+  const byteCap = Math.max(0, Math.floor(maxBytes))
+  const cache = new Map<string, StringCacheEntry>()
+  let totalBytes = 0
+
   return {
-    get(key) {
+    get(key, now = Date.now()) {
       const hit = cache.get(key)
       if (hit === undefined) return undefined
+      hit.lastAccessedAt = now
       cache.delete(key)
       cache.set(key, hit)
-      return hit
+      return hit.value
     },
-    set(key, value) {
-      if (cache.has(key)) {
+    set(key, value, now = Date.now()) {
+      const entryBytes = estimateStringCacheEntryBytes(key, value)
+      const existing = cache.get(key)
+      if (existing !== undefined) {
         cache.delete(key)
-      } else if (cache.size >= maxEntries) {
-        const oldest = cache.keys().next().value
-        if (oldest !== undefined) cache.delete(oldest)
+        totalBytes -= existing.bytes
       }
-      cache.set(key, value)
+      if (entryCap <= 0 || byteCap <= 0 || entryBytes > byteCap) {
+        return
+      }
+      while (cache.size >= entryCap || totalBytes + entryBytes > byteCap) {
+        const oldest = cache.entries().next().value
+        if (oldest === undefined) break
+        const [oldestKey, oldestEntry] = oldest
+        cache.delete(oldestKey)
+        totalBytes -= oldestEntry.bytes
+      }
+      cache.set(key, { value, bytes: entryBytes, lastAccessedAt: now })
+      totalBytes += entryBytes
+    },
+    evictIdle(maxAgeMs, now = Date.now()) {
+      let evicted = 0
+      for (const [key, entry] of cache) {
+        if (now - entry.lastAccessedAt >= maxAgeMs) {
+          cache.delete(key)
+          totalBytes -= entry.bytes
+          evicted += 1
+        }
+      }
+      if (cache.size === 0) totalBytes = 0
+      return evicted
     },
     clear() {
       cache.clear()
+      totalBytes = 0
     },
   }
 }
@@ -150,8 +199,9 @@ const DEFAULT_SANITIZERS: TextSanitizers = {
 
 /**
  * Strips known event-phase prefixes (`start:`, `stream:`, `message:`,
- * `question:`, `answer:`) from an `operationId` so events belonging to the
- * same agent invocation and round share a single correlation key.
+ * `question:`, `answer:`, `complete:`) from an `operationId` so events
+ * belonging to the same agent invocation and round share a single correlation
+ * key.
  */
 export function normalizeInvocationKey(operationId?: string): string | undefined {
   if (!operationId) return undefined
@@ -366,9 +416,14 @@ function createTranscriptContext(
       (normalizedKey ? speechByOperation.get(normalizedKey) : undefined)
       ?? speechByOperation.get(operationId)
     if (direct !== undefined) return direct
-    if (normalizedKey && isFoldedRoundSuffix(normalizedKey)) {
-      const baseKey = getInvocationBaseKey(normalizedKey)
-      if (baseKey) return lastSpeechByInvocation.get(baseKey)
+    if (normalizedKey) {
+      if (isFoldedRoundSuffix(normalizedKey)) {
+        const baseKey = getInvocationBaseKey(normalizedKey)
+        if (baseKey) return lastSpeechByInvocation.get(baseKey)
+      }
+      if (operationId.startsWith('complete:')) {
+        return lastSpeechByInvocation.get(normalizedKey)
+      }
     }
     return undefined
   }
@@ -385,6 +440,19 @@ function createTranscriptContext(
         if (item) item.hidden = true
         typingByInvocation.delete(invocationKey)
         return
+      }
+      if (typingByInvocation.size > 0) {
+        const prefix = `${invocationKey}:`
+        let settledByPrefix = false
+        for (const [invKey, itemKey] of typingByInvocation.entries()) {
+          if (invKey.startsWith(prefix)) {
+            const item = itemsByKey.get(itemKey)
+            if (item) item.hidden = true
+            typingByInvocation.delete(invKey)
+            settledByPrefix = true
+          }
+        }
+        if (settledByPrefix) return
       }
     }
     if (!agentId) return
@@ -599,8 +667,7 @@ const onAgentStream: TranscriptEventHandler = (event, ctx) => {
 }
 
 const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
-  if (!event.content) return
-  const visible = ctx.sanitizers.stripToolFences(event.content)
+  const visible = event.content ? ctx.sanitizers.stripToolFences(event.content) : ''
   const agentId = event.agentId
   const normalizedKey = normalizeInvocationKey(event.operationId)
   const isFoldedSuffix = normalizedKey !== undefined && isFoldedRoundSuffix(normalizedKey)
@@ -632,6 +699,7 @@ const onAgentMessage: TranscriptEventHandler = (event, ctx) => {
         || activeSpeech.streaming === true
       if (belongsToCurrentTurn) {
         activeSpeech.hidden = true
+        activeSpeech.streaming = false
         ctx.bindSpeechOperation(event.operationId, lastKey)
         ctx.markSpeechSettled(lastKey)
       }
@@ -730,6 +798,19 @@ const onError: TranscriptEventHandler = (event, ctx) => {
   ctx.pushSystem('error', 'error', { error: event.error || '' })
 }
 
+const onAgentComplete: TranscriptEventHandler = (event, ctx) => {
+  const agentId = event.agentId
+  const activeSpeech = agentId ? ctx.findSpeechForEvent(event) : undefined
+  if (activeSpeech && (activeSpeech.streaming || !ctx.isSpeechSettled(activeSpeech.key))) {
+    activeSpeech.streaming = false
+    if (!activeSpeech.text.trim()) {
+      activeSpeech.hidden = true
+    }
+    ctx.markSpeechSettled(activeSpeech.key)
+  }
+  ctx.settleTyping(agentId, event.operationId)
+}
+
 const TRANSCRIPT_HANDLERS: Partial<
   Record<AgentCollaborationEventType, TranscriptEventHandler>
 > = {
@@ -741,10 +822,21 @@ const TRANSCRIPT_HANDLERS: Partial<
   'agent-message': onAgentMessage,
   'agent-question': onAgentMessage,
   'agent-answer': onAgentMessage,
+  'agent-complete': onAgentComplete,
   'agent-delegated': onAgentDelegated,
   'agent-tool': onAgentTool,
   'document-operation-applied': onDocumentOperationApplied,
   'document-operation-rejected': onDocumentOperationRejected,
+  'approval-required': (event, ctx) => {
+    const agent = event.agentName || event.agentId || ''
+    const detail = event.content?.trim() || event.operationId || ''
+    ctx.pushSystem('approvalRequired', 'warning', { agent, detail })
+  },
+  'run-paused': (event, ctx) => {
+    if (event.phase === 'resumed') return
+    const agent = event.agentName || event.agentId || ''
+    ctx.pushSystem('runPaused', 'info', { agent })
+  },
   handoff: onHandoff,
   conflict: onConflict,
   'run-complete': onRunComplete,
@@ -792,21 +884,33 @@ export function buildCollaborationTranscript(
   return materializeVisibleTranscript(ctx.items, false)
 }
 
+export interface CollaborationTranscriptBuilderOptions {
+  maxSanitizeCacheEntries?: number
+  maxSanitizeCacheBytes?: number
+  maxLiveSanitizeCacheBytes?: number
+}
+
 export interface CollaborationTranscriptBuilder {
   update(
     events: AgentCollaborationEvent[],
     agents: AgentConfig[],
     mode: CollaborationMode,
   ): TranscriptItem[]
+  evictIdleCaches(maxAgeMs: number, now?: number): number
+  clearCaches(): void
   reset(): void
 }
+
+type StreamInPlaceUpdate =
+  | { kind: 'noop' }
+  | { kind: 'update'; item: HiddenSpeech; visible: string }
 
 function canUpdateStreamInPlace(
   prevEvent: AgentCollaborationEvent,
   nextEvent: AgentCollaborationEvent,
   ctx: TranscriptContext,
   sanitizers: TextSanitizers,
-): { item: HiddenSpeech; visible: string } | null {
+): StreamInPlaceUpdate | null {
   if (
     prevEvent.type !== 'agent-stream'
     || nextEvent.type !== 'agent-stream'
@@ -820,12 +924,17 @@ function canUpdateStreamInPlace(
     return null
   }
   const key = ctx.speechKeyForOperation(nextEvent.operationId)
-  if (key === undefined || ctx.isSpeechSettled(key)) return null
+  if (key === undefined) {
+    const prevVisible = prevEvent.content ? sanitizers.stripToolFencesLive(prevEvent.content) : ''
+    const nextVisible = nextEvent.content ? sanitizers.stripToolFencesLive(nextEvent.content) : ''
+    return !prevVisible && !nextVisible ? { kind: 'noop' } : null
+  }
+  if (ctx.isSpeechSettled(key)) return null
   const item = ctx.getItemByKey(key)
   if (!item || item.kind !== 'speech' || item.hidden || !item.streaming) return null
   const visible = nextEvent.content ? sanitizers.stripToolFencesLive(nextEvent.content) : ''
   if (!visible) return null
-  return { item, visible }
+  return { kind: 'update', item, visible }
 }
 
 /**
@@ -836,10 +945,17 @@ function canUpdateStreamInPlace(
  * back to a full rebuild on truncation (`events-truncated`) or prefix reset.
  */
 export function createCollaborationTranscriptBuilder(
-  maxSanitizeCacheEntries = MAX_SANITIZE_CACHE_ENTRIES,
+  optionsOrMaxEntries: number | CollaborationTranscriptBuilderOptions = MAX_SANITIZE_CACHE_ENTRIES,
 ): CollaborationTranscriptBuilder {
-  const fenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
-  const liveFenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
+  const options = typeof optionsOrMaxEntries === 'number'
+    ? { maxSanitizeCacheEntries: optionsOrMaxEntries }
+    : optionsOrMaxEntries
+  const maxEntries = options.maxSanitizeCacheEntries ?? MAX_SANITIZE_CACHE_ENTRIES
+  const maxBytes = options.maxSanitizeCacheBytes ?? MAX_SANITIZE_CACHE_BYTES
+  const maxLiveBytes = options.maxLiveSanitizeCacheBytes ?? MAX_LIVE_SANITIZE_CACHE_BYTES
+
+  const fenceCache = createBoundedStringCache(maxEntries, maxBytes)
+  const liveFenceCache = createBoundedStringCache(maxEntries, maxLiveBytes)
 
   const sanitizers: TextSanitizers = {
     stripToolFences(text) {
@@ -879,6 +995,7 @@ export function createCollaborationTranscriptBuilder(
     agents: AgentConfig[],
     mode: CollaborationMode,
   ): TranscriptItem[] => {
+    liveFenceCache.clear()
     const nextCtx = createTranscriptContext(agents, mode, sanitizers)
     for (const event of events) {
       TRANSCRIPT_HANDLERS[event.type]?.(event, nextCtx)
@@ -893,8 +1010,25 @@ export function createCollaborationTranscriptBuilder(
     return prevVisible
   }
 
+  const reset = () => {
+    ctx = null
+    prevEventsRef = null
+    prevEventsSnapshot = []
+    prevAgents = null
+    prevMode = null
+    prevVisible = []
+    visibleIndexByKey = new Map()
+    fenceCache.clear()
+    liveFenceCache.clear()
+  }
+
   return {
     update(events, agents, mode) {
+      if (events.length === 0) {
+        reset()
+        return prevVisible
+      }
+
       if (
         ctx !== null
         && events === prevEventsRef
@@ -924,6 +1058,7 @@ export function createCollaborationTranscriptBuilder(
       }
 
       const streamUpdates: Array<{ item: HiddenSpeech; visible: string }> = []
+      const noopIndexes: number[] = []
       if (firstDiff < prevLen) {
         for (let i = firstDiff; i < prevLen; i++) {
           const nextEvent = events[i]
@@ -933,7 +1068,11 @@ export function createCollaborationTranscriptBuilder(
           if (!update) {
             return fullRebuild(events, agents, mode)
           }
-          streamUpdates.push(update)
+          if (update.kind === 'noop') {
+            noopIndexes.push(i)
+          } else {
+            streamUpdates.push(update)
+          }
         }
       }
 
@@ -941,6 +1080,9 @@ export function createCollaborationTranscriptBuilder(
       if (!hasAppends) {
         if (streamUpdates.length === 0) {
           prevEventsRef = events
+          for (const idx of noopIndexes) {
+            prevEventsSnapshot[idx] = events[idx]
+          }
           return prevVisible
         }
         const nextVisible = prevVisible.slice()
@@ -971,16 +1113,13 @@ export function createCollaborationTranscriptBuilder(
       rebuildVisibleIndex(prevVisible)
       return prevVisible
     },
-    reset() {
-      ctx = null
-      prevEventsRef = null
-      prevEventsSnapshot = []
-      prevAgents = null
-      prevMode = null
-      prevVisible = []
-      visibleIndexByKey = new Map()
+    evictIdleCaches(maxAgeMs, now) {
+      return fenceCache.evictIdle(maxAgeMs, now) + liveFenceCache.evictIdle(maxAgeMs, now)
+    },
+    clearCaches() {
       fenceCache.clear()
       liveFenceCache.clear()
     },
+    reset,
   }
 }

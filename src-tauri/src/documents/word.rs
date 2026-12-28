@@ -352,36 +352,21 @@ impl<'a> Package<'a> {
     fn resolve_main_document_part(&self) -> AppResult<String> {
         if let Some(rels_bytes) = self.optional_part("_rels/.rels")? {
             if is_utf8_xml(&rels_bytes) {
-                let document = XmlDocument::parse(&rels_bytes)?;
-                if !document.root().is("Relationships")
-                    || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
-                    || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
-                {
-                    return Err(invalid_word("Invalid package relationships XML"));
-                }
+                let relationships = parse_relationships(&rels_bytes)?;
                 let mut resolved_main = None;
-                for node in &document.root().children {
-                    let XmlNode::Element(element) = node else {
-                        continue;
-                    };
-                    if !element.is("Relationship") {
-                        continue;
-                    }
-                    let Some(kind) = element.attribute("Type") else {
+                for relationship in relationships {
+                    let Some(kind) = relationship.kind.as_deref() else {
                         continue;
                     };
                     if !is_office_document_relationship_type(kind) {
                         continue;
                     }
-                    let external = element
-                        .attribute("TargetMode")
-                        .is_some_and(|value| value.eq_ignore_ascii_case("external"));
-                    if external {
+                    if relationship.external {
                         return Err(invalid_word(
                             "Main document relationship target cannot be external",
                         ));
                     }
-                    let Some(target) = element.attribute("Target") else {
+                    let Some(target) = relationship.target.as_deref() else {
                         return Err(invalid_word("Main document relationship is missing Target"));
                     };
                     let Some(resolved) = resolve_relationship_target("", target) else {
@@ -418,34 +403,16 @@ impl<'a> Package<'a> {
         if !is_utf8_xml(&xml) {
             return Ok(());
         }
-        let document = XmlDocument::parse(&xml)?;
-        if !document.root().is("Relationships")
-            || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
-            || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
-        {
-            return Ok(());
-        }
+        let relationships = parse_relationships(&xml)?;
         let mut discovered = Vec::new();
-        for node in &document.root().children {
-            let XmlNode::Element(element) = node else {
+        for relationship in relationships {
+            let Some(kind) = relationship.kind.as_deref() else {
                 continue;
             };
-            if !element.is("Relationship") {
+            if !is_word_content_relationship_type(kind) || relationship.external {
                 continue;
             }
-            let Some(kind) = element.attribute("Type") else {
-                continue;
-            };
-            if !is_word_content_relationship_type(kind) {
-                continue;
-            }
-            let external = element
-                .attribute("TargetMode")
-                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
-            if external {
-                continue;
-            }
-            let Some(target) = element.attribute("Target") else {
+            let Some(target) = relationship.target.as_deref() else {
                 continue;
             };
             if let Some(canonical) = resolve_relationship_target(&self.main_document_part, target)
@@ -524,37 +491,20 @@ impl<'a> Package<'a> {
         if let Some(relationship_name) = relationship_part_name(&self.main_document_part) {
             if let Some(xml) = self.optional_part(&relationship_name)? {
                 if is_utf8_xml(&xml) {
-                    let document = XmlDocument::parse(&xml)?;
-                    if document.root().is("Relationships")
-                        && document.root().attribute("xmlns") == Some(PACKAGE_RELATIONSHIPS_NS)
-                        && namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
-                    {
-                        for node in &document.root().children {
-                            let XmlNode::Element(element) = node else {
-                                continue;
-                            };
-                            if !element.is("Relationship") {
-                                continue;
-                            }
-                            let Some(kind) = element.attribute("Type") else {
-                                continue;
-                            };
-                            if !is_settings_relationship_type(kind) {
-                                continue;
-                            }
-                            let external = element
-                                .attribute("TargetMode")
-                                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
-                            if external {
-                                continue;
-                            }
-                            if let Some(target) = element.attribute("Target") {
-                                if let Some(resolved) =
-                                    resolve_relationship_target(&self.main_document_part, target)
-                                {
-                                    if let Some(bytes) = self.optional_xml_part(&resolved)? {
-                                        return Ok(Some(bytes));
-                                    }
+                    let relationships = parse_relationships(&xml)?;
+                    for relationship in relationships {
+                        let Some(kind) = relationship.kind.as_deref() else {
+                            continue;
+                        };
+                        if !is_settings_relationship_type(kind) || relationship.external {
+                            continue;
+                        }
+                        if let Some(target) = relationship.target.as_deref() {
+                            if let Some(resolved) =
+                                resolve_relationship_target(&self.main_document_part, target)
+                            {
+                                if let Some(bytes) = self.optional_xml_part(&resolved)? {
+                                    return Ok(Some(bytes));
                                 }
                             }
                         }
@@ -633,37 +583,22 @@ impl<'a> Package<'a> {
         if !is_utf8_xml(&xml) {
             return Ok(HashSet::new());
         }
-        let document = XmlDocument::parse(&xml)?;
-        if !document.root().is("Relationships")
-            || document.root().attribute("xmlns") != Some(PACKAGE_RELATIONSHIPS_NS)
-            || !namespace_binding_is_stable(&document, "xmlns", PACKAGE_RELATIONSHIPS_NS)
-        {
-            return Ok(HashSet::new());
-        }
+        let relationships = parse_relationships(&xml)?;
         let mut ids = HashSet::new();
-        for node in &document.root().children {
-            let XmlNode::Element(element) = node else {
+        for relationship in relationships {
+            let Some(id) = relationship.id else {
                 continue;
             };
-            if !element.is("Relationship") {
-                continue;
-            }
-            let Some(id) = element.attribute("Id") else {
+            let Some(kind) = relationship.kind.as_deref() else {
                 continue;
             };
-            let Some(kind) = element.attribute("Type") else {
+            let Some(target) = relationship.target.as_deref() else {
                 continue;
             };
-            let Some(target) = element.attribute("Target") else {
-                continue;
-            };
-            let external = element
-                .attribute("TargetMode")
-                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
             let target_exists = resolve_relationship_target(owner_part, target)
                 .is_some_and(|target| self.resolve_part_name(&target).is_some());
-            if !external && kind.ends_with("/image") && target_exists {
-                ids.insert(id.to_owned());
+            if !relationship.external && kind.ends_with("/image") && target_exists {
+                ids.insert(id);
             }
         }
         Ok(ids)
@@ -743,6 +678,200 @@ impl<'a> Package<'a> {
         }
         Ok(output)
     }
+}
+
+#[derive(Debug, Clone)]
+struct Relationship {
+    id: Option<String>,
+    kind: Option<String>,
+    target: Option<String>,
+    external: bool,
+}
+
+fn parse_relationships(source: &[u8]) -> AppResult<Vec<Relationship>> {
+    if source.len() > MAX_XML_BYTES {
+        return Err(limit_error(
+            "xml",
+            source.len() as u64,
+            MAX_XML_BYTES as u64,
+        ));
+    }
+    if !is_utf8_xml(source) {
+        return Err(invalid_word("Only UTF-8 OOXML parts can be normalized"));
+    }
+
+    let source = strip_utf8_bom(source);
+    if source.starts_with(&UTF8_BOM) {
+        return Err(invalid_word(
+            "OOXML contains non-whitespace data outside the root element",
+        ));
+    }
+    let mut reader = NsReader::from_reader(source);
+    reader.config_mut().check_end_names = true;
+    let mut buffer = Vec::new();
+    let mut depth = 0_usize;
+    let mut saw_root = false;
+    let mut declarations = 0_usize;
+    let mut events = 0_usize;
+    let mut relationships = Vec::new();
+
+    let parse_start = |reader: &NsReader<&[u8]>,
+                       start: &BytesStart<'_>,
+                       extract_relationship: bool|
+     -> AppResult<Option<Relationship>> {
+        let mut id = None;
+        let mut kind = None;
+        let mut target = None;
+        let mut external = false;
+        for (attr_count, attribute) in start.attributes().with_checks(true).enumerate() {
+            let attribute = attribute
+                .map_err(|error| invalid_word(format!("Invalid OOXML attribute: {error}")))?;
+            if attr_count >= MAX_XML_ATTRIBUTES {
+                return Err(limit_error(
+                    "xml-attributes",
+                    (attr_count + 1) as u64,
+                    MAX_XML_ATTRIBUTES as u64,
+                ));
+            }
+            std::str::from_utf8(attribute.key.as_ref())
+                .map_err(|_| invalid_word("OOXML attribute name is not UTF-8"))?;
+            let raw_value = std::str::from_utf8(attribute.value.as_ref())
+                .map_err(|_| invalid_word("OOXML attribute value is not UTF-8"))?;
+            let value = unescape(raw_value)
+                .map_err(|error| invalid_word(format!("Invalid OOXML entity: {error}")))?;
+            if extract_relationship {
+                let (attr_ns, attr_local) = reader.resolver().resolve_attribute(attribute.key);
+                if matches!(attr_ns, ResolveResult::Unbound) {
+                    match attr_local.as_ref() {
+                        b"Id" if id.is_none() => id = Some(value.into_owned()),
+                        b"Type" if kind.is_none() => kind = Some(value.into_owned()),
+                        b"Target" if target.is_none() => target = Some(value.into_owned()),
+                        b"TargetMode" => {
+                            external = value.eq_ignore_ascii_case("external");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if extract_relationship {
+            Ok(Some(Relationship {
+                id,
+                kind,
+                target,
+                external,
+            }))
+        } else {
+            Ok(None)
+        }
+    };
+
+    loop {
+        let (namespace, event) = reader
+            .read_resolved_event_into(&mut buffer)
+            .map_err(|error| invalid_word(format!("Invalid package relationships XML: {error}")))?;
+        events = events
+            .checked_add(1)
+            .ok_or_else(|| invalid_word("XML event count overflow"))?;
+        if events > MAX_XML_EVENTS {
+            return Err(limit_error(
+                "xml-events",
+                events as u64,
+                MAX_XML_EVENTS as u64,
+            ));
+        }
+        let namespace_matches = matches!(
+            namespace,
+            ResolveResult::Bound(uri) if uri.as_ref() == PACKAGE_RELATIONSHIPS_NS.as_bytes()
+        );
+        match event {
+            Event::Start(start) => {
+                if depth >= MAX_XML_DEPTH {
+                    return Err(limit_error(
+                        "xml-depth",
+                        (depth + 1) as u64,
+                        MAX_XML_DEPTH as u64,
+                    ));
+                }
+                let local = start.local_name();
+                let local = local.as_ref();
+                let extract_relationship = if depth == 0 {
+                    if saw_root || local != b"Relationships" || !namespace_matches {
+                        return Err(invalid_word("Invalid package relationships XML"));
+                    }
+                    saw_root = true;
+                    false
+                } else if local == b"Relationships"
+                    || (local == b"Relationship" && (depth != 1 || !namespace_matches))
+                {
+                    return Err(invalid_word("Invalid package relationships XML"));
+                } else {
+                    depth == 1 && local == b"Relationship"
+                };
+                if let Some(relationship) = parse_start(&reader, &start, extract_relationship)? {
+                    relationships.push(relationship);
+                }
+                depth += 1;
+            }
+            Event::Empty(start) => {
+                let local = start.local_name();
+                let local = local.as_ref();
+                let extract_relationship = if depth == 0 {
+                    if saw_root || local != b"Relationships" || !namespace_matches {
+                        return Err(invalid_word("Invalid package relationships XML"));
+                    }
+                    saw_root = true;
+                    false
+                } else if local == b"Relationships"
+                    || (local == b"Relationship" && (depth != 1 || !namespace_matches))
+                {
+                    return Err(invalid_word("Invalid package relationships XML"));
+                } else {
+                    depth == 1 && local == b"Relationship"
+                };
+                if let Some(relationship) = parse_start(&reader, &start, extract_relationship)? {
+                    relationships.push(relationship);
+                }
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err(invalid_word("Unexpected XML end element"));
+                }
+                depth -= 1;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_word("DTD declarations are not allowed in OOXML"))
+            }
+            Event::Eof => break,
+            other => {
+                if depth == 0 {
+                    match &other {
+                        Event::Decl(_) => declarations += 1,
+                        Event::Comment(_) | Event::PI(_) => {}
+                        _ if raw_event_is_whitespace(&other) => {}
+                        _ => {
+                            return Err(invalid_word(
+                                "OOXML contains non-whitespace data outside the root element",
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        buffer.clear();
+    }
+    if depth != 0 {
+        return Err(invalid_word("Unclosed XML element"));
+    }
+    if !saw_root {
+        return Err(invalid_word(
+            "OOXML part must contain exactly one root element",
+        ));
+    }
+    if declarations > 1 {
+        return Err(invalid_word("OOXML contains multiple XML declarations"));
+    }
+    Ok(relationships)
 }
 
 #[derive(Debug, Clone)]
@@ -834,6 +963,12 @@ impl XmlDocument {
         std::str::from_utf8(source)
             .map_err(|_| invalid_word("Only UTF-8 OOXML parts can be normalized"))?;
 
+        let source = strip_utf8_bom(source);
+        if source.starts_with(&UTF8_BOM) {
+            return Err(invalid_word(
+                "OOXML contains non-whitespace data outside the root element",
+            ));
+        }
         let mut reader = Reader::from_reader(source);
         reader.config_mut().check_end_names = true;
         let mut buffer = Vec::new();
