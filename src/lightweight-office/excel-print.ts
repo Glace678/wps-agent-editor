@@ -76,10 +76,16 @@ export interface ExcelPrintRowModel {
   cells: ExcelPrintCellModel[]
 }
 
+export type ExcelPrintOrientation = 'portrait' | 'landscape'
+
 export interface ExcelPrintModel {
   sheetName: string
   showGridLines: boolean
   includeSheetTitle: boolean
+  pageOrientation: ExcelPrintOrientation
+  totalTableWidthPx: number
+  scaledTableWidthPx: number
+  fitScale: number
   columnWidthsPx: Array<number | undefined>
   rows: ExcelPrintRowModel[]
   frozenHeaderRowCount: number
@@ -108,6 +114,12 @@ export interface ExcelPrintController {
 
 export const DEFAULT_MAX_PRINT_CELLS = 20_000
 export const MAX_PRINT_IMAGES = 100
+export const PORTRAIT_PRINTABLE_WIDTH_PX = 718
+export const LANDSCAPE_PRINTABLE_WIDTH_PX = 976
+export const MIN_PRINT_FIT_SCALE = 0.45
+const BASE_PRINT_FONT_SIZE_PT = 10
+const PRINT_PAGE_RULES_ATTR = 'data-excel-print-page-rules'
+const LANDSCAPE_PAGE_RULE_CSS = '@page { size: landscape; margin: 0.4in; }'
 const FALLBACK_RESTORE_MS = 1000
 const DEFAULT_PRINT_COL_WIDTH_PX = 73
 const DEFAULT_PRINT_ROW_HEIGHT_PX = 19
@@ -247,9 +259,66 @@ function isFlagOff(value: unknown): boolean {
   return value === 0 || value === '0' || value === false
 }
 
+interface SheetPageSetupLike {
+  orientation?: unknown
+}
+
+type SheetWithPageSetup = Sheet & {
+  pageSetup?: SheetPageSetupLike
+}
+
+function roundPrintMetric(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+function resolveExplicitSheetOrientation(sheet: Sheet): ExcelPrintOrientation | undefined {
+  const orientation = (sheet as SheetWithPageSetup).pageSetup?.orientation
+  if (orientation === 'portrait' || orientation === 'landscape') {
+    return orientation
+  }
+  return undefined
+}
+
+function resolvePrintPageLayout(
+  sheet: Sheet,
+  totalTableWidthPx: number,
+): { pageOrientation: ExcelPrintOrientation; fitScale: number } {
+  const explicitOrientation = resolveExplicitSheetOrientation(sheet)
+  let pageOrientation: ExcelPrintOrientation
+  if (explicitOrientation !== undefined) {
+    pageOrientation = explicitOrientation
+  } else if (totalTableWidthPx > PORTRAIT_PRINTABLE_WIDTH_PX) {
+    pageOrientation = 'landscape'
+  } else {
+    pageOrientation = 'portrait'
+  }
+
+  const printableWidthPx = pageOrientation === 'landscape'
+    ? LANDSCAPE_PRINTABLE_WIDTH_PX
+    : PORTRAIT_PRINTABLE_WIDTH_PX
+
+  if (totalTableWidthPx <= 0 || totalTableWidthPx <= printableWidthPx) {
+    return { pageOrientation, fitScale: 1 }
+  }
+
+  const fitScale = Math.max(MIN_PRINT_FIT_SCALE, printableWidthPx / totalTableWidthPx)
+  return { pageOrientation, fitScale }
+}
+
+/** Build the dynamic `@page` CSS rule required for the printable model, if any. */
+export function buildExcelPrintPageRuleCss(
+  model: Pick<ExcelPrintModel, 'pageOrientation'>,
+): string | null {
+  if (model.pageOrientation === 'landscape') {
+    return LANDSCAPE_PAGE_RULE_CSS
+  }
+  return null
+}
+
 function extractRichTextRuns(
   cell: Cell | null | undefined,
   cellStyle: ExcelPrintCellStyle,
+  fitScale: number,
 ): ExcelPrintRichTextRun[] | undefined {
   const rawRuns = cell?.ct?.s
   if (!Array.isArray(rawRuns) || rawRuns.length === 0) return undefined
@@ -286,7 +355,8 @@ function extractRichTextRuns(
 
     const rawFs = typeof raw.fs === 'number' ? raw.fs : Number(raw.fs)
     if (Number.isFinite(rawFs) && rawFs >= 6 && rawFs <= 72) {
-      style.fontSize = `${rawFs}pt`
+      const scaledFs = fitScale < 1 ? roundPrintMetric(rawFs * fitScale) : rawFs
+      style.fontSize = `${scaledFs}pt`
     }
 
     const fontFamily = sanitizeCssFontFamily(raw.ff)
@@ -955,6 +1025,7 @@ function mapSheetCoordToPrintPx(
 function resolveCellStyle(
   cell: Cell | undefined,
   borders: ExcelPrintCellBorders | undefined,
+  fitScale: number,
 ): ExcelPrintCellStyle {
   const style: ExcelPrintCellStyle = {}
   if (cell) {
@@ -968,7 +1039,8 @@ function resolveCellStyle(
 
     const rawFs = typeof cell.fs === 'number' ? cell.fs : Number(cell.fs)
     if (Number.isFinite(rawFs) && rawFs >= 6 && rawFs <= 72) {
-      style.fontSize = `${rawFs}pt`
+      const scaledFs = fitScale < 1 ? roundPrintMetric(rawFs * fitScale) : rawFs
+      style.fontSize = `${scaledFs}pt`
     }
 
     const fontFamily = sanitizeCssFontFamily(cell.ff)
@@ -1150,10 +1222,15 @@ export function buildExcelPrintModel(
   }
 
   if (maxRow < 0 || maxCol < 0) {
+    const emptyLayout = resolvePrintPageLayout(sheet, 0)
     return {
       sheetName,
       showGridLines,
       includeSheetTitle,
+      pageOrientation: emptyLayout.pageOrientation,
+      totalTableWidthPx: 0,
+      scaledTableWidthPx: 0,
+      fitScale: 1,
       columnWidthsPx: [],
       rows: [],
       frozenHeaderRowCount: 0,
@@ -1174,10 +1251,15 @@ export function buildExcelPrintModel(
   const totalCells = totalVisibleRows * totalVisibleCols
 
   if (totalCells === 0) {
+    const emptyLayout = resolvePrintPageLayout(sheet, 0)
     return {
       sheetName,
       showGridLines,
       includeSheetTitle,
+      pageOrientation: emptyLayout.pageOrientation,
+      totalTableWidthPx: 0,
+      scaledTableWidthPx: 0,
+      fitScale: 1,
       columnWidthsPx: [],
       rows: [],
       frozenHeaderRowCount: 0,
@@ -1325,11 +1407,42 @@ export function buildExcelPrintModel(
   }
 
   const columnlen = sheet.config?.columnlen
-  const columnWidthsPx = sliceCols.map((colIndex) => {
+  const rawColumnWidthsPx = sliceCols.map((colIndex) => {
     const raw = columnlen ? Number(columnlen[String(colIndex)]) : Number.NaN
-    if (!Number.isFinite(raw) || raw <= 0) return undefined
+    if (!Number.isFinite(raw) || raw <= 0) {
+      return undefined
+    }
     return Math.round(Math.max(MIN_COL_WIDTH_PX, Math.min(MAX_COL_WIDTH_PX, raw)))
   })
+
+  const totalTableWidthPx = rawColumnWidthsPx.reduce<number>(
+    (sum, widthPx) => sum + (widthPx ?? defaultColWidthPx),
+    0,
+  )
+  const { pageOrientation, fitScale } = resolvePrintPageLayout(sheet, totalTableWidthPx)
+  const requireExplicitColumns = fitScale < 1 || validImages.length > 0
+  const columnWidthsPx = rawColumnWidthsPx.map((widthPx) => {
+    if (fitScale < 1) {
+      return roundPrintMetric((widthPx ?? defaultColWidthPx) * fitScale)
+    }
+    if (requireExplicitColumns) {
+      return widthPx ?? defaultColWidthPx
+    }
+    return widthPx
+  })
+
+  const scaledDefaultColWidthPx = fitScale < 1
+    ? roundPrintMetric(defaultColWidthPx * fitScale)
+    : defaultColWidthPx
+  const scaledDefaultRowHeightPx = fitScale < 1
+    ? roundPrintMetric(defaultRowHeightPx * fitScale)
+    : defaultRowHeightPx
+  const scaledTableWidthPx = roundPrintMetric(
+    columnWidthsPx.reduce<number>(
+      (sum, widthPx) => sum + (widthPx ?? scaledDefaultColWidthPx),
+      0,
+    ),
+  )
 
   const rowlen = sheet.config?.rowlen
   const rows: ExcelPrintRowModel[] = []
@@ -1337,9 +1450,12 @@ export function buildExcelPrintModel(
   for (let rPos = 0; rPos < sliceRows.length; rPos += 1) {
     const sheetRow = sliceRows[rPos]
     const rawHeight = rowlen ? Number(rowlen[String(sheetRow)]) : Number.NaN
-    const heightPx = Number.isFinite(rawHeight) && rawHeight > 0
+    const baseHeightPx = Number.isFinite(rawHeight) && rawHeight > 0
       ? Math.round(Math.max(MIN_ROW_HEIGHT_PX, Math.min(MAX_ROW_HEIGHT_PX, rawHeight)))
       : undefined
+    const heightPx = fitScale < 1
+      ? roundPrintMetric((baseHeightPx ?? defaultRowHeightPx) * fitScale)
+      : baseHeightPx
     const rowCells: ExcelPrintCellModel[] = []
 
     for (let cPos = 0; cPos < sliceCols.length; cPos += 1) {
@@ -1354,8 +1470,8 @@ export function buildExcelPrintModel(
       const cellBorders = mergeAnchor
         ? resolveMergedBorders(mergeAnchor.visibleRows, mergeAnchor.visibleCols)
         : borders.get(`${dataRow}_${dataCol}`)
-      const cellStyle = resolveCellStyle(cell, cellBorders)
-      const richTextRuns = extractRichTextRuns(cell, cellStyle)
+      const cellStyle = resolveCellStyle(cell, cellBorders, fitScale)
+      const richTextRuns = extractRichTextRuns(cell, cellStyle, fitScale)
 
       rowCells.push({
         row: dataRow,
@@ -1403,7 +1519,7 @@ export function buildExcelPrintModel(
     let totalPrintWidth = 0
     for (let cPos = 0; cPos < sliceCols.length; cPos += 1) {
       printColStarts.push(totalPrintWidth)
-      const w = columnWidthsPx[cPos] ?? defaultColWidthPx
+      const w = columnWidthsPx[cPos] ?? scaledDefaultColWidthPx
       printColSizes.push(w)
       totalPrintWidth += w
     }
@@ -1413,7 +1529,7 @@ export function buildExcelPrintModel(
     let totalPrintHeight = 0
     for (let rPos = 0; rPos < rows.length; rPos += 1) {
       printRowStarts.push(totalPrintHeight)
-      const h = rows[rPos].heightPx ?? defaultRowHeightPx
+      const h = rows[rPos].heightPx ?? scaledDefaultRowHeightPx
       printRowSizes.push(h)
       totalPrintHeight += h
     }
@@ -1456,15 +1572,24 @@ export function buildExcelPrintModel(
       const clampedRight = Math.max(0, Math.min(totalPrintWidth, rawRight))
       const clampedTop = Math.max(0, Math.min(totalPrintHeight, rawTop))
       const clampedBottom = Math.max(0, Math.min(totalPrintHeight, rawBottom))
-      const widthPx = Math.round(clampedRight - clampedLeft)
-      const heightPx = Math.round(clampedBottom - clampedTop)
-      if (widthPx < 1 || heightPx < 1) continue
+      const widthPx = fitScale < 1
+        ? roundPrintMetric(clampedRight - clampedLeft)
+        : Math.round(clampedRight - clampedLeft)
+      const heightPx = fitScale < 1
+        ? roundPrintMetric(clampedBottom - clampedTop)
+        : Math.round(clampedBottom - clampedTop)
+      if (widthPx < 1 || heightPx < 1) {
+        continue
+      }
+
+      const leftPx = fitScale < 1 ? roundPrintMetric(clampedLeft) : Math.round(clampedLeft)
+      const topPx = fitScale < 1 ? roundPrintMetric(clampedTop) : Math.round(clampedTop)
 
       images.push({
         id: img.id,
         src: img.src,
-        leftPx: Math.round(clampedLeft),
-        topPx: Math.round(clampedTop),
+        leftPx,
+        topPx,
         widthPx,
         heightPx,
       })
@@ -1475,6 +1600,10 @@ export function buildExcelPrintModel(
     sheetName,
     showGridLines,
     includeSheetTitle,
+    pageOrientation,
+    totalTableWidthPx,
+    scaledTableWidthPx,
+    fitScale,
     columnWidthsPx,
     rows,
     frozenHeaderRowCount,
@@ -1597,7 +1726,20 @@ export function buildExcelPrintHtml(
   const tableClasses = model.showGridLines
     ? 'excel-print-table excel-print-gridlines'
     : 'excel-print-table'
-  parts.push(`<table class="${tableClasses}">`)
+  const tableStyleParts: string[] = []
+  if (model.scaledTableWidthPx > 0 && (model.fitScale < 1 || model.images.length > 0)) {
+    tableStyleParts.push(`width:${model.scaledTableWidthPx}px`)
+    tableStyleParts.push('table-layout:fixed')
+  }
+  if (model.fitScale < 1) {
+    const scaledBaseFontPt = roundPrintMetric(BASE_PRINT_FONT_SIZE_PT * model.fitScale)
+    tableStyleParts.push(`font-size:${scaledBaseFontPt}pt`)
+    tableStyleParts.push(`--excel-print-scale:${roundPrintMetric(model.fitScale)}`)
+  }
+  const tableStyleAttr = tableStyleParts.length > 0
+    ? ` style="${tableStyleParts.join(';')}"`
+    : ''
+  parts.push(`<table class="${tableClasses}"${tableStyleAttr}>`)
 
   if (model.columnWidthsPx.some((w) => w !== undefined)) {
     parts.push('<colgroup>')
@@ -1677,6 +1819,15 @@ export function createExcelPrintElement(
   table.className = model.showGridLines
     ? 'excel-print-table excel-print-gridlines'
     : 'excel-print-table'
+  if (model.scaledTableWidthPx > 0 && (model.fitScale < 1 || model.images.length > 0)) {
+    table.style.width = `${model.scaledTableWidthPx}px`
+    table.style.tableLayout = 'fixed'
+  }
+  if (model.fitScale < 1) {
+    const scaledBaseFontPt = roundPrintMetric(BASE_PRINT_FONT_SIZE_PT * model.fitScale)
+    table.style.fontSize = `${scaledBaseFontPt}pt`
+    table.style.setProperty('--excel-print-scale', String(roundPrintMetric(model.fitScale)))
+  }
 
   if (model.columnWidthsPx.some((w) => w !== undefined)) {
     const colgroup = doc.createElement('colgroup')
@@ -1749,6 +1900,7 @@ export function createExcelPrintController(options: {
 }): ExcelPrintController {
   const fallbackRestoreMs = options.fallbackRestoreMs ?? FALLBACK_RESTORE_MS
   let mountedContainer: HTMLDivElement | null = null
+  let mountedPageStyle: HTMLStyleElement | null = null
   let pendingRaf: number | null = null
   let fallbackTimer: number | null = null
   let disposed = false
@@ -1772,9 +1924,19 @@ export function createExcelPrintController(options: {
       mountedContainer.remove()
       mountedContainer = null
     }
+    if (mountedPageStyle) {
+      mountedPageStyle.remove()
+      mountedPageStyle = null
+    }
     if (typeof document !== 'undefined') {
       const staleNodes = document.querySelectorAll('[data-excel-print-container="true"]')
-      staleNodes.forEach((node) => node.remove())
+      staleNodes.forEach((node) => {
+        node.remove()
+      })
+      const stalePageRules = document.querySelectorAll(`style[${PRINT_PAGE_RULES_ATTR}="true"]`)
+      stalePageRules.forEach((node) => {
+        node.remove()
+      })
     }
   }
 
@@ -1800,11 +1962,20 @@ export function createExcelPrintController(options: {
       if (model.truncated) {
         console.warn(`[ExcelPrint] ${formatTruncationNotice(model)}`)
       }
+      const pageRuleCss = buildExcelPrintPageRuleCss(model)
+      if (pageRuleCss) {
+        const styleEl = document.createElement('style')
+        styleEl.setAttribute(PRINT_PAGE_RULES_ATTR, 'true')
+        styleEl.textContent = pageRuleCss
+        ;(document.head ?? document.body).appendChild(styleEl)
+        mountedPageStyle = styleEl
+      }
       document.body.appendChild(element)
       mountedContainer = element
       return true
     } catch (err) {
       console.warn('[ExcelPrint] Failed to build printable worksheet table:', err)
+      removeMountedContainer()
       return false
     }
   }

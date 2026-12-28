@@ -5,8 +5,12 @@ import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import type { Sheet } from '@fortune-sheet/core'
 import {
+  LANDSCAPE_PRINTABLE_WIDTH_PX,
+  MIN_PRINT_FIT_SCALE,
+  PORTRAIT_PRINTABLE_WIDTH_PX,
   buildExcelPrintHtml,
   buildExcelPrintModel,
+  buildExcelPrintPageRuleCss,
   createExcelPrintController,
   createExcelPrintElement,
   escapeHtml,
@@ -344,6 +348,16 @@ async function main() {
       /\.excel-print-table\s+thead[\s\S]*?display:\s*table-header-group/,
       '@media print must repeat .excel-print-table thead across pages',
     )
+    assert.match(
+      mediaPrintBlock,
+      /\.excel-print-sheet-stage\s*\{[^}]*display:\s*block\s*;[^}]*width:\s*100%/,
+      '.excel-print-sheet-stage must use display: block and width: 100% to prevent Chromium LayoutNG page-1 push',
+    )
+    assert.doesNotMatch(
+      mediaPrintBlock,
+      /\.excel-print-sheet-stage\s*\{[^}]*display:\s*inline-block/,
+      '.excel-print-sheet-stage must not use display: inline-block',
+    )
     assert.ok(
       mediaPrintBlock.includes('.excel-print-images'),
       '@media print must style .excel-print-images overlay layer',
@@ -596,6 +610,173 @@ async function main() {
     assert.equal(hiddenLeadModel.images[0].topPx, 0)
     assert.equal(hiddenLeadModel.images[0].widthPx, 50)
     assert.equal(hiddenLeadModel.images[0].heightPx, 15)
+  }
+
+  // 9. Wide-sheet auto-landscape @page injection, explicit portrait lock, and unified fitScale scaling.
+  {
+    const colCount = 18
+    const colWidth = 80
+    const columnlen: Record<string, number> = {}
+    for (let c = 0; c < colCount; c += 1) {
+      columnlen[String(c)] = colWidth
+    }
+
+    const wideSheet: Sheet = {
+      name: 'Wide18Cols',
+      data: [
+        Array.from({ length: colCount }, (_, c) => ({
+          v: `Col${c + 1}`,
+          m: `Col${c + 1}`,
+          fs: 12,
+        })),
+        Array.from({ length: colCount }, (_, c) => ({
+          v: `Val${c + 1}`,
+          m: `Val${c + 1}`,
+          fs: 10,
+        })),
+        Array.from({ length: colCount }, (_, c) => ({
+          v: `Row3_${c + 1}`,
+          m: `Row3_${c + 1}`,
+        })),
+      ],
+      config: {
+        columnlen,
+        rowlen: { '0': 28, '1': 24, '2': 24 },
+      },
+      images: [
+        {
+          id: 'col10_img',
+          left: 10 * colWidth,
+          top: 28,
+          width: 120,
+          height: 48,
+          src: PNG_1X1_DATA_URI,
+        },
+      ],
+    }
+
+    const { html, model } = buildExcelPrintHtml(wideSheet)
+    const expectedTotalWidth = colCount * colWidth
+    const expectedFitScale = LANDSCAPE_PRINTABLE_WIDTH_PX / expectedTotalWidth
+
+    assert.equal(model.pageOrientation, 'landscape', 'wide sheet without explicit orientation must switch to landscape')
+    assert.equal(model.totalTableWidthPx, expectedTotalWidth)
+    assert.ok(
+      Math.abs(model.fitScale - expectedFitScale) < 1e-6,
+      `fitScale (${model.fitScale}) must match landscape printable width / totalTableWidthPx (${expectedFitScale})`,
+    )
+    assert.equal(
+      buildExcelPrintPageRuleCss(model),
+      '@page { size: landscape; margin: 0.4in; }',
+      'landscape model must emit landscape @page CSS rule',
+    )
+    assert.equal(model.columnWidthsPx.length, colCount)
+    assert.ok(
+      model.scaledTableWidthPx <= LANDSCAPE_PRINTABLE_WIDTH_PX + 1,
+      `scaled table width (${model.scaledTableWidthPx}) must fit within landscape printable width`,
+    )
+
+    const expectedColWidth = Math.round(colWidth * expectedFitScale * 100) / 100
+    assert.equal(model.columnWidthsPx[0], expectedColWidth)
+    assert.equal(model.rows[0].heightPx, Math.round(28 * expectedFitScale * 100) / 100)
+    assert.equal(model.rows[0].cells[0].style.fontSize, `${Math.round(12 * expectedFitScale * 100) / 100}pt`)
+    assert.ok(html.includes('table-layout:fixed'), 'scaled wide table must use table-layout:fixed')
+    assert.ok(html.includes(`width:${model.scaledTableWidthPx}px`), 'scaled wide table must declare explicit width')
+
+    assert.equal(model.images.length, 1)
+    const scaledCol10Start = model.columnWidthsPx
+      .slice(0, 10)
+      .reduce<number>((sum, w) => sum + (w ?? 0), 0)
+    assert.ok(
+      Math.abs(model.images[0].leftPx - scaledCol10Start) < 0.5,
+      `col-10 image leftPx (${model.images[0].leftPx}) must align with scaled col 10 start (${scaledCol10Start})`,
+    )
+    assert.ok(
+      Math.abs(model.images[0].topPx - (model.rows[0].heightPx ?? 0)) < 0.5,
+      `image topPx (${model.images[0].topPx}) must align with scaled row 0 height (${model.rows[0].heightPx})`,
+    )
+    assert.ok(
+      Math.abs(model.images[0].widthPx - 120 * expectedFitScale) < 1,
+      `image widthPx (${model.images[0].widthPx}) must scale by fitScale`,
+    )
+    assert.ok(
+      Math.abs(model.images[0].heightPx - 48 * expectedFitScale) < 1,
+      `image heightPx (${model.images[0].heightPx}) must scale by fitScale`,
+    )
+    assert.ok(
+      model.images[0].leftPx + model.images[0].widthPx <= model.scaledTableWidthPx + 0.5,
+      'scaled col-10 image must remain inside scaled table width',
+    )
+
+    // Controller must inject <style data-excel-print-page-rules="true"> on beforeprint and remove it on afterprint.
+    const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root">app</div></body></html>')
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Event: dom.window.Event,
+    })
+    const controller = createExcelPrintController({
+      getActiveSheet: () => wideSheet,
+      fallbackRestoreMs: 25,
+    })
+    try {
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      const injectedStyle = dom.window.document.querySelector('style[data-excel-print-page-rules="true"]')
+      assert.ok(injectedStyle, 'wide sheet beforeprint must inject @page landscape style element')
+      assert.equal(injectedStyle.textContent, '@page { size: landscape; margin: 0.4in; }')
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('style[data-excel-print-page-rules="true"]'),
+        null,
+        'afterprint must unload injected @page style element',
+      )
+    } finally {
+      controller.dispose()
+      dom.window.close()
+    }
+
+    // Explicit portrait lock must be respected and ultra-wide tables must clamp fitScale at MIN_PRINT_FIT_SCALE (0.45).
+    const ultraWidePortraitSheet: Sheet & { pageSetup: { orientation: 'portrait' } } = {
+      name: 'LockedPortraitUltraWide',
+      pageSetup: { orientation: 'portrait' },
+      data: [
+        Array.from({ length: 25 }, (_, c) => ({ v: `C${c}`, m: `C${c}` })),
+      ],
+      config: {
+        columnlen: Object.fromEntries(Array.from({ length: 25 }, (_, c) => [String(c), 80])),
+      },
+    }
+    const lockedModel = buildExcelPrintModel(ultraWidePortraitSheet)
+    assert.equal(lockedModel.pageOrientation, 'portrait', 'explicit pageSetup.orientation=portrait must not switch to landscape')
+    assert.equal(buildExcelPrintPageRuleCss(lockedModel), null, 'portrait sheet must not emit landscape @page rule')
+    assert.equal(lockedModel.totalTableWidthPx, 2000)
+    assert.ok(PORTRAIT_PRINTABLE_WIDTH_PX / 2000 < MIN_PRINT_FIT_SCALE)
+    assert.equal(lockedModel.fitScale, MIN_PRINT_FIT_SCALE, 'fitScale must clamp at minimum readable floor 0.45')
+
+    const portraitDom = new JSDOM('<!doctype html><html><head></head><body><div id="root">app</div></body></html>')
+    Object.assign(globalThis, {
+      window: portraitDom.window,
+      document: portraitDom.window.document,
+      HTMLElement: portraitDom.window.HTMLElement,
+      Event: portraitDom.window.Event,
+    })
+    const portraitController = createExcelPrintController({
+      getActiveSheet: () => ultraWidePortraitSheet,
+      fallbackRestoreMs: 25,
+    })
+    try {
+      portraitDom.window.dispatchEvent(new portraitDom.window.Event('beforeprint'))
+      assert.equal(
+        portraitDom.window.document.querySelector('style[data-excel-print-page-rules="true"]'),
+        null,
+        'explicit portrait sheet must not inject landscape @page style element',
+      )
+    } finally {
+      portraitController.dispose()
+      portraitDom.window.close()
+    }
   }
 
   console.log('excel print controller & table generator: ok')
