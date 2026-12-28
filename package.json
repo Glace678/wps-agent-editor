@@ -31,6 +31,7 @@
     "check:i18n": "tsc --noEmit -p tsconfig.node.json && node --import tsx scripts/check-i18n.ts",
     "check:sensitive": "node scripts/check-sensitive-data.mjs",
     "test:e2e": "node node_modules/@playwright/test/cli.js test",
+    "test:e2e:prod-smoke": "node node_modules/@playwright/test/cli.js test --config tests/e2e/playwright.prod-smoke.config.ts",
     "test:color-pickers-e2e": "node node_modules/@playwright/test/cli.js test tests/e2e/color-pickers.spec.ts",
     "test:pdf-worker-e2e": "node node_modules/@playwright/test/cli.js test tests/e2e/pdf-worker.spec.ts",
     "test:terminal-e2e": "node node_modules/@playwright/test/cli.js test tests/e2e/terminal.spec.ts",

@@ -63,6 +63,11 @@ jobs:
         run: node scripts/release/ensure-web-bundle-history.mjs
       - run: npm run build:web
       - run: node scripts/release/check-bundle-inputs.mjs
+      - name: Run production renderer CSP smoke
+        run: npm run test:e2e:prod-smoke
+        env:
+          WAE_E2E_TEST_TIMEOUT_MS: '120000'
+          WAE_E2E_STEP_TIMEOUT_MS: '45000'
       # C5: CI runners are slower than dev machines — widen whole-test and
       # per-step timeouts via env instead of inflating local defaults.
       - name: Run e2e tests
