@@ -6,9 +6,12 @@ import type { Cell, Context, Sheet } from '@fortune-sheet/core'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
   csvBufferToSheets,
+  evaluatePreservedPartsForExport,
   sheetsToCsvBuffer,
   sheetsToXlsxBuffer,
+  sheetsToXlsxBufferWithReport,
   xlsxBufferToSheets,
+  xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
 import {
   excelSheetsShareContentReferences,
@@ -3933,6 +3936,269 @@ async function assertPageSetupAndHeaderFooterRoundtrip(): Promise<void> {
   assert.equal(reopenedWs.headerFooter.firstFooter, '&LFirst Page Footer')
 }
 
+async function assertUnmodeledOoxmlPartsPreservationRoundtrip() {
+  const wb = new ExcelJS.Workbook()
+  const salesSheet = wb.addWorksheet('Sales')
+  salesSheet.getCell('A1').value = 'Product'
+  salesSheet.getCell('B1').value = 'Amount'
+  salesSheet.getCell('A2').value = 'Widget'
+  salesSheet.getCell('B2').value = 150
+  salesSheet.getCell('A3').value = 'Gadget'
+  salesSheet.getCell('B3').value = 250
+  salesSheet.getCell('C1').value = 'Total'
+  salesSheet.getCell('C2').value = { formula: 'SUM(SalesTable[Amount])', result: 400 }
+  salesSheet.getCell('D2').value = { formula: '_xlfn.SORT(B2:B3)', result: 150 }
+  salesSheet.getCell('F1').value = 'InitialNote'
+
+  const summarySheet = wb.addWorksheet('PivotSummary')
+  summarySheet.getCell('A1').value = 'Pivot Host'
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+
+  // Inject 12 unmodeled OOXML parts across workbook, Sales sheet, PivotSummary sheet, and standalone chartsheet.
+  const injectedParts: Record<string, string> = {
+    'xl/tables/table1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="SalesTable" displayName="SalesTable" ref="A1:B3" totalsRowShown="0">'
+      + '<autoFilter ref="A1:B3"/>'
+      + '<tableColumns count="2"><tableColumn id="1" name="Product"/><tableColumn id="2" name="Amount"/></tableColumns>'
+      + '</table>',
+    'xl/metadata.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">'
+      + '<metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>'
+      + '<futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>'
+      + '<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata>'
+      + '</metadata>',
+    'xl/pivotCache/pivotCacheDefinition1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1" recordCount="2">'
+      + '<cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Sales"/></cacheSource>'
+      + '<cacheFields count="2"><cacheField name="Product" numFmtId="0"/><cacheField name="Amount" numFmtId="0"/></cacheFields>'
+      + '</pivotCacheDefinition>',
+    'xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords" Target="pivotCacheRecords1.xml"/>'
+      + '</Relationships>',
+    'xl/pivotCache/pivotCacheRecords1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2">'
+      + '<r><s v="Widget"/><n v="150"/></r><r><s v="Gadget"/><n v="250"/></r>'
+      + '</pivotCacheRecords>',
+    'xl/pivotTables/pivotTable1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable1" cacheId="10" dataCaption="Values">'
+      + '<location ref="A3:B6" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>'
+      + '</pivotTableDefinition>',
+    'xl/pivotTables/_rels/pivotTable1.xml.rels':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition1.xml"/>'
+      + '</Relationships>',
+    'xl/drawings/drawing1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+      + '<xdr:twoCellAnchor><xdr:graphicFrame><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor>'
+      + '</xdr:wsDr>',
+    'xl/drawings/_rels/drawing1.xml.rels':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>'
+      + '</Relationships>',
+    'xl/charts/chart1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart/></c:chartSpace>',
+    'xl/chartsheets/sheet1.xml':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+      + '<sheetViews><sheetView workbookViewId="0"/></sheetViews><drawing r:id="rId1"/>'
+      + '</chartsheet>',
+    'xl/chartsheets/_rels/sheet1.xml.rels':
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+      + '</Relationships>',
+  }
+  for (const [partPath, xml] of Object.entries(injectedParts)) {
+    zip.file(partPath, xml)
+  }
+
+  // Wire workbook.xml.rels and workbook.xml with metadata, pivotCache, and standalone chartsheet.
+  let workbookRelsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+  workbookRelsXml = workbookRelsXml.replace(
+    '</Relationships>',
+    '<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>'
+    + '<Relationship Id="rId91" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>'
+    + '<Relationship Id="rId92" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/>'
+    + '</Relationships>',
+  )
+  zip.file('xl/_rels/workbook.xml.rels', workbookRelsXml)
+
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '<sheet name="ChartSummary" sheetId="99" r:id="rId92"/></sheets>',
+  )
+  workbookXml = workbookXml.replace(
+    '</workbook>',
+    '<pivotCaches><pivotCache cacheId="10" r:id="rId91"/></pivotCaches></workbook>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+
+  // Wire Sales (sheet1.xml): cm="1" on D2, <drawing r:id="rId2"/>, <tableParts count="1"><tablePart r:id="rId1"/></tableParts>.
+  let sheet1Xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  sheet1Xml = sheet1Xml.replace('<c r="D2"', '<c r="D2" cm="1"')
+  if (!sheet1Xml.includes('xmlns:r=')) {
+    sheet1Xml = sheet1Xml.replace('<worksheet ', '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ')
+  }
+  sheet1Xml = sheet1Xml.replace(
+    '</worksheet>',
+    '<drawing r:id="rId2"/><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>',
+  )
+  zip.file('xl/worksheets/sheet1.xml', sheet1Xml)
+  zip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>'
+    + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+    + '</Relationships>',
+  )
+
+  // Wire PivotSummary (sheet2.xml) to pivotTable1.xml.
+  zip.file(
+    'xl/worksheets/_rels/sheet2.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>'
+    + '</Relationships>',
+  )
+
+  // Wire [Content_Types].xml Overrides.
+  let contentTypesXml = await zip.file('[Content_Types].xml')!.async('string')
+  contentTypesXml = contentTypesXml.replace(
+    '</Types>',
+    '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>'
+    + '<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>'
+    + '<Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>'
+    + '<Override PartName="/xl/pivotCache/pivotCacheRecords1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"/>'
+    + '<Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>'
+    + '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+    + '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+    + '<Override PartName="/xl/chartsheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/>'
+    + '</Types>',
+  )
+  zip.file('[Content_Types].xml', contentTypesXml)
+
+  const fixtureBuffer = await zip.generateAsync({ type: 'arraybuffer' })
+
+  // 1. Import and verify unified detection + lossless snapshot capture.
+  const imported = await xlsxBufferToSheetsWithMetadata(fixtureBuffer)
+  assert.equal(imported.hasUnmodeledParts, true)
+  assert.equal(imported.counts.pivotTables, 1)
+  assert.equal(imported.counts.tables, 1)
+  assert.equal(imported.counts.dynamicArrayMetadata, 1)
+  assert.equal(imported.counts.embeddedCharts, 1)
+  assert.equal(imported.counts.drawings, 1)
+  assert.equal(imported.counts.chartSheets, 1)
+  assert.ok(imported.workbookMetadata?.preservedParts)
+  assert.equal(imported.workbookMetadata.preservedParts.preservationTruncated, false)
+
+  // 2. Edit an unrelated cell (F1 on Sales) and export.
+  const salesFortune = imported.sheets.find((sheet) => sheet.name === 'Sales')
+  assert.ok(salesFortune)
+  const f1Cell = salesFortune.celldata?.find((cell) => cell.r === 0 && cell.c === 5)
+  assert.ok(f1Cell?.v)
+  f1Cell.v.v = 'EditedNote'
+  f1Cell.v.m = 'EditedNote'
+
+  const { buffer: exportedBuf, preservationReport } = await sheetsToXlsxBufferWithReport(
+    imported.sheets,
+    { workbookMetadata: imported.workbookMetadata },
+  )
+  assert.equal(preservationReport.hasUnmodeledParts, true)
+  assert.equal(preservationReport.canPreserveLosslessly, true)
+  assert.equal(preservationReport.degradedReasons.length, 0)
+
+  // 3. Verify all 12 unmodeled OOXML parts, rels, workbook.xml, sheet XMLs, and [Content_Types].xml survived intact.
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  for (const partPath of Object.keys(injectedParts)) {
+    assert.ok(exportedZip.file(partPath), `Exported XLSX must preserve ${partPath}`)
+  }
+
+  const exportedWbXml = await exportedZip.file('xl/workbook.xml')!.async('string')
+  const exportedWbRelsXml = await exportedZip.file('xl/_rels/workbook.xml.rels')!.async('string')
+  const exportedContentTypes = await exportedZip.file('[Content_Types].xml')!.async('string')
+  const exportedSheet1Xml = await exportedZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const exportedSheet1Rels = await exportedZip.file('xl/worksheets/_rels/sheet1.xml.rels')!.async('string')
+  const exportedSheet2Rels = await exportedZip.file('xl/worksheets/_rels/sheet2.xml.rels')!.async('string')
+
+  assert.match(exportedWbXml, /<pivotCaches>[\s\S]*<pivotCache\b[^>]*cacheId="10"[^>]*r:id="rId\d+"/)
+  assert.match(exportedWbXml, /<sheet\b[^>]*name="ChartSummary"[^>]*r:id="rId\d+"/)
+  assert.match(exportedWbRelsXml, /Target="metadata\.xml"/)
+  assert.match(exportedWbRelsXml, /Target="pivotCache\/pivotCacheDefinition1\.xml"/)
+  assert.match(exportedWbRelsXml, /Target="chartsheets\/sheet1\.xml"/)
+  assert.match(exportedSheet1Xml, /<tableParts\b[^>]*>[\s\S]*<tablePart\b[^>]*r:id="rId\d+"/)
+  assert.match(exportedSheet1Xml, /<drawing\b[^>]*r:id="rId\d+"/)
+  assert.match(exportedSheet1Xml, /<c\b[^>]*r="D2"[^>]*cm="1"/)
+  assert.match(exportedSheet1Rels, /Target="\.\.\/tables\/table1\.xml"/)
+  assert.match(exportedSheet1Rels, /Target="\.\.\/drawings\/drawing1\.xml"/)
+  assert.match(exportedSheet2Rels, /Target="\.\.\/pivotTables\/pivotTable1\.xml"/)
+  assert.match(exportedContentTypes, /PartName="\/xl\/tables\/table1\.xml"/)
+  assert.match(exportedContentTypes, /PartName="\/xl\/metadata\.xml"/)
+  assert.match(exportedContentTypes, /PartName="\/xl\/pivotTables\/pivotTable1\.xml"/)
+  assert.match(exportedContentTypes, /PartName="\/xl\/pivotCache\/pivotCacheDefinition1\.xml"/)
+  assert.match(exportedContentTypes, /PartName="\/xl\/charts\/chart1\.xml"/)
+  assert.match(exportedContentTypes, /PartName="\/xl\/chartsheets\/sheet1\.xml"/)
+
+  // 4. Re-import exported workbook and confirm edited cell + structured table formula + all unmodeled parts survive.
+  const reimported = await xlsxBufferToSheetsWithMetadata(exportedBuf)
+  const reimportedSales = reimported.sheets.find((sheet) => sheet.name === 'Sales')
+  assert.ok(reimportedSales)
+  const reimportedF1 = reimportedSales.celldata?.find((cell) => cell.r === 0 && cell.c === 5)?.v?.v
+  assert.equal(reimportedF1, 'EditedNote')
+  const reimportedC2 = reimportedSales.celldata?.find((cell) => cell.r === 1 && cell.c === 2)?.v?.f
+  assert.equal(reimportedC2, '=SUM(SalesTable[Amount])')
+  assert.equal(reimported.counts.pivotTables, 1)
+  assert.equal(reimported.counts.tables, 1)
+  assert.equal(reimported.counts.dynamicArrayMetadata, 1)
+  assert.equal(reimported.counts.embeddedCharts, 1)
+  assert.equal(reimported.counts.chartSheets, 1)
+
+  // 5. Deleting a host sheet reports explicit degraded status (deleted-host-sheet) instead of silent stripping.
+  const sheetsAfterDelete = imported.sheets.filter((sheet) => sheet.name !== 'PivotSummary')
+  const deleteAssessment = evaluatePreservedPartsForExport(sheetsAfterDelete, imported.workbookMetadata)
+  assert.equal(deleteAssessment.hasUnmodeledParts, true)
+  assert.equal(deleteAssessment.canPreserveLosslessly, false)
+  assert.ok(deleteAssessment.degradedReasons.includes('deleted-host-sheet'))
+  assert.deepEqual(deleteAssessment.deletedHostSheetNames, ['PivotSummary'])
+  assert.equal(deleteAssessment.atRiskCounts.pivotTables, 1)
+
+  const deleteExport = await sheetsToXlsxBufferWithReport(sheetsAfterDelete, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  assert.equal(deleteExport.preservationReport.canPreserveLosslessly, false)
+  assert.ok(deleteExport.preservationReport.degradedReasons.includes('deleted-host-sheet'))
+
+  // 6. Exceeding preserved-parts byte budget marks preservationTruncated and reports budget-exceeded.
+  const truncatedImport = await xlsxBufferToSheetsWithMetadata(fixtureBuffer, {
+    maxPreservedPartsBytes: 128,
+  })
+  assert.ok(truncatedImport.workbookMetadata?.preservedParts)
+  assert.equal(truncatedImport.workbookMetadata.preservedParts.preservationTruncated, true)
+  const budgetAssessment = evaluatePreservedPartsForExport(
+    truncatedImport.sheets,
+    truncatedImport.workbookMetadata,
+  )
+  assert.equal(budgetAssessment.hasUnmodeledParts, true)
+  assert.equal(budgetAssessment.canPreserveLosslessly, false)
+  assert.ok(budgetAssessment.degradedReasons.includes('budget-exceeded'))
+  assert.equal(budgetAssessment.atRiskCounts.pivotTables, 1)
+  assert.equal(budgetAssessment.atRiskCounts.tables, 1)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -3961,6 +4227,7 @@ async function main() {
   await assertImageAnchorGeometryHiddenTracksAndSheetDefaults()
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
   await assertPageSetupAndHeaderFooterRoundtrip()
+  await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   console.log('Excel features round-trip passed')
 }
 

@@ -1,6 +1,6 @@
 import { AppError, desktopApi } from '@/platform'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, X } from 'lucide-react'
+import { AlertTriangle, Info, X } from 'lucide-react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
@@ -36,9 +36,12 @@ import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../ut
 import {
   DEFAULT_SPREADSHEET_FONT_SIZE,
   csvBufferToSheets,
+  evaluatePreservedPartsForExport,
   sheetsToCsvBuffer,
   sheetsToXlsxBuffer,
   xlsxBufferToSheetsWithMetadata,
+  type XlsxUnmodeledPartCounts,
+  type XlsxUnmodeledPartsDetectionResult,
   type XlsxWorkbookMetadata,
 } from '../utils/xlsx-convert'
 import {
@@ -67,7 +70,7 @@ import { createExcelPrintController } from '../excel-print'
 import { isEditable, showPasteHint } from '@/lib/clipboard-paste'
 import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
-import { registerActiveEditorCommands } from '../document-shortcuts'
+import { isSaveCancelledError, registerActiveEditorCommands } from '../document-shortcuts'
 
 configureFortuneRendering()
 
@@ -576,10 +579,37 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const [loadError, setLoadError] = useState<AppError | null>(null)
   const [devicePixelRatio, setDevicePixelRatio] = useState(getCappedExcelDevicePixelRatio)
   const [unsupportedChartCount, setUnsupportedChartCount] = useState(0)
+  const [unmodeledParts, setUnmodeledParts] = useState<XlsxUnmodeledPartsDetectionResult | null>(null)
+  const [unmodeledPartsAtRisk, setUnmodeledPartsAtRisk] = useState(false)
   const [chartWarningDismissed, setChartWarningDismissed] = useState(false)
   const hasUnsupportedChartsRef = useRef(false)
+  const unmodeledPartsRef = useRef<XlsxUnmodeledPartsDetectionResult | null>(null)
   const workbookMetadataRef = useRef<XlsxWorkbookMetadata | undefined>(undefined)
   const hasUnsupportedCharts = unsupportedChartCount > 0
+  const hasUnmodeledParts = Boolean(unmodeledParts?.hasUnmodeledParts) || hasUnsupportedCharts
+
+  const formatUnmodeledPartsSummary = useCallback((counts: XlsxUnmodeledPartCounts): string => {
+    const items: string[] = []
+    if (counts.pivotTables > 0) {
+      items.push(t('excelEditor.unmodeledPartPivotTables', { count: counts.pivotTables }))
+    }
+    if (counts.tables > 0) {
+      items.push(t('excelEditor.unmodeledPartTables', { count: counts.tables }))
+    }
+    if (counts.dynamicArrayMetadata > 0) {
+      items.push(t('excelEditor.unmodeledPartDynamicArrays', { count: counts.dynamicArrayMetadata }))
+    }
+    if (counts.embeddedCharts > 0) {
+      items.push(t('excelEditor.unmodeledPartEmbeddedCharts', { count: counts.embeddedCharts }))
+    }
+    if (counts.chartSheets > 0) {
+      items.push(t('excelEditor.unmodeledPartChartSheets', { count: counts.chartSheets }))
+    }
+    if (counts.drawings > 0 && counts.embeddedCharts === 0) {
+      items.push(t('excelEditor.unmodeledPartDrawings', { count: counts.drawings }))
+    }
+    return items.join(', ')
+  }, [t])
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
   // when async system font discovery finishes — zero remount, zero flicker.
@@ -738,8 +768,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     setLoadedWorkbook(null)
     setLoadError(null)
     setUnsupportedChartCount(0)
+    setUnmodeledParts(null)
+    setUnmodeledPartsAtRisk(false)
     setChartWarningDismissed(false)
     hasUnsupportedChartsRef.current = false
+    unmodeledPartsRef.current = null
     workbookMetadataRef.current = undefined
     savedToTargetRef.current = false
     workbookRef.current = null
@@ -794,12 +827,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         let loaded: Sheet[]
         let provisionalFingerprint: string
         let chartCount = 0
+        let loadedUnmodeledParts: XlsxUnmodeledPartsDetectionResult | null = null
         let loadedWorkbookMetadata: XlsxWorkbookMetadata | undefined
         if (cachedHit) {
           prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
           chartCount = cachedHit.unsupportedChartCount ?? (cachedHit.hasUnsupportedCharts ? 1 : 0)
+          loadedUnmodeledParts = cachedHit.unmodeledParts ?? null
           loadedWorkbookMetadata = cachedHit.workbookMetadata
         } else {
           let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
@@ -815,6 +850,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
               const imported = await xlsxBufferToSheetsWithMetadata(buffer)
               loaded = imported.sheets
               chartCount = imported.unsupportedChartCount
+              loadedUnmodeledParts = imported.hasUnmodeledParts
+                ? {
+                    hasUnsupportedCharts: imported.hasUnsupportedCharts,
+                    unsupportedChartCount: imported.unsupportedChartCount,
+                    hasUnmodeledParts: imported.hasUnmodeledParts,
+                    unmodeledPartCount: imported.unmodeledPartCount,
+                    counts: imported.counts,
+                  }
+                : null
               loadedWorkbookMetadata = imported.workbookMetadata
             }
           } finally {
@@ -822,19 +866,32 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           }
           // The parse await can span a file switch; discard a stale result so it
           // cannot overwrite the newly requested workbook / baseline / state.
-          if (cancelled) return
+          if (cancelled) {
+            return
+          }
           provisionalFingerprint = fingerprintExcelSheets(loaded)
           if (openStat.exists) {
             setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint, {
               hasUnsupportedCharts: chartCount > 0,
               unsupportedChartCount: chartCount,
+              unmodeledParts: loadedUnmodeledParts ?? undefined,
               workbookMetadata: loadedWorkbookMetadata,
             })
           }
         }
         hasUnsupportedChartsRef.current = chartCount > 0
+        unmodeledPartsRef.current = loadedUnmodeledParts
         workbookMetadataRef.current = loadedWorkbookMetadata
         setUnsupportedChartCount(chartCount)
+        setUnmodeledParts(loadedUnmodeledParts)
+        const initialAssessment = evaluatePreservedPartsForExport(
+          loaded,
+          loadedWorkbookMetadata,
+          loadedUnmodeledParts ?? undefined,
+        )
+        setUnmodeledPartsAtRisk(
+          initialAssessment.hasUnmodeledParts && !initialAssessment.canPreserveLosslessly,
+        )
         sheetsRef.current = loaded
         lastContentSnapshotRef.current = loaded
         // Provisional baseline until Fortune expands the model after mount.
@@ -1027,22 +1084,47 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         target = selected
       }
       const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
-      if (hasUnsupportedChartsRef.current && overwritesOriginal) {
-        const confirmed = await confirmDialog(t('excelEditor.unsupportedChartsSaveConfirm'))
-        if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
-      }
       // Re-verify active cell edit commit right before snapshotting in case an
       // edit became active while confirmation dialogs were open.
       await commitActiveCellEdit(isCurrent)
-      if (!isCurrent()) throw new Error(t('errors.cancelled'))
-      // Snapshot after confirmation. Edits to the same tab while serializing
+      if (!isCurrent()) {
+        throw new Error(t('errors.cancelled'))
+      }
+      // Snapshot after target selection. Edits to the same tab while serializing
       // or writing must remain dirty instead of being mistaken for saved.
       const snapshot = workbookRef.current?.getAllSheets()
-      if (!snapshot?.length) throw new Error(t('excelEditor.cannotLoadGeneric'))
+      if (!snapshot?.length) {
+        throw new Error(t('excelEditor.cannotLoadGeneric'))
+      }
       const isCsvTarget = getExtension(target) === 'csv'
+      const preservationAssessment = evaluatePreservedPartsForExport(
+        snapshot,
+        workbookMetadataRef.current,
+        unmodeledPartsRef.current ?? undefined,
+      )
+      const hasLegacyUntrackedCharts = hasUnsupportedChartsRef.current && !preservationAssessment.hasUnmodeledParts
+      const needsUnmodeledPartsConfirm = (
+        preservationAssessment.hasUnmodeledParts
+        && (isCsvTarget || !preservationAssessment.canPreserveLosslessly)
+      ) || hasLegacyUntrackedCharts
+      if (needsUnmodeledPartsConfirm) {
+        const countsForConfirm = isCsvTarget && unmodeledPartsRef.current
+          ? unmodeledPartsRef.current.counts
+          : preservationAssessment.atRiskCounts
+        const partsSummary = formatUnmodeledPartsSummary(countsForConfirm)
+        const confirmMessage = partsSummary
+          ? t('excelEditor.unmodeledPartsSaveConfirm', { parts: partsSummary })
+          : t('excelEditor.unsupportedChartsSaveConfirm')
+        const confirmed = await confirmDialog(confirmMessage)
+        if (!confirmed || !isCurrent()) {
+          throw new Error(t('errors.cancelled'))
+        }
+      }
       if (isCsvTarget && snapshot.length > 1) {
         const confirmed = await confirmDialog(t('excelEditor.csvMultiSheetSaveConfirm'))
-        if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
+        if (!confirmed || !isCurrent()) {
+          throw new Error(t('errors.cancelled'))
+        }
       }
       const writtenFingerprint = fingerprintExcelSheets(snapshot)
       let buffer: ArrayBuffer | null = isCsvTarget
@@ -1050,7 +1132,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         : await sheetsToXlsxBuffer(
             snapshot,
             workbookMetadataRef.current
-              ? { workbookMetadata: workbookMetadataRef.current }
+              ? {
+                  workbookMetadata: workbookMetadataRef.current,
+                  allowDegradedPreservation: !preservationAssessment.canPreserveLosslessly,
+                }
               : undefined,
           )
       if (!isCurrent()) {
@@ -1063,11 +1148,18 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         buffer = null
       }
       invalidateCachedWorkbookSheets(filePath)
-      if (target !== filePath) invalidateCachedWorkbookSheets(target)
-      if (!isCurrent()) throw new Error(t('errors.cancelled'))
-      if (overwritesOriginal && hasUnsupportedChartsRef.current) {
+      if (target !== filePath) {
+        invalidateCachedWorkbookSheets(target)
+      }
+      if (!isCurrent()) {
+        throw new Error(t('errors.cancelled'))
+      }
+      if (overwritesOriginal && (!preservationAssessment.canPreserveLosslessly || isCsvTarget)) {
         hasUnsupportedChartsRef.current = false
+        unmodeledPartsRef.current = null
         setUnsupportedChartCount(0)
+        setUnmodeledParts(null)
+        setUnmodeledPartsAtRisk(false)
       }
       const previousBaselineStat = baselineStatRef.current
       try {
@@ -1107,7 +1199,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
     return save
-  }, [cancelPendingDirtyCheck, commitActiveCellEdit, filePath, onSaveSuccess, setCurrentFile, t])
+  }, [cancelPendingDirtyCheck, commitActiveCellEdit, filePath, formatUnmodeledPartsSummary, onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(() => saveWorkbook('save'))
@@ -1116,7 +1208,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
 
   useEffect(() => registerActiveEditorCommands({
     ownsNonEditableDocument: true,
-    saveAs: () => saveWorkbook('save-as'),
+    saveAs: () => saveWorkbook('save-as').catch((error: unknown) => {
+      if (isSaveCancelledError(error, t('errors.cancelled'))) {
+        return
+      }
+      throw error
+    }),
     undo: () => {
       const api = workbookRef.current
       if (!api || !readyRef.current) return false
@@ -1193,7 +1290,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         }
       })()
     },
-  }), [saveWorkbook])
+  }), [saveWorkbook, t])
 
   useEffect(() => {
     if (!sheets) {
@@ -1320,6 +1417,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       return
     }
     sheetsRef.current = data
+    if (workbookMetadataRef.current?.preservedParts) {
+      const liveAssessment = evaluatePreservedPartsForExport(
+        data,
+        workbookMetadataRef.current,
+        unmodeledPartsRef.current ?? undefined,
+      )
+      setUnmodeledPartsAtRisk(
+        liveAssessment.hasUnmodeledParts && !liveAssessment.canPreserveLosslessly,
+      )
+    }
     activeCellColorSyncRef.current()
     const contentReferencesUnchanged = excelSheetsShareContentReferences(
       lastContentSnapshotRef.current,
@@ -1658,17 +1765,42 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     )
   }
 
+  const unmodeledBannerPartsText = unmodeledParts
+    ? formatUnmodeledPartsSummary(unmodeledParts.counts)
+    : ''
+  let unmodeledBannerMessage = t('excelEditor.unsupportedChartsBanner')
+  if (unmodeledBannerPartsText) {
+    if (unmodeledPartsAtRisk) {
+      unmodeledBannerMessage = t('excelEditor.unmodeledPartsAtRiskBanner', {
+        parts: unmodeledBannerPartsText,
+      })
+    } else {
+      unmodeledBannerMessage = t('excelEditor.unmodeledPartsPreservedBanner', {
+        parts: unmodeledBannerPartsText,
+      })
+    }
+  }
+
   return (
     <div className="flex h-full min-h-0 w-full flex-col">
-      {hasUnsupportedCharts && !chartWarningDismissed && (
+      {hasUnmodeledParts && !chartWarningDismissed && (
         <div
           role="alert"
           data-testid="excel-unsupported-charts-banner"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200"
+          data-preservation-mode={unmodeledPartsAtRisk ? 'at-risk' : 'preserved'}
+          className={
+            unmodeledPartsAtRisk
+              ? 'flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-200'
+              : 'flex shrink-0 items-center justify-between gap-2 border-b border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-900 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-200'
+          }
         >
           <div className="flex min-w-0 items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
-            <span className="leading-snug">{t('excelEditor.unsupportedChartsBanner')}</span>
+            {unmodeledPartsAtRisk ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            ) : (
+              <Info className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
+            )}
+            <span className="leading-snug">{unmodeledBannerMessage}</span>
           </div>
           <button
             type="button"
@@ -1676,7 +1808,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
             aria-label={t('excelEditor.dismissChartWarning')}
             title={t('excelEditor.dismissChartWarning')}
             data-testid="excel-unsupported-charts-dismiss"
-            className="shrink-0 rounded p-0.5 text-amber-800/80 transition-colors hover:bg-amber-500/20 hover:text-amber-950 dark:text-amber-200/80 dark:hover:bg-amber-400/20 dark:hover:text-amber-100"
+            className={
+              unmodeledPartsAtRisk
+                ? 'shrink-0 rounded p-0.5 text-amber-800/80 transition-colors hover:bg-amber-500/20 hover:text-amber-950 dark:text-amber-200/80 dark:hover:bg-amber-400/20 dark:hover:text-amber-100'
+                : 'shrink-0 rounded p-0.5 text-sky-800/80 transition-colors hover:bg-sky-500/20 hover:text-sky-950 dark:text-sky-200/80 dark:hover:bg-sky-400/20 dark:hover:text-sky-100'
+            }
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
