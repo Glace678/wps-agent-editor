@@ -10,7 +10,13 @@ import {
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useDebugStore } from '@/stores/debug.store'
 import type { DebugCommand } from '@/types/code'
-import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from '@/components/layout/modules/document-zoom-wheel'
+import {
+  WHEEL_ZOOM_GESTURE_IDLE_MS,
+  accumulateWheelZoomDelta,
+  consumeWheelZoomSteps,
+  createWheelZoomGestureState,
+  normalizeWheelZoomDelta,
+} from '@/components/layout/modules/document-zoom-wheel'
 import { documentBridge } from '../agent/document-bridge'
 import { onPreparedFileCacheInvalidate, readFileBytes } from '../utils/file-io'
 import { CODE_FONT_LINE_HEIGHT_RATIO, decodeSource, getDarkTheme } from '../utils/code-editor-constants'
@@ -421,6 +427,7 @@ export function installMonacoAnimationGuards(
 
 export interface MonacoDocumentActionHandlers {
   saveCurrentRef: React.MutableRefObject<() => Promise<void>>
+  printCurrentRef?: React.MutableRefObject<(() => void) | undefined>
   onShellNextTabRef: React.MutableRefObject<(() => void) | undefined>
   onShellPreviousTabRef: React.MutableRefObject<(() => void) | undefined>
   onShellCloseTabRef: React.MutableRefObject<(() => void) | undefined>
@@ -435,6 +442,7 @@ export function registerMonacoDocumentActions(
   editor: Pick<monaco.editor.IStandaloneCodeEditor, 'addAction'>,
   {
     saveCurrentRef,
+    printCurrentRef,
     onShellNextTabRef,
     onShellPreviousTabRef,
     onShellCloseTabRef,
@@ -456,6 +464,22 @@ export function registerMonacoDocumentActions(
         })
       },
     },
+    ...(printCurrentRef
+      ? [
+          {
+            id: 'office-agentic.code.print',
+            label: 'Print File',
+            keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyP],
+            run: () => {
+              if (printCurrentRef.current) {
+                printCurrentRef.current()
+              } else {
+                window.print()
+              }
+            },
+          },
+        ]
+      : []),
     {
       id: 'office-agentic.code.next-tab',
       label: 'Next Tab',
@@ -598,10 +622,78 @@ interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
   changeFontSize: (delta: number) => void
 }
 
+export function installMonacoWheelZoom(
+  host: Pick<HTMLElement, 'addEventListener' | 'removeEventListener'>,
+  changeFontSize: (delta: number) => void,
+): { dispose: () => void } {
+  let wheelGesture = createWheelZoomGestureState()
+  let pendingSteps = 0
+  let wheelRafId: number | null = null
+  let wheelIdleTimer: ReturnType<typeof setTimeout> | null = null
+
+  const flushWheelZoom = () => {
+    wheelRafId = null
+    const steps = pendingSteps
+    pendingSteps = 0
+    if (steps !== 0) {
+      changeFontSize(-steps)
+    }
+  }
+
+  const onWheel = (event: WheelEvent) => {
+    if (!event.ctrlKey && !event.metaKey) return
+    event.preventDefault()
+    event.stopPropagation()
+    const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
+    if (delta === 0) return
+
+    const direction = Math.sign(delta) as -1 | 1
+    wheelGesture = accumulateWheelZoomDelta(wheelGesture, delta)
+    if (pendingSteps !== 0 && Math.sign(pendingSteps) !== direction) {
+      pendingSteps = 0
+    }
+
+    if (wheelIdleTimer !== null) clearTimeout(wheelIdleTimer)
+    wheelIdleTimer = setTimeout(() => {
+      wheelGesture = createWheelZoomGestureState()
+      wheelIdleTimer = null
+    }, WHEEL_ZOOM_GESTURE_IDLE_MS)
+
+    const { steps, remainder } = consumeWheelZoomSteps(wheelGesture.accumulatedDelta)
+    wheelGesture = {
+      accumulatedDelta: remainder,
+      direction: remainder === 0 ? 0 : wheelGesture.direction,
+    }
+    if (steps === 0) return
+
+    pendingSteps += steps
+    if (wheelRafId !== null) return
+    wheelRafId = requestAnimationFrame(flushWheelZoom)
+  }
+
+  host.addEventListener('wheel', onWheel, { passive: false, capture: true })
+
+  return {
+    dispose: () => {
+      host.removeEventListener('wheel', onWheel, { capture: true })
+      if (wheelRafId !== null) {
+        cancelAnimationFrame(wheelRafId)
+        wheelRafId = null
+      }
+      if (wheelIdleTimer !== null) {
+        clearTimeout(wheelIdleTimer)
+        wheelIdleTimer = null
+      }
+      wheelGesture = createWheelZoomGestureState()
+      pendingSteps = 0
+    },
+  }
+}
+
 export function useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
     baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
+    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
 }: MonacoDocumentOptions) {
@@ -820,6 +912,7 @@ export function useMonacoDocument({
         disposables.push(
           ...registerMonacoDocumentActions(editor, {
             saveCurrentRef,
+            printCurrentRef,
             onShellNextTabRef,
             onShellPreviousTabRef,
             onShellCloseTabRef,
@@ -842,26 +935,7 @@ export function useMonacoDocument({
 
     void mount()
 
-    let wheelAccumulator = 0
-    let wheelDirection: -1 | 0 | 1 = 0
-    const onWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && !event.metaKey) return
-      event.preventDefault()
-      event.stopPropagation()
-      const delta = normalizeWheelZoomDelta(event.deltaY, event.deltaMode)
-      if (delta === 0) return
-      const direction = Math.sign(delta) as -1 | 1
-      if (wheelDirection !== 0 && wheelDirection !== direction) {
-        wheelAccumulator = 0
-      }
-      wheelDirection = direction
-      wheelAccumulator += delta
-      const { steps, remainder } = consumeWheelZoomSteps(wheelAccumulator)
-      wheelAccumulator = remainder
-      if (steps === 0) return
-      changeFontSize(-steps)
-    }
-    host.addEventListener('wheel', onWheel, { passive: false, capture: true })
+    const wheelZoom = installMonacoWheelZoom(host, changeFontSize)
 
     return () => {
       cancelled = true
@@ -869,7 +943,7 @@ export function useMonacoDocument({
       baselineStatRef.current = null
       unsubscribePlainText()
       documentBridge.clear()
-      host.removeEventListener('wheel', onWheel, { capture: true })
+      wheelZoom.dispose()
       if (editor) {
         const viewState = editor.saveViewState()
         if (viewState) rememberViewState(filePath, viewState)

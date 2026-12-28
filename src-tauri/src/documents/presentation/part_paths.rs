@@ -23,23 +23,37 @@ pub(super) fn next_slide_path(package: &Package<'_>) -> AppResult<String> {
     next_slide_path_excluding(package, &HashSet::new())
 }
 
+pub(super) fn next_slide_path_from_cursor(
+    package: &Package<'_>,
+    reserved_lower: &HashSet<String>,
+    next_index: &mut usize,
+) -> AppResult<String> {
+    let max_index = MAX_SLIDES.saturating_mul(4);
+    let mut index = (*next_index).max(1);
+    while index <= max_index {
+        let candidate = format!("ppt/slides/slide{index}.xml");
+        index += 1;
+        if !package.contains_ignore_ascii_case(&candidate) && !reserved_lower.contains(&candidate) {
+            *next_index = index;
+            return Ok(candidate);
+        }
+    }
+    *next_index = index;
+    Err(invalid_presentation(
+        "Cannot allocate a new slide part name",
+    ))
+}
+
 pub(super) fn next_slide_path_excluding(
     package: &Package<'_>,
     reserved: &HashSet<String>,
 ) -> AppResult<String> {
-    for index in 1..=MAX_SLIDES.saturating_mul(4) {
-        let candidate = format!("ppt/slides/slide{index}.xml");
-        if !package.contains_ignore_ascii_case(&candidate)
-            && !reserved
-                .iter()
-                .any(|item| item.eq_ignore_ascii_case(&candidate))
-        {
-            return Ok(candidate);
-        }
-    }
-    Err(invalid_presentation(
-        "Cannot allocate a new slide part name",
-    ))
+    let reserved_lower = reserved
+        .iter()
+        .map(|item| item.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    let mut next_index = 1_usize;
+    next_slide_path_from_cursor(package, &reserved_lower, &mut next_index)
 }
 
 pub(super) fn next_collision_path(
@@ -58,16 +72,52 @@ pub(super) fn next_collision_path(
         .and_then(|value| value.to_str())
         .map(|value| format!(".{value}"))
         .unwrap_or_default();
+    let parent_prefix = {
+        let raw = parent.to_string_lossy().replace('\\', "/");
+        if raw.is_empty() || raw.ends_with('/') {
+            raw
+        } else {
+            format!("{raw}/")
+        }
+    };
+    let candidate_prefix = format!("{parent_prefix}{stem}_wae");
+    let mut taken_indices = HashSet::new();
+    for mapped in mapping.values() {
+        let Some(rest) = mapped
+            .get(..candidate_prefix.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(&candidate_prefix))
+            .map(|_| &mapped[candidate_prefix.len()..])
+        else {
+            continue;
+        };
+        let Some(digits_len) = rest.len().checked_sub(extension.len()) else {
+            continue;
+        };
+        let Some(suffix) = rest.get(digits_len..) else {
+            continue;
+        };
+        if !suffix.eq_ignore_ascii_case(&extension) {
+            continue;
+        }
+        let digits = &rest[..digits_len];
+        if !digits.is_empty()
+            && !digits.starts_with('0')
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            if let Ok(index) = digits.parse::<usize>() {
+                if (1..=MAX_ENTRIES).contains(&index) {
+                    taken_indices.insert(index);
+                }
+            }
+        }
+    }
     for index in 1..=MAX_ENTRIES {
-        let candidate = parent
-            .join(format!("{stem}_wae{index}{extension}"))
-            .to_string_lossy()
-            .replace('\\', "/");
+        if taken_indices.contains(&index) {
+            continue;
+        }
+        let candidate = format!("{candidate_prefix}{index}{extension}");
         if !package.contains_ignore_ascii_case(&candidate)
             && !package.contains_ignore_ascii_case(&relationships_part_name(&candidate))
-            && !mapping
-                .values()
-                .any(|path| path.eq_ignore_ascii_case(&candidate))
         {
             return Ok(candidate);
         }
@@ -120,6 +170,14 @@ pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> AppResul
         )));
     }
     validate_percent_encoding(target)?;
+    if !target.starts_with('/') {
+        let raw_first_segment = target.split('/').next().unwrap_or("");
+        if raw_first_segment.contains(':') {
+            return Err(invalid_presentation(format!(
+                "Internal relationship target contains a URI scheme: {target}"
+            )));
+        }
+    }
     let decoded = percent_decode_str(target)
         .decode_utf8()
         .map_err(|_| invalid_presentation("Relationship target is not valid UTF-8"))?;
@@ -129,16 +187,6 @@ pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> AppResul
         )));
     }
     let target = decoded.as_ref();
-    let first_segment = target
-        .trim_start_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("");
-    if first_segment.contains(':') {
-        return Err(invalid_presentation(format!(
-            "Internal relationship target contains a URI scheme: {target}"
-        )));
-    }
     let mut components = Vec::<String>::new();
     if !target.starts_with('/') {
         let parent = Path::new(owner).parent().unwrap_or_else(|| Path::new(""));
@@ -186,7 +234,7 @@ pub(super) fn relative_target(owner: &str, target: &str) -> AppResult<String> {
     let common = owner_parts
         .iter()
         .zip(&target_parts)
-        .take_while(|(left, right)| left == right)
+        .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
         .count();
     let mut result = vec!["..".to_owned(); owner_parts.len() - common];
     result.extend(
@@ -262,4 +310,189 @@ pub(super) fn decode_content_type_part_name(value: &str) -> AppResult<String> {
 pub(super) fn encode_content_type_part_name(path: &str) -> AppResult<String> {
     validate_part_name(path)?;
     Ok(format!("/{}", encode_package_path(path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn minimal_pptx_bytes(extra_entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let base_entries: [(&str, &[u8]); 4] = [
+                (
+                    CONTENT_TYPES_PART,
+                    br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+                ),
+                (
+                    PACKAGE_RELS_PART,
+                    br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+                ),
+                (
+                    PRESENTATION_PART,
+                    br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+                ),
+                (
+                    PRESENTATION_RELS_PART,
+                    br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+                ),
+            ];
+            for (name, content) in base_entries
+                .into_iter()
+                .chain(extra_entries.iter().copied())
+            {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(content).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn colon_in_same_dir_part_roundtrips_with_percent_encoding() {
+        let encoded = relative_target("ppt/slides/slide1.xml", "ppt/slides/foo:bar.xml").unwrap();
+        assert_eq!(encoded, "foo%3Abar.xml");
+        assert_eq!(
+            resolve_relationship_target("ppt/slides/slide1.xml", &encoded).unwrap(),
+            "ppt/slides/foo:bar.xml"
+        );
+        assert_eq!(
+            encode_package_path("ppt/slides/foo:bar.xml"),
+            "ppt/slides/foo%3Abar.xml"
+        );
+    }
+
+    #[test]
+    fn resolve_relationship_target_rejects_unencoded_uri_schemes_but_allows_non_scheme_colons() {
+        for raw_scheme in [
+            "foo:bar.xml",
+            "http:evil",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ] {
+            let err = resolve_relationship_target("ppt/slides/slide1.xml", raw_scheme).unwrap_err();
+            assert!(
+                err.message.contains("URI scheme"),
+                "expected URI scheme error for {raw_scheme}, got: {}",
+                err.message
+            );
+        }
+
+        // Absolute package path and non-first relative segments may contain colons per RFC 3986.
+        assert_eq!(
+            resolve_relationship_target("ppt/slides/slide1.xml", "/ppt/slides/foo:bar.xml")
+                .unwrap(),
+            "ppt/slides/foo:bar.xml"
+        );
+        assert_eq!(
+            resolve_relationship_target("ppt/slides/slide1.xml", "../slides/foo:bar.xml").unwrap(),
+            "ppt/slides/foo:bar.xml"
+        );
+    }
+
+    #[test]
+    fn relative_target_compares_directory_prefix_ascii_case_insensitively() {
+        assert_eq!(
+            relative_target("PPT/slides/slide1.xml", "ppt/media/image1.png").unwrap(),
+            "../media/image1.png"
+        );
+        assert_eq!(
+            relative_target("PPT/Slides/slide1.xml", "ppt/slides/slide2.xml").unwrap(),
+            "slide2.xml"
+        );
+    }
+
+    #[test]
+    fn next_slide_path_from_cursor_and_collision_path_avoid_conflicts() {
+        let bytes = minimal_pptx_bytes(&[
+            ("PPT/Slides/slide1.xml", b"<p:sld/>"),
+            ("ppt/media/image_wae1.png", b"png"),
+            ("ppt/media/_rels/image_wae2.png.rels", b"<Relationships/>"),
+        ]);
+        let package = Package::open(&bytes).unwrap();
+
+        let mut reserved_lower = HashSet::from(["ppt/slides/slide2.xml".to_owned()]);
+        let mut cursor = 1_usize;
+        let first = next_slide_path_from_cursor(&package, &reserved_lower, &mut cursor).unwrap();
+        assert_eq!(first, "ppt/slides/slide3.xml");
+        assert_eq!(cursor, 4);
+        reserved_lower.insert(first);
+        let second = next_slide_path_from_cursor(&package, &reserved_lower, &mut cursor).unwrap();
+        assert_eq!(second, "ppt/slides/slide4.xml");
+        assert_eq!(cursor, 5);
+
+        let mixed_reserved = HashSet::from(["PPT/SLIDES/SLIDE2.XML".to_owned()]);
+        assert_eq!(
+            next_slide_path_excluding(&package, &mixed_reserved).unwrap(),
+            "ppt/slides/slide3.xml"
+        );
+
+        let mut mapping = HashMap::new();
+        mapping.insert(
+            "src/media/a.png".to_owned(),
+            "PPT/MEDIA/IMAGE_WAE3.PNG".to_owned(),
+        );
+        assert_eq!(
+            next_collision_path(&package, "ppt/media/image.png", &mapping).unwrap(),
+            "ppt/media/image_wae4.png"
+        );
+    }
+
+    fn report_stats(label: &str, mut samples_ms: Vec<f64>) {
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let median = samples_ms[samples_ms.len() / 2];
+        let p95_idx = ((samples_ms.len() as f64) * 0.95).ceil() as usize - 1;
+        let p95 = samples_ms[p95_idx.min(samples_ms.len() - 1)];
+        eprintln!(
+            "[BENCH {label}] n={} median={median:.3} ms p95={p95:.3} ms samples={samples_ms:.3?}",
+            samples_ms.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_after_m600() {
+        const M: usize = 600;
+        const WARMUP: usize = 2;
+        const SAMPLES: usize = 7;
+        let bytes = minimal_pptx_bytes(&[]);
+        let package = Package::open(&bytes).unwrap();
+
+        let mut slide_samples = Vec::with_capacity(SAMPLES);
+        for round in 0..(WARMUP + SAMPLES) {
+            let start = Instant::now();
+            let mut reserved_lower = HashSet::new();
+            let mut next_index = 1_usize;
+            for _ in 0..M {
+                let path = next_slide_path_from_cursor(&package, &reserved_lower, &mut next_index)
+                    .unwrap();
+                reserved_lower.insert(path.to_ascii_lowercase());
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if round >= WARMUP {
+                slide_samples.push(ms);
+            }
+        }
+        report_stats("AFTER next_slide_path_from_cursor M=600", slide_samples);
+
+        let mut collision_samples = Vec::with_capacity(SAMPLES);
+        for round in 0..(WARMUP + SAMPLES) {
+            let start = Instant::now();
+            let mut mapping = HashMap::new();
+            for i in 0..M {
+                let path = next_collision_path(&package, "ppt/media/image.png", &mapping).unwrap();
+                mapping.insert(format!("src/media/image{i}.png"), path);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if round >= WARMUP {
+                collision_samples.push(ms);
+            }
+        }
+        report_stats("AFTER next_collision_path M=600", collision_samples);
+    }
 }

@@ -11,8 +11,11 @@ use delegation::*;
 use std::{
     collections::{HashMap, HashSet},
     io::{Cursor, Read, Seek},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -100,6 +103,8 @@ const MAX_TOOL_CONTEXT_CHARS: usize = 128 * 1024;
 const MAX_TOOL_ARGS_SUMMARY_CHARS: usize = 256;
 const MIN_TOOL_RESULT_BUDGET_CHARS: usize = 2048;
 const MAX_DOCUMENT_RESULT_BYTES: usize = 256 * 1024;
+/// Maximum serialized byte size allowed for a forwarded renderer document event.
+const MAX_DOCUMENT_EVENT_BYTES: usize = 64 * 1024;
 const MAX_SHARED_CONTEXT_CHARS: usize = 64 * 1024;
 const MAX_DELEGATION_DEPTH: usize = 3;
 const MAX_DELEGATIONS_PER_RUN: usize = 16;
@@ -143,6 +148,7 @@ Peers (agentId / name / role / model):
 "#;
 
 struct ActiveRun {
+    instance_id: u64,
     window_label: String,
     cancellation: CancellationToken,
     /// Dedicated bounded queue for non-stream control events (lifecycle,
@@ -154,39 +160,126 @@ struct ActiveRun {
     /// Handle to the per-run IPC forwarder task, awaited under a bounded
     /// timeout during `finish_run` so terminal frames drain before return.
     forwarder: tokio::task::JoinHandle<()>,
+    /// Whether a run-level terminal event (`run-complete`, `run-cancelled`, or
+    /// `error`) has already been enqueued via `emit_terminal_event*`. Used by
+    /// `agents_run_task` to avoid emitting a duplicate `error` event when
+    /// orchestration already emitted a richer terminal error payload.
+    run_terminal_emitted: bool,
 }
 
 struct PendingDocumentCommand {
     run_id: String,
+    instance_id: u64,
     window_label: String,
+    operation_id: String,
     sender: oneshot::Sender<AppResult<Value>>,
+    approval_wait_tx: watch::Sender<document_tools::ApprovalWaitSignal>,
 }
 
-/// One cached rendered attachment result, tracked with a last-used timestamp so
-/// the session can evict least-recently-used entries under its size budget.
+/// RAII guard owning one active run instance (`(run_id, instance_id)`).
+///
+/// Normal callers should await [`ActiveRunGuard::finish`] so the event
+/// forwarder drains queued terminal frames within `FORWARDER_DRAIN_TIMEOUT`.
+/// If the owning future is dropped early at any `.await` point, `Drop`
+/// synchronously removes this instance from `active_runs` (without affecting
+/// any newer instance reusing the same `run_id`), aborts its forwarder, and
+/// cancels its pending document commands.
+pub struct ActiveRunGuard<'a> {
+    runtime: &'a AgentRuntime,
+    run_id: String,
+    instance_id: u64,
+    cancellation: CancellationToken,
+    finished: bool,
+}
+
+impl ActiveRunGuard<'_> {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    pub async fn finish(mut self) {
+        self.finished = true;
+        self.runtime
+            .finish_run(&self.run_id, self.instance_id)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn finish_with_timeout(mut self, drain_timeout: Duration) {
+        self.finished = true;
+        self.runtime
+            .finish_run_with_timeout(&self.run_id, self.instance_id, drain_timeout)
+            .await;
+    }
+}
+
+impl Drop for ActiveRunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.runtime
+                .abort_run_instance(&self.run_id, self.instance_id);
+        }
+    }
+}
+
+struct AbortForwarderOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortForwarderOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// One cached rendered attachment result, tracked with a strictly monotonic
+/// sequence counter for LRU eviction and normalized source path keys for
+/// write-triggered invalidation.
 struct CachedAttachment {
     text: String,
-    used_at: u64,
+    used_seq: u64,
+    path_keys: Vec<String>,
 }
 
-type AttachmentInFlightKey = (String, String);
+type AttachmentSessionKey = (String, String);
+type AttachmentInFlightKey = (String, String, String);
 type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<String>>>>;
 
 #[derive(Default)]
 struct AttachmentSession {
-    owner: String,
     touched_at: u64,
+    next_used_seq: u64,
     messages: HashMap<String, CachedAttachment>,
     session_bytes: usize,
 }
 
+impl AttachmentSession {
+    fn next_seq(&mut self) -> u64 {
+        self.next_used_seq = self.next_used_seq.wrapping_add(1);
+        self.next_used_seq
+    }
+}
+
 #[derive(Default)]
 pub struct AgentRuntime {
+    next_instance_id: AtomicU64,
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
-    attachment_cache: Mutex<HashMap<String, AttachmentSession>>,
-    /// Key-scoped singleflight map (`(conversation_id, signature)`) coalescing
-    /// concurrent attachment extractions so only one caller parses the file.
+    /// Window- and conversation-scoped attachment cache keyed by
+    /// `(window_label, conversation_id)` so closing one window never leaks or
+    /// evicts another window's entries for a shared conversation.
+    attachment_cache: Mutex<HashMap<AttachmentSessionKey, AttachmentSession>>,
+    /// Key-scoped singleflight map (`(window_label, conversation_id, signature)`)
+    /// coalescing concurrent attachment extractions within the same window so
+    /// only one caller parses the file and windows never share extracted text.
     attachment_in_flight: Mutex<HashMap<AttachmentInFlightKey, AttachmentInFlightSender>>,
     /// Per-document serialization for tool execution (wps_06 C3). Document
     /// tools operate on the window's active document, so the window label is
@@ -200,7 +293,7 @@ impl AgentRuntime {
         requested_run_id: &str,
         window_label: &str,
         events: Channel<AgentCollaborationEvent>,
-    ) -> AppResult<(String, CancellationToken)> {
+    ) -> AppResult<ActiveRunGuard<'_>> {
         let run_id = normalized_id(Some(requested_run_id), "run")?;
         let cancellation = CancellationToken::new();
         let mut runs = self.active_runs.lock();
@@ -216,6 +309,7 @@ impl AgentRuntime {
                 format!("Maximum of {MAX_ACTIVE_RUNS} concurrent Agent runs reached"),
             ));
         }
+        let instance_id = self.next_instance_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let stream_buffer = Arc::new(StreamBuffer::new(MAX_STREAM_BUFFER_BYTES));
         let forwarder = spawn_event_forwarder(
@@ -228,31 +322,87 @@ impl AgentRuntime {
         runs.insert(
             run_id.clone(),
             ActiveRun {
+                instance_id,
                 window_label: window_label.to_owned(),
                 cancellation: cancellation.clone(),
                 control_tx,
                 stream_buffer,
                 forwarder,
+                run_terminal_emitted: false,
             },
         );
-        Ok((run_id, cancellation))
+        Ok(ActiveRunGuard {
+            runtime: self,
+            run_id,
+            instance_id,
+            cancellation,
+            finished: false,
+        })
     }
 
-    pub async fn finish_run(&self, run_id: &str) {
-        self.finish_run_with_timeout(run_id, FORWARDER_DRAIN_TIMEOUT)
+    fn take_active_run_instance(&self, run_id: &str, instance_id: u64) -> Option<ActiveRun> {
+        let mut runs = self.active_runs.lock();
+        if runs
+            .get(run_id)
+            .is_some_and(|run| run.instance_id == instance_id)
+        {
+            runs.remove(run_id)
+        } else {
+            None
+        }
+    }
+
+    fn take_pending_documents_for_instance(
+        &self,
+        run_id: &str,
+        instance_id: u64,
+    ) -> Vec<PendingDocumentCommand> {
+        let mut commands = self.pending_documents.lock();
+        let request_ids = commands
+            .iter()
+            .filter_map(|(request_id, pending)| {
+                (pending.run_id == run_id && pending.instance_id == instance_id)
+                    .then_some(request_id.clone())
+            })
+            .collect::<Vec<_>>();
+        request_ids
+            .into_iter()
+            .filter_map(|request_id| commands.remove(&request_id))
+            .collect()
+    }
+
+    fn abort_run_instance(&self, run_id: &str, instance_id: u64) {
+        let removed = self.take_active_run_instance(run_id, instance_id);
+        if let Some(run) = removed {
+            run.cancellation.cancel();
+            run.forwarder.abort();
+        }
+        let pending = self.take_pending_documents_for_instance(run_id, instance_id);
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
+        }
+    }
+
+    pub async fn finish_run(&self, run_id: &str, instance_id: u64) {
+        self.finish_run_with_timeout(run_id, instance_id, FORWARDER_DRAIN_TIMEOUT)
             .await;
     }
 
-    async fn finish_run_with_timeout(&self, run_id: &str, drain_timeout: Duration) {
-        let removed = self.active_runs.lock().remove(run_id);
-        {
-            let mut pending = self.pending_documents.lock();
-            pending.retain(|_, command| command.run_id != run_id);
+    async fn finish_run_with_timeout(
+        &self,
+        run_id: &str,
+        instance_id: u64,
+        drain_timeout: Duration,
+    ) {
+        let removed = self.take_active_run_instance(run_id, instance_id);
+        let pending = self.take_pending_documents_for_instance(run_id, instance_id);
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
         }
         let Some(ActiveRun {
             control_tx,
             stream_buffer,
-            mut forwarder,
+            forwarder,
             ..
         }) = removed
         else {
@@ -261,16 +411,30 @@ impl AgentRuntime {
         // Drop the control sender so the forwarder flushes any remaining
         // buffered stream deltas and exits once control_rx drains.
         drop(control_tx);
-        match tokio::time::timeout(drain_timeout, &mut forwarder).await {
-            Ok(Ok(())) => {}
+        let mut forwarder_guard = AbortForwarderOnDrop(Some(forwarder));
+        let drain_result = tokio::time::timeout(
+            drain_timeout,
+            forwarder_guard
+                .0
+                .as_mut()
+                .expect("forwarder handle present before drain"),
+        )
+        .await;
+        match drain_result {
+            Ok(Ok(())) => {
+                forwarder_guard.0 = None;
+            }
             Ok(Err(error)) => {
+                forwarder_guard.0 = None;
                 log::warn!("Agent event forwarder task failed for run {run_id}: {error}");
             }
             Err(_) => {
                 log::warn!(
                     "Timed out waiting for agent event forwarder to drain for run {run_id}; aborting forwarder"
                 );
-                forwarder.abort();
+                if let Some(handle) = forwarder_guard.0.take() {
+                    handle.abort();
+                }
             }
         }
         let dropped = stream_buffer.dropped_chars();
@@ -302,12 +466,14 @@ impl AgentRuntime {
     where
         F: FnOnce() -> AppResult<()>,
     {
-        let run = self
-            .active_runs
-            .lock()
-            .get(run_id)
-            .map(|run| (run.window_label.clone(), run.cancellation.clone()));
-        let Some((owner_label, cancellation)) = run else {
+        let run = self.active_runs.lock().get(run_id).map(|run| {
+            (
+                run.instance_id,
+                run.window_label.clone(),
+                run.cancellation.clone(),
+            )
+        });
+        let Some((instance_id, owner_label, cancellation)) = run else {
             return Ok(false);
         };
         if owner_label != window_label {
@@ -322,7 +488,9 @@ impl AgentRuntime {
             let request_ids = commands
                 .iter()
                 .filter_map(|(request_id, pending)| {
-                    (pending.run_id == run_id && pending.window_label == window_label)
+                    (pending.run_id == run_id
+                        && pending.instance_id == instance_id
+                        && pending.window_label == window_label)
                         .then_some(request_id.clone())
                 })
                 .collect::<Vec<_>>();
@@ -357,9 +525,9 @@ impl AgentRuntime {
             run.forwarder.abort();
         }
 
-        let removed_ids = removed_runs
+        let removed_instance_ids = removed_runs
             .iter()
-            .map(|(run_id, _)| run_id.as_str())
+            .map(|(_, run)| run.instance_id)
             .collect::<HashSet<_>>();
         let pending = {
             let mut commands = self.pending_documents.lock();
@@ -367,7 +535,7 @@ impl AgentRuntime {
                 .iter()
                 .filter_map(|(request_id, pending)| {
                     (pending.window_label == window_label
-                        || removed_ids.contains(pending.run_id.as_str()))
+                        || removed_instance_ids.contains(&pending.instance_id))
                     .then_some(request_id.clone())
                 })
                 .collect::<Vec<_>>();
@@ -402,18 +570,52 @@ impl AgentRuntime {
         }
         let mut cache = self.attachment_cache.lock();
         let before = cache.len();
-        cache.retain(|_, session| session.owner != key);
+        cache.retain(|(owner, _), _| owner != key);
         before.saturating_sub(cache.len())
     }
 
-    /// Evicts the cached attachment session for `conversation_id`, reclaiming
-    /// cached attachment text immediately when a conversation is deleted.
+    /// Evicts every window's cached attachment session for `conversation_id`,
+    /// reclaiming cached attachment text immediately when a conversation is
+    /// deleted.
     pub fn evict_attachment_cache_for_conversation(&self, conversation_id: &str) -> bool {
         let key = conversation_id.trim();
         if key.is_empty() {
             return false;
         }
-        self.attachment_cache.lock().remove(key).is_some()
+        let mut cache = self.attachment_cache.lock();
+        let before = cache.len();
+        cache.retain(|(_, conv_id), _| conv_id != key);
+        cache.len() < before
+    }
+
+    /// Evicts every cached attachment entry referencing `path` across all
+    /// window and conversation sessions without performing filesystem I/O under
+    /// the cache mutex. Returns the number of evicted cached entries.
+    pub fn evict_attachment_cache_for_path(&self, path: &Path) -> usize {
+        let target_key = crate::files::path_key(path);
+        if target_key.is_empty() {
+            return 0;
+        }
+        let mut cache = self.attachment_cache.lock();
+        let mut removed_entries = 0usize;
+        cache.retain(|_, session| {
+            let mut removed_bytes = 0usize;
+            let before = session.messages.len();
+            session.messages.retain(|signature, entry| {
+                if entry.path_keys.iter().any(|key| key == &target_key) {
+                    removed_bytes =
+                        removed_bytes.saturating_add(signature.len() + entry.text.len());
+                    false
+                } else {
+                    true
+                }
+            });
+            let evicted = before.saturating_sub(session.messages.len());
+            removed_entries = removed_entries.saturating_add(evicted);
+            session.session_bytes = session.session_bytes.saturating_sub(removed_bytes);
+            !session.messages.is_empty()
+        });
+        removed_entries
     }
 
     pub fn evict_attachment_session(&self, conversation_id: &str) {
@@ -441,7 +643,9 @@ impl AgentRuntime {
         text: &str,
     ) {
         let mut cache = self.attachment_cache.lock();
-        let session = cache.entry(conversation_id.to_owned()).or_default();
+        let session = cache
+            .entry(("main".to_owned(), conversation_id.to_owned()))
+            .or_default();
         session.touched_at = unix_millis();
         let entry_bytes = message_key.len() + text.len();
         if let Some(previous) = session.messages.remove(message_key) {
@@ -449,19 +653,24 @@ impl AgentRuntime {
                 .session_bytes
                 .saturating_sub(previous.text.len() + message_key.len());
         }
+        let used_seq = session.next_seq();
         session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
         session.messages.insert(
             message_key.to_owned(),
             CachedAttachment {
                 text: text.to_owned(),
-                used_at: unix_millis(),
+                used_seq,
+                path_keys: Vec::new(),
             },
         );
     }
 
     #[cfg(test)]
     pub(crate) fn has_attachment_session(&self, conversation_id: &str) -> bool {
-        self.attachment_cache.lock().contains_key(conversation_id)
+        self.attachment_cache
+            .lock()
+            .keys()
+            .any(|(_, conv_id)| conv_id == conversation_id)
     }
 
     #[cfg(test)]
@@ -476,63 +685,136 @@ impl AgentRuntime {
         event: AgentDocumentEvent,
         window: &WebviewWindow,
     ) -> AppResult<()> {
-        let owner_window_label = self
+        self.forward_document_event_for_window(event, window.label())
+    }
+
+    fn forward_document_event_for_window(
+        &self,
+        event: AgentDocumentEvent,
+        window_label: &str,
+    ) -> AppResult<()> {
+        let active_run = self
             .active_runs
             .lock()
             .get(&event.run_id)
-            .map(|run| run.window_label.clone());
-        if owner_window_label.as_deref() != Some(window.label()) {
+            .map(|run| (run.instance_id, run.window_label.clone()));
+        let Some((instance_id, owner_window_label)) = active_run else {
+            return Err(AppError::denied(
+                "Document events must belong to an active run in the current window",
+            ));
+        };
+        if owner_window_label != window_label {
             return Err(AppError::denied(
                 "Document events must belong to an active run in the current window",
             ));
         }
-        let Some(event_type) = map_document_event_type(&event.event_type) else {
-            return Err(AppError::invalid("Unknown Agent document event type"));
-        };
-        let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
-        collaboration.timestamp = event.timestamp.unwrap_or_else(unix_millis);
-        collaboration.operation_id = event.operation_id;
-        collaboration.agent_id = event.agent_id;
-        collaboration.agent_name = event.agent_name;
-        collaboration.document_id = event.document_id;
-        collaboration.engine = event.engine;
-        collaboration.revision = event.revision;
-        collaboration.base_revision = event.base_revision;
-        collaboration.position = event.position;
-        collaboration.range = event.range;
-        collaboration.message = event.message;
-        self.emit_event(window, &collaboration)
+        if let Some(signal) = document_tools::approval_wait_signal_for_document_event(
+            &event.event_type,
+            event.phase.as_deref(),
+        ) {
+            self.set_pending_approval_wait(
+                &event.run_id,
+                window_label,
+                event.operation_id.as_deref(),
+                signal,
+            );
+        }
+        let collaboration = build_forwarded_document_event(event)?;
+        self.emit_event_for_window(window_label, instance_id, &collaboration)
+    }
+
+    pub fn has_emitted_run_terminal_event(&self, run_id: &str, instance_id: u64) -> bool {
+        self.active_runs
+            .lock()
+            .get(run_id)
+            .is_some_and(|run| run.instance_id == instance_id && run.run_terminal_emitted)
+    }
+
+    pub async fn emit_fallback_error(
+        &self,
+        window: &WebviewWindow,
+        run_id: &str,
+        instance_id: u64,
+        error: &AppError,
+    ) {
+        self.emit_fallback_error_for_window(window.label(), run_id, instance_id, error)
+            .await;
+    }
+
+    pub(crate) async fn emit_fallback_error_for_window(
+        &self,
+        window_label: &str,
+        run_id: &str,
+        instance_id: u64,
+        error: &AppError,
+    ) {
+        if self.has_emitted_run_terminal_event(run_id, instance_id) {
+            return;
+        }
+        if error.code == codes::CANCELLED {
+            if let Err(emit_error) = self
+                .emit_cancelled_for_window(window_label, run_id, instance_id)
+                .await
+            {
+                log::warn!(
+                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    emit_error.message
+                );
+            }
+        } else if let Err(emit_error) = self
+            .emit_error_for_window(window_label, run_id, instance_id, error)
+            .await
+        {
+            log::warn!(
+                "Failed to emit error event for run {run_id}: {}",
+                emit_error.message
+            );
+        }
     }
 
     pub async fn emit_error(
         &self,
         window: &WebviewWindow,
         run_id: &str,
+        instance_id: u64,
         error: &AppError,
     ) -> AppResult<()> {
-        self.emit_error_for_window(window.label(), run_id, error)
+        self.emit_error_for_window(window.label(), run_id, instance_id, error)
             .await
     }
 
-    pub async fn emit_cancelled(&self, window: &WebviewWindow, run_id: &str) -> AppResult<()> {
-        self.emit_cancelled_for_window(window.label(), run_id).await
+    pub async fn emit_cancelled(
+        &self,
+        window: &WebviewWindow,
+        run_id: &str,
+        instance_id: u64,
+    ) -> AppResult<()> {
+        self.emit_cancelled_for_window(window.label(), run_id, instance_id)
+            .await
     }
 
     async fn emit_error_for_window(
         &self,
         window_label: &str,
         run_id: &str,
+        instance_id: u64,
         error: &AppError,
     ) -> AppResult<()> {
         let mut event = AgentCollaborationEvent::new(run_id, "error");
         event.error = Some(error.message.clone());
-        self.emit_terminal_event_for_window(window_label, &event)
+        self.emit_terminal_event_for_window(window_label, instance_id, &event)
             .await
     }
 
-    async fn emit_cancelled_for_window(&self, window_label: &str, run_id: &str) -> AppResult<()> {
+    async fn emit_cancelled_for_window(
+        &self,
+        window_label: &str,
+        run_id: &str,
+        instance_id: u64,
+    ) -> AppResult<()> {
         self.emit_terminal_event_for_window(
             window_label,
+            instance_id,
             &AgentCollaborationEvent::new(run_id, "run-cancelled"),
         )
         .await
@@ -541,19 +823,22 @@ impl AgentRuntime {
     async fn emit_terminal_event(
         &self,
         window: &WebviewWindow,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
-        self.emit_terminal_event_for_window(window.label(), event)
+        self.emit_terminal_event_for_window(window.label(), instance_id, event)
             .await
     }
 
     pub(super) async fn emit_terminal_event_for_window(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
         self.emit_terminal_event_for_window_with_timeout(
             window_label,
+            instance_id,
             event,
             TERMINAL_EVENT_SEND_TIMEOUT,
         )
@@ -563,11 +848,16 @@ impl AgentRuntime {
     async fn emit_terminal_event_for_window_with_timeout(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
         timeout: Duration,
     ) -> AppResult<()> {
+        let is_run_terminal = matches!(
+            event.event_type.as_str(),
+            "run-complete" | "run-cancelled" | "error"
+        );
         let (control_tx, _stream_buffer, seq, outbound) =
-            self.prepare_outbound_event(window_label, event)?;
+            self.prepare_outbound_event(window_label, instance_id, event)?;
         match control_tx
             .send_timeout(
                 ControlFrame {
@@ -578,7 +868,19 @@ impl AgentRuntime {
             )
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if is_run_terminal {
+                    if let Some(run) = self
+                        .active_runs
+                        .lock()
+                        .get_mut(&event.run_id)
+                        .filter(|run| run.instance_id == instance_id)
+                    {
+                        run.run_terminal_emitted = true;
+                    }
+                }
+                Ok(())
+            }
             Err(mpsc::error::SendTimeoutError::Closed(_)) => Err(AppError::new(
                 codes::AGENT_RUN_EXPIRED,
                 "The Agent run is no longer active",
@@ -590,12 +892,22 @@ impl AgentRuntime {
         }
     }
 
-    fn emit_event(&self, window: &WebviewWindow, event: &AgentCollaborationEvent) -> AppResult<()> {
-        self.emit_event_for_window(window.label(), event)
+    fn emit_event(
+        &self,
+        window: &WebviewWindow,
+        instance_id: u64,
+        event: &AgentCollaborationEvent,
+    ) -> AppResult<()> {
+        self.emit_event_for_window(window.label(), instance_id, event)
     }
 
-    pub(super) fn set_stream_peer_count(&self, run_id: &str, peer_count: usize) {
-        if let Some(run) = self.active_runs.lock().get(run_id) {
+    pub(super) fn set_stream_peer_count(&self, run_id: &str, instance_id: u64, peer_count: usize) {
+        if let Some(run) = self
+            .active_runs
+            .lock()
+            .get(run_id)
+            .filter(|run| run.instance_id == instance_id)
+        {
             run.stream_buffer.set_active_peers(peer_count);
         }
     }
@@ -603,6 +915,7 @@ impl AgentRuntime {
     fn prepare_outbound_event(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<(
         mpsc::Sender<ControlFrame>,
@@ -610,10 +923,54 @@ impl AgentRuntime {
         u64,
         AgentCollaborationEvent,
     )> {
-        let (run_window_label, control_tx, stream_buffer) = self
+        let (run_instance_id, run_window_label, control_tx, stream_buffer) = self
             .active_runs
             .lock()
             .get(&event.run_id)
+            .map(|run| {
+                (
+                    run.instance_id,
+                    run.window_label.clone(),
+                    run.control_tx.clone(),
+                    Arc::clone(&run.stream_buffer),
+                )
+            })
+            .ok_or_else(|| {
+                AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                )
+            })?;
+        if run_instance_id != instance_id {
+            return Err(AppError::new(
+                codes::AGENT_RUN_EXPIRED,
+                "The Agent run is no longer active",
+            ));
+        }
+        if run_window_label != window_label {
+            return Err(AppError::denied(
+                "Agent events can only be sent to the run's owning window",
+            ));
+        }
+        let mut outbound = event.clone();
+        outbound.window_label = run_window_label;
+        let seq = stream_buffer.next_seq();
+        Ok((control_tx, stream_buffer, seq, outbound))
+    }
+
+    pub(super) fn prepare_stream_emitter(
+        &self,
+        window_label: &str,
+        run_id: &str,
+        instance_id: u64,
+        agent: &AgentConfig,
+        operation_id: String,
+    ) -> AppResult<StreamDeltaEmitter> {
+        let (run_window_label, control_tx, stream_buffer) = self
+            .active_runs
+            .lock()
+            .get(run_id)
+            .filter(|run| run.instance_id == instance_id)
             .map(|run| {
                 (
                     run.window_label.clone(),
@@ -632,19 +989,27 @@ impl AgentRuntime {
                 "Agent events can only be sent to the run's owning window",
             ));
         }
-        let mut outbound = event.clone();
-        outbound.window_label = run_window_label;
-        let seq = stream_buffer.next_seq();
-        Ok((control_tx, stream_buffer, seq, outbound))
+        Ok(StreamDeltaEmitter {
+            run_id: run_id.to_owned(),
+            run_window_label,
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
+            provider_id: agent.provider_id.clone(),
+            model: agent.model.clone(),
+            operation_id,
+            control_tx,
+            stream_buffer,
+        })
     }
 
     pub(super) fn emit_event_for_window(
         &self,
         window_label: &str,
+        instance_id: u64,
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
         let (control_tx, stream_buffer, seq, outbound) =
-            self.prepare_outbound_event(window_label, event)?;
+            self.prepare_outbound_event(window_label, instance_id, event)?;
         if outbound.event_type == "agent-stream" {
             if control_tx.is_closed() {
                 return Err(AppError::new(
@@ -669,6 +1034,118 @@ impl AgentRuntime {
                 "The Agent event channel is full; the window is not consuming events",
             )),
         }
+    }
+}
+
+pub(super) struct FinalizedRunOutcome {
+    pub(super) result: AppResult<Vec<AgentTaskResult>>,
+    pub(super) terminal_event: AgentCollaborationEvent,
+}
+
+pub(super) async fn emit_finalized_run_outcome(
+    runtime: &AgentRuntime,
+    window_label: &str,
+    run_id: &str,
+    instance_id: u64,
+    finalized: FinalizedRunOutcome,
+) -> AppResult<Vec<AgentTaskResult>> {
+    if let Err(emit_error) = runtime
+        .emit_terminal_event_for_window(window_label, instance_id, &finalized.terminal_event)
+        .await
+    {
+        match finalized.result {
+            Ok(_) => return Err(emit_error),
+            Err(run_error) => {
+                log::warn!(
+                    "Failed to emit terminal error event for run {run_id}: {}",
+                    emit_error.message
+                );
+                return Err(run_error);
+            }
+        }
+    }
+    finalized.result
+}
+
+fn build_forwarded_document_event(event: AgentDocumentEvent) -> AppResult<AgentCollaborationEvent> {
+    let Some(event_type) = map_document_event_type(&event.event_type) else {
+        return Err(AppError::invalid("Unknown Agent document event type"));
+    };
+    if let Some(position) = event.position.as_ref() {
+        ensure_json_size(position, MAX_DOCUMENT_EVENT_BYTES, "Document event")?;
+    }
+    if let Some(range) = event.range.as_ref() {
+        ensure_json_size(range, MAX_DOCUMENT_EVENT_BYTES, "Document event")?;
+    }
+    if let Some(message) = event.message.as_deref() {
+        if message.len() > MAX_DOCUMENT_EVENT_BYTES {
+            return Err(AppError::new(
+                codes::RESPONSE_TOO_LARGE,
+                format!("Document event exceeded the {MAX_DOCUMENT_EVENT_BYTES}-byte limit"),
+            ));
+        }
+    }
+    let mut collaboration = AgentCollaborationEvent::new(&event.run_id, event_type);
+    collaboration.timestamp = event.timestamp.unwrap_or_else(unix_millis);
+    collaboration.operation_id = event.operation_id;
+    collaboration.agent_id = event.agent_id;
+    collaboration.agent_name = event.agent_name;
+    collaboration.document_id = event.document_id;
+    collaboration.engine = event.engine;
+    collaboration.revision = event.revision;
+    collaboration.base_revision = event.base_revision;
+    collaboration.position = event.position.map(stringify_unsafe_ints);
+    collaboration.range = event.range.map(stringify_unsafe_ints);
+    collaboration.message = event.message;
+    ensure_json_size(
+        &serde_json::to_value(&collaboration)?,
+        MAX_DOCUMENT_EVENT_BYTES,
+        "Document event",
+    )?;
+    Ok(collaboration)
+}
+
+/// Lightweight per-round handle cached before streaming starts so each
+/// `agent-stream` delta coalesces directly into `StreamBuffer` without
+/// re-locking `active_runs` or allocating a throwaway `AgentCollaborationEvent`.
+pub(super) struct StreamDeltaEmitter {
+    run_id: String,
+    run_window_label: String,
+    agent_id: String,
+    agent_name: String,
+    provider_id: String,
+    model: String,
+    operation_id: String,
+    control_tx: mpsc::Sender<ControlFrame>,
+    stream_buffer: Arc<StreamBuffer>,
+}
+
+impl StreamDeltaEmitter {
+    pub(super) fn emit_delta(&self, delta: &str) -> AppResult<()> {
+        if self.control_tx.is_closed() {
+            return Err(AppError::new(
+                codes::AGENT_RUN_EXPIRED,
+                "The Agent run is no longer active",
+            ));
+        }
+        self.stream_buffer.push_delta(
+            &self.run_id,
+            &self.agent_id,
+            &self.operation_id,
+            delta,
+            || {
+                let mut event = AgentCollaborationEvent::new(&self.run_id, "agent-stream");
+                event.window_label = self.run_window_label.clone();
+                event.agent_id = Some(self.agent_id.clone());
+                event.agent_name = Some(self.agent_name.clone());
+                event.provider_id = Some(self.provider_id.clone());
+                event.model = Some(self.model.clone());
+                event.operation_id = Some(self.operation_id.clone());
+                event.content = Some(delta.to_owned());
+                event
+            },
+        );
+        Ok(())
     }
 }
 
@@ -703,6 +1180,7 @@ pub struct AgentExecutionContext<'a> {
     pub files: &'a FileServices,
     pub window: &'a WebviewWindow,
     pub run_id: &'a str,
+    pub instance_id: u64,
     pub cancellation: &'a CancellationToken,
 }
 

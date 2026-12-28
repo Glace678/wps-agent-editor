@@ -1,5 +1,8 @@
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 use tokio::{process::Command, time::Duration};
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,7 +211,18 @@ async fn probe(spec: &DependencySpec) -> DependencyStatus {
 }
 
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
-    if let Ok(path) = which::which(command) {
+    let enriched = super::env::enriched_path();
+    let search_path = (!enriched.is_empty()).then_some(enriched);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_executable_in(command, search_path, &cwd)
+}
+
+pub(crate) fn resolve_executable_in(
+    command: &str,
+    search_path: Option<&OsStr>,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    if let Ok(path) = which::which_in(command, search_path, cwd) {
         return Some(path);
     }
     if command == "soffice" || command == "libreoffice" {
@@ -243,6 +257,10 @@ fn libreoffice_candidates() -> Vec<PathBuf> {
 async fn command_version(path: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new(path);
     command.args(args);
+    let enriched = super::env::enriched_path();
+    if !enriched.is_empty() {
+        command.env("PATH", enriched);
+    }
     let output = command_output_with_timeout(command, Duration::from_secs(3)).await?;
     let text = if output.stdout.is_empty() {
         String::from_utf8_lossy(&output.stderr)
@@ -305,6 +323,53 @@ mod tests {
         assert!(
             !marker.exists(),
             "the timed-out dependency probe continued running"
+        );
+    }
+
+    #[test]
+    fn resolve_executable_in_finds_mock_tool_from_enriched_path() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let bin_dir = temp.path().join("custom-bin");
+        std::fs::create_dir_all(&bin_dir).expect("create custom bin dir");
+
+        let tool_name = if cfg!(windows) {
+            "wae-mock-toolchain.exe"
+        } else {
+            "wae-mock-toolchain"
+        };
+        let tool_path = bin_dir.join(tool_name);
+        std::fs::write(&tool_path, b"#!/bin/sh\necho ok\n").expect("write mock executable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755))
+                .expect("mark executable");
+        }
+
+        let minimal_path = std::env::join_paths([PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
+            .expect("join minimal path");
+        assert_eq!(
+            resolve_executable_in(
+                "wae-mock-toolchain",
+                Some(minimal_path.as_os_str()),
+                temp.path()
+            ),
+            None
+        );
+
+        let enriched_path = std::env::join_paths([
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            bin_dir.clone(),
+        ])
+        .expect("join enriched path");
+        assert_eq!(
+            resolve_executable_in(
+                "wae-mock-toolchain",
+                Some(enriched_path.as_os_str()),
+                temp.path()
+            ),
+            Some(tool_path)
         );
     }
 }

@@ -12,6 +12,11 @@ import {
   type SystemFontFace,
 } from './system-fonts'
 import { getCappedExcelDevicePixelRatio } from './excel-viewport-lifecycle'
+import {
+  isAuthoredExcelCellColor,
+  isImplicitFortuneFontColor,
+  isPureBlackExcelColor,
+} from './excel-color'
 
 const PATCH_FLAG = Symbol.for('officeagentic.fortune.worksheet-dark-defaults-v2')
 const GET_CONTEXT_PATCH_FLAG = Symbol.for('officeagentic.fortune.opaque-worksheet-canvas-v1')
@@ -225,10 +230,6 @@ function isDarkMode() {
   return document.documentElement.classList.contains('dark')
 }
 
-function isColor(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0
-}
-
 function normalizedCanvasColor(value: CanvasRenderingContext2D['fillStyle']) {
   return typeof value === 'string'
     ? value.trim().toLowerCase().replace(/\s+/g, '')
@@ -256,24 +257,6 @@ function isDefaultCanvasTextColor(value: CanvasRenderingContext2D['fillStyle']) 
     || color === 'rgba(51,51,51,1)'
 }
 
-function isFortuneImplicitFontColor(value: unknown) {
-  if (!isColor(value)) return true
-  const color = value.trim().toLowerCase().replace(/\s+/g, '')
-  // Fortune clones this value into newly typed cells even though the user did
-  // not choose a font color. A user-picked #333333 remains explicit.
-  return color === 'rgb(51,51,51)' || color === 'rgba(51,51,51,1)'
-}
-
-function isPureBlackCanvasColor(value: CanvasRenderingContext2D['fillStyle'] | unknown) {
-  if (typeof value !== 'string') return false
-  const color = normalizedCanvasColor(value)
-  return color === '#000'
-    || color === '#000000'
-    || color === 'black'
-    || color === 'rgb(0,0,0)'
-    || color === 'rgba(0,0,0,1)'
-}
-
 function getCellPaintState(
   canvas: Canvas,
   row: number,
@@ -286,18 +269,18 @@ function getCellPaintState(
       ? (conditionalFormats as ConditionalFormatMap)[`${row}_${column}`]
       : undefined
   )
-  const hasAuthoredBackground = isColor(cell?.bg)
-  const hasConditionalBackground = isColor(conditional?.cellColor)
+  const hasAuthoredBackground = isAuthoredExcelCellColor(cell?.bg)
+  const hasConditionalBackground = isAuthoredExcelCellColor(conditional?.cellColor)
   const useDarkDefaultBackground = !hasAuthoredBackground && !hasConditionalBackground
-  const hasAuthoredText = !isFortuneImplicitFontColor(cell?.fc)
-  const hasConditionalText = isColor(conditional?.textColor)
+  const hasAuthoredText = !isImplicitFortuneFontColor(cell?.fc)
+  const hasConditionalText = isAuthoredExcelCellColor(conditional?.textColor)
 
   return {
     useDarkDefaultBackground,
     useDarkDefaultText:
       useDarkDefaultBackground && !hasAuthoredText && !hasConditionalText,
     liftInvisibleBlackText:
-      useDarkDefaultBackground && !hasConditionalText && isPureBlackCanvasColor(cell?.fc),
+      useDarkDefaultBackground && !hasConditionalText && isPureBlackExcelColor(cell?.fc),
     paintsCellBackground: true,
   }
 }
@@ -358,7 +341,7 @@ function withDarkCellPaint(
     const previousFillStyle = context.fillStyle
     const replaceDefault = (state.useDarkDefaultText
       && isDefaultCanvasTextColor(previousFillStyle))
-      || (state.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
+      || (state.liftInvisibleBlackText && isPureBlackExcelColor(previousFillStyle))
     if (replaceDefault) context.fillStyle = DARK_WORKSHEET_TEXT
     try {
       if (maxWidth === undefined) originalFillText.call(context, text, x, y)
@@ -533,7 +516,7 @@ function ensureWorksheetContextState(
         previousFillStyle = this.fillStyle
         replaceDefault = (cellState.useDarkDefaultText
           && isDefaultCanvasTextColor(previousFillStyle))
-          || (cellState.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
+          || (cellState.liftInvisibleBlackText && isPureBlackExcelColor(previousFillStyle))
       }
     }
 
@@ -586,7 +569,7 @@ function ensureWorksheetContextState(
       return
     }
     const previousStrokeStyle = this.strokeStyle
-    const liftBlackBorder = isPureBlackCanvasColor(previousStrokeStyle)
+    const liftBlackBorder = isPureBlackExcelColor(previousStrokeStyle)
     if (liftBlackBorder) this.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
     try {
       if (path === undefined) (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
@@ -1039,7 +1022,7 @@ function installNativeDarkCanvasRendering() {
       const previousFillStyle = shouldOverrideColor ? context!.fillStyle : undefined
       const replaceFill = shouldOverrideColor && (
         (state!.useDarkDefaultText && isDefaultCanvasTextColor(previousFillStyle!))
-        || (state!.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle!))
+        || (state!.liftInvisibleBlackText && isPureBlackExcelColor(previousFillStyle!))
       )
       if (replaceFill) {
         context!.fillStyle = DARK_WORKSHEET_TEXT

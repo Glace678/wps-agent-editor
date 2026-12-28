@@ -6,6 +6,7 @@ pub(super) async fn prepare_agent_turn(
     files: &FileServices,
     window_label: &str,
     run_id: &str,
+    instance_id: u64,
     cancellation: &CancellationToken,
     agent: &AgentConfig,
     messages: Vec<ChatMessage>,
@@ -63,6 +64,7 @@ pub(super) async fn prepare_agent_turn(
 
     runtime.emit_event_for_window(
         window_label,
+        instance_id,
         &AgentCollaborationEvent::new(run_id, "agent-start").for_agent(agent),
     )?;
     Ok((invocation_token, provider_messages))
@@ -78,6 +80,7 @@ pub async fn run_agent_chat(
         files,
         window,
         run_id,
+        instance_id,
         cancellation,
     } = context;
     let AgentChatInput {
@@ -92,6 +95,7 @@ pub async fn run_agent_chat(
         files,
         window.label(),
         run_id,
+        instance_id,
         cancellation,
         agent,
         messages,
@@ -110,12 +114,14 @@ pub async fn run_agent_chat(
             return Err(provider::cancelled_error());
         }
         let stream_operation_id = format!("stream:{}:{invocation_token}:{round}", agent.id);
-        let emit_delta = |delta: &str| {
-            let mut event = AgentCollaborationEvent::new(run_id, "agent-stream").for_agent(agent);
-            event.operation_id = Some(stream_operation_id.clone());
-            event.content = Some(delta.to_owned());
-            runtime.emit_event(window, &event)
-        };
+        let emitter = runtime.prepare_stream_emitter(
+            window.label(),
+            run_id,
+            instance_id,
+            agent,
+            stream_operation_id,
+        )?;
+        let emit_delta = |delta: &str| emitter.emit_delta(delta);
         let response = provider::complete_streaming(
             provider_store,
             agent,
@@ -138,7 +144,7 @@ pub async fn run_agent_chat(
             Some(format!("message:{}:{invocation_token}:{round}", agent.id));
         message_event.content = Some(response_text.clone());
         message_event.cache_usage = Some(response.usage);
-        runtime.emit_event(window, &message_event)?;
+        runtime.emit_event(window, instance_id, &message_event)?;
 
         let calls = parse_tool_calls(&response_text)?;
         if calls.is_empty() {
@@ -152,7 +158,7 @@ pub async fn run_agent_chat(
             stripped.operation_id =
                 Some(format!("message:{}:{invocation_token}:stripped", agent.id));
             stripped.content = Some(response_text.clone());
-            runtime.emit_event(window, &stripped)?;
+            runtime.emit_event(window, instance_id, &stripped)?;
             break;
         }
         if round == MAX_TOOL_ROUNDS {
@@ -166,7 +172,7 @@ pub async fn run_agent_chat(
                 AgentCollaborationEvent::new(run_id, "agent-message").for_agent(agent);
             limited.operation_id = Some(format!("message:{}:{invocation_token}:limit", agent.id));
             limited.content = Some(response_text.clone());
-            runtime.emit_event(window, &limited)?;
+            runtime.emit_event(window, instance_id, &limited)?;
             let result = AgentTaskResult::from_agent(
                 agent,
                 invocation_token.to_owned(),
@@ -179,7 +185,9 @@ pub async fn run_agent_chat(
             complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
             complete.content = Some(response_text);
             complete.cache_usage = Some(total_usage);
-            runtime.emit_terminal_event(window, &complete).await?;
+            runtime
+                .emit_terminal_event(window, instance_id, &complete)
+                .await?;
             return Ok(result);
         }
         if calls.len() > MAX_TOOLS_PER_ROUND
@@ -203,7 +211,7 @@ pub async fn run_agent_chat(
             )?;
             let result = if is_document_tool(&call.tool) {
                 runtime
-                    .execute_document_tool(window, run_id, agent, &call, cancellation)
+                    .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
                     .await?
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
@@ -215,6 +223,7 @@ pub async fn run_agent_chat(
                                 files,
                                 window,
                                 run_id,
+                                instance_id,
                                 cancellation,
                             },
                             agent,
@@ -249,7 +258,7 @@ pub async fn run_agent_chat(
                 .clone();
             tool_event.args = Some(safe_args.clone());
             tool_event.result = Some(result.clone());
-            runtime.emit_event(window, &tool_event)?;
+            runtime.emit_event(window, instance_id, &tool_event)?;
             let args_summary = summarize_tool_args(&safe_args, MAX_TOOL_ARGS_SUMMARY_CHARS);
             if is_document_tool(&call.tool) {
                 executed_tools.push(ExecutedToolCall {
@@ -292,7 +301,9 @@ pub async fn run_agent_chat(
     complete.operation_id = Some(format!("complete:{}:{invocation_token}", agent.id));
     complete.content = Some(response_text);
     complete.cache_usage = Some(total_usage);
-    runtime.emit_terminal_event(window, &complete).await?;
+    runtime
+        .emit_terminal_event(window, instance_id, &complete)
+        .await?;
     Ok(result)
 }
 
@@ -436,7 +447,7 @@ fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResu
 
     let array_overhead = 2usize.saturating_add(entries.len().saturating_sub(1));
     let mut include_args_summary = true;
-    let mut shell_chars: Vec<usize> = entries
+    let shell_chars: Vec<usize> = entries
         .iter()
         .map(|entry| entry_shell_chars(entry, true))
         .collect::<AppResult<Vec<_>>>()?;
@@ -454,12 +465,10 @@ fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResu
         let stripped_available = max_chars.saturating_sub(stripped_overhead);
         if stripped_available > available {
             include_args_summary = false;
-            shell_chars = stripped_shells;
             total_overhead = stripped_overhead;
             available = stripped_available;
         }
     }
-    let _ = shell_chars;
 
     let orig_result_chars: Vec<usize> = entries
         .iter()
@@ -511,7 +520,19 @@ fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResu
     }
 
     let serialized = serde_json::to_string(&items)?;
-    Ok(serialized)
+    if serialized.chars().count() <= max_chars {
+        return Ok(serialized);
+    }
+    // Hard post-serialization budget guard: pop trailing degraded entries
+    // until the serialized JSON array fits within `max_chars`.
+    while !items.is_empty() {
+        items.pop();
+        let candidate = serde_json::to_string(&items)?;
+        if candidate.chars().count() <= max_chars {
+            return Ok(candidate);
+        }
+    }
+    Ok("[]".to_owned())
 }
 
 fn truncate_array_for_json_budget(arr: &[Value], max_json_chars: usize) -> AppResult<Vec<Value>> {
@@ -552,9 +573,14 @@ fn build_degraded_tool_result_summary(
     summary.insert("truncated".to_owned(), Value::Bool(true));
     summary.insert("originalChars".to_owned(), json!(original_chars));
 
-    // If `error` itself is huge, trim it first so metadata + preview fit.
+    // If `error` itself is huge (whether string, object, or array), trim it
+    // into a bounded string preview so metadata + preview fit within `max_chars`.
     if json_serialized_chars(&summary)? > max_chars {
-        if let Some(Value::String(err_text)) = summary.get("error").cloned() {
+        if let Some(err_val) = summary.get("error").cloned() {
+            let err_text = match err_val {
+                Value::String(text) => text,
+                other => serde_json::to_string(&other).unwrap_or_default(),
+            };
             summary.insert("error".to_owned(), Value::String(String::new()));
             let base = json_serialized_chars(&summary)?;
             let err_budget = max_chars.saturating_sub(base).saturating_add(2);
@@ -762,19 +788,32 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         }
     }
 
-    // Drop any earlier opening non-system message that was trimmed completely
-    // empty, then re-enforce the no-leading-assistant invariant.
-    let protected_start = messages.len().saturating_sub(2);
+    // Drop any non-system message that was trimmed to empty/whitespace, while
+    // keeping a non-empty fallback for the last remaining user turn so the
+    // conversation never becomes empty (e.g. if system prompts alone exceed
+    // max_chars). Then re-enforce the no-leading-assistant invariant.
+    let mut remaining_users = messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .count();
     let mut idx = 0usize;
-    while idx < protected_start.min(messages.len().saturating_sub(2)) {
-        if messages[idx].role != "system"
-            && messages[idx].content.is_empty()
-            && messages[idx].reasoning_content.is_none()
-        {
-            messages.remove(idx);
-        } else {
+    while idx < messages.len() {
+        let is_empty_non_system = messages[idx].role != "system"
+            && messages[idx].content.trim().is_empty()
+            && messages[idx].reasoning_content.is_none();
+        if !is_empty_non_system {
             idx += 1;
+            continue;
         }
+        if messages[idx].role == "user" && remaining_users <= 1 {
+            messages[idx].content = "[truncated]".to_owned();
+            idx += 1;
+            continue;
+        }
+        if messages[idx].role == "user" {
+            remaining_users = remaining_users.saturating_sub(1);
+        }
+        messages.remove(idx);
     }
     while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
     {
@@ -1082,6 +1121,76 @@ mod tests {
         assert_eq!(messages[3].content, latest_assistant);
         assert_eq!(messages[4].role, "user");
         assert_eq!(messages[4].content, latest_user);
+    }
+
+    #[test]
+    fn provider_request_budget_prunes_empty_protected_assistant_at_555k_chars() {
+        // Reproduce a 555,000-character over-budget multi-round payload where
+        // trimming the protected assistant turn (25,000 chars < 30,712 excess)
+        // reduces its content to empty and reasoning_content to None.
+        let mut messages = vec![
+            ProviderMessage::new("system", "S".repeat(130_000)),
+            ProviderMessage::new("user", "U".repeat(200_000)),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "A".repeat(20_000),
+                reasoning_content: Some("R".repeat(5_000)),
+            },
+            ProviderMessage::new("user", "T".repeat(200_000)),
+        ];
+        let before_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert_eq!(before_chars, 555_000);
+        assert!(before_chars > MAX_REQUEST_CHARS);
+
+        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            after_chars <= MAX_REQUEST_CHARS,
+            "total chars {after_chars} exceeded MAX_REQUEST_CHARS ({MAX_REQUEST_CHARS})"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.role != "system" && message.content.trim().is_empty()),
+            "budget trimming must never leave an empty non-system message"
+        );
+        assert!(
+            !messages.iter().any(|message| message.role == "assistant"),
+            "protected assistant trimmed to empty should be pruned"
+        );
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+    }
+
+    #[test]
+    fn provider_request_budget_keeps_non_empty_user_fallback_when_system_exceeds_budget() {
+        let mut messages = vec![
+            ProviderMessage::new("system", "S".repeat(300)),
+            ProviderMessage::new("user", "opening request"),
+            ProviderMessage {
+                role: "assistant".to_owned(),
+                content: "assistant tool call".to_owned(),
+                reasoning_content: Some("thinking".to_owned()),
+            },
+            ProviderMessage::new("user", "latest tool result"),
+        ];
+
+        enforce_provider_request_budget(&mut messages, 200);
+
+        let non_system: Vec<&ProviderMessage> = messages
+            .iter()
+            .filter(|message| message.role != "system")
+            .collect();
+        assert_eq!(non_system.len(), 1);
+        assert_eq!(non_system[0].role, "user");
+        assert!(
+            !non_system[0].content.trim().is_empty(),
+            "last remaining user turn must keep a non-empty fallback"
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
@@ -300,6 +300,23 @@ fn shell_command() -> PathBuf {
     }
 }
 
+fn shell_args_for_platform(shell: &Path, is_macos: bool) -> Vec<&'static str> {
+    if !is_macos {
+        return Vec::new();
+    }
+    let Some(name) = shell.file_name().and_then(|value| value.to_str()) else {
+        return Vec::new();
+    };
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "zsh" | "bash" | "fish" | "sh" | "ksh" | "dash"
+    ) {
+        vec!["-l"]
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn start(
     window: WebviewWindow,
     events: Channel<TerminalEvent>,
@@ -367,7 +384,11 @@ pub fn start(
             "Failed to start terminal writer thread: {error}"
         )));
     }
-    let mut command = CommandBuilder::new(shell_command());
+    let shell = shell_command();
+    let mut command = CommandBuilder::new(&shell);
+    for arg in shell_args_for_platform(&shell, cfg!(target_os = "macos")) {
+        command.arg(arg);
+    }
     command.cwd(&cwd);
     command.env("TERM", "xterm-256color");
     if cfg!(windows) {
@@ -572,6 +593,67 @@ pub fn kill_window(window_label: &str) -> usize {
         stop_session(session);
     }
     removed.len()
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("failed to open test PTY");
+    #[cfg(windows)]
+    let command = {
+        let mut cmd = CommandBuilder::new("cmd.exe");
+        cmd.args(["/D", "/C", "ping -n 6 127.0.0.1 >NUL"]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 5"]);
+        cmd
+    };
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .expect("failed to spawn test PTY child");
+    drop(pair.slave);
+    let pid = child.process_id();
+    let (write_requests, _write_rx) = mpsc::sync_channel(1);
+    let session = Arc::new(TerminalSession {
+        id: session_id.to_owned(),
+        window_label: window_label.to_owned(),
+        cwd: std::env::temp_dir(),
+        master: Mutex::new(pair.master),
+        write_requests,
+        child: Mutex::new(child),
+        pid,
+        orphan_marker: None,
+        output_bytes: AtomicUsize::new(0),
+        stopping: AtomicBool::new(false),
+        #[cfg(unix)]
+        wake_pipe: WakePipe::new().expect("failed to create test wake pipe"),
+        #[cfg(not(unix))]
+        reader_wake: Mutex::new(None),
+        started: Instant::now(),
+        events: Channel::new(|_| Ok(())),
+    });
+    sessions()
+        .lock()
+        .insert(key(window_label, session_id), session);
+}
+
+#[cfg(test)]
+pub(crate) fn active_session_count_for_window(window_label: &str) -> usize {
+    sessions()
+        .lock()
+        .values()
+        .filter(|session| session.window_label == window_label)
+        .count()
 }
 
 fn get(window_label: &str, session_id: &str) -> AppResult<Arc<TerminalSession>> {
@@ -883,10 +965,7 @@ fn spawn_reader(
                 }
             }
             coalescer.finish(&mut |text| emit_output(&session, text));
-            let code = terminate_session_child(&session);
-            remove_session_if_same(&session);
-            clear_orphan_marker(&session);
-            let _ = emit_exit(&session, code);
+            finish_reader_session(&session);
         })?;
     Ok(())
 }
@@ -941,12 +1020,16 @@ fn spawn_reader(
             drain_coalesced_channel(rx, &session.output_bytes, &session.stopping, |text| {
                 emit_output(&session, text)
             });
-            let code = terminate_session_child(&session);
-            remove_session_if_same(&session);
-            clear_orphan_marker(&session);
-            let _ = emit_exit(&session, code);
+            finish_reader_session(&session);
         })?;
     Ok(())
+}
+
+fn finish_reader_session(session: &Arc<TerminalSession>) {
+    let code = terminate_session_child(session);
+    remove_session_if_same(session);
+    clear_orphan_marker(session);
+    let _ = emit_exit(session, code);
 }
 
 /// Poll `fd` and `wake_fd` for input. Returns true when `fd` is readable/hung up,
@@ -1437,6 +1520,39 @@ mod tests {
             "wait_readable took too long to wake from pipe: {:?}",
             wake_started.elapsed()
         );
+    }
+
+    #[test]
+    fn shell_args_for_platform_uses_login_flag_only_for_supported_macos_shells() {
+        for shell in [
+            "/bin/zsh",
+            "/opt/homebrew/bin/fish",
+            "/bin/bash",
+            "/bin/sh",
+            "/bin/ksh",
+            "/bin/dash",
+        ] {
+            assert_eq!(
+                shell_args_for_platform(Path::new(shell), true),
+                vec!["-l"],
+                "expected macOS login flag for {shell}"
+            );
+            assert!(
+                shell_args_for_platform(Path::new(shell), false).is_empty(),
+                "expected no login flag on non-macOS for {shell}"
+            );
+        }
+
+        for non_posix in ["/usr/local/bin/nu", "/usr/bin/pwsh", "cmd.exe"] {
+            assert!(
+                shell_args_for_platform(Path::new(non_posix), true).is_empty(),
+                "expected no -l flag on macOS for {non_posix}"
+            );
+            assert!(
+                shell_args_for_platform(Path::new(non_posix), false).is_empty(),
+                "expected no -l flag on non-macOS for {non_posix}"
+            );
+        }
     }
 }
 
