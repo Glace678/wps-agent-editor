@@ -18,8 +18,10 @@ const MIB = 1024 * 1024
  * Classifies the host device into low / medium / high memory tiers using
  * `navigator.deviceMemory` (W3C Device Memory API, values in GiB capped at 8).
  *
- * When `deviceMemory` is unavailable (e.g. Node.js, Safari, Firefox) we fall
- * back to `'high'` so desktop defaults and existing tests remain unaffected.
+ * Thresholds mirror Rust `classify_memory_tier` (`<= 4 GiB -> low`,
+ * `<= 8 GiB -> medium`, `> 8 GiB -> high`, and unknown/missing -> `medium`)
+ * so frontend and backend cache budgets stay aligned on 4 GiB, 8 GiB, and
+ * macOS WKWebView hosts.
  */
 export function detectMemoryTier(deviceMemoryGb?: number | null): MemoryTier {
   const reported = deviceMemoryGb !== undefined
@@ -29,10 +31,10 @@ export function detectMemoryTier(deviceMemoryGb?: number | null): MemoryTier {
         : undefined)
 
   if (typeof reported !== 'number' || !Number.isFinite(reported) || reported <= 0) {
-    return 'high'
+    return 'medium'
   }
-  if (reported <= 2) return 'low'
-  if (reported < 8) return 'medium'
+  if (reported <= 4) return 'low'
+  if (reported <= 8) return 'medium'
   return 'high'
 }
 
@@ -45,9 +47,9 @@ export function resolveCacheBudget(
 
 /**
  * Frontend static cache ceilings scaled by memory tier:
- * - high   (>= 8 GiB or unknown): 48 + 64 + 30 + 8 = 150 MiB (+ 80 MiB Rust = 230 MiB)
- * - medium (4–6 GiB):             24 + 32 + 15 + 4 =  75 MiB (+ 40 MiB Rust = 115 MiB)
- * - low    (<= 2 GiB):            12 + 16 +  8 + 2 =  38 MiB (+ 20 MiB Rust =  58 MiB)
+ * - high   (> 8 GiB):               48 + 64 + 30 + 8 = 150 MiB (+ 80 MiB Rust = 230 MiB)
+ * - medium (> 4–8 GiB or unknown):  24 + 32 + 15 + 4 =  75 MiB (+ 40 MiB Rust = 115 MiB)
+ * - low    (<= 4 GiB):              12 + 16 +  8 + 2 =  38 MiB (+ 20 MiB Rust =  58 MiB)
  */
 export const PREPARED_FILE_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
   low: Object.freeze({ maxEntries: 2, maxBytes: 12 * MIB, maxEntryBytes: 6 * MIB }),
