@@ -3,6 +3,21 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 set FAIL=0
 
+call npm run check:engine-patches
+if errorlevel 1 set FAIL=1
+
+call npm run check:commands
+if errorlevel 1 set FAIL=1
+
+call npm run check:test-scripts
+if errorlevel 1 set FAIL=1
+
+call npm run test:release-contract
+if errorlevel 1 set FAIL=1
+
+call npm run test:structural
+if errorlevel 1 set FAIL=1
+
 call npm run typecheck
 if errorlevel 1 set FAIL=1
 
