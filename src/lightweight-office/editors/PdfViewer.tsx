@@ -24,7 +24,14 @@ import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-in
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
-import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
+import {
+  normalizePdfRect,
+  pdfCanonicalToViewRect,
+  pdfSelectionViewRectToCanonicalQuad,
+  pdfViewSize,
+  pdfViewToCanonicalRect,
+  resolvePdfTextAngleForRect,
+} from '../pdf/pdf-coordinates'
 import { computeMatchScrollLeft, computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
 import { openSafePdfExternalUrl } from '../pdf/pdf-links'
 import type { PdfAnnotationRecord, PdfExternalAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMarkupAnnotationRecord, PdfMarkupAnnotationType, PdfMutationResult, PdfNormalizedQuad, PdfNormalizedRect, PdfNoteAnnotationRecord, PdfOutlineItem, PdfPageImage, PdfPageInfo, PdfPageLink, PdfReviewAnnotationPatch, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
@@ -2359,6 +2366,7 @@ export function PdfViewer({
     const pageRect = pageElement.getBoundingClientRect()
     if (pageRect.width <= 0 || pageRect.height <= 0) return
     const clientRects = [...range.getClientRects()]
+    const textLines = textLayersRef.current.get(pageIndex)?.lines
     const quadPoints: PdfNormalizedQuad[] = []
     let minX = Number.POSITIVE_INFINITY
     let minY = Number.POSITIVE_INFINITY
@@ -2378,11 +2386,14 @@ export function PdfViewer({
         height: (bottom - top) / pageRect.height,
       })
       const canonical = pdfViewToCanonicalRect(viewRect, rotationRef.current)
+      const textAngle = resolvePdfTextAngleForRect(canonical, textLines)
+      quadPoints.push(
+        pdfSelectionViewRectToCanonicalQuad(viewRect, rotationRef.current, textAngle),
+      )
       const x0 = canonical.x
       const y0 = canonical.y
       const x1 = Math.min(1, canonical.x + canonical.width)
       const y1 = Math.min(1, canonical.y + canonical.height)
-      quadPoints.push([x0, y0, x1, y0, x0, y1, x1, y1])
       minX = Math.min(minX, x0)
       minY = Math.min(minY, y0)
       maxX = Math.max(maxX, x1)

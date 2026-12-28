@@ -158,6 +158,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-page-organization.ts',
   'test-pdf-page-visibility-perf.ts',
   'test-pdf-print-controller.ts',
+  'test-pdf-quadpoints-overlay-and-selection.ts',
   'test-pdf-review-annotations.ts',
   'test-pdf-rotated-appearance.ts',
   'test-pdf-rotated-image-import.ts',
