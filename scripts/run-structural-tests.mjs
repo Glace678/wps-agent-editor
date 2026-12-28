@@ -151,6 +151,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-section-break-parity.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',
   'test-superdoc-toc-layout-and-fields.mjs',
+  'test-superdoc-widow-orphan-control.mjs',
   'test-system-fonts-cache.ts',
   'test-terminal-lifecycle.mjs',
   'test-terminal-resize-scheduling.mjs',

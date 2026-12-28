@@ -114,6 +114,9 @@ for (const chunk of layoutChunks) {
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('widowControlEnabled')
+      && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
+      && source.includes('a.widowControl !== b$1.widowControl')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
@@ -151,6 +154,7 @@ for (const chunk of converterChunks) {
     source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
       && source.includes('case "left":\n\t\tcase "right": return value;')
       && source.includes('kinsoku: resolvedParagraphProperties.kinsoku,')
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
       && source.includes('type: nextSection.type')
       && source.includes('typeIsExplicit: nextSection.typeIsExplicit')
       && !source.includes('type: currentSection.type')
