@@ -27,6 +27,9 @@ export interface AgentEditCommand {
   beforeBlock?: number
   startBlock?: number
   endBlock?: number
+  mode?: 'outline' | 'slice' | 'search'
+  sectionHeading?: string
+  includeBlocksMetadata?: boolean
   startPage?: number
   endPage?: number
   format?: 'plain' | 'markdown'
@@ -91,6 +94,9 @@ export interface DocumentPosition {
   line?: number
   column?: number
   offset?: number
+  endOffset?: number
+  blockIndex?: number
+  blockKind?: 'heading' | 'paragraph' | 'listItem' | 'table'
   sheet?: string
   row?: number
   col?: number
@@ -181,6 +187,22 @@ export interface WireDocumentEvent {
   message?: string
 }
 
+export interface WordDocumentVersion {
+  filePath?: string
+  documentGeneration?: number
+  revision: number
+}
+
+export interface WordStableBlockRef {
+  headingPath?: string[]
+  occurrence?: number
+  contextHash?: string
+  text?: string
+  tableIndex?: number
+}
+
+export type DocumentLocateOutcome = boolean | 'STALE_VERSION' | 'NOT_FOUND'
+
 export interface DocumentLocateTarget {
   filePath?: string
   engine?: DocumentEngine
@@ -188,6 +210,8 @@ export interface DocumentLocateTarget {
   range?: DocumentRange
   searchText?: string
   blockIndex?: number
+  docVersion?: WordDocumentVersion | number
+  stableRef?: WordStableBlockRef
 }
 
 export interface DocumentDiffHunk {

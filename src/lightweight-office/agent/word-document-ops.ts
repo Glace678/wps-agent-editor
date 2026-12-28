@@ -1,7 +1,20 @@
-import type { AgentEditCommand, DocumentOperationResult } from '@/types/document'
+import type {
+  AgentEditCommand,
+  DocumentLocateTarget,
+  DocumentOperationResult,
+  WordDocumentVersion,
+} from '@/types/document'
 import { escapeHtmlText } from '../editors/notepad-tables'
 
 export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
+export const WORD_MAX_READ_CHARS = 48_000
+export const WORD_MAX_READ_BYTES = 180 * 1024
+
+const utf8Encoder = new TextEncoder()
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength
+}
 
 export interface WordRunSpan {
   text: string
@@ -42,6 +55,11 @@ export interface WordBlockInfo {
   nodeSize: number
   contentFrom: number
   contentTo: number
+  from: number
+  to: number
+  headingPath: string[]
+  contextHash: string
+  occurrence: number
   text: string
   runs: WordRunSpan[]
   obstacles?: WordInlineObstacle[]
@@ -49,6 +67,77 @@ export interface WordBlockInfo {
   rowCount?: number
   colCount?: number
 }
+
+export interface WordSectionInfo {
+  headingIndex: number // 1-based
+  blockIndex: number // 1-based (= startBlock)
+  title: string
+  level: number
+  startBlock: number
+  endBlock: number
+}
+
+export interface WordTableIndexInfo {
+  tableIndex: number // 1-based
+  blockIndex: number // 1-based
+  headingPath: string[]
+  rowCount: number
+  colCount: number
+  headerPreview: string
+}
+
+export interface WordStructureCacheKey {
+  filePath: string
+  documentGeneration: number
+  revision: number
+}
+
+export interface WordStructureIndex {
+  key: WordStructureCacheKey | null
+  blocks: WordBlockInfo[]
+  sections: WordSectionInfo[]
+  tables: WordTableIndexInfo[]
+  totalBlocks: number
+  paragraphCount: number
+  tableCount: number
+  builtAt: number
+}
+
+export interface WordBlockMetadata {
+  blockIndex: number
+  kind: WordBlockInfo['kind']
+  headingLevel?: number
+  listMarker?: string
+  tableIndex?: number
+  from: number
+  to: number
+  headingPath: string[]
+  contextHash: string
+  occurrence: number
+}
+
+export interface WordReadOptions {
+  startBlock?: number
+  endBlock?: number
+  search?: string
+  mode?: 'outline' | 'slice' | 'search'
+  sectionHeading?: string
+  tableIndex?: number
+  includeBlocksMetadata?: boolean
+  cacheKey?: WordStructureCacheKey
+}
+
+export type WordLocateResolution =
+  | {
+      status: 'found'
+      block: WordBlockInfo
+      from: number
+      to: number
+      nodeFrom: number
+      nodeTo: number
+    }
+  | { status: 'STALE_VERSION' }
+  | { status: 'NOT_FOUND' }
 
 interface TextMatchCandidate {
   from: number
@@ -425,6 +514,8 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
         : listMarker
           ? 'listItem'
           : 'paragraph'
+      const contentFrom = pos + 1
+      const contentTo = pos + Math.max(1, nodeSize - 1)
       blocks.push({
         blockIndex: blocks.length + 1,
         kind,
@@ -432,8 +523,13 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
         listMarker,
         nodePos: outerBounds ? outerBounds.nodePos : pos,
         nodeSize: outerBounds ? outerBounds.nodeSize : nodeSize,
-        contentFrom: pos + 1,
-        contentTo: pos + Math.max(1, nodeSize - 1),
+        contentFrom,
+        contentTo,
+        from: contentFrom,
+        to: contentTo,
+        headingPath: [],
+        contextHash: '',
+        occurrence: 1,
         text,
         runs,
         obstacles,
@@ -494,14 +590,21 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
             .sort((a, b) => a[0] - b[0])
             .map(([, rowCells]) => rowCells.map((c) => c.text.replace(/\n/g, ' ')).join(' | '))
             .join('\n')
+          const tableContentFrom = pos + 1
+          const tableContentTo = pos + Math.max(1, nodeSize - 1)
           blocks.push({
             blockIndex: blocks.length + 1,
             kind: 'table',
             tableIndex: tableCounter,
             nodePos: pos,
             nodeSize,
-            contentFrom: pos + 1,
-            contentTo: pos + Math.max(1, nodeSize - 1),
+            contentFrom: tableContentFrom,
+            contentTo: tableContentTo,
+            from: tableContentFrom,
+            to: tableContentTo,
+            headingPath: [],
+            contextHash: '',
+            occurrence: 1,
             text: tableText,
             runs: cells.flatMap((c) => c.runs),
             obstacles: cells.flatMap((c) => c.obstacles ?? []),
@@ -528,6 +631,7 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
     }
 
     walk(doc, 0, true)
+    enrichWordBlocks(blocks)
     return blocks
   }
 
@@ -554,19 +658,514 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
       })
     })
     if (runs.length > 0) {
+      const contentFrom = Number.isFinite(minPos) ? minPos : 1
       blocks.push({
         blockIndex: 1,
         kind: 'paragraph',
         nodePos: Number.isFinite(minPos) ? Math.max(0, minPos - 1) : 0,
         nodeSize: Math.max(2, maxPos - (Number.isFinite(minPos) ? Math.max(0, minPos - 1) : 0) + 1),
-        contentFrom: Number.isFinite(minPos) ? minPos : 1,
+        contentFrom,
         contentTo: maxPos,
+        from: contentFrom,
+        to: maxPos,
+        headingPath: [],
+        contextHash: '',
+        occurrence: 1,
         text,
         runs,
       })
     }
   }
+  enrichWordBlocks(blocks)
   return blocks
+}
+
+function fnv1aHashHex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+function normalizeBlockTextForIndex(text: string): string {
+  return normalizeSearchNeedle(text).trim()
+}
+
+function enrichWordBlocks(blocks: WordBlockInfo[]): void {
+  const headingStack: Array<{ level: number; title: string }> = []
+  const occurrenceCounts = new Map<string, number>()
+  const normalizedTexts: string[] = new Array<string>(blocks.length)
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i]!
+    const norm = normalizeBlockTextForIndex(block.text)
+    normalizedTexts[i] = norm
+    const nextOcc = (occurrenceCounts.get(norm) ?? 0) + 1
+    occurrenceCounts.set(norm, nextOcc)
+    block.occurrence = nextOcc
+
+    if (block.kind === 'heading') {
+      const level = block.headingLevel ?? 1
+      while (headingStack.length > 0 && headingStack[headingStack.length - 1]!.level >= level) {
+        headingStack.pop()
+      }
+      headingStack.push({ level, title: block.text.trim() })
+    }
+    block.headingPath = headingStack.map((item) => item.title)
+  }
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const prevNorm = i > 0 ? normalizedTexts[i - 1]!.slice(0, 120) : ''
+    const currNorm = normalizedTexts[i]!.slice(0, 200)
+    const nextNorm = i + 1 < blocks.length ? normalizedTexts[i + 1]!.slice(0, 120) : ''
+    blocks[i]!.contextHash = fnv1aHashHex(`${prevNorm}\u0000${currNorm}\u0000${nextNorm}`)
+  }
+}
+
+export function buildWordStructureIndex(
+  doc: unknown,
+  key: WordStructureCacheKey | null = null,
+): WordStructureIndex {
+  const blocks = collectWordBlocks(doc)
+  const totalBlocks = blocks.length
+  const sections: WordSectionInfo[] = []
+  const tables: WordTableIndexInfo[] = []
+
+  for (const block of blocks) {
+    if (block.kind === 'heading') {
+      sections.push({
+        headingIndex: sections.length + 1,
+        blockIndex: block.blockIndex,
+        title: block.text,
+        level: block.headingLevel ?? 1,
+        startBlock: block.blockIndex,
+        endBlock: totalBlocks,
+      })
+    } else if (block.kind === 'table') {
+      const headerCells = (block.cells ?? []).filter((cell) => cell.row === 1)
+      const headerPreview = headerCells
+        .map((cell) => cell.text.replace(/\s+/g, ' ').trim())
+        .filter((cellText) => cellText.length > 0)
+        .join(' | ')
+        .slice(0, 160)
+      tables.push({
+        tableIndex: block.tableIndex ?? (tables.length + 1),
+        blockIndex: block.blockIndex,
+        headingPath: [...block.headingPath],
+        rowCount: block.rowCount ?? 0,
+        colCount: block.colCount ?? 0,
+        headerPreview,
+      })
+    }
+  }
+
+  for (let i = 0; i < sections.length; i += 1) {
+    const current = sections[i]!
+    for (let j = i + 1; j < sections.length; j += 1) {
+      const candidate = sections[j]!
+      if (candidate.level <= current.level) {
+        current.endBlock = Math.max(current.startBlock, candidate.startBlock - 1)
+        break
+      }
+    }
+  }
+
+  const tableCount = tables.length
+  const paragraphCount = totalBlocks - tableCount
+  return {
+    key: key ? { ...key } : null,
+    blocks,
+    sections,
+    tables,
+    totalBlocks,
+    paragraphCount,
+    tableCount,
+    builtAt: Date.now(),
+  }
+}
+
+interface WordStructureCacheEntry {
+  docRef: unknown
+  index: WordStructureIndex
+  lastAccessedAt: number
+}
+
+function serializeWordCacheKey(key: WordStructureCacheKey): string {
+  return `${key.filePath}\u0000${key.documentGeneration}\u0000${key.revision}`
+}
+
+export class WordStructureIndexCache {
+  private readonly entries = new Map<string, WordStructureCacheEntry>()
+  private readonly maxEntries: number
+  private hits = 0
+  private misses = 0
+  private invalidations = 0
+
+  constructor(maxEntries = 16) {
+    this.maxEntries = Math.max(1, maxEntries)
+  }
+
+  get(key: WordStructureCacheKey, doc: unknown): WordStructureIndex | null {
+    const serialized = serializeWordCacheKey(key)
+    const entry = this.entries.get(serialized)
+    if (!entry || entry.docRef !== doc) {
+      return null
+    }
+    entry.lastAccessedAt = Date.now()
+    this.hits += 1
+    return entry.index
+  }
+
+  getOrBuild(doc: unknown, key?: WordStructureCacheKey): WordStructureIndex {
+    if (key) {
+      const cached = this.get(key, doc)
+      if (cached) {
+        return cached
+      }
+    }
+    this.misses += 1
+    const index = buildWordStructureIndex(doc, key ?? null)
+    if (key) {
+      const serialized = serializeWordCacheKey(key)
+      if (this.entries.size >= this.maxEntries && !this.entries.has(serialized)) {
+        const oldestKey = this.entries.keys().next().value
+        if (typeof oldestKey === 'string') {
+          this.entries.delete(oldestKey)
+        }
+      }
+      this.entries.set(serialized, {
+        docRef: doc,
+        index,
+        lastAccessedAt: Date.now(),
+      })
+    }
+    return index
+  }
+
+  invalidate(filePath?: string): void {
+    if (!filePath) {
+      if (this.entries.size > 0) {
+        this.invalidations += 1
+        this.entries.clear()
+      }
+      return
+    }
+    const prefix = `${filePath}\u0000`
+    let removed = false
+    for (const cacheKey of [...this.entries.keys()]) {
+      if (cacheKey.startsWith(prefix)) {
+        this.entries.delete(cacheKey)
+        removed = true
+      }
+    }
+    if (removed) {
+      this.invalidations += 1
+    }
+  }
+
+  evictIdle(maxAgeMs: number, now = Date.now()): number {
+    let evicted = 0
+    for (const [cacheKey, entry] of [...this.entries.entries()]) {
+      if (now - entry.lastAccessedAt >= maxAgeMs) {
+        this.entries.delete(cacheKey)
+        evicted += 1
+      }
+    }
+    return evicted
+  }
+
+  clear(): void {
+    this.entries.clear()
+  }
+
+  getStats(): { hits: number; misses: number; invalidations: number; size: number } {
+    return {
+      hits: this.hits,
+      misses: this.misses,
+      invalidations: this.invalidations,
+      size: this.entries.size,
+    }
+  }
+
+  resetStats(): void {
+    this.hits = 0
+    this.misses = 0
+    this.invalidations = 0
+  }
+}
+
+export const wordStructureIndexCache = new WordStructureIndexCache()
+
+function matchesHeadingPath(actual: readonly string[], expected: readonly string[]): boolean {
+  if (actual.length !== expected.length) {
+    return false
+  }
+  for (let i = 0; i < actual.length; i += 1) {
+    if (normalizeBlockTextForIndex(actual[i]!).toLowerCase() !== normalizeBlockTextForIndex(expected[i]!).toLowerCase()) {
+      return false
+    }
+  }
+  return true
+}
+
+function blockContainsSearchText(block: WordBlockInfo, searchText: string): boolean {
+  const trimmed = searchText.trim()
+  if (!trimmed) {
+    return true
+  }
+  if (block.text.includes(trimmed)) {
+    return true
+  }
+  const normBlock = normalizeSearchNeedle(block.text)
+  const normNeedle = normalizeSearchNeedle(trimmed)
+  if (normNeedle.length > 0 && normBlock.includes(normNeedle)) {
+    return true
+  }
+  return normNeedle.length > 0 && normBlock.toLowerCase().includes(normNeedle.toLowerCase())
+}
+
+function narrowBlockRangeBySearchText(
+  block: WordBlockInfo,
+  searchText: string | undefined,
+): { from: number; to: number } {
+  const trimmed = searchText?.trim()
+  if (trimmed && block.runs.length > 0) {
+    const exactMatches = findMatchesInSegment(
+      block.blockIndex,
+      block.text,
+      block.runs,
+      block.obstacles ?? [],
+      trimmed,
+      'exact',
+    )
+    if (exactMatches.length > 0) {
+      return { from: exactMatches[0]!.from, to: exactMatches[0]!.to }
+    }
+    const normalizedMatches = findMatchesInSegment(
+      block.blockIndex,
+      block.text,
+      block.runs,
+      block.obstacles ?? [],
+      trimmed,
+      'normalized',
+    )
+    if (normalizedMatches.length > 0) {
+      return { from: normalizedMatches[0]!.from, to: normalizedMatches[0]!.to }
+    }
+  }
+  return { from: block.from, to: block.to }
+}
+
+function makeFoundLocateResolution(
+  block: WordBlockInfo,
+  searchText: string | undefined,
+): WordLocateResolution {
+  const narrowed = narrowBlockRangeBySearchText(block, searchText)
+  return {
+    status: 'found',
+    block,
+    from: narrowed.from,
+    to: narrowed.to,
+    nodeFrom: block.nodePos,
+    nodeTo: block.nodePos + block.nodeSize,
+  }
+}
+
+export function resolveWordLocateTarget(
+  index: WordStructureIndex,
+  target: DocumentLocateTarget,
+): WordLocateResolution {
+  const blocks = index.blocks
+  const stableRef = target.stableRef
+  const requestedBlockIndex = typeof target.blockIndex === 'number' && Number.isFinite(target.blockIndex)
+    ? Math.floor(target.blockIndex)
+    : undefined
+
+  if (stableRef) {
+    let candidates = blocks
+    if (typeof stableRef.tableIndex === 'number' && Number.isFinite(stableRef.tableIndex)) {
+      const targetTable = Math.floor(stableRef.tableIndex)
+      candidates = candidates.filter((b) => b.kind === 'table' && b.tableIndex === targetTable)
+    } else {
+      const refText = stableRef.text?.trim()
+      if (refText) {
+        candidates = candidates.filter((b) => blockContainsSearchText(b, refText))
+      }
+
+      const byAll = candidates.filter((b) => {
+        if (stableRef.headingPath && !matchesHeadingPath(b.headingPath, stableRef.headingPath)) {
+          return false
+        }
+        if (stableRef.contextHash && b.contextHash !== stableRef.contextHash) {
+          return false
+        }
+        if (typeof stableRef.occurrence === 'number' && b.occurrence !== stableRef.occurrence) {
+          return false
+        }
+        return true
+      })
+
+      if (byAll.length === 1) {
+        candidates = byAll
+      } else {
+        const byPathAndHash = stableRef.headingPath && stableRef.contextHash
+          ? candidates.filter((b) => (
+              matchesHeadingPath(b.headingPath, stableRef.headingPath!)
+              && b.contextHash === stableRef.contextHash
+            ))
+          : []
+        if (byPathAndHash.length === 1) {
+          candidates = byPathAndHash
+        } else {
+          const byPathAndOcc = stableRef.headingPath && typeof stableRef.occurrence === 'number'
+            ? candidates.filter((b) => (
+                matchesHeadingPath(b.headingPath, stableRef.headingPath!)
+                && b.occurrence === stableRef.occurrence
+              ))
+            : []
+          if (byPathAndOcc.length === 1) {
+            candidates = byPathAndOcc
+          } else {
+            const byHash = stableRef.contextHash
+              ? candidates.filter((b) => b.contextHash === stableRef.contextHash)
+              : []
+            if (byHash.length === 1) {
+              candidates = byHash
+            } else if (typeof stableRef.occurrence === 'number' && (refText || target.searchText?.trim())) {
+              const needle = refText || target.searchText!.trim()
+              const matchingText = blocks.filter((b) => blockContainsSearchText(b, needle))
+              const byDocOcc = matchingText.filter((b) => b.occurrence === stableRef.occurrence)
+              if (byDocOcc.length === 1) {
+                candidates = byDocOcc
+              } else {
+                const nth = matchingText[Math.max(0, Math.floor(stableRef.occurrence) - 1)]
+                candidates = nth ? [nth] : []
+              }
+            } else {
+              candidates = []
+            }
+          }
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      return { status: 'NOT_FOUND' }
+    }
+    const resolved = candidates[0]!
+    if (requestedBlockIndex !== undefined && resolved.blockIndex !== requestedBlockIndex) {
+      return { status: 'STALE_VERSION' }
+    }
+    return makeFoundLocateResolution(resolved, target.searchText ?? stableRef.text)
+  }
+
+  if (requestedBlockIndex !== undefined) {
+    const block = blocks.find((b) => b.blockIndex === requestedBlockIndex)
+    if (!block) {
+      return { status: 'NOT_FOUND' }
+    }
+    if (target.searchText?.trim() && !blockContainsSearchText(block, target.searchText)) {
+      const movedElsewhere = blocks.some((b) => blockContainsSearchText(b, target.searchText!))
+      if (movedElsewhere) {
+        return { status: 'STALE_VERSION' }
+      }
+      return { status: 'NOT_FOUND' }
+    }
+    return makeFoundLocateResolution(block, target.searchText)
+  }
+
+  if (typeof target.position?.offset === 'number' && Number.isFinite(target.position.offset)) {
+    const offset = Math.floor(target.position.offset)
+    const block = blocks.find((b) => offset >= b.nodePos && offset <= b.nodePos + b.nodeSize)
+    if (block) {
+      const endOffset = typeof target.position.endOffset === 'number' && Number.isFinite(target.position.endOffset)
+        ? Math.max(offset, Math.floor(target.position.endOffset))
+        : block.to
+      return {
+        status: 'found',
+        block,
+        from: offset,
+        to: endOffset,
+        nodeFrom: block.nodePos,
+        nodeTo: block.nodePos + block.nodeSize,
+      }
+    }
+    return { status: 'NOT_FOUND' }
+  }
+
+  if (target.searchText?.trim()) {
+    const block = blocks.find((b) => blockContainsSearchText(b, target.searchText!))
+    if (block) {
+      return makeFoundLocateResolution(block, target.searchText)
+    }
+    return { status: 'NOT_FOUND' }
+  }
+
+  return { status: 'NOT_FOUND' }
+}
+
+export function truncateWordFallbackText(
+  rawText: string,
+  options?: { maxChars?: number; maxBytes?: number },
+): {
+  content: string
+  truncated: boolean
+  totalChars: number
+  shownChars: number
+  totalBytes: number
+  shownBytes: number
+} {
+  const maxChars = options?.maxChars ?? WORD_MAX_READ_CHARS
+  const maxBytes = options?.maxBytes ?? WORD_MAX_READ_BYTES
+  const totalChars = rawText.length
+  const totalBytes = utf8ByteLength(rawText)
+
+  if (totalChars <= maxChars && totalBytes <= maxBytes) {
+    return {
+      content: rawText,
+      truncated: false,
+      totalChars,
+      shownChars: totalChars,
+      totalBytes,
+      shownBytes: totalBytes,
+    }
+  }
+
+  const noticeTemplate = (shown: number) => (
+    `\n[Truncated fallback Word text at ${shown} of ${totalChars} chars to stay within IPC safety limits. Wait for SuperDoc to finish loading and call read_document with {"mode":"outline"} or {"startBlock":1,"endBlock":80} for structured pagination.]`
+  )
+  const reservedNoticeBytes = utf8ByteLength(noticeTemplate(totalChars))
+  const budgetBytes = Math.max(256, maxBytes - reservedNoticeBytes)
+  const budgetChars = Math.max(128, maxChars - noticeTemplate(totalChars).length)
+
+  let low = 0
+  let high = Math.min(totalChars, budgetChars)
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (utf8ByteLength(rawText.slice(0, mid)) <= budgetBytes) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+
+  let cut = low
+  const lastNewline = rawText.lastIndexOf('\n', cut)
+  if (lastNewline > Math.floor(cut * 0.75)) {
+    cut = lastNewline
+  }
+  const sliced = rawText.slice(0, cut)
+  const content = `${sliced}${noticeTemplate(cut)}`
+  return {
+    content,
+    truncated: true,
+    totalChars,
+    shownChars: cut,
+    totalBytes,
+    shownBytes: utf8ByteLength(content),
+  }
 }
 
 function formatBlockLine(block: WordBlockInfo): string {
@@ -622,12 +1221,55 @@ function resolveSelectionSummary(editor: any, blocks: WordBlockInfo[]): {
   }
 }
 
+function toWordBlockMetadata(block: WordBlockInfo): WordBlockMetadata {
+  return {
+    blockIndex: block.blockIndex,
+    kind: block.kind,
+    ...(block.headingLevel !== undefined ? { headingLevel: block.headingLevel } : {}),
+    ...(block.listMarker !== undefined ? { listMarker: block.listMarker } : {}),
+    ...(block.tableIndex !== undefined ? { tableIndex: block.tableIndex } : {}),
+    from: block.from,
+    to: block.to,
+    headingPath: block.headingPath,
+    contextHash: block.contextHash,
+    occurrence: block.occurrence,
+  }
+}
+
+function findMatchingSection(
+  sections: readonly WordSectionInfo[],
+  headingQuery: string,
+): WordSectionInfo | null {
+  const trimmed = headingQuery.trim()
+  if (!trimmed) {
+    return null
+  }
+  const lower = trimmed.toLowerCase()
+  const normLower = normalizeSearchNeedle(trimmed).trim().toLowerCase()
+
+  const exact = sections.find((s) => s.title.trim().toLowerCase() === lower)
+  if (exact) {
+    return exact
+  }
+  const normExact = sections.find((s) => normalizeSearchNeedle(s.title).trim().toLowerCase() === normLower)
+  if (normExact) {
+    return normExact
+  }
+  const partial = sections.find((s) => (
+    s.title.toLowerCase().includes(lower)
+    || normalizeSearchNeedle(s.title).toLowerCase().includes(normLower)
+  ))
+  return partial ?? null
+}
+
 export function readWordDocument(
   editor: any,
-  options?: { startBlock?: number; endBlock?: number; search?: string },
+  options?: WordReadOptions,
 ): DocumentOperationResult {
   const doc = editor?.state?.doc
-  if (!doc) return { success: false, error: 'Word editor not ready' }
+  if (!doc) {
+    return { success: false, error: 'Word editor not ready' }
+  }
 
   // Lightweight unit-test mocks expose only `textContent` + `descendants` without
   // ProseMirror `childCount`/`forEach`; preserve their exact raw text contract.
@@ -635,33 +1277,26 @@ export function readWordDocument(
     return { success: true, content: doc.textContent ?? '' }
   }
 
-  const allBlocks = collectWordBlocks(doc)
-  const totalBlocks = allBlocks.length
-  const tableCount = allBlocks.filter((b) => b.kind === 'table').length
-  const paragraphCount = totalBlocks - tableCount
-  const outline = allBlocks
-    .filter((b) => b.kind === 'heading')
-    .map((b) => ({ blockIndex: b.blockIndex, level: b.headingLevel ?? 1, text: b.text }))
+  const index = options?.cacheKey
+    ? wordStructureIndexCache.getOrBuild(doc, options.cacheKey)
+    : buildWordStructureIndex(doc)
+  const allBlocks = index.blocks
+  const totalBlocks = index.totalBlocks
+  const tableCount = index.tableCount
+  const paragraphCount = index.paragraphCount
+  const outline = index.sections.map((s) => ({
+    blockIndex: s.blockIndex,
+    level: s.level,
+    text: s.title,
+  }))
   const selection = resolveSelectionSummary(editor, allBlocks)
-
-  let filtered = allBlocks
-  const searchNeedle = options?.search?.trim()
-  if (searchNeedle) {
-    const normNeedle = normalizeSearchNeedle(searchNeedle).toLowerCase()
-    filtered = filtered.filter((b) => {
-      if (b.text.toLowerCase().includes(searchNeedle.toLowerCase())) return true
-      return normalizeSearchNeedle(b.text).toLowerCase().includes(normNeedle)
-    })
-  }
-  const startBlock = typeof options?.startBlock === 'number' && Number.isFinite(options.startBlock)
-    ? Math.max(1, Math.floor(options.startBlock))
-    : 1
-  const endBlock = typeof options?.endBlock === 'number' && Number.isFinite(options.endBlock)
-    ? Math.max(startBlock, Math.floor(options.endBlock))
-    : totalBlocks
-  if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
-    filtered = filtered.filter((b) => b.blockIndex >= startBlock && b.blockIndex <= endBlock)
-  }
+  const docVersion: WordDocumentVersion | undefined = options?.cacheKey
+    ? {
+        filePath: options.cacheKey.filePath,
+        documentGeneration: options.cacheKey.documentGeneration,
+        revision: options.cacheKey.revision,
+      }
+    : undefined
 
   const headerParts = [
     `[Word Document: ${totalBlocks} blocks (${paragraphCount} paragraphs, ${tableCount} tables)]`,
@@ -673,26 +1308,111 @@ export function readWordDocument(
         : `[Cursor: P${selection.blockIndex}]`,
     )
   }
+
+  if (options?.mode === 'outline') {
+    headerParts.push('[Mode: outline]')
+    const lines: string[] = [headerParts.join(' ')]
+    if (index.sections.length > 0) {
+      lines.push('[Sections]')
+      for (const section of index.sections) {
+        lines.push(`[H${section.level} | P${section.startBlock}-P${section.endBlock}] ${section.title}`)
+      }
+    }
+    if (index.tables.length > 0) {
+      lines.push('[Tables]')
+      for (const table of index.tables) {
+        const preview = table.headerPreview ? ` ${table.headerPreview}` : ''
+        lines.push(`[T${table.tableIndex} | P${table.blockIndex} (${table.rowCount}x${table.colCount})]${preview}`)
+      }
+    }
+    const outlineResult: DocumentOperationResult = {
+      success: true,
+      content: lines.join('\n'),
+      totalBlocks,
+      paragraphCount,
+      tableCount,
+      outline,
+      sections: index.sections,
+      tables: index.tables,
+      selection,
+      truncated: false,
+      ...(docVersion ? { docVersion } : {}),
+      ...(options.includeBlocksMetadata
+        ? { blocks: allBlocks.slice(0, 200).map(toWordBlockMetadata) }
+        : {}),
+    }
+    return outlineResult
+  }
+
+  let filtered = allBlocks
+  const sectionQuery = options?.sectionHeading?.trim()
+  if (sectionQuery) {
+    const matchedSection = findMatchingSection(index.sections, sectionQuery)
+    if (matchedSection) {
+      headerParts.push(`[Section: "${matchedSection.title}" (P${matchedSection.startBlock}-P${matchedSection.endBlock})]`)
+      filtered = filtered.filter(
+        (b) => b.blockIndex >= matchedSection.startBlock && b.blockIndex <= matchedSection.endBlock,
+      )
+    } else {
+      headerParts.push(`[Section not found: "${sectionQuery}"]`)
+      filtered = []
+    }
+  }
+
+  if (typeof options?.tableIndex === 'number' && Number.isFinite(options.tableIndex)) {
+    const requestedTableIndex = Math.max(1, Math.floor(options.tableIndex))
+    const matchedTable = index.tables.find((t) => t.tableIndex === requestedTableIndex)
+    if (matchedTable) {
+      headerParts.push(`[Table: T${matchedTable.tableIndex} @ P${matchedTable.blockIndex}]`)
+      filtered = filtered.filter((b) => b.blockIndex === matchedTable.blockIndex)
+    } else {
+      headerParts.push(`[Table not found: T${requestedTableIndex}]`)
+      filtered = []
+    }
+  }
+
+  const searchNeedle = options?.search?.trim()
+  if (searchNeedle) {
+    const normNeedle = normalizeSearchNeedle(searchNeedle).toLowerCase()
+    filtered = filtered.filter((b) => {
+      if (b.text.toLowerCase().includes(searchNeedle.toLowerCase())) {
+        return true
+      }
+      return normalizeSearchNeedle(b.text).toLowerCase().includes(normNeedle)
+    })
+  }
+  const startBlock = typeof options?.startBlock === 'number' && Number.isFinite(options.startBlock)
+    ? Math.max(1, Math.floor(options.startBlock))
+    : 1
+  const endBlock = typeof options?.endBlock === 'number' && Number.isFinite(options.endBlock)
+    ? Math.max(startBlock, Math.floor(options.endBlock))
+    : totalBlocks
   if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
+    filtered = filtered.filter((b) => b.blockIndex >= startBlock && b.blockIndex <= endBlock)
     headerParts.push(`[Range: P${startBlock}-P${Math.min(endBlock, totalBlocks)}]`)
   }
   if (searchNeedle) {
     headerParts.push(`[Filter: "${searchNeedle}" (${filtered.length} matching blocks)]`)
   }
 
-  const MAX_READ_CHARS = 48_000
   const lines: string[] = [headerParts.join(' ')]
-  let charCount = lines[0].length
+  let charCount = lines[0]!.length
+  let byteCount = utf8ByteLength(lines[0]!)
   let truncated = false
   let lastShownBlock = 0
   for (const block of filtered) {
     const line = formatBlockLine(block)
-    if (lines.length > 1 && charCount + line.length + 1 > MAX_READ_CHARS) {
+    const lineBytes = utf8ByteLength(line) + 1
+    if (
+      lines.length > 1
+      && (charCount + line.length + 1 > WORD_MAX_READ_CHARS || byteCount + lineBytes > WORD_MAX_READ_BYTES)
+    ) {
       truncated = true
       break
     }
     lines.push(line)
     charCount += line.length + 1
+    byteCount += lineBytes
     lastShownBlock = block.blockIndex
   }
   if (truncated) {
@@ -710,14 +1430,10 @@ export function readWordDocument(
     outline,
     selection,
     truncated,
-    blocks: filtered.slice(0, 200).map((b) => ({
-      blockIndex: b.blockIndex,
-      kind: b.kind,
-      headingLevel: b.headingLevel,
-      listMarker: b.listMarker,
-      tableIndex: b.tableIndex,
-      text: b.text.slice(0, 400),
-    })),
+    ...(docVersion ? { docVersion } : {}),
+    ...(options?.includeBlocksMetadata === true
+      ? { blocks: filtered.slice(0, 200).map(toWordBlockMetadata) }
+      : {}),
   }
 }
 

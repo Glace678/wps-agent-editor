@@ -5,6 +5,7 @@ import type {
   DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
+  DocumentLocateOutcome,
   DocumentLocateTarget,
   DocumentOperationPreview,
   DocumentOperationResult,
@@ -12,6 +13,7 @@ import type {
   DocumentRange,
   PdfDocumentBridgeAdapter,
   PdfReplaceTextOptions,
+  WordDocumentVersion,
 } from '@/types/document'
 import { generateDocumentPreview } from './document-preview'
 import { LiveOperationQueue } from './live-operation-queue'
@@ -29,7 +31,12 @@ import {
   insertWordContentEnhanced,
   readWordDocument,
   replaceWordTextEnhanced,
+  resolveWordLocateTarget,
   rollbackWordBatch,
+  truncateWordFallbackText,
+  WORD_MAX_READ_BYTES,
+  WORD_MAX_READ_CHARS,
+  wordStructureIndexCache,
   type WordBatchRollbackTracker,
 } from './word-document-ops'
 import {
@@ -163,6 +170,12 @@ registerCacheEvictionParticipant({
   clear: () => operationQueue.clear(),
 })
 
+registerCacheEvictionParticipant({
+  id: 'wordStructureIndexCache',
+  evictIdle: (maxAgeMs, now) => wordStructureIndexCache.evictIdle(maxAgeMs, now),
+  clear: () => wordStructureIndexCache.clear(),
+})
+
 function notifyIdentityResetListeners(): void {
   for (const listener of identityResetListeners) {
     try {
@@ -197,6 +210,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
     || (state.filePath !== null && filePath !== null && isSamePath(state.filePath, filePath))
   if (state.kind === kind && samePath) return
   documentGeneration += 1
+  wordStructureIndexCache.invalidate(state.filePath ?? undefined)
   operationQueue.clear()
   runRevisions.clear()
   agentMutating = false
@@ -276,6 +290,25 @@ function emitDocumentEvent(
     }
   }
   return event
+}
+
+function isWordDocVersionCurrent(docVersion: WordDocumentVersion | number | undefined): boolean {
+  if (docVersion === undefined) {
+    return true
+  }
+  if (typeof docVersion === 'number') {
+    return Number.isFinite(docVersion) && docVersion === state.revision
+  }
+  if (docVersion.filePath && state.filePath && !isSamePath(docVersion.filePath, state.filePath)) {
+    return false
+  }
+  if (
+    docVersion.documentGeneration !== undefined
+    && docVersion.documentGeneration !== documentGeneration
+  ) {
+    return false
+  }
+  return docVersion.revision === state.revision
 }
 
 function engineForKind(kind: DocKind): DocumentEngine | undefined {
@@ -415,10 +448,16 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
 export const documentBridge = {
   setWord(superdoc: SuperDocInstance | null, filePath: string) {
     const sameDoc = state.kind === 'word' && state.filePath !== null && isSamePath(state.filePath, filePath)
+    const prevSuperdoc = state.superdoc
     changeIdentity('word', filePath)
     state.kind = 'word'
     state.filePath = filePath
-    if (!sameDoc) state.wordDocumentMode = 'editing'
+    if (!sameDoc) {
+      state.wordDocumentMode = 'editing'
+    }
+    if (!sameDoc || prevSuperdoc !== superdoc) {
+      wordStructureIndexCache.invalidate(filePath)
+    }
     state.superdoc = superdoc
     state.workbook = null
     state.codeEditor = null
@@ -651,7 +690,7 @@ export const documentBridge = {
     )
   },
 
-  async locate(target: DocumentLocateTarget): Promise<boolean> {
+  async locate(target: DocumentLocateTarget): Promise<DocumentLocateOutcome> {
     if (
       target.filePath
       && state.filePath
@@ -667,8 +706,60 @@ export const documentBridge = {
     }
 
     if (state.kind === 'word') {
+      if (!isWordDocVersionCurrent(target.docVersion)) {
+        return 'STALE_VERSION'
+      }
+
+      const hasStructuralRef = target.blockIndex !== undefined || target.stableRef !== undefined
       const position = target.position
-      if (!position && !target.searchText) return false
+      if (!position && !target.searchText && !hasStructuralRef) {
+        return false
+      }
+
+      const editor = state.superdoc?.activeEditor as { state?: { doc?: unknown } } | undefined
+      const doc = editor?.state?.doc
+      if (doc) {
+        const index = wordStructureIndexCache.getOrBuild(doc, {
+          filePath: state.filePath ?? '',
+          documentGeneration,
+          revision: state.revision,
+        })
+        if (index.blocks.length > 0) {
+          const resolution = resolveWordLocateTarget(index, target)
+          if (resolution.status === 'STALE_VERSION') {
+            return 'STALE_VERSION'
+          }
+          if (resolution.status === 'NOT_FOUND') {
+            return 'NOT_FOUND'
+          }
+          let rangeStart = resolution.from
+          let rangeEnd = resolution.to
+          if (resolution.block.kind === 'table') {
+            rangeStart = resolution.nodeFrom
+            rangeEnd = resolution.nodeTo
+          }
+          const resolvedPosition: DocumentPosition = {
+            offset: resolution.from,
+            endOffset: resolution.to,
+            blockIndex: resolution.block.blockIndex,
+            blockKind: resolution.block.kind,
+          }
+          const resolvedRange: DocumentRange = {
+            start: { offset: rangeStart },
+            end: { offset: rangeEnd },
+          }
+          emitDocumentEvent('cursor-moved', locateCommand, {
+            position: resolvedPosition,
+            range: resolvedRange,
+            text: target.searchText,
+          })
+          return true
+        }
+      }
+
+      if (hasStructuralRef) {
+        return 'NOT_FOUND'
+      }
       emitDocumentEvent('cursor-moved', locateCommand, {
         position,
         text: target.searchText,
@@ -818,6 +909,7 @@ export const documentBridge = {
     changeIdentity('none', null)
     if (wasNone) {
       operationQueue.clear()
+      wordStructureIndexCache.clear()
       notifyIdentityResetListeners()
     }
     state.kind = 'none'
@@ -1003,6 +1095,9 @@ export const documentBridge = {
             ) {
               appliedMutation = true
               state.revision += 1
+              if (state.kind === 'word') {
+                wordStructureIndexCache.invalidate(state.filePath ?? undefined)
+              }
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
             }
             if (
@@ -1019,6 +1114,9 @@ export const documentBridge = {
           if (appliedMutation) {
             excelMutatedOrRolledBack = true
             state.revision += 1
+            if (state.kind === 'word') {
+              wordStructureIndexCache.invalidate(state.filePath ?? undefined)
+            }
           }
           const appliedPosition = appliedMutation
             ? (positionFromResult(normalized) ?? positionForCommand(operation))
@@ -1081,6 +1179,9 @@ export const documentBridge = {
       }
     }
     state.revision += 1
+    if (state.kind === 'word') {
+      wordStructureIndexCache.invalidate(state.filePath ?? undefined)
+    }
     emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
       revision: state.revision,
       message: 'user-edit',
@@ -2010,6 +2111,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     pdfAdapter: state.pdfAdapter,
     presentationTextProvider,
     revision: state.revision,
+    generation: documentGeneration,
   }
   const identityStale = () =>
     state.kind !== snapshot.kind ||
@@ -2018,16 +2120,26 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.workbook !== snapshot.workbook ||
     state.pdfAdapter !== snapshot.pdfAdapter ||
     presentationTextProvider !== snapshot.presentationTextProvider ||
-    state.revision !== snapshot.revision
+    state.revision !== snapshot.revision ||
+    documentGeneration !== snapshot.generation
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
-    const editor = snapshot.superdoc?.activeEditor as any
+    const editor = snapshot.superdoc?.activeEditor as { state?: { doc?: unknown } } | undefined
     // Live content is authoritative, even when empty or the disk file moved.
     if (editor?.state?.doc) {
       return readWordDocument(editor, {
         startBlock: command.startBlock,
         endBlock: command.endBlock,
         search: command.search,
+        mode: command.mode,
+        sectionHeading: command.sectionHeading,
+        tableIndex: command.tableIndex,
+        includeBlocksMetadata: command.includeBlocksMetadata,
+        cacheKey: {
+          filePath: snapshot.filePath,
+          documentGeneration: snapshot.generation,
+          revision: snapshot.revision,
+        },
       })
     }
     const { default: mammoth } = await import('mammoth')
@@ -2036,7 +2148,17 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     if (identityStale()) {
       return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
     }
-    return { success: true, content: result.value }
+    const capped = truncateWordFallbackText(result.value, {
+      maxChars: WORD_MAX_READ_CHARS,
+      maxBytes: WORD_MAX_READ_BYTES,
+    })
+    return {
+      success: true,
+      content: capped.content,
+      truncated: capped.truncated,
+      totalChars: capped.totalChars,
+      shownChars: capped.shownChars,
+    }
   }
   if (state.kind === 'excel' && state.workbook) {
     return readExcelDocument(state.workbook, {

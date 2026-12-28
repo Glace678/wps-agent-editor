@@ -13,7 +13,15 @@ import {
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
-import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
+import {
+  AGENT_EDIT_META_KEY,
+  buildWordStructureIndex,
+  wordStructureIndexCache,
+} from '../src/lightweight-office/agent/word-document-ops'
+import {
+  applyProseMirrorLocateDecoration,
+  clearProseMirrorLocateDecoration,
+} from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
@@ -7095,6 +7103,272 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyWordStructureCacheAndDuplicateParagraphLocate(): Promise<void> {
+  interface TestTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface TestBlockNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: Array<TestTextNode | TestBlockNode>
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: TestTextNode | TestBlockNode, offset: number, idx: number) => void) => void
+  }
+  const mkText = (text: string): TestTextNode => ({
+    isText: true,
+    text,
+    marks: [],
+    nodeSize: text.length,
+  })
+  const mkNode = (
+    name: string,
+    children: Array<TestTextNode | TestBlockNode>,
+    attrs?: Record<string, unknown>,
+    isTextblock = false,
+  ): TestBlockNode => {
+    const inner = children.reduce((acc, c) => acc + c.nodeSize, 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: inner + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i += 1) {
+          fn(this.children[i]!, offset, i)
+          offset += this.children[i]!.nodeSize
+        }
+      },
+    }
+  }
+  const mkDoc = (nodes: TestBlockNode[]) => {
+    const size = nodes.reduce((acc, n) => acc + n.nodeSize, 0)
+    return {
+      childCount: nodes.length,
+      content: { size },
+      textContent: '',
+      forEach(fn: (child: TestBlockNode, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < nodes.length; i += 1) {
+          fn(nodes[i]!, offset, i)
+          offset += nodes[i]!.nodeSize
+        }
+      },
+    }
+  }
+
+  // Build a 732-block Word document with 6 identical duplicate paragraphs,
+  // including the 1st at P96 and the 5th at P584 (split across multiple runs).
+  const duplicateSlots = new Set([96, 196, 312, 448, 584, 690])
+  const duplicateText = '本条款适用于所有受监管的数据处理节点，变更前须经安全架构委员会复核。'
+  const buildNodes = (extraIntroParagraphs: number): TestBlockNode[] => {
+    const nodes: TestBlockNode[] = []
+    nodes.push(mkNode('heading', [mkText('第 1 章 总则')], { level: 1 }, true))
+    for (let k = 0; k < extraIntroParagraphs; k += 1) {
+      nodes.push(mkNode('paragraph', [mkText(`新增引言段落 #${k + 1}`)], {}, true))
+    }
+    for (let blockIdx = 2; blockIdx <= 732; blockIdx += 1) {
+      if (blockIdx % 100 === 1) {
+        const ch = Math.floor(blockIdx / 100) + 1
+        nodes.push(mkNode('heading', [mkText(`第 ${ch} 章 专项规范`)], { level: 1 }, true))
+      } else if (duplicateSlots.has(blockIdx)) {
+        // Split across 2 text runs (cross-<span> scenario)
+        nodes.push(
+          mkNode(
+            'paragraph',
+            [
+              mkText('本条款适用于所有受监管的数据处理节点，'),
+              mkText('变更前须经安全架构委员会复核。'),
+            ],
+            {},
+            true,
+          ),
+        )
+      } else {
+        nodes.push(mkNode('paragraph', [mkText(`唯一业务正文块 #${blockIdx}`)], {}, true))
+      }
+    }
+    return nodes
+  }
+
+  const baseDoc = mkDoc(buildNodes(0))
+  const baseIndex = buildWordStructureIndex(baseDoc)
+  const p96 = baseIndex.blocks[95]!
+  const p584 = baseIndex.blocks[583]!
+  assert.equal(p96.blockIndex, 96)
+  assert.equal(p584.blockIndex, 584)
+  assert.equal(p96.text, duplicateText)
+  assert.equal(p584.text, duplicateText)
+  assert.equal(p96.occurrence, 1)
+  assert.equal(p584.occurrence, 5)
+  assert.notEqual(p96.contextHash, p584.contextHash)
+  assert.notEqual(p96.from, p584.from)
+
+  const editor = {
+    state: { doc: baseDoc, selection: { from: 1, to: 1 } },
+    view: {
+      dispatch: () => {
+        throw new Error('locate must never dispatch a ProseMirror transaction')
+      },
+    },
+    commands: {},
+  }
+
+  documentBridge.clear()
+  wordStructureIndexCache.clear()
+  wordStructureIndexCache.resetStats()
+  documentBridge.setWord(
+    { activeEditor: editor } as unknown as Parameters<typeof documentBridge.setWord>[0],
+    '/mock/dup-732.docx',
+  )
+
+  const locateEvents: DocumentEvent[] = []
+  const unsub = documentBridge.subscribeDocumentEvents((ev) => {
+    if (ev.type === 'cursor-moved') {
+      locateEvents.push(ev)
+    }
+  })
+
+  try {
+    const initialRev = documentBridge.getState().revision
+    const initialGen = documentBridge.getDocumentGeneration()
+
+    // 1. Locate 5th duplicate P584 by stableRef -> must hit P584 exact (from, to), NOT P96.
+    const byStableRef = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      docVersion: { filePath: '/mock/dup-732.docx', documentGeneration: initialGen, revision: initialRev },
+      stableRef: {
+        headingPath: p584.headingPath,
+        occurrence: p584.occurrence,
+        contextHash: p584.contextHash,
+      },
+      searchText: '安全架构委员会复核',
+    })
+    assert.equal(byStableRef, true)
+    assert.equal(locateEvents.length, 1)
+    const ev1 = locateEvents[0]!
+    assert.equal(ev1.position?.blockIndex, 584)
+    assert.ok(
+      (ev1.position?.offset ?? 0) >= p584.from && (ev1.position?.offset ?? 0) < p584.to,
+      `expected offset inside P584 [${p584.from}, ${p584.to}], got ${ev1.position?.offset}`,
+    )
+    assert.notEqual(ev1.position?.offset, p96.from, 'must not mis-locate to first duplicate P96')
+    assert.equal(documentBridge.getState().revision, initialRev, 'locate must not bump revision')
+
+    // 2. Locate P584 by blockIndex -> must also hit P584 exact (from, to).
+    const byBlockIndex = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(byBlockIndex, true)
+    assert.equal(locateEvents.length, 2)
+    assert.equal(locateEvents[1]!.position?.offset, p584.from)
+    assert.equal(locateEvents[1]!.position?.endOffset, p584.to)
+
+    // 3. Insert 2 paragraphs in Chapter 1, bump revision via markUserEdit().
+    editor.state.doc = mkDoc(buildNodes(2))
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, initialRev + 1)
+
+    // 3a. Calling locate with old docVersion MUST return STALE_VERSION and emit no event.
+    const staleByVersion = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      docVersion: { filePath: '/mock/dup-732.docx', documentGeneration: initialGen, revision: initialRev },
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(staleByVersion, 'STALE_VERSION')
+    assert.equal(locateEvents.length, 2)
+
+    // 3b. Calling locate with drifted blockIndex 584 (now shifted to 586) MUST return STALE_VERSION.
+    const staleByDrift = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(staleByDrift, 'STALE_VERSION')
+    assert.equal(locateEvents.length, 2)
+
+    // 3c. Calling locate with nonexistent blockIndex returns NOT_FOUND.
+    const missing = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 9999,
+    })
+    assert.equal(missing, 'NOT_FOUND')
+
+    // 4. Read-only ProseMirror decoration helper must use setProps without dispatch.
+    let dispatchCount = 0
+    let activeDecorationsProp: ((state: unknown) => unknown) | undefined
+    const createdDecorations: Array<{ kind: string; from: number; to: number }> = []
+    const fakeDecorationApi = {
+      Decoration: {
+        inline: (from: number, to: number, attrs: Record<string, string>) => {
+          createdDecorations.push({ kind: 'inline', from, to })
+          return { kind: 'inline', from, to, attrs }
+        },
+        node: (from: number, to: number, attrs: Record<string, string>) => {
+          createdDecorations.push({ kind: 'node', from, to })
+          return { kind: 'node', from, to, attrs }
+        },
+      },
+      DecorationSet: {
+        empty: { empty: true },
+        create: (_doc: unknown, decos: unknown[]) => ({ decos }),
+      },
+    }
+    const fakeView = {
+      state: { doc: { content: { size: baseDoc.content.size } } },
+      props: { decorations: undefined as ((state: unknown) => unknown) | undefined },
+      dispatch: () => {
+        dispatchCount += 1
+      },
+      setProps: (props: { decorations?: (state: unknown) => unknown }) => {
+        activeDecorationsProp = props.decorations
+        fakeView.props.decorations = props.decorations
+      },
+    }
+    const appliedInline = applyProseMirrorLocateDecoration(
+      fakeView,
+      { from: p584.from, to: p584.to, blockKind: 'paragraph' },
+      fakeDecorationApi,
+    )
+    assert.equal(appliedInline, true)
+    assert.equal(dispatchCount, 0, 'read-only highlight must never dispatch a ProseMirror transaction')
+    assert.ok(typeof activeDecorationsProp === 'function')
+    activeDecorationsProp!(fakeView.state)
+    assert.deepEqual(createdDecorations[0], { kind: 'inline', from: p584.from, to: p584.to })
+
+    const appliedTable = applyProseMirrorLocateDecoration(
+      fakeView,
+      { from: 100, to: 220, blockKind: 'table' },
+      fakeDecorationApi,
+    )
+    assert.equal(appliedTable, true)
+    activeDecorationsProp!(fakeView.state)
+    assert.deepEqual(createdDecorations[1], { kind: 'node', from: 100, to: 220 })
+
+    clearProseMirrorLocateDecoration(fakeView)
+    assert.equal(activeDecorationsProp, undefined)
+    assert.equal(dispatchCount, 0)
+  } finally {
+    unsub()
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -7124,6 +7398,7 @@ async function main(): Promise<void> {
   await verifyPreviewCancelBarrierAndEndRunCleanup()
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
+  await verifyWordStructureCacheAndDuplicateParagraphLocate()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

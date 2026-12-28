@@ -340,6 +340,16 @@ function previewWordCommand(
           filePath: snapshot.filePath ?? undefined,
           engine: 'superdoc',
           blockIndex: block.blockIndex,
+          docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+          ...(block.contextHash
+            ? {
+                stableRef: {
+                  headingPath: block.headingPath ? [...block.headingPath] : undefined,
+                  occurrence: block.occurrence,
+                  contextHash: block.contextHash,
+                },
+              }
+            : {}),
           ...(offset !== undefined ? { position: { offset } } : {}),
           searchText: search,
         }
@@ -431,6 +441,16 @@ function previewWordCommand(
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
       blockIndex: command.blockIndex,
+      docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+      ...(block?.contextHash
+        ? {
+            stableRef: {
+              headingPath: block.headingPath ? [...block.headingPath] : undefined,
+              occurrence: block.occurrence,
+              contextHash: block.contextHash,
+            },
+          }
+        : {}),
       ...(block && typeof block.contentFrom === 'number' ? { position: { offset: block.contentFrom } } : {}),
     }
     const canApply = Boolean(block) || blocks.length === 0
@@ -471,6 +491,16 @@ function previewWordCommand(
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
       blockIndex: block?.blockIndex ?? command.blockIndex,
+      docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+      ...(block?.contextHash
+        ? {
+            stableRef: {
+              headingPath: block.headingPath ? [...block.headingPath] : undefined,
+              occurrence: block.occurrence,
+              contextHash: block.contextHash,
+            },
+          }
+        : {}),
       ...(block && typeof block.contentFrom === 'number' ? { position: { offset: block.contentFrom } } : {}),
       ...(command.search ? { searchText: command.search } : {}),
     }
@@ -510,9 +540,15 @@ function previewWordCommand(
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
+      docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
       ...(table
         ? {
             blockIndex: table.blockIndex,
+            stableRef: {
+              tableIndex: table.tableIndex,
+              headingPath: table.headingPath ? [...table.headingPath] : undefined,
+              contextHash: table.contextHash,
+            },
             ...(typeof table.contentFrom === 'number' ? { position: { offset: table.contentFrom } } : {}),
           }
         : {}),

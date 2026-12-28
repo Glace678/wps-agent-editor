@@ -40,6 +40,17 @@ export interface PresentationEditorLike {
       suppressSelectionSyncScroll?: boolean
     },
   ) => Promise<boolean>
+  coordsAtPos?: (pos: number) => { left: number; top: number; bottom: number; right?: number } | null
+  getRangeRects?: (
+    from: number,
+    to: number,
+    relativeTo?: HTMLElement,
+  ) => Array<{ left: number; top: number; width: number; height: number }>
+  getBodyRangeRects?: (
+    from: number,
+    to: number,
+    relativeTo?: HTMLElement,
+  ) => Array<{ left: number; top: number; width: number; height: number }>
   on?: (event: string, handler: () => void) => unknown
   off?: (event: string, handler: () => void) => unknown
 }
