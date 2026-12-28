@@ -86,7 +86,12 @@ moduleWithLoad._load = function patchedLoad(request: string, parent: unknown, is
   if (request.endsWith('?worker')) {
     return { __esModule: true, default: class MockWorker { terminate() {} } }
   }
-  if (request === 'monaco-editor') {
+  if (
+    request === 'monaco-editor'
+    || request === './code-monaco'
+    || request.endsWith('/code-monaco')
+    || request.endsWith('/code-monaco.ts')
+  ) {
     return mockMonacoModule
   }
   return originalLoad.call(this, request, parent, isMain)
