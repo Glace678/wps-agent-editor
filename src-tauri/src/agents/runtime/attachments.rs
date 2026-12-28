@@ -11,6 +11,158 @@ const XLSX_CELL_BUFFER_HEADROOM_CHARS: usize = 64;
 const ATTACHMENT_CONTEXT_HEADER: &str = "[User-selected local attachments]\n";
 const ATTACHMENT_BLOCK_SEPARATOR: &str = "\n\n";
 const MIN_ATTACHMENT_RENDER_CHARS: usize = 128;
+const OMITTED_ATTACHMENT_NOTE_MAX_CHARS: usize = 256;
+const ATTACHMENT_MAGIC_SNIFF_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SniffedMime {
+    Executable,
+    Pdf,
+    Zip,
+    Ole2,
+    Rtf,
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Bmp,
+    Gzip,
+    SevenZip,
+    Rar,
+    Other,
+}
+
+fn sniff_attachment_mime(header: &[u8]) -> SniffedMime {
+    if header.starts_with(b"\x7fELF")
+        || header.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
+        || header.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+        || header.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || header.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || header.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || (header.starts_with(b"MZ") && !looks_like_text(header))
+    {
+        return SniffedMime::Executable;
+    }
+    let pdf_header = header.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(header);
+    if pdf_header.starts_with(b"%PDF-") {
+        return SniffedMime::Pdf;
+    }
+    if header.starts_with(b"PK\x03\x04")
+        || header.starts_with(b"PK\x05\x06")
+        || header.starts_with(b"PK\x07\x08")
+    {
+        return SniffedMime::Zip;
+    }
+    if header.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return SniffedMime::Ole2;
+    }
+    if header.starts_with(b"{\\rtf") {
+        return SniffedMime::Rtf;
+    }
+    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return SniffedMime::Png;
+    }
+    if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return SniffedMime::Jpeg;
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return SniffedMime::Gif;
+    }
+    if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return SniffedMime::Webp;
+    }
+    if header.len() >= 14 && header.starts_with(b"BM") && !looks_like_text(header) {
+        return SniffedMime::Bmp;
+    }
+    if header.starts_with(&[0x1F, 0x8B]) {
+        return SniffedMime::Gzip;
+    }
+    if header.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return SniffedMime::SevenZip;
+    }
+    if header.starts_with(b"Rar!\x1A\x07") {
+        return SniffedMime::Rar;
+    }
+    SniffedMime::Other
+}
+
+async fn validate_attachment_extension_and_mime(
+    path: &std::path::Path,
+    attachment: &super::super::models::AgentAttachment,
+    cancellation: &CancellationToken,
+) -> AppResult<()> {
+    let resolved_ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let declared_ext = std::path::Path::new(&attachment.name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !resolved_ext.is_empty() && !declared_ext.is_empty() && resolved_ext != declared_ext {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            format!(
+                "Attachment name extension .{declared_ext} does not match file extension .{resolved_ext}"
+            ),
+        ));
+    }
+
+    let file = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = tokio::fs::File::open(path) => result?,
+    };
+    let mut header = Vec::with_capacity(ATTACHMENT_MAGIC_SNIFF_BYTES);
+    let mut reader = file.take(ATTACHMENT_MAGIC_SNIFF_BYTES as u64);
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
+        result = reader.read_to_end(&mut header) => {
+            result?;
+        }
+    }
+
+    let sniffed = sniff_attachment_mime(&header);
+    if sniffed == SniffedMime::Executable {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            "Attachment content matches an executable binary signature",
+        ));
+    }
+
+    let consistent = match resolved_ext.as_str() {
+        "pdf" => sniffed == SniffedMime::Pdf,
+        "docx" | "pptx" | "xlsx" | "ods" | "odt" | "odp" | "zip" | "jar" => {
+            sniffed == SniffedMime::Zip
+        }
+        "doc" => matches!(
+            sniffed,
+            SniffedMime::Ole2 | SniffedMime::Rtf | SniffedMime::Zip
+        ),
+        "ppt" | "xls" => matches!(sniffed, SniffedMime::Ole2 | SniffedMime::Zip),
+        "rtf" => sniffed == SniffedMime::Rtf,
+        "png" => sniffed == SniffedMime::Png,
+        "jpg" | "jpeg" => sniffed == SniffedMime::Jpeg,
+        "gif" => sniffed == SniffedMime::Gif,
+        "webp" => sniffed == SniffedMime::Webp,
+        "bmp" => header.starts_with(b"BM"),
+        "gz" => sniffed == SniffedMime::Gzip,
+        "7z" => sniffed == SniffedMime::SevenZip,
+        "rar" => sniffed == SniffedMime::Rar,
+        other if is_known_binary_extension(other) => true,
+        _ => sniffed == SniffedMime::Other,
+    };
+    if !consistent {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            format!("Attachment content MIME type does not match extension .{resolved_ext}"),
+        ));
+    }
+    Ok(())
+}
 
 fn slice_prefix_chars(value: &str, max_chars: usize) -> &str {
     match value.char_indices().nth(max_chars) {
@@ -59,6 +211,12 @@ fn check_extraction_cancelled(cancel: &AtomicBool) -> AppResult<()> {
     Ok(())
 }
 
+fn attachment_display_name<'a>(path: &'a std::path::Path, fallback: &'a str) -> &'a str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(fallback)
+}
+
 async fn render_attachment_at_path(
     path: &std::path::Path,
     attachment: &super::super::models::AgentAttachment,
@@ -68,17 +226,8 @@ async fn render_attachment_at_path(
     if cancellation.is_cancelled() {
         return Err(provider::cancelled_error());
     }
-    if !matches!(
-        attachment.source.as_str(),
-        "browse" | "recent" | "tab" | "picker"
-    ) {
-        return Err(AppError::invalid("Unknown attachment source"));
-    }
     let metadata = tokio::fs::metadata(path).await?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&attachment.name);
+    let name = attachment_display_name(path, &attachment.name);
     let escaped_name = escape_xml(name);
     if metadata.len() > MAX_ATTACHMENT_FILE_BYTES {
         return Ok(format!(
@@ -116,63 +265,74 @@ async fn render_attachment_at_path(
     if extension == "pdf" {
         let (extracted, truncated) =
             pdf_worker::extract_pdf_text_via_worker(path, cancellation).await?;
-        return Ok(if truncated {
-            format_attachment_body(
-                &escaped_name,
-                metadata.len(),
-                &extracted,
-                true,
-                maximum_chars,
-            )
-        } else {
-            format_extracted_attachment(&escaped_name, metadata.len(), &extracted, maximum_chars)
-        });
+        return Ok(format_attachment_body(
+            &escaped_name,
+            metadata.len(),
+            &extracted,
+            truncated,
+            maximum_chars,
+        ));
     }
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
-        let (converted, target_extension) = match extension.as_str() {
+        let converted_result = match extension.as_str() {
             "doc" | "odt" => (
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_word(path) => result?,
-                },
+                await_legacy_attachment_preparation_with_timeout(
+                    crate::documents::converter::prepare_word(path),
+                    MAX_ATTACHMENT_EXTRACTION_TIME,
+                    cancellation,
+                )
+                .await,
                 "docx",
             ),
             "ppt" | "odp" => (
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_presentation(path) => result?,
-                },
+                await_legacy_attachment_preparation_with_timeout(
+                    crate::documents::converter::prepare_presentation(path),
+                    MAX_ATTACHMENT_EXTRACTION_TIME,
+                    cancellation,
+                )
+                .await,
                 "pptx",
             ),
             "xls" => (
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(provider::cancelled_error()),
-                    result = crate::documents::converter::prepare_spreadsheet(path) => result?,
-                },
+                await_legacy_attachment_preparation_with_timeout(
+                    crate::documents::converter::prepare_spreadsheet(path),
+                    MAX_ATTACHMENT_EXTRACTION_TIME,
+                    cancellation,
+                )
+                .await,
                 "xlsx",
             ),
             _ => unreachable!("legacy extension checked"),
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_task = Arc::clone(&cancel);
-        let task = tokio::task::spawn_blocking(move || {
-            extract_zipped_document_text_bytes_with_cancel(
-                &converted,
-                target_extension,
-                MAX_ATTACHMENT_CHARS_PER_FILE,
-                &cancel_for_task,
-            )
-        });
-        let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
-        return Ok(format_extracted_attachment(
-            &escaped_name,
-            metadata.len(),
-            &extracted,
-            maximum_chars,
-        ));
+        let converted = match converted_result.0 {
+            Ok(converted) => Some((converted, converted_result.1)),
+            Err(error)
+                if error.code == crate::error::codes::CANCELLED
+                    || error.code == crate::error::codes::ATTACHMENT_TIMEOUT =>
+            {
+                return Err(error);
+            }
+            Err(_) => None,
+        };
+        if let Some((converted, target_extension)) = converted {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_for_task = Arc::clone(&cancel);
+            let task = tokio::task::spawn_blocking(move || {
+                extract_zipped_document_text_bytes_with_cancel(
+                    &converted,
+                    target_extension,
+                    MAX_ATTACHMENT_CHARS_PER_FILE,
+                    &cancel_for_task,
+                )
+            });
+            let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
+            return Ok(format_extracted_attachment(
+                &escaped_name,
+                metadata.len(),
+                &extracted,
+                maximum_chars,
+            ));
+        }
     }
     if is_known_binary_extension(&extension) {
         return Ok(format!(
@@ -213,6 +373,27 @@ async fn render_attachment_at_path(
     ))
 }
 
+async fn await_legacy_attachment_preparation_with_timeout<T, F>(
+    future: F,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> AppResult<T>
+where
+    F: std::future::Future<Output = AppResult<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(provider::cancelled_error()),
+        timed = tokio::time::timeout(timeout, future) => match timed {
+            Ok(result) => result,
+            Err(_) => Err(AppError::new(
+                crate::error::codes::ATTACHMENT_TIMEOUT,
+                "Attachment text extraction exceeded 20 seconds",
+            )),
+        }
+    }
+}
+
 pub(super) async fn await_attachment_extraction(
     task: tokio::task::JoinHandle<AppResult<String>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -227,30 +408,103 @@ pub(super) async fn await_attachment_extraction(
     .await
 }
 
+fn invalid_pdf_attachment_error(detail: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        crate::error::codes::INVALID_ATTACHMENT,
+        format!("Cannot extract PDF attachment text: {detail}"),
+    )
+}
+
+fn normalize_inline_encrypt_dictionary(
+    bytes: &[u8],
+    doc: lopdf::Document,
+) -> std::io::Result<Vec<u8>> {
+    let header_offset = bytes
+        .windows(5)
+        .position(|window| window == b"%PDF-")
+        .unwrap_or(0);
+    let encrypt_dict = doc
+        .trailer
+        .get(b"Encrypt")
+        .and_then(lopdf::Object::as_dict)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        .clone();
+
+    let mut incremental =
+        lopdf::IncrementalDocument::create_from(bytes[header_offset..].to_vec(), doc);
+    let encrypt_id = incremental
+        .new_document
+        .add_object(lopdf::Object::Dictionary(encrypt_dict));
+    incremental
+        .new_document
+        .trailer
+        .set("Encrypt", lopdf::Object::Reference(encrypt_id));
+    incremental.new_document.trailer.remove(b"DecodeParms");
+
+    let mut updated = Vec::with_capacity(bytes.len().saturating_sub(header_offset) + 512);
+    incremental.save_to(&mut updated)?;
+    Ok(updated)
+}
+
+fn load_and_decrypt_pdf_document(bytes: &[u8]) -> AppResult<lopdf::Document> {
+    let mut doc = lopdf::Document::load_mem(bytes).map_err(invalid_pdf_attachment_error)?;
+
+    if matches!(
+        doc.trailer.get(b"Encrypt"),
+        Ok(lopdf::Object::Dictionary(_))
+    ) {
+        let normalized_bytes =
+            normalize_inline_encrypt_dictionary(bytes, doc).map_err(|error| {
+                invalid_pdf_attachment_error(format!(
+                    "encrypted PDF inline /Encrypt dictionary could not be normalized ({error})"
+                ))
+            })?;
+        doc = lopdf::Document::load_mem(&normalized_bytes).map_err(|error| {
+            invalid_pdf_attachment_error(format!(
+                "encrypted PDF could not be reloaded after normalizing /Encrypt ({error})"
+            ))
+        })?;
+    }
+
+    if doc.is_encrypted() {
+        doc.decrypt("").map_err(|error| {
+            invalid_pdf_attachment_error(format!(
+                "encrypted PDF requires a password or uses unsupported encryption ({error})"
+            ))
+        })?;
+    }
+
+    if doc.trailer.get(b"Encrypt").is_ok() {
+        return Err(invalid_pdf_attachment_error(
+            "encrypted PDF could not be decrypted",
+        ));
+    }
+
+    Ok(doc)
+}
+
 pub(super) fn extract_pdf_attachment_text(
     path: &std::path::Path,
     maximum_chars: usize,
     cancel: &AtomicBool,
 ) -> AppResult<String> {
     check_extraction_cancelled(cancel)?;
-    let body_text = pdf_extract::extract_text(path).map_err(|error| {
-        AppError::new(
-            crate::error::codes::INVALID_ATTACHMENT,
-            format!("Cannot extract PDF attachment text: {error}"),
-        )
-    })?;
+    let bytes = std::fs::read(path).map_err(invalid_pdf_attachment_error)?;
+    check_extraction_cancelled(cancel)?;
+
+    let doc = load_and_decrypt_pdf_document(&bytes)?;
+    check_extraction_cancelled(cancel)?;
+
+    let mut body_text = String::new();
+    {
+        let mut output = pdf_extract::PlainTextOutput::new(&mut body_text);
+        pdf_extract::output_doc(&doc, &mut output).map_err(invalid_pdf_attachment_error)?;
+    }
     check_extraction_cancelled(cancel)?;
 
     let limit = maximum_chars.saturating_add(1);
     if body_text.chars().count() >= limit {
         return Ok(truncate_chars(&body_text, limit));
-    }
-
-    let Ok(mut doc) = lopdf::Document::load(path) else {
-        return Ok(body_text);
-    };
-    if doc.is_encrypted() && doc.decrypt("").is_err() {
-        return Ok(body_text);
     }
 
     let trimmed_body = body_text.trim_end();
@@ -1311,13 +1565,93 @@ fn parse_cell_ref(cell_ref: &str) -> Option<(usize, usize)> {
     Some((row, col - 1))
 }
 
-fn sanitize_markdown_cell(value: &str) -> String {
-    value
-        .replace("\r\n", " ")
-        .replace(['\n', '\r'], " ")
-        .replace('|', "\\|")
-        .trim()
-        .to_owned()
+fn push_sanitized_markdown_bounded(
+    out: &mut String,
+    written: &mut usize,
+    value: &str,
+    max_chars: usize,
+) -> bool {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if *written >= max_chars {
+                    return false;
+                }
+                out.push(' ');
+                *written += 1;
+            }
+            '\n' => {
+                if *written >= max_chars {
+                    return false;
+                }
+                out.push(' ');
+                *written += 1;
+            }
+            '|' => {
+                if written.saturating_add(2) > max_chars {
+                    return false;
+                }
+                out.push_str("\\|");
+                *written += 2;
+            }
+            _ => {
+                if *written >= max_chars {
+                    return false;
+                }
+                out.push(ch);
+                *written += 1;
+            }
+        }
+    }
+    true
+}
+
+fn sanitize_markdown_cell_bounded(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len().min(max_chars));
+    let mut written = 0usize;
+    push_sanitized_markdown_bounded(&mut out, &mut written, trimmed, max_chars);
+    out
+}
+
+fn sanitize_markdown_formula_cell_bounded(value: &str, formula: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let clean_val = value.trim();
+    let cap = if clean_val.is_empty() {
+        formula.len().saturating_add(3)
+    } else {
+        clean_val
+            .len()
+            .saturating_add(formula.len())
+            .saturating_add(4)
+    };
+    let mut out = String::with_capacity(cap.min(max_chars));
+    let mut written = 0usize;
+    if clean_val.is_empty() {
+        if push_sanitized_markdown_bounded(&mut out, &mut written, "[=", max_chars)
+            && push_sanitized_markdown_bounded(&mut out, &mut written, formula, max_chars)
+        {
+            push_sanitized_markdown_bounded(&mut out, &mut written, "]", max_chars);
+        }
+    } else if push_sanitized_markdown_bounded(&mut out, &mut written, clean_val, max_chars)
+        && push_sanitized_markdown_bounded(&mut out, &mut written, " [=", max_chars)
+        && push_sanitized_markdown_bounded(&mut out, &mut written, formula, max_chars)
+    {
+        push_sanitized_markdown_bounded(&mut out, &mut written, "]", max_chars);
+    }
+    out
 }
 
 fn parse_xlsx_worksheet(
@@ -1441,22 +1775,11 @@ fn parse_xlsx_worksheet(
                         _ => value_buf.trim(),
                     };
                     let cell_budget = max_chars.saturating_sub(estimated_chars).saturating_add(1);
-                    let resolved_slice = slice_prefix_chars(resolved_value.trim(), cell_budget);
-                    let formula = slice_prefix_chars(formula_buf.trim(), cell_budget);
-                    let formatted = if !formula.is_empty() {
-                        if resolved_slice.is_empty() {
-                            format!("[={formula}]")
-                        } else {
-                            format!("{resolved_slice} [={formula}]")
-                        }
+                    let formula = formula_buf.trim();
+                    let sanitized = if !formula.is_empty() {
+                        sanitize_markdown_formula_cell_bounded(resolved_value, formula, cell_budget)
                     } else {
-                        resolved_slice.to_owned()
-                    };
-                    let sanitized = sanitize_markdown_cell(&formatted);
-                    let sanitized = if sanitized.chars().count() > cell_budget {
-                        slice_prefix_chars(&sanitized, cell_budget).to_owned()
-                    } else {
-                        sanitized
+                        sanitize_markdown_cell_bounded(resolved_value, cell_budget)
                     };
                     if !sanitized.is_empty() {
                         let cell_chars = sanitized.chars().count();
@@ -1775,6 +2098,7 @@ pub(super) fn is_known_binary_extension(extension: &str) -> bool {
             | "mp4"
             | "o"
             | "obj"
+            | "odp"
             | "ods"
             | "odt"
             | "ogg"
@@ -1922,7 +2246,7 @@ impl AgentRuntime {
         mut before_read_hook: F,
     ) -> AppResult<String> {
         let attachments = message.attachments.as_deref().unwrap_or(&[]);
-        if attachments.is_empty() || maximum_chars == 0 {
+        if attachments.is_empty() {
             return Ok(String::new());
         }
         if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
@@ -1932,9 +2256,11 @@ impl AgentRuntime {
             ));
         }
 
-        // Validate every opaque grant even when rendered content is cached. This
-        // prevents a revoked/cross-window grant from becoming a cache oracle, and
-        // captures size + mtime so an edited file never serves stale cached text.
+        // Validate every opaque grant even when rendered content is cached or
+        // the remaining character budget is zero. This prevents a revoked or
+        // cross-window grant from becoming a cache oracle, enforces extension
+        // and MIME consistency, and captures size + mtime so an edited file
+        // never serves stale cached text.
         let mut resolved_paths = Vec::with_capacity(attachments.len());
         let mut display_names = Vec::with_capacity(attachments.len());
         let mut file_fingerprints = Vec::with_capacity(attachments.len());
@@ -1950,15 +2276,19 @@ impl AgentRuntime {
                 Some(false),
             )?;
             ensure_file_can_be_opened(&path)?;
+            validate_attachment_extension_and_mime(&path, attachment, cancellation).await?;
             let fingerprint = file_fingerprint(&path).await?;
-            let display_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&attachment.name)
-                .to_owned();
+            let display_name = attachment_display_name(&path, &attachment.name).to_owned();
             resolved_paths.push(path);
             display_names.push(display_name);
             file_fingerprints.push(fingerprint);
+        }
+
+        if maximum_chars == 0 {
+            return Ok(format_omitted_attachments_note(
+                &display_names,
+                OMITTED_ATTACHMENT_NOTE_MAX_CHARS,
+            ));
         }
 
         // The effective render budget and file size/mtime are part of the cache
@@ -1971,7 +2301,12 @@ impl AgentRuntime {
             maximum_chars,
             &file_fingerprints,
         );
-        let in_flight_key = (conversation_id.to_owned(), signature.clone());
+        let session_key = (owner.to_owned(), conversation_id.to_owned());
+        let in_flight_key = (
+            owner.to_owned(),
+            conversation_id.to_owned(),
+            signature.clone(),
+        );
 
         loop {
             if cancellation.is_cancelled() {
@@ -1979,13 +2314,11 @@ impl AgentRuntime {
             }
             {
                 let mut cache = self.attachment_cache.lock();
-                if let Some(session) = cache.get_mut(conversation_id) {
+                if let Some(session) = cache.get_mut(&session_key) {
                     session.touched_at = unix_millis();
-                    if session.owner.is_empty() {
-                        session.owner = owner.to_owned();
-                    }
                     if let Some(entry) = session.messages.get_mut(&signature) {
-                        entry.used_at = unix_millis();
+                        session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                        entry.used_seq = session.next_used_seq;
                         return Ok(entry.text.clone());
                     }
                 }
@@ -2002,13 +2335,11 @@ impl AgentRuntime {
                     follower_rx = Some(existing_tx.subscribe());
                 } else {
                     let mut cache = self.attachment_cache.lock();
-                    if let Some(session) = cache.get_mut(conversation_id) {
+                    if let Some(session) = cache.get_mut(&session_key) {
                         session.touched_at = unix_millis();
-                        if session.owner.is_empty() {
-                            session.owner = owner.to_owned();
-                        }
                         if let Some(entry) = session.messages.get_mut(&signature) {
-                            entry.used_at = unix_millis();
+                            session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                            entry.used_seq = session.next_used_seq;
                             return Ok(entry.text.clone());
                         }
                     }
@@ -2172,36 +2503,45 @@ impl AgentRuntime {
 
             match extraction {
                 Ok((context, fingerprints_stable)) => {
-                    // Cache only while this single conversation stays within its per-session
-                    // entry count and byte budgets, and only when fingerprints stayed stable.
+                    // Cache only while this single window/conversation session stays within its
+                    // per-session entry count and byte budgets, and only when fingerprints stayed
+                    // stable.
                     let entry_bytes = signature.len() + context.len();
                     if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+                        let mut path_keys = resolved_paths
+                            .iter()
+                            .map(|path| crate::files::path_key(path))
+                            .collect::<Vec<_>>();
+                        path_keys.sort();
+                        path_keys.dedup();
+
                         let mut cache = self.attachment_cache.lock();
                         if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
-                            && !cache.contains_key(conversation_id)
+                            && !cache.contains_key(&session_key)
                         {
                             if let Some(oldest) = cache
                                 .iter()
                                 .min_by_key(|(_, session)| session.touched_at)
-                                .map(|(id, _)| id.clone())
+                                .map(|(key, _)| key.clone())
                             {
                                 cache.remove(&oldest);
                             }
                         }
-                        let session = cache.entry(conversation_id.to_owned()).or_default();
-                        session.owner = owner.to_owned();
+                        let session = cache.entry(session_key.clone()).or_default();
                         session.touched_at = unix_millis();
                         if let Some(previous) = session.messages.remove(&signature) {
                             session.session_bytes = session
                                 .session_bytes
                                 .saturating_sub(previous.text.len() + signature.len());
                         }
+                        let used_seq = session.next_seq();
                         session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
                         session.messages.insert(
                             signature.clone(),
                             CachedAttachment {
                                 text: context.clone(),
-                                used_at: unix_millis(),
+                                used_seq,
+                                path_keys,
                             },
                         );
                         while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
@@ -2210,7 +2550,8 @@ impl AgentRuntime {
                             let Some(oldest_key) = session
                                 .messages
                                 .iter()
-                                .min_by_key(|(_, entry)| entry.used_at)
+                                .filter(|(key, _)| key.as_str() != signature.as_str())
+                                .min_by_key(|(_, entry)| entry.used_seq)
                                 .map(|(key, _)| key.clone())
                             else {
                                 break;
@@ -2248,6 +2589,52 @@ mod tests {
     #[test]
     fn attachment_xml_attributes_are_escaped() {
         assert_eq!(escape_xml("a&\"<b>"), "a&amp;&quot;&lt;b&gt;");
+    }
+
+    #[test]
+    fn attachment_display_name_extracts_utf8_filename_and_falls_back_otherwise() {
+        assert_eq!(
+            attachment_display_name(std::path::Path::new("/tmp/docs/report.pdf"), "fallback.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            attachment_display_name(std::path::Path::new("/"), "fallback.pdf"),
+            "fallback.pdf"
+        );
+        assert_eq!(
+            attachment_display_name(std::path::Path::new(".."), "fallback.pdf"),
+            "fallback.pdf"
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = std::path::Path::new(OsStr::from_bytes(b"/tmp/bad-\xff-name.pdf"));
+            assert_eq!(
+                attachment_display_name(non_utf8, "fallback.pdf"),
+                "fallback.pdf"
+            );
+        }
+    }
+
+    #[test]
+    fn format_attachment_body_matches_extracted_and_truncated_contract() {
+        let escaped_name = escape_xml("a&b.pdf");
+        let full = format_attachment_body(&escaped_name, 42, "hello <world>", false, 1024);
+        assert_eq!(
+            full,
+            format_extracted_attachment(&escaped_name, 42, "hello <world>", 1024)
+        );
+        assert_eq!(
+            full,
+            "<attachment name=\"a&amp;b.pdf\" size=\"42\">\nhello &lt;world&gt;\n</attachment>"
+        );
+
+        let truncated = format_attachment_body(&escaped_name, 42, "hello <world>", true, 1024);
+        assert_eq!(
+            truncated,
+            "<attachment name=\"a&amp;b.pdf\" size=\"42\" status=\"truncated\">\nhello &lt;world&gt;\n</attachment>"
+        );
     }
 
     #[test]
@@ -2655,7 +3042,9 @@ mod tests {
         {
             let cache = runtime.attachment_cache.lock();
             assert!(
-                cache.get("conv-toctou").is_none(),
+                cache
+                    .get(&(owner.to_owned(), "conv-toctou".to_owned()))
+                    .is_none(),
                 "TOCTOU-mismatched read must not be inserted into attachment cache"
             );
         }
@@ -2672,7 +3061,7 @@ mod tests {
             let cache = runtime.attachment_cache.lock();
             assert_eq!(
                 cache
-                    .get("conv-toctou")
+                    .get(&(owner.to_owned(), "conv-toctou".to_owned()))
                     .map(|session| session.messages.len()),
                 Some(1),
                 "stable read should populate attachment cache"
@@ -2724,7 +3113,7 @@ mod tests {
             runtime
                 .attachment_cache
                 .lock()
-                .get("conv-pre-cancelled")
+                .get(&(owner.to_owned(), "conv-pre-cancelled".to_owned()))
                 .is_none(),
             "pre-cancelled extraction must not populate attachment cache"
         );
@@ -3238,9 +3627,9 @@ mod tests {
 
         {
             let cache = runtime.attachment_cache.lock();
-            assert!(!cache.contains_key("conv-a1"));
-            assert!(!cache.contains_key("conv-a2"));
-            assert!(cache.contains_key("conv-b1"));
+            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-a1".to_owned())));
+            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-a2".to_owned())));
+            assert!(cache.contains_key(&("window-b".to_owned(), "conv-b1".to_owned())));
         }
 
         runtime.cancel_window("window-b");
@@ -3249,6 +3638,312 @@ mod tests {
             0,
             "all cached attachment bytes must be reclaimed after owning windows close"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_conversation_window_close_evicts_only_closing_window_and_conversation_evict_clears_all(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let (_, att_a) = test_attachment(
+            &files,
+            "window-a",
+            temp.path(),
+            "shared-a.txt",
+            &"A".repeat(512),
+        );
+        let (_, att_b) = test_attachment(
+            &files,
+            "window-b",
+            temp.path(),
+            "shared-b.txt",
+            &"B".repeat(512),
+        );
+
+        let msg_a = ChatMessage {
+            role: ChatRole::User,
+            content: "read a".to_owned(),
+            attachments: Some(vec![att_a]),
+        };
+        let msg_b = ChatMessage {
+            role: ChatRole::User,
+            content: "read b".to_owned(),
+            attachments: Some(vec![att_b]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        runtime
+            .attachment_context(
+                "window-a",
+                "conv-shared",
+                &msg_a,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        runtime
+            .attachment_context(
+                "window-b",
+                "conv-shared",
+                &msg_b,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(runtime.evict_attachment_cache_for_window("window-a"), 1);
+        {
+            let cache = runtime.attachment_cache.lock();
+            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-shared".to_owned())));
+            assert!(cache.contains_key(&("window-b".to_owned(), "conv-shared".to_owned())));
+        }
+
+        // Window B's entry remains a live cache hit after window A closes.
+        let mut window_b_reads = 0usize;
+        let cached_b = runtime
+            .attachment_context_inner(
+                "window-b",
+                "conv-shared",
+                &msg_b,
+                &files,
+                4096,
+                &cancellation,
+                || window_b_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(window_b_reads, 0, "window B cache entry must remain intact");
+        assert!(cached_b.contains(&"B".repeat(32)));
+
+        // Re-populate window A, then verify conversation deletion evicts every window bucket.
+        runtime
+            .attachment_context(
+                "window-a",
+                "conv-shared",
+                &msg_a,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(runtime.evict_attachment_cache_for_conversation("conv-shared"));
+        assert_eq!(runtime.attachment_cache_bytes(), 0);
+        assert!(runtime.attachment_cache.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_millisecond_burst_inserts_evict_oldest_seq_without_self_eviction() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "window-burst";
+        // MAX_ATTACHMENT_CHARS_PER_FILE is 24 KiB, so attach 3 x 20 KiB files per
+        // message (~60 KiB rendered per entry). Four entries (~240 KiB) fit under
+        // the 256 KiB session budget, and inserting the 5th must evict the oldest
+        // entry without self-evicting.
+        let part_len = 20 * 1024;
+        let mut messages = Vec::with_capacity(5);
+        for idx in 0..5 {
+            let mut atts = Vec::with_capacity(3);
+            for part in 0..3 {
+                let marker = format!("ENTRY-{idx}-P{part}-");
+                let mut body = marker.clone();
+                body.push_str(&"x".repeat(part_len - marker.len()));
+                let (_, att) = test_attachment(
+                    &files,
+                    owner,
+                    temp.path(),
+                    &format!("burst-{idx}-{part}.txt"),
+                    &body,
+                );
+                atts.push(att);
+            }
+            messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: format!("turn {idx}"),
+                attachments: Some(atts),
+            });
+        }
+
+        let cancellation = CancellationToken::new();
+        for iteration in 0..100 {
+            let runtime = AgentRuntime::default();
+            let conv_id = format!("conv-burst-{iteration}");
+
+            for msg in &messages {
+                runtime
+                    .attachment_context(owner, &conv_id, msg, &files, 64 * 1024, &cancellation)
+                    .await
+                    .unwrap();
+            }
+
+            {
+                let cache = runtime.attachment_cache.lock();
+                let session = cache
+                    .get(&(owner.to_owned(), conv_id.clone()))
+                    .expect("session must exist after burst inserts");
+                assert!(
+                    session.session_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES,
+                    "iteration {iteration}: session_bytes={} exceeded cap",
+                    session.session_bytes
+                );
+                assert_eq!(
+                    session.messages.len(),
+                    4,
+                    "iteration {iteration}: expected 4 retained entries"
+                );
+                assert!(
+                    session
+                        .messages
+                        .values()
+                        .any(|entry| entry.text.contains("ENTRY-4-")),
+                    "iteration {iteration}: newly inserted entry 4 was self-evicted"
+                );
+                assert!(
+                    !session
+                        .messages
+                        .values()
+                        .any(|entry| entry.text.contains("ENTRY-0-")),
+                    "iteration {iteration}: oldest entry 0 should have been evicted"
+                );
+            }
+        }
+
+        // Verify a cache hit bumps used_seq so entry 1 becomes the oldest and is evicted instead.
+        let runtime = AgentRuntime::default();
+        for msg in &messages[0..4] {
+            runtime
+                .attachment_context(owner, "conv-lru-hit", msg, &files, 64 * 1024, &cancellation)
+                .await
+                .unwrap();
+        }
+        // Touch entry 0 so its used_seq is newer than entry 1.
+        let mut hit_reads = 0usize;
+        runtime
+            .attachment_context_inner(
+                owner,
+                "conv-lru-hit",
+                &messages[0],
+                &files,
+                64 * 1024,
+                &cancellation,
+                || hit_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit_reads, 0);
+        // Inserting entry 4 should now evict entry 1 and keep entry 0 and entry 4.
+        runtime
+            .attachment_context(
+                owner,
+                "conv-lru-hit",
+                &messages[4],
+                &files,
+                64 * 1024,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        let cache = runtime.attachment_cache.lock();
+        let session = cache
+            .get(&(owner.to_owned(), "conv-lru-hit".to_owned()))
+            .unwrap();
+        assert!(session
+            .messages
+            .values()
+            .any(|entry| entry.text.contains("ENTRY-0-")));
+        assert!(!session
+            .messages
+            .values()
+            .any(|entry| entry.text.contains("ENTRY-1-")));
+        assert!(session
+            .messages
+            .values()
+            .any(|entry| entry.text.contains("ENTRY-4-")));
+    }
+
+    #[tokio::test]
+    async fn evict_attachment_cache_for_path_invalidates_equal_length_same_mtime_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "window-a";
+        let (path_target, att_target) =
+            test_attachment(&files, owner, temp.path(), "target.txt", "alpha-1111");
+        let (_, att_other) =
+            test_attachment(&files, owner, temp.path(), "other.txt", "untouched-body");
+        let canonical_target = std::fs::canonicalize(&path_target).unwrap();
+        let original_mtime = std::fs::metadata(&canonical_target)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let msg_target = ChatMessage {
+            role: ChatRole::User,
+            content: "read target".to_owned(),
+            attachments: Some(vec![att_target]),
+        };
+        let msg_other = ChatMessage {
+            role: ChatRole::User,
+            content: "read other".to_owned(),
+            attachments: Some(vec![att_other]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let first = runtime
+            .attachment_context(owner, "conv-path", &msg_target, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(first.contains("alpha-1111"));
+        runtime
+            .attachment_context(owner, "conv-other", &msg_other, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+
+        // Overwrite with equal byte length and restore the exact original mtime.
+        std::fs::write(&canonical_target, "omega-2222").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&canonical_target)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+
+        let evicted = runtime.evict_attachment_cache_for_path(&canonical_target);
+        assert_eq!(evicted, 1);
+
+        let second = runtime
+            .attachment_context(owner, "conv-path", &msg_target, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(
+            second.contains("omega-2222"),
+            "after path eviction, equal-length same-mtime overwrite must be re-extracted, got:\n{second}"
+        );
+
+        // Unrelated cached attachment remains intact.
+        let mut other_reads = 0usize;
+        runtime
+            .attachment_context_inner(
+                owner,
+                "conv-other",
+                &msg_other,
+                &files,
+                4096,
+                &cancellation,
+                || other_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_reads, 0);
     }
 
     fn utf16be_pdf_string(text: &str) -> lopdf::Object {
@@ -3567,6 +4262,380 @@ mod tests {
 
         let bounded = extract_pdf_attachment_text(&pdf_path, 40, &AtomicBool::new(false)).unwrap();
         assert_eq!(bounded.chars().count(), 41);
+    }
+
+    fn encrypt_test_pdf_v5_aes256(
+        doc: &mut lopdf::Document,
+        user_pw: &str,
+        owner_pw: &str,
+        inline_encrypt_dict: bool,
+    ) {
+        use std::collections::BTreeMap;
+
+        use lopdf::{
+            encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
+            EncryptionState, EncryptionVersion, Permissions,
+        };
+
+        let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
+        let file_encryption_key = [0x42_u8; 32];
+        let version = EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+            file_encryption_key: &file_encryption_key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: owner_pw,
+            user_password: user_pw,
+            permissions: Permissions::all(),
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+
+        if inline_encrypt_dict {
+            let encrypt_id = doc.trailer.get(b"Encrypt").unwrap().as_reference().unwrap();
+            let encrypt_obj = doc.objects.remove(&encrypt_id).unwrap();
+            doc.trailer.set("Encrypt", encrypt_obj);
+        }
+    }
+
+    #[test]
+    fn extracts_body_and_annotations_from_inline_encrypt_aes256_empty_user_pw_pdf() {
+        use lopdf::{dictionary, Object, StringFormat};
+
+        let free_note = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 640.into(), 300.into(), 660.into()],
+            "Contents" => Object::String(b"Encrypted FreeText note".to_vec(), StringFormat::Literal),
+        };
+        let mut doc = build_test_pdf(vec![(
+            Some("Encrypted empty user pw body"),
+            vec![free_note],
+            false,
+        )]);
+        encrypt_test_pdf_v5_aes256(&mut doc, "", "test-password", true);
+
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("inline-encrypt-empty-user-pw.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        // Confirm raw lopdf load sees an inline /Encrypt dictionary and 0 pages before normalization.
+        let raw_doc = lopdf::Document::load(&pdf_path).unwrap();
+        assert!(!raw_doc.is_encrypted());
+        assert!(matches!(
+            raw_doc.trailer.get(b"Encrypt"),
+            Ok(Object::Dictionary(_))
+        ));
+        assert_eq!(raw_doc.get_pages().len(), 0);
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert!(
+            extracted.contains("Encrypted empty user pw body"),
+            "missing body text:\n{extracted}"
+        );
+        assert!(
+            extracted.contains("[Annotations on Page 1]\n- Encrypted FreeText note"),
+            "missing FreeText annotation:\n{extracted}"
+        );
+    }
+
+    #[test]
+    fn returns_invalid_attachment_for_user_password_locked_pdf() {
+        let temp = tempfile::tempdir().unwrap();
+
+        for (filename, inline_encrypt_dict) in
+            [("locked-indirect.pdf", false), ("locked-inline.pdf", true)]
+        {
+            let mut doc = build_test_pdf(vec![(Some("Confidential content"), vec![], false)]);
+            encrypt_test_pdf_v5_aes256(
+                &mut doc,
+                "test-password",
+                "placeholder-password",
+                inline_encrypt_dict,
+            );
+            let pdf_path = temp.path().join(filename);
+            doc.save(&pdf_path).unwrap();
+
+            let err = extract_pdf_attachment_text(
+                &pdf_path,
+                MAX_ATTACHMENT_CHARS_PER_FILE,
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_ATTACHMENT,
+                "expected INVALID_ATTACHMENT for {filename}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn returns_empty_string_for_unencrypted_empty_text_pdf() {
+        let mut doc = build_test_pdf(vec![(None, vec![], false)]);
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("empty-unencrypted.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let extracted = extract_pdf_attachment_text(
+            &pdf_path,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(extracted, "");
+    }
+
+    #[test]
+    fn known_binary_extensions_include_odp() {
+        assert!(is_known_binary_extension("odp"));
+        assert!(is_known_binary_extension("odt"));
+        assert!(is_known_binary_extension("ods"));
+    }
+
+    #[tokio::test]
+    async fn legacy_odp_attachment_falls_back_to_metadata_only_on_conversion_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let odp_path = temp.path().join("broken-deck.odp");
+        std::fs::write(&odp_path, b"not a valid odp archive").unwrap();
+
+        let attachment = crate::agents::models::AgentAttachment {
+            path: odp_path.to_string_lossy().into_owned(),
+            grant_id: "test-grant".to_owned(),
+            name: "broken-deck.odp".to_owned(),
+            source: crate::agents::models::AttachmentSource::Picker,
+        };
+        let cancellation = CancellationToken::new();
+        let output = render_attachment_at_path(
+            &odp_path,
+            &attachment,
+            MAX_ATTACHMENT_CHARS_PER_FILE,
+            &cancellation,
+        )
+        .await
+        .expect("legacy conversion failure should fall back to metadata-only");
+
+        assert!(
+            output.contains("status=\"metadata-only\""),
+            "expected metadata-only fallback, got: {output}"
+        );
+        assert!(
+            output.contains("broken-deck.odp"),
+            "expected file name in fallback, got: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_attachment_preparation_times_out_and_drops_stalled_future() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let cancellation = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+
+        let err = await_legacy_attachment_preparation_with_timeout(
+            async move {
+                let _guard = flag;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<Vec<u8>, AppError>(Vec::new())
+            },
+            Duration::from_millis(50),
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code, crate::error::codes::ATTACHMENT_TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "legacy attachment preparation timeout waited too long: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "stalled legacy preparation future was not dropped on timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_attachment_preparation_honors_cancellation_and_normal_completion() {
+        let cancellation = CancellationToken::new();
+        let trigger = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            trigger.cancel();
+        });
+
+        let err = await_legacy_attachment_preparation_with_timeout(
+            async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<Vec<u8>, AppError>(Vec::new())
+            },
+            Duration::from_secs(20),
+            &cancellation,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::CANCELLED);
+
+        let active_token = CancellationToken::new();
+        let bytes = await_legacy_attachment_preparation_with_timeout(
+            async { Ok::<Vec<u8>, AppError>(b"converted-ooxml".to_vec()) },
+            Duration::from_secs(20),
+            &active_token,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"converted-ooxml");
+    }
+
+    #[tokio::test]
+    async fn zero_budget_enforces_limits_grants_and_emits_omitted_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, attachment) = test_attachment(&files, owner, temp.path(), "note.txt", "hello");
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![attachment.clone()]),
+        };
+
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        // Valid attachment with zero budget emits a compact <omitted_attachments> note.
+        let note = runtime
+            .attachment_context(owner, "conv-zero", &message, &files, 0, &cancellation)
+            .await
+            .unwrap();
+        assert!(
+            note.contains("<omitted_attachments") && note.contains("note.txt"),
+            "expected compact <omitted_attachments> note, got:\n{note}"
+        );
+
+        // Exceeding MAX_ATTACHMENTS_PER_MESSAGE is rejected even when budget is 0.
+        let too_many = ChatMessage {
+            role: ChatRole::User,
+            content: String::new(),
+            attachments: Some(vec![attachment.clone(); MAX_ATTACHMENTS_PER_MESSAGE + 1]),
+        };
+        let err = runtime
+            .attachment_context(owner, "conv-zero", &too_many, &files, 0, &cancellation)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::TOO_MANY_ATTACHMENTS);
+
+        // Revoked grant is rejected even when budget is 0.
+        files.access.revoke(owner, &attachment.grant_id);
+        let err = runtime
+            .attachment_context(owner, "conv-zero", &message, &files, 0, &cancellation)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::codes::ACCESS_DENIED);
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_attachment_extension_and_mime() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+
+        let write_and_grant = |file_name: &str, bytes: &[u8], declared_name: &str| {
+            let path = temp.path().join(file_name);
+            std::fs::write(&path, bytes).unwrap();
+            let granted = files
+                .access
+                .grant_existing(
+                    owner,
+                    &path,
+                    false,
+                    crate::files::access::GrantSource::Attachment,
+                )
+                .unwrap();
+            crate::agents::models::AgentAttachment {
+                path: granted.path,
+                grant_id: granted.grant_id,
+                name: declared_name.to_owned(),
+                source: crate::agents::models::AttachmentSource::Picker,
+            }
+        };
+
+        // 1. Plain text disguised as .pdf.
+        let fake_pdf = write_and_grant("fake.pdf", b"not really a pdf document", "fake.pdf");
+        // 2. Plain text disguised as .docx.
+        let fake_docx = write_and_grant("fake.docx", b"plain text inside docx", "fake.docx");
+        // 3. PNG magic bytes disguised as .txt.
+        let spoofed_txt = write_and_grant(
+            "spoofed.txt",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            "spoofed.txt",
+        );
+        // 4. ELF binary header disguised as .txt.
+        let elf_txt = write_and_grant(
+            "binary.txt",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            "binary.txt",
+        );
+        // 5. Declared attachment name extension mismatches resolved path extension.
+        let name_mismatch = write_and_grant("real.pdf", b"%PDF-1.4\n%%EOF\n", "disguised.txt");
+
+        for (label, bad_attachment) in [
+            ("fake.pdf", fake_pdf),
+            ("fake.docx", fake_docx),
+            ("spoofed.txt", spoofed_txt),
+            ("binary.txt", elf_txt),
+            ("name_mismatch", name_mismatch),
+        ] {
+            let msg = ChatMessage {
+                role: ChatRole::User,
+                content: "inspect".to_owned(),
+                attachments: Some(vec![bad_attachment]),
+            };
+            // Must reject both at normal budget and at zero budget.
+            for budget in [4096, 0] {
+                let err = runtime
+                    .attachment_context(owner, "conv-mime", &msg, &files, budget, &cancellation)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.code,
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "{label} with budget {budget} should fail with invalid-attachment, got {err:?}"
+                );
+            }
+        }
+
+        // Plain text starting with ASCII "MZ" must NOT false-positive as a PE executable.
+        let valid_mz_txt =
+            write_and_grant("mz-note.txt", b"MZ is a plain text prefix", "mz-note.txt");
+        let valid_msg = ChatMessage {
+            role: ChatRole::User,
+            content: "inspect".to_owned(),
+            attachments: Some(vec![valid_mz_txt]),
+        };
+        let rendered = runtime
+            .attachment_context(owner, "conv-mime", &valid_msg, &files, 4096, &cancellation)
+            .await
+            .unwrap();
+        assert!(rendered.contains("MZ is a plain text prefix"));
     }
 
     #[test]
