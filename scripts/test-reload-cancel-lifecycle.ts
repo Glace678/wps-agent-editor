@@ -74,9 +74,13 @@ function verifyReloadAndUnmountSourceWiring(): void {
   assert.ok(confirmPos > cancelPos, 'cancelActiveAgentRunBeforeReload() must run before confirmReload(force)')
 
   const sidebarSource = readFileSync(resolve(root, 'src/components/agent/AgentSidebar.tsx'), 'utf8')
-  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?pendingStreamDeltasRef\.current\.clear\(\)[\s\S]*?\},\s*\[flushPendingCollaborationEvents\]\)/.exec(sidebarSource)
+  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?cleanupAgentSidebarOnUnmount\([\s\S]*?flushPendingStreamDeltas[\s\S]*?\},\s*\[flushPendingCollaborationEvents,\s*flushPendingStreamDeltas\]\)/.exec(sidebarSource)
   assert.ok(unmountMatch, 'AgentSidebar unmount cleanup effect must exist')
   const unmountBlock = unmountMatch[0]
+  assert.ok(
+    !unmountBlock.includes('pendingStreamDeltasRef.current.clear()'),
+    'AgentSidebar unmount cleanup must flush buffered deltas instead of clearing them',
+  )
   assert.ok(
     unmountBlock.includes('useAgentStore.getState().activeRunId'),
     'AgentSidebar unmount cleanup must read activeRunId from useAgentStore',
@@ -88,6 +92,10 @@ function verifyReloadAndUnmountSourceWiring(): void {
   assert.ok(
     unmountBlock.includes('desktopApi.agents.cancel('),
     'AgentSidebar unmount cleanup must cancel activeRunId via desktopApi.agents.cancel',
+  )
+  assert.ok(
+    unmountBlock.includes('setIsRunning(') && unmountBlock.includes('setIsStopping('),
+    'AgentSidebar unmount cleanup must reset isRunning and isStopping',
   )
 }
 

@@ -410,6 +410,18 @@ export function updateAnnotationGeometry(
   }
 }
 
+function resolveExistingTextAppearanceRotation(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfTextAnnotationRecord,
+): PdfTextAnnotationRecord {
+  if (record.appearanceRotation !== undefined) return record
+  const existing = readWaeRecord(page, pageIndex, annotation, false)
+  if (existing?.appearanceRotation === undefined) return record
+  return { ...record, appearanceRotation: existing.appearanceRotation }
+}
+
 export function upsertTextAnnotation(
   state: OpenDocumentState,
   record: PdfTextAnnotationRecord,
@@ -424,7 +436,8 @@ export function upsertTextAnnotation(
       const existing = findAnnotationOnPage(page, record.pageIndex, record.id)
       if (existing) {
         try {
-          applyTextAppearance(state, page, existing, record, fontData, auxFonts)
+          const resolved = resolveExistingTextAppearanceRotation(page, record.pageIndex, existing, record)
+          applyTextAppearance(state, page, existing, resolved, fontData, auxFonts)
         } finally {
           destroyObject(existing)
         }
@@ -447,7 +460,8 @@ export function upsertTextAnnotation(
   const located = findEditableAnnotation(state, record.id, record.pageIndex)
   if (located) {
     try {
-      applyTextAppearance(state, located.page, located.annotation, record, fontData, auxFonts)
+      const resolved = resolveExistingTextAppearanceRotation(located.page, located.pageIndex, located.annotation, record)
+      applyTextAppearance(state, located.page, located.annotation, resolved, fontData, auxFonts)
       return located.pageIndex
     } finally {
       destroyObject(located.annotation)

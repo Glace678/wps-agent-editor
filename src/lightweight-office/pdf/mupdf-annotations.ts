@@ -540,6 +540,7 @@ function inspectDocumentPages(state: OpenDocumentState): {
           index: pageIndex,
           width: bounds[2] - bounds[0],
           height: bounds[3] - bounds[1],
+          rotation: getPageRotation(page),
         })
         if (!hasSignatures) {
           const widgets = page.getWidgets()
@@ -594,6 +595,7 @@ export function listPages(state: OpenDocumentState): PdfPageInfo[] {
         index: pageIndex,
         width: bounds[2] - bounds[0],
         height: bounds[3] - bounds[1],
+        rotation: getPageRotation(page),
       })
     } finally {
       destroyObject(page)

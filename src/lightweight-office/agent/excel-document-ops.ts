@@ -602,6 +602,29 @@ function recalculateSheets(
   }
 }
 
+export interface ExcelVirtualCellStateLike {
+  readonly isFormula: boolean
+  readonly formula?: string
+  readonly value: unknown
+}
+
+export type ExcelVirtualCellLookup = (
+  sheetName: string,
+  row: number,
+  col: number,
+) => ExcelVirtualCellStateLike | undefined
+
+export interface ResolvedExcelWriteSummary {
+  sheetName: string
+  sheetId?: string
+  row: number
+  col: number
+  ref: string
+  value: unknown
+  isFormula: boolean
+  normalizedFormula?: string
+}
+
 function resolveSingleWrite(
   workbook: WorkbookInstance,
   item: {
@@ -614,6 +637,7 @@ function resolveSingleWrite(
     allowOverwriteFormula?: boolean
   },
   defaultSheet?: string,
+  lookupVirtualCell?: ExcelVirtualCellLookup,
 ): ResolvedCellWrite | { error: string; existingFormula?: string; ref?: string; anchorRef?: string } {
   let row: number
   let col: number
@@ -661,7 +685,10 @@ function resolveSingleWrite(
   const classifiedValue = classifyExcelWriteValue(value)
 
   if (!allowOverwriteFormula && !classifiedValue.isFormula) {
-    const existingFormula = readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
+    const virtualCell = lookupVirtualCell?.(sheetRes.name, row, col)
+    const existingFormula = virtualCell !== undefined
+      ? (virtualCell.isFormula ? (virtualCell.formula ?? String(virtualCell.value ?? '')) : null)
+      : readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
     if (existingFormula) {
       return {
         error: `FORMULA_OVERWRITE_BLOCKED: ${sheetRes.name}!${ref} contains formula "${existingFormula}". Pass allowOverwriteFormula: true to overwrite it.`,
@@ -769,19 +796,45 @@ export interface ExcelCellRollbackEntry {
   previousValue: CellRollbackSnapshot
 }
 
-export function validateExcelBatchCommand(
+function makeLocalOverlayKey(sheetName: string, row: number, col: number): string {
+  return `${sheetName.toLowerCase()}:${row}:${col}`
+}
+
+export function resolveExcelBatchWrites(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
-): string | null {
+  lookupVirtualCell?: ExcelVirtualCellLookup,
+): { ok: true; writes: ResolvedExcelWriteSummary[] } | { ok: false; error: string } {
   if (command.action === 'setCellValue') {
-    const resolved = resolveSingleWrite(workbook, command)
-    return 'error' in resolved ? resolved.error : null
+    const resolved = resolveSingleWrite(workbook, command, undefined, lookupVirtualCell)
+    if ('error' in resolved) return { ok: false, error: resolved.error }
+    const classified = classifyExcelWriteValue(resolved.value)
+    return {
+      ok: true,
+      writes: [{
+        sheetName: resolved.sheetName,
+        sheetId: resolved.sheetId,
+        row: resolved.row,
+        col: resolved.col,
+        ref: resolved.ref,
+        value: resolved.value,
+        isFormula: classified.isFormula,
+        normalizedFormula: classified.normalizedFormula,
+      }],
+    }
   }
   if (command.action === 'setCells') {
     const items = Array.isArray(command.cells) ? command.cells : []
     if (items.length === 0) {
-      return 'set_cells requires a non-empty cells array'
+      return { ok: false, error: 'set_cells requires a non-empty cells array' }
     }
+    const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+    const combinedLookup: ExcelVirtualCellLookup = (sheetName, row, col) => {
+      const local = localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
+      if (local !== undefined) return local
+      return lookupVirtualCell?.(sheetName, row, col)
+    }
+    const writes: ResolvedExcelWriteSummary[] = []
     for (let i = 0; i < items.length; i++) {
       const resolved = resolveSingleWrite(
         workbook,
@@ -790,14 +843,40 @@ export function validateExcelBatchCommand(
           allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
         },
         command.sheet,
+        combinedLookup,
       )
       if ('error' in resolved) {
-        return `Cell #${i + 1}: ${resolved.error}`
+        return { ok: false, error: `Cell #${i + 1}: ${resolved.error}` }
       }
+      const classified = classifyExcelWriteValue(resolved.value)
+      localOverlay.set(makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col), {
+        isFormula: classified.isFormula,
+        formula: classified.normalizedFormula,
+        value: classified.writeValue,
+      })
+      writes.push({
+        sheetName: resolved.sheetName,
+        sheetId: resolved.sheetId,
+        row: resolved.row,
+        col: resolved.col,
+        ref: resolved.ref,
+        value: resolved.value,
+        isFormula: classified.isFormula,
+        normalizedFormula: classified.normalizedFormula,
+      })
     }
-    return null
+    return { ok: true, writes }
   }
-  return null
+  return { ok: true, writes: [] }
+}
+
+export function validateExcelBatchCommand(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+  lookupVirtualCell?: ExcelVirtualCellLookup,
+): string | null {
+  const res = resolveExcelBatchWrites(workbook, command, lookupVirtualCell)
+  return res.ok ? null : res.error
 }
 
 export function captureExcelCommandRollbackEntries(
@@ -1036,6 +1115,11 @@ export function setExcelCellsBatch(
   }
 
   // Validate all writes before mutating so a single bad ref or formula guard fails atomically.
+  // Track touched cells in a lightweight local overlay so chained writes on the same cell
+  // (e.g. clearing a formula with allowOverwriteFormula: true, then updating the value) succeed.
+  const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+  const lookupLocal: ExcelVirtualCellLookup = (sheetName, row, col) =>
+    localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
   const resolvedWrites: ResolvedCellWrite[] = []
   for (let i = 0; i < items.length; i++) {
     const resolved = resolveSingleWrite(
@@ -1045,6 +1129,7 @@ export function setExcelCellsBatch(
         allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
       },
       command.sheet,
+      lookupLocal,
     )
     if ('error' in resolved) {
       return {
@@ -1057,6 +1142,12 @@ export function setExcelCellsBatch(
         ...(resolved.anchorRef ? { anchorRef: resolved.anchorRef } : {}),
       }
     }
+    const classified = classifyExcelWriteValue(resolved.value)
+    localOverlay.set(makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col), {
+      isFormula: classified.isFormula,
+      formula: classified.normalizedFormula,
+      value: classified.writeValue,
+    })
     resolvedWrites.push(resolved)
   }
 

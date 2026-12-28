@@ -601,6 +601,15 @@ export function registerMonacoDocumentActions(
   return descriptors.map((descriptor) => editor.addAction(descriptor))
 }
 
+export function readMonacoAlternativeVersionId(
+  model: monaco.editor.ITextModel | null | undefined,
+): number | null {
+  if (!model || model.isDisposed()) return null
+  return typeof model.getAlternativeVersionId === 'function'
+    ? model.getAlternativeVersionId()
+    : null
+}
+
 interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
   editorHostRef: React.RefObject<HTMLDivElement>
   language: CodeLanguageDefinition|null
@@ -611,9 +620,11 @@ interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
   nonUtf8Ref: React.MutableRefObject<boolean>
   baselineStatRef: React.MutableRefObject<FileBaselineStat | null>
   suppressDirtyRef: React.MutableRefObject<boolean>
+  savedAlternativeVersionIdRef: React.MutableRefObject<number | null>
   editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>
   decorationsRef: React.MutableRefObject<monaco.editor.IEditorDecorationsCollection | null>
   onDirtyRef: React.MutableRefObject<() => void>
+  onDirtyChangeRef?: React.MutableRefObject<((dirty: boolean) => void) | undefined>
   setCursor: React.Dispatch<React.SetStateAction<{ line: number; column: number; }>>
   setContextMenu: React.Dispatch<React.SetStateAction<{ x: number; y: number; } | null>>
   debuggable: boolean
@@ -692,8 +703,8 @@ export function installMonacoWheelZoom(
 
 export function useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
-    baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
+    baselineStatRef, suppressDirtyRef, savedAlternativeVersionIdRef, editorRef,
+    decorationsRef, onDirtyRef, onDirtyChangeRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
 }: MonacoDocumentOptions) {
@@ -738,10 +749,15 @@ export function useMonacoDocument({
       releasedModel = true
       const currentModel = retainedModel
       retainedModel = null
+      const currentVersionId = readMonacoAlternativeVersionId(currentModel)
+      const isDirtyAtRelease =
+        savedAlternativeVersionIdRef.current !== null && currentVersionId !== null
+          ? currentVersionId !== savedAlternativeVersionIdRef.current
+          : dirtyDuringMount
       releaseManagedMonacoModel({
         model: currentModel,
         cacheKey,
-        dirty: dirtyDuringMount,
+        dirty: isDirtyAtRelease,
         nonUtf8: nonUtf8Ref.current,
         stat: loadedStat,
         bytes: loadedBytes,
@@ -832,6 +848,8 @@ export function useMonacoDocument({
 
         modelRef.current = model
         baselineStatRef.current = loadedStat
+        savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
+        dirtyDuringMount = false
         documentBridge.setPlainText(model.getValue(), filePath, 'system')
         const currentFontSize = fontSizeRef.current
         const initialAnimationOptions = resolveMonacoAnimationOptions({
@@ -911,9 +929,15 @@ export function useMonacoDocument({
         disposables.push(
           editor.onDidChangeModelContent(() => {
             if (suppressDirtyRef.current) return
-            dirtyDuringMount = true
+            const currentVersionId = readMonacoAlternativeVersionId(model)
+            const nextDirty =
+              savedAlternativeVersionIdRef.current !== null && currentVersionId !== null
+                ? currentVersionId !== savedAlternativeVersionIdRef.current
+                : true
+            dirtyDuringMount = nextDirty
             documentBridge.setPlainText(model.getValue(), filePath)
-            onDirtyRef.current()
+            if (onDirtyChangeRef?.current) onDirtyChangeRef.current(nextDirty)
+            else if (nextDirty) onDirtyRef.current()
           }),
           editor.onDidChangeCursorPosition((event) => {
             setCursor({ line: event.position.lineNumber, column: event.position.column })
