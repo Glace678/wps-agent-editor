@@ -91,7 +91,7 @@ pub async fn files_list(
     .await
 }
 
-fn resolve_open_target(
+pub(crate) fn resolve_open_target(
     access: &crate::files::access::AccessRegistry,
     owner: &str,
     path: &str,
@@ -533,7 +533,10 @@ pub(super) fn resolve_session_path(
     // and legacy .doc/.odt -> .docx saves switch the active tab to the newly
     // saved path while still holding its SaveDialog grant (and the check below
     // verifies the file actually exists on disk).
-    if matches!(source, GrantSource::Attachment | GrantSource::Startup) {
+    if matches!(
+        source,
+        GrantSource::Attachment | GrantSource::Startup | GrantSource::DragDrop
+    ) {
         return Err(AppError::new(
             crate::error::codes::ACCESS_DENIED,
             "Attachment and transient startup grants cannot be persisted in the file session",

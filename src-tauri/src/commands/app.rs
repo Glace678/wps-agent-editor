@@ -197,6 +197,7 @@ pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
 pub(crate) const WINDOW_SCALE_FACTOR_CHANGED_EVENT: &str = "app:window-scale-factor-changed";
 pub(crate) const WINDOW_OCCLUDED_EVENT: &str = "app:window-occluded";
 pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";
+pub(crate) const FILES_DROPPED_EVENT: &str = "app:files-dropped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
