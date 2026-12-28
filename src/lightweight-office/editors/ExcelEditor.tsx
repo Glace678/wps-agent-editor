@@ -26,7 +26,12 @@ import {
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { confirmDialog } from '@/platform/dialogs'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
-import { authoredCells } from '../utils/excel-cell-data'
+import { isSamePath } from '@/lib/path'
+import {
+  isLoadedExcelWorkbookCurrent,
+  resolveExcelWorkbookData,
+  type LoadedExcelWorkbook,
+} from '../utils/excel-workbook-identity'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
 import {
   DEFAULT_SPREADSHEET_FONT_SIZE,
@@ -376,7 +381,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const onReadyRef = useRef(onReady)
   const onSaveSuccessRef = useRef(onSaveSuccess)
   const translationRef = useRef(t)
-  const [sheets, setSheets] = useState<Sheet[] | null>(null)
+  const [loadedWorkbook, setLoadedWorkbook] = useState<LoadedExcelWorkbook | null>(null)
+  const loadedWorkbookRef = useRef<LoadedExcelWorkbook | null>(null)
+  loadedWorkbookRef.current = loadedWorkbook
+  const targetIdentityRef = useRef({ filePath, reloadToken })
+  targetIdentityRef.current = { filePath, reloadToken }
+  const sheets = isLoadedExcelWorkbookCurrent(loadedWorkbook, filePath, reloadToken)
+    ? loadedWorkbook.sheets
+    : null
   const watchInitialEditsRef = useRef(true)
   const [loadError, setLoadError] = useState<AppError | null>(null)
   const [devicePixelRatio, setDevicePixelRatio] = useState(getCappedExcelDevicePixelRatio)
@@ -536,7 +548,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   useEffect(() => {
     let cancelled = false
-    setSheets(null)
+    loadedWorkbookRef.current = null
+    setLoadedWorkbook(null)
     setLoadError(null)
     setUnsupportedChartCount(0)
     setChartWarningDismissed(false)
@@ -640,7 +653,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         lastContentSnapshotRef.current = loaded
         // Provisional baseline until Fortune expands the model after mount.
         baselineFingerprintRef.current = provisionalFingerprint
-        setSheets(loaded)
+        const nextWorkbook: LoadedExcelWorkbook = {
+          path: filePath,
+          reloadToken,
+          sheets: loaded,
+        }
+        loadedWorkbookRef.current = nextWorkbook
+        setLoadedWorkbook(nextWorkbook)
       } catch (err) {
         console.error('[ExcelEditor] 加载错误:', err)
         if (!cancelled) {
@@ -654,6 +673,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     return () => {
       cancelled = true
       loadGenerationRef.current += 1
+      loadedWorkbookRef.current = null
       sheetsRef.current = []
       lastContentSnapshotRef.current = null
       workbookMetadataRef.current = undefined
@@ -967,6 +987,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // Only mark dirty when workbook *content* diverges from the saved baseline �?
   // selection / click / layout onChange must not light the tab dirty dot.
   const handleChange = useCallback((data: Sheet[]) => {
+    const targetIdentity = targetIdentityRef.current
+    if (
+      !isSamePath(targetIdentity.filePath, filePath)
+      || targetIdentity.reloadToken !== reloadToken
+      || !isLoadedExcelWorkbookCurrent(loadedWorkbookRef.current, filePath, reloadToken)
+    ) {
+      return
+    }
     sheetsRef.current = data
     activeCellColorSyncRef.current()
     const contentReferencesUnchanged = excelSheetsShareContentReferences(
@@ -995,10 +1023,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     if (dirtyReportedRef.current) return
     if (contentReferencesUnchanged && dirtyCheckTimerRef.current === null) return
     scheduleDirtyCheck()
-  }, [applyGuardState, cancelPendingAgentEcho, readGuardState, scheduleDirtyCheck])
+  }, [applyGuardState, cancelPendingAgentEcho, filePath, readGuardState, reloadToken, scheduleDirtyCheck])
 
   const handleInitialOperations = useCallback((operations: Op[]) => {
     if (!watchInitialEditsRef.current || !suppressDirtyRef.current) return
+    if (!isLoadedExcelWorkbookCurrent(
+      loadedWorkbookRef.current,
+      targetIdentityRef.current.filePath,
+      targetIdentityRef.current.reloadToken,
+    )) return
     // Fortune uses noHistory for workbook hydration. Regular keyboard/paste/
     // toolbar transactions report real content patches, not selection alone.
     if (!operations.some(({ id, path, op }) =>
@@ -1033,6 +1066,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const handleWorkbookRef = useCallback((api: WorkbookInstance | null) => {
     workbookRef.current = api
     if (!api) return
+    if (!isLoadedExcelWorkbookCurrent(loadedWorkbookRef.current, filePath, reloadToken)) {
+      workbookRef.current = null
+      return
+    }
     documentBridge.setExcel(api, filePath)
     const nextGuard = readGuardState()
     if (!attachWorkbookForKey(nextGuard, workbookKey)) return
@@ -1072,6 +1109,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     cancelPendingDirtyCheck,
     filePath,
     readGuardState,
+    reloadToken,
     workbookKey,
   ])
 
@@ -1235,24 +1273,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   // Preserve live unsaved edits across a workbookLanguage remount: Fortune's
   // initSheetData populates `data` from `celldata`, so live sheets must be
   // projected back to `celldata` with `data: undefined` before remounting.
-  const workbookData = useMemo(() => {
-    if (!sheets) return null
-    if (!readyRef.current) return sheets
-    const liveSheets = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
-    if (!liveSheets?.length) return sheets
-    return liveSheets.map((sheet) => {
-      const rest: Sheet = { ...sheet, celldata: authoredCells(sheet) }
-      delete rest.data
-      const sel = rest.luckysheet_select_save
-      const hasValidFocus = Array.isArray(sel)
-        && sel.length > 0
-        && sel.every((entry) => entry && entry.row_focus != null && entry.column_focus != null)
-      if (!hasValidFocus) delete rest.luckysheet_select_save
-      return rest
-    })
-  // Only re-snapshot when loaded sheets or workbookLanguage trigger a mount.
+  // Identity guard blocks cross-document mounting before load useEffect runs.
+  const workbookData = useMemo(() => resolveExcelWorkbookData({
+    loadedWorkbook,
+    filePath,
+    reloadToken,
+    ready: readyRef.current,
+    liveSheets: workbookRef.current?.getAllSheets?.() ?? sheetsRef.current,
+  // Only re-snapshot when loadedWorkbook, target identity, or workbookLanguage trigger a mount.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sheets, workbookLanguage])
+  }), [loadedWorkbook, filePath, reloadToken, workbookLanguage])
 
   if (loadError) {
     const loadErrorMessage = loadError.code === 'dependency-missing'

@@ -99,6 +99,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-unsupported-charts.ts',
   'test-excel-validation-dropdown-roundtrip.ts',
   'test-excel-viewport-lifecycle.ts',
+  'test-excel-workbook-identity.ts',
   'test-file-cache-toctou-and-invalidation.ts',
   'test-file-hover-card-border.mjs',
   'test-file-list-row-hover-border.mjs',

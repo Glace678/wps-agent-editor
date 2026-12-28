@@ -1952,7 +1952,7 @@ async function verifyExcelHandleReceiptsAndSettleWindowEdits(): Promise<void> {
   assert.doesNotMatch(excelEditorSrc, /mountedWorkbookRef/)
   assert.match(
     excelEditorSrc,
-    /const handleWorkbookRef = useCallback\(\(api: WorkbookInstance \| null\) => \{\s*workbookRef\.current = api\s*if \(!api\) return\s*documentBridge\.setExcel\(api, filePath\)/,
+    /const handleWorkbookRef = useCallback\(\(api: WorkbookInstance \| null\) => \{\s*workbookRef\.current = api\s*if \(!api\) return\s*(?:if \(!isLoadedExcelWorkbookCurrent\(loadedWorkbookRef\.current, filePath, reloadToken\)\) \{\s*workbookRef\.current = null\s*return\s*\}\s*)?documentBridge\.setExcel\(api, filePath\)/,
   )
   assert.match(
     excelEditorSrc,
