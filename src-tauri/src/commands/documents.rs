@@ -350,7 +350,7 @@ pub async fn documents_save_text(
     let history_warning = state
         .files
         .history
-        .write_with_snapshot(&path, &data)
+        .write_with_snapshot_owned(&path, data)
         .await?;
     Ok(save_document_response(history_warning))
 }
