@@ -33,6 +33,7 @@ export const STRUCTURAL_TESTS = [
   'test-code-editor-zoom-and-animations.ts',
   'test-code-file-tab-visuals.ts',
   'test-collaboration-events-cap.ts',
+  'test-collaboration-history-isolation.ts',
   'test-collaboration-stream-batching.ts',
   'test-command-contract-drift.ts',
   'test-ctrl-w-close-tab.mjs',

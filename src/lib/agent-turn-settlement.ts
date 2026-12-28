@@ -1,8 +1,29 @@
 import { AppError, errorMessage } from '@/platform/app-error'
-import type { ChatMessage } from '@/types/agent'
+import type { AgentCollaborationEvent, ChatMessage } from '@/types/agent'
 import type { ConversationMessage } from '@/types/generated'
 
 export type TaskStatusTone = 'idle' | 'running' | 'success' | 'stopped' | 'error'
+
+export type AgentRunMode = 'single' | 'collaboration'
+
+export type AgentEventRouteTarget = 'collaboration' | 'single-stream' | 'ignore'
+
+/**
+ * Routes incoming agent events strictly by execution mode so multi-agent
+ * collaboration frames never enter single-agent stream buffers.
+ */
+export function routeAgentEventTarget(
+  mode: AgentRunMode,
+  event: Pick<AgentCollaborationEvent, 'type' | 'agentId' | 'content'>,
+): AgentEventRouteTarget {
+  if (mode === 'collaboration') {
+    return 'collaboration'
+  }
+  if (event.type === 'agent-stream' && Boolean(event.agentId) && Boolean(event.content)) {
+    return 'single-stream'
+  }
+  return 'ignore'
+}
 
 export interface ResolvedAgentError {
   error: AppError

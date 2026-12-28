@@ -7,7 +7,7 @@ import type {
   ConversationSummary,
 } from '@/types/generated'
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
-import type { TaskStatusTone } from '@/lib/agent-turn-settlement'
+import type { AgentRunMode, TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
 
@@ -244,6 +244,7 @@ interface AgentState {
   isImportingCodex: boolean
   isRunning: boolean
   activeRunId: string | null
+  activeRunMode: AgentRunMode | null
   isStopping: boolean
   taskStatus: string
   taskStatusTone: TaskStatusTone
@@ -275,7 +276,7 @@ interface AgentState {
   setCodexImportResult: (result: CodexImportResult | null) => void
   setIsImportingCodex: (value: boolean) => void
   setIsRunning: (v: boolean) => void
-  setActiveRunId: (runId: string | null) => void
+  setActiveRunId: (runId: string | null, mode?: AgentRunMode) => void
   setIsStopping: (v: boolean) => void
   setTaskStatus: (status: string, tone?: TaskStatusTone, options?: { retryable?: boolean }) => void
   setDraft: (agentId: string, value: string) => void
@@ -417,6 +418,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   isImportingCodex: false,
   isRunning: false,
   activeRunId: null,
+  activeRunMode: null,
   isStopping: false,
   taskStatus: '',
   taskStatusTone: 'idle',
@@ -468,7 +470,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
     }),
   appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content || isStaleStreamRun(state.activeRunId, runId)) return state
+    if (!content || state.activeRunMode === 'collaboration' || isStaleStreamRun(state.activeRunId, runId)) {
+      return state
+    }
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -491,7 +495,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
   }),
   appendAssistantStreamBatch: (entries) => set((state) => {
-    if (entries.length === 0) return state
+    if (entries.length === 0 || state.activeRunMode === 'collaboration') return state
     let nextMessages: Record<string, ChatMessage[]> | null = null
     const touchedAgentIds = new Set<string>()
     const now = Date.now()
@@ -709,14 +713,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   setCodexImportResult: (codexImportResult) => set({ codexImportResult }),
   setIsImportingCodex: (isImportingCodex) => set({ isImportingCodex }),
   setIsRunning: (v) => set({ isRunning: v }),
-  setActiveRunId: (runId) => set((state) => {
+  setActiveRunId: (runId, mode) => set((state) => {
     if (state.activeRunId && state.activeRunId !== runId) {
       markRunClosed(state.activeRunId)
     }
     if (runId) {
-      closedRunIds.delete(runId)
+      if (mode === 'collaboration') {
+        markRunClosed(runId)
+      } else {
+        closedRunIds.delete(runId)
+      }
     }
-    return { activeRunId: runId }
+    return {
+      activeRunId: runId,
+      activeRunMode: runId ? (mode ?? 'single') : null,
+    }
   }),
   setIsStopping: (v) => set({ isStopping: v }),
   setTaskStatus: (status, tone, options) => set({

@@ -32,10 +32,10 @@ import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
 import {
   createStopIntentLatch,
-  formatInvocationStreamKey,
   parseStreamOperationKey,
   persistedMessages,
   resolveAgentError,
+  routeAgentEventTarget,
   settleSingleAgentTurn,
 } from '@/lib/agent-turn-settlement'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
@@ -288,45 +288,48 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
   }, [collaborationMode, ensureProvidersLoaded, showCollaborationConfig])
 
-  const handleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
-    // Skip storing collaboration timeline frames during single-agent chats.
-    if (collaborationModeRef.current !== null) {
-      pendingCollaborationEventsRef.current.push(event)
-      if (typeof requestAnimationFrame === 'function') {
-        if (collaborationFlushRafRef.current === null) {
-          collaborationFlushRafRef.current = requestAnimationFrame(flushPendingCollaborationEvents)
-        }
-      } else {
-        flushPendingCollaborationEvents()
-      }
+  const handleSingleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
+    if (collaborationModeRef.current !== null) return
+    if (routeAgentEventTarget('single', event) !== 'single-stream') return
+    if (!event.agentId || !event.content) return
+    // wps_06 E1: key per invocation so concurrent delegations to the same
+    // peer do not interleave into one bubble. operationId form:
+    // `stream:{agentId}:{invocationToken}:{round}` (right-aligned so colons
+    // inside `agentId` remain intact).
+    const streamKey = parseStreamOperationKey(event.operationId, event.runId)
+    const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
+    const existing = pendingStreamDeltasRef.current.get(bucketKey)
+    if (existing) {
+      existing.content += event.content
+    } else {
+      pendingStreamDeltasRef.current.set(bucketKey, {
+        agentId: event.agentId,
+        streamKey,
+        runId: event.runId,
+        content: event.content,
+      })
     }
-    if (event.type === 'agent-stream' && event.agentId && event.content) {
-      // wps_06 E1: key per invocation so concurrent delegations to the same
-      // peer do not interleave into one bubble. operationId form:
-      // `stream:{agentId}:{invocationToken}:{round}` (right-aligned so colons
-      // inside `agentId` remain intact).
-      const streamKey = parseStreamOperationKey(event.operationId, event.runId)
-      const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
-      const existing = pendingStreamDeltasRef.current.get(bucketKey)
-      if (existing) {
-        existing.content += event.content
-      } else {
-        pendingStreamDeltasRef.current.set(bucketKey, {
-          agentId: event.agentId,
-          streamKey,
-          runId: event.runId,
-          content: event.content,
-        })
+    if (typeof requestAnimationFrame === 'function') {
+      if (streamFlushRafRef.current === null) {
+        streamFlushRafRef.current = requestAnimationFrame(flushPendingStreamDeltas)
       }
-      if (typeof requestAnimationFrame === 'function') {
-        if (streamFlushRafRef.current === null) {
-          streamFlushRafRef.current = requestAnimationFrame(flushPendingStreamDeltas)
-        }
-      } else {
-        flushPendingStreamDeltas()
-      }
+    } else {
+      flushPendingStreamDeltas()
     }
-  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
+  }, [flushPendingStreamDeltas])
+
+  const handleCollaborationEvent = useCallback((event: AgentCollaborationEvent) => {
+    if (collaborationModeRef.current === null) return
+    if (routeAgentEventTarget('collaboration', event) !== 'collaboration') return
+    pendingCollaborationEventsRef.current.push(event)
+    if (typeof requestAnimationFrame === 'function') {
+      if (collaborationFlushRafRef.current === null) {
+        collaborationFlushRafRef.current = requestAnimationFrame(flushPendingCollaborationEvents)
+      }
+    } else {
+      flushPendingCollaborationEvents()
+    }
+  }, [flushPendingCollaborationEvents])
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
@@ -349,7 +352,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     addMessage(activeAgentId, userMessage)
     clearCollaborationEvents()
     setIsRunning(true)
-    setActiveRunId(runId)
+    setActiveRunId(runId, 'single')
     setIsStopping(false)
     setTaskStatus(t('agentUi.processing'), 'running')
 
@@ -373,7 +376,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
             messages: history,
             conversationId,
             runId,
-            onEvent: handleAgentEvent,
+            onEvent: handleSingleAgentEvent,
           })
           return result
         },
@@ -427,7 +430,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleSingleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleLoadConversation = useCallback(async (conversationId: string) => {
     if (!activeAgentId || isRunning || useAgentStore.getState().isRunning) return
@@ -507,7 +510,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setIsRunning(true)
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
-    setActiveRunId(runId)
+    setActiveRunId(runId, 'collaboration')
     setIsStopping(false)
     flushPendingCollaborationEvents()
     clearCollaborationEvents()
@@ -522,28 +525,12 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         runId,
         rootAgentId,
         mode,
-        onEvent: handleAgentEvent,
+        onEvent: handleCollaborationEvent,
       })
       flushPendingCollaborationEvents()
-      flushPendingStreamDeltas()
       if (stopLatchRef.current.isLatched(runId) && pendingCancelRef.current?.runId === runId) {
         await pendingCancelRef.current.promise.catch(() => {})
       }
-      for (const result of results) {
-        completeAssistantStream(
-          result.agentId,
-          formatInvocationStreamKey(result.agentId, result.invocationToken),
-          {
-            role: 'assistant',
-            content: result.response,
-            cacheUsage: result.cacheUsage,
-            providerId: result.providerId,
-            model: result.model,
-          },
-        )
-      }
-      // wps_06 B2: a stopped run may return partial results; missing peers
-      // are settled as cancelled by the finally block.
       const stoppedBeforeCompletion = (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping)
         && !stopLatchRef.current.isAlreadyFinished(runId)
       if (stoppedBeforeCompletion) {
@@ -582,18 +569,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       }
     } finally {
       flushPendingCollaborationEvents()
-      flushPendingStreamDeltas()
       documentBridge.endRun(runId)
-      // wps_06 A4: agents missing from the results (cancelled, failed, or
-      // never reached) keep their streaming bubble until this safety net.
-      const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
-      settleStreamingMessages(runId, wasStopped ? 'cancelled' : 'error')
       stopLatchRef.current.clear(runId)
       setIsRunning(false)
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [addCollaborationEvent, clearCollaborationEvents, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [addCollaborationEvent, clearCollaborationEvents, flushPendingCollaborationEvents, handleCollaborationEvent, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
 
   const handleCloseCollaboration = useCallback(() => {
     flushPendingCollaborationEvents()
@@ -609,8 +591,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     // Latch stop intent for this run so cancel returning alreadyFinished or
     // rejecting cannot clear stop handling before handleSend settles output.
     stopLatchRef.current.latch(targetRunId)
-    flushPendingCollaborationEvents()
-    flushPendingStreamDeltas()
+    if (collaborationModeRef.current !== null) {
+      flushPendingCollaborationEvents()
+    } else {
+      flushPendingStreamDeltas()
+    }
     setIsStopping(true)
     setTaskStatus(t('agentUi.processing'), 'running')
     const cancelPromise = desktopApi.agents.cancel(targetRunId).then((result) => {
