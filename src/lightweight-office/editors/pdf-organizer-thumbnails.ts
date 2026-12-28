@@ -69,6 +69,17 @@ export function setOrganizerThumbnailLru(
   evictOrganizerThumbnailLru(cache, protectedIndices, maxEntries)
 }
 
+export function deleteOrganizerThumbnailLru(
+  cache: Map<number, RenderedOrganizerThumbnail>,
+  pageIndex: number,
+): boolean {
+  const existing = cache.get(pageIndex)
+  if (!existing) return false
+  releaseOrganizerThumbnail(existing)
+  cache.delete(pageIndex)
+  return true
+}
+
 export function clearOrganizerThumbnailLru(
   cache: Map<number, RenderedOrganizerThumbnail>,
 ): boolean {

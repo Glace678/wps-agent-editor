@@ -5,6 +5,7 @@ import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
@@ -24,7 +25,14 @@ import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-in
 import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
-import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
+import {
+  normalizePdfRect,
+  pdfCanonicalToViewRect,
+  pdfSelectionViewRectToCanonicalQuad,
+  pdfViewSize,
+  pdfViewToCanonicalRect,
+  resolvePdfTextAngleForRect,
+} from '../pdf/pdf-coordinates'
 import { computeMatchScrollLeft, computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
 import { openSafePdfExternalUrl } from '../pdf/pdf-links'
 import type { PdfAnnotationRecord, PdfExternalAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMarkupAnnotationRecord, PdfMarkupAnnotationType, PdfMutationResult, PdfNormalizedQuad, PdfNormalizedRect, PdfNoteAnnotationRecord, PdfOutlineItem, PdfPageImage, PdfPageInfo, PdfPageLink, PdfReviewAnnotationPatch, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
@@ -41,17 +49,27 @@ import {
 } from './pdf-view-layout'
 import {
   MAX_STAMP_PREVIEW_URLS,
+  canCommitStampPreview,
+  evictOffscreenStampPreviews,
   evictStampPreviewLru,
+  reconcileInstalledStampPreviews,
   setStampPreviewLru,
+  stampRectDimsKey,
   touchStampPreviewLru,
+  type StampPreviewInFlightToken,
 } from './pdf-stamp-preview-cache'
+import {
+  canCommitTextLayerResponse,
+  invalidateAndRefreshPdfTextLayer,
+  invalidateTextLayersForStructureChange,
+} from './pdf-text-layer-refresh'
 import {
   computeRestoredPdfPageTargets,
   pdfViewStateCache,
   type PdfViewStateSnapshot,
 } from './pdf-view-state-cache'
 import { computePagesGeometryKey, usePdfPageVisibility, type PdfAnchoredPageLock } from './use-pdf-page-visibility'
-import { releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
+import { evictNonVisibleRenderedPages, releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
 import { isBlockedShortcutTarget, usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
@@ -64,7 +82,12 @@ import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelecta
 import { PdfOutlinePanel } from './PdfOutlinePanel'
 import { PdfPageLinkLayer } from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
-import { isReviewAnnotation, PdfAnnotationSidebar, PdfReviewAnnotationOverlay } from './PdfAnnotationSidebar'
+import {
+  isReviewAnnotation,
+  PdfAnnotationSidebar,
+  PdfReviewAnnotationOverlay,
+  type PdfAnnotationSidebarHandle,
+} from './PdfAnnotationSidebar'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage, preparePdfImageBytes } from '../pdf/pdf-image-import'
 import { createPdfPrintController, type PdfPrintController, type PdfPrintProgress } from '../pdf-print'
@@ -78,7 +101,8 @@ import {
 interface PdfViewerProps {
   filePath: string
   onReady: () => void
-  onDirty: () => void
+  onDirty?: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
@@ -190,10 +214,6 @@ export function clampPinnedSelectionSpan(
     }
   }
   return { minPage, maxPage }
-}
-
-function stampRectDimsKey(rect: PdfNormalizedRect): string {
-  return `${Math.round(rect.width * 10000)}x${Math.round(rect.height * 10000)}`
 }
 
 function PdfPageCanvas({
@@ -514,10 +534,127 @@ export function createDeferredPdfUserEditTracker(
   return { recordUserEdit, flush, scheduleFlush, reset, hasPendingUserEdit: () => pending, attach }
 }
 
+export type PdfViewerEvictionClient = Partial<
+  Pick<
+    MuPdfWorkerClient,
+    'cancelRenders' | 'cancelTextLayers' | 'cancelPageLinks' | 'evictOffscreenCaches' | 'trimStore'
+  >
+>
+
+export interface RegisterPdfViewerCacheEvictionOptions {
+  filePath: string
+  clientRef: React.MutableRefObject<PdfViewerEvictionClient | null>
+  getVisiblePages: () => Set<number>
+  getIdleProtectedPages: () => Set<number>
+  getPinnedSelectionSpan: () => PdfPinnedSelectionSpan | null
+  getAnnotations: () => readonly PdfUiAnnotation[]
+  renderedPagesRef: React.MutableRefObject<Map<number, RenderedPage>>
+  inFlightRendersRef: React.MutableRefObject<Map<number, unknown>>
+  textLayersRef: React.MutableRefObject<Map<number, PdfTextLayer>>
+  pageLinksRef: React.MutableRefObject<Map<number, PdfPageLink[]>>
+  previewUrlsRef: React.MutableRefObject<Map<string, string>>
+  previewRectDimsRef: React.MutableRefObject<Map<string, string>>
+  onRenderedPagesChanged: () => void
+  onTextLayersChanged: () => void
+  onPageLinksChanged: () => void
+  onPreviewUrlsChanged: () => void
+  revokeBlobUrl?: (url: string) => void
+}
+
+let nextPdfViewerCacheParticipantSeq = 0
+
+export function registerPdfViewerCacheEviction(
+  options: RegisterPdfViewerCacheEvictionOptions,
+): () => void {
+  nextPdfViewerCacheParticipantSeq += 1
+  const participantId = `pdfViewer:${nextPdfViewerCacheParticipantSeq}:${options.filePath}`
+  const revokeBlobUrl = options.revokeBlobUrl ?? scheduleBlobUrlRevoke
+
+  const evictOutside = (protectedPages: ReadonlySet<number>, cancelAndTrim: boolean): number => {
+    const client = options.clientRef.current
+    const keepPages = [...protectedPages]
+    if (cancelAndTrim) {
+      client?.cancelRenders?.({ keepPages, scope: 'viewport' })
+      client?.cancelTextLayers?.({ keepPages })
+      client?.cancelPageLinks?.({ keepPages })
+      for (const pageIndex of [...options.inFlightRendersRef.current.keys()]) {
+        if (!protectedPages.has(pageIndex)) {
+          options.inFlightRendersRef.current.delete(pageIndex)
+        }
+      }
+    }
+
+    const evictedRendered = evictNonVisibleRenderedPages(
+      options.renderedPagesRef.current,
+      protectedPages,
+      releaseRenderedPage,
+    )
+    if (evictedRendered > 0) {
+      options.onRenderedPagesChanged()
+    }
+
+    const pinnedSpan = options.getPinnedSelectionSpan()
+    let evictedTextLayers = 0
+    for (const pageIndex of [...options.textLayersRef.current.keys()]) {
+      if (protectedPages.has(pageIndex) || isPageInPinnedSpan(pageIndex, pinnedSpan)) continue
+      options.textLayersRef.current.delete(pageIndex)
+      evictedTextLayers += 1
+    }
+    if (evictedTextLayers > 0) {
+      options.onTextLayersChanged()
+    }
+
+    let evictedPageLinks = 0
+    for (const pageIndex of [...options.pageLinksRef.current.keys()]) {
+      if (protectedPages.has(pageIndex)) continue
+      options.pageLinksRef.current.delete(pageIndex)
+      evictedPageLinks += 1
+    }
+    if (evictedPageLinks > 0) {
+      options.onPageLinksChanged()
+    }
+
+    const protectedStampIds = new Set<string>()
+    for (const record of options.getAnnotations()) {
+      if (record.type === 'image' && protectedPages.has(record.pageIndex)) {
+        protectedStampIds.add(record.id)
+      }
+    }
+    const evictedPreviews = evictOffscreenStampPreviews(
+      options.previewUrlsRef.current,
+      protectedStampIds,
+      revokeBlobUrl,
+    )
+    if (evictedPreviews > 0) {
+      for (const id of [...options.previewRectDimsRef.current.keys()]) {
+        if (!options.previewUrlsRef.current.has(id)) {
+          options.previewRectDimsRef.current.delete(id)
+        }
+      }
+      options.onPreviewUrlsChanged()
+    }
+
+    const evictedClientMetadata = client?.evictOffscreenCaches?.(keepPages) ?? 0
+    if (cancelAndTrim) {
+      void client?.trimStore?.(0)?.catch(() => {})
+    }
+    return evictedRendered + evictedTextLayers + evictedPageLinks + evictedPreviews + evictedClientMetadata
+  }
+
+  return registerCacheEvictionParticipant({
+    id: participantId,
+    evictIdle: () => evictOutside(options.getIdleProtectedPages(), false),
+    clear: () => {
+      evictOutside(options.getVisiblePages(), true)
+    },
+  })
+}
+
 export function PdfViewer({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   onRegisterPrint,
@@ -536,6 +673,8 @@ export function PdfViewer({
   const [rotation, setRotation] = useState<PdfRotation>(0)
   const [currentPage, setCurrentPage] = useState(1)
   const [visiblePages, setVisiblePages] = useState<number[]>([])
+  const visiblePagesRef = useRef<number[]>([])
+  visiblePagesRef.current = visiblePages
   const [renderTargets, setRenderTargets] = useState<number[]>([])
   // Repaint-only tick: bumped when the ref-held rendered-page map mutates
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
@@ -590,6 +729,20 @@ export function PdfViewer({
   const [markupColor, setMarkupColor] = useState<string>(PDF_MARKUP_COLORS[0])
   const [selectedOrganizerPages, setSelectedOrganizerPages] = useState<number[]>([])
   const [thumbnailVersion, setThumbnailVersion] = useState(0)
+  const [thumbnailPageVersions, setThumbnailPageVersions] = useState<ReadonlyMap<number, number>>(() => new Map())
+  const invalidateThumbnailPages = useCallback((pageIndices?: readonly number[]) => {
+    if (!pageIndices || pageIndices.length === 0) {
+      setThumbnailVersion((value) => value + 1)
+      return
+    }
+    setThumbnailPageVersions((prev) => {
+      const next = new Map(prev)
+      for (const pageIndex of pageIndices) {
+        next.set(pageIndex, (prev.get(pageIndex) ?? 0) + 1)
+      }
+      return next
+    })
+  }, [])
   const [, setPageLinksVersion] = useState(0)
   const [printProgress, setPrintProgress] = useState<PdfPrintProgress | null>(null)
 
@@ -615,6 +768,7 @@ export function PdfViewer({
   >(null)
   const structureEditedRef = useRef(false)
   const focusPageInputRef = useRef<(() => void) | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const findOpenRef = useRef(false)
   const findEpochRef = useRef(0)
@@ -660,7 +814,8 @@ export function PdfViewer({
   const forcedRerenderRef = useRef(new Set<number>())
   const previewUrlsRef = useRef(new Map<string, string>())
   const previewRectDimsRef = useRef(new Map<string, string>())
-  const inFlightStampPreviewsRef = useRef(new Set<string>())
+  const inFlightStampPreviewsRef = useRef(new Map<string, StampPreviewInFlightToken>())
+  const stampPreviewVersionRef = useRef(new Map<string, number>())
   const previewEpochRef = useRef(0)
   const mountedPagesRef = useRef<Set<number>>(new Set([0, 1, 2]))
   const pagesRef = useRef<PdfPageInfo[]>([])
@@ -723,6 +878,8 @@ export function PdfViewer({
   const freshTextAnnotationsRef = useRef<Set<string>>(new Set())
   // 页面对应的 MuPDF 结构化文字层（懒加载，按可见页缓存）
   const textLayersRef = useRef(new Map<number, PdfTextLayer>())
+  const textLayerRequestSeqRef = useRef(new Map<number, number>())
+  const structureVersionRef = useRef(0)
   const pageLinksRef = useRef(new Map<number, PdfPageLink[]>())
   const outlineLoadedRef = useRef(false)
   const [textLayerVersion, setTextLayerVersion] = useState(0)
@@ -734,6 +891,7 @@ export function PdfViewer({
   // 正在排队的拖拽/缩放几何变更：防止先前的异步 worker 回包把后一次拖拽拉回旧尺寸
   const pendingGeometryRef = useRef(new Map<string, { token: number; rect: PdfNormalizedRect }>())
   const pendingGeometrySeqRef = useRef(0)
+  const annotationSidebarRef = useRef<PdfAnnotationSidebarHandle | null>(null)
 
   const setSelectedAnnotationId = useCallback((annotationId: string | null) => {
     selectedAnnotIdRef.current = annotationId
@@ -773,8 +931,16 @@ export function PdfViewer({
     const original = annotationsRef.current.find((item) => item.id === id)
     return original?.type === 'text' && element.innerText.replace(/\r\n?/g, '\n').replace(/\n+$/, '') !== original.text
   }, [])
+  const hasPendingCommentDraft = useCallback(
+    () => annotationSidebarRef.current?.hasPendingCommentDraft() ?? false,
+    [],
+  )
+  const flushCommentDraft = useCallback(() => {
+    annotationSidebarRef.current?.flushCommentDraft()
+  }, [])
   const hasLocalEdits = useCallback(() => dirtyRef.current || queuedEditsRef.current > 0
-    || Boolean(clientRef.current?.hasUnsettledEdits) || hasUncommittedText(), [hasUncommittedText])
+    || Boolean(clientRef.current?.hasUnsettledEdits) || hasUncommittedText()
+    || hasPendingCommentDraft(), [hasPendingCommentDraft, hasUncommittedText])
   useEffect(() => registerDocumentDirtyProbe(filePath, hasLocalEdits), [filePath, hasLocalEdits])
 
   pagesRef.current = pages
@@ -824,37 +990,23 @@ export function PdfViewer({
     previewEpochRef.current += 1
     inFlightStampPreviewsRef.current.clear()
     previewRectDimsRef.current.clear()
+    stampPreviewVersionRef.current.clear()
     for (const url of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(url)
     previewUrlsRef.current.clear()
   }, [])
 
   const installAnnotations = useCallback((records: PdfAnnotationRecord[]) => {
-    const previousUrls = previewUrlsRef.current
-    const previousDims = previewRectDimsRef.current
-    const nextUrls = new Map<string, string>()
-    const nextDims = new Map<string, string>()
-    const protectedIds = new Set<string>()
-    const mounted = mountedPagesRef.current
+    const { nextUrls, nextDims } = reconcileInstalledStampPreviews({
+      records,
+      mountedPages: mountedPagesRef.current,
+      previousUrls: previewUrlsRef.current,
+      previousDims: previewRectDimsRef.current,
+      versions: stampPreviewVersionRef.current,
+      inFlight: inFlightStampPreviewsRef.current,
+      maxEntries: MAX_STAMP_PREVIEW_URLS,
+    })
     const nextRecords: PdfUiAnnotation[] = records.map((record) => {
       if (record.type !== 'image') return record
-      if (mounted.size === 0 ? record.pageIndex < 3 : mounted.has(record.pageIndex)) {
-        protectedIds.add(record.id)
-      }
-      const dimsKey = stampRectDimsKey(record.rect)
-      let previewUrl: string | undefined
-      if (record.previewPng) {
-        previewUrl = URL.createObjectURL(new Blob([record.previewPng], { type: 'image/png' }))
-      } else {
-        const cachedUrl = previousUrls.get(record.id)
-        const cachedDims = previousDims.get(record.id)
-        if (cachedUrl && (!cachedDims || cachedDims === dimsKey)) {
-          previewUrl = cachedUrl
-        }
-      }
-      if (previewUrl) {
-        nextUrls.set(record.id, previewUrl)
-        nextDims.set(record.id, dimsKey)
-      }
       return {
         id: record.id,
         type: record.type,
@@ -863,13 +1015,6 @@ export function PdfViewer({
         mimeType: record.mimeType,
       }
     })
-    for (const [id, url] of previousUrls) {
-      if (nextUrls.get(id) !== url) scheduleBlobUrlRevoke(url)
-    }
-    evictStampPreviewLru(nextUrls, protectedIds, MAX_STAMP_PREVIEW_URLS)
-    for (const id of [...nextDims.keys()]) {
-      if (!nextUrls.has(id)) nextDims.delete(id)
-    }
     previewUrlsRef.current = nextUrls
     previewRectDimsRef.current = nextDims
     // 未提交的“原文就地编辑”草稿仍在本地：mutation 回包里没有它，需保留以免闪烁丢失
@@ -905,9 +1050,10 @@ export function PdfViewer({
   const setDirty = useCallback((dirty: boolean) => {
     if (dirtyRef.current === dirty) return
     dirtyRef.current = dirty
-    if (dirty) onDirty()
+    if (onDirtyChange) onDirtyChange(dirty)
+    else if (dirty) onDirty?.()
     else onSaveSuccess()
-  }, [onDirty, onSaveSuccess])
+  }, [onDirty, onDirtyChange, onSaveSuccess])
 
   const applyMutationResult = useCallback((result: PdfMutationResult) => {
     if (result.pages) {
@@ -1000,42 +1146,57 @@ export function PdfViewer({
     pageIndex: number,
     priority?: 'high' | 'low',
   ) => {
-    const removed = textLayersRef.current.delete(pageIndex)
-    client.invalidateTextLayer(pageIndex)
-    if (!renderTargetsRef.current.has(pageIndex)) {
-      if (removed) setTextLayerVersion((value) => value + 1)
-      return
-    }
-    void client.loadTextLayer(pageIndex, priority)
-      .then((layer) => {
-        if (clientRef.current !== client) return
-        upsertTextLayerWithLru(pageIndex, layer)
-        setTextLayerVersion((value) => value + 1)
-      })
-      .catch((cause) => {
-        if (cause instanceof MuPdfClientError && cause.code === 'text-layer-cancelled') return
-        if (clientRef.current === client) {
-          console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause)
-        }
-      })
+    void invalidateAndRefreshPdfTextLayer(
+      {
+        getActiveClient: () => clientRef.current,
+        getPageCount: () => pagesRef.current.length,
+        getRenderTargets: () => renderTargetsRef.current,
+        textLayers: textLayersRef.current,
+        requestSeqByPage: textLayerRequestSeqRef.current,
+        getStructureVersion: () => structureVersionRef.current,
+        bumpStructureVersion: () => {
+          structureVersionRef.current += 1
+          return structureVersionRef.current
+        },
+        upsertTextLayer: upsertTextLayerWithLru,
+        onTextLayerUpdated: () => setTextLayerVersion((value) => value + 1),
+        onError: (failedPageIndex, cause) => {
+          console.error('[PdfViewer] text layer reload failed:', failedPageIndex + 1, cause)
+        },
+      },
+      client,
+      pageIndex,
+      priority,
+    )
   }, [upsertTextLayerWithLru])
 
   const invalidatePagesAfterStructureChange = useCallback((client: MuPdfWorkerClient) => {
     clearRenderedPages()
+    clearPreviewUrls()
     selectPageImage(null)
-    textLayersRef.current.clear()
+    const nextStructureVersion = invalidateTextLayersForStructureChange(
+      {
+        textLayers: textLayersRef.current,
+        requestSeqByPage: textLayerRequestSeqRef.current,
+        bumpStructureVersion: () => {
+          structureVersionRef.current += 1
+          return structureVersionRef.current
+        },
+      },
+      client,
+    )
     pageLinksRef.current.clear()
     outlineLoadedRef.current = false
     setOutlineItems([])
     setOutlineVersion((value) => value + 1)
-    client.invalidateAllTextLayers()
     setTextLayerVersion((value) => value + 1)
     setPageLinksVersion((value) => value + 1)
-    setStructureVersion((value) => value + 1)
+    setStructureVersion(nextStructureVersion)
     setThumbnailVersion((value) => value + 1)
+    setPreviewRevision((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
     setSearchRevision((value) => value + 1)
-  }, [clearRenderedPages, selectPageImage])
+  }, [clearPreviewUrls, clearRenderedPages, selectPageImage])
 
   /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转/图片批注：失效相关页并按可见窗口重拉位图、文字层与 Stamp 预览。 */
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
@@ -1235,10 +1396,13 @@ export function PdfViewer({
       setSidebarTab('thumbnails')
       setAnnotationsOpen(false)
       setSelectedOrganizerPages([])
+      setThumbnailPageVersions(new Map())
       setThumbnailVersion((value) => value + 1)
       forcedRerenderRef.current.clear()
       bodyEditedPagesRef.current.clear()
       textLayersRef.current.clear()
+      textLayerRequestSeqRef.current.clear()
+      structureVersionRef.current += 1
       pageLinksRef.current.clear()
       outlineLoadedRef.current = false
       setOutlineItems([])
@@ -1415,6 +1579,40 @@ export function PdfViewer({
 
   latestRenderTargetsRef.current = renderTargets
 
+  useEffect(() => registerPdfViewerCacheEviction({
+    filePath,
+    clientRef,
+    getVisiblePages: () => {
+      if (visiblePagesRef.current.length > 0) return new Set(visiblePagesRef.current)
+      if (pagesRef.current.length > 0) {
+        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+        return new Set([clamped])
+      }
+      return new Set()
+    },
+    getIdleProtectedPages: () => {
+      const protectedPages = new Set(renderTargetsRef.current)
+      for (const pageIndex of visiblePagesRef.current) protectedPages.add(pageIndex)
+      if (protectedPages.size === 0 && pagesRef.current.length > 0) {
+        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+        protectedPages.add(clamped)
+      }
+      return protectedPages
+    },
+    getPinnedSelectionSpan: () => pinnedSelectionSpanRef.current,
+    getAnnotations: () => annotationsRef.current,
+    renderedPagesRef,
+    inFlightRendersRef,
+    textLayersRef,
+    pageLinksRef,
+    previewUrlsRef,
+    previewRectDimsRef,
+    onRenderedPagesChanged: () => setRenderRevision((value) => value + 1),
+    onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
+    onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
+    onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
+  }), [filePath])
+
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
   // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
   const mountedPages = useMemo(() => {
@@ -1443,30 +1641,69 @@ export function PdfViewer({
     if (!client || pages.length === 0) return
     const cache = previewUrlsRef.current
     const protectedIds = new Set<string>()
-    const missingVisibleStamps: PdfUiImageAnnotation[] = []
+    const missingVisibleStamps: Array<{
+      stamp: PdfUiImageAnnotation
+      requestVersion: number
+      requestDimsKey: string
+    }> = []
     for (const record of annotations) {
       if (record.type !== 'image' || !mountedPages.has(record.pageIndex)) continue
       protectedIds.add(record.id)
       if (cache.has(record.id)) {
         touchStampPreviewLru(cache, record.id)
-      } else if (!inFlightStampPreviewsRef.current.has(record.id)) {
-        missingVisibleStamps.push(record)
+      } else {
+        const requestDimsKey = stampRectDimsKey(record.rect)
+        const requestVersion = stampPreviewVersionRef.current.get(record.id) ?? 0
+        const inFlightToken = inFlightStampPreviewsRef.current.get(record.id)
+        if (
+          !inFlightToken
+          || inFlightToken.version !== requestVersion
+          || inFlightToken.dimsKey !== requestDimsKey
+        ) {
+          missingVisibleStamps.push({ stamp: record, requestVersion, requestDimsKey })
+        }
       }
     }
     evictStampPreviewLru(cache, protectedIds, MAX_STAMP_PREVIEW_URLS)
     for (const id of [...previewRectDimsRef.current.keys()]) {
       if (!cache.has(id)) previewRectDimsRef.current.delete(id)
     }
-    for (const stamp of missingVisibleStamps) {
+    for (const { stamp, requestVersion, requestDimsKey } of missingVisibleStamps) {
       const requestEpoch = previewEpochRef.current
-      inFlightStampPreviewsRef.current.add(stamp.id)
+      const requestToken: StampPreviewInFlightToken = {
+        epoch: requestEpoch,
+        version: requestVersion,
+        dimsKey: requestDimsKey,
+      }
+      inFlightStampPreviewsRef.current.set(stamp.id, requestToken)
+      let retryForUpdatedDims = false
       void client.renderStampPreview(stamp.id, stamp.pageIndex)
         .then((result) => {
-          if (clientRef.current !== client || previewEpochRef.current !== requestEpoch) return
           const liveStamp = annotationsRef.current.find(
             (item): item is PdfUiImageAnnotation => item.type === 'image' && item.id === stamp.id,
           )
-          if (!liveStamp) return
+          if (!canCommitStampPreview({
+            activeClient: clientRef.current,
+            requestClient: client,
+            currentEpoch: previewEpochRef.current,
+            requestEpoch,
+            versions: stampPreviewVersionRef.current,
+            stampId: stamp.id,
+            requestVersion,
+            requestDimsKey,
+            liveStamp,
+          })) {
+            if (
+              clientRef.current === client
+              && previewEpochRef.current === requestEpoch
+              && liveStamp
+              && stampRectDimsKey(liveStamp.rect) !== requestDimsKey
+              && !previewUrlsRef.current.has(stamp.id)
+            ) {
+              retryForUpdatedDims = true
+            }
+            return
+          }
           const url = URL.createObjectURL(new Blob([result.previewPng], { type: 'image/png' }))
           const liveProtected = new Set<string>()
           const liveMounted = mountedPagesRef.current
@@ -1476,7 +1713,7 @@ export function PdfViewer({
             }
           }
           setStampPreviewLru(previewUrlsRef.current, stamp.id, url, liveProtected, MAX_STAMP_PREVIEW_URLS)
-          previewRectDimsRef.current.set(stamp.id, stampRectDimsKey(liveStamp.rect))
+          previewRectDimsRef.current.set(stamp.id, requestDimsKey)
           for (const id of [...previewRectDimsRef.current.keys()]) {
             if (!previewUrlsRef.current.has(id)) previewRectDimsRef.current.delete(id)
           }
@@ -1496,8 +1733,11 @@ export function PdfViewer({
           }
         })
         .finally(() => {
-          if (previewEpochRef.current === requestEpoch) {
+          if (inFlightStampPreviewsRef.current.get(stamp.id) === requestToken) {
             inFlightStampPreviewsRef.current.delete(stamp.id)
+            if (retryForUpdatedDims) {
+              setPreviewRevision((value) => value + 1)
+            }
           }
         })
     }
@@ -1529,12 +1769,33 @@ export function PdfViewer({
         changed = true
       }
     }
+    const effectStructureVersion = structureVersionRef.current
     const requestLayer = (pageIndex: number, priority: 'high' | 'low') => {
       if (cached.has(pageIndex)) return
       requestedPages.add(pageIndex)
+      const requestSeq = textLayerRequestSeqRef.current.get(pageIndex) ?? 0
       void client.loadTextLayer(pageIndex, priority)
         .then((layer) => {
-          if (cancelled || clientRef.current !== client) return
+          if (
+            cancelled
+            || !canCommitTextLayerResponse(
+              {
+                getActiveClient: () => clientRef.current,
+                getPageCount: () => pagesRef.current.length,
+                getRenderTargets: () => renderTargetsRef.current,
+                requestSeqByPage: textLayerRequestSeqRef.current,
+                getStructureVersion: () => structureVersionRef.current,
+              },
+              {
+                client,
+                pageIndex,
+                requestSeq,
+                requestStructureVersion: effectStructureVersion,
+              },
+            )
+          ) {
+            return
+          }
           upsertTextLayerWithLru(pageIndex, layer)
           setTextLayerVersion((value) => value + 1)
         })
@@ -1602,7 +1863,7 @@ export function PdfViewer({
     }
   }, [error, loading, organizerOpen, outlineVersion, pages.length, sidebarTab])
 
-  // 浏览模式下按挂载页懒加载页面链接热区（保留 24 页 LRU 缓存）
+  // 浏览模式下按挂载页懒加载页面链接热区（保留 24 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
     if (editMode || loading || error || pages.length === 0) return
     const client = clientRef.current
@@ -1611,6 +1872,7 @@ export function PdfViewer({
     const MAX_LINK_PAGES = 24
     const cached = pageLinksRef.current
     const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : [...mountedPages].slice(0, 2))
+    const requestedPages = new Set<number>()
     let changed = false
     for (const pageIndex of mountedPages) {
       const hit = cached.get(pageIndex)
@@ -1627,9 +1889,9 @@ export function PdfViewer({
         changed = true
       }
     }
-    for (const pageIndex of mountedPages) {
-      if (cached.has(pageIndex)) continue
-      const priority: 'high' | 'low' = visibleSet.has(pageIndex) ? 'high' : 'low'
+    const requestLinks = (pageIndex: number, priority: 'high' | 'low') => {
+      if (cached.has(pageIndex)) return
+      requestedPages.add(pageIndex)
       void client.loadPageLinks(pageIndex, priority)
         .then((links) => {
           if (cancelled || clientRef.current !== client) return
@@ -1644,14 +1906,36 @@ export function PdfViewer({
           setPageLinksVersion((value) => value + 1)
         })
         .catch((cause) => {
-          if (cancelled || clientRef.current !== client) return
-          if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) return
-          console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
+          if (cause instanceof MuPdfClientError && ['page-links-cancelled', 'pdf-worker-closed', 'stale-document'].includes(cause.code)) return
+          if (!cancelled && clientRef.current === client) {
+            console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
+          }
         })
+    }
+    const prefetchPages: number[] = []
+    for (const pageIndex of mountedPages) {
+      if (cached.has(pageIndex)) continue
+      if (visibleSet.has(pageIndex)) requestLinks(pageIndex, 'high')
+      else prefetchPages.push(pageIndex)
+    }
+    let prefetchTimer: number | undefined
+    if (prefetchPages.length > 0) {
+      prefetchTimer = window.setTimeout(() => {
+        if (cancelled || clientRef.current !== client) return
+        for (const pageIndex of prefetchPages) requestLinks(pageIndex, 'low')
+      }, 80)
     }
     if (changed) setPageLinksVersion((value) => value + 1)
     return () => {
       cancelled = true
+      if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
+      if (requestedPages.size > 0 && clientRef.current === client) {
+        const nextMounted = mountedPagesRef.current
+        const stalePages = [...requestedPages].filter((pageIndex) => !nextMounted.has(pageIndex))
+        if (stalePages.length > 0) {
+          client.cancelPageLinks?.({ pages: stalePages })
+        }
+      }
     }
   }, [editMode, error, loading, mountedPages, pages.length, structureVersion, visiblePages])
 
@@ -1733,9 +2017,10 @@ export function PdfViewer({
         throw cause
       }
     }, 'edit text', false, () => {
+      invalidateThumbnailPages([record.pageIndex])
       setSearchRevision((value) => value + 1)
     })
-  }, [queueMutation, upsertText])
+  }, [invalidateThumbnailPages, queueMutation, upsertText])
 
   /** 就地编辑草稿失焦：有改动（文字、行内样式或字体/字号/颜色/下划线）则「涂白原文 + 原位写新字」；无改动/Esc 则丢弃草稿。 */
   const commitBodyDraft = useCallback((
@@ -1847,11 +2132,14 @@ export function PdfViewer({
     for (const id of freshIds) {
       if (id === activeId) continue
       freshTextAnnotationsRef.current.delete(id)
-      if (annotationsRef.current.some((record) => record.id === id)) {
-        queueMutation(client, () => client.deleteAnnotation(id), 'discard empty annotation')
+      const existing = annotationsRef.current.find((record) => record.id === id)
+      if (existing) {
+        queueMutation(client, () => client.deleteAnnotation(id), 'discard empty annotation', false, () => {
+          invalidateThumbnailPages([existing.pageIndex])
+        })
       }
     }
-  }, [queueMutation])
+  }, [invalidateThumbnailPages, queueMutation])
 
   /**
    * 文本框结束编辑：有改动则提交；空内容、或新建后一字未输（仍是占位文字）则删除，
@@ -1933,7 +2221,9 @@ export function PdfViewer({
     if (cancel && !unchangedPlaceholder && annotation.text.trim()) return false
     if (isEmpty || unchangedPlaceholder) {
       if (client) {
-        queueMutation(client, () => client.deleteAnnotation(annotation.id), 'discard empty annotation')
+        queueMutation(client, () => client.deleteAnnotation(annotation.id), 'discard empty annotation', false, () => {
+          invalidateThumbnailPages([annotation.pageIndex])
+        })
       }
       return true
     }
@@ -1945,7 +2235,7 @@ export function PdfViewer({
       return true
     }
     return false
-  }, [commitBodyDraft, commitText, queueMutation])
+  }, [commitBodyDraft, commitText, invalidateThumbnailPages, queueMutation])
 
   const blurActiveTextEditor = useCallback(() => {
     const active = document.activeElement
@@ -2242,6 +2532,7 @@ export function PdfViewer({
           return extractEditedLineSpans(liveEl, cur.color, cur.font.weight >= 700, cur.font.style !== 'normal')
         })()
       : null
+    let affectedPageIndex: number | null = null
     queueMutation(client, () => {
       const record = annotationsRef.current.find(
         (annotation): annotation is PdfTextAnnotationRecord => (
@@ -2267,10 +2558,13 @@ export function PdfViewer({
         ...rawNext,
         lineSpans: hasHeterogeneousSpans({ ...rawNext, lineSpans: syncedSpans }) ? syncedSpans : undefined,
       }
+      affectedPageIndex = next.pageIndex
       applyLiveDomStyleUpdate(liveEl, baseRecord, next)
       return upsertText(client, next)
-    }, 'edit text', true)
-  }, [queueMutation, syncTextEditState, upsertText])
+    }, 'edit text', true, () => {
+      invalidateThumbnailPages(affectedPageIndex !== null ? [affectedPageIndex] : undefined)
+    })
+  }, [invalidateThumbnailPages, queueMutation, syncTextEditState, upsertText])
 
   const toggleBold = useCallback(() => {
     const bold = !editStyleRef.current.bold
@@ -2359,6 +2653,7 @@ export function PdfViewer({
     const pageRect = pageElement.getBoundingClientRect()
     if (pageRect.width <= 0 || pageRect.height <= 0) return
     const clientRects = [...range.getClientRects()]
+    const textLines = textLayersRef.current.get(pageIndex)?.lines
     const quadPoints: PdfNormalizedQuad[] = []
     let minX = Number.POSITIVE_INFINITY
     let minY = Number.POSITIVE_INFINITY
@@ -2378,11 +2673,14 @@ export function PdfViewer({
         height: (bottom - top) / pageRect.height,
       })
       const canonical = pdfViewToCanonicalRect(viewRect, rotationRef.current)
+      const textAngle = resolvePdfTextAngleForRect(canonical, textLines)
+      quadPoints.push(
+        pdfSelectionViewRectToCanonicalQuad(viewRect, rotationRef.current, textAngle),
+      )
       const x0 = canonical.x
       const y0 = canonical.y
       const x1 = Math.min(1, canonical.x + canonical.width)
       const y1 = Math.min(1, canonical.y + canonical.height)
-      quadPoints.push([x0, y0, x1, y0, x0, y1, x1, y1])
       minX = Math.min(minX, x0)
       minY = Math.min(minY, y0)
       maxX = Math.max(maxX, x1)
@@ -2409,8 +2707,10 @@ export function PdfViewer({
     }
     setSelectedAnnotationId(record.id)
     setAnnotationsOpen(true)
-    queueMutation(client, () => client.createMarkup(record), `create ${tool}`)
-  }, [canAnnotate, markupColor, queueMutation, setSelectedAnnotationId])
+    queueMutation(client, () => client.createMarkup(record), `create ${tool}`, false, () => {
+      invalidateThumbnailPages([record.pageIndex])
+    })
+  }, [canAnnotate, invalidateThumbnailPages, markupColor, queueMutation, setSelectedAnnotationId])
 
   const addNoteAnnotation = useCallback((
     pageIndex: number,
@@ -2444,8 +2744,10 @@ export function PdfViewer({
     }
     setSelectedAnnotationId(record.id)
     setAnnotationsOpen(true)
-    queueMutation(client, () => client.createMarkup(record), 'create note')
-  }, [canAnnotate, discardFreshAnnotations, flushBodyDrafts, markupColor, queueMutation, setSelectedAnnotationId])
+    queueMutation(client, () => client.createMarkup(record), 'create note', false, () => {
+      invalidateThumbnailPages([record.pageIndex])
+    })
+  }, [canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidateThumbnailPages, markupColor, queueMutation, setSelectedAnnotationId])
 
   const handleUpdateReviewAnnotation = useCallback((
     annotationId: string,
@@ -2454,17 +2756,22 @@ export function PdfViewer({
   ) => {
     const client = clientRef.current
     if (!client || !canAnnotate) return
-    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation')
-  }, [canAnnotate, queueMutation])
+    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation', false, () => {
+      invalidateThumbnailPages([pageIndex])
+    })
+  }, [canAnnotate, invalidateThumbnailPages, queueMutation])
 
   const handleDeleteReviewAnnotation = useCallback((annotationId: string) => {
     const client = clientRef.current
     if (!client || !canAnnotate) return
+    const targetPageIndex = annotationsRef.current.find((record) => record.id === annotationId)?.pageIndex
     if (selectedAnnotIdRef.current === annotationId) {
       setSelectedAnnotationId(null)
     }
-    queueMutation(client, () => client.deleteAnnotation(annotationId), 'delete annotation')
-  }, [canAnnotate, queueMutation, setSelectedAnnotationId])
+    queueMutation(client, () => client.deleteAnnotation(annotationId), 'delete annotation', false, () => {
+      invalidateThumbnailPages(targetPageIndex !== undefined ? [targetPageIndex] : undefined)
+    })
+  }, [canAnnotate, invalidateThumbnailPages, queueMutation, setSelectedAnnotationId])
 
   useEffect(() => {
     if (!editMode || !isMarkupTool(currentTool)) return
@@ -2496,11 +2803,13 @@ export function PdfViewer({
       if (!image || !current()) return
       setSelectedAnnotationId(image.record.id)
       setCurrentTool(null)
-      queueMutation(client, () => client.createImage(image.record, image.data), 'insert image')
+      queueMutation(client, () => client.createImage(image.record, image.data), 'insert image', false, () => {
+        invalidateThumbnailPages([image.record.pageIndex])
+      })
     } catch (cause) {
       if (current()) showOperationError('insert image', cause)
     }
-  }, [language, queueMutation, setSelectedAnnotationId, showOperationError])
+  }, [invalidateThumbnailPages, language, queueMutation, setSelectedAnnotationId, showOperationError])
 
   const removeSelectedAnnotation = useCallback(() => {
     const pageImgTarget = selectedPageImageRef.current
@@ -2543,11 +2852,13 @@ export function PdfViewer({
     }
     const client = clientRef.current
     if (!client) return
+    const targetPageIndex = annotationsRef.current.find((record) => record.id === id)?.pageIndex
     setSelectedAnnotationId(null)
     queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation', false, () => {
+      invalidateThumbnailPages(targetPageIndex !== undefined ? [targetPageIndex] : undefined)
       setSearchRevision((value) => value + 1)
     })
-  }, [invalidateAndRefreshTextLayer, queueMutation, selectPageImage, setSelectedAnnotationId])
+  }, [invalidateAndRefreshTextLayer, invalidateThumbnailPages, queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const undoEdit = useCallback(() => {
     discardFreshAnnotations()
@@ -2560,6 +2871,7 @@ export function PdfViewer({
   }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, queueMutation, refreshPagesAfterHistory])
 
   const redoEdit = useCallback(() => {
+    if (!canRedoEditRef.current) return
     discardFreshAnnotations()
     blurActiveTextEditor()
     flushBodyDrafts()
@@ -2735,10 +3047,15 @@ export function PdfViewer({
     return () => onRegisterCopy(null)
   }, [onRegisterCopy])
 
+  const handleDragAnnotationCommitted = useCallback((pageIndex: number) => {
+    invalidateThumbnailPages([pageIndex])
+  }, [invalidateThumbnailPages])
+
   const startAnnotationDrag = usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
-    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText
+    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText,
+    onAnnotationCommitted: handleDragAnnotationCommitted,
   })
 
   const findMatchesByPage = useMemo(
@@ -2787,7 +3104,33 @@ export function PdfViewer({
     setCurrentPage(pageNumber)
   }, [])
 
+  const capturePreviousFocus = useCallback((candidate?: HTMLElement | null) => {
+    const active = candidate ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    if (
+      active
+      && (active.closest('[data-testid="pdf-find-bar"]') || active.matches('[data-testid="pdf-page-input"]'))
+    ) {
+      return
+    }
+    if (!active || active === document.body || active === document.documentElement) {
+      previousFocusRef.current = null
+      return
+    }
+    previousFocusRef.current = active
+  }, [])
+
+  const restorePreviousFocus = useCallback(() => {
+    const target = previousFocusRef.current
+    previousFocusRef.current = null
+    if (target && target.isConnected && target !== document.body && target !== document.documentElement) {
+      target.focus({ preventScroll: true })
+      if (document.activeElement === target) return
+    }
+    scrollRef.current?.focus({ preventScroll: true })
+  }, [])
+
   const openFind = useCallback(() => {
+    capturePreviousFocus()
     setFindOpen(true)
     findOpenRef.current = true
     const input = findInputRef.current
@@ -2800,9 +3143,10 @@ export function PdfViewer({
         findInputRef.current?.select()
       })
     }
-  }, [])
+  }, [capturePreviousFocus])
 
   const closeFind = useCallback(() => {
+    const wasOpen = findOpenRef.current
     findEpochRef.current += 1
     lastSearchQueryKeyRef.current = null
     clientRef.current?.cancelSearch?.()
@@ -2813,7 +3157,10 @@ export function PdfViewer({
     setFindActiveIndex(-1)
     setFindTruncated(false)
     setFindHasSelectableText(true)
-  }, [])
+    if (wasOpen) {
+      restorePreviousFocus()
+    }
+  }, [restorePreviousFocus])
 
   const toggleFind = useCallback(() => {
     if (findOpenRef.current) closeFind()
@@ -2893,6 +3240,7 @@ export function PdfViewer({
     rootRef,
     enabled: () => editModeRef.current,
     historyEnabled: () => editModeRef.current || canUndoEditRef.current || canRedoEditRef.current,
+    isFindOpen: () => findOpenRef.current,
     hasSelection: () => Boolean(selectedAnnotIdRef.current || selectedPageImageRef.current),
     clearSelection: () => { setSelectedAnnotationId(null); selectPageImage(null); setCurrentTool(null) },
     removeSelectedAnnotation, toggleBold, toggleItalic, toggleUnderline, redoEdit, undoEdit,
@@ -3119,7 +3467,10 @@ export function PdfViewer({
   const rotateBy = useCallback((degrees: 90 | 270) => {
     setRotation(value => ((value + degrees) % 360) as PdfRotation)
   }, [])
-  const focusPageInput = useCallback(() => focusPageInputRef.current?.(), [])
+  const focusPageInput = useCallback(() => {
+    capturePreviousFocus()
+    focusPageInputRef.current?.()
+  }, [capturePreviousFocus])
   const isFindOpen = useCallback(() => findOpenRef.current, [])
   usePdfViewShortcuts({
     rootRef,
@@ -3164,8 +3515,9 @@ export function PdfViewer({
   const getPageCount = useCallback(() => pagesRef.current.length, [])
   const { saving, saveInlineText, saveAsDocument, exportDocument } = usePdfSave({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
-    editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, discardFreshAnnotations,
-    blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, getPageCount,
+    editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, hasPendingCommentDraft,
+    discardFreshAnnotations, blurActiveTextEditor, flushCommentDraft, flushBodyDrafts,
+    preserveViewForReload, requestReload, getPageCount,
     onSaveSuccess, onJournalState: handleSaveJournalState, onRegisterSave,
   })
 
@@ -3216,6 +3568,7 @@ export function PdfViewer({
       flushBeforePrint: async () => {
         discardFreshAnnotations()
         blurActiveTextEditor()
+        flushCommentDraft()
         flushBodyDrafts()
         await mutationQueueRef.current
       },
@@ -3235,7 +3588,7 @@ export function PdfViewer({
       onRegisterPrint?.(null)
       controller.dispose()
     }
-  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, flushBodyDrafts, language, onRegisterPrint, reloadToken])
+  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, flushBodyDrafts, flushCommentDraft, language, onRegisterPrint, reloadToken])
 
   const cancelPrint = useCallback(() => {
     printControllerRef.current?.cancelPrint()
@@ -3252,7 +3605,8 @@ export function PdfViewer({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
-    setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
+    setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
+    onJournalState: handleSaveJournalState, eligibleFontFaces,
     selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage,
   })
 
@@ -3501,6 +3855,8 @@ export function PdfViewer({
           onExportPdf={() => runExport('pdf')}
           onExportPng={() => runExport('png')}
           onRegisterFocusPageInput={(focus) => { focusPageInputRef.current = focus }}
+          onPageInputFocus={capturePreviousFocus}
+          onCancelPageInput={restorePreviousFocus}
         />
       </div>
 
@@ -3605,6 +3961,7 @@ export function PdfViewer({
                 busy={saving}
                 clientRef={clientRef}
                 thumbnailVersion={thumbnailVersion}
+                thumbnailPageVersions={thumbnailPageVersions}
                 rotation={rotation}
                 onSelectPages={setSelectedOrganizerPages}
                 onGoToPage={goToPage}
@@ -3906,6 +4263,9 @@ export function PdfViewer({
                               >
                                 {annotation.type === 'text' ? (
                                   <PdfAnnotationText annotation={annotation} fontScale={fontScale} editMode={editMode}
+                                    pageRotation={page.rotation ?? 0}
+                                    boxWidthPx={annotation.rect.width * canonicalWidth}
+                                    boxHeightPx={annotation.rect.height * canonicalHeight}
                                     draftBackground={bodyDraft ? (bodyDraft.backgroundColor ?? '#ffffff') : undefined}
                                     boxPaddingPx={annotation.baseline === undefined
                                       ? Math.min(4, (annotation.rect.width * page.width) / 8, (annotation.rect.height * page.height) / 8) * fontScale
@@ -3970,6 +4330,7 @@ export function PdfViewer({
         </div>
         {annotationsOpen && !loading && !error && pages.length > 0 && (
           <PdfAnnotationSidebar
+            ref={annotationSidebarRef}
             annotations={reviewAnnotations}
             selectedId={selectedAnnotId}
             canAnnotate={canAnnotate}
