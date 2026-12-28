@@ -35,6 +35,7 @@ import {
   canApplyConversationDeleteClear,
   canApplyConversationLoad,
   createStopIntentLatch,
+  isCollaborationRunAlreadyFinished,
   parseStreamOperationKey,
   persistedMessages,
   prepareRetryHistory,
@@ -881,8 +882,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       if (stopLatchRef.current.isLatched(runId) && pendingCancelRef.current?.runId === runId) {
         await pendingCancelRef.current.promise.catch(() => {})
       }
+      const alreadyFinished = isCollaborationRunAlreadyFinished({
+        runId,
+        cancelAlreadyFinished: stopLatchRef.current.isAlreadyFinished(runId),
+        events: useAgentStore.getState().collaborationEvents,
+      })
       const stoppedBeforeCompletion = (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping)
-        && !stopLatchRef.current.isAlreadyFinished(runId)
+        && !alreadyFinished
       if (stoppedBeforeCompletion) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
         ensureRunCancelledEvent()

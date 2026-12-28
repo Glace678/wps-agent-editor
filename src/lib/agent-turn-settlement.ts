@@ -319,6 +319,20 @@ export function canApplyConversationDeleteClear(
   )
 }
 
+export function isCollaborationRunAlreadyFinished(params: {
+  runId: string
+  cancelAlreadyFinished: boolean
+  events: readonly Pick<AgentCollaborationEvent, 'runId' | 'type'>[]
+}): boolean {
+  let hasRunComplete = false
+  for (const event of params.events) {
+    if (event.runId !== params.runId) continue
+    if (event.type === 'run-cancelled') return false
+    if (event.type === 'run-complete') hasRunComplete = true
+  }
+  return params.cancelAlreadyFinished || hasRunComplete
+}
+
 export interface SingleAgentTurnSettlementParams {
   agentId: string
   conversationId: string
@@ -390,13 +404,11 @@ export async function settleSingleAgentTurn(
     await params.awaitPendingCancel().catch(() => {})
   }
 
-  // Stop intent takes precedence over failure, and over completion unless the
-  // backend explicitly reported `alreadyFinished` (meaning the turn completed
-  // before cancellation could take effect).
-  if (params.isStopLatched()) {
-    if (outcome.kind !== 'succeeded' || !params.isCancelAlreadyFinished?.()) {
-      outcome = { kind: 'stopped' }
-    }
+  // Stop intent takes precedence over failure, but never overrides an
+  // authoritative backend completion (`executeChat()` resolved with the final
+  // `AgentTaskResult` instead of returning a `CANCELLED` error).
+  if (params.isStopLatched() && outcome.kind !== 'succeeded') {
+    outcome = { kind: 'stopped' }
   }
 
   if (outcome.kind === 'stopped') {

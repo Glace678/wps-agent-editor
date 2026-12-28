@@ -7,6 +7,7 @@ import {
   createStopIntentLatch,
   formatInvocationStreamKey,
   hasNewSettledMessage,
+  isCollaborationRunAlreadyFinished,
   parseStreamOperationKey,
   persistedMessages,
   prepareRetryHistory,
@@ -568,6 +569,157 @@ async function testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn(): Promi
   assert.equal(useAgentStore.getState().taskStatusTone, 'success')
 }
 
+async function testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsage(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const stopLatch = createStopIntentLatch()
+  const agentId = 'writer'
+  const runId = 'run-stop-latched-resolved'
+  store.addMessage(agentId, {
+    id: 'user-stop-latched-resolved',
+    role: 'user',
+    content: 'Apply edits and summarize',
+    timestamp: 3_600,
+  })
+  store.setIsRunning(true)
+  store.setActiveRunId(runId)
+  store.setTaskStatus(t('agentUi.processing'), 'running')
+
+  const persistedSnapshots: ConversationMessage[][] = []
+  const history = [...(useAgentStore.getState().messages[agentId] || [])]
+  let completeAssistantStreamCalls = 0
+  const expectedCacheUsage = {
+    measured: true,
+    requests: 2,
+    promptTokens: 4_000,
+    cacheReadTokens: 3_000,
+    cacheMissTokens: 1_000,
+    cacheWriteTokens: 0,
+    completionTokens: 150,
+    reasoningTokens: 0,
+    totalTokens: 4_150,
+    hitRate: 0.75,
+  }
+
+  const outcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId: 'conv-stop-latched-resolved',
+    runId,
+    history,
+    initialPersist: Promise.resolve(),
+    executeChat: async () => {
+      useAgentStore.getState().appendAssistantStream(
+        agentId,
+        parseStreamOperationKey(`stream:${agentId}:tok-race:0`, runId),
+        runId,
+        'Partial streamed prefix...',
+      )
+      // User clicks Stop during backend drain; cancel does NOT mark alreadyFinished.
+      stopLatch.latch(runId)
+      store.setIsStopping(true)
+      return {
+        response: 'Complete authoritative answer after edits',
+        toolCalls: [
+          { tool: 'replace_text', args: {}, result: { success: true } },
+          { tool: 'format_text', args: {}, result: { success: true } },
+        ],
+        cacheUsage: expectedCacheUsage,
+        providerId: 'openai',
+        model: 'gpt-4o',
+      }
+    },
+    isStopLatched: () => stopLatch.isLatched(runId) || useAgentStore.getState().isStopping,
+    isCancelAlreadyFinished: () => stopLatch.isAlreadyFinished(runId),
+    awaitPendingCancel: async () => {
+      // Simulate agents_cancel returning { success: true, alreadyFinished: undefined }.
+    },
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: (id, key, message) => {
+      completeAssistantStreamCalls++
+      store.completeAssistantStream(id, key, message)
+    },
+    settleStreamingMessages: store.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: async (_cid, msgs) => {
+      persistedSnapshots.push(persistedMessages(msgs))
+    },
+    setTaskStatus: store.setTaskStatus,
+    labels,
+  })
+
+  stopLatch.clear(runId)
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+  store.setIsStopping(false)
+
+  assert.equal(outcome.kind, 'succeeded', 'resolved executeChat must not be downgraded to stopped when stopLatch is set')
+  assert.equal(outcome.toolCalls, 2)
+  assert.equal(completeAssistantStreamCalls, 1, 'completeAssistantStream must be called to commit the authoritative final reply')
+
+  const messages = useAgentStore.getState().messages[agentId] || []
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].content, 'Complete authoritative answer after edits')
+  assert.deepEqual(messages[1].cacheUsage, expectedCacheUsage)
+  assert.equal(messages[1].providerId, 'openai')
+  assert.equal(messages[1].model, 'gpt-4o')
+  assert.equal(messages[1].streamingRunId, undefined)
+
+  assert.equal(persistedSnapshots.length, 1)
+  assert.deepEqual(
+    persistedSnapshots[0].map((m) => [m.role, m.content]),
+    [
+      ['user', 'Apply edits and summarize'],
+      ['assistant', 'Complete authoritative answer after edits'],
+    ],
+  )
+  assert.deepEqual(persistedSnapshots[0][1].cacheUsage, expectedCacheUsage)
+  assert.equal(persistedSnapshots[0][1].providerId, 'openai')
+  assert.equal(persistedSnapshots[0][1].model, 'gpt-4o')
+
+  const state = useAgentStore.getState()
+  assert.equal(state.taskStatus, labels.documentOperationsCompleted(2))
+  assert.equal(state.taskStatusTone, 'success')
+
+  // Multi-agent alreadyFinished determination matches single-agent semantics and
+  // avoids appending a spurious run-cancelled event when run-complete already arrived.
+  assert.equal(
+    isCollaborationRunAlreadyFinished({ runId: 'collab-1', cancelAlreadyFinished: true, events: [] }),
+    true,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: false,
+      events: [{ runId: 'collab-1', type: 'run-complete' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: false,
+      events: [{ runId: 'collab-1', type: 'run-cancelled' }],
+    }),
+    false,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: true,
+      events: [{ runId: 'collab-1', type: 'run-cancelled' }],
+    }),
+    false,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: false,
+      events: [{ runId: 'other-run', type: 'run-complete' }],
+    }),
+    false,
+  )
+}
+
 async function testTaskStatusToneRendering(): Promise<void> {
   const taskStatusModulePath = '../src/components/agent/TaskStatus.tsx'
   const { TaskStatus } = (await import(taskStatusModulePath)) as {
@@ -920,6 +1072,7 @@ async function main(): Promise<void> {
   await testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderHistory()
   await testStopVsFailureRacePersistsPartialOutput()
   await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
+  await testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsage()
   await testTaskStatusToneRendering()
   testColonAgentIdStreamKeyParsingAndConcurrentBubbles()
   testPersistedMessagesAndLoadConversationPreserveCacheMetadata()
