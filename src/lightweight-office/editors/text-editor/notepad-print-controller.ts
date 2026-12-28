@@ -1,5 +1,9 @@
 import { applyLineEnding, type LineEnding } from '../text-editor-utils'
-import { bindPrintMediaLifecycle } from '../../utils/print-media-lifecycle'
+import {
+  bindPrintMediaLifecycle,
+  isPrintMediaActive,
+  scheduleAsyncPrintRestore,
+} from '../../utils/print-media-lifecycle'
 import {
   expandPrintTemplate,
   type NotepadOrientation,
@@ -19,6 +23,7 @@ export interface NotepadPrintSnapshotData {
 export interface NotepadPrintControllerOptions {
   getSnapshot: () => NotepadPrintSnapshotData | null
   fallbackRestoreMs?: number
+  focusGraceMs?: number
 }
 
 export interface NotepadPrintController {
@@ -28,7 +33,6 @@ export interface NotepadPrintController {
   dispose: () => void
 }
 
-const FALLBACK_RESTORE_MS = 1000
 const PRINT_CONTAINER_ATTR = 'data-notepad-print-container'
 const PRINT_PAGE_STYLE_ATTR = 'data-notepad-print-page-rules'
 const DEFAULT_MARGIN_MM = 20
@@ -113,38 +117,27 @@ export function createNotepadPrintElement(
   return root
 }
 
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
-}
-
 /**
  * Coordinates TextEditor (Notepad / Markdown) printing with browser print lifecycle events.
  *
  * Before printing (via Ctrl+P, File -> Print, native beforeprint, or print media emulation),
  * this controller mounts an isolated `.notepad-print-root` table container onto `document.body`
  * and injects a temporary `@page` rule, then removes both on `afterprint` or print-media exit
- * (with a fallback timer if a print dialog cancels silently).
+ * (with a guarded async focus/visibility + fallback timeout if a print dialog cancels silently).
  */
 export function createNotepadPrintController(
   options: NotepadPrintControllerOptions,
 ): NotepadPrintController {
-  const fallbackRestoreMs = options.fallbackRestoreMs ?? FALLBACK_RESTORE_MS
   let mountedContainer: HTMLDivElement | null = null
   let mountedStyle: HTMLStyleElement | null = null
   let pendingRaf: number | null = null
-  let fallbackTimer: number | null = null
+  let cancelAsyncRestore: (() => void) | null = null
   let disposed = false
 
-  const clearFallbackTimer = () => {
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer)
-      fallbackTimer = null
+  const clearAsyncRestore = () => {
+    if (cancelAsyncRestore !== null) {
+      cancelAsyncRestore()
+      cancelAsyncRestore = null
     }
   }
 
@@ -175,8 +168,10 @@ export function createNotepadPrintController(
   }
 
   const prepareForPrint = (): boolean => {
-    if (disposed || typeof document === 'undefined' || !document.body) return false
-    clearFallbackTimer()
+    if (disposed || typeof document === 'undefined' || !document.body) {
+      return false
+    }
+    clearAsyncRestore()
 
     let snapshot: NotepadPrintSnapshotData | null = null
     try {
@@ -208,27 +203,42 @@ export function createNotepadPrintController(
   }
 
   const restoreAfterPrint = () => {
-    clearFallbackTimer()
+    clearAsyncRestore()
     removeMountedNodes()
   }
 
   const scheduleFallbackRestore = () => {
-    clearFallbackTimer()
-    fallbackTimer = window.setTimeout(() => {
-      fallbackTimer = null
-      if (disposed || isPrintMediaActive()) return
-      restoreAfterPrint()
-    }, fallbackRestoreMs)
+    clearAsyncRestore()
+    if (disposed || (mountedContainer === null && mountedStyle === null)) {
+      return
+    }
+    cancelAsyncRestore = scheduleAsyncPrintRestore({
+      onRestore: () => {
+        if (disposed) {
+          return
+        }
+        restoreAfterPrint()
+      },
+      isPrintMediaActive,
+      fallbackMs: options.fallbackRestoreMs,
+      focusGraceMs: options.focusGraceMs,
+    })
   }
 
   const triggerPrint = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     clearPendingRaf()
-    clearFallbackTimer()
-    if (!prepareForPrint()) return
+    clearAsyncRestore()
+    if (!prepareForPrint()) {
+      return
+    }
     pendingRaf = window.requestAnimationFrame(() => {
       pendingRaf = null
-      if (disposed) return
+      if (disposed) {
+        return
+      }
       try {
         window.print()
       } finally {
@@ -243,10 +253,12 @@ export function createNotepadPrintController(
   })
 
   const dispose = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     disposed = true
     clearPendingRaf()
-    clearFallbackTimer()
+    clearAsyncRestore()
     unbindMedia()
     restoreAfterPrint()
   }

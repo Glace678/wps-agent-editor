@@ -31,6 +31,166 @@ pub(super) fn is_document_write_tool(tool: &str) -> bool {
     is_document_tool(tool) && tool != "read_document"
 }
 
+/// Resolved file-access metadata for a document tool call, computed
+/// synchronously before acquiring any async lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DocumentToolAccessPlan {
+    /// Read-only operation (`read_document`) or untitled draft without a
+    /// registered file path; does not require `PATH_LOCKS` write locking.
+    ReadOnlyOrUntitled,
+    /// Write operation targeting a file-backed document with a verified write grant.
+    AuthorizedWrite {
+        resolved_path: PathBuf,
+        path_key: String,
+        grant_id: String,
+    },
+    /// Preflight rejected the write target with a structured tool error
+    /// (e.g. `READ_ONLY_PRESENTATION`) without touching disk or editor state.
+    StructuredReject { error_code: String, message: String },
+}
+
+fn is_read_only_source_arg(args: &Map<String, Value>) -> bool {
+    args.get("readOnly").and_then(Value::as_bool) == Some(true)
+        || args
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("read_only_source"))
+}
+
+/// Validates read/write role separation and `AccessRegistry` write grants
+/// synchronously before acquiring any async lock or dispatching to the renderer.
+pub(super) fn preflight_document_tool_access(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+    call: &ParsedToolCall,
+) -> AppResult<DocumentToolAccessPlan> {
+    let explicit_path = call
+        .args
+        .get("targetPath")
+        .or_else(|| call.args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_grant = call
+        .args
+        .get("grantId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if !is_document_write_tool(&call.tool) {
+        // Read-only tool: if an explicit file path is provided, enforce read grant
+        // without ever requesting write permission or entering PATH_LOCKS.
+        if let (Some(app_state), Some(path)) = (state, explicit_path) {
+            let grant_id = explicit_grant.ok_or_else(|| {
+                AppError::new(
+                    codes::ACCESS_DENIED,
+                    "Read target requires an authorized file grant",
+                )
+            })?;
+            app_state
+                .files
+                .access
+                .resolve(window_label, path, grant_id, false, Some(false))?;
+        }
+        return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
+    }
+
+    if is_read_only_source_arg(&call.args) {
+        return Err(AppError::new(
+            codes::ACCESS_DENIED,
+            "Read-only reference source cannot be modified by a write tool",
+        ));
+    }
+
+    let Some(app_state) = state else {
+        return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
+    };
+
+    let (target_path, grant_id) = match explicit_path {
+        Some(path) => {
+            if coordinated_edit::is_presentation_path(Path::new(path)) {
+                return Ok(DocumentToolAccessPlan::StructuredReject {
+                    error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+                    message: "READ_ONLY_PRESENTATION".to_owned(),
+                });
+            }
+            let grant = explicit_grant.map(str::to_owned).or_else(|| {
+                app_state.active_document_grant(window_label).and_then(|g| {
+                    (crate::files::path_key(Path::new(&g.path))
+                        == crate::files::path_key(Path::new(path)))
+                    .then_some(g.grant_id)
+                })
+            });
+            let Some(grant_id) = grant else {
+                return Err(AppError::new(
+                    codes::ACCESS_DENIED,
+                    "Write target does not have an authorized write grant",
+                ));
+            };
+            (path.to_owned(), grant_id)
+        }
+        None => {
+            let Some(active) = app_state.active_document_grant(window_label) else {
+                // Untitled draft with no backing file path.
+                return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
+            };
+            if coordinated_edit::is_presentation_path(Path::new(&active.path)) {
+                return Ok(DocumentToolAccessPlan::StructuredReject {
+                    error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+                    message: "READ_ONLY_PRESENTATION".to_owned(),
+                });
+            }
+            (active.path, active.grant_id)
+        }
+    };
+
+    let resolved =
+        app_state
+            .files
+            .access
+            .resolve(window_label, &target_path, &grant_id, true, Some(false))?;
+    if coordinated_edit::is_presentation_path(&resolved) {
+        return Ok(DocumentToolAccessPlan::StructuredReject {
+            error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+            message: "READ_ONLY_PRESENTATION".to_owned(),
+        });
+    }
+    let key = crate::files::path_key(&resolved);
+    Ok(DocumentToolAccessPlan::AuthorizedWrite {
+        resolved_path: resolved,
+        path_key: key,
+        grant_id,
+    })
+}
+
+/// Re-verifies an already-resolved write grant in memory while holding the
+/// document lock so a concurrent revoke/rename cannot slip past preflight.
+pub(super) fn verify_document_tool_grant_active(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+    plan: &DocumentToolAccessPlan,
+) -> AppResult<()> {
+    if let (
+        Some(app_state),
+        DocumentToolAccessPlan::AuthorizedWrite {
+            resolved_path,
+            grant_id,
+            ..
+        },
+    ) = (state, plan)
+    {
+        app_state.files.access.ensure_grant_active(
+            window_label,
+            grant_id,
+            resolved_path,
+            true,
+            Some(false),
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn should_notify_peer_windows_after_tool(
     tool: &str,
     outcome: &AppResult<Value>,
@@ -397,18 +557,44 @@ impl AgentRuntime {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
-        // Read the active document path synchronously and drop AppState's
-        // current_files lock before awaiting the async document lock.
-        let (lock_key, active_path_key) = {
+        // Phase 1 (Optimistic Preflight): resolve active document lock key and
+        // validate read/write role separation & AccessRegistry grant synchronously,
+        // dropping all AppState locks before any `.await`.
+        let (lock_key, active_path_key, access_plan) = {
             let state = window.try_state::<crate::state::AppState>();
-            resolve_document_lock_key(state.as_deref(), window.label())
+            let access_plan =
+                preflight_document_tool_access(state.as_deref(), window.label(), call)?;
+            let (mut lock_key, mut active_path_key) =
+                resolve_document_lock_key(state.as_deref(), window.label());
+            if let DocumentToolAccessPlan::AuthorizedWrite { path_key, .. } = &access_plan {
+                lock_key = document_lock_key_for_path(window.label(), Some(path_key.as_str()));
+                active_path_key = Some(path_key.clone());
+            }
+            (lock_key, active_path_key, access_plan)
         };
+        if let DocumentToolAccessPlan::StructuredReject {
+            error_code,
+            message,
+        } = access_plan
+        {
+            return Ok(json!({
+                "success": false,
+                "changed": false,
+                "errorCode": error_code,
+                "error": message,
+            }));
+        }
         // Queue behind any other agent's tool call on this physical document
         // (or window fallback for untitled drafts) so concurrent edits across
         // windows cannot interleave or lose updates (wps_06 C3).
         let document_guard = self.acquire_document_lock(&lock_key, cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
+        }
+        // In-lock grant re-verification before dispatching any write command.
+        {
+            let state = window.try_state::<crate::state::AppState>();
+            verify_document_tool_grant_active(state.as_deref(), window.label(), &access_plan)?;
         }
 
         let operation_id = Uuid::new_v4().to_string();
@@ -1587,5 +1773,108 @@ mod tests {
             "set_cell_value",
             &Ok(json!({ "success": true, "changed": true })),
         ));
+    }
+
+    #[test]
+    fn preflight_document_tool_access_enforces_role_grants_and_presentation_boundary() {
+        use crate::files::access::GrantSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let doc = temp.path().join("report.md");
+        let pptx = temp.path().join("slides.pptx");
+        let ro_doc = temp.path().join("reference.md");
+        std::fs::write(&doc, "hello").unwrap();
+        std::fs::write(&pptx, "slides").unwrap();
+        std::fs::write(&ro_doc, "ref").unwrap();
+
+        let write_grant = state
+            .files
+            .access
+            .grant_existing("main", &doc, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let pptx_grant = state
+            .files
+            .access
+            .grant_existing("main", &pptx, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let ro_grant = state
+            .files
+            .access
+            .grant_existing("main", &ro_doc, false, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // 1. Read-only tool does not require write permission.
+        let mut read_args = Map::new();
+        read_args.insert("targetPath".to_owned(), json!(ro_doc.to_string_lossy()));
+        read_args.insert("grantId".to_owned(), json!(ro_grant.grant_id));
+        let read_call = ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args: read_args,
+        };
+        assert_eq!(
+            preflight_document_tool_access(Some(&state), "main", &read_call).unwrap(),
+            DocumentToolAccessPlan::ReadOnlyOrUntitled
+        );
+
+        // 2. Write tool targeting a read-only source returns ACCESS_DENIED.
+        let mut ro_write_args = Map::new();
+        ro_write_args.insert("targetPath".to_owned(), json!(ro_doc.to_string_lossy()));
+        ro_write_args.insert("grantId".to_owned(), json!(ro_grant.grant_id));
+        ro_write_args.insert("role".to_owned(), json!("read_only_source"));
+        let ro_write_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: ro_write_args,
+        };
+        let err = preflight_document_tool_access(Some(&state), "main", &ro_write_call).unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 3. Write tool targeting an unauthorized path returns ACCESS_DENIED.
+        let mut unauth_args = Map::new();
+        unauth_args.insert("targetPath".to_owned(), json!(doc.to_string_lossy()));
+        unauth_args.insert("grantId".to_owned(), json!("invalid-grant"));
+        let unauth_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: unauth_args,
+        };
+        let err = preflight_document_tool_access(Some(&state), "main", &unauth_call).unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 4. Write tool targeting .pptx returns StructuredReject(READ_ONLY_PRESENTATION).
+        let mut pptx_args = Map::new();
+        pptx_args.insert("targetPath".to_owned(), json!(pptx.to_string_lossy()));
+        pptx_args.insert("grantId".to_owned(), json!(pptx_grant.grant_id));
+        let pptx_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: pptx_args,
+        };
+        assert_eq!(
+            preflight_document_tool_access(Some(&state), "main", &pptx_call).unwrap(),
+            DocumentToolAccessPlan::StructuredReject {
+                error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+                message: "READ_ONLY_PRESENTATION".to_owned(),
+            }
+        );
+
+        // 5. Authorized write passes preflight and in-lock verification, then fails if grant revoked.
+        let mut ok_args = Map::new();
+        ok_args.insert("targetPath".to_owned(), json!(doc.to_string_lossy()));
+        ok_args.insert("grantId".to_owned(), json!(write_grant.grant_id));
+        let ok_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: ok_args,
+        };
+        let plan = preflight_document_tool_access(Some(&state), "main", &ok_call).unwrap();
+        verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap();
+
+        state.files.access.revoke("main", &write_grant.grant_id);
+        let revoked_err =
+            verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap_err();
+        assert_eq!(revoked_err.code, codes::ACCESS_DENIED);
     }
 }

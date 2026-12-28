@@ -103,6 +103,7 @@ export interface PresentationNotesController {
   getNotesSync: (slideIndex: number) => string | undefined
   getNotesForPrint: (slideIndex: number) => Promise<string>
   preloadAllNotes: () => Promise<ReadonlyMap<number, string> | null>
+  clearCachedNotes: () => number
 }
 
 interface UsePresentationNotesOptions {
@@ -429,6 +430,18 @@ export function usePresentationNotes({
     }
   }, [file])
 
+  const clearCachedNotes = useCallback((): number => {
+    let evicted = 0
+    for (const slideIndex of [...notesCacheRef.current.keys()]) {
+      if (slideIndex === loadedSlideRef.current || dirtyDraftsRef.current.has(slideIndex)) {
+        continue
+      }
+      notesCacheRef.current.delete(slideIndex)
+      evicted += 1
+    }
+    return evicted
+  }, [])
+
   return {
     showNotes,
     setShowNotes,
@@ -445,6 +458,7 @@ export function usePresentationNotes({
     getNotesSync,
     getNotesForPrint,
     preloadAllNotes,
+    clearCachedNotes,
   }
 }
 
