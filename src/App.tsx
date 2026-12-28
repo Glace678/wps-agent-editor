@@ -1,8 +1,8 @@
 import { parentDirectory } from '@/lib/path'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
-import { useEffect, useState } from 'react'
-import { TriangleAlert, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, ChevronDown, ChevronUp, Copy, TriangleAlert, X } from 'lucide-react'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { useFileStore } from '@/stores/file.store'
 import { useEditorStore } from '@/stores/editor.store'
@@ -11,14 +11,26 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
-import { installFileSessionPersistence } from '@/lib/file-session-persistence'
+import {
+  installFileSessionPersistence,
+  restoreStartupFileSession,
+} from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
 import { installNativeWindowEvents } from '@/lib/window-events'
+import { safeStorage } from '@/lib/safe-storage'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
+import {
+  CHORD_OVERRIDES_EVENT,
+  buildNativeMenuAccelerators,
+  getChordOverrides,
+  initChordOverridesFromStorage,
+  invokeOfficeAction,
+  loadChordOverrides,
+  type OfficeActionId,
+} from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
 import { hasActiveNonEditableDocumentOwner } from '@/lightweight-office/document-shortcuts'
@@ -26,32 +38,14 @@ import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
+  shouldIgnoreNativeMenuAction,
 } from '@/lib/app-menu-events'
 import type { RecoveryNotice } from '@/types/desktop-api'
-
-const MAX_UI_RECOVERY_NOTICES = 256
-
-export function mergeRecoveryNotices(
-  existing: RecoveryNotice[],
-  incoming: RecoveryNotice[],
-): RecoveryNotice[] {
-  if (incoming.length === 0) return existing
-  const seen = new Set(
-    existing.map((notice) => `${notice.resource}\0${notice.action}\0${notice.path}`),
-  )
-  const additions: RecoveryNotice[] = []
-  for (const notice of incoming) {
-    const key = `${notice.resource}\0${notice.action}\0${notice.path}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    additions.push(notice)
-  }
-  if (additions.length === 0) return existing
-  const merged = [...existing, ...additions]
-  return merged.length > MAX_UI_RECOVERY_NOTICES
-    ? merged.slice(merged.length - MAX_UI_RECOVERY_NOTICES)
-    : merged
-}
+import {
+  mergeRecoveryNotices,
+  RECOVERY_NOTICES_EVENT,
+  recoveryNoticeKey,
+} from '@/lib/recovery-notices'
 
 type EditMenuAction = Extract<
   OfficeActionId,
@@ -151,6 +145,12 @@ export default function App() {
   const setSaveWarning = useEditorStore((state) => state.setSaveWarning)
   const { t, language } = useTranslation()
   const [recoveryNotices, setRecoveryNotices] = useState<RecoveryNotice[]>([])
+  const [recoveryDetailsExpanded, setRecoveryDetailsExpanded] = useState(false)
+  const [copiedRecoveryPath, setCopiedRecoveryPath] = useState<string | null>(null)
+  const dismissedRecoveryKeysRef = useRef<Set<string>>(new Set())
+  const copyFeedbackTimerRef = useRef<number | null>(null)
+  const fileOpenSeqRef = useRef(0)
+  const folderOpenSeqRef = useRef(0)
   useAgentBridge()
   useNativeCloseGuard()
 
@@ -167,33 +167,55 @@ export default function App() {
     if (!isTauriAvailable()) return
     let disposed = false
     let unlisten: (() => void) | undefined
+    let drainingNotices = false
+    let pendingNoticesDrain = false
 
-    const drainRecoveryNotices = async () => {
+    const drainRecoveryNotices = async (): Promise<void> => {
+      if (disposed) return
+      if (drainingNotices) {
+        pendingNoticesDrain = true
+        return
+      }
+      drainingNotices = true
       try {
-        const incoming = await desktopApi.app.takeRecoveryNotices()
-        if (disposed || incoming.length === 0) return
-        setRecoveryNotices((current) => mergeRecoveryNotices(current, incoming))
-      } catch (error) {
-        console.error('[state-recovery] Failed to read recovery notices', error)
+        do {
+          pendingNoticesDrain = false
+          const incoming = await desktopApi.app.takeRecoveryNotices()
+          if (disposed) return
+          if (incoming.length > 0) {
+            setRecoveryNotices((current) =>
+              mergeRecoveryNotices(current, incoming, dismissedRecoveryKeysRef.current),
+            )
+          }
+        } while (pendingNoticesDrain && !disposed)
+      } finally {
+        drainingNotices = false
       }
     }
 
     void (async () => {
-      try {
-        const registeredUnlisten = await desktopApi.app.listen('app:recovery-notices', () => {
+      // Subscribe before draining so late notices (file session, lazy stores,
+      // background conversation reconcile) cannot be missed between mount drain
+      // and listener registration.
+      const registeredUnlisten = await desktopApi.app
+        .listen(RECOVERY_NOTICES_EVENT, () => {
           if (disposed) return
-          void drainRecoveryNotices()
+          void drainRecoveryNotices().catch((error) => {
+            console.error('[state-recovery] Failed to drain recovery notices', error)
+          })
         })
-        if (disposed) {
-          registeredUnlisten()
-          return
-        }
-        unlisten = registeredUnlisten
-      } catch (error) {
-        console.error('[state-recovery] Failed to listen for recovery notices', error)
+        .catch((error) => {
+          console.error('[state-recovery] Failed to listen for recovery notices', error)
+          return undefined
+        })
+      unlisten = registeredUnlisten
+      if (disposed) {
+        unlisten?.()
+        return
       }
-      if (disposed) return
-      await drainRecoveryNotices()
+      await drainRecoveryNotices().catch((error) => {
+        console.error('[state-recovery] Failed to read recovery notices', error)
+      })
     })()
 
     return () => {
@@ -203,6 +225,39 @@ export default function App() {
   }, [])
 
   // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
+  useEffect(() => () => {
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current)
+    }
+  }, [])
+
+  const handleDismissRecoveryNotices = (): void => {
+    for (const notice of recoveryNotices) {
+      dismissedRecoveryKeysRef.current.add(recoveryNoticeKey(notice))
+    }
+    setRecoveryNotices([])
+    setRecoveryDetailsExpanded(false)
+    setCopiedRecoveryPath(null)
+  }
+
+  const handleCopyRecoveryPath = (path: string): void => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
+    void navigator.clipboard.writeText(path)
+      .then(() => {
+        setCopiedRecoveryPath(path)
+        if (copyFeedbackTimerRef.current !== null) {
+          window.clearTimeout(copyFeedbackTimerRef.current)
+        }
+        copyFeedbackTimerRef.current = window.setTimeout(() => {
+          setCopiedRecoveryPath((current) => (current === path ? null : current))
+          copyFeedbackTimerRef.current = null
+        }, 2000)
+      })
+      .catch((error: unknown) => {
+        console.error('[state-recovery] Failed to copy recovery path', error)
+      })
+  }
+
   useEffect(() => prewarmSystemFonts(language), [language])
 
   // Forward native Tauri ScaleFactorChanged and Occluded events into renderer hooks.
@@ -235,34 +290,54 @@ export default function App() {
     }
     let disposed = false
     let unlisten: (() => void) | undefined
+    let drainingStartupFiles = false
+    let pendingStartupDrain = false
 
     const openGrantedFile = async (filePath: string) => {
       if (disposed) return
+      const fileSeq = ++fileOpenSeqRef.current
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
         return
       }
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (disposed) return
+      if (disposed || fileOpenSeqRef.current !== fileSeq) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
     }
 
     const drainStartupFiles = async (): Promise<number> => {
-      const startupFiles = await desktopApi.app.takeStartupFiles()
-      for (const startupFile of startupFiles) {
-        // Isolate each file: one open()/openExternal() failure must not abort
-        // the rest of the batch. The native one-shot queue is already drained
-        // here, so a failed path is logged (and retried on the next explicit
-        // open) rather than silently dropping the remaining files.
-        try {
-          await openGrantedFile(startupFile.path)
-        } catch (error) {
-          console.error('[startup-files] Failed to open startup file', startupFile.path, error)
-        }
+      if (disposed) return 0
+      if (drainingStartupFiles) {
+        pendingStartupDrain = true
+        return 0
       }
-      return startupFiles.length
+      drainingStartupFiles = true
+      let totalOpened = 0
+      try {
+        do {
+          pendingStartupDrain = false
+          const startupFiles = await desktopApi.app.takeStartupFiles()
+          if (disposed) return totalOpened
+          totalOpened += startupFiles.length
+          for (const startupFile of startupFiles) {
+            if (disposed) return totalOpened
+            // Isolate each file: one open()/openExternal() failure must not abort
+            // the rest of the batch. The native one-shot queue is already drained
+            // here, so a failed path is logged (and retried on the next explicit
+            // open) rather than silently dropping the remaining files.
+            try {
+              await openGrantedFile(startupFile.path)
+            } catch (error) {
+              console.error('[startup-files] Failed to open startup file', startupFile.path, error)
+            }
+          }
+        } while (pendingStartupDrain && !disposed)
+      } finally {
+        drainingStartupFiles = false
+      }
+      return totalOpened
     }
 
     let startupHydrated = false
@@ -302,34 +377,16 @@ export default function App() {
         return
       }
 
-      const restoreDocuments = localStorage.getItem('notepad-startup-behavior') !== 'new'
-      if (restoreDocuments && restoredSession.activeFile) {
-        preloadEditorForPath(restoredSession.activeFile)
-      }
-      useFileSessionStore.getState().hydrate(restoreDocuments
-        ? restoredSession
-        : { ...restoredSession, openFiles: [], activeFile: null })
-      startupHydrated = true
-
-      if (await drainStartupFiles()) return
-      if (!restoreDocuments || useEditorStore.getState().currentFile) return
-      if (restoredSession.activeFile) {
-        useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
-        return
-      }
-
-      const lastFile = localStorage.getItem('notepad-last-file')
-      if (!lastFile || useEditorStore.getState().currentFile) return
-      // A persisted absolute path is never trusted directly. Reopening is only
-      // allowed when the native recent-files service issues a fresh grant.
-      const recent = await desktopApi.files.getRecent()
-      const grantedLastFile = recent.find((entry) => entry.path === lastFile)
-      if (!grantedLastFile) {
-        localStorage.removeItem('notepad-last-file')
-        return
-      }
-      await openGrantedFile(grantedLastFile.path).catch(() => {
-        localStorage.removeItem('notepad-last-file')
+      const restoreDocuments = safeStorage.get('notepad-startup-behavior') !== 'new'
+      await restoreStartupFileSession({
+        restoredSession,
+        restoreDocuments,
+        drainStartupFiles,
+        preloadEditor: preloadEditorForPath,
+        onHydrated: () => {
+          startupHydrated = true
+        },
+        isDisposed: () => disposed,
       })
     })().catch((error: unknown) => {
       console.error('[startup-files] Failed to consume startup files', error)
@@ -342,20 +399,58 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!isTauriAvailable() || desktopApi.app.platform !== 'darwin') return
+    initChordOverridesFromStorage()
+
+    const syncAccelerators = (overrides: Record<string, string>) => {
+      void desktopApi.app
+        .syncNativeMenuAccelerators(buildNativeMenuAccelerators(overrides))
+        .catch((error: unknown) => {
+          console.warn('[native-menu] Failed to sync macOS menu accelerators', error)
+        })
+    }
+
+    syncAccelerators(getChordOverrides())
+
+    const onLocalOverridesChange = () => {
+      syncAccelerators(getChordOverrides())
+    }
+    const onStorageOverridesChange = (event: StorageEvent) => {
+      if (event.key === 'office-shortcut-overrides' || event.key === null) {
+        syncAccelerators(loadChordOverrides())
+      }
+    }
+
+    window.addEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
+    window.addEventListener('storage', onStorageOverridesChange)
+    return () => {
+      window.removeEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
+      window.removeEventListener('storage', onStorageOverridesChange)
+    }
+  }, [])
+
+  useEffect(() => {
+    let disposed = false
+
     const disposeOpenFile = subscribeDesktopEvent('menu:open-file', async () => {
+      if (shouldIgnoreNativeMenuAction()) return
       const selectedFile = await desktopApi.files.selectFile()
-      if (!selectedFile) return
+      if (disposed || !selectedFile) return
+      const fileSeq = ++fileOpenSeqRef.current
       const filePath = selectedFile.path
       // 图片等文件交给系统默认应用打开
       if (isImageFile(filePath)) {
-        void desktopApi.files.openExternal(filePath)
+        await desktopApi.files.openExternal(filePath)
+        if (disposed || fileOpenSeqRef.current !== fileSeq) return
         const recent = await desktopApi.files.getRecent()
+        if (disposed || fileOpenSeqRef.current !== fileSeq) return
         setRecentFiles(recent)
         return
       }
       // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
+      if (disposed || fileOpenSeqRef.current !== fileSeq) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
       // 同步文件树到该文件所在目录，便于继续浏览
@@ -363,7 +458,9 @@ export default function App() {
       // A file-dialog grant authorizes the selected file, not its parent.
       // Keep the existing tree unless that directory already has its own grant.
       if (dir && desktopApi.files.getGrantId(dir)) {
+        const folderSeq = ++folderOpenSeqRef.current
         const entries = await desktopApi.files.list(dir)
+        if (disposed || fileOpenSeqRef.current !== fileSeq || folderOpenSeqRef.current !== folderSeq) return
         useFileStore.getState().setCurrentDir(dir)
         useFileStore.getState().setEntries(entries)
         useFileSessionStore.getState().visitDirectory(dir)
@@ -371,75 +468,93 @@ export default function App() {
     })
 
     const disposeOpenFolder = subscribeDesktopEvent('menu:open-folder', async () => {
+      if (shouldIgnoreNativeMenuAction()) return
       const selectedFolder = await desktopApi.files.selectFolder()
-      if (selectedFolder) {
-        const folder = selectedFolder.path
-        const entries = await desktopApi.files.list(folder)
-        useFileStore.getState().setCurrentDir(folder)
-        useFileStore.getState().setEntries(entries)
-        useFileSessionStore.getState().visitDirectory(folder)
-      }
+      if (disposed || !selectedFolder) return
+      const folderSeq = ++folderOpenSeqRef.current
+      const folder = selectedFolder.path
+      const entries = await desktopApi.files.list(folder)
+      if (disposed || folderOpenSeqRef.current !== folderSeq) return
+      useFileStore.getState().setCurrentDir(folder)
+      useFileStore.getState().setEntries(entries)
+      useFileSessionStore.getState().visitDirectory(folder)
     })
 
     // File menu Save / Save As / Print → same Office action handlers as Ctrl+S / Ctrl+Shift+S / Ctrl+P
     const disposeSave = subscribeDesktopEvent('menu:save', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       invokeOfficeAction('save')
     })
 
     const disposeSaveAs = subscribeDesktopEvent('menu:save-as', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       invokeOfficeAction('saveAs', { source: 'menu' })
     })
 
     const disposePrint = subscribeDesktopEvent('menu:print', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       if (!invokeOfficeAction('print')) {
         window.print()
       }
     })
 
     const disposeUndo = subscribeDesktopEvent('menu:undo', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('undo', 'undo')
     })
     const disposeRedo = subscribeDesktopEvent('menu:redo', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('redo', 'redo')
     })
     const disposeCut = subscribeDesktopEvent('menu:cut', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('cut', 'cut')
     })
     const disposeCopy = subscribeDesktopEvent('menu:copy', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('copy', 'copy')
     })
     const disposePaste = subscribeDesktopEvent('menu:paste', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('paste', 'paste', t('menu.pasteHint'))
     })
     const disposeSelectAll = subscribeDesktopEvent('menu:select-all', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('selectAll', 'selectAll')
     })
 
     const disposeZoomReset = subscribeDesktopEvent('menu:reset-zoom', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomReset')
     })
     const disposeZoomIn = subscribeDesktopEvent('menu:zoom-in', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomIn')
     })
     const disposeZoomOut = subscribeDesktopEvent('menu:zoom-out', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomOut')
     })
 
     const disposeOpenTerminal = subscribeDesktopEvent('menu:open-terminal', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       usePanelStore.getState().openTab('terminal')
     })
 
     const disposeNewAgent = subscribeDesktopEvent('menu:new-agent', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       window.dispatchEvent(new Event(APP_MENU_NEW_AGENT_EVENT))
     })
 
     const disposeRunMultiAgent = AGENT_COLLABORATION_ENABLED
       ? subscribeDesktopEvent('menu:run-multi-agent', () => {
+          if (shouldIgnoreNativeMenuAction()) return
           window.dispatchEvent(new Event(APP_MENU_RUN_MULTI_AGENT_EVENT))
         })
       : () => {}
 
     return () => {
+      disposed = true
       disposeOpenFile()
       disposeOpenFolder()
       disposeSave()
@@ -467,20 +582,102 @@ export default function App() {
         <div className="fixed right-4 top-12 z-[12000] flex max-w-md flex-col gap-2">
           {recoveryNotices.length > 0 && (
             <div
-              className="flex items-start gap-3 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
+              className="flex flex-col gap-2 border border-amber-500/40 bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-lg"
               role="status"
               data-testid="recovery-notice"
             >
-              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-              <span className="min-w-0 flex-1">{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
-              <button
-                type="button"
-                className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
-                onClick={() => setRecoveryNotices([])}
-                aria-label={t('appShell.close')}
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-start gap-3">
+                <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div className="min-w-0 flex-1">
+                  <span>{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
+                  <div className="mt-1">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 hover:underline dark:text-amber-400"
+                      onClick={() => setRecoveryDetailsExpanded((expanded) => !expanded)}
+                      aria-expanded={recoveryDetailsExpanded}
+                      data-testid="recovery-notice-toggle"
+                    >
+                      {recoveryDetailsExpanded ? (
+                        <>
+                          <ChevronUp className="h-3.5 w-3.5" />
+                          <span>{t('appShell.recoveryNoticeHideDetails')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="h-3.5 w-3.5" />
+                          <span>{t('appShell.recoveryNoticeShowDetails')}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="grid h-6 w-6 shrink-0 place-items-center hover:bg-accent"
+                  onClick={handleDismissRecoveryNotices}
+                  aria-label={t('appShell.close')}
+                  data-testid="recovery-notice-close"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              {recoveryDetailsExpanded && (
+                <ul
+                  className="max-h-64 space-y-2 overflow-y-auto border-t border-border/60 pt-2 text-xs"
+                  data-testid="recovery-notice-details"
+                >
+                  {recoveryNotices.map((notice) => {
+                    const key = recoveryNoticeKey(notice)
+                    const isCopied = copiedRecoveryPath === notice.path
+                    return (
+                      <li
+                        key={key}
+                        className="space-y-1 rounded border border-border/50 bg-muted/40 p-2"
+                        data-testid="recovery-notice-item"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground" data-testid="recovery-notice-resource">
+                            {notice.resource}
+                          </span>
+                          <span
+                            className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px] text-amber-700 dark:text-amber-300"
+                            data-testid="recovery-notice-action"
+                          >
+                            {notice.action}
+                          </span>
+                        </div>
+                        <p className="break-words text-muted-foreground" data-testid="recovery-notice-message">
+                          {notice.message}
+                        </p>
+                        <div className="flex items-start gap-1.5">
+                          <code
+                            className="min-w-0 flex-1 break-all rounded bg-background/80 px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                            data-testid="recovery-notice-path"
+                          >
+                            {notice.path}
+                          </code>
+                          <button
+                            type="button"
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-border/60 px-1.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                            onClick={() => handleCopyRecoveryPath(notice.path)}
+                            aria-label={isCopied ? t('appShell.recoveryNoticeCopied') : t('appShell.recoveryNoticeCopyPath')}
+                            title={isCopied ? t('appShell.recoveryNoticeCopied') : t('appShell.recoveryNoticeCopyPath')}
+                            data-testid="recovery-notice-copy-path"
+                          >
+                            {isCopied ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            <span>{isCopied ? t('appShell.recoveryNoticeCopied') : t('appShell.recoveryNoticeCopyPath')}</span>
+                          </button>
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
             </div>
           )}
           {saveWarning && (

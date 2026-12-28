@@ -697,6 +697,28 @@ impl AccessRegistry {
         Ok(current)
     }
 
+    /// Re-validates an already-resolved grant purely in memory (no synchronous
+    /// filesystem I/O) so async callers holding a `path_lock` can verify that a
+    /// concurrent delete or rename did not revoke the grant while waiting for
+    /// the lock.
+    pub(crate) fn ensure_grant_active(
+        &self,
+        owner: &str,
+        grant_id: &str,
+        expected_path: &Path,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<()> {
+        let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
+        if path_key(&grant.path) != path_key(expected_path) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The grant does not match the requested path",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn revoke(&self, owner: &str, grant_id: &str) {
         if let Ok(mut state) = self.state.write() {
             if state

@@ -8,12 +8,24 @@ use parking_lot::RwLock;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+
+pub const DOCUMENT_EXTERNAL_CHANGE_EVENT: &str = "document:external-change";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentExternalChangePayload {
+    pub path: String,
+    pub source_window: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
 
 pub(crate) const DATA_SCHEMA_VERSION: u32 = 1;
 const MAX_VERSIONED_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -116,7 +128,10 @@ pub struct AppState {
     startup_files: parking_lot::Mutex<StartupFileQueue>,
     pub current_files:
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
+    current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
+    active_files: parking_lot::Mutex<HashMap<String, String>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    window_lifecycle: parking_lot::Mutex<WindowLifecycleFence>,
 }
 
 impl AppState {
@@ -171,7 +186,10 @@ impl AppState {
             recovery_notices,
             startup_files: parking_lot::Mutex::new(StartupFileQueue::default()),
             current_files: parking_lot::Mutex::new(HashMap::new()),
+            current_files_seq: parking_lot::Mutex::new(HashMap::new()),
+            active_files: parking_lot::Mutex::new(HashMap::new()),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
+            window_lifecycle: parking_lot::Mutex::new(WindowLifecycleFence::default()),
         })
     }
 
@@ -179,6 +197,17 @@ impl AppState {
     pub(crate) fn for_test(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
         std::fs::create_dir_all(&app_data_dir)?;
         Self::new_with_dirs(app_data_dir, home_dir, None)
+    }
+
+    /// Returns `true` when `seq` is strictly older than the highest sequence
+    /// number already committed for `window_label`. Unsequenced (`None`) calls
+    /// are never considered stale.
+    pub fn is_window_files_seq_stale(&self, window_label: &str, seq: Option<u64>) -> bool {
+        let Some(incoming) = seq else {
+            return false;
+        };
+        let seq_map = self.current_files_seq.lock();
+        matches!(seq_map.get(window_label), Some(&committed) if incoming < committed)
     }
 
     /// Atomically replaces the set of open files tracked for `window_label`.
@@ -189,17 +218,57 @@ impl AppState {
         window_label: &str,
         files: Vec<crate::files::models::GrantedPath>,
     ) {
+        let _ = self.set_window_open_files_with_seq(window_label, files, None);
+    }
+
+    /// Monotonic-sequence variant of [`Self::set_window_open_files`].
+    /// Computes canonical keys outside the `current_files` lock so zero disk
+    /// I/O occurs while the mutex is held. Returns `false` if `seq` is stale
+    /// and the write was silently ignored.
+    pub fn set_window_open_files_with_seq(
+        &self,
+        window_label: &str,
+        files: Vec<crate::files::models::GrantedPath>,
+        seq: Option<u64>,
+    ) -> bool {
+        let prepared = if files.is_empty() {
+            None
+        } else {
+            let mut map = HashMap::with_capacity(files.len());
+            let mut sole_key = None;
+            for granted in files {
+                let key = simplified_canonical_key(Path::new(&granted.path));
+                sole_key = Some(key.clone());
+                map.insert(key, granted);
+            }
+            Some((map, sole_key))
+        };
+
         let mut current = self.current_files.lock();
-        if files.is_empty() {
-            current.remove(window_label);
-            return;
+        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+            return false;
         }
-        let mut open_map = HashMap::with_capacity(files.len());
-        for granted in files {
-            let key = simplified_canonical_key(Path::new(&granted.path));
-            open_map.insert(key, granted);
+        let mut active = self.active_files.lock();
+        match prepared {
+            Some((map, sole_key)) => {
+                if map.len() == 1 {
+                    if let Some(key) = sole_key {
+                        active.insert(window_label.to_owned(), key);
+                    }
+                } else if active
+                    .get(window_label)
+                    .is_some_and(|key| !map.contains_key(key))
+                {
+                    active.remove(window_label);
+                }
+                current.insert(window_label.to_owned(), map);
+            }
+            None => {
+                active.remove(window_label);
+                current.remove(window_label);
+            }
         }
-        current.insert(window_label.to_owned(), open_map);
+        true
     }
 
     /// Compatibility helper for `documents_set_current_file`: merges `Some(file)`
@@ -210,16 +279,243 @@ impl AppState {
         window_label: &str,
         file: Option<crate::files::models::GrantedPath>,
     ) {
-        let mut current = self.current_files.lock();
-        if let Some(granted) = file {
+        let _ = self.set_window_current_file_with_seq(window_label, file, None);
+    }
+
+    /// Monotonic-sequence variant of [`Self::set_window_current_file`].
+    /// Computes the canonical key outside the `current_files` lock so zero
+    /// disk I/O occurs while the mutex is held. Returns `false` if `seq` is
+    /// stale and the write was silently ignored.
+    pub fn set_window_current_file_with_seq(
+        &self,
+        window_label: &str,
+        file: Option<crate::files::models::GrantedPath>,
+        seq: Option<u64>,
+    ) -> bool {
+        let entry = file.map(|granted| {
             let key = simplified_canonical_key(Path::new(&granted.path));
+            (key, granted)
+        });
+
+        let mut current = self.current_files.lock();
+        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+            return false;
+        }
+        let mut active = self.active_files.lock();
+        if let Some((key, granted)) = entry {
+            active.insert(window_label.to_owned(), key.clone());
             current
                 .entry(window_label.to_owned())
                 .or_default()
                 .insert(key, granted);
         } else {
+            active.remove(window_label);
             current.remove(window_label);
         }
+        true
+    }
+
+    /// Atomically migrates `old_path` to `new_granted` (or removes `old_path`
+    /// if post-commit granting failed) in `window_label`'s tracked open-file
+    /// and active-file state after `files_rename` succeeds, preserving any
+    /// other open tabs in that window. Computes path keys outside the lock so
+    /// zero disk I/O occurs while `current_files` is locked.
+    pub fn migrate_window_renamed_file(
+        &self,
+        window_label: &str,
+        old_path: &Path,
+        new_granted: Option<&crate::files::models::GrantedPath>,
+    ) -> bool {
+        let old_key = simplified_canonical_key(old_path);
+        let old_raw = crate::files::path_key(dunce::simplified(old_path));
+        let new_entry = new_granted.map(|granted| {
+            let new_key = simplified_canonical_key(Path::new(&granted.path));
+            (new_key, granted.clone())
+        });
+
+        let mut current = self.current_files.lock();
+        let Some(open_files) = current.get_mut(window_label) else {
+            return false;
+        };
+        let matched_keys: Vec<String> = open_files
+            .iter()
+            .filter_map(|(entry_key, granted)| {
+                let entry_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                if entry_key == &old_key
+                    || entry_key == &old_raw
+                    || entry_raw == old_key
+                    || entry_raw == old_raw
+                {
+                    Some(entry_key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if matched_keys.is_empty() {
+            return false;
+        }
+        for key in &matched_keys {
+            open_files.remove(key);
+        }
+        let mut active = self.active_files.lock();
+        let active_matched = active.get(window_label).is_some_and(|active_key| {
+            active_key == &old_key
+                || active_key == &old_raw
+                || matched_keys.iter().any(|key| key == active_key)
+        });
+        if let Some((new_key, granted)) = new_entry {
+            open_files.insert(new_key.clone(), granted);
+            if active_matched {
+                active.insert(window_label.to_owned(), new_key);
+            }
+        } else {
+            if active_matched {
+                active.remove(window_label);
+            }
+            if open_files.is_empty() {
+                current.remove(window_label);
+            }
+        }
+        true
+    }
+
+    /// Returns the normalized canonical path key of `window_label`'s active
+    /// document, if one is registered. Drops all internal synchronous locks
+    /// before returning so callers can safely `.await` afterwards.
+    pub fn active_document_path_key(&self, window_label: &str) -> Option<String> {
+        if let Some(key) = self.active_files.lock().get(window_label).cloned() {
+            if !key.is_empty() {
+                return Some(key);
+            }
+        }
+        let current = self.current_files.lock();
+        current.get(window_label).and_then(|open_files| {
+            if open_files.len() == 1 {
+                open_files
+                    .keys()
+                    .next()
+                    .filter(|key| !key.is_empty())
+                    .cloned()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Returns sorted labels of all other windows that currently have
+    /// `path_key` open in any tab, without performing disk I/O under lock.
+    pub fn peer_windows_with_path_key(&self, owner: &str, path_key: &str) -> Vec<String> {
+        if path_key.is_empty() {
+            return Vec::new();
+        }
+        let current = self.current_files.lock();
+        let mut peers = current
+            .iter()
+            .filter_map(|(other_owner, open_files)| {
+                if other_owner == owner {
+                    return None;
+                }
+                let matches = open_files.contains_key(path_key)
+                    || open_files.iter().any(|(open_key, granted)| {
+                        if open_key == path_key {
+                            return true;
+                        }
+                        let open_raw =
+                            crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                        open_raw == path_key
+                    });
+                matches.then(|| other_owner.clone())
+            })
+            .collect::<Vec<_>>();
+        drop(current);
+        peers.sort();
+        peers
+    }
+
+    /// Computes the normalized canonical path key for `path` outside the lock
+    /// and returns it alongside sorted labels of all other windows that
+    /// currently have `path` open in any tab.
+    pub fn peer_windows_with_path(&self, owner: &str, path: &Path) -> (String, Vec<String>) {
+        let target_key = simplified_canonical_key(path);
+        let raw_key = crate::files::path_key(dunce::simplified(path));
+        let current = self.current_files.lock();
+        let mut peers = current
+            .iter()
+            .filter_map(|(other_owner, open_files)| {
+                if other_owner == owner {
+                    return None;
+                }
+                let matches = open_files.contains_key(&target_key)
+                    || open_files.contains_key(&raw_key)
+                    || open_files.iter().any(|(open_key, granted)| {
+                        if open_key == &target_key || open_key == &raw_key {
+                            return true;
+                        }
+                        let open_raw =
+                            crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                        open_raw == target_key || open_raw == raw_key
+                    });
+                matches.then(|| other_owner.clone())
+            })
+            .collect::<Vec<_>>();
+        drop(current);
+        peers.sort();
+        (target_key, peers)
+    }
+
+    /// Notifies every peer window that has `path_key` open via targeted
+    /// `emit_to` so peer windows can prompt for external change reload/diff
+    /// instead of silently overwriting.
+    pub fn notify_peer_windows_by_path_key(
+        &self,
+        window: &WebviewWindow,
+        path_key: &str,
+        source: &str,
+        action: Option<&str>,
+    ) -> usize {
+        let peers = self.peer_windows_with_path_key(window.label(), path_key);
+        emit_external_change_to_peers(
+            &peers,
+            DocumentExternalChangePayload {
+                path: path_key.to_owned(),
+                source_window: window.label().to_owned(),
+                source: source.to_owned(),
+                action: action.map(str::to_owned),
+            },
+            |peer, payload| {
+                window
+                    .app_handle()
+                    .emit_to(peer, DOCUMENT_EXTERNAL_CHANGE_EVENT, payload)
+                    .map_err(|error| error.to_string())
+            },
+        )
+    }
+
+    /// Notifies every peer window that has `path` open via targeted `emit_to`.
+    pub fn notify_peer_windows_by_path(
+        &self,
+        window: &WebviewWindow,
+        path: &Path,
+        source: &str,
+        action: Option<&str>,
+    ) -> usize {
+        let (path_key, peers) = self.peer_windows_with_path(window.label(), path);
+        emit_external_change_to_peers(
+            &peers,
+            DocumentExternalChangePayload {
+                path: path_key,
+                source_window: window.label().to_owned(),
+                source: source.to_owned(),
+                action: action.map(str::to_owned),
+            },
+            |peer, payload| {
+                window
+                    .app_handle()
+                    .emit_to(peer, DOCUMENT_EXTERNAL_CHANGE_EVENT, payload)
+                    .map_err(|error| error.to_string())
+            },
+        )
     }
 
     /// Returns `true` when another window currently has `path` open in any tab
@@ -234,11 +530,12 @@ impl AppState {
             if other_owner == owner {
                 return false;
             }
-            open_files.values().any(|granted| {
-                let open_path = Path::new(&granted.path);
-                let open_key = simplified_canonical_key(open_path);
-                let open_raw = crate::files::path_key(dunce::simplified(open_path));
-                open_key == target_key || open_raw == target_key || open_key == raw_key
+            open_files.iter().any(|(open_key, granted)| {
+                if open_key == &target_key || open_key == &raw_key {
+                    return true;
+                }
+                let open_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                open_raw == target_key || open_raw == raw_key
             })
         })
     }
@@ -259,21 +556,57 @@ impl AppState {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
 
-    /// Tears down runtime processes (PTY and debugger sessions), in-flight
-    /// agent runs, and active directory searches bound to a window's current
-    /// WebView document (used on reload and page-load start), while preserving
-    /// file access grants, startup/current file state, and document locks
-    /// needed after the page finishes reloading.
+    /// Captures the current monotonic lifecycle epoch for `window_label`.
+    /// Returns an explicit error if the window has already been revoked.
+    pub fn current_window_epoch(&self, window_label: &str) -> AppResult<u64> {
+        let fence = self.window_lifecycle.lock();
+        if fence.revoked.contains(window_label) {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed during startup",
+            ));
+        }
+        Ok(fence.epochs.get(window_label).copied().unwrap_or(0))
+    }
+
+    /// Returns `true` only when `window_label` has not been revoked and its
+    /// current lifecycle epoch still matches `captured_epoch`.
+    pub fn is_window_epoch_current(&self, window_label: &str, captured_epoch: u64) -> bool {
+        let fence = self.window_lifecycle.lock();
+        if fence.revoked.contains(window_label) {
+            return false;
+        }
+        fence.epochs.get(window_label).copied().unwrap_or(0) == captured_epoch
+    }
+
+    /// Tears down runtime processes (PTY, debugger, and code runner),
+    /// in-flight agent runs, and active directory searches bound to a window's
+    /// current WebView document (used on reload and page-load start), while
+    /// preserving file access grants, startup/current file state, and document
+    /// locks needed after the page finishes reloading.
     pub fn cleanup_window_runtime(&self, window_label: &str) {
+        {
+            let mut fence = self.window_lifecycle.lock();
+            let epoch = fence.epochs.entry(window_label.to_owned()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+        }
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
+        crate::process::runner::cancel_window(window_label);
         self.agent_runtime.cancel_window_runs(window_label);
         self.files.cancel_window_search(window_label);
     }
 
     pub fn revoke_window(&self, window_label: &str) {
+        {
+            let mut fence = self.window_lifecycle.lock();
+            let epoch = fence.epochs.entry(window_label.to_owned()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+            fence.revoked.insert(window_label.to_owned());
+        }
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
+        crate::process::runner::cancel_window(window_label);
         self.agent_runtime.cancel_window(window_label);
         self.files.cancel_window_search(window_label);
         let (unshared_paths, has_remaining_grants) = self
@@ -287,11 +620,12 @@ impl AppState {
         };
         let (removed_current_files, remaining_current_file_keys, has_remaining_current_files) = {
             let mut current = self.current_files.lock();
+            self.current_files_seq.lock().remove(window_label);
+            self.active_files.lock().remove(window_label);
             let removed = current.remove(window_label);
             let remaining_keys: HashSet<String> = current
                 .values()
-                .flat_map(|files| files.values())
-                .map(|granted| simplified_canonical_key(Path::new(&granted.path)))
+                .flat_map(|files| files.keys().cloned())
                 .collect();
             let has_remaining = current.values().any(|files| !files.is_empty());
             (removed, remaining_keys, has_remaining)
@@ -359,8 +693,8 @@ impl AppState {
             for (other_label, tabs) in current.iter() {
                 if is_active_other(other_label) && !tabs.is_empty() {
                     has_active = true;
-                    for granted in tabs.values() {
-                        active_keys.insert(simplified_canonical_key(Path::new(&granted.path)));
+                    for key in tabs.keys() {
+                        active_keys.insert(key.clone());
                     }
                 }
             }
@@ -396,9 +730,55 @@ impl AppState {
     }
 }
 
+pub(crate) fn emit_external_change_to_peers<F>(
+    peers: &[String],
+    payload: DocumentExternalChangePayload,
+    mut emit: F,
+) -> usize
+where
+    F: FnMut(&str, &DocumentExternalChangePayload) -> Result<(), String>,
+{
+    let mut notified = 0usize;
+    for peer in peers {
+        match emit(peer, &payload) {
+            Ok(()) => notified += 1,
+            Err(error) => {
+                log::debug!(
+                    "ignoring {DOCUMENT_EXTERNAL_CHANGE_EVENT} emit failure for peer {peer}: {error}"
+                );
+            }
+        }
+    }
+    notified
+}
+
+fn accept_and_commit_seq(
+    seq_mutex: &parking_lot::Mutex<HashMap<String, u64>>,
+    window_label: &str,
+    seq: Option<u64>,
+) -> bool {
+    let Some(incoming) = seq else {
+        return true;
+    };
+    let mut seq_map = seq_mutex.lock();
+    if let Some(&committed) = seq_map.get(window_label) {
+        if incoming < committed {
+            return false;
+        }
+    }
+    seq_map.insert(window_label.to_owned(), incoming);
+    true
+}
+
 fn simplified_canonical_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     crate::files::path_key(dunce::simplified(&canonical))
+}
+
+#[derive(Default)]
+struct WindowLifecycleFence {
+    epochs: HashMap<String, u64>,
+    revoked: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -684,6 +1064,67 @@ fn quarantine_with_token(
     Ok(destination)
 }
 
+/// Non-destructively copies `path` to a unique timestamped snapshot using
+/// `O_CREAT | O_EXCL` (`create_new(true)`) + `sync_all()` so callers can safely
+/// rewrite the primary file afterward without ever risking loss of the original
+/// contents or leaving the primary path missing on write failure.
+pub(crate) fn backup_original_snapshot(path: &Path) -> AppResult<PathBuf> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    backup_original_snapshot_with_token(path, timestamp, || {
+        uuid::Uuid::new_v4().simple().to_string()
+    })
+}
+
+fn backup_original_snapshot_with_token(
+    path: &Path,
+    timestamp: u128,
+    mut next_token: impl FnMut() -> String,
+) -> AppResult<PathBuf> {
+    let bytes = read_bounded_regular_file(path, MAX_VERSIONED_JSON_BYTES)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state.json".to_owned());
+
+    let mut attempts = 0_u32;
+    let (destination, mut file) = loop {
+        let candidate = if attempts == 0 {
+            path.with_file_name(format!("{name}.migrated.{timestamp}.{}.bak", next_token()))
+        } else {
+            path.with_file_name(format!(
+                "{name}.migrated.{timestamp}.{}.{attempts}.bak",
+                next_token()
+            ))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempts += 1;
+                if attempts >= MAX_QUARANTINE_ATTEMPTS {
+                    return Err(AppError::internal(format!(
+                        "Could not allocate an unused backup snapshot path for {name}"
+                    )));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&destination);
+        return Err(error.into());
+    }
+    Ok(destination)
+}
+
 pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> AppResult<()> {
     atomic_write_json_with_limit(path, value, MAX_VERSIONED_JSON_BYTES)
 }
@@ -934,6 +1375,33 @@ mod tests {
             .is_symlink());
         assert_eq!(std::fs::read(&quarantined).unwrap(), b"corrupt-payload");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn backup_original_snapshot_copies_bytes_non_destructively_and_avoids_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("custom-providers.json");
+        let original = br#"{"version":1,"providers":[{"id":"bad/id"}]}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let existing = temp
+            .path()
+            .join("custom-providers.json.migrated.12345.tok1.bak");
+        std::fs::write(&existing, b"pre-existing").unwrap();
+
+        let mut tokens = ["tok1", "tok2"].into_iter();
+        let snapshot =
+            backup_original_snapshot_with_token(&path, 12345, || tokens.next().unwrap().to_owned())
+                .unwrap();
+
+        assert_eq!(
+            snapshot,
+            temp.path()
+                .join("custom-providers.json.migrated.12345.tok2.1.bak")
+        );
+        assert_eq!(std::fs::read(&snapshot).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"pre-existing");
     }
 
     #[test]
@@ -1770,6 +2238,148 @@ mod tests {
     }
 
     #[test]
+    fn window_lifecycle_epoch_advances_on_cleanup_and_rejects_after_revoke() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        assert_eq!(state.current_window_epoch("main").unwrap(), 0);
+        assert_eq!(state.current_window_epoch("document-1").unwrap(), 0);
+        assert!(state.is_window_epoch_current("main", 0));
+
+        state.cleanup_window_runtime("main");
+        assert!(!state.is_window_epoch_current("main", 0));
+        assert_eq!(state.current_window_epoch("main").unwrap(), 1);
+        assert!(state.is_window_epoch_current("main", 1));
+        // Unrelated windows remain at epoch 0.
+        assert_eq!(state.current_window_epoch("document-1").unwrap(), 0);
+        assert!(state.is_window_epoch_current("document-1", 0));
+
+        state.revoke_window("main");
+        assert!(!state.is_window_epoch_current("main", 1));
+        assert!(!state.is_window_epoch_current("main", 2));
+        assert_eq!(
+            state.current_window_epoch("main").unwrap_err().code,
+            codes::CANCELLED
+        );
+        // Cleanup after revoke must not un-revoke the window.
+        state.cleanup_window_runtime("main");
+        assert_eq!(
+            state.current_window_epoch("main").unwrap_err().code,
+            codes::CANCELLED
+        );
+        assert!(state.is_window_epoch_current("document-1", 0));
+    }
+
+    #[test]
+    fn emit_external_change_to_peers_notifies_all_peers_and_tolerates_closed_peer_error() {
+        let peers = vec!["win-2".to_owned(), "win-3".to_owned(), "win-4".to_owned()];
+        let payload = DocumentExternalChangePayload {
+            path: "/ws/shared.docx".to_owned(),
+            source_window: "win-1".to_owned(),
+            source: "agent-write".to_owned(),
+            action: Some("replace_text".to_owned()),
+        };
+        let mut delivered = Vec::new();
+        let notified = emit_external_change_to_peers(&peers, payload.clone(), |peer, body| {
+            if peer == "win-3" {
+                return Err("window closed".to_owned());
+            }
+            delivered.push((peer.to_owned(), body.clone()));
+            Ok(())
+        });
+
+        assert_eq!(notified, 2);
+        assert_eq!(
+            delivered,
+            vec![
+                ("win-2".to_owned(), payload.clone()),
+                ("win-4".to_owned(), payload),
+            ]
+        );
+    }
+
+    #[test]
+    fn active_document_path_key_and_peer_window_discovery_track_shared_documents() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let shared = temp.path().join("shared.docx");
+        let other = temp.path().join("other.docx");
+        std::fs::write(&shared, b"shared").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let shared_canonical = std::fs::canonicalize(&shared).unwrap();
+        let other_canonical = std::fs::canonicalize(&other).unwrap();
+        let expected_shared_key = simplified_canonical_key(&shared_canonical);
+
+        // No open files -> None.
+        assert_eq!(state.active_document_path_key("win-1"), None);
+
+        // Single file registered via set_window_open_files resolves as active.
+        state.set_window_open_files(
+            "win-1",
+            vec![GrantedPath {
+                path: shared_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-1".to_owned(),
+            }],
+        );
+        assert_eq!(
+            state.active_document_path_key("win-1").as_deref(),
+            Some(expected_shared_key.as_str())
+        );
+
+        // Multi-tab window with explicit current file tracks the active tab, while
+        // still being discovered as a peer for its background tab.
+        state.set_window_open_files(
+            "win-2",
+            vec![
+                GrantedPath {
+                    path: shared.to_string_lossy().into_owned(),
+                    grant_id: "g-2-shared".to_owned(),
+                },
+                GrantedPath {
+                    path: other_canonical.to_string_lossy().into_owned(),
+                    grant_id: "g-2-other".to_owned(),
+                },
+            ],
+        );
+        state.set_window_current_file(
+            "win-2",
+            Some(GrantedPath {
+                path: other_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-2-other".to_owned(),
+            }),
+        );
+        assert_eq!(
+            state.active_document_path_key("win-2"),
+            Some(simplified_canonical_key(&other_canonical))
+        );
+
+        // win-3 has only other.docx open -> must NOT be returned as a peer for shared.docx.
+        state.set_window_current_file(
+            "win-3",
+            Some(GrantedPath {
+                path: other_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-3-other".to_owned(),
+            }),
+        );
+
+        let peers_by_key = state.peer_windows_with_path_key("win-1", &expected_shared_key);
+        assert_eq!(peers_by_key, vec!["win-2".to_owned()]);
+
+        let (resolved_key, peers_by_path) = state.peer_windows_with_path("win-1", &shared);
+        assert_eq!(resolved_key, expected_shared_key);
+        assert_eq!(peers_by_path, vec!["win-2".to_owned()]);
+
+        // Closing win-2 removes it from peers and clears active_files.
+        state.revoke_window("win-2");
+        assert!(state
+            .peer_windows_with_path_key("win-1", &expected_shared_key)
+            .is_empty());
+        assert_eq!(state.active_document_path_key("win-2"), None);
+    }
+
+    #[test]
     fn push_recovery_notice_without_notifier_enqueues_and_drains_safely() {
         let temp = tempfile::tempdir().unwrap();
         let app_data_dir = temp.path().join("app-data");
@@ -1841,5 +2451,79 @@ mod tests {
         );
         assert_eq!(notifications.load(Ordering::SeqCst), 2);
         assert_eq!(notices.lock().len(), 2);
+    }
+    #[test]
+    fn late_recovery_notices_trigger_listener_and_deduplicate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let app_data_dir = temp.path().join("app-data");
+        std::fs::create_dir_all(&app_data_dir).unwrap();
+
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_counter = Arc::clone(&notify_count);
+        let notifier: RecoveryNoticeNotifier = Arc::new(move || {
+            notify_counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let state = AppState::new_with_dirs(
+            app_data_dir.clone(),
+            temp.path().to_path_buf(),
+            Some(notifier),
+        )
+        .unwrap();
+
+        // Simulate mount-time initial drain returning empty.
+        assert!(state.take_recovery_notices().is_empty());
+        assert_eq!(notify_count.load(Ordering::SeqCst), 0);
+
+        // Simulate late recovery notice written after mount (corrupt session file).
+        let session_path = app_data_dir.join("file-session.json");
+        std::fs::write(&session_path, b"{corrupt-session").unwrap();
+        let _ = state.files.session.load();
+
+        assert_eq!(notify_count.load(Ordering::SeqCst), 1);
+        let drained = state.take_recovery_notices();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].resource, "file session");
+        assert_eq!(drained[0].action, "quarantined");
+        assert!(state.take_recovery_notices().is_empty());
+
+        // Duplicate (resource, action, path) within the queue must not re-notify.
+        let dup_path = app_data_dir.join("dup.json.corrupt.1");
+        push_recovery_notice(
+            &state.recovery_notices,
+            "recent files",
+            "quarantined",
+            &dup_path,
+            "first",
+        );
+        push_recovery_notice(
+            &state.recovery_notices,
+            "recent files",
+            "quarantined",
+            &dup_path,
+            "second",
+        );
+        assert_eq!(notify_count.load(Ordering::SeqCst), 2);
+        assert_eq!(state.take_recovery_notices().len(), 1);
+    }
+
+    #[test]
+    fn headless_app_state_recovery_notices_work_without_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data_dir = temp.path().join("app-data");
+        let state = AppState::for_test(app_data_dir.clone(), temp.path().to_path_buf()).unwrap();
+        assert!(state.take_recovery_notices().is_empty());
+
+        let session_path = app_data_dir.join("file-session.json");
+        std::fs::write(&session_path, b"{corrupt").unwrap();
+        let _ = state.files.session.load();
+
+        let notices = state.take_recovery_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].resource, "file session");
+        assert_eq!(notices[0].action, "quarantined");
+        assert!(state.take_recovery_notices().is_empty());
     }
 }

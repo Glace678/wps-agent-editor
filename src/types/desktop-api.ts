@@ -230,8 +230,8 @@ export interface DocumentsApi {
     width: number
     height: number
   }>
-  setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
-  setOpenFiles: (filePaths: string[]) => Promise<{ success: boolean }>
+  setCurrentFile: (filePath: string | null, seq?: number) => Promise<{ success: boolean }>
+  setOpenFiles: (filePaths: string[], seq?: number) => Promise<{ success: boolean }>
   evictIdleCaches: () => Promise<{ success: boolean }>
 }
 
@@ -327,6 +327,7 @@ export interface AppApi {
   setLanguage: (language: LanguageCode) => Promise<{ success: true }>
   setTheme: (preference: ThemePreference) => Promise<{ success: true }>
   performMenuAction: (action: AppMenuAction) => Promise<{ success: true }>
+  syncNativeMenuAccelerators: (accelerators: Record<string, string | null>) => Promise<{ success: true }>
   minimize: () => Promise<void>
   maximize: () => Promise<void>
   newWindow: (filePath?: string) => Promise<void>

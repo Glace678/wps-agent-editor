@@ -146,7 +146,8 @@ async function flushAsync(ticks = 6): Promise<void> {
 
 async function main() {
   const { configureTauriBindings } = await import('../src/platform/transport')
-  const { default: App, mergeRecoveryNotices } = await import('../src/App')
+  const { mergeRecoveryNotices } = await import('../src/lib/recovery-notices')
+  const { default: App } = await import('../src/App')
 
   // 1. Unit tests for mergeRecoveryNotices.
   const n1: RecoveryNotice = {
@@ -311,7 +312,7 @@ async function main() {
   )
 
   // User dismisses banner; subsequent event with a new notice shows banner again with count 1.
-  const closeButton = bannerAfterMerge.querySelector('button')
+  const closeButton = bannerAfterMerge.querySelector<HTMLButtonElement>('[data-testid="recovery-notice-close"]')
   assert.ok(closeButton, 'Recovery notice banner must have a close button')
   await act(async () => {
     closeButton.click()
