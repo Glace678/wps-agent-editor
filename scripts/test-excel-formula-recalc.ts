@@ -319,6 +319,102 @@ async function main(): Promise<void> {
   assert.equal(execfunction(largeCtx, '=MIN(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
   assert.equal(execfunction(largeCtx, '=MAX(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
 
+  // 10. Verify batched interdependent formula chain (forward & reverse order) matches full recalculation
+  //     and that batchDepth resets safely if an exception is thrown inside a batch.
+  const coreModule = await import('@fortune-sheet/core')
+  const verifyChainEquivalence = (label: string, writeValues: string[][]) => {
+    const rows = 200
+    const buildChainSheet = (): { ctx: ReturnType<typeof defaultContext>; matrix: CellMatrix } => {
+      const matrix: CellMatrix = Array.from({ length: rows }, (_, r) => [
+        r === 0 ? ({ v: 10, m: '10', ct: { fa: 'General', t: 'n' } } as Cell) : null,
+        null,
+      ])
+      const sheet: Sheet = {
+        id: 'sheet_batch_chain',
+        name: 'BatchChain',
+        status: 1,
+        order: 0,
+        row: rows,
+        column: 2,
+        data: matrix,
+        calcChain: [],
+      }
+      const ctx = defaultContext({} as Parameters<typeof defaultContext>[0])
+      ensureSheetIndex([sheet], () => 'sheet_batch_chain')
+      ctx.luckysheetfile = [sheet]
+      ctx.currentSheetId = 'sheet_batch_chain'
+      ctx.allowEdit = true
+      return { ctx, matrix }
+    }
+
+    const batched = buildChainSheet()
+    coreModule.api.setCellValuesByRange(batched.ctx, writeValues, { row: [0, rows - 1], column: [1, 1] }, null)
+
+    // Build an independent reference workbook and perform a full forced recalculation.
+    const ref = buildChainSheet()
+    const refCalcChain: Array<{ r: number; c: number; id: string }> = []
+    for (let r = 0; r < rows; r += 1) {
+      ref.matrix[r][1] = { f: writeValues[r][0], ct: { fa: 'General', t: 'n' } } as Cell
+      refCalcChain.push({ r, c: 1, id: 'sheet_batch_chain' })
+    }
+    ref.ctx.luckysheetfile[0].calcChain = refCalcChain
+    setFormulaCellInfoMap(ref.ctx, refCalcChain, ref.matrix)
+    coreModule.execFunctionGroup(ref.ctx, 0, 0, undefined, undefined, ref.matrix, true)
+    coreModule.groupValuesRefresh(ref.ctx)
+
+    for (let r = 0; r < rows; r += 1) {
+      assert.equal(
+        batched.matrix[r][1]?.v,
+        ref.matrix[r][1]?.v,
+        `${label}: row ${r} value must match full recalculation`,
+      )
+    }
+    const batchedCache = batched.ctx.formulaCache as unknown as { batchDepth?: number }
+    assert.equal(batchedCache.batchDepth, 0, `${label}: batchDepth must return to 0`)
+  }
+
+  const forwardChain: string[][] = Array.from({ length: 200 }, (_, r) => [
+    r === 0 ? '=A1+1' : `=B${r}+1`,
+  ])
+  verifyChainEquivalence('forward-200-chain', forwardChain)
+
+  const reverseChain: string[][] = Array.from({ length: 200 }, (_, r) => [
+    r === 199 ? '=A1+1' : `=B${r + 2}+1`,
+  ])
+  verifyChainEquivalence('reverse-200-chain', reverseChain)
+
+  // Verify exception inside batch resets batchDepth and does not corrupt subsequent single-cell recalcs
+  {
+    const errMatrix: CellMatrix = [
+      [{ v: 5, m: '5', ct: { fa: 'General', t: 'n' } } as Cell, { f: '=A1*2', v: 10, m: '10', ct: { fa: 'General', t: 'n' } } as Cell],
+    ]
+    const errSheet: Sheet = {
+      id: 'sheet_batch_err',
+      name: 'BatchErr',
+      status: 1,
+      order: 0,
+      row: 1,
+      column: 2,
+      data: errMatrix,
+      calcChain: [{ r: 0, c: 1, id: 'sheet_batch_err', func: [true, 10, '=A1*2'] }],
+    }
+    const errCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+    ensureSheetIndex([errSheet], () => 'sheet_batch_err')
+    errCtx.luckysheetfile = [errSheet]
+    errCtx.currentSheetId = 'sheet_batch_err'
+    errCtx.allowEdit = true
+    setFormulaCellInfoMap(errCtx, errSheet.calcChain, errMatrix)
+
+    assert.throws(() => {
+      coreModule.api.setCellValuesByRange(errCtx, [[1], [2]], { row: [0, 0], column: [0, 0] }, null)
+    })
+    const errCache = errCtx.formulaCache as unknown as { batchDepth?: number }
+    assert.equal(errCache.batchDepth, 0, 'batchDepth must reset to 0 after thrown error')
+    coreModule.updateCell(errCtx, 0, 0, null, '7')
+    coreModule.groupValuesRefresh(errCtx)
+    assert.equal(errMatrix[0][1]?.v, 14, 'subsequent single-cell edit must still recalculate immediately')
+  }
+
   console.log('test-excel-formula-recalc passed')
 }
 

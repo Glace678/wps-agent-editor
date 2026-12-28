@@ -396,7 +396,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
-      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)')
+      && content.includes('function runFormulaBatch(')
+      && content.includes('function batchRemoveFromCalcChain('),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

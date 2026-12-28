@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import {
   applyExcelFontColorToSelection,
@@ -274,6 +275,284 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     )
     core.groupValuesRefresh(formulaCtx)
     assert.equal(formulaData[0][1].v, 50, `${label}: formula-bearing sheet must recalculate on jfrefreshgrid`)
+  })
+
+  test(`@fortune-sheet/core (${label}) setCellValuesByRange batches 200 formulas on 1000-formula sheet (P50 <= 35ms, P95 <= 55ms)`, () => {
+    const percentile = (sorted: number[], p: number): number => {
+      const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p))
+      return sorted[idx]
+    }
+    const buildCtx = () => {
+      const data: Array<Array<{ v?: number; m?: string; f?: string; ct?: { fa: string; t: string } } | null>> = []
+      const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string]; color: string; times: number }> = []
+      for (let r = 0; r < 1000; r += 1) {
+        const formula = `=A${r + 1}*2`
+        data.push([
+          { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } },
+          { f: formula, v: (r + 1) * 2, m: String((r + 1) * 2), ct: { fa: 'General', t: 'n' } },
+        ])
+        calcChain.push({
+          r,
+          c: 1,
+          id: 'sheet-1',
+          func: [true, (r + 1) * 2, formula],
+          color: 'w',
+          times: 0,
+        })
+      }
+      const ctx = core.defaultContext()
+      ctx.formulaCache = new core.FormulaCache()
+      ctx.currentSheetId = 'sheet-1'
+      ctx.allowEdit = true
+      ctx.luckysheetfile = [
+        {
+          id: 'sheet-1',
+          name: 'Sheet1',
+          status: 1,
+          order: 0,
+          data,
+          calcChain,
+          config: {},
+        },
+      ]
+      core.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, data, true)
+      core.groupValuesRefresh(ctx)
+      return ctx
+    }
+
+    const batchValues: string[][] = Array.from({ length: 200 }, (_, i) => [`=A${i + 1}*3`])
+    for (let w = 0; w < 3; w += 1) {
+      const warmCtx = buildCtx()
+      core.api.setCellValuesByRange(warmCtx, batchValues, { row: [0, 199], column: [1, 1] })
+    }
+
+    // Separate instrumentation run to verify single-batch parse count without perturbing timing
+    let verifiedParseCount = 0
+    {
+      const countCtx = buildCtx()
+      const parser = countCtx.formulaCache.parser
+      const origParse = parser.parse.bind(parser)
+      parser.parse = (...args: unknown[]) => {
+        verifiedParseCount += 1
+        return origParse(...args)
+      }
+      core.api.setCellValuesByRange(countCtx, batchValues, { row: [0, 199], column: [1, 1] })
+    }
+
+    const durations: number[] = []
+    for (let i = 0; i < 7; i += 1) {
+      const ctx = buildCtx()
+      const t0 = performance.now()
+      core.api.setCellValuesByRange(ctx, batchValues, { row: [0, 199], column: [1, 1] })
+      durations.push(performance.now() - t0)
+      const data = ctx.luckysheetfile[0].data
+      assert.equal(data[0][1].v, 3, `${label}: row 0 batch formula value`)
+      assert.equal(data[199][1].v, 600, `${label}: row 199 batch formula value`)
+      assert.equal(data[500][1].v, 1002, `${label}: untouched row 500 formula preserved`)
+    }
+    durations.sort((a, b) => a - b)
+    const p50 = percentile(durations, 0.5)
+    const p95 = percentile(durations, 0.95)
+    console.log(`  [perf] (${label}) setCellValuesByRange(200 on 1000): P50=${p50.toFixed(2)}ms P95=${p95.toFixed(2)}ms parses=${verifiedParseCount}`)
+    assert.equal(verifiedParseCount, 200, `${label}: batched write must evaluate 200 formulas once instead of O(K*F)`)
+    assert.ok(p50 <= 35, `${label}: setCellValuesByRange P50 ${p50.toFixed(2)}ms exceeded 35ms`)
+    assert.ok(p95 <= 55, `${label}: setCellValuesByRange P95 ${p95.toFixed(2)}ms exceeded 55ms`)
+  })
+
+  test(`@fortune-sheet/core (${label}) updateDropCell batches 100 formulas down on 1001-formula sheet (P50 <= 25ms, P95 <= 40ms)`, () => {
+    const percentile = (sorted: number[], p: number): number => {
+      const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p))
+      return sorted[idx]
+    }
+    const buildCtx = () => {
+      const data: Array<Array<{ v?: number; m?: string; f?: string; ct?: { fa: string; t: string } } | null>> = []
+      const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string]; color: string; times: number }> = []
+      for (let r = 0; r < 1001; r += 1) {
+        const formula = `=A${r + 1}*2`
+        data.push([
+          { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } },
+          { f: formula, v: (r + 1) * 2, m: String((r + 1) * 2), ct: { fa: 'General', t: 'n' } },
+          r === 0 ? { f: '=A1+10', v: 11, m: '11', ct: { fa: 'General', t: 'n' } } : null,
+        ])
+        calcChain.push({
+          r,
+          c: 1,
+          id: 'sheet-1',
+          func: [true, (r + 1) * 2, formula],
+          color: 'w',
+          times: 0,
+        })
+      }
+      calcChain.push({
+        r: 0,
+        c: 2,
+        id: 'sheet-1',
+        func: [true, 11, '=A1+10'],
+        color: 'w',
+        times: 0,
+      })
+      const ctx = core.defaultContext()
+      ctx.formulaCache = new core.FormulaCache()
+      ctx.currentSheetId = 'sheet-1'
+      ctx.allowEdit = true
+      ctx.luckysheetfile = [
+        {
+          id: 'sheet-1',
+          name: 'Sheet1',
+          status: 1,
+          order: 0,
+          data,
+          calcChain,
+          config: {},
+        },
+      ]
+      core.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, data, true)
+      core.groupValuesRefresh(ctx)
+      return ctx
+    }
+
+    const runDrop = (ctx: ReturnType<typeof buildCtx>) => {
+      core.dropCellCache.direction = 'down'
+      core.dropCellCache.copyRange = { row: [0, 0], column: [2, 2] }
+      core.dropCellCache.applyRange = { row: [1, 100], column: [2, 2] }
+      core.dropCellCache.applyType = '0'
+      core.updateDropCell(ctx)
+    }
+
+    for (let w = 0; w < 3; w += 1) {
+      runDrop(buildCtx())
+    }
+
+    let verifiedParseCount = 0
+    {
+      const countCtx = buildCtx()
+      const parser = countCtx.formulaCache.parser
+      const origParse = parser.parse.bind(parser)
+      parser.parse = (...args: unknown[]) => {
+        verifiedParseCount += 1
+        return origParse(...args)
+      }
+      runDrop(countCtx)
+    }
+
+    const durations: number[] = []
+    for (let i = 0; i < 7; i += 1) {
+      const ctx = buildCtx()
+      const t0 = performance.now()
+      runDrop(ctx)
+      durations.push(performance.now() - t0)
+      const data = ctx.luckysheetfile[0].data
+      assert.equal(data[1][2].f, '=A2+10', `${label}: row 1 dragged formula`)
+      assert.equal(data[1][2].v, 12, `${label}: row 1 dragged value`)
+      assert.equal(data[100][2].f, '=A101+10', `${label}: row 100 dragged formula`)
+      assert.equal(data[100][2].v, 111, `${label}: row 100 dragged value`)
+    }
+    durations.sort((a, b) => a - b)
+    const p50 = percentile(durations, 0.5)
+    const p95 = percentile(durations, 0.95)
+    console.log(`  [perf] (${label}) updateDropCell(100 on 1001): P50=${p50.toFixed(2)}ms P95=${p95.toFixed(2)}ms parses=${verifiedParseCount}`)
+    assert.equal(verifiedParseCount, 100, `${label}: updateDropCell must evaluate 100 dragged formulas once`)
+    assert.ok(p50 <= 25, `${label}: updateDropCell P50 ${p50.toFixed(2)}ms exceeded 25ms`)
+    assert.ok(p95 <= 40, `${label}: updateDropCell P95 ${p95.toFixed(2)}ms exceeded 40ms`)
+  })
+
+  test(`@fortune-sheet/core (${label}) sortDataRange on 2000x5 with 1000 formulas (P50 <= 35ms, P95 <= 55ms, calcChain.slice <= 2)`, () => {
+    const percentile = (sorted: number[], p: number): number => {
+      const idx = Math.max(0, Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1))
+      return sorted[idx]
+    }
+    const buildCtx = () => {
+      const data: Array<Array<{ v?: number; m?: string; f?: string; ct?: { fa: string; t: string } }>> = []
+      const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string]; color: string; times: number }> = []
+      for (let r = 0; r < 2000; r += 1) {
+        const keyVal = 2000 - r
+        const col4 = r < 1000
+          ? { f: `=A${r + 1}*2`, v: keyVal * 2, m: String(keyVal * 2), ct: { fa: 'General', t: 'n' } }
+          : { v: r, m: String(r), ct: { fa: 'General', t: 'n' } }
+        data.push([
+          { v: keyVal, m: String(keyVal), ct: { fa: 'General', t: 'n' } },
+          { v: r * 3, m: String(r * 3), ct: { fa: 'General', t: 'n' } },
+          { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } },
+          { v: r % 7, m: String(r % 7), ct: { fa: 'General', t: 'n' } },
+          col4,
+        ])
+        if (r < 1000) {
+          calcChain.push({
+            r,
+            c: 4,
+            id: 'sheet-1',
+            func: [true, keyVal * 2, `=A${r + 1}*2`],
+            color: 'w',
+            times: 0,
+          })
+        }
+      }
+      const ctx = core.defaultContext()
+      ctx.formulaCache = new core.FormulaCache()
+      ctx.currentSheetId = 'sheet-1'
+      ctx.allowEdit = true
+      ctx.luckysheetfile = [
+        {
+          id: 'sheet-1',
+          name: 'Sheet1',
+          status: 1,
+          order: 0,
+          data,
+          calcChain,
+          config: {},
+        },
+      ]
+      core.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, data, true)
+      core.groupValuesRefresh(ctx)
+      return ctx
+    }
+
+    for (let w = 0; w < 3; w += 1) {
+      const warmCtx = buildCtx()
+      const d = warmCtx.luckysheetfile[0].data
+      core.sortDataRange(warmCtx, d, d, 0, true, 0, 1999, 0, 4)
+    }
+
+    let verifiedSliceCount = 0
+    let verifiedParseCount = 0
+    {
+      const countCtx = buildCtx()
+      const chain = countCtx.luckysheetfile[0].calcChain
+      const origSlice = chain.slice.bind(chain)
+      chain.slice = (...args: [number?, number?]) => {
+        verifiedSliceCount += 1
+        return origSlice(...args)
+      }
+      const parser = countCtx.formulaCache.parser
+      const origParse = parser.parse.bind(parser)
+      parser.parse = (...args: unknown[]) => {
+        verifiedParseCount += 1
+        return origParse(...args)
+      }
+      const d = countCtx.luckysheetfile[0].data
+      core.sortDataRange(countCtx, d, d, 0, true, 0, 1999, 0, 4)
+    }
+
+    const durations: number[] = []
+    for (let i = 0; i < 20; i += 1) {
+      const ctx = buildCtx()
+      const d = ctx.luckysheetfile[0].data
+      const t0 = performance.now()
+      core.sortDataRange(ctx, d, d, 0, true, 0, 1999, 0, 4)
+      durations.push(performance.now() - t0)
+      assert.equal(d[0][0].v, 1, `${label}: sorted first row key`)
+      assert.equal(d[1999][0].v, 2000, `${label}: sorted last row key`)
+      assert.equal(d[1999][4].f, '=A2000*2', `${label}: shifted formula at row 1999`)
+      assert.equal(d[1999][4].v, 4000, `${label}: evaluated formula at row 1999`)
+    }
+    durations.sort((a, b) => a - b)
+    const p50 = percentile(durations, 0.5)
+    const p95 = percentile(durations, 0.95)
+    console.log(`  [perf] (${label}) sortDataRange(2000x5, 1000 formulas): P50=${p50.toFixed(2)}ms P95=${p95.toFixed(2)}ms slices=${verifiedSliceCount} parses=${verifiedParseCount}`)
+    assert.ok(verifiedSliceCount <= 2, `${label}: calcChain.slice() count ${verifiedSliceCount} exceeded 2`)
+    assert.equal(verifiedParseCount, 1000, `${label}: each sorted formula must be evaluated exactly once`)
+    assert.ok(p50 <= 35, `${label}: sortDataRange P50 ${p50.toFixed(2)}ms exceeded 35ms`)
+    assert.ok(p95 <= 55, `${label}: sortDataRange P95 ${p95.toFixed(2)}ms exceeded 55ms`)
   })
 }
 
