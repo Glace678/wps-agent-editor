@@ -5,15 +5,22 @@ use crate::{
         reaper::{self, OUTPUT_LIMIT_BYTES},
     },
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 /// Time budget for a compile step. Cold `kotlinc` / large `javac` / first
 /// `go build` / `swift` runs routinely exceed 30 s, so compilation gets its
@@ -63,7 +70,90 @@ struct CommandOutput {
     error_code: Option<&'static str>,
 }
 
+enum ExecuteResult {
+    Output(CommandOutput),
+    Cancelled,
+}
+
+type ActiveWindowRuns = HashMap<String, Vec<(u64, CancellationToken)>>;
+
+fn active_window_runs() -> &'static Mutex<ActiveWindowRuns> {
+    static ACTIVE_RUNS: OnceLock<Mutex<ActiveWindowRuns>> = OnceLock::new();
+    ACTIVE_RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_run_id() -> u64 {
+    static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+struct WindowRunGuard {
+    window_label: String,
+    run_id: u64,
+}
+
+impl Drop for WindowRunGuard {
+    fn drop(&mut self) {
+        let mut runs = active_window_runs().lock();
+        if let Some(entries) = runs.get_mut(&self.window_label) {
+            entries.retain(|(id, _)| *id != self.run_id);
+            if entries.is_empty() {
+                runs.remove(&self.window_label);
+            }
+        }
+    }
+}
+
+fn register_window_run(window_label: &str) -> (CancellationToken, WindowRunGuard) {
+    let run_id = next_run_id();
+    let token = CancellationToken::new();
+    active_window_runs()
+        .lock()
+        .entry(window_label.to_owned())
+        .or_default()
+        .push((run_id, token.clone()));
+    let guard = WindowRunGuard {
+        window_label: window_label.to_owned(),
+        run_id,
+    };
+    (token, guard)
+}
+
+/// Cancels all in-flight code runs belonging to `window_label` without
+/// affecting other windows. Returns the number of cancelled runs.
+pub fn cancel_window(window_label: &str) -> usize {
+    let cancelled = active_window_runs().lock().remove(window_label);
+    let Some(entries) = cancelled else {
+        return 0;
+    };
+    let count = entries.len();
+    for (_, token) in entries {
+        token.cancel();
+    }
+    count
+}
+
+fn cancelled_error() -> AppError {
+    AppError::new(codes::CANCELLED, "Code execution was cancelled")
+}
+
 pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
+    let cancellation = CancellationToken::new();
+    run_file_with_cancellation(file_path, &cancellation).await
+}
+
+pub async fn run_file_for_window(window_label: &str, file_path: &Path) -> AppResult<CodeRunResult> {
+    let (cancellation, _guard) = register_window_run(window_label);
+    run_file_with_cancellation(file_path, &cancellation).await
+}
+
+async fn run_file_with_cancellation(
+    file_path: &Path,
+    cancellation: &CancellationToken,
+) -> AppResult<CodeRunResult> {
+    if cancellation.is_cancelled() {
+        return Err(cancelled_error());
+    }
     let started = Instant::now();
     let metadata = tokio::fs::metadata(file_path).await?;
     if !metadata.is_file() {
@@ -79,6 +169,9 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
     let Some(plan) = build_plan(file_path, &temp_dir).await? else {
         return Ok(unsupported(started));
     };
+    if cancellation.is_cancelled() {
+        return Err(cancelled_error());
+    }
     let cwd = file_path
         .parent()
         .ok_or_else(|| AppError::invalid("Code file has no parent directory"))?;
@@ -90,7 +183,10 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
         display.push(display_command(&spec));
         // Compilation uses the longer COMPILE_TIMEOUT budget; run steps below
         // use RUN_TIMEOUT.
-        let result = execute(&spec, cwd, COMPILE_TIMEOUT).await;
+        let result = match execute(&spec, cwd, COMPILE_TIMEOUT, cancellation).await {
+            ExecuteResult::Output(output) => output,
+            ExecuteResult::Cancelled => return Err(cancelled_error()),
+        };
         if !result.success {
             // P9 note: this early return does NOT route stdout/stderr through
             // truncate_output(). Each stream was already capped individually by
@@ -112,8 +208,14 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
 
     let mut last_missing = None;
     for spec in plan.run {
+        if cancellation.is_cancelled() {
+            return Err(cancelled_error());
+        }
         display.push(display_command(&spec));
-        let result = execute(&spec, cwd, RUN_TIMEOUT).await;
+        let result = match execute(&spec, cwd, RUN_TIMEOUT, cancellation).await {
+            ExecuteResult::Output(output) => output,
+            ExecuteResult::Cancelled => return Err(cancelled_error()),
+        };
         if result.error_code == Some("runtime-missing") {
             last_missing = Some(result);
             continue;
@@ -442,8 +544,20 @@ fn esbuild_override_is_contained(candidate: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOutput {
-    execute_with_path(spec, cwd, timeout, super::env::enriched_path()).await
+async fn execute(
+    spec: &CommandSpec,
+    cwd: &Path,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> ExecuteResult {
+    execute_with_path(
+        spec,
+        cwd,
+        timeout,
+        super::env::enriched_path(),
+        cancellation,
+    )
+    .await
 }
 
 async fn execute_with_path(
@@ -451,7 +565,11 @@ async fn execute_with_path(
     cwd: &Path,
     timeout: Duration,
     path_env: &OsStr,
-) -> CommandOutput {
+    cancellation: &CancellationToken,
+) -> ExecuteResult {
+    if cancellation.is_cancelled() {
+        return ExecuteResult::Cancelled;
+    }
     let mut command = Command::new(&spec.executable);
     command
         .args(&spec.args)
@@ -467,22 +585,22 @@ async fn execute_with_path(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return CommandOutput {
+            return ExecuteResult::Output(CommandOutput {
                 success: false,
                 exit_code: None,
                 stdout: String::new(),
                 stderr: format!("Runtime not found: {}", spec.executable.display()),
                 error_code: Some("runtime-missing"),
-            }
+            });
         }
         Err(error) => {
-            return CommandOutput {
+            return ExecuteResult::Output(CommandOutput {
                 success: false,
                 exit_code: None,
                 stdout: String::new(),
                 stderr: error.to_string(),
                 error_code: Some("failed"),
-            }
+            });
         }
     };
     let pid = child.id();
@@ -495,47 +613,69 @@ async fn execute_with_path(
         .stderr
         .take()
         .map(|stream| tokio::spawn(read_capped_stream(stream, OUTPUT_LIMIT_BYTES)));
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
+    let wait_result = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            reaper::terminate_process_tree(pid).await;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(task) = stdout_task {
+                task.abort();
+            }
+            if let Some(task) = stderr_task {
+                task.abort();
+            }
+            return ExecuteResult::Cancelled;
+        }
+        result = tokio::time::timeout(timeout, child.wait()) => result,
+    };
+    let status = match wait_result {
         Ok(Ok(status)) => Some(status),
         Ok(Err(error)) => {
             reaper::terminate_process_tree(pid).await;
             let _ = child.kill().await;
             // P3: drain the zombie on error branches too, not just on timeout.
             let _ = child.wait().await;
-            return output_from_tasks(
-                stdout_task,
-                stderr_task,
-                None,
-                Some(error.to_string()),
-                "failed",
-            )
-            .await;
+            return ExecuteResult::Output(
+                output_from_tasks(
+                    stdout_task,
+                    stderr_task,
+                    None,
+                    Some(error.to_string()),
+                    "failed",
+                )
+                .await,
+            );
         }
         Err(_) => {
             reaper::terminate_process_tree(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return output_from_tasks(
-                stdout_task,
-                stderr_task,
-                None,
-                Some(format!(
-                    "Process timed out after {} seconds",
-                    timeout.as_secs()
-                )),
-                "timeout",
-            )
-            .await;
+            return ExecuteResult::Output(
+                output_from_tasks(
+                    stdout_task,
+                    stderr_task,
+                    None,
+                    Some(format!(
+                        "Process timed out after {} seconds",
+                        timeout.as_secs()
+                    )),
+                    "timeout",
+                )
+                .await,
+            );
         }
     };
-    output_from_tasks(
-        stdout_task,
-        stderr_task,
-        status.and_then(|value| value.code()),
-        None,
-        "failed",
+    ExecuteResult::Output(
+        output_from_tasks(
+            stdout_task,
+            stderr_task,
+            status.and_then(|value| value.code()),
+            None,
+            "failed",
+        )
+        .await,
     )
-    .await
 }
 
 async fn output_from_tasks(
@@ -1034,18 +1174,93 @@ mod tests {
             executable: PathBuf::from("/bin/sh"),
             args: vec!["-c".to_owned(), "wae-child-helper".to_owned()],
         };
-        let output = execute_with_path(
+        let cancellation = CancellationToken::new();
+        let ExecuteResult::Output(output) = execute_with_path(
             &command_spec,
             temp.path(),
             Duration::from_secs(5),
             enriched_path.as_os_str(),
+            &cancellation,
         )
-        .await;
+        .await
+        else {
+            panic!("expected command output without cancellation");
+        };
         assert!(
             output.success,
             "expected child to find helper via injected PATH, stderr: {}",
             output.stderr
         );
         assert_eq!(output.stdout.trim(), "child-helper-ok");
+    }
+
+    #[tokio::test]
+    async fn cancel_window_terminates_only_target_window_run() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let target_marker = temp.path().join("target-started");
+        let other_marker = temp.path().join("other-started");
+        let target_script = temp.path().join("target.js");
+        let other_script = temp.path().join("other.js");
+
+        std::fs::write(
+            &target_script,
+            format!(
+                "const fs = require('fs');\nfs.writeFileSync({}, 'started');\nsetTimeout(() => {{}}, 30000);\n",
+                serde_json::to_string(&target_marker.to_string_lossy().as_ref()).unwrap()
+            ),
+        )
+        .expect("write target script");
+        std::fs::write(
+            &other_script,
+            format!(
+                "const fs = require('fs');\nfs.writeFileSync({}, 'started');\nsetTimeout(() => {{ console.log('other-done'); }}, 250);\n",
+                serde_json::to_string(&other_marker.to_string_lossy().as_ref()).unwrap()
+            ),
+        )
+        .expect("write other script");
+
+        let target_window = "runner-test-cancel-target";
+        let other_window = "runner-test-cancel-other";
+
+        let target_handle = tokio::spawn({
+            let path = target_script.clone();
+            async move { run_file_for_window(target_window, &path).await }
+        });
+        let other_handle = tokio::spawn({
+            let path = other_script.clone();
+            async move { run_file_for_window(other_window, &path).await }
+        });
+
+        let wait_for_markers = tokio::time::timeout(Duration::from_secs(5), async {
+            while !target_marker.exists() || !other_marker.exists() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(
+            wait_for_markers.is_ok(),
+            "child scripts did not start in time"
+        );
+
+        assert_eq!(cancel_window(target_window), 1);
+
+        let target_result = tokio::time::timeout(Duration::from_secs(5), target_handle)
+            .await
+            .expect("cancelled target run should exit promptly")
+            .expect("target task should not panic");
+        let err = target_result.expect_err("cancelled target run should return an error");
+        assert_eq!(err.code, codes::CANCELLED);
+
+        let other_result = tokio::time::timeout(Duration::from_secs(5), other_handle)
+            .await
+            .expect("other window run should finish normally")
+            .expect("other task should not panic")
+            .expect("other window run should succeed");
+        assert!(other_result.success);
+        assert_eq!(other_result.stdout.trim(), "other-done");
+
+        let runs = active_window_runs().lock();
+        assert!(!runs.contains_key(target_window));
+        assert!(!runs.contains_key(other_window));
     }
 }
