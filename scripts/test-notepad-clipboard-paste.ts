@@ -267,6 +267,31 @@ async function main() {
     )
   })
 
+  test('plain-text bypass preserves plain text while normal paste converts HTML to Markdown', () => {
+    const payload = {
+      html: '<p><strong>Bold</strong></p>',
+      plain: 'Bold',
+    }
+    assert.equal(
+      convertClipboardPayloadToMarkdown(payload),
+      '**Bold**',
+      'normal paste should convert rich HTML to Markdown',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload(payload),
+      'Bold',
+      'plainTextOnly bypass should strictly output plain text',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<p><strong>Bold</strong></p>',
+        plain: '',
+      }),
+      'Bold',
+      'plainTextOnly bypass should extract plain text when clipboard only has text/html',
+    )
+  })
+
   test('serializeRangeToClipboardHtml captures inline marks for formatted-view selection', () => {
     const container = jsdomWindow.document.createElement('div')
     container.innerHTML = '<p><strong>Hello</strong> and <em>World</em> <a href="https://example.com">Docs</a></p>'

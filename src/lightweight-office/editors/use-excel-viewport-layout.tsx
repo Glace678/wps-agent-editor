@@ -481,20 +481,23 @@ export function useExcelViewportLayout({
     }
     const isDialogRelevantNode = (node: Node): boolean => {
       if (!(node instanceof Element)) return false
-      return node.matches('.fortune-modal-container, .fortune-dialog, img')
-        || Boolean(node.closest('.fortune-modal-container, .fortune-dialog'))
-        || Boolean(node.querySelector('.fortune-modal-container, .fortune-dialog'))
+      return node.matches('.fortune-modal-container, .fortune-dialog, #fortune-search-replace, img')
+        || Boolean(node.closest('.fortune-modal-container, .fortune-dialog, #fortune-search-replace'))
+        || Boolean(node.querySelector('.fortune-modal-container, .fortune-dialog, #fortune-search-replace'))
     }
     const dialogObserver = new MutationObserver((records) => {
       for (const record of records) {
         if (record.type === 'attributes') {
-          if (record.target instanceof Element && record.target.closest('.fortune-dialog')) {
+          if (record.target instanceof Element && record.target.closest('.fortune-dialog, #fortune-search-replace')) {
             scheduleDialogDecoration()
             return
           }
           continue
         }
-        if (record.target instanceof Element && record.target.closest('.fortune-modal-container, .fortune-dialog')) {
+        if (
+          record.target instanceof Element
+          && record.target.closest('.fortune-modal-container, .fortune-dialog, #fortune-search-replace')
+        ) {
           scheduleDialogDecoration()
           return
         }

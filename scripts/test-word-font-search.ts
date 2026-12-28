@@ -354,7 +354,7 @@ async function runRegressionTests() {
     const h = createHarness(['Arial', 'SimSun'], fontFaces)
     try {
       await h.flushMutations()
-      const input = h.popup.querySelector<HTMLInputElement>('.word-font-picker-search-input')!
+      const input = h.popup.querySelector('.word-font-picker-search-input') as HTMLInputElement
       assert.ok(input, 'font search input should be mounted')
 
       let caretClicked = 0

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
+  cleanupAgentSidebarOnUnmount,
   clearLastConversationId,
   clearLastConversationIdIfMatches,
   createStreamFlushScheduler,
@@ -431,10 +432,112 @@ async function testLastConversationPersistenceAndRestore(): Promise<void> {
   assert.equal(getLastConversationId('agent-a', storage), null, 'Deleted-on-disk pointer must be cleared')
 }
 
+function testSidebarUnmountCleanupFlushesBeforeSettlingAndResetsRunningFlags(): void {
+  resetAgentStore()
+  documentBridge.clear()
+  const order: string[] = []
+  const agentId = 'agent-unmount'
+  const runId = 'run-unmount-active'
+  const pendingDeltas = new Map<string, { agentId: string; streamKey: string; runId: string; content: string }>()
+
+  const store = useAgentStore.getState()
+  store.setActiveAgentId(agentId)
+  store.addMessage(agentId, { id: 'u-unmount', role: 'user', content: 'Continue writing', timestamp: 1000 })
+  store.setActiveRunId(runId, 'single')
+  store.setIsRunning(true)
+  store.setIsStopping(true)
+  store.appendAssistantStream(agentId, runId, runId, 'Already flushed ')
+  pendingDeltas.set(`${agentId}\0${runId}\0${runId}`, {
+    agentId,
+    streamKey: runId,
+    runId,
+    content: 'and buffered tail',
+  })
+  documentBridge.setPlainText('Doc', 'doc.txt', 'system')
+  documentBridge.beginRun(runId, 'doc.txt')
+
+  const cleanedRunId = cleanupAgentSidebarOnUnmount({
+    flushPendingStreamDeltas: () => {
+      order.push('flushDeltas')
+      if (pendingDeltas.size === 0) return
+      const batch = [...pendingDeltas.values()]
+      pendingDeltas.clear()
+      useAgentStore.getState().appendAssistantStreamBatch(batch)
+    },
+    flushPendingCollaborationEvents: () => {
+      order.push('flushCollab')
+    },
+    getActiveRunId: () => useAgentStore.getState().activeRunId,
+    getIsRunning: () => useAgentStore.getState().isRunning,
+    getIsStopping: () => useAgentStore.getState().isStopping,
+    latchStop: (id) => {
+      order.push(`latchStop:${id}`)
+    },
+    endRun: (id) => {
+      order.push(`endRun:${id}`)
+      documentBridge.endRun(id)
+    },
+    settleStreamingMessages: (id, outcome) => {
+      order.push(`settle:${id}:${outcome}`)
+      useAgentStore.getState().settleStreamingMessages(id, outcome)
+    },
+    setActiveRunId: (id) => useAgentStore.getState().setActiveRunId(id),
+    setIsRunning: (running) => useAgentStore.getState().setIsRunning(running),
+    setIsStopping: (stopping) => useAgentStore.getState().setIsStopping(stopping),
+    cancelRun: (id) => {
+      order.push(`cancelRun:${id}`)
+    },
+  })
+
+  assert.equal(cleanedRunId, runId)
+  assert.deepEqual(order, [
+    'flushDeltas',
+    'flushCollab',
+    `latchStop:${runId}`,
+    `endRun:${runId}`,
+    `settle:${runId}:cancelled`,
+    `cancelRun:${runId}`,
+  ], 'unmount cleanup must flush buffered deltas BEFORE settling streaming messages')
+  assert.equal(pendingDeltas.size, 0)
+
+  const afterState = useAgentStore.getState()
+  assert.equal(afterState.activeRunId, null, 'unmount cleanup must clear activeRunId')
+  assert.equal(afterState.isRunning, false, 'unmount cleanup must reset isRunning to false')
+  assert.equal(afterState.isStopping, false, 'unmount cleanup must reset isStopping to false')
+
+  const messages = afterState.messages[agentId] || []
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].content, 'Already flushed and buffered tail')
+  assert.equal(messages[1].streamingRunId, undefined)
+  assert.equal(messages[1].incomplete, 'cancelled')
+
+  // Edge case: activeRunId already null, but isRunning/isStopping still set
+  store.setIsRunning(true)
+  store.setIsStopping(true)
+  const noRunResult = cleanupAgentSidebarOnUnmount({
+    flushPendingStreamDeltas: () => {},
+    getActiveRunId: () => useAgentStore.getState().activeRunId,
+    getIsRunning: () => useAgentStore.getState().isRunning,
+    getIsStopping: () => useAgentStore.getState().isStopping,
+    endRun: () => {},
+    settleStreamingMessages: () => {},
+    setActiveRunId: (id) => useAgentStore.getState().setActiveRunId(id),
+    setIsRunning: (running) => useAgentStore.getState().setIsRunning(running),
+    setIsStopping: (stopping) => useAgentStore.getState().setIsStopping(stopping),
+  })
+  assert.equal(noRunResult, null)
+  assert.equal(useAgentStore.getState().isRunning, false)
+  assert.equal(useAgentStore.getState().isStopping, false)
+
+  resetAgentStore()
+  documentBridge.clear()
+}
+
 function testSidebarSourceWiring(): void {
   const root = resolve(import.meta.dirname, '..')
   const sidebarSource = readFileSync(resolve(root, 'src/components/agent/AgentSidebar.tsx'), 'utf8')
   assert.ok(sidebarSource.includes('registerAgentLifecycleFlusher('), 'AgentSidebar must register agent lifecycle flusher')
+  assert.ok(sidebarSource.includes('cleanupAgentSidebarOnUnmount('), 'AgentSidebar must use cleanupAgentSidebarOnUnmount on unmount')
   assert.ok(sidebarSource.includes('streamFlushTimerRef'), 'AgentSidebar must schedule fallback timer alongside rAF')
   assert.ok(sidebarSource.includes("addEventListener('visibilitychange'"), 'AgentSidebar must flush on visibilitychange')
   assert.ok(sidebarSource.includes('restoreLastAgentConversation('), 'AgentSidebar must restore last conversation on mount')
@@ -445,6 +548,7 @@ async function main(): Promise<void> {
   await testTimeoutFallbacks()
   await testOccludedAndVisibilityStreamFlush()
   await testLastConversationPersistenceAndRestore()
+  testSidebarUnmountCleanupFlushesBeforeSettlingAndResetsRunningFlags()
   testSidebarSourceWiring()
   console.log('PASS agent stream close/quit/reload flush, occluded flush, and last session restore')
 }

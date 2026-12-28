@@ -207,7 +207,7 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
   doc.addEventListener('focusout', resetActiveComposition, true)
   const win = doc.defaultView
   if (win && typeof win.addEventListener === 'function') {
-    win.addEventListener('blur', resetActiveComposition)
+    win.addEventListener('blur', resetActiveComposition, true)
   }
 
   return state
@@ -299,6 +299,18 @@ export function isImeComposing(
   }
 
   return false
+}
+
+/**
+ * Returns `true` when `doc` (defaulting to global `document`) currently has an
+ * active IME composition session (between `compositionstart` and
+ * `compositionend`), with disconnected-target auto-healing. Used by event
+ * sources without a DOM `KeyboardEvent`, such as Tauri native `menu:*` events.
+ */
+export function isDocumentImeComposing(
+  doc: Document | null | undefined = getDefaultDocument(),
+): boolean {
+  return isImeCompositionActive(doc)
 }
 
 /**
