@@ -29,7 +29,6 @@ import {
   readWordDocument,
   replaceWordTextEnhanced,
   rollbackWordBatch,
-  validateWordBatchCommand,
   type WordBatchRollbackTracker,
 } from './word-document-ops'
 import {
@@ -42,9 +41,16 @@ import {
   rollbackExcelCellWrites,
   setExcelCellsBatch,
   setExcelCellValue,
-  validateExcelBatchCommand,
   type ExcelCellRollbackEntry,
 } from './excel-document-ops'
+import {
+  createVirtualExcelSheetOverlay,
+  createVirtualWordBlocks,
+  stepVirtualExcelBatch,
+  stepVirtualWordBatch,
+  type VirtualExcelSheetOverlay,
+  type VirtualWordBlocks,
+} from './virtual-batch-state'
 
 export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
 
@@ -1086,7 +1092,15 @@ function normalizeBatchSubCommand(raw: Record<string, unknown>, parent: AgentEdi
   } as AgentEditCommand
 }
 
-function validateBatchSubCommand(sub: AgentEditCommand): string | null {
+interface BatchValidationVirtualState {
+  word?: VirtualWordBlocks
+  excel?: VirtualExcelSheetOverlay
+}
+
+function validateBatchSubCommand(
+  sub: AgentEditCommand,
+  virtualState?: BatchValidationVirtualState,
+): string | null {
   if (sub.action === 'replaceText') {
     if (typeof sub.search !== 'string' || sub.search.length === 0) {
       return 'Empty search'
@@ -1139,7 +1153,11 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
     return 'Use set_cell_value or set_cells to edit spreadsheets'
   }
   if ((sub.action === 'setCellValue' || sub.action === 'setCells') && state.workbook) {
-    return validateExcelBatchCommand(state.workbook, sub)
+    const overlay = virtualState?.excel ?? createVirtualExcelSheetOverlay()
+    const step = stepVirtualExcelBatch(state.workbook, overlay, sub)
+    if (!step.ok) return step.error
+    if (virtualState) virtualState.excel = step.nextOverlay
+    return null
   }
   if (
     state.kind === 'word'
@@ -1152,7 +1170,11 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
       || sub.action === 'deleteBlock'
     )
   ) {
-    return validateWordBatchCommand(state.superdoc?.activeEditor, sub)
+    const wordState = virtualState?.word ?? createVirtualWordBlocks(state.superdoc?.activeEditor)
+    const step = stepVirtualWordBatch(state.superdoc?.activeEditor, wordState, sub)
+    if (!step.ok) return step.error
+    if (virtualState) virtualState.word = step.nextState
+    return null
   }
   if (
     state.kind === 'pdf'
@@ -1211,7 +1233,11 @@ async function executeBatchEdits(
     return { success: false, changed: false, error: 'batch_edits requires a non-empty edits array' }
   }
 
-  // Pre-validate every sub-command before mutating edit #1.
+  // Pre-validate every sub-command against a pure sequential virtual state before mutating edit #1.
+  const virtualBatchState: BatchValidationVirtualState = {
+    word: state.kind === 'word' ? createVirtualWordBlocks(state.superdoc?.activeEditor) : undefined,
+    excel: state.kind === 'excel' ? createVirtualExcelSheetOverlay() : undefined,
+  }
   const subCommands: AgentEditCommand[] = []
   for (let i = 0; i < items.length; i++) {
     const rawItem = items[i]
@@ -1236,7 +1262,7 @@ async function executeBatchEdits(
         results: [],
       }
     }
-    const validationError = validateBatchSubCommand(sub)
+    const validationError = validateBatchSubCommand(sub, virtualBatchState)
     if (validationError) {
       return {
         success: false,

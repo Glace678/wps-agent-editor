@@ -2842,29 +2842,31 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.match(badSheetFail.error ?? '', /SHEET_NOT_FOUND/)
     assert.equal(setCalls, 0)
 
-    // (d) Mid-batch failure (step 1 writes formula to A1, step 2 tries to overwrite A1 without allowOverwriteFormula)
-    // rolls back A1 to 'orig-A1' and recalculates formulas without advancing revision.
+    // (d) Chained formula-overwrite guard: step 1 writes formula to A1, step 2 tries to overwrite A1
+    // without allowOverwriteFormula -> rejected during virtual-state pre-validation before mutating A1.
+    setCalls = 0
     recalcCalls = 0
-    const excelRollback = await documentBridge.execute({
+    const excelChainedFormulaReject = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
         { tool: 'set_cell_value', args: { ref: 'A1', value: 'plain-overwrite' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number; error?: string }
-    assert.equal(excelRollback.success, false)
-    assert.equal(excelRollback.changed, false)
-    assert.equal(excelRollback.rolledBack, true)
-    assert.equal(excelRollback.appliedCount, 0)
-    assert.equal(excelRollback.failedIndex, 1)
-    assert.match(excelRollback.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(excelChainedFormulaReject.success, false)
+    assert.equal(excelChainedFormulaReject.changed, false)
+    assert.equal(excelChainedFormulaReject.appliedCount, 0)
+    assert.equal(excelChainedFormulaReject.failedIndex, 1)
+    assert.match(excelChainedFormulaReject.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(setCalls, 0, 'pre-validation must reject chained formula overwrite before mutating A1')
+    assert.equal(recalcCalls, 0)
     assert.equal(sheetData[0][0].v, 'orig-A1')
     assert.equal(sheetData[0][0].f, undefined)
-    assert.ok(recalcCalls >= 2, 'rollback must trigger formula recalculation')
     assert.equal(documentBridge.getState().revision, 0)
 
-    // (e) Mid-batch runtime throw on step 2 rolls back step 1 cleanly.
+    // (e) Mid-batch runtime throw on step 2 rolls back step 1 cleanly and recalculates formulas.
     setCalls = 0
+    recalcCalls = 0
     failOnWriteCall = 2
     const excelThrowRollback = await documentBridge.execute({
       action: 'batchEdits',
@@ -2880,6 +2882,7 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(excelThrowRollback.appliedCount, 0)
     assert.equal(sheetData[0][0].v, 'orig-A1')
     assert.equal(sheetData[0][2].v, 10)
+    assert.ok(recalcCalls >= 2, 'rollback must trigger formula recalculation')
     assert.equal(documentBridge.getState().revision, 0)
 
     // (f) Partial-rollback fallback: if inverse write fails, report rolledBack: false, changed: true, advance revision.
@@ -3717,7 +3720,17 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       calculateFormula: () => {},
     })
 
-    const handleV2 = makeHandle(v2Writes)
+    let blockV2Step2Once = true
+    const handleV2 = {
+      ...makeHandle(v2Writes),
+      isEditingCell: () => {
+        if (blockV2Step2Once) {
+          blockV2Step2Once = false
+          return true
+        }
+        return false
+      },
+    }
     const handleV1 = makeHandle(v1Writes, (r, c, v) => {
       // Simulate FortuneSheet refreshing its imperative handle on React commit right after Edit 1.
       if (r === 0 && c === 0 && v === '=1+1') {
@@ -3733,7 +3746,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       runId: 'excel-refresh-rollback-run',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
-        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked-overwrite' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'blocked-by-inline-edit' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; error?: string }
 
@@ -3741,7 +3754,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
     assert.equal(res.changed, false)
     assert.equal(res.rolledBack, true, 'handle refresh on same file must still roll back via new handle')
     assert.equal(res.appliedCount, 0)
-    assert.match(res.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.match(res.error ?? '', /EXCEL_CELL_EDIT_IN_PROGRESS/)
     assert.equal(v1Writes.length, 1, 'old handle must only see Edit 1, not rollback')
     assert.equal(v2Writes.length, 1, 'new handle must receive the rollback write')
     assert.equal(sheetData[0][0].v, 'orig-A1')
@@ -3783,6 +3796,9 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
         return cell.v ?? null
       },
       setCellValue: (r: number, c: number, v: unknown) => {
+        if (v === 'trigger-midbatch-fail') {
+          throw new Error('simulated mid-batch write failure')
+        }
         while (sheetData.length <= r) sheetData.push([])
         if (v === null) sheetData[r][c] = null
         else if (typeof v === 'object') sheetData[r][c] = structuredClone(v)
@@ -3799,7 +3815,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       runId: 'echo-then-user-run',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
-        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'trigger-midbatch-fail' } },
       ],
     }) as { success: boolean; rolledBack?: boolean }
     assert.equal(rb.success, false)
@@ -3865,7 +3881,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       action: 'batchEdits',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
-        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'post-switch' } },
       ],
     }) as { success: boolean; stale?: boolean; rolledBack?: boolean }
 
@@ -3964,6 +3980,13 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
         if (target[r]) target[r][c] = null
       },
       calculateFormula: () => { separateRecalcCalls += 1 },
+      isEditingCell: () => {
+        if (batchCallsLog.length === 2 && !blockedStep3Once) {
+          blockedStep3Once = true
+          return true
+        }
+        return false
+      },
       batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
         if (throwOnNextBatch) {
           throwOnNextBatch = false
@@ -3979,6 +4002,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
         }
       },
     }
+    let blockedStep3Once = false
 
     documentBridge.setExcel(workbook as never, 'rich-batch-rollback.xlsx')
     const rbRes = await documentBridge.execute({
@@ -3996,8 +4020,8 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
             ],
           },
         },
-        // Step 3 fails FORMULA_OVERWRITE_BLOCKED on Sales!A1
-        { tool: 'set_cell_value', args: { ref: 'Sales!A1', value: 'blocked-plain' } },
+        // Step 3 fails mid-batch via isEditingCell to exercise batched rich-text rollback
+        { tool: 'set_cell_value', args: { ref: 'Sales!C1', value: 'blocked-by-inline-edit' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
 
@@ -5605,6 +5629,343 @@ async function verifyCase01RevisionAndRollbackGuards(): Promise<void> {
   }
 }
 
+async function verifyCase02SharedVirtualBatchState(): Promise<void> {
+  // Helper: mutable mock Word editor supporting deleteBlock, replaceText, appendParagraph, insertText, and formatText
+  const createMutableWordEditor = (initialParagraphs: string[]) => {
+    let paragraphs = [...initialParagraphs]
+    let selection = { from: 1, to: 1 }
+    let dispatchCount = 0
+    const formattedRanges: Array<{ from: number; to: number; bold?: boolean }> = []
+
+    const buildDoc = () => {
+      const blocks = paragraphs.map((text) => ({
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: text.length + 2,
+        childCount: 1,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+        },
+      }))
+      const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+      return {
+        childCount: blocks.length,
+        content: { size: contentSize },
+        textContent: paragraphs.join('\n'),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < blocks.length; i++) {
+            fn(blocks[i], offset, i)
+            offset += blocks[i].nodeSize
+          }
+        },
+      }
+    }
+
+    const editor = {
+      state: {
+        get doc() { return buildDoc() },
+        get selection() { return selection },
+        get tr() {
+          const ops: Array<{ kind: 'delete'; from: number; to: number } | { kind: 'insertText'; text: string; from: number; to: number }> = []
+          return {
+            ops,
+            setMeta() { return this },
+            delete(from: number, to: number) {
+              ops.push({ kind: 'delete', from, to })
+              return this
+            },
+            insertText(text: string, from: number, to: number) {
+              ops.push({ kind: 'insertText', text, from, to })
+              return this
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { ops?: Array<{ kind: 'delete'; from: number; to: number } | { kind: 'insertText'; text: string; from: number; to: number }> }) {
+          dispatchCount += 1
+          for (const op of tr.ops ?? []) {
+            if (op.kind === 'delete') {
+              let offset = 0
+              for (let i = 0; i < paragraphs.length; i++) {
+                const size = paragraphs[i].length + 2
+                if (op.from === offset && op.to === offset + size) {
+                  paragraphs = [...paragraphs.slice(0, i), ...paragraphs.slice(i + 1)]
+                  break
+                }
+                offset += size
+              }
+            } else if (op.kind === 'insertText') {
+              let offset = 0
+              for (let i = 0; i < paragraphs.length; i++) {
+                const size = paragraphs[i].length + 2
+                const contentFrom = offset + 1
+                const contentTo = offset + 1 + paragraphs[i].length
+                if (op.from >= contentFrom && op.to <= contentTo) {
+                  const localStart = op.from - contentFrom
+                  const localEnd = op.to - contentFrom
+                  paragraphs = [
+                    ...paragraphs.slice(0, i),
+                    paragraphs[i].slice(0, localStart) + op.text + paragraphs[i].slice(localEnd),
+                    ...paragraphs.slice(i + 1),
+                  ]
+                  break
+                }
+                offset += size
+              }
+            }
+          }
+        },
+      },
+      commands: {
+        insertContentAt(pos: number, html: string) {
+          dispatchCount += 1
+          const matches = [...html.matchAll(/<p>([\s\S]*?)<\/p>/gi)].map((m) => m[1])
+          const newParas = matches.length > 0 ? matches : [html.replace(/<[^>]+>/g, '')]
+          const doc = buildDoc()
+          if (pos <= 0) {
+            paragraphs = [...newParas, ...paragraphs]
+          } else if (pos >= doc.content.size) {
+            paragraphs = [...paragraphs, ...newParas]
+          } else {
+            let offset = 0
+            let inserted = false
+            for (let i = 0; i < paragraphs.length; i++) {
+              offset += paragraphs[i].length + 2
+              if (pos <= offset) {
+                paragraphs = [...paragraphs.slice(0, i + 1), ...newParas, ...paragraphs.slice(i + 1)]
+                inserted = true
+                break
+              }
+            }
+            if (!inserted) paragraphs = [...paragraphs, ...newParas]
+          }
+          return true
+        },
+        setTextSelection(sel: { from: number; to: number }) {
+          selection = { ...sel }
+          return true
+        },
+        setBold() {
+          dispatchCount += 1
+          formattedRanges.push({ from: selection.from, to: selection.to, bold: true })
+          return true
+        },
+      },
+    }
+
+    return {
+      editor,
+      getParagraphs: () => [...paragraphs],
+      getDispatchCount: () => dispatchCount,
+      getFormattedRanges: () => [...formattedRanges],
+    }
+  }
+
+  // CASE-02 Subcase 1: Word [deleteBlock(1), replaceText(blockIndex: 2, search: 'SHARED', replace: 'MODIFIED')]
+  // Preview must target shifted P3 ('P3-SHARED' -> 'P3-MODIFIED'), matching execution ['P2-SHARED', 'P3-MODIFIED'].
+  {
+    const mock = createMutableWordEditor(['P1-drop', 'P2-SHARED', 'P3-SHARED'])
+    documentBridge.setWord({ activeEditor: mock.editor } as never, 'case-02-word-shift.docx')
+    const revBefore = documentBridge.getState().revision
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'delete_block', args: { blockIndex: 1 } },
+        { tool: 'replace_text', args: { blockIndex: 2, search: 'SHARED', replace: 'MODIFIED' } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true, 'CASE-02.1 preview must be applicable')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, 'P1-drop')
+    assert.equal(preview.hunks[0]?.after, '')
+    assert.equal(preview.hunks[1]?.before, 'P3-SHARED', 'CASE-02.1 preview hunk #2 must reflect shifted P3-SHARED, not P2-SHARED')
+    assert.equal(preview.hunks[1]?.after, 'P3-MODIFIED', 'CASE-02.1 preview hunk #2 after must be P3-MODIFIED')
+    assert.equal(mock.getDispatchCount(), 0, 'preview must be pure and never dispatch to Word editor')
+    assert.deepEqual(mock.getParagraphs(), ['P1-drop', 'P2-SHARED', 'P3-SHARED'])
+    assert.equal(documentBridge.getState().revision, revBefore)
+
+    const execRes = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(execRes.success, true)
+    assert.equal(execRes.appliedCount, 2)
+    assert.deepEqual(mock.getParagraphs(), ['P2-SHARED', 'P3-MODIFIED'])
+    documentBridge.clear()
+  }
+
+  // CASE-02 Subcase 2: Word [appendParagraph('P3-NEW'), formatText(blockIndex: 3, bold: true)]
+  // Preview and pre-validation must both recognize the newly appended Block #3.
+  {
+    const mock = createMutableWordEditor(['P1', 'P2'])
+    documentBridge.setWord({ activeEditor: mock.editor } as never, 'case-02-word-append-format.docx')
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'append_paragraph', args: { text: 'P3-NEW' } },
+        { tool: 'format_text', args: { blockIndex: 3, bold: true } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true, 'CASE-02.2 preview must allow formatting newly appended Block #3')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.after, 'P3-NEW')
+    assert.equal(preview.hunks[1]?.before, 'P3-NEW')
+    assert.equal(preview.hunks[1]?.after, 'P3-NEW [bold]')
+    assert.equal(mock.getDispatchCount(), 0, 'preview must not mutate Word document')
+
+    const execRes = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(execRes.success, true, 'CASE-02.2 execution must pass pre-validation and succeed')
+    assert.equal(execRes.appliedCount, 2)
+    assert.deepEqual(mock.getParagraphs(), ['P1', 'P2', 'P3-NEW'])
+    assert.equal(mock.getFormattedRanges().length, 1)
+    assert.equal(mock.getFormattedRanges()[0]?.bold, true)
+
+    // Multi-line insert advances block count by 2; out-of-range block #6 must still be rejected.
+    const multiInsertValid = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { afterBlock: 1, text: 'LineA\nLineB' } },
+        { tool: 'format_text', args: { blockIndex: 5, bold: true } },
+      ],
+    })
+    assert.equal(multiInsertValid.canApply, true)
+    const multiInsertOob = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { afterBlock: 1, text: 'LineA\nLineB' } },
+        { tool: 'format_text', args: { blockIndex: 6, bold: true } },
+      ],
+    })
+    assert.equal(multiInsertOob.canApply, false)
+    assert.match(multiInsertOob.error ?? '', /BLOCK_NOT_FOUND/)
+
+    // Double deletion shrinks 3-block doc to 1 block; targeting blockIndex: 2 must be rejected.
+    const doubleDeleteOob = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'delete_block', args: { blockIndex: 1 } },
+        { tool: 'delete_block', args: { blockIndex: 2 } },
+        { tool: 'replace_text', args: { blockIndex: 2, search: 'P', replace: 'Q' } },
+      ],
+    })
+    assert.equal(doubleDeleteOob.canApply, false)
+    assert.match(doubleDeleteOob.error ?? '', /BLOCK_NOT_FOUND/)
+
+    documentBridge.clear()
+  }
+
+  // CASE-02 Subcase 3: Excel [setCellValue(A1, 5, allowOverwriteFormula: true), setCellValue(A1, 10)]
+  // Clearing formula on step 1 must allow step 2 to write to A1 without allowOverwriteFormula.
+  {
+    const sheetData: Array<Array<{ v?: unknown; m?: string; f?: string } | null>> = [
+      [{ v: 3, m: '3', f: '=SUM(B1:B2)' }, { v: 1, m: '1' }],
+      [null, { v: 2, m: '2' }],
+    ]
+    const sheets = [{ id: 'sheet-1', name: 'Sheet1', status: 1, data: sheetData }]
+    let writeCalls = 0
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return undefined
+        if (opts?.type === 'f') return cell.f
+        if (opts?.type === 'm') return cell.m
+        return cell.v
+      },
+      setCellValue: (r: number, c: number, val: unknown) => {
+        writeCalls += 1
+        while (sheetData.length <= r) sheetData.push([])
+        if (val === null) {
+          sheetData[r][c] = null
+        } else if (typeof val === 'string' && val.startsWith('=') && val.trimEnd().length > 1) {
+          sheetData[r][c] = { v: 0, m: '0', f: val.trimEnd() }
+        } else {
+          sheetData[r][c] = { v: val, m: String(val) }
+        }
+      },
+      calculateFormula: () => {},
+    }
+    documentBridge.setExcel(workbook as never, 'case-02-excel-chain.xlsx')
+    const revBefore = documentBridge.getState().revision
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 5, allowOverwriteFormula: true } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 10 } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true, 'CASE-02.3 preview must allow chained write after formula cleared')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, '=SUM(B1:B2)')
+    assert.equal(preview.hunks[0]?.after, '5')
+    assert.equal(preview.hunks[1]?.before, '5', 'CASE-02.3 preview hunk #2 must reflect virtual value 5')
+    assert.equal(preview.hunks[1]?.after, '10')
+    assert.equal(writeCalls, 0, 'Excel preview must not mutate workbook')
+    assert.equal(documentBridge.getState().revision, revBefore)
+
+    // Also verify negative case: writing a NEW formula in step 1 blocks plain overwrite in step 2.
+    const formulaReintroduced = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'B1', value: '=SUM(B2:B3)' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 99 } },
+      ],
+    })
+    assert.equal(formulaReintroduced.canApply, false)
+    assert.match(formulaReintroduced.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+
+    const execRes = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(execRes.success, true, 'CASE-02.3 execution must succeed')
+    assert.equal(execRes.appliedCount, 2)
+    assert.equal(sheetData[0][0]?.v, 10)
+    assert.equal(sheetData[0][0]?.f, undefined)
+    documentBridge.clear()
+  }
+
+  // Requirement 4: PDF batch preview detects same-page / chained-target dependencies and warns explicitly.
+  {
+    documentBridge.setPdfAdapter({
+      readDocument: async () => '[Page 1]\nIntro clause\n\n[Page 2]\nAlpha term and Beta term',
+      canEdit: () => true,
+      isReady: () => true,
+    }, '/mock/chained-pdf.pdf')
+
+    const chainedPdfPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha term', replace: 'Gamma term' } },
+        { tool: 'replace_text', args: { search: 'Beta term', replace: 'Delta term' } },
+      ],
+    })
+    assert.equal(chainedPdfPreview.canApply, true)
+    assert.ok(Array.isArray(chainedPdfPreview.warnings) && chainedPdfPreview.warnings.length === 1, 'same-page PDF batch must emit chained dependency warning')
+    assert.match(chainedPdfPreview.hunks[1]?.label ?? '', /depends on #1/)
+    assert.match(chainedPdfPreview.summary, /chained dependency warning/i)
+
+    // Independent edits on different pages should not trigger false warnings.
+    const independentPdfPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Intro clause', replace: 'Updated intro' } },
+        { tool: 'replace_text', args: { search: 'Beta term', replace: 'Delta term' } },
+      ],
+    })
+    assert.equal(independentPdfPreview.canApply, true)
+    assert.equal(independentPdfPreview.warnings, undefined)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -5630,6 +5991,7 @@ async function main(): Promise<void> {
   await verifyExcelCellEditGuardAndFormulaPrefixAlignment()
   await verifyPreviewLocateAndConfirmGate()
   await verifyCase01RevisionAndRollbackGuards()
+  await verifyCase02SharedVirtualBatchState()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

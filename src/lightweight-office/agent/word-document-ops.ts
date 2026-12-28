@@ -1530,9 +1530,24 @@ const WORD_TABLE_COMMAND_MAP: Record<string, string> = {
   delete_table: 'deleteTable',
 }
 
+export interface WordBlockValidationCellLike {
+  row: number
+  col: number
+}
+
+export interface WordBlockValidationLike {
+  blockIndex: number
+  kind: WordBlockInfo['kind']
+  tableIndex?: number
+  rowCount?: number
+  colCount?: number
+  cells?: readonly WordBlockValidationCellLike[]
+}
+
 export function validateWordBatchCommand(
   editor: any,
   command: AgentEditCommand,
+  virtualBlocks?: readonly WordBlockValidationLike[],
 ): string | null {
   if (!editor?.state?.doc) {
     return 'Word editor not ready'
@@ -1541,7 +1556,7 @@ export function validateWordBatchCommand(
     return 'Word editor not ready'
   }
 
-  const blocks = collectWordBlocks(editor.state.doc)
+  const blocks: readonly WordBlockValidationLike[] = virtualBlocks ?? collectWordBlocks(editor.state.doc)
 
   if (command.action === 'insertText' || command.action === 'appendParagraph') {
     if (command.afterBlock !== undefined) {
