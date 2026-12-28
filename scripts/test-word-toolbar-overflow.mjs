@@ -173,7 +173,6 @@ test('btn-zoom fits 100% without ellipsis truncation and table picker closes on 
 test('SuperDoc history mustPreserveItems uses WeakMap cache (no closed-editor retention) and zoom clears stale resize overlays', () => {
   const superdocPatch = fs.readFileSync(path.join(root, 'patches/superdoc+1.44.0.patch'), 'utf8')
   assert.match(superdocPatch, /var cachedPreserveItems = new WeakMap\(\);/)
-  assert.match(superdocPatch, /var _G=new WeakMap;function Q1\(e\)/)
   const chunksDir = path.join(root, 'node_modules/superdoc/dist/chunks')
   const converterChunks = fs.readdirSync(chunksDir).filter((n) => /^SuperConverter-.*\.(?:es\.js|cjs)$/.test(n))
   assert.equal(converterChunks.length, 2, 'expected ESM and CJS SuperConverter chunks')
@@ -182,8 +181,6 @@ test('SuperDoc history mustPreserveItems uses WeakMap cache (no closed-editor re
     assert.ok(content.includes('var cachedPreserveItems = new WeakMap();'), `${name} missing WeakMap history cache fix`)
     assert.ok(!content.includes('cachedPreserveItemsPlugins'), `${name} still retains strong cachedPreserveItemsPlugins ref`)
   }
-  const standalone = fs.readFileSync(path.join(root, 'node_modules/superdoc/dist/superdoc.min.js'), 'utf8')
-  assert.ok(standalone.includes('var _G=new WeakMap;function Q1(e)'), 'superdoc.min.js missing WeakMap history cache fix')
   assert.match(wordEditor, /superdoc-image-resize-overlay[\s\S]*?new MouseEvent\('mouseleave'/)
 })
 

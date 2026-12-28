@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useCallback, type CSSProperties, type MutableRefObject } from 'react'
+import { Suspense, lazy, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useCallback, type CSSProperties, type MutableRefObject } from 'react'
 import '../../../node_modules/superdoc/dist/style.css'
 import '../word-editor.css'
 import '../word-color-picker.css'
@@ -37,10 +37,14 @@ import { documentBridge, type WordEditMenuAction } from '../agent/document-bridg
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
 import {
+  WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
   executeWordMenuCutFallback,
   executeWordMenuPasteFallback,
+  formatWordClipboardImageRejectionHint,
+  getNativeClipboardBlockedHtmlImageHint,
   pastePlainTextIntoWordEditor,
   type WordClipboardEditorLike,
+  type WordClipboardImageRejectedDetail,
 } from './word-clipboard'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
@@ -80,7 +84,6 @@ import { installWordFontSizeApplyOnBlur } from '../word-font-size-input'
 import { installWordTablePicker } from '../word-table-picker'
 import { installWordFontColorPicker, type WordColorToolbar } from '../word-color-picker'
 import { installWordAlignmentPolicy } from '../word-alignment-policy'
-import { WordInsertTableDialog } from '../components/WordInsertTableDialog'
 import {
   WordDocumentLayout,
   captureScrollAnchor,
@@ -89,7 +92,7 @@ import {
   syncWordLayoutWithZoom,
 } from '../components/WordDocumentLayout'
 import { resolvePresentationEditor } from '../components/WordPageStitch'
-import { createWordPrintController } from '../word-print'
+import type { WordPrintController } from '../word-print'
 import {
   exportWordDocumentForSave,
   recordWordExportException,
@@ -105,6 +108,11 @@ import {
   type WordViewSnapshot,
 } from '../components/WordViewStatusBar'
 import type { DocumentEvent } from '@/types/document'
+
+const LazyWordInsertTableDialog = lazy(async () => {
+  const mod = await import('../components/WordInsertTableDialog')
+  return { default: mod.WordInsertTableDialog }
+})
 
 const LEGACY_WORD_EXTENSIONS = new Set(['doc', 'odt'])
 const CONVERTER_ERROR_CODES = new Set([
@@ -884,6 +892,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   })
   const modulesLanguageRef = useRef<LanguageCode>(language)
   const dirtyStateRef = useRef(createWordDirtyState())
+  const lastDocFingerprintRef = useRef<{ doc: unknown; fingerprint: string | null }>({
+    doc: null,
+    fingerprint: null,
+  })
   const onDirtyRef = useRef(onDirty)
   onDirtyRef.current = onDirty
   const onDirtyChangeRef = useRef(onDirtyChange)
@@ -918,6 +930,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const [eyeCare, setEyeCare] = useState(false)
   const [viewSnapshot, setViewSnapshot] = useState<WordViewSnapshot>({ html: '', outline: [] })
   const [insertTableDialogOpen, setInsertTableDialogOpen] = useState(false)
+  const [insertTableDialogMounted, setInsertTableDialogMounted] = useState(false)
   const insertTableFocusRafRef = useRef<number | null>(null)
   const insertTableFocusDisposedRef = useRef(false)
   const outlineNavTokenRef = useRef(0)
@@ -1304,8 +1317,28 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     const onToolbarAction = (event: Event) => {
       if (isWordToolbarControlTarget(event.target)) armDirtyTracking()
     }
+    const onClipboardImageRejected = (event: Event) => {
+      if (!isEditorDomTarget(event.target)) {
+        return
+      }
+      const detail = (event as CustomEvent<WordClipboardImageRejectedDetail | undefined>).detail
+      const reason = detail?.reason === 'too-large' ? 'too-large' : 'unsupported-type'
+      showPasteHint(formatWordClipboardImageRejectionHint(reason))
+    }
+    const onPasteFeedback = (event: Event) => {
+      if (!isEditorDomTarget(event.target)) {
+        return
+      }
+      const clipboardEvent = event as ClipboardEvent
+      const hint = getNativeClipboardBlockedHtmlImageHint(clipboardEvent.clipboardData)
+      if (hint) {
+        showPasteHint(hint)
+      }
+    }
     globalThis.document.addEventListener('beforeinput', onDirectEdit, true)
     globalThis.document.addEventListener('paste', onDirectEdit, true)
+    globalThis.document.addEventListener('paste', onPasteFeedback, false)
+    globalThis.document.addEventListener(WORD_CLIPBOARD_IMAGE_REJECTED_EVENT, onClipboardImageRejected, true)
     globalThis.document.addEventListener('cut', onDirectEdit, true)
     globalThis.document.addEventListener('drop', onDirectEdit, true)
     globalThis.document.addEventListener('keydown', onKeyDown, true)
@@ -1313,6 +1346,8 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     return () => {
       globalThis.document.removeEventListener('beforeinput', onDirectEdit, true)
       globalThis.document.removeEventListener('paste', onDirectEdit, true)
+      globalThis.document.removeEventListener('paste', onPasteFeedback, false)
+      globalThis.document.removeEventListener(WORD_CLIPBOARD_IMAGE_REJECTED_EVENT, onClipboardImageRejected, true)
       globalThis.document.removeEventListener('cut', onDirectEdit, true)
       globalThis.document.removeEventListener('drop', onDirectEdit, true)
       globalThis.document.removeEventListener('keydown', onKeyDown, true)
@@ -1340,7 +1375,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       language,
       getEditor: () => resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance),
       onOpenCustomDialog: () => {
-        if (!isViewingMode()) setInsertTableDialogOpen(true)
+        if (!isViewingMode()) {
+          setInsertTableDialogMounted(true)
+          setInsertTableDialogOpen(true)
+        }
       },
     })
   }, [editorInstance, isViewingMode, language, superdocInstance])
@@ -1381,6 +1419,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         reason: 'Conflict reload cancelled due to file switch',
       })
       dirtyStateRef.current.reset()
+      lastDocFingerprintRef.current = { doc: null, fingerprint: null }
     }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
@@ -1448,6 +1487,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       isInitializedRef.current = false
       if (pendingConflictReloadRef.current?.filePath !== filePath) {
         dirtyStateRef.current.reset()
+        lastDocFingerprintRef.current = { doc: null, fingerprint: null }
       }
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
@@ -1925,7 +1965,12 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const readWordDocFingerprint = useCallback((): string | null => {
     const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
     const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
-    return fingerprintWordDoc(doc)
+    if (doc !== null && doc !== undefined && lastDocFingerprintRef.current.doc === doc) {
+      return lastDocFingerprintRef.current.fingerprint
+    }
+    const fingerprint = fingerprintWordDoc(doc)
+    lastDocFingerprintRef.current = { doc: doc ?? null, fingerprint }
+    return fingerprint
   }, [])
 
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
@@ -2066,20 +2111,115 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     })
   }, [filePath, readWordDocFingerprint])
 
-  // Print lifecycle: un-virtualize all SuperDoc pages before print and restore on afterprint.
+  // Print lifecycle: lazily load the print controller only when the user
+  // initiates printing (Ctrl+P / File -> Print) or browser print media activates.
   useEffect(() => {
     if (!superdocInstance) {
       onRegisterPrint?.(null)
       return
     }
-    const controller = createWordPrintController({
-      getSuperdoc: () => instanceRef.current ?? superdocInstance,
-      getRoot: () => editorRootRef.current,
-    })
-    onRegisterPrint?.(controller.triggerPrint)
+
+    let disposed = false
+    let controller: WordPrintController | null = null
+    let controllerPromise: Promise<WordPrintController | null> | null = null
+    let printMediaActive = false
+
+    const ensureController = (): Promise<WordPrintController | null> => {
+      if (disposed) {
+        return Promise.resolve(null)
+      }
+      if (controller) {
+        return Promise.resolve(controller)
+      }
+      if (!controllerPromise) {
+        controllerPromise = import('../word-print')
+          .then(({ createWordPrintController }) => {
+            if (disposed) {
+              return null
+            }
+            const created = createWordPrintController({
+              getSuperdoc: () => instanceRef.current ?? superdocInstance,
+              getRoot: () => editorRootRef.current,
+            })
+            controller = created
+            return created
+          })
+          .catch((error: unknown) => {
+            controllerPromise = null
+            console.error('[WordEditor] Failed to load word-print module:', error)
+            return null
+          })
+      }
+      return controllerPromise
+    }
+
+    const triggerPrint = () => {
+      if (disposed) {
+        return
+      }
+      if (controller) {
+        controller.triggerPrint()
+        return
+      }
+      void ensureController().then((loaded) => {
+        if (!disposed && loaded) {
+          loaded.triggerPrint()
+        }
+      })
+    }
+
+    const handleEnterPrint = () => {
+      printMediaActive = true
+      if (controller) {
+        controller.prepareForPrint()
+        return
+      }
+      void ensureController().then((loaded) => {
+        if (!disposed && loaded && printMediaActive) {
+          loaded.prepareForPrint()
+        }
+      })
+    }
+
+    const handleExitPrint = () => {
+      printMediaActive = false
+      if (controller) {
+        controller.restoreAfterPrint()
+      }
+    }
+
+    const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('print')
+      : null
+
+    const onPrintMediaChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        handleEnterPrint()
+      } else {
+        handleExitPrint()
+      }
+    }
+
+    window.addEventListener('beforeprint', handleEnterPrint)
+    window.addEventListener('afterprint', handleExitPrint)
+    printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
+    if (printMediaQuery?.matches) {
+      handleEnterPrint()
+    }
+
+    onRegisterPrint?.(triggerPrint)
+
     return () => {
+      disposed = true
+      printMediaActive = false
+      window.removeEventListener('beforeprint', handleEnterPrint)
+      window.removeEventListener('afterprint', handleExitPrint)
+      printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
       onRegisterPrint?.(null)
-      controller.dispose()
+      if (controller) {
+        controller.dispose()
+        controller = null
+      }
     }
   }, [onRegisterPrint, superdocInstance])
 
@@ -2553,6 +2693,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             isReadyRef.current = true
             resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
               dirtyStateRef.current.reset()
+              lastDocFingerprintRef.current = { doc: null, fingerprint: null }
               onSaveSuccess()
             })
             dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
@@ -2666,11 +2807,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           onEditorUpdate={() => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
+            const isAgentMutating = documentBridge.isAgentMutating()
+            const shouldComputeFingerprint =
+              isInitializedRef.current || (isReadyRef.current && isAgentMutating)
             const result = dirtyStateRef.current.consumeEditorUpdate({
               isReady: isReadyRef.current,
               isArmed: isInitializedRef.current,
-              isAgentMutating: documentBridge.isAgentMutating(),
-              docFingerprint: readWordDocFingerprint(),
+              isAgentMutating,
+              docFingerprint: shouldComputeFingerprint ? readWordDocFingerprint() : undefined,
             })
             if (result.armed && !isInitializedRef.current) {
               armDirtyTracking()
@@ -2799,33 +2943,43 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           </span>
         </div>
       )}
-      <WordInsertTableDialog
-        open={insertTableDialogOpen}
-        onClose={() => setInsertTableDialogOpen(false)}
-        onInsert={(rows, cols, fixedWidthCm) => {
-          if (isViewingMode() || viewModeRef.current !== 'page') return false
-          const editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
-          if (!editor) return false
-          try {
-            // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
-            const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
-              ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
-              : undefined
-            const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
-            let inserted = false
-            if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
-              inserted = Boolean((editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload))
-            } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
-              inserted = Boolean((editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run())
-            }
-            if (inserted) scheduleInsertTableEditorFocus(editor)
-            return inserted
-          } catch (err) {
-            console.warn('[WordEditor] insertTable failed:', err)
-            return false
-          }
-        }}
-      />
+      {(insertTableDialogMounted || insertTableDialogOpen) && (
+        <Suspense fallback={null}>
+          <LazyWordInsertTableDialog
+            open={insertTableDialogOpen}
+            onClose={() => setInsertTableDialogOpen(false)}
+            onInsert={(rows, cols, fixedWidthCm) => {
+              if (isViewingMode() || viewModeRef.current !== 'page') {
+                return false
+              }
+              const editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
+              if (!editor) {
+                return false
+              }
+              try {
+                // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
+                const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
+                  ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
+                  : undefined
+                const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
+                let inserted = false
+                if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
+                  inserted = Boolean((editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload))
+                } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
+                  inserted = Boolean((editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run())
+                }
+                if (inserted) {
+                  scheduleInsertTableEditorFocus(editor)
+                }
+                return inserted
+              } catch (err) {
+                console.warn('[WordEditor] insertTable failed:', err)
+                return false
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

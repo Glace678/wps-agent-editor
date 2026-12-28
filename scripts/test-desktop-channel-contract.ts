@@ -997,6 +997,81 @@ async function verifyWindowScopedTransportListen(): Promise<void> {
     await fallbackUnlisten()
     assert.deepEqual(unregistered.at(-1), { event: 'app:reload-request', eventId: 88 })
 
+    // When currentWindow.label and currentWebview.label differ, bind using
+    // currentWebview.label (matching Tauri's WebviewWindow target semantics).
+    globalTarget.window = {
+      __TAURI_INTERNALS__: {
+        metadata: {
+          currentWindow: { label: 'host-window-1' },
+          currentWebview: { label: 'embedded-webview-7' },
+        },
+        invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+          calls.push({ cmd, args })
+          if (cmd === 'plugin:event|listen') {
+            return 89
+          }
+          return undefined
+        },
+        transformCallback: (callback?: (message: unknown) => void) => {
+          const id = nextCallbackId++
+          if (callback) {
+            callbacks.set(id, callback)
+          }
+          return id
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string, eventId: number) => {
+          unregistered.push({ event, eventId })
+        },
+      },
+    }
+    const distinctUnlisten = await desktopTransport.listen<string>('menu:test', () => undefined)
+    const distinctCall = calls.at(-1)
+    assert.equal(distinctCall?.cmd, 'plugin:event|listen')
+    assert.deepEqual(
+      distinctCall?.args.target,
+      { kind: 'WebviewWindow', label: 'embedded-webview-7' },
+      'Tauri transport listen must target currentWebview.label when metadata is present',
+    )
+    await distinctUnlisten()
+    assert.deepEqual(unregistered.at(-1), { event: 'menu:test', eventId: 89 })
+
+    // Empty label strings in metadata must fall back to global Any target.
+    globalTarget.window = {
+      __TAURI_INTERNALS__: {
+        metadata: {
+          currentWindow: { label: 'main' },
+          currentWebview: { label: '' },
+        },
+        invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+          calls.push({ cmd, args })
+          if (cmd === 'plugin:event|listen') {
+            return 90
+          }
+          return undefined
+        },
+        transformCallback: (callback?: (message: unknown) => void) => {
+          const id = nextCallbackId++
+          if (callback) {
+            callbacks.set(id, callback)
+          }
+          return id
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (event: string, eventId: number) => {
+          unregistered.push({ event, eventId })
+        },
+      },
+    }
+    const emptyLabelUnlisten = await desktopTransport.listen<string>('file:changed', () => undefined)
+    const emptyLabelCall = calls.at(-1)
+    assert.equal(emptyLabelCall?.cmd, 'plugin:event|listen')
+    assert.deepEqual(emptyLabelCall?.args.target, { kind: 'Any' })
+    await emptyLabelUnlisten()
+    assert.deepEqual(unregistered.at(-1), { event: 'file:changed', eventId: 90 })
+
     // Verify configureTauriBindings override still takes precedence over default bindings.
     const overrideEvents: string[] = []
     let overrideUnlistened = false

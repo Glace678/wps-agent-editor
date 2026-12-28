@@ -4,13 +4,13 @@
 // preventing cold esbuild re-optimization on every `npm run dev` while still
 // guaranteeing patched engines never serve stale pre-bundled code.
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import path from 'node:path'
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-function computeEnginePatchStamp(root) {
+export function computeEnginePatchStamp(root) {
   const hash = createHash('sha256')
   const lock = path.join(root, 'package-lock.json')
   if (existsSync(lock)) hash.update(readFileSync(lock))
@@ -26,6 +26,13 @@ function computeEnginePatchStamp(root) {
   }
   const trackedPaths = [
     path.join(root, 'vite.config.ts'),
+    path.join(root, 'tsconfig.web.json'),
+    path.join(root, 'src-tauri', 'tauri.conf.json'),
+    path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib', 'lookup-reference.js'),
+    path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib', 'math-trig.js'),
+    path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib', 'statistical.js'),
+    path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib', 'text.js'),
+    path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib', 'utils', 'common.js'),
     path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', 'index.esm.js'),
     path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'error.js'),
     path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'parser.js'),
@@ -43,9 +50,17 @@ function computeEnginePatchStamp(root) {
     }
   }
   for (const file of trackedPaths) {
-    const st = statSync(file, { throwIfNoEntry: false })
-    const key = path.relative(root, file)
-    hash.update(key + ':' + (st ? st.size + ':' + Math.trunc(st.mtimeMs) : 'missing') + '\n')
+    const key = path.relative(root, file).replaceAll('\\', '/')
+    try {
+      const digest = createHash('sha256').update(readFileSync(file)).digest('hex')
+      hash.update(`${key}:${digest}\n`)
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        hash.update(`${key}:missing\n`)
+      } else {
+        throw error
+      }
+    }
   }
   return hash.digest('hex')
 }
