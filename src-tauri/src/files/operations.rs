@@ -678,7 +678,7 @@ fn valid_file_name(name: &str) -> bool {
         )
 }
 
-fn system_time_ms(time: Option<SystemTime>) -> u64 {
+pub(crate) fn system_time_ms(time: Option<SystemTime>) -> u64 {
     time.and_then(|value| value.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
         .unwrap_or(0)

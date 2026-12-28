@@ -38,8 +38,11 @@ import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
   checkSaveConflict,
+  isFileConflictError,
   rejectPendingConflictReload,
+  resolveFileConflictChoice,
   resolvePendingConflictReload,
+  toSaveBaseline,
   type FileBaselineStat,
   type PendingConflictReload,
   type SaveConflictDecision,
@@ -1737,7 +1740,46 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
-      await saveFileBuffer(target, bytes)
+      const expectedBaseline = mode === 'save' && isSamePath(target, filePath)
+        ? toSaveBaseline(baselineStatRef.current)
+        : undefined
+      try {
+        await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
+      } catch (error) {
+        if (!isFileConflictError(error) || mode !== 'save' || !isSamePath(target, filePath)) {
+          throw error
+        }
+        const choice = await resolveFileConflictChoice({
+          fileName: target.split(/[/\\]/).pop() || target,
+          filePath: target,
+          confirm: (message) => confirmDialog(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+        })
+        if (instanceRef.current !== instance) {
+          return
+        }
+        if (choice === 'overwrite') {
+          await saveFileBuffer(target, bytes, { forceOverwrite: true })
+        } else if (choice === 'reload') {
+          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
+          setReloadToken((value) => value + 1)
+          await pendingReload.promise
+          return
+        } else if (choice === 'save-as') {
+          const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
+          const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+          if (instanceRef.current !== instance) {
+            return
+          }
+          if (!selected) {
+            throw new Error(t('errors.cancelled'))
+          }
+          target = selected
+          await saveFileBuffer(target, bytes)
+        } else {
+          throw new Error(t('errors.cancelled'))
+        }
+      }
       if (instanceRef.current !== instance) return
       const previousBaselineStat = baselineStatRef.current
       let nextBaselineStat: FileBaselineStat | null = null

@@ -18,8 +18,11 @@ import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
   checkSaveConflict,
+  isFileConflictError,
   rejectPendingConflictReload,
+  resolveFileConflictChoice,
   resolvePendingConflictReload,
+  toSaveBaseline,
   type FileBaselineStat,
   type PendingConflictReload,
 } from '../utils/save-conflict'
@@ -1057,15 +1060,56 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         buffer = null
         throw new Error(t('errors.cancelled'))
       }
+      let wroteTarget = target
+      let overwritesOriginalTarget = overwritesOriginal
+      const expectedBaseline = mode === 'save' && overwritesOriginal
+        ? toSaveBaseline(baselineStatRef.current)
+        : undefined
       try {
-        await saveFileBuffer(target, buffer)
+        try {
+          await saveFileBuffer(wroteTarget, buffer, expectedBaseline ? { expectedBaseline } : undefined)
+        } catch (error) {
+          if (!isFileConflictError(error) || mode !== 'save' || !overwritesOriginal) {
+            throw error
+          }
+          const choice = await resolveFileConflictChoice({
+            fileName: wroteTarget.split(/[/\\]/).pop() || wroteTarget,
+            filePath: wroteTarget,
+            confirm: (message) => confirmDialog(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          if (!isCurrent()) {
+            throw new Error(t('errors.cancelled'))
+          }
+          if (choice === 'overwrite') {
+            await saveFileBuffer(wroteTarget, buffer, { forceOverwrite: true })
+          } else if (choice === 'reload') {
+            const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
+            cancelPendingDirtyCheck()
+            setReloadToken((value) => value + 1)
+            await pendingReload.promise
+            return
+          } else if (choice === 'save-as') {
+            const defaultName = wroteTarget.split(/[/\\]/).pop() || 'workbook.xlsx'
+            const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+            if (!selected || !isCurrent()) {
+              throw new Error(t('errors.cancelled'))
+            }
+            wroteTarget = selected
+            overwritesOriginalTarget = normalizeWorkbookCacheKey(wroteTarget) === normalizeWorkbookCacheKey(filePath)
+            await saveFileBuffer(wroteTarget, buffer)
+          } else {
+            throw new Error(t('errors.cancelled'))
+          }
+        }
       } finally {
         buffer = null
       }
+      target = wroteTarget
       invalidateCachedWorkbookSheets(filePath)
       if (target !== filePath) invalidateCachedWorkbookSheets(target)
       if (!isCurrent()) throw new Error(t('errors.cancelled'))
-      if (overwritesOriginal && hasUnsupportedChartsRef.current) {
+      if (overwritesOriginalTarget && hasUnsupportedChartsRef.current) {
         hasUnsupportedChartsRef.current = false
         setUnsupportedChartCount(0)
       }
@@ -1095,7 +1139,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         return
       }
       baselineFingerprintRef.current = writtenFingerprint
-      if (!overwritesOriginal) {
+      if (!overwritesOriginalTarget) {
         savePathRef.current = target
         savedToTargetRef.current = true
         onSaveSuccess(target)

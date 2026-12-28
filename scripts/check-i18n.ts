@@ -297,7 +297,8 @@ const englishKeys = [...english.keys()].sort()
 // 1002 -> 1004: #705 added agentUi.messageIncompleteError and agentUi.messageIncompleteCancelled (+2).
 // 1004 -> 1006: #722 added presentationViewer.reuseConformanceMismatch and errors.presentation-reuse-conformance-mismatch (+2).
 // 1006 -> 1010: #725 added appShell recoveryNotice detail toggle & copy-path keys (+4).
-assert(englishKeys.length === 1010, `Expected 1010 translation keys, received ${englishKeys.length}.`)
+// 1010 -> 1020: added errors.file-conflict (+1) and appShell external-change / save-conflict keys (+9).
+assert(englishKeys.length === 1020, `Expected 1020 translation keys, received ${englishKeys.length}.`)
 
 const flattenedByLocale = new Map<LanguageCode, Map<string, string>>()
 const localeBodies = {} as Record<LanguageCode, string>

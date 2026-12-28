@@ -515,9 +515,10 @@ export async function readFileBytes(
 export async function saveFileBuffer(
   filePath: string,
   data: ArrayBuffer | Uint8Array,
+  options?: import('@/types/desktop-api').SaveDocumentOptions,
 ): Promise<void> {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
-  await desktopApi.documents.saveBinary(filePath, bytes)
+  await desktopApi.documents.saveBinary(filePath, bytes, options)
   invalidatePreparedFileCache(filePath)
 }
 
