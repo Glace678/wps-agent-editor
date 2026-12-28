@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { pdfCanonicalToViewRect, pdfViewSize } from '../src/lightweight-office/pdf/pdf-coordinates'
+import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header'
 import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
 import type { PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
 
@@ -80,12 +81,139 @@ async function verifyRotationInvariance(
   }
 }
 
+function makeApp1Segment(payload: Uint8Array): Uint8Array {
+  const segmentLength = payload.length + 2
+  const out = new Uint8Array(2 + segmentLength)
+  out[0] = 0xff
+  out[1] = 0xe1
+  out[2] = (segmentLength >> 8) & 0xff
+  out[3] = segmentLength & 0xff
+  out.set(payload, 4)
+  return out
+}
+
+function makeExifPayload(
+  orientation: number,
+  endian: 'II' | 'MM',
+  options?: { leadingEntries?: number; tagType?: number; tagCount?: number },
+): Uint8Array {
+  const littleEndian = endian === 'II'
+  const leadingEntries = options?.leadingEntries ?? 0
+  const entryCount = leadingEntries + 1
+  const totalLen = 6 + 8 + 2 + entryCount * 12 + 4
+  const buf = new Uint8Array(totalLen)
+  buf.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 0)
+  const tiffStart = 6
+  if (littleEndian) {
+    buf[tiffStart] = 0x49
+    buf[tiffStart + 1] = 0x49
+  } else {
+    buf[tiffStart] = 0x4d
+    buf[tiffStart + 1] = 0x4d
+  }
+  const view = new DataView(buf.buffer)
+  view.setUint16(tiffStart + 2, 0x002a, littleEndian)
+  view.setUint32(tiffStart + 4, 8, littleEndian)
+  const ifdStart = tiffStart + 8
+  view.setUint16(ifdStart, entryCount, littleEndian)
+
+  for (let i = 0; i < leadingEntries; i++) {
+    const off = ifdStart + 2 + i * 12
+    view.setUint16(off, 0x010f + i, littleEndian)
+    view.setUint16(off + 2, 3, littleEndian)
+    view.setUint32(off + 4, 1, littleEndian)
+    view.setUint16(off + 8, 1, littleEndian)
+  }
+
+  const orientOff = ifdStart + 2 + leadingEntries * 12
+  view.setUint16(orientOff, 0x0112, littleEndian)
+  view.setUint16(orientOff + 2, options?.tagType ?? 3, littleEndian)
+  view.setUint32(orientOff + 4, options?.tagCount ?? 1, littleEndian)
+  view.setUint16(orientOff + 8, orientation, littleEndian)
+  return buf
+}
+
+function makeJpegBytes(width: number, height: number, extraSegments: Uint8Array[] = []): Uint8Array<ArrayBuffer> {
+  const soi = new Uint8Array([0xff, 0xd8])
+  const sof0 = new Uint8Array([
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+  ])
+  const eoi = new Uint8Array([0xff, 0xd9])
+  const parts = [soi, ...extraSegments, sof0, eoi]
+  const total = parts.reduce((sum, part) => sum + part.length, 0)
+  const out = new Uint8Array(total)
+  let pos = 0
+  for (const part of parts) {
+    out.set(part, pos)
+    pos += part.length
+  }
+  return out
+}
+
+async function verifyJpegExifOrientation(): Promise<void> {
+  const jpegOrient6LE = makeJpegBytes(4032, 3024, [makeApp1Segment(makeExifPayload(6, 'II'))])
+  assert.deepEqual(
+    readImageHeaderDimensions(jpegOrient6LE, 'image/jpeg'),
+    { width: 3024, height: 4032 },
+    'EXIF Orientation=6 (II) must swap width and height',
+  )
+  const jpegOrient6BE = makeJpegBytes(4032, 3024, [makeApp1Segment(makeExifPayload(6, 'MM', { leadingEntries: 2 }))])
+  assert.deepEqual(
+    readImageHeaderDimensions(jpegOrient6BE, 'image/jpeg'),
+    { width: 3024, height: 4032 },
+    'EXIF Orientation=6 (MM) with preceding IFD entries must swap width and height',
+  )
+  const padded = new Uint8Array(jpegOrient6LE.length + 10)
+  padded.set(jpegOrient6LE, 7)
+  assert.deepEqual(
+    readImageHeaderDimensions(padded.subarray(7, 7 + jpegOrient6LE.length), 'image/jpeg'),
+    { width: 3024, height: 4032 },
+    'EXIF Orientation=6 on subarray with non-zero byteOffset must swap width and height',
+  )
+  for (const orientation of [5, 7, 8] as const) {
+    const jpeg = makeJpegBytes(4032, 3024, [makeApp1Segment(makeExifPayload(orientation, 'II'))])
+    assert.deepEqual(readImageHeaderDimensions(jpeg, 'image/jpeg'), { width: 3024, height: 4032 })
+  }
+  for (const orientation of [1, 2, 3, 4] as const) {
+    const jpeg = makeJpegBytes(4032, 3024, [makeApp1Segment(makeExifPayload(orientation, 'MM'))])
+    assert.deepEqual(readImageHeaderDimensions(jpeg, 'image/jpeg'), { width: 4032, height: 3024 })
+  }
+  const xmpPayload = new TextEncoder().encode('http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>')
+  const xmpOnlyJpeg = makeJpegBytes(4032, 3024, [makeApp1Segment(xmpPayload)])
+  assert.deepEqual(readImageHeaderDimensions(xmpOnlyJpeg, 'image/jpeg'), { width: 4032, height: 3024 })
+  const xmpThenExif = makeJpegBytes(4032, 3024, [makeApp1Segment(xmpPayload), makeApp1Segment(makeExifPayload(6, 'II'))])
+  assert.deepEqual(readImageHeaderDimensions(xmpThenExif, 'image/jpeg'), { width: 3024, height: 4032 })
+  const badByteOrder = makeExifPayload(6, 'II')
+  badByteOrder[6] = 0x49
+  badByteOrder[7] = 0x4d
+  for (const payload of [makeExifPayload(6, 'II').slice(0, 12), badByteOrder, makeExifPayload(9, 'II')]) {
+    assert.deepEqual(
+      readImageHeaderDimensions(makeJpegBytes(4032, 3024, [makeApp1Segment(payload)]), 'image/jpeg'),
+      { width: 4032, height: 3024 },
+    )
+  }
+  const prepared = await preparePdfImage(
+    new File([jpegOrient6LE], 'portrait-photo.jpg', { type: 'image/jpeg' }),
+    'en',
+    { pageIndex: 0, width: CANONICAL_PAGE.width, height: CANONICAL_PAGE.height, rotation: 0 },
+    () => true,
+  )
+  assert.ok(prepared, 'preparePdfImage for EXIF Orientation=6 JPEG returned null')
+  const physicalW = prepared.record.rect.width * CANONICAL_PAGE.width
+  const physicalH = prepared.record.rect.height * CANONICAL_PAGE.height
+  assertClose(physicalW / physicalH, 3024 / 4032, 'EXIF Orientation=6 physical aspect ratio')
+}
+
 async function main(): Promise<void> {
   await verifyRotationInvariance('wide-400x100', 400, 100, true)
   await verifyRotationInvariance('wide-200x50', 200, 50, true)
   await verifyRotationInvariance('tall-100x400', 100, 400, true)
   await verifyRotationInvariance('very-tall-200x2000', 200, 2000, true)
   await verifyRotationInvariance('panoramic-2000x10', 2000, 10, false)
+  await verifyJpegExifOrientation()
 
   for (const rotation of ROTATIONS) {
     const guarded = await preparePdfImage(

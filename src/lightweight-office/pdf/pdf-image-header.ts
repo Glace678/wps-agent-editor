@@ -1,4 +1,4 @@
-import type { PdfImageAnnotationRecord } from './mupdf-protocol'
+import { PNG_SIGNATURE, type PdfImageAnnotationRecord } from './mupdf-protocol'
 
 // 图片字节/像素上限的唯一出处在 worker/wae-limits（worker 侧 WAE 校验与 UI 预检必须一致），
 // 这里仅 re-export 以兼容既有从本模块引入的调用方。
@@ -6,15 +6,8 @@ export { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 
 export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mimeType'] | null {
   if (
-    bytes.length >= 8
-    && bytes[0] === 0x89
-    && bytes[1] === 0x50
-    && bytes[2] === 0x4e
-    && bytes[3] === 0x47
-    && bytes[4] === 0x0d
-    && bytes[5] === 0x0a
-    && bytes[6] === 0x1a
-    && bytes[7] === 0x0a
+    bytes.length >= PNG_SIGNATURE.length
+    && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)
   ) return 'image/png'
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg'
@@ -24,6 +17,64 @@ export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mi
     && String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF'
     && String.fromCharCode(...bytes.subarray(8, 12)) === 'WEBP'
   ) return 'image/webp'
+  return null
+}
+
+/**
+ * Parse the EXIF Orientation tag (0x0112) from a JPEG APP1 segment payload.
+ * Supports both little-endian ("II") and big-endian ("MM") TIFF headers.
+ * Returns a value in 1..8, or null when the segment is not EXIF, malformed, or lacks the tag.
+ */
+function readJpegExifOrientation(
+  bytes: Uint8Array,
+  segmentStart: number,
+  segmentLength: number,
+): number | null {
+  const segmentEnd = segmentStart + segmentLength
+  if (segmentStart < 0 || segmentLength < 14 || segmentEnd > bytes.length) return null
+  if (
+    bytes[segmentStart] !== 0x45
+    || bytes[segmentStart + 1] !== 0x78
+    || bytes[segmentStart + 2] !== 0x69
+    || bytes[segmentStart + 3] !== 0x66
+    || bytes[segmentStart + 4] !== 0x00
+    || bytes[segmentStart + 5] !== 0x00
+  ) {
+    return null
+  }
+
+  const tiffStart = segmentStart + 6
+  const b0 = bytes[tiffStart]
+  const b1 = bytes[tiffStart + 1]
+  let littleEndian: boolean
+  if (b0 === 0x49 && b1 === 0x49) {
+    littleEndian = true
+  } else if (b0 === 0x4d && b1 === 0x4d) {
+    littleEndian = false
+  } else {
+    return null
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (view.getUint16(tiffStart + 2, littleEndian) !== 0x002a) return null
+
+  const ifd0Offset = view.getUint32(tiffStart + 4, littleEndian)
+  const ifdStart = tiffStart + ifd0Offset
+  if (ifd0Offset < 8 || ifdStart + 2 > segmentEnd) return null
+
+  const entryCount = view.getUint16(ifdStart, littleEndian)
+  const entriesStart = ifdStart + 2
+  for (let i = 0; i < entryCount; i++) {
+    const entryOffset = entriesStart + i * 12
+    if (entryOffset + 12 > segmentEnd) return null
+    const tag = view.getUint16(entryOffset, littleEndian)
+    if (tag !== 0x0112) continue
+    const type = view.getUint16(entryOffset + 2, littleEndian)
+    const count = view.getUint32(entryOffset + 4, littleEndian)
+    if (type !== 3 || count !== 1) return null
+    const orientation = view.getUint16(entryOffset + 8, littleEndian)
+    return orientation >= 1 && orientation <= 8 ? orientation : null
+  }
   return null
 }
 
@@ -45,6 +96,7 @@ export function readImageHeaderDimensions(
   }
   if (mimeType === 'image/jpeg') {
     let offset = 2 // skip SOI
+    let exifOrientation: number | null = null
     while (offset < bytes.length) {
       if (bytes[offset] !== 0xff) return null
       while (bytes[offset] === 0xff) offset++
@@ -54,11 +106,16 @@ export function readImageHeaderDimensions(
       if (offset + 2 > bytes.length) return null
       const length = (bytes[offset] << 8) | bytes[offset + 1]
       if (length < 2 || offset + length > bytes.length) return null
+      if (marker === 0xe1 && exifOrientation === null) {
+        exifOrientation = readJpegExifOrientation(bytes, offset + 2, length - 2)
+      }
       if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
         if (length < 7) return null
         const height = (bytes[offset + 3] << 8) | bytes[offset + 4]
         const width = (bytes[offset + 5] << 8) | bytes[offset + 6]
-        return { width, height }
+        return exifOrientation !== null && exifOrientation >= 5 && exifOrientation <= 8
+          ? { width: height, height: width }
+          : { width, height }
       }
       offset += length
     }

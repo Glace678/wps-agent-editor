@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { cancelActiveAgentRunBeforeReload } from '../src/lib/use-native-close-guard'
+import {
+  flushActiveAgentRun,
+  registerAgentLifecycleFlusher,
+} from '../src/lib/agent-session-lifecycle'
+import { registerCloseGuardHandler } from '../src/lib/close-guard'
+import {
+  cancelActiveAgentRunBeforeReload,
+  createNativeCloseFlowCoordinator,
+} from '../src/lib/use-native-close-guard'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
 import { useAgentStore } from '../src/stores/agent.store'
 
@@ -73,10 +81,19 @@ function verifyReloadAndUnmountSourceWiring(): void {
   assert.ok(cancelPos >= 0, 'RELOAD_REQUEST_EVENT must call cancelActiveAgentRunBeforeReload()')
   assert.ok(confirmPos > cancelPos, 'cancelActiveAgentRunBeforeReload() must run before confirmReload(force)')
 
+  assert.ok(
+    closeGuardSource.includes('coordinator.cancelActiveFlow({ cancelPendingQuit: true })'),
+    'useNativeCloseGuard cleanup must call coordinator.cancelActiveFlow({ cancelPendingQuit: true })',
+  )
+
   const sidebarSource = readFileSync(resolve(root, 'src/components/agent/AgentSidebar.tsx'), 'utf8')
-  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?pendingStreamDeltasRef\.current\.clear\(\)[\s\S]*?\},\s*\[flushPendingCollaborationEvents\]\)/.exec(sidebarSource)
+  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?cleanupAgentSidebarOnUnmount\([\s\S]*?flushPendingStreamDeltas[\s\S]*?\},\s*\[flushPendingCollaborationEvents,\s*flushPendingStreamDeltas\]\)/.exec(sidebarSource)
   assert.ok(unmountMatch, 'AgentSidebar unmount cleanup effect must exist')
   const unmountBlock = unmountMatch[0]
+  assert.ok(
+    !unmountBlock.includes('pendingStreamDeltasRef.current.clear()'),
+    'AgentSidebar unmount cleanup must flush buffered deltas instead of clearing them',
+  )
   assert.ok(
     unmountBlock.includes('useAgentStore.getState().activeRunId'),
     'AgentSidebar unmount cleanup must read activeRunId from useAgentStore',
@@ -89,12 +106,203 @@ function verifyReloadAndUnmountSourceWiring(): void {
     unmountBlock.includes('desktopApi.agents.cancel('),
     'AgentSidebar unmount cleanup must cancel activeRunId via desktopApi.agents.cancel',
   )
+  assert.ok(
+    unmountBlock.includes('setIsRunning(') && unmountBlock.includes('setIsStopping('),
+    'AgentSidebar unmount cleanup must reset isRunning and isStopping',
+  )
+}
+
+async function verifyUnmountCleanupCancelsPendingQuitAfterAck(): Promise<void> {
+  let ackQuitCalls = 0
+  let cancelQuitCalls = 0
+  let confirmQuitCalls = 0
+  const guardControl: { resolve: ((allowed: boolean) => void) | null } = { resolve: null }
+  const unregisterGuard = registerCloseGuardHandler((signal) => new Promise<boolean>((resolve) => {
+    guardControl.resolve = resolve
+    signal.addEventListener('abort', () => {
+      resolve(false)
+    }, { once: true })
+  }))
+
+  try {
+    let disposed = false
+    const coordinator = createNativeCloseFlowCoordinator({
+      isDisposed: () => disposed,
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+      },
+      flushTimeoutMs: 50,
+    })
+
+    // Simulate QUIT_REQUESTED_EVENT: ackQuit followed by beginFlow('quit', ...).
+    ackQuitCalls += 1
+    const quitPromise = coordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+      },
+      () => {
+        cancelQuitCalls += 1
+      },
+    )
+
+    // Unmount cleanup fires before confirmQuit is reached -> must call cancelQuit once.
+    disposed = true
+    coordinator.cancelActiveFlow({ cancelPendingQuit: true })
+    await quitPromise
+
+    assert.equal(ackQuitCalls, 1)
+    assert.equal(confirmQuitCalls, 0)
+    assert.equal(cancelQuitCalls, 1, 'unmount cleanup after ackQuit must call cancelQuit() once')
+
+    // Peer QUIT_CANCEL_EVENT calls cancelActiveFlow() without cancelPendingQuit -> no echo.
+    disposed = false
+    const quitPromise2 = coordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+      },
+      () => {
+        cancelQuitCalls += 1
+      },
+    )
+    coordinator.cancelActiveFlow()
+    await quitPromise2
+    assert.equal(cancelQuitCalls, 1, 'QUIT_CANCEL_EVENT must not echo cancelQuit()')
+
+    // Once confirmQuit has started, unmount cleanup must NOT call cancelQuit().
+    const confirmControl: {
+      started: (() => void) | null
+      release: (() => void) | null
+    } = { started: null, release: null }
+    const confirmStarted = new Promise<void>((resolve) => {
+      confirmControl.started = resolve
+    })
+    const confirmGate = new Promise<void>((resolve) => {
+      confirmControl.release = resolve
+    })
+    const quitPromise3 = coordinator.beginFlow(
+      'quit',
+      async () => {
+        confirmQuitCalls += 1
+        if (confirmControl.started) {
+          confirmControl.started()
+        }
+        await confirmGate
+      },
+      () => {
+        cancelQuitCalls += 1
+      },
+    )
+    if (guardControl.resolve) {
+      guardControl.resolve(true)
+    }
+    await confirmStarted
+    assert.equal(confirmQuitCalls, 1)
+    disposed = true
+    coordinator.cancelActiveFlow({ cancelPendingQuit: true })
+    if (confirmControl.release) {
+      confirmControl.release()
+    }
+    await quitPromise3
+    assert.equal(cancelQuitCalls, 1, 'unmount after confirmQuit must not call cancelQuit()')
+  } finally {
+    unregisterGuard()
+  }
+}
+
+async function verifyQuitPhaseOnePreservesCleanWindowActiveAgentUntilConsensus(): Promise<void> {
+  const activeRunId = 'multi-window-quit-active-run'
+  const agentId = 'agent-clean-window'
+  const conversationId = 'conv-clean-window'
+  let cancelRunCalls = 0
+  let confirmQuitCalls = 0
+  let cancelQuitCalls = 0
+
+  documentBridge.clear()
+  documentBridge.setPlainText('Clean window doc', 'clean-doc.txt', 'system')
+  documentBridge.beginRun(activeRunId, 'clean-doc.txt')
+  useAgentStore.getState().setActiveRunId(activeRunId)
+  useAgentStore.getState().setIsRunning(true)
+
+  const unregisterFlusher = registerAgentLifecycleFlusher(async () => {
+    await flushActiveAgentRun({
+      getActiveRunId: () => useAgentStore.getState().activeRunId,
+      setActiveRunId: (id) => {
+        useAgentStore.getState().setActiveRunId(id)
+      },
+      endRun: (id) => {
+        documentBridge.endRun(id)
+      },
+      cancelRun: async () => {
+        cancelRunCalls += 1
+        return { success: true }
+      },
+      flushPendingStreamDeltas: () => {},
+      settleStreamingMessages: () => {},
+      getActiveRunMeta: () => ({ runId: activeRunId, agentId, conversationId }),
+      getAgentMessages: () => [],
+      persistConversation: async () => {},
+    })
+  })
+
+  try {
+    // Clean window handles QUIT_REQUESTED_EVENT (no dirty tabs -> confirms Phase 1).
+    const cleanCoordinator = createNativeCloseFlowCoordinator({
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+      },
+      flushTimeoutMs: 50,
+    })
+
+    await cleanCoordinator.beginFlow(
+      'quit',
+      () => {
+        confirmQuitCalls += 1
+      },
+      () => {
+        cancelQuitCalls += 1
+      },
+    )
+
+    // Dirty window cancels quit -> clean window receives QUIT_CANCEL_EVENT.
+    cleanCoordinator.cancelActiveFlow()
+
+    assert.equal(confirmQuitCalls, 1, 'clean window must confirm Phase 1 quit decision')
+    assert.equal(cancelQuitCalls, 0)
+    assert.equal(
+      cancelRunCalls,
+      0,
+      'clean window must not call cancelRun during Phase 1 quit before global consensus',
+    )
+    assert.equal(
+      useAgentStore.getState().activeRunId,
+      activeRunId,
+      'activeRunId must remain active when dirty window cancels quit',
+    )
+
+    // Single-window close still flushes and cancels the active Agent run.
+    let confirmCloseCalls = 0
+    await cleanCoordinator.beginFlow('close', () => {
+      confirmCloseCalls += 1
+    })
+    assert.equal(confirmCloseCalls, 1)
+    assert.equal(cancelRunCalls, 1, 'single-window close must still cancel active Agent run')
+    assert.equal(useAgentStore.getState().activeRunId, null)
+  } finally {
+    unregisterFlusher()
+    useAgentStore.getState().setActiveRunId(null)
+    useAgentStore.getState().setIsRunning(false)
+    documentBridge.clear()
+  }
 }
 
 async function main(): Promise<void> {
   await verifyReloadGuardCancelsActiveRunAndClearsBridgeTarget()
   verifyReloadAndUnmountSourceWiring()
-  console.log('PASS reload close guard and AgentSidebar unmount agent cancellation lifecycle')
+  await verifyUnmountCleanupCancelsPendingQuitAfterAck()
+  await verifyQuitPhaseOnePreservesCleanWindowActiveAgentUntilConsensus()
+  console.log('PASS reload close guard, unmount quit cancellation, two-phase quit agent preservation, and AgentSidebar unmount lifecycle')
 }
 
 void main().catch((error) => {
