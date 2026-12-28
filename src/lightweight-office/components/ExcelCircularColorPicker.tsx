@@ -5,6 +5,8 @@ import {
 } from '../utils/excel-viewport-lifecycle'
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 
 export interface RGB {
   r: number
@@ -263,6 +265,7 @@ export interface ExcelCircularColorPickerProps {
   onSelectColor?: (color: string) => void
   onConfirm?: (color: string) => void
   onReset?: () => void
+  onClose?: () => void
 }
 
 export function ExcelCircularColorPicker({
@@ -271,6 +274,7 @@ export function ExcelCircularColorPicker({
   onSelectColor,
   onConfirm,
   onReset,
+  onClose,
 }: ExcelCircularColorPickerProps) {
   const labels = useMemo(() => resolveColorPickerLabels(language), [language])
   const initialRgb = useMemo(() => {
@@ -579,7 +583,15 @@ export function ExcelCircularColorPicker({
       data-selected-color={currentHex}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (!isImeComposing(e) && e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          onClose?.()
+          return
+        }
+        e.stopPropagation()
+      }}
       role="region"
       aria-label={labels.region}
     >
@@ -765,6 +777,7 @@ export function mountExcelCircularColorPicker(
     onSelectColor?: (color: string) => void
     onConfirm?: (color: string) => void
     onReset?: () => void
+    onClose?: () => void
   },
 ): void {
   if (container.dataset.excelCircularColorPickerMounted === 'true') {
@@ -821,7 +834,30 @@ export function mountExcelCircularColorPicker(
     options?.onSelectColor?.(color)
   }
 
+  const scheduleWorksheetFocus = (scope: ParentNode | null) => {
+    const restore = () => {
+      if (hasOpenModalDialog()) return
+      const overlay = (scope && (!(scope instanceof Node) || scope.isConnected) ? scope : document)
+        .querySelector<HTMLElement>('.fortune-sheet-overlay')
+        ?? document.querySelector<HTMLElement>('.fortune-sheet-overlay')
+      if (overlay?.isConnected) {
+        overlay.focus({ preventScroll: true })
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(restore)
+    } else {
+      queueMicrotask(restore)
+    }
+  }
+
+  const resolveScope = (): ParentNode =>
+    container.closest<HTMLElement>('[data-testid="excel-editor-shell"], .excel-editor-shell')
+    ?? container.closest<HTMLElement>('.fortune-container')?.parentElement
+    ?? document
+
   const handleConfirm = (color: string) => {
+    const scope = resolveScope()
     handleSelect(color)
     if (options?.onConfirm) {
       options.onConfirm(color)
@@ -829,15 +865,40 @@ export function mountExcelCircularColorPicker(
       const { oldConfirm } = getLegacyColorPickerElements(container)
       oldConfirm?.click()
     }
+    scheduleWorksheetFocus(scope)
   }
 
   const handleReset = () => {
+    const scope = resolveScope()
     if (options?.onReset) {
       options.onReset()
     } else {
       const { oldReset } = getLegacyColorPickerElements(container)
       oldReset?.click()
     }
+    scheduleWorksheetFocus(scope)
+  }
+
+  const handleClose = () => {
+    const scope = resolveScope()
+    if (options?.onClose) {
+      options.onClose()
+    } else {
+      const combo = container.closest<HTMLElement>('.fortune-toobar-combo-container')
+      const arrow = combo?.querySelector<HTMLElement>('.fortune-toolbar-combo-arrow')
+      if (arrow) {
+        arrow.click()
+      } else {
+        const closeBtn = container.closest<HTMLElement>('.fortune-dialog, .fortune-modal-container')
+          ?.querySelector<HTMLElement>('.fortune-modal-dialog-icon-close, .close-button')
+        if (closeBtn) {
+          closeBtn.click()
+        } else {
+          document.body?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        }
+      }
+    }
+    scheduleWorksheetFocus(scope)
   }
 
   const root = createRoot(mountPoint)
@@ -850,6 +911,7 @@ export function mountExcelCircularColorPicker(
       onSelectColor={handleSelect}
       onConfirm={handleConfirm}
       onReset={handleReset}
+      onClose={handleClose}
     />,
   )
 }

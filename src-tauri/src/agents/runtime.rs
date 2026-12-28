@@ -165,6 +165,11 @@ struct ActiveRun {
     /// `agents_run_task` to avoid emitting a duplicate `error` event when
     /// orchestration already emitted a richer terminal error payload.
     run_terminal_emitted: bool,
+    /// Set once business execution has produced its final `Ok` result and is
+    /// entering `finish_run` drain/teardown. Concurrent `agents_cancel` calls
+    /// observe this flag and report `already_finished: Some(true)` instead of
+    /// racing with event-channel drain.
+    completing: bool,
 }
 
 struct PendingDocumentCommand {
@@ -203,6 +208,11 @@ impl ActiveRunGuard<'_> {
 
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
+    }
+
+    pub fn mark_completing(&self) {
+        self.runtime
+            .mark_run_completing(&self.run_id, self.instance_id);
     }
 
     pub async fn finish(mut self) {
@@ -331,6 +341,7 @@ impl AgentRuntime {
                 stream_buffer,
                 forwarder,
                 run_terminal_emitted: false,
+                completing: false,
             },
         );
         Ok(ActiveRunGuard {
@@ -459,6 +470,17 @@ impl AgentRuntime {
         })
     }
 
+    pub fn mark_run_completing(&self, run_id: &str, instance_id: u64) {
+        if let Some(run) = self
+            .active_runs
+            .lock()
+            .get_mut(run_id)
+            .filter(|run| run.instance_id == instance_id)
+        {
+            run.completing = true;
+        }
+    }
+
     fn cancel_run_with_emitter<F>(
         &self,
         run_id: &str,
@@ -473,15 +495,19 @@ impl AgentRuntime {
                 run.instance_id,
                 run.window_label.clone(),
                 run.cancellation.clone(),
+                run.completing,
             )
         });
-        let Some((instance_id, owner_label, cancellation)) = run else {
+        let Some((instance_id, owner_label, cancellation, completing)) = run else {
             return Ok(false);
         };
         if owner_label != window_label {
             return Err(AppError::denied(
                 "An Agent run can only be cancelled by its owning window",
             ));
+        }
+        if completing {
+            return Ok(false);
         }
         cancellation.cancel();
 
