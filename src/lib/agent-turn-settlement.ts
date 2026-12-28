@@ -326,6 +326,19 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
   })
 }
 
+/**
+ * Filters out failed partial assistant replies (`incomplete === 'error'`) and
+ * in-flight streaming placeholders before sending conversation history to the
+ * backend model so truncated error fragments never pollute subsequent turns.
+ */
+export function buildModelRequestMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+  return messages.filter((message) => {
+    if (message.streamingRunId) return false
+    if (message.role === 'assistant' && message.incomplete === 'error') return false
+    return true
+  })
+}
+
 function lastPersistableMessage(messages: readonly ChatMessage[]): ChatMessage | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
@@ -391,6 +404,20 @@ export function canApplyConversationDeleteClear(
     && !params.isRunning
     && params.activeConversationId === params.targetConversationId
   )
+}
+
+export function isCollaborationRunAlreadyFinished(params: {
+  runId: string
+  cancelAlreadyFinished: boolean
+  events: readonly Pick<AgentCollaborationEvent, 'runId' | 'type'>[]
+}): boolean {
+  let hasRunComplete = false
+  for (const event of params.events) {
+    if (event.runId !== params.runId) continue
+    if (event.type === 'run-cancelled') return false
+    if (event.type === 'run-complete') hasRunComplete = true
+  }
+  return params.cancelAlreadyFinished || hasRunComplete
 }
 
 export interface SingleAgentTurnSettlementParams {
@@ -466,13 +493,11 @@ export async function settleSingleAgentTurn(
     await params.awaitPendingCancel().catch(() => {})
   }
 
-  // Stop intent takes precedence over failure, and over completion unless the
-  // backend explicitly reported `alreadyFinished` (meaning the turn completed
-  // before cancellation could take effect).
-  if (params.isStopLatched()) {
-    if (outcome.kind !== 'succeeded' || !params.isCancelAlreadyFinished?.()) {
-      outcome = { kind: 'stopped' }
-    }
+  // Stop intent takes precedence over failure, but never overrides an
+  // authoritative backend completion (`executeChat()` resolved with the final
+  // `AgentTaskResult` instead of returning a `CANCELLED` error).
+  if (params.isStopLatched() && outcome.kind !== 'succeeded') {
+    outcome = { kind: 'stopped' }
   }
 
   if (outcome.kind === 'stopped') {

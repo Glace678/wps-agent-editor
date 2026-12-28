@@ -6,7 +6,11 @@ import {
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { onPreparedFileCacheInvalidate } from './file-io'
 import type { FileBaselineStat } from './save-conflict'
-import type { XlsxWorkbookMetadata } from './xlsx-defined-names'
+import type { XlsxUnmodeledPartsDetectionResult } from './xlsx-charts'
+import {
+  extractWorkbookMetadataFromSheets,
+  type XlsxWorkbookMetadata,
+} from './xlsx-defined-names'
 
 const ESTIMATED_BYTES_PER_CELL = 256
 const ESTIMATED_SHEET_BASE_BYTES = 4096
@@ -38,6 +42,7 @@ interface CachedWorkbookEntry {
   fingerprint?: string
   hasUnsupportedCharts?: boolean
   unsupportedChartCount?: number
+  unmodeledParts?: XlsxUnmodeledPartsDetectionResult
   workbookMetadata?: XlsxWorkbookMetadata
   estimatedBytes: number
   lastAccessedAt: number
@@ -46,6 +51,7 @@ interface CachedWorkbookEntry {
 export interface CachedWorkbookMetadata {
   hasUnsupportedCharts?: boolean
   unsupportedChartCount?: number
+  unmodeledParts?: XlsxUnmodeledPartsDetectionResult
   workbookMetadata?: XlsxWorkbookMetadata
 }
 
@@ -54,6 +60,7 @@ export interface CachedWorkbookHit {
   fingerprint?: string
   hasUnsupportedCharts?: boolean
   unsupportedChartCount?: number
+  unmodeledParts?: XlsxUnmodeledPartsDetectionResult
   workbookMetadata?: XlsxWorkbookMetadata
 }
 
@@ -111,7 +118,10 @@ function estimateCellBytes(cell: Cell | null | undefined): number {
   return bytes
 }
 
-export function estimateWorkbookSheetsBytes(sheets: readonly Sheet[]): number {
+export function estimateWorkbookSheetsBytes(
+  sheets: readonly Sheet[],
+  workbookMetadata?: XlsxWorkbookMetadata,
+): number {
   let bytes = 0
   for (const sheet of sheets) {
     bytes += ESTIMATED_SHEET_BASE_BYTES
@@ -174,9 +184,16 @@ export function estimateWorkbookSheetsBytes(sheets: readonly Sheet[]): number {
     if (Array.isArray(sheet.images)) {
       for (const image of sheet.images) {
         const src = (image as { src?: unknown })?.src
-        if (typeof src === 'string') bytes += src.length * 2
+        if (typeof src === 'string') {
+          bytes += src.length * 2
+        }
       }
     }
+  }
+  const effectiveMetadata = workbookMetadata ?? extractWorkbookMetadataFromSheets(sheets)
+  const preservedBytes = effectiveMetadata?.preservedParts?.totalBytes
+  if (typeof preservedBytes === 'number' && Number.isFinite(preservedBytes) && preservedBytes > 0) {
+    bytes += preservedBytes
   }
   return bytes
 }
@@ -382,6 +399,9 @@ export function getCachedWorkbookEntry(
     fingerprint: entry.fingerprint,
     hasUnsupportedCharts: entry.hasUnsupportedCharts,
     unsupportedChartCount: entry.unsupportedChartCount,
+    unmodeledParts: entry.unmodeledParts
+      ? { ...entry.unmodeledParts, counts: { ...entry.unmodeledParts.counts } }
+      : undefined,
     workbookMetadata: cloneWorkbookMetadata(entry.workbookMetadata),
   }
 }
@@ -391,6 +411,27 @@ export function getCachedWorkbookSheets(
   stat: FileBaselineStat | null | undefined,
 ): Sheet[] | null {
   return getCachedWorkbookEntry(filePath, stat)?.sheets ?? null
+}
+
+export interface SetCachedWorkbookSheetsOptions {
+  /**
+   * When true, caller guarantees `sheets` is a fresh unshared snapshot that will
+   * not be mutated by Fortune Sheet, skipping the redundant deep clone.
+   */
+  skipClone?: boolean
+}
+
+/**
+ * Fast lower-bound budget check using populated cell count so oversized
+ * workbooks can skip retaining a serialized payload for deferred caching.
+ */
+export function canWorkbookCellCountFitInCache(cellCount: number): boolean {
+  if (cellCount <= 0) {
+    return true
+  }
+  const minEstimatedBytes = cellCount * ESTIMATED_BYTES_PER_CELL
+  const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
+  return minEstimatedBytes <= maxSingleWorkbookBytes && minEstimatedBytes <= maxCacheBytes
 }
 
 /**
@@ -403,9 +444,12 @@ export function setCachedWorkbookSheets(
   sheets: readonly Sheet[],
   fingerprint?: string,
   metadata?: CachedWorkbookMetadata,
+  options?: SetCachedWorkbookSheetsOptions,
 ): void {
-  if (!stat || stat.modifiedAt == null || sheets.length === 0) return
-  const estimatedBytes = estimateWorkbookSheetsBytes(sheets)
+  if (!stat || stat.modifiedAt == null || sheets.length === 0) {
+    return
+  }
+  const estimatedBytes = estimateWorkbookSheetsBytes(sheets, metadata?.workbookMetadata)
   const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
   if (estimatedBytes > maxSingleWorkbookBytes || estimatedBytes > maxCacheBytes) {
     invalidateCachedWorkbookSheets(filePath)
@@ -420,13 +464,19 @@ export function setCachedWorkbookSheets(
   }
 
   evictOldestIfNeeded(estimatedBytes)
+  const storedSheets = options?.skipClone === true
+    ? [...sheets]
+    : cloneSheetsSnapshot(sheets)
   workbookCache.set(key, {
     size: stat.size,
     modifiedAt: stat.modifiedAt,
-    sheets: cloneSheetsSnapshot(sheets),
+    sheets: storedSheets,
     fingerprint,
     hasUnsupportedCharts: metadata?.hasUnsupportedCharts,
     unsupportedChartCount: metadata?.unsupportedChartCount,
+    unmodeledParts: metadata?.unmodeledParts
+      ? { ...metadata.unmodeledParts, counts: { ...metadata.unmodeledParts.counts } }
+      : undefined,
     workbookMetadata: cloneWorkbookMetadata(metadata?.workbookMetadata),
     estimatedBytes,
     lastAccessedAt: Date.now(),

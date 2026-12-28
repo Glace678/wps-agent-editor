@@ -4,9 +4,11 @@ import path from 'node:path'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
+  buildModelRequestMessages,
   createStopIntentLatch,
   formatInvocationStreamKey,
   hasNewSettledMessage,
+  isCollaborationRunAlreadyFinished,
   parseStreamOperation,
   parseStreamOperationKey,
   persistedMessages,
@@ -1247,6 +1249,324 @@ function testSingleAgentToolStatusResolution(): void {
   )
 }
 
+async function testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsage(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const stopLatch = createStopIntentLatch()
+  const agentId = 'writer'
+  const runId = 'run-stop-latched-resolved'
+  store.addMessage(agentId, {
+    id: 'user-stop-latched-resolved',
+    role: 'user',
+    content: 'Apply edits and summarize',
+    timestamp: 3_600,
+  })
+  store.setIsRunning(true)
+  store.setActiveRunId(runId)
+  store.setTaskStatus(t('agentUi.processing'), 'running')
+
+  const persistedSnapshots: ConversationMessage[][] = []
+  const history = [...(useAgentStore.getState().messages[agentId] || [])]
+  let completeAssistantStreamCalls = 0
+  const expectedCacheUsage = {
+    measured: true,
+    requests: 2,
+    promptTokens: 4_000,
+    cacheReadTokens: 3_000,
+    cacheMissTokens: 1_000,
+    cacheWriteTokens: 0,
+    completionTokens: 150,
+    reasoningTokens: 0,
+    totalTokens: 4_150,
+    hitRate: 0.75,
+  }
+
+  const outcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId: 'conv-stop-latched-resolved',
+    runId,
+    history,
+    initialPersist: Promise.resolve(),
+    executeChat: async () => {
+      useAgentStore.getState().appendAssistantStream(
+        agentId,
+        parseStreamOperationKey(`stream:${agentId}:tok-race:0`, runId),
+        runId,
+        'Partial streamed prefix...',
+      )
+      // User clicks Stop during backend drain; cancel does NOT mark alreadyFinished.
+      stopLatch.latch(runId)
+      store.setIsStopping(true)
+      return {
+        response: 'Complete authoritative answer after edits',
+        toolCalls: [
+          { tool: 'replace_text', args: {}, result: { success: true } },
+          { tool: 'format_text', args: {}, result: { success: true } },
+        ],
+        cacheUsage: expectedCacheUsage,
+        providerId: 'openai',
+        model: 'gpt-4o',
+      }
+    },
+    isStopLatched: () => stopLatch.isLatched(runId) || useAgentStore.getState().isStopping,
+    isCancelAlreadyFinished: () => stopLatch.isAlreadyFinished(runId),
+    awaitPendingCancel: async () => {
+      // Simulate agents_cancel returning { success: true, alreadyFinished: undefined }.
+    },
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: (id, key, message) => {
+      completeAssistantStreamCalls++
+      store.completeAssistantStream(id, key, message)
+    },
+    settleStreamingMessages: store.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: async (_cid, msgs) => {
+      persistedSnapshots.push(persistedMessages(msgs))
+    },
+    setTaskStatus: store.setTaskStatus,
+    labels,
+  })
+
+  stopLatch.clear(runId)
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+  store.setIsStopping(false)
+
+  assert.equal(outcome.kind, 'succeeded', 'resolved executeChat must not be downgraded to stopped when stopLatch is set')
+  assert.equal(outcome.toolCalls, 2)
+  assert.equal(completeAssistantStreamCalls, 1, 'completeAssistantStream must be called to commit the authoritative final reply')
+
+  const messages = useAgentStore.getState().messages[agentId] || []
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].content, 'Complete authoritative answer after edits')
+  assert.deepEqual(messages[1].cacheUsage, expectedCacheUsage)
+  assert.equal(messages[1].providerId, 'openai')
+  assert.equal(messages[1].model, 'gpt-4o')
+  assert.equal(messages[1].streamingRunId, undefined)
+
+  assert.equal(persistedSnapshots.length, 1)
+  assert.deepEqual(
+    persistedSnapshots[0].map((m) => [m.role, m.content]),
+    [
+      ['user', 'Apply edits and summarize'],
+      ['assistant', 'Complete authoritative answer after edits'],
+    ],
+  )
+  assert.deepEqual(persistedSnapshots[0][1].cacheUsage, expectedCacheUsage)
+  assert.equal(persistedSnapshots[0][1].providerId, 'openai')
+  assert.equal(persistedSnapshots[0][1].model, 'gpt-4o')
+
+  const state = useAgentStore.getState()
+  assert.equal(state.taskStatus, labels.documentOperationsCompleted(2))
+  assert.equal(state.taskStatusTone, 'success')
+
+  // Multi-agent alreadyFinished determination matches single-agent semantics and
+  // avoids appending a spurious run-cancelled event when run-complete already arrived.
+  assert.equal(
+    isCollaborationRunAlreadyFinished({ runId: 'collab-1', cancelAlreadyFinished: true, events: [] }),
+    true,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: false,
+      events: [{ runId: 'collab-1', type: 'run-complete' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: false,
+      events: [{ runId: 'collab-1', type: 'run-cancelled' }],
+    }),
+    false,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: true,
+      events: [{ runId: 'collab-1', type: 'run-cancelled' }],
+    }),
+    false,
+  )
+  assert.equal(
+    isCollaborationRunAlreadyFinished({
+      runId: 'collab-1',
+      cancelAlreadyFinished: false,
+      events: [{ runId: 'other-run', type: 'run-complete' }],
+    }),
+    false,
+  )
+}
+
+async function testIncompleteOutcomeAndModelRequestHistoryFiltering(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'writer'
+  const failedRunId = 'run-timeout-incomplete'
+
+  store.addMessage(agentId, {
+    id: 'u-timeout-1',
+    role: 'user',
+    content: 'Draft executive summary',
+    timestamp: 10_000,
+  })
+  store.setIsRunning(true)
+  store.setActiveRunId(failedRunId)
+
+  const initialHistory = [...(useAgentStore.getState().messages[agentId] || [])]
+  const outcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId: 'conv-timeout-incomplete',
+    runId: failedRunId,
+    history: initialHistory,
+    initialPersist: Promise.resolve(),
+    executeChat: async () => {
+      useAgentStore.getState().appendAssistantStream(
+        agentId,
+        parseStreamOperationKey(`stream:${agentId}:tok-timeout:0`, failedRunId),
+        failedRunId,
+        'Half-finished sentence that cut off mid-',
+      )
+      throw new Error(JSON.stringify({
+        code: 'provider-timeout',
+        messageKey: 'errors.provider-timeout',
+        message: 'timed out',
+        retryable: true,
+      }))
+    },
+    isStopLatched: () => false,
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: store.completeAssistantStream,
+    settleStreamingMessages: store.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: async () => {},
+    setTaskStatus: store.setTaskStatus,
+    labels,
+  })
+
+  assert.equal(outcome.kind, 'failed')
+  const afterFailure = useAgentStore.getState().messages[agentId] || []
+  assert.equal(afterFailure.length, 2)
+  assert.equal(afterFailure[1].role, 'assistant')
+  assert.equal(afterFailure[1].content, 'Half-finished sentence that cut off mid-')
+  assert.equal(afterFailure[1].streamingRunId, undefined)
+  assert.equal(afterFailure[1].incomplete, 'error')
+
+  // Next user turn must NOT send the failed partial assistant fragment back to the model.
+  const nextUserMessage: ChatMessage = {
+    id: 'u-timeout-2',
+    role: 'user',
+    content: 'Please try again concisely',
+    timestamp: 11_000,
+  }
+  const nextHistory = [...afterFailure, nextUserMessage]
+  const modelMessages = buildModelRequestMessages(nextHistory)
+  assert.deepEqual(
+    modelMessages.map((m) => [m.role, m.content]),
+    [
+      ['user', 'Draft executive summary'],
+      ['user', 'Please try again concisely'],
+    ],
+  )
+
+  // Cancelled stream receives `incomplete: 'cancelled'`, and completed stream clears `incomplete`.
+  const cancelRunId = 'run-cancel-incomplete'
+  store.setActiveRunId(cancelRunId, 'single')
+  store.appendAssistantStream(agentId, cancelRunId, cancelRunId, 'Stopped partial answer')
+  store.settleStreamingMessages(cancelRunId, 'cancelled')
+  const afterCancel = useAgentStore.getState().messages[agentId] || []
+  const cancelledMsg = afterCancel[afterCancel.length - 1]
+  assert.equal(cancelledMsg.content, 'Stopped partial answer')
+  assert.equal(cancelledMsg.incomplete, 'cancelled')
+
+  const completeRunId = 'run-complete-clear'
+  store.setActiveRunId(completeRunId, 'single')
+  store.appendAssistantStream(agentId, completeRunId, completeRunId, 'Working...')
+  store.completeAssistantStream(agentId, completeRunId, {
+    role: 'assistant',
+    content: 'Completed reply',
+  })
+  const afterComplete = useAgentStore.getState().messages[agentId] || []
+  const completedMsg = afterComplete[afterComplete.length - 1]
+  assert.equal(completedMsg.content, 'Completed reply')
+  assert.equal(completedMsg.incomplete, undefined)
+
+  // In-flight streaming placeholders and error-incomplete replies are filtered; normal & cancelled replies remain.
+  const activeRunId = 'run-in-flight'
+  store.setActiveRunId(activeRunId, 'single')
+  store.appendAssistantStream(agentId, activeRunId, activeRunId, 'Streaming now...')
+  const filtered = buildModelRequestMessages(useAgentStore.getState().messages[agentId] || [])
+  assert.deepEqual(
+    filtered.map((m) => [m.role, m.content, m.incomplete]),
+    [
+      ['user', 'Draft executive summary', undefined],
+      ['assistant', 'Stopped partial answer', 'cancelled'],
+      ['assistant', 'Completed reply', undefined],
+    ],
+  )
+
+  // UI layer renders a lightweight incomplete/interrupted indicator for incomplete messages only.
+  const { createRequire } = await import('node:module')
+  const nodeRequire = createRequire(import.meta.url)
+  const previousSvg = nodeRequire.extensions['.svg']
+  nodeRequire.extensions['.svg'] = (mod, filename) => {
+    mod.exports = filename
+  }
+  try {
+    const messageListModulePath = '../src/components/agent/AgentMessageList.tsx'
+    const { AgentMessageList } = (await import(messageListModulePath)) as {
+      AgentMessageList: React.ComponentType<{
+        agentId?: string | null
+        messages: ChatMessage[]
+        agentName: string
+        agentColor: string
+      }>
+    }
+    const errorHtml = renderToStaticMarkup(
+      React.createElement(AgentMessageList, {
+        agentId,
+        agentName: 'Writer',
+        agentColor: '#3b82f6',
+        messages: [afterFailure[1]],
+      }),
+    )
+    assert.match(errorHtml, /data-testid="agent-message-incomplete"/)
+    assert.match(errorHtml, /data-incomplete-reason="error"/)
+
+    const cancelledHtml = renderToStaticMarkup(
+      React.createElement(AgentMessageList, {
+        agentId,
+        agentName: 'Writer',
+        agentColor: '#3b82f6',
+        messages: [cancelledMsg],
+      }),
+    )
+    assert.match(cancelledHtml, /data-testid="agent-message-incomplete"/)
+    assert.match(cancelledHtml, /data-incomplete-reason="cancelled"/)
+
+    const completedHtml = renderToStaticMarkup(
+      React.createElement(AgentMessageList, {
+        agentId,
+        agentName: 'Writer',
+        agentColor: '#3b82f6',
+        messages: [completedMsg],
+      }),
+    )
+    assert.doesNotMatch(completedHtml, /data-testid="agent-message-incomplete"/)
+  } finally {
+    if (previousSvg) {
+      nodeRequire.extensions['.svg'] = previousSvg
+    } else {
+      delete nodeRequire.extensions['.svg']
+    }
+  }
+
+  const sidebarSrc = readFileSync(path.resolve(process.cwd(), 'src/components/agent/AgentSidebar.tsx'), 'utf8')
+  assert.match(sidebarSrc, /messages:\s*buildModelRequestMessages\(history\)/)
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
@@ -1260,6 +1580,8 @@ async function main(): Promise<void> {
   await testMultiRoundStreamingIsolationToolCallsAndBadge()
   await testCancelAndFailureSanitizeDirtyToolFences()
   testSingleAgentToolStatusResolution()
+  await testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsage()
+  await testIncompleteOutcomeAndModelRequestHistoryFiltering()
   console.log('PASS agent turn settlement & stream key parsing tests')
 }
 

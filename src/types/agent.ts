@@ -97,6 +97,8 @@ export interface ChatMessage {
   streamingRound?: string
   /** Renderer-only unsanitized buffer for the active streaming round; never persisted. */
   streamingRawContent?: string
+  /** Marks a partial assistant reply that ended early due to an error or user cancellation. */
+  incomplete?: 'error' | 'cancelled'
 }
 
 /** Provider-reported prompt-cache usage. A rate is never estimated as measured. */

@@ -1,5 +1,5 @@
 import { memo, type CSSProperties } from 'react'
-import { Bot, Brain, Database, Wrench } from 'lucide-react'
+import { AlertCircle, Bot, Brain, Database, Square, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { FileIcon } from '@/components/file-manager/FileIcon'
@@ -117,6 +117,30 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
           <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
             <Wrench className="h-3 w-3 text-amber-500" />
             <span>{t('agentUi.documentOperationExecuted')}</span>
+          </div>
+        )}
+
+        {!isUser && msg.incomplete && (
+          <div
+            className={cn(
+              'mt-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium',
+              msg.incomplete === 'error'
+                ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+            )}
+            data-testid="agent-message-incomplete"
+            data-incomplete-reason={msg.incomplete}
+          >
+            {msg.incomplete === 'error' ? (
+              <AlertCircle className="h-2.5 w-2.5 shrink-0" />
+            ) : (
+              <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
+            )}
+            <span>
+              {msg.incomplete === 'error'
+                ? t('agentUi.messageIncompleteError')
+                : t('agentUi.messageIncompleteCancelled')}
+            </span>
           </div>
         )}
 

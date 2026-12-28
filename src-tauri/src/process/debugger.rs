@@ -251,6 +251,19 @@ fn sessions() -> &'static Mutex<HashMap<String, Arc<DebugSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn window_debug_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn latest_debug_gen(window_label: &str) -> u64 {
+    window_debug_generations()
+        .lock()
+        .get(window_label)
+        .copied()
+        .unwrap_or(0)
+}
+
 fn session_key(window_label: &str, session_id: &str) -> String {
     format!("{window_label}\u{1f}{session_id}")
 }
@@ -261,6 +274,7 @@ pub fn start(
     session_id: String,
     file_path: PathBuf,
     breakpoints: Vec<DebugBreakpoint>,
+    captured_epoch: u64,
 ) -> AppResult<DebugStartResult> {
     let session_id = normalize_session_id(&session_id)?;
     let metadata = std::fs::metadata(&file_path)?;
@@ -287,7 +301,7 @@ pub fn start(
     // previous debug session in this window is replaced when a new one starts.
     // The replacement happens only after every validation above has passed, so
     // an invalid request can no longer kill a running session (wps_10 B5).
-    stop_window(window.label());
+    let (_, my_gen) = stop_window_and_advance_gen(window.label());
 
     match extension.as_str() {
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => start_node(
@@ -296,6 +310,8 @@ pub fn start(
             session_id,
             runtime_path.to_path_buf(),
             allowed_breakpoints,
+            captured_epoch,
+            my_gen,
         ),
         "py" | "pyw" => start_python(
             window,
@@ -303,6 +319,8 @@ pub fn start(
             session_id,
             runtime_path.to_path_buf(),
             allowed_breakpoints,
+            captured_epoch,
+            my_gen,
         ),
         _ => Ok(start_failure("unsupported")),
     }
@@ -319,23 +337,80 @@ pub fn stop(window: &WebviewWindow, session_id: &str) -> AppResult<bool> {
     Ok(true)
 }
 
-pub fn stop_window(window_label: &str) -> usize {
-    let removed = {
+fn stop_window_and_advance_gen(window_label: &str) -> (usize, u64) {
+    let (removed, next_gen) = {
         let mut active = sessions().lock();
+        let next_gen = {
+            let mut gens = window_debug_generations().lock();
+            let entry = gens.entry(window_label.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
         let keys = active
             .iter()
             .filter_map(|(key, session)| {
                 (session.window_label == window_label).then_some(key.clone())
             })
             .collect::<Vec<_>>();
-        keys.into_iter()
+        let removed = keys
+            .into_iter()
             .filter_map(|key| active.remove(&key))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (removed, next_gen)
     };
     for session in &removed {
         stop_session(session);
     }
-    removed.len()
+    (removed.len(), next_gen)
+}
+
+pub fn stop_window(window_label: &str) -> usize {
+    stop_window_and_advance_gen(window_label).0
+}
+
+fn register_debug_session(
+    session: &Arc<DebugSession>,
+    state: &crate::state::AppState,
+    captured_epoch: u64,
+    my_gen: u64,
+) -> AppResult<()> {
+    let evicted = {
+        let mut active = sessions().lock();
+        if !state.is_window_epoch_current(&session.window_label, captured_epoch) {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed during debug startup",
+            ));
+        }
+        if latest_debug_gen(&session.window_label) != my_gen {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "debug session startup superseded by a newer session",
+            ));
+        }
+        let key = session_key(&session.window_label, &session.id);
+        if active.contains_key(&key) {
+            return Err(AppError::new(
+                codes::SESSION_ALREADY_ACTIVE,
+                "A debug session with this id is already active",
+            ));
+        }
+        let mut evicted = Vec::new();
+        active.retain(|_, existing| {
+            if existing.window_label == session.window_label {
+                evicted.push(existing.clone());
+                false
+            } else {
+                true
+            }
+        });
+        active.insert(key, session.clone());
+        evicted
+    };
+    for previous in &evicted {
+        stop_session(previous);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
