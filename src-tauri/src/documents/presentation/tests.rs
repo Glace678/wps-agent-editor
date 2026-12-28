@@ -1883,6 +1883,301 @@ fn presentation_slide_text_deserializes_without_notes_for_backward_compatibility
 }
 
 #[test]
+fn move_slide_reorders_adjacent_multi_slide_and_boundaries() {
+    let original = make_pptx(
+        &[
+            ("Slide 1", "Body 1"),
+            ("Slide 2", "Body 2"),
+            ("Slide 3", "Body 3"),
+            ("Slide 4", "Body 4"),
+        ],
+        b"marker",
+    );
+    let original_parts = read_test_zip(&original);
+
+    // Adjacent forward: 0 -> 1 => [2, 1, 3, 4]
+    let res = edit(
+        request(
+            original.clone(),
+            PresentationEditOperation::MoveSlide {
+                from_index: 0,
+                to_index: 1,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.slide_count, 4);
+    assert_eq!(res.current_slide_index, 1);
+    let data = res.data.unwrap();
+    let pkg = Package::open(&data).unwrap();
+    assert_eq!(
+        slide_order(&pkg).unwrap(),
+        vec![
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide3.xml",
+            "ppt/slides/slide4.xml",
+        ]
+    );
+
+    // Non-presentation parts must remain completely untouched byte-for-byte.
+    let moved_parts = read_test_zip(&data);
+    assert_eq!(
+        moved_parts.get(PRESENTATION_RELS_PART),
+        original_parts.get(PRESENTATION_RELS_PART)
+    );
+    assert_eq!(
+        moved_parts.get(CONTENT_TYPES_PART),
+        original_parts.get(CONTENT_TYPES_PART)
+    );
+    for idx in 1..=4 {
+        let slide_key = format!("ppt/slides/slide{idx}.xml");
+        assert_eq!(moved_parts.get(&slide_key), original_parts.get(&slide_key));
+    }
+
+    // Multi-slide backward: last (3) -> first (0) => [4, 2, 1, 3]
+    let res2 = edit(
+        request(
+            data,
+            PresentationEditOperation::MoveSlide {
+                from_index: 3,
+                to_index: 0,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res2.current_slide_index, 0);
+    let data2 = res2.data.unwrap();
+    let pkg2 = Package::open(&data2).unwrap();
+    assert_eq!(
+        slide_order(&pkg2).unwrap(),
+        vec![
+            "ppt/slides/slide4.xml",
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide3.xml",
+        ]
+    );
+
+    // Multi-slide forward: first (0) -> last (3) => [2, 1, 3, 4]
+    let res3 = edit(
+        request(
+            data2,
+            PresentationEditOperation::MoveSlide {
+                from_index: 0,
+                to_index: 3,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res3.current_slide_index, 3);
+    let data3 = res3.data.unwrap();
+    let inspected = edit(
+        request(data3, PresentationEditOperation::Inspect { slide_index: 3 }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(inspected.slide.unwrap().title, "Slide 4");
+}
+
+#[test]
+fn move_slide_noop_and_invalid_indexes() {
+    let original = make_pptx(&[("One", "A"), ("Two", "B"), ("Three", "C")], b"noop");
+
+    // Negative indexes rejected by validate_indexes
+    for op in [
+        PresentationEditOperation::MoveSlide {
+            from_index: -1,
+            to_index: 0,
+        },
+        PresentationEditOperation::MoveSlide {
+            from_index: 0,
+            to_index: -2,
+        },
+    ] {
+        let err = op.validate_indexes().unwrap_err();
+        assert_eq!(err.code, "presentation-node-not-found");
+    }
+
+    // Out-of-range indexes rejected by edit_bytes (including when from == to)
+    for (from_index, to_index) in [(3, 0), (0, 3), (5, 5), (-1, 1), (1, -1)] {
+        let err = edit(
+            request(
+                original.clone(),
+                PresentationEditOperation::MoveSlide {
+                    from_index,
+                    to_index,
+                },
+            ),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "presentation-node-not-found");
+    }
+
+    // Valid no-op: from_index == to_index returns data: None without rewriting XML
+    let noop = edit(
+        request(
+            original,
+            PresentationEditOperation::MoveSlide {
+                from_index: 1,
+                to_index: 1,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    assert!(noop.data.is_none());
+    assert_eq!(noop.slide_count, 3);
+    assert_eq!(noop.current_slide_index, 1);
+}
+
+#[test]
+fn move_slide_preserves_strict_ooxml_comments_and_unknown_extensions() {
+    let base = make_pptx(&[("S1", "B1"), ("S2", "B2"), ("S3", "B3")], b"strict");
+    let mut parts = read_test_zip(&base);
+    parts.insert(
+        PRESENTATION_PART.to_owned(),
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<pr:presentation xmlns:pr=\"{STRICT_PRESENTATION_NS}\" xmlns:rel=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\">",
+                "<pr:sldIdLst>",
+                "<!-- leading comment -->",
+                "<pr:sldId id=\"256\" rel:id=\"rId1\"><pr:extLst><pr:ext uri=\"urn:custom:slide1\"/></pr:extLst></pr:sldId>",
+                "<pr:sldId id=\"257\" rel:id=\"rId2\" customAttr=\"keep\"/>",
+                "<pr:sldId id=\"258\" rel:id=\"rId3\"/>",
+                "</pr:sldIdLst>",
+                "<pr:extLst><pr:ext uri=\"urn:custom:pres\"/></pr:extLst>",
+                "</pr:presentation>"
+            ),
+            STRICT_PRESENTATION_NS = STRICT_PRESENTATION_NS,
+            STRICT_OFFICE_RELATIONSHIPS_NS = STRICT_OFFICE_RELATIONSHIPS_NS,
+        )
+        .into_bytes(),
+    );
+    let pptx = write_test_zip(parts);
+
+    // Move slide 0 (non-empty element with extLst) to index 2
+    let moved = edit(
+        request(
+            pptx,
+            PresentationEditOperation::MoveSlide {
+                from_index: 0,
+                to_index: 2,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let out = moved.data.unwrap();
+    let out_parts = read_test_zip(&out);
+    let xml = String::from_utf8(out_parts[PRESENTATION_PART].clone()).unwrap();
+    assert!(xml.contains("<!-- leading comment -->"));
+    assert!(xml.contains("customAttr=\"keep\""));
+    assert!(xml.contains("<pr:ext uri=\"urn:custom:slide1\"/>"));
+    assert!(xml.contains("<pr:ext uri=\"urn:custom:pres\"/>"));
+
+    let pos_257 = xml.find("id=\"257\"").unwrap();
+    let pos_258 = xml.find("id=\"258\"").unwrap();
+    let pos_256 = xml.find("id=\"256\"").unwrap();
+    assert!(pos_257 < pos_258 && pos_258 < pos_256);
+
+    let pkg = Package::open(&out).unwrap();
+    assert_eq!(
+        slide_order(&pkg).unwrap(),
+        vec![
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide3.xml",
+            "ppt/slides/slide1.xml",
+        ]
+    );
+}
+
+#[test]
+fn move_slide_synchronizes_p14_section_list() {
+    let base = make_pptx(
+        &[("S1", "B1"), ("S2", "B2"), ("S3", "B3"), ("S4", "B4")],
+        b"sections",
+    );
+    let mut parts = read_test_zip(&base);
+    parts.insert(
+        PRESENTATION_PART.to_owned(),
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+                "<p:presentation xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\">",
+                "<p:sldIdLst>",
+                "<p:sldId id=\"256\" r:id=\"rId1\"/>",
+                "<p:sldId id=\"257\" r:id=\"rId2\"/>",
+                "<p:sldId id=\"258\" r:id=\"rId3\"/>",
+                "<p:sldId id=\"259\" r:id=\"rId4\"/>",
+                "</p:sldIdLst>",
+                "<p:extLst>",
+                "<p:ext uri=\"{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}\">",
+                "<p14:sectionLst xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\">",
+                "<p14:section name=\"Intro\" id=\"{{1}}\"><p14:sldIdLst><p14:sldId id=\"256\"/><p14:sldId id=\"257\"/></p14:sldIdLst></p14:section>",
+                "<p14:section name=\"Body\" id=\"{{2}}\"><p14:sldIdLst><p14:sldId id=\"258\"/><p14:sldId id=\"259\"/></p14:sldIdLst></p14:section>",
+                "</p14:sectionLst>",
+                "</p:ext>",
+                "</p:extLst>",
+                "</p:presentation>"
+            ),
+            A_NS = A_NS,
+            R_NS = R_NS,
+            P_NS = P_NS,
+        )
+        .into_bytes(),
+    );
+    let pptx = write_test_zip(parts);
+
+    // Move slide 3 (id 259, in Body) to index 1 (before id 257, in Intro)
+    let moved_back = edit(
+        request(
+            pptx,
+            PresentationEditOperation::MoveSlide {
+                from_index: 3,
+                to_index: 1,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let out1 = moved_back.data.unwrap();
+    let xml1 = String::from_utf8(read_test_zip(&out1)[PRESENTATION_PART].clone()).unwrap();
+    assert!(xml1.contains(
+        "<p14:section name=\"Intro\" id=\"{1}\"><p14:sldIdLst><p14:sldId id=\"256\"/><p14:sldId id=\"259\"/><p14:sldId id=\"257\"/></p14:sldIdLst></p14:section>"
+    ));
+    assert!(xml1.contains(
+        "<p14:section name=\"Body\" id=\"{2}\"><p14:sldIdLst><p14:sldId id=\"258\"/></p14:sldIdLst></p14:section>"
+    ));
+
+    // Now move slide 0 (id 256, in Intro) to index 3 (after id 258, in Body)
+    let moved_forward = edit(
+        request(
+            out1,
+            PresentationEditOperation::MoveSlide {
+                from_index: 0,
+                to_index: 3,
+            },
+        ),
+        None,
+    )
+    .unwrap();
+    let out2 = moved_forward.data.unwrap();
+    let xml2 = String::from_utf8(read_test_zip(&out2)[PRESENTATION_PART].clone()).unwrap();
+    assert!(xml2.contains(
+        "<p14:section name=\"Intro\" id=\"{1}\"><p14:sldIdLst><p14:sldId id=\"259\"/><p14:sldId id=\"257\"/></p14:sldIdLst></p14:section>"
+    ));
+    assert!(xml2.contains(
+        "<p14:section name=\"Body\" id=\"{2}\"><p14:sldIdLst><p14:sldId id=\"258\"/><p14:sldId id=\"256\"/></p14:sldIdLst></p14:section>"
+    ));
+}
+
+#[test]
 fn update_node_text_with_duplicate_shape_ids_rewrites_only_target_and_preserves_other_slides() {
     let base = make_pptx(
         &[("First", "Second"), ("Slide 2 Title", "Slide 2 Body")],
