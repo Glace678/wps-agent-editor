@@ -116,37 +116,60 @@ export function withOperation(
   }
 }
 
+function openValidatedPdfImage(
+  imageData: ArrayBuffer,
+  expectedMimeType: PdfImageAnnotationRecord['mimeType'],
+): InstanceType<typeof mupdf.Image> {
+  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
+    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
+  }
+  const detectedType = detectImageMime(new Uint8Array(imageData))
+  if (!detectedType || detectedType !== expectedMimeType) {
+    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
+  }
+  const image = new mupdf.Image(imageData)
+  try {
+    if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
+      throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
+    }
+    return image
+  } catch (error) {
+    destroyObject(image)
+    throw error
+  }
+}
+
+function attachImageStamp(
+  state: OpenDocumentState,
+  page: InstanceType<typeof mupdf.PDFPage>,
+  record: PdfImageAnnotationRecord,
+  image: InstanceType<typeof mupdf.Image>,
+): void {
+  const annotation = page.createAnnotation('Stamp')
+  try {
+    annotation.setName(`WAE:${record.id}`)
+    // Build rotated-page-safe appearance stream (#287).
+    applyStampAppearance(state, page, annotation, record, image)
+  } finally {
+    destroyObject(annotation)
+  }
+}
+
 export function createImageAnnotation(
   state: OpenDocumentState,
   record: PdfImageAnnotationRecord,
   imageData: ArrayBuffer,
 ): void {
-  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
-    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
-  }
-  const detectedType = detectImageMime(new Uint8Array(imageData))
-  if (!detectedType || detectedType !== record.mimeType) {
-    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
-  }
-  const page = state.document.loadPage(record.pageIndex)
+  const image = openValidatedPdfImage(imageData, record.mimeType)
   try {
-    const image = new mupdf.Image(imageData)
+    const page = state.document.loadPage(record.pageIndex)
     try {
-      if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
-        throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
-      }
-      const annotation = page.createAnnotation('Stamp')
-      try {
-        annotation.setName(`WAE:${record.id}`)
-        applyStampAppearance(state, page, annotation, record, image)
-      } finally {
-        destroyObject(annotation)
-      }
+      attachImageStamp(state, page, record, image)
     } finally {
-      destroyObject(image)
+      destroyObject(page)
     }
   } finally {
-    destroyObject(page)
+    destroyObject(image)
   }
 }
 
@@ -371,18 +394,8 @@ export function replacePageImage(
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
     throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
   }
-  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
-    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
-  }
-  const detectedType = detectImageMime(new Uint8Array(imageData))
-  if (!detectedType || detectedType !== record.mimeType) {
-    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
-  }
-  const image = new mupdf.Image(imageData)
+  const image = openValidatedPdfImage(imageData, record.mimeType)
   try {
-    if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
-      throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
-    }
     // Use targeted content-stream removal + annotation stashing (#300) so overlapping
     // WAE notes/stamps and adjacent embedded images are never destroyed.
     removeTargetedPageImage(state, pageIndex, rect, withStashedPageAnnotations)
@@ -393,14 +406,7 @@ export function replacePageImage(
         ...record,
         pageIndex,
       }
-      const annotation = page.createAnnotation('Stamp')
-      try {
-        annotation.setName(`WAE:${normalizedRecord.id}`)
-        // Build rotated-page-safe appearance stream (#287).
-        applyStampAppearance(state, page, annotation, normalizedRecord, image)
-      } finally {
-        destroyObject(annotation)
-      }
+      attachImageStamp(state, page, normalizedRecord, image)
     } finally {
       destroyObject(page)
     }
