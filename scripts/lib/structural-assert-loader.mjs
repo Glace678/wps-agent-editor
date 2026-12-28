@@ -39,46 +39,36 @@ const realDefault = require(${strict ? "'node:assert/strict'" : "'node:assert'"}
 const realStrict = require('node:assert/strict')
 
 let assertionCount = 0
-function count(value, message) {
-  assertionCount += 1
-  return realDefault(value, message)
-}
 function wrapMethod(fn) {
   return function wrappedMethod(...args) {
     assertionCount += 1
     return Reflect.apply(fn, this, args)
   }
 }
-for (const key of Reflect.ownKeys(realDefault)) {
-  if (key === 'length' || key === 'name' || key === 'prototype') continue
-  const descriptor = Reflect.getOwnPropertyDescriptor(realDefault, key)
-  if (descriptor && typeof descriptor.value === 'function') {
-    Reflect.defineProperty(count, key, { ...descriptor, value: wrapMethod(descriptor.value) })
-  } else if (descriptor) {
-    Reflect.defineProperty(count, key, descriptor)
+function wrapAssert(real) {
+  function wrapped(value, message) {
+    assertionCount += 1
+    return real(value, message)
   }
+  for (const key of Reflect.ownKeys(real)) {
+    if (key === 'length' || key === 'name' || key === 'prototype') continue
+    const descriptor = Reflect.getOwnPropertyDescriptor(real, key)
+    if (descriptor && typeof descriptor.value === 'function') {
+      Reflect.defineProperty(wrapped, key, { ...descriptor, value: wrapMethod(descriptor.value) })
+    } else if (descriptor) {
+      Reflect.defineProperty(wrapped, key, descriptor)
+    }
+  }
+  return wrapped
 }
+
+const count = wrapAssert(realDefault)
+const countStrict = wrapAssert(realStrict)
 // node:assert exposes the strict API at assert.strict.
 count.strict = countStrict
 count.ok = count
-
-let strictCount
-function countStrict(value, message) {
-  assertionCount += 1
-  return realStrict(value, message)
-}
-for (const key of Reflect.ownKeys(realStrict)) {
-  if (key === 'length' || key === 'name' || key === 'prototype') continue
-  const descriptor = Reflect.getOwnPropertyDescriptor(realStrict, key)
-  if (descriptor && typeof descriptor.value === 'function') {
-    Reflect.defineProperty(countStrict, key, { ...descriptor, value: wrapMethod(descriptor.value) })
-  } else if (descriptor) {
-    Reflect.defineProperty(countStrict, key, descriptor)
-  }
-}
 countStrict.strict = countStrict
 countStrict.ok = countStrict
-strictCount = countStrict
 
 process.on('exit', () => {
   if (assertionCount > 0) {
@@ -86,6 +76,6 @@ process.on('exit', () => {
   }
 })
 
-${strict ? 'export default strictCount' : 'export default count'}
+${strict ? 'export default countStrict' : 'export default count'}
 `
 }

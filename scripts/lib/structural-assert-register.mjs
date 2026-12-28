@@ -23,7 +23,7 @@ const realStrict = origLoad.call(Module, 'node:assert/strict', null, false)
 
 let cjsAssertionCount = 0
 
-function wrapAssertionCall(fn, methodName) {
+function wrapAssertionCall(fn) {
   return function wrapped(...args) {
     cjsAssertionCount++
     return fn.apply(this, args)
@@ -38,7 +38,7 @@ function wrapNamespace(real) {
   for (const key of Object.keys(real)) {
     const value = real[key]
     if (typeof value === 'function') {
-      wrapped[key] = wrapAssertionCall(value, key)
+      wrapped[key] = wrapAssertionCall(value)
     }
   }
   return wrapped
