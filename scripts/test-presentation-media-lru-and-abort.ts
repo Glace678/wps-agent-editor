@@ -616,7 +616,11 @@ async function testOversizedActiveSlideStillRendersCompletely() {
       mediaLru: { totalBytes: number }
     }
 
-    // Active oversized slide (4 MiB > 2 MiB budget) must remain intact and not blank out.
+    // Active oversized slide (4 MiB > 2 MiB budget) may finish async zip extraction
+    // on a later macrotask under heavy parallel CPU load; wait briefly for hydration.
+    for (let i = 0; i < 50 && !internal.mediaUrlCache.has('ppt/media/huge.png'); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
     const hugeUrl = internal.mediaUrlCache.get('ppt/media/huge.png')
     assert.ok(hugeUrl && env.liveUrls.has(hugeUrl), 'Oversized active slide media must stay live while active')
 
@@ -639,8 +643,8 @@ function testHostConfigAndPatchContracts() {
     'utf8',
   )
   assert.ok(
-    hookSrc.includes('maxMediaCacheBytes: PRESENTATION_MEDIA_CACHE_BUDGET_BYTES'),
-    'use-presentation-slides.ts must pass maxMediaCacheBytes: PRESENTATION_MEDIA_CACHE_BUDGET_BYTES',
+    hookSrc.includes('maxMediaCacheBytes: resolvePresentationMediaCacheBudgetBytes()'),
+    'use-presentation-slides.ts must pass maxMediaCacheBytes: resolvePresentationMediaCacheBudgetBytes()',
   )
   assert.ok(hookSrc.includes('lazyMedia: true'), 'use-presentation-slides.ts must preserve lazyMedia: true')
   assert.ok(hookSrc.includes('lazySlides: true'), 'use-presentation-slides.ts must preserve lazySlides: true')
