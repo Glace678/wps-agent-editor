@@ -4,6 +4,7 @@ import { Table2 } from 'lucide-react'
 import type { Editor } from '@superdoc-dev/react'
 import type { LanguageCode } from '@/lib/i18n'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { observeDocumentMutations } from './dom-observer'
 
 export interface WordTablePickerProps {
@@ -12,6 +13,7 @@ export interface WordTablePickerProps {
   onOpenCustomDialog: () => void
   onCloseDropdown: () => void
   onAfterInsert?: () => void
+  onAfterCancel?: () => void
 }
 
 const GRID_ROWS = 8
@@ -77,6 +79,7 @@ export function WordTablePickerMenu({
   onOpenCustomDialog,
   onCloseDropdown,
   onAfterInsert,
+  onAfterCancel,
 }: WordTablePickerProps) {
   const [hovered, setHovered] = useState<{ rows: number; cols: number }>({ rows: 0, cols: 0 })
   const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({ row: 1, col: 1 })
@@ -138,11 +141,16 @@ export function WordTablePickerMenu({
         if (isImeComposing(event) || event.key !== 'Escape') return
         event.preventDefault()
         // If hosted inside SuperDoc's ToolbarDropdown, let SuperDoc's capture-phase
-        // handler restore trigger focus; only invoke onCloseDropdown for standalone use.
-        const inSuperDocDropdown = Boolean(event.currentTarget.closest('.superdoc-dropdown, .toolbar-dropdown'))
+        // handler close the menu; only invoke onCloseDropdown for standalone use.
+        const inSuperDocDropdown = Boolean(
+          event.currentTarget.closest(
+            '.superdoc-dropdown, .toolbar-dropdown, .toolbar-dropdown-menu, .sd-toolbar-dropdown-menu',
+          ),
+        )
         if (!inSuperDocDropdown) {
           onCloseDropdown()
         }
+        onAfterCancel?.()
       }}
     >
       {/* Top Bar: Title */}
@@ -263,7 +271,7 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
   let pendingFocusRafId: number | null = null
 
   const restoreEditorFocus = () => {
-    if (disposed) return
+    if (disposed || hasOpenModalDialog()) return
     const editor = options.getEditor()
     if (!editor) return
     const editorRecord = editor as unknown as {
@@ -348,6 +356,7 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
         onOpenCustomDialog={options.onOpenCustomDialog}
         onCloseDropdown={closeSuperdocDropdown}
         onAfterInsert={scheduleEditorFocus}
+        onAfterCancel={scheduleEditorFocus}
       />,
     )
   }

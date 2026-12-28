@@ -662,9 +662,50 @@ await flushFileSession()
   assert.equal(useFileSessionStore.getState().activeFile, null)
   assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
 
-  // (e) Source contract: no writer in TextEditor.tsx and no fallback reader in App.tsx.
+  // (e) Restricted WebView safety (#727): throwing localStorage getter must not abort restoreStartupFileSession.
+  resetStoresForStartup()
+  const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const restrictedWindow = {}
+  Object.defineProperty(restrictedWindow, 'localStorage', {
+    configurable: true,
+    get() {
+      throw new DOMException('The operation is insecure.', 'SecurityError')
+    },
+  })
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: restrictedWindow,
+  })
+  try {
+    await restoreStartupFileSession({
+      restoredSession: {
+        mainDirectory: '/workspace',
+        currentDirectory: '/workspace',
+        recentDirectories: ['/workspace'],
+        openFiles: ['/workspace/safe.txt'],
+        activeFile: '/workspace/safe.txt',
+      },
+      restoreDocuments: true,
+      drainStartupFiles: async () => 0,
+    })
+    assert.equal(useEditorStore.getState().currentFile, '/workspace/safe.txt')
+  } finally {
+    if (originalWindowDescriptor) {
+      Object.defineProperty(globalThis, 'window', originalWindowDescriptor)
+    } else {
+      delete (globalThis as Record<string, unknown>).window
+    }
+  }
+
+  // (f) Source contract: no writer in TextEditor.tsx and no fallback reader in App.tsx.
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf8')
+  assert.equal(
+    appSource.includes("safeStorage.get('notepad-startup-behavior')"),
+    true,
+    'src/App.tsx must read notepad-startup-behavior through safeStorage',
+  )
   const textEditorSource = fs.readFileSync(
     path.join(repoRoot, 'src/lightweight-office/editors/TextEditor.tsx'),
     'utf8',

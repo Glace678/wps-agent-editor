@@ -1,4 +1,5 @@
 import { desktopApi } from '@/platform'
+import { safeStorage } from '@/lib/safe-storage'
 import { useEditorStore } from '@/stores/editor.store'
 import { selectFileSession, useFileSessionStore } from '@/stores/file-session.store'
 import type { FileSessionState } from '@/types/desktop-api'
@@ -29,10 +30,14 @@ export async function restoreStartupFileSession({
   preloadEditor,
   onHydrated,
   isDisposed = () => false,
-  storage = typeof localStorage !== 'undefined' ? localStorage : null,
+  storage,
 }: RestoreStartupSessionOptions): Promise<void> {
   try {
-    storage?.removeItem('notepad-last-file')
+    if (storage === undefined) {
+      safeStorage.remove('notepad-last-file')
+    } else {
+      storage?.removeItem('notepad-last-file')
+    }
   } catch {
     /* ignore storage access errors */
   }
