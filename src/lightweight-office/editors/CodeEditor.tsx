@@ -1,5 +1,6 @@
-import { desktopApi } from '@/platform'
+import { confirmDialog, desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import * as monaco from 'monaco-editor'
@@ -8,10 +9,12 @@ import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { getCodeLanguage } from '@/lib/code-languages'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useAgentStore } from '@/stores/agent.store'
 import { handleDebugEvent, useDebugStore } from '@/stores/debug.store'
 import { useEditorStore } from '@/stores/editor.store'
@@ -24,10 +27,15 @@ import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
 import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
 import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
-import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
+import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
+import { invokeOfficeAction } from '@/lib/office-shortcuts'
+import { registerActiveEditorCommands } from '../document-shortcuts'
+import { evictCachedCodeModel, isValidUtf8Bytes, readMonacoAlternativeVersionId, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
+import { createCodePrintController } from '../code-print'
 
 configureMonacoEnvironment()
 
@@ -59,8 +67,10 @@ interface CodeEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
+  onRegisterPrint?: (print: (() => void) | null) => void
   onShellNextTab?: () => void
   onShellPreviousTab?: () => void
   onShellCloseTab?: () => void
@@ -70,8 +80,10 @@ export function CodeEditor({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
+  onRegisterPrint,
   onShellNextTab,
   onShellPreviousTab,
   onShellCloseTab,
@@ -83,6 +95,7 @@ export function CodeEditor({
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelRef = useRef<monaco.editor.ITextModel | null>(null)
   const onDirtyRef = useRef(onDirty)
+  const onDirtyChangeRef = useRef(onDirtyChange)
   const onReadyRef = useRef(onReady)
   const onShellNextTabRef = useRef(onShellNextTab)
   const onShellPreviousTabRef = useRef(onShellPreviousTab)
@@ -92,11 +105,14 @@ export function CodeEditor({
   // switch/unmount cannot mark the wrong document clean.
   const filePathRef = useRef(filePath)
   const unmountedRef = useRef(false)
+  const runRequestSeqRef = useRef(0)
   // True when the loaded bytes are not valid UTF-8; we then refuse to overwrite
   // (re-encoding as UTF-8 would irreversibly corrupt the file).
   const nonUtf8Ref = useRef(false)
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const suppressDirtyRef = useRef(false)
+  const savedAlternativeVersionIdRef = useRef<number | null>(null)
+  const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [fontSize, setFontSize] = useState(CODE_FONT_SIZE_DEFAULT)
@@ -121,6 +137,7 @@ export function CodeEditor({
   const pendingNavigation = usePanelStore((s) => s.pendingNavigation)
 
   onDirtyRef.current = onDirty
+  onDirtyChangeRef.current = onDirtyChange
   onReadyRef.current = onReady
   onShellNextTabRef.current = onShellNextTab
   onShellPreviousTabRef.current = onShellPreviousTab
@@ -174,6 +191,11 @@ export function CodeEditor({
 
   useEffect(() => {
     setFontSize(CODE_FONT_SIZE_DEFAULT)
+    runRequestSeqRef.current += 1
+    setIsRunning(false)
+    return () => {
+      runRequestSeqRef.current += 1
+    }
   }, [filePath])
 
   useEffect(() => {
@@ -184,93 +206,300 @@ export function CodeEditor({
     }
   }, [])
 
-  const saveCurrent = useCallback(async () => {
-    const model = modelRef.current
-    if (!model) return
-    const targetPath = filePathRef.current
-    // Fail closed: never re-encode and overwrite a file that is not valid UTF-8.
-    if (nonUtf8Ref.current) {
-      console.warn('[CodeEditor] Refusing to overwrite non-UTF-8 file:', targetPath)
-      setStatus(t('recentFiles.errorOperationFailed'))
-      throw new Error('Cannot save non-UTF-8 file without risking corruption')
-    }
-    const isStillCurrent = () => !unmountedRef.current
-      && isSamePath(filePathRef.current, targetPath)
-      && modelRef.current === model
+  const saveCurrent = useCallback((): Promise<void> => {
+    const requestedPath = filePathRef.current
+    const save = saveChainRef.current.then(async () => {
+      if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
+      const model = modelRef.current
+      if (!model) return
+      const targetPath = requestedPath
+      // Fail closed: never re-encode and overwrite a file that is not valid UTF-8.
+      if (nonUtf8Ref.current) {
+        console.warn('[CodeEditor] Refusing to overwrite non-UTF-8 file:', targetPath)
+        setStatus(t('recentFiles.errorOperationFailed'))
+        throw new Error('Cannot save non-UTF-8 file without risking corruption')
+      }
+      const isStillCurrent = () => !unmountedRef.current
+        && isSamePath(filePathRef.current, targetPath)
+        && modelRef.current === model
 
-    let writePath = targetPath
-    try {
-      if (targetPath) {
-        const decision = await checkSaveConflict({
-          filePath: targetPath,
-          baseline: baselineStatRef.current,
-          stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
-          conflictMessage: t('appShell.externalSaveConflict'),
-        })
-        if (!isStillCurrent()) return
-        if (decision === 'reload') {
-          invalidatePreparedFileCache(targetPath)
-          evictCachedCodeModel(targetPath)
-          const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
-          const bytes = await readFileBytes(targetPath)
-          const nextStat = await statPromise
+      let writePath = targetPath
+      let cancelledSaveAs = false
+      try {
+        if (targetPath) {
+          const decision = await checkSaveConflict({
+            filePath: targetPath,
+            baseline: baselineStatRef.current,
+            stat: (path) => desktopApi.files.stat(path),
+            confirm: (message) => confirmDialog(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
           if (!isStillCurrent()) return
-          const nextNonUtf8 = !isValidUtf8Bytes(bytes)
-          const nextText = decodeSource(bytes)
-          nonUtf8Ref.current = nextNonUtf8
-          baselineStatRef.current = nextStat
-          suppressDirtyRef.current = true
-          try {
-            model.setValue(nextText)
-          } finally {
-            suppressDirtyRef.current = false
+          if (decision === 'reload') {
+            invalidatePreparedFileCache(targetPath)
+            evictCachedCodeModel(targetPath)
+            const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
+            const bytes = await readFileBytes(targetPath)
+            const nextStat = await statPromise
+            if (!isStillCurrent()) return
+            const nextNonUtf8 = !isValidUtf8Bytes(bytes)
+            const nextText = decodeSource(bytes)
+            nonUtf8Ref.current = nextNonUtf8
+            baselineStatRef.current = nextStat
+            suppressDirtyRef.current = true
+            try {
+              model.setValue(nextText)
+            } finally {
+              suppressDirtyRef.current = false
+            }
+            savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
+            documentBridge.setPlainText(nextText, targetPath, 'system')
+            onSaveSuccess()
+            return
           }
-          documentBridge.setPlainText(nextText, targetPath, 'system')
-          onSaveSuccess()
+          if (decision === 'save-as') {
+            const defaultName = baseName(targetPath) || 'file.txt'
+            const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
+            if (!selected || !isStillCurrent()) {
+              cancelledSaveAs = true
+              throw new Error(t('errors.cancelled'))
+            }
+            writePath = selected
+          }
+        }
+
+        const savedValue = model.getValue()
+        const savedVersionId = readMonacoAlternativeVersionId(model)
+        await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+        invalidatePreparedFileCache(writePath)
+        const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+
+        // Only report success if we are still mounted on the same file and no
+        // newer edits arrived while the disk write was in flight.
+        if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
+        const isSaveAs = !isSamePath(writePath, targetPath)
+        if (modelRef.current !== model || model.getValue() !== savedValue) {
+          if (!isSaveAs) {
+            baselineStatRef.current = nextBaseline
+            savedAlternativeVersionIdRef.current = savedVersionId
+          }
+          onDirtyRef.current()
           return
         }
-        if (decision === 'save-as') {
-          const defaultName = baseName(targetPath) || 'file.txt'
-          const selected = await desktopApi.files.selectSaveFile(defaultName)
-          if (!selected || !isStillCurrent()) {
-            throw new Error(t('errors.cancelled'))
-          }
-          writePath = selected.path
+        baselineStatRef.current = nextBaseline
+        savedAlternativeVersionIdRef.current = savedVersionId
+        if (isSaveAs) {
+          onSaveSuccess(writePath)
+          setCurrentFile(writePath, baseName(writePath))
+          return
         }
+        onSaveSuccess()
+      } catch (error) {
+        if (!cancelledSaveAs && !unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
+          setStatus(t('recentFiles.errorOperationFailed'))
+        }
+        throw error
       }
+    })
+    // Failure belongs to the individual caller and must not block the next save.
+    saveChainRef.current = save.catch(() => undefined)
+    return save
+  }, [onSaveSuccess, setCurrentFile, t])
 
-      const savedValue = model.getValue()
-      await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
-      invalidatePreparedFileCache(writePath)
-      const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
-
-      // Only report success if we are still mounted on the same file and no
-      // newer edits arrived while the disk write was in flight.
-      if (unmountedRef.current || !isSamePath(filePathRef.current, targetPath)) return
-      baselineStatRef.current = nextBaseline
-      if (!isSamePath(writePath, targetPath)) {
-        onSaveSuccess(writePath)
-        setCurrentFile(writePath, baseName(writePath))
-        return
-      }
-      if (modelRef.current !== model || model.getValue() !== savedValue) {
-        onDirtyRef.current()
-        return
-      }
-      onSaveSuccess()
-    } catch (error) {
-      if (!unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
+  const saveAsCurrent = useCallback((): Promise<void> => {
+    const requestedPath = filePathRef.current
+    const saveAs = saveChainRef.current.then(async () => {
+      const model = modelRef.current
+      if (!model || unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
+      // Fail closed: preserve non-UTF-8 save protection on Save As as well.
+      if (nonUtf8Ref.current) {
+        console.warn('[CodeEditor] Refusing to save non-UTF-8 file:', requestedPath)
         setStatus(t('recentFiles.errorOperationFailed'))
+        throw new Error('Cannot save non-UTF-8 file without risking corruption')
       }
-      throw error
-    }
+      const isStillCurrent = () => !unmountedRef.current
+        && isSamePath(filePathRef.current, requestedPath)
+        && modelRef.current === model
+
+      try {
+        const defaultName = baseName(requestedPath) || 'file.txt'
+        const selected = await selectGuardedSaveAsPath(defaultName, requestedPath)
+        if (!selected || !isStillCurrent()) {
+          if (selected && !isSamePath(selected, requestedPath) && !isSamePath(filePathRef.current, selected)) {
+            releaseDocumentGrant(selected)
+          }
+          throw new Error(t('errors.cancelled'))
+        }
+        const writePath = selected
+        const savedValue = model.getValue()
+        const savedVersionId = readMonacoAlternativeVersionId(model)
+        await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+        invalidatePreparedFileCache(writePath)
+        const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+
+        const isDifferentPath = !isSamePath(writePath, requestedPath)
+        if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) {
+          if (isDifferentPath && !isSamePath(filePathRef.current, writePath)) {
+            releaseDocumentGrant(writePath)
+          }
+          return
+        }
+        if (isDifferentPath) {
+          if (modelRef.current !== model || model.getValue() !== savedValue) {
+            onDirtyRef.current()
+            releaseDocumentGrant(writePath)
+            setStatus(t('codeEditor.saveAsKeptEdits', { name: baseName(writePath) }))
+            return
+          }
+          baselineStatRef.current = nextBaseline
+          savedAlternativeVersionIdRef.current = savedVersionId
+          onSaveSuccess(writePath)
+          setCurrentFile(writePath, baseName(writePath))
+          return
+        }
+        baselineStatRef.current = nextBaseline
+        savedAlternativeVersionIdRef.current = savedVersionId
+        if (modelRef.current !== model || model.getValue() !== savedValue) {
+          onDirtyRef.current()
+          return
+        }
+        onSaveSuccess()
+      } catch (error) {
+        if (error instanceof Error && error.message === t('errors.cancelled')) {
+          throw error
+        }
+        if (!unmountedRef.current && isSamePath(filePathRef.current, requestedPath)) {
+          setStatus(t('recentFiles.errorOperationFailed'))
+        }
+        throw error
+      }
+    })
+    saveChainRef.current = saveAs.catch(() => undefined)
+    return saveAs
   }, [onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(saveCurrent)
     return () => onRegisterSave(null)
   }, [onRegisterSave, saveCurrent])
+
+  useEffect(() => {
+    const isExternalEditableFocused = () => {
+      const active = document.activeElement
+      if (!(active instanceof Element) || !isEditable(active)) return false
+      return !active.closest('[data-code-editor-root], .monaco-editor')
+    }
+    return registerActiveEditorCommands({
+      saveAs: saveAsCurrent,
+      undo: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        editor.trigger('menu', 'undo', null)
+        return true
+      },
+      redo: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        editor.trigger('menu', 'redo', null)
+        return true
+      },
+      selectAll: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        const model = modelRef.current
+        if (!editor || !model) return false
+        editor.focus()
+        const action = editor.getAction('editor.action.selectAll')
+        if (action?.isSupported()) {
+          void action.run()
+        } else {
+          editor.setSelection(model.getFullModelRange())
+        }
+        return true
+      },
+      copy: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        const model = modelRef.current
+        if (!editor || !model) return false
+        editor.focus()
+        const selection = editor.getSelection()
+        const selectedText = selection && !selection.isEmpty() ? model.getValueInRange(selection) : ''
+        const action = editor.getAction('editor.action.clipboardCopyAction')
+        if (action?.isSupported()) {
+          void action.run()
+        } else {
+          editor.trigger('menu', 'editor.action.clipboardCopyAction', null)
+        }
+        if (selectedText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selectedText).catch(() => undefined)
+        }
+        return true
+      },
+      cut: () => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        const model = modelRef.current
+        if (!editor || !model) return false
+        editor.focus()
+        const selection = editor.getSelection()
+        const selectedText = selection && !selection.isEmpty() ? model.getValueInRange(selection) : ''
+        if (selectedText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selectedText).catch(() => undefined)
+        }
+        const versionBefore = model.getAlternativeVersionId()
+        const action = editor.getAction('editor.action.clipboardCutAction')
+        if (action?.isSupported()) {
+          void Promise.resolve(action.run()).then(() => {
+            const currentSelection = editor.getSelection()
+            if (
+              selection
+              && !selection.isEmpty()
+              && editorRef.current === editor
+              && modelRef.current === model
+              && !model.isDisposed()
+              && !editor.getOption(monaco.editor.EditorOption.readOnly)
+              && currentSelection
+              && currentSelection.equalsSelection(selection)
+              && model.getAlternativeVersionId() === versionBefore
+            ) {
+              editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
+            }
+          })
+        } else if (selection && !selection.isEmpty()) {
+          editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
+        } else {
+          editor.trigger('menu', 'editor.action.clipboardCutAction', null)
+        }
+        return true
+      },
+      paste: (invocation) => {
+        if (isExternalEditableFocused()) return false
+        const editor = editorRef.current
+        if (!editor) return false
+        editor.focus()
+        return (async () => {
+          const read = await readClipboardText()
+          if (read.ok) {
+            if (read.text.length > 0 && editorRef.current === editor) {
+              editor.trigger('menu', 'paste', { text: read.text })
+            }
+            return
+          }
+          const action = editor.getAction('editor.action.clipboardPasteAction')
+          if (action?.isSupported()) {
+            await action.run()
+            return
+          }
+          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+        })()
+      },
+    })
+  }, [saveAsCurrent])
 
   const getWordAtCursor = useCallback(() => {
     const editor = editorRef.current
@@ -368,10 +597,22 @@ export function CodeEditor({
 
   const runCode = useCallback(async () => {
     if (isRunning || useDebugStore.getState().status !== 'idle') return
+    const reqSeq = ++runRequestSeqRef.current
+    const isStaleRun = () => (
+      unmountedRef.current
+      || runRequestSeqRef.current !== reqSeq
+      || !isSamePath(filePathRef.current, filePath)
+    )
     setIsRunning(true)
     try {
       await saveCurrent()
+      if (isStaleRun()) {
+        return
+      }
       const result = await desktopApi.process.runCode(filePath)
+      if (isStaleRun()) {
+        return
+      }
       const lines = [
         result.command ? `> ${result.command}` : '',
         result.stdout,
@@ -402,6 +643,9 @@ export function CodeEditor({
         duration: result.durationMs,
       }))
     } catch (error) {
+      if (isStaleRun()) {
+        return
+      }
       const text = errorMessage(error)
       // wps_10 D2: the raw backend message (paths, executable names, stderr
       // fragments) goes only into the output panel, which is the diagnostic
@@ -415,7 +659,9 @@ export function CodeEditor({
       })
       setStatus(t('codeEditor.runFailed'))
     } finally {
-      setIsRunning(false)
+      if (!isStaleRun()) {
+        setIsRunning(false)
+      }
     }
   }, [filePath, isRunning, saveCurrent, t])
 
@@ -566,6 +812,7 @@ export function CodeEditor({
   executeCommandRef.current = executeCommand
   const saveCurrentRef = useRef(saveCurrent)
   saveCurrentRef.current = saveCurrent
+  const printCurrentRef = useRef<(() => void) | undefined>(undefined)
   const toggleDebugRef = useRef(toggleDebug)
   toggleDebugRef.current = toggleDebug
   const stopDebugRef = useRef(stopDebug)
@@ -574,6 +821,29 @@ export function CodeEditor({
   restartDebugRef.current = restartDebug
   const debugCommandRef = useRef(debugCommand)
   debugCommandRef.current = debugCommand
+
+  useEffect(() => {
+    if (loadState !== 'ready') {
+      printCurrentRef.current = undefined
+      onRegisterPrint?.(null)
+      return
+    }
+    const controller = createCodePrintController({
+      getContent: () => {
+        const model = modelRef.current
+        if (!model || model.isDisposed()) return null
+        return model.getValue()
+      },
+      getTitle: () => baseName(filePathRef.current) || filePathRef.current,
+    })
+    printCurrentRef.current = controller.triggerPrint
+    onRegisterPrint?.(controller.triggerPrint)
+    return () => {
+      printCurrentRef.current = undefined
+      onRegisterPrint?.(null)
+      controller.dispose()
+    }
+  }, [filePath, loadState, onRegisterPrint])
 
   useEffect(() => {
     let cursorTimer: number | undefined
@@ -599,8 +869,8 @@ export function CodeEditor({
 
   useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
-    baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef,
+    baselineStatRef, suppressDirtyRef, savedAlternativeVersionIdRef, editorRef,
+    decorationsRef, onDirtyRef, onDirtyChangeRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
   })
@@ -615,18 +885,38 @@ export function CodeEditor({
       if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
       const target = event.target
       if (!(target instanceof Element) || !target.closest('[data-code-editor-root]')) return
-      const isPlus = event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'
-      const isMinus = event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract'
-      const isReset = event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0'
-      if (!isPlus && !isMinus && !isReset) return
-      event.preventDefault()
-      event.stopPropagation()
-      if (isReset) resetFontSize()
-      else changeFontSize(isPlus ? 1 : -1)
+      const keyLower = event.key.toLowerCase()
+      if (event.shiftKey && (keyLower === 's' || event.code === 'KeyS')) {
+        event.preventDefault()
+        event.stopPropagation()
+        void saveAsCurrent().catch((error: unknown) => {
+          if (error instanceof Error && error.message === t('errors.cancelled')) return
+          console.error('[CodeEditor] Save As failed:', error)
+        })
+        return
+      }
+      if (!event.shiftKey && (keyLower === 'o' || event.code === 'KeyO')) {
+        event.preventDefault()
+        event.stopPropagation()
+        invokeOfficeAction('open', { source: 'keyboard' })
+        return
+      }
+      if (event.shiftKey && (keyLower === 'n' || event.code === 'KeyN')) {
+        event.preventDefault()
+        event.stopPropagation()
+        invokeOfficeAction('newWindow', { source: 'keyboard' })
+        return
+      }
+      // Inside Monaco, Ctrl/Cmd+P is handled by the `office-agentic.code.print` action.
+      if (!event.shiftKey && (keyLower === 'p' || event.code === 'KeyP') && !target.closest('.monaco-editor')) {
+        event.preventDefault()
+        event.stopPropagation()
+        invokeOfficeAction('print', { source: 'keyboard' })
+      }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [changeFontSize, resetFontSize])
+  }, [saveAsCurrent, t])
 
   useEffect(() => {
     const applyTheme = () => monaco.editor.setTheme(getDarkTheme() ? 'officeagentic-code-dark' : 'officeagentic-code-light')
@@ -636,6 +926,15 @@ export function CodeEditor({
     return () => observer.disconnect()
   }, [])
 
+  const scheduleEditorFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (hasOpenModalDialog()) return
+      const domNode = editorRef.current?.getDomNode?.()
+      if (domNode && !domNode.isConnected) return
+      editorRef.current?.focus()
+    })
+  }, [])
+
   useEffect(() => {
     if (!contextMenu) return
     const close = (event: MouseEvent) => {
@@ -643,14 +942,37 @@ export function CodeEditor({
       if (menu) return
       setContextMenu(null)
     }
-    const closeOnBlur = () => setContextMenu(null)
+    const closeOnKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setContextMenu(null)
+      scheduleEditorFocus()
+    }
+    const closeOnScroll = (event: Event) => {
+      const target = event.target
+      if (target instanceof Element && target.closest('[data-code-context-menu]')) return
+      setContextMenu(null)
+    }
+    const closeImmediately = () => setContextMenu(null)
+    const scrollDisposable = editorRef.current?.onDidScrollChange((event) => {
+      if (event.scrollTopChanged || event.scrollLeftChanged) setContextMenu(null)
+    })
     window.addEventListener('mousedown', close, true)
-    window.addEventListener('blur', closeOnBlur)
+    window.addEventListener('keydown', closeOnKeyDown, true)
+    window.addEventListener('scroll', closeOnScroll, true)
+    window.addEventListener('resize', closeImmediately)
+    window.addEventListener('blur', closeImmediately)
     return () => {
       window.removeEventListener('mousedown', close, true)
-      window.removeEventListener('blur', closeOnBlur)
+      window.removeEventListener('keydown', closeOnKeyDown, true)
+      window.removeEventListener('scroll', closeOnScroll, true)
+      window.removeEventListener('resize', closeImmediately)
+      window.removeEventListener('blur', closeImmediately)
+      scrollDisposable?.dispose()
     }
-  }, [contextMenu])
+  }, [contextMenu, scheduleEditorFocus])
 
   const submitInlineChat = () => {
     const instruction = inlineInstruction.trim()
@@ -680,7 +1002,7 @@ export function CodeEditor({
       { command: 'type-definition', label: t('codeEditor.goToTypeDefinition') },
       { command: 'implementation', label: t('codeEditor.goToImplementation'), shortcut: 'Ctrl+F12' },
       { command: 'references', label: t('codeEditor.goToReferences'), shortcut: 'Shift+F12' },
-      { command: 'peek', label: t('codeEditor.peek'), arrow: true },
+      { command: 'peek', label: t('codeEditor.peek') },
       { command: 'all-references', label: t('codeEditor.findAllReferences'), shortcut: 'Shift+Alt+F12' },
       { command: 'all-implementations', label: t('codeEditor.findAllImplementations') },
       { command: 'call-hierarchy', label: t('codeEditor.showCallHierarchy'), shortcut: 'Shift+Alt+H' },
@@ -893,9 +1215,12 @@ export function CodeEditor({
             </div>
           )}
           {loadState === 'error' && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center bg-background text-sm text-destructive">
+            <LiveFeedback
+              variant="error"
+              className="absolute inset-0 z-10 flex items-center justify-center bg-background text-sm text-destructive"
+            >
               {t('codeEditor.cannotLoad')}
-            </div>
+            </LiveFeedback>
           )}
 
           {inlineChatOpen && (
@@ -907,6 +1232,7 @@ export function CodeEditor({
                   rows={2}
                   className="min-h-14 flex-1 resize-none border-0 bg-transparent px-1 py-1.5 text-sm outline-none"
                   placeholder={t('codeEditor.inlinePlaceholder')}
+                  aria-label={t('codeEditor.inlinePlaceholder')}
                   value={inlineInstruction}
                   onChange={(event) => setInlineInstruction(event.target.value)}
                   onKeyDown={(event) => {
@@ -915,14 +1241,29 @@ export function CodeEditor({
                       event.preventDefault()
                       submitInlineChat()
                     }
-                    if (event.key === 'Escape') setInlineChatOpen(false)
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setInlineChatOpen(false)
+                      scheduleEditorFocus()
+                    }
                   }}
                 />
                 <Button type="button" size="sm" className="h-8 gap-1" onClick={submitInlineChat} disabled={!inlineInstruction.trim()}>
                   <Send className="h-3.5 w-3.5" />
                   {t('codeEditor.sendToChat')}
                 </Button>
-                <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => setInlineChatOpen(false)} aria-label={t('codeEditor.cancel')}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  onClick={() => {
+                    setInlineChatOpen(false)
+                    scheduleEditorFocus()
+                  }}
+                  aria-label={t('codeEditor.cancel')}
+                >
                   <X className="h-4 w-4" />
                 </Button>
               </div>
