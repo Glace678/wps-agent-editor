@@ -207,6 +207,7 @@ export const STRUCTURAL_TESTS = [
   'test-resizable-layout-drag-race.mjs',
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-resize-layout-raf-coalescing.mjs',
+  'test-safe-storage-cold-start.ts',
   'test-save-as-open-tab-guard.ts',
   'test-save-conflict-reload.ts',
   'test-session-cache-rate.ts',

@@ -14,6 +14,7 @@ import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
 import { installFileSessionPersistence } from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
 import { installNativeWindowEvents } from '@/lib/window-events'
+import { safeStorage } from '@/lib/safe-storage'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
@@ -119,6 +120,54 @@ function runZoomMenuAction(action: ZoomMenuAction): void {
   // 显式命令调用：旧实现派发合成 KeyboardEvent，但目标带 data-manages-document-zoom，
   // DocumentZoom 的 guard 必然吞掉该事件，菜单缩放对所有编辑器都是死路径。
   invokeDocumentZoomCommand(action)
+}
+
+export interface ColdStartSessionDeps {
+  restoredSession: FileSessionState
+  drainStartupFiles: () => Promise<number>
+  getRecentFiles: () => Promise<Array<{ path: string }>>
+  openGrantedFile: (filePath: string) => Promise<void>
+  onHydrated?: () => void
+  preloadEditor?: (filePath: string) => void
+}
+
+export async function applyColdStartSession({
+  restoredSession,
+  drainStartupFiles,
+  getRecentFiles,
+  openGrantedFile,
+  onHydrated,
+  preloadEditor = preloadEditorForPath,
+}: ColdStartSessionDeps): Promise<void> {
+  const restoreDocuments = safeStorage.get('notepad-startup-behavior') !== 'new'
+  if (restoreDocuments && restoredSession.activeFile) {
+    preloadEditor(restoredSession.activeFile)
+  }
+  useFileSessionStore.getState().hydrate(restoreDocuments
+    ? restoredSession
+    : { ...restoredSession, openFiles: [], activeFile: null })
+  onHydrated?.()
+
+  if (await drainStartupFiles()) return
+  if (!restoreDocuments || useEditorStore.getState().currentFile) return
+  if (restoredSession.activeFile) {
+    useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
+    return
+  }
+
+  const lastFile = safeStorage.get('notepad-last-file')
+  if (!lastFile || useEditorStore.getState().currentFile) return
+  // A persisted absolute path is never trusted directly. Reopening is only
+  // allowed when the native recent-files service issues a fresh grant.
+  const recent = await getRecentFiles()
+  const grantedLastFile = recent.find((entry) => entry.path === lastFile)
+  if (!grantedLastFile) {
+    safeStorage.remove('notepad-last-file')
+    return
+  }
+  await openGrantedFile(grantedLastFile.path).catch(() => {
+    safeStorage.remove('notepad-last-file')
+  })
 }
 
 export default function App() {
@@ -246,34 +295,14 @@ export default function App() {
         return
       }
 
-      const restoreDocuments = localStorage.getItem('notepad-startup-behavior') !== 'new'
-      if (restoreDocuments && restoredSession.activeFile) {
-        preloadEditorForPath(restoredSession.activeFile)
-      }
-      useFileSessionStore.getState().hydrate(restoreDocuments
-        ? restoredSession
-        : { ...restoredSession, openFiles: [], activeFile: null })
-      startupHydrated = true
-
-      if (await drainStartupFiles()) return
-      if (!restoreDocuments || useEditorStore.getState().currentFile) return
-      if (restoredSession.activeFile) {
-        useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
-        return
-      }
-
-      const lastFile = localStorage.getItem('notepad-last-file')
-      if (!lastFile || useEditorStore.getState().currentFile) return
-      // A persisted absolute path is never trusted directly. Reopening is only
-      // allowed when the native recent-files service issues a fresh grant.
-      const recent = await desktopApi.files.getRecent()
-      const grantedLastFile = recent.find((entry) => entry.path === lastFile)
-      if (!grantedLastFile) {
-        localStorage.removeItem('notepad-last-file')
-        return
-      }
-      await openGrantedFile(grantedLastFile.path).catch(() => {
-        localStorage.removeItem('notepad-last-file')
+      await applyColdStartSession({
+        restoredSession,
+        drainStartupFiles,
+        getRecentFiles: () => desktopApi.files.getRecent(),
+        openGrantedFile,
+        onHydrated: () => {
+          startupHydrated = true
+        },
       })
     })().catch((error: unknown) => {
       console.error('[startup-files] Failed to consume startup files', error)
