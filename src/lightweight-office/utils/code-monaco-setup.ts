@@ -1,4 +1,4 @@
-import * as monaco from 'monaco-editor'
+import * as monaco from './monaco-core'
 import { registerMonacoIdleTeardownHook } from './code-monaco-environment'
 
 let themesRegistered = false
