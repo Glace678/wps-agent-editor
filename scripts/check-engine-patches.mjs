@@ -114,6 +114,7 @@ for (const chunk of layoutChunks) {
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('if (listNumberingType === "none") markerText = "";')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
@@ -161,7 +162,14 @@ for (const chunk of converterChunks) {
       && source.includes('function resolveDocxFontFamilyStack(')
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
-      && source.includes('function injectTocFieldInstructionIntoContent('),
+      && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('var EAST_ASIAN_AND_CIRCLED_PAGE_NUMBER_FORMATS = [')
+      && source.includes('function formatEastAsianOrCircledNumber(')
+      && source.includes('function formatChineseCounting(')
+      && source.includes('function formatDecimalEnclosedCircle(')
+      && source.includes('function formatChicagoFootnote(')
+      && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
+      && source.includes('["CHINESENUM1", "chineseCounting"]'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }

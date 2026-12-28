@@ -957,3 +957,170 @@ export async function createMultiSectionA4Docx(): Promise<Uint8Array> {
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export interface CjkCircledNumberingDocxOptions {
+  footnoteNumFmt?: string
+  pageNumFmt?: string
+  footerPageInstr?: string
+}
+
+export async function createCjkCircledNumberingDocx(
+  options: CjkCircledNumberingDocxOptions = {},
+): Promise<Uint8Array> {
+  const footnoteNumFmt = options.footnoteNumFmt ?? 'decimalEnclosedCircle'
+  const pageNumFmt = options.pageNumFmt ?? 'chineseCounting'
+  const footerPageInstr = options.footerPageInstr ?? 'PAGE'
+  const zip = new JSZip()
+
+  const listDefs: Array<{ id: number; fmt: string; lvlText: string; labelA: string; labelB: string }> = [
+    { id: 1, fmt: 'chineseCounting', lvlText: '%1、', labelA: '中文计数项A', labelB: '中文计数项B' },
+    { id: 2, fmt: 'chineseCountingThousand', lvlText: '（%1）', labelA: '千位计数项A', labelB: '千位计数项B' },
+    { id: 3, fmt: 'chineseLegalSimplified', lvlText: '%1、', labelA: '中文大写项A', labelB: '中文大写项B' },
+    { id: 4, fmt: 'ideographTraditional', lvlText: '%1、', labelA: '天干编号项A', labelB: '天干编号项B' },
+    { id: 5, fmt: 'ideographZodiac', lvlText: '%1、', labelA: '地支编号项A', labelB: '地支编号项B' },
+    { id: 6, fmt: 'decimalEnclosedCircle', lvlText: '%1', labelA: '带圈数字项A', labelB: '带圈数字项B' },
+    { id: 7, fmt: 'decimalFullWidth', lvlText: '%1、', labelA: '全角数字项A', labelB: '全角数字项B' },
+    { id: 8, fmt: 'unknownCustomFormat', lvlText: '%1.', labelA: '未知格式项A', labelB: '未知格式项B' },
+    { id: 9, fmt: 'none', lvlText: '%1.', labelA: '无编号格式项A', labelB: '无编号格式项B' },
+    { id: 10, fmt: 'decimal', lvlText: '%1.', labelA: '对照数字项A', labelB: '对照数字项B' },
+  ]
+
+  const abstractNumsXml = listDefs.map((def) => `
+    <w:abstractNum w:abstractNumId="${def.id}">
+      <w:multiLevelType w:val="singleLevel"/>
+      <w:lvl w:ilvl="0">
+        <w:start w:val="1"/>
+        <w:numFmt w:val="${def.fmt}"/>
+        <w:lvlText w:val="${def.lvlText}"/>
+        <w:lvlJc w:val="left"/>
+        <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+      </w:lvl>
+    </w:abstractNum>`).join('')
+
+  const numsXml = listDefs.map((def) => `
+    <w:num w:numId="${def.id}">
+      <w:abstractNumId w:val="${def.id}"/>
+    </w:num>`).join('')
+
+  const listParagraphsXml = listDefs.map((def) => `
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${def.id}"/></w:numPr></w:pPr>
+      <w:r><w:t>${def.labelA}</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${def.id}"/></w:numPr></w:pPr>
+      <w:r><w:t>${def.labelB}</w:t></w:r>
+    </w:p>`).join('')
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+      <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>
+      <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+      <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+      <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+      <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+      <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('numbering.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      ${abstractNumsXml}
+      ${numsXml}
+    </w:numbering>`)
+  zip.folder('word')?.file('settings.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnotePr>
+        <w:numFmt w:val="${footnoteNumFmt}"/>
+        <w:footnote w:id="-1"/>
+        <w:footnote w:id="0"/>
+      </w:footnotePr>
+    </w:settings>`)
+  zip.folder('word')?.file('footnotes.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnote w:type="separator" w:id="-1">
+        <w:p><w:r><w:separator/></w:r></w:p>
+      </w:footnote>
+      <w:footnote w:type="continuationSeparator" w:id="0">
+        <w:p><w:r><w:continuationSeparator/></w:r></w:p>
+      </w:footnote>
+      <w:footnote w:id="1">
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+          <w:r><w:t xml:space="preserve"> 第一条脚注说明文本</w:t></w:r>
+        </w:p>
+      </w:footnote>
+      <w:footnote w:id="2">
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+          <w:r><w:t xml:space="preserve"> 第二条脚注说明文本</w:t></w:r>
+        </w:p>
+      </w:footnote>
+    </w:footnotes>`)
+  zip.folder('word')?.file('footer1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:p>
+        <w:pPr><w:jc w:val="center"/></w:pPr>
+        <w:r><w:t xml:space="preserve">第 </w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+        <w:r><w:instrText xml:space="preserve"> ${footerPageInstr} </w:instrText></w:r>
+        <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+        <w:r><w:t>1</w:t></w:r>
+        <w:r><w:fldChar w:fldCharType="end"/></w:r>
+        <w:r><w:t xml:space="preserve"> 页</w:t></w:r>
+      </w:p>
+    </w:ftr>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body>
+        <w:p>
+          <w:r><w:t>东亚与带圈编号全管线回归测试</w:t></w:r>
+        </w:p>
+        ${listParagraphsXml}
+        <w:p>
+          <w:r><w:t>正文引注甲</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>
+          <w:r><w:t>与正文引注乙</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="2"/></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:br w:type="page"/></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:t>第二页正文内容，用于验证中文页码跨页递增。</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:footerReference w:type="default" r:id="rId5"/>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:footer="720"/>
+          <w:pgNumType w:fmt="${pageNumFmt}"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="FootnoteReference">
+        <w:name w:val="footnote reference"/>
+        <w:rPr><w:vertAlign w:val="superscript"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
