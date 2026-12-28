@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { applyPatches, enablePatches, produce, produceWithPatches } from 'immer'
 import {
   api,
   defaultContext,
@@ -9,6 +10,7 @@ import {
   ensureSheetIndex,
   execFunctionGroup,
   execfunction,
+  filterPatch,
   getSheetIndex,
   groupValuesRefresh,
   setCellValue,
@@ -275,7 +277,123 @@ function run(): void {
   api.setSheetName(apiCtx, "O'Brien", { id: 'sheet-my-data' })
   assertSummaryAfterPrimaryRenames(apiCtx)
 
-  // 3. Verify both ESM and CJS @fortune-sheet/core bundles contain the patched helper
+  // 3. P3: Sheet rename undo/redo formula cache rebuild & cross-sheet patch ID resolution
+  enablePatches()
+  const p3BaseCtx = mountWorkbook([
+    {
+      id: 'sheet-1',
+      name: 'Sheet1',
+      order: 0,
+      celldata: [
+        { r: 0, c: 0, v: makeCell(10) },
+        { r: 1, c: 0, v: makeCell(20) },
+      ],
+    },
+    {
+      id: 'sheet-2',
+      name: 'Sheet2',
+      order: 1,
+      celldata: [{ r: 1, c: 2, v: makeCell(30, '=Sheet1!A1+Sheet1!A2') }],
+      calcChain: [{ r: 1, c: 2, id: 'sheet-2', func: [true, 30, '=Sheet1!A1+Sheet1!A2'] }],
+    },
+  ])
+  assert.equal(p3BaseCtx.currentSheetId, 'sheet-1')
+
+  const [renamedCtx, rawPatches, rawInversePatches] = produceWithPatches(p3BaseCtx, (draftCtx) => {
+    editSheetName(draftCtx, makeEditable('Sheet1', 'Sales Data'))
+  })
+  const renameHistory = {
+    patches: filterPatch(rawPatches),
+    inversePatches: filterPatch(rawInversePatches),
+    options: { id: p3BaseCtx.currentSheetId },
+  }
+  assert.equal(renamedCtx.luckysheetfile[0].name, 'Sales Data')
+  assert.equal(renamedCtx.luckysheetfile[1].data![1][2]?.f, "='Sales Data'!A1+'Sales Data'!A2")
+  assert.equal(
+    renamedCtx.formulaCache.formulaCellInfoMap?.['r1c2isheet-2']?.calc_funcStr,
+    "='Sales Data'!A1+'Sales Data'!A2",
+  )
+
+  // Undo rename via inversePatches + updateFormulaCache
+  const undoneCtx = applyPatches(renamedCtx, renameHistory.inversePatches)
+  undoneCtx.formulaCache.updateFormulaCache(undoneCtx, renameHistory, 'undo')
+  assert.equal(undoneCtx.luckysheetfile[0].name, 'Sheet1')
+  assert.equal(undoneCtx.luckysheetfile[1].data![1][2]?.f, '=Sheet1!A1+Sheet1!A2')
+  const undoneInfo = undoneCtx.formulaCache.formulaCellInfoMap?.['r1c2isheet-2']
+  assert.ok(undoneInfo, 'P3: Sheet2!C2 must remain in formulaCellInfoMap after rename undo')
+  assert.equal(undoneInfo.calc_funcStr, '=Sheet1!A1+Sheet1!A2')
+  assert.ok(
+    undoneInfo.formulaDependency.some((dep) => dep.sheetId === 'sheet-1'),
+    'P3: Sheet2!C2 dependency must point to sheet-1 after rename undo',
+  )
+
+  // Edit Sheet1!A1 = 50 after undo -> Sheet2!C2 must keep formula and recalculate to 70 (not #REF!)
+  const afterUndoEditCtx = produce(undoneCtx, (draftCtx) => {
+    editCellAndRecalc(draftCtx, 'sheet-1', 0, 0, 50)
+  })
+  assert.equal(afterUndoEditCtx.luckysheetfile[1].data![1][2]?.f, '=Sheet1!A1+Sheet1!A2')
+  assert.equal(afterUndoEditCtx.luckysheetfile[1].data![1][2]?.v, 70)
+
+  // Redo rename via patches + updateFormulaCache
+  const redoneCtx = applyPatches(undoneCtx, renameHistory.patches)
+  redoneCtx.formulaCache.updateFormulaCache(redoneCtx, renameHistory, 'redo')
+  assert.equal(redoneCtx.luckysheetfile[0].name, 'Sales Data')
+  assert.equal(redoneCtx.luckysheetfile[1].data![1][2]?.f, "='Sales Data'!A1+'Sales Data'!A2")
+  const redoneInfo = redoneCtx.formulaCache.formulaCellInfoMap?.['r1c2isheet-2']
+  assert.ok(redoneInfo, 'P3: Sheet2!C2 must remain in formulaCellInfoMap after rename redo')
+  assert.equal(redoneInfo.calc_funcStr, "='Sales Data'!A1+'Sales Data'!A2")
+  assert.ok(
+    redoneInfo.formulaDependency.some((dep) => dep.sheetId === 'sheet-1'),
+    'P3: Sheet2!C2 dependency must point to sheet-1 after rename redo',
+  )
+
+  // Edit Sales Data!A1 = 100 after redo -> Sheet2!C2 must keep renamed formula and recalculate to 120
+  const afterRedoEditCtx = produce(redoneCtx, (draftCtx) => {
+    editCellAndRecalc(draftCtx, 'sheet-1', 0, 0, 100)
+  })
+  assert.equal(afterRedoEditCtx.luckysheetfile[1].data![1][2]?.f, "='Sales Data'!A1+'Sales Data'!A2")
+  assert.equal(afterRedoEditCtx.luckysheetfile[1].data![1][2]?.v, 120)
+
+  // Cross-sheet patch without sheet-name change must resolve sheet ID from patch.path[1]
+  const crossSheetBase = mountWorkbook([
+    {
+      id: 'sheet-1',
+      name: 'Sheet1',
+      order: 0,
+      celldata: [{ r: 0, c: 0, v: makeCell(10) }],
+    },
+    {
+      id: 'sheet-2',
+      name: 'Sheet2',
+      order: 1,
+      celldata: [{ r: 1, c: 2, v: makeCell(30, '=Sheet1!A1*3') }],
+      calcChain: [{ r: 1, c: 2, id: 'sheet-2', func: [true, 30, '=Sheet1!A1*3'] }],
+    },
+  ])
+  const [crossEditedCtx, crossRawPatches, crossRawInverse] = produceWithPatches(
+    crossSheetBase,
+    (draftCtx) => {
+      draftCtx.luckysheetfile[1].data![1][2]!.f = '=Sheet1!A1*4'
+    },
+  )
+  const crossHistory = {
+    patches: filterPatch(crossRawPatches),
+    inversePatches: filterPatch(crossRawInverse),
+    options: { id: 'sheet-1' },
+  }
+  crossEditedCtx.formulaCache.updateFormulaCache(crossEditedCtx, crossHistory, 'redo')
+  assert.equal(
+    crossEditedCtx.formulaCache.formulaCellInfoMap?.['r1c2isheet-2']?.calc_funcStr,
+    '=Sheet1!A1*4',
+  )
+  const crossUndoneCtx = applyPatches(crossEditedCtx, crossHistory.inversePatches)
+  crossUndoneCtx.formulaCache.updateFormulaCache(crossUndoneCtx, crossHistory, 'undo')
+  assert.equal(
+    crossUndoneCtx.formulaCache.formulaCellInfoMap?.['r1c2isheet-2']?.calc_funcStr,
+    '=Sheet1!A1*3',
+  )
+
+  // 4. Verify both ESM and CJS @fortune-sheet/core and @fortune-sheet/react bundles contain the patches
   for (const distFile of ['index.esm.js', 'index.js']) {
     const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
     const source = readFileSync(bundlePath, 'utf8')
@@ -290,6 +408,22 @@ function run(): void {
     assert.ok(
       source.includes('function renameSheetReferences(ctx, oldName, newName)'),
       `${distFile} must include renameSheetReferences`,
+    )
+    assert.ok(
+      source.includes('var hasSheetNamePatch = changesHistory.some('),
+      `core ${distFile} must rebuild formulaCellInfoMap on sheet name patches`,
+    )
+    assert.ok(
+      source.includes('var patchSheetId = patch && Array.isArray(patch.path)'),
+      `core ${distFile} must resolve cross-sheet patch IDs from patch.path[1]`,
+    )
+
+    const reactBundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', distFile)
+    const reactSource = readFileSync(reactBundlePath, 'utf8')
+    assert.ok(
+      reactSource.includes('history.inversePatches.some(function (patch)')
+        && reactSource.includes('history.patches.some(function (patch)'),
+      `react ${distFile} must symmetrically handle sheet rename patches in handleUndo/handleRedo`,
     )
   }
 
