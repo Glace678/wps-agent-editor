@@ -46,6 +46,10 @@ pub(crate) struct WindowGuard {
     /// transition so a slow asynchronous `Focused(false)` visibility probe can
     /// never overwrite a newer `Focused(true)` or `Resized` state.
     occlusion_generations: HashMap<String, u64>,
+    /// Most-recently-focused window labels ordered from newest (index 0) to
+    /// oldest, used to route external opens and non-key menu actions when no
+    /// window is instantaneously focused.
+    focus_mru: Vec<String>,
     /// Set once a guarded quit/restart (or headless smoke mode) has been
     /// approved to terminate the process so `RunEvent::ExitRequested` lets
     /// `app.exit(0)` or `app.request_restart()` proceed without recursion.
@@ -339,6 +343,23 @@ impl WindowGuard {
         }
     }
 
+    /// Record that `label` just received native window focus, moving it to the
+    /// front of the MRU list without duplicating existing entries.
+    pub(crate) fn note_window_focused(&mut self, label: &str) {
+        if self.focus_mru.first().map(String::as_str) == Some(label) {
+            return;
+        }
+        self.focus_mru.retain(|item| item != label);
+        self.focus_mru.insert(0, label.to_owned());
+    }
+
+    /// Returns a snapshot of window labels ordered from most-recently-focused
+    /// to least-recently-focused so callers can resolve target windows without
+    /// holding the `WindowGuard` mutex across window queries.
+    pub(crate) fn focus_mru_snapshot(&self) -> Vec<String> {
+        self.focus_mru.clone()
+    }
+
     /// Returns a snapshot of currently occluded/hidden window labels so callers
     /// can check other windows' visibility without holding the `WindowGuard`
     /// lock across other `AppState` locks.
@@ -353,6 +374,7 @@ impl WindowGuard {
         self.close_confirmed.remove(label);
         self.occluded_windows.remove(label);
         self.occlusion_generations.remove(label);
+        self.focus_mru.retain(|item| item != label);
         if !self.quit.armed {
             return None;
         }
@@ -1110,6 +1132,43 @@ mod tests {
             guard.lock().confirm_quit("main"),
             Some(ExitMode::Exit),
             "existing window confirmation still completes exit normally"
+        );
+    }
+
+    #[test]
+    fn focus_mru_promotes_focused_window_and_clears_destroyed_windows() {
+        let mut guard = WindowGuard::default();
+        assert!(guard.focus_mru_snapshot().is_empty());
+
+        guard.note_window_focused("main");
+        guard.note_window_focused("window-2");
+        guard.note_window_focused("window-10");
+        assert_eq!(
+            guard.focus_mru_snapshot(),
+            vec![
+                "window-10".to_owned(),
+                "window-2".to_owned(),
+                "main".to_owned(),
+            ]
+        );
+
+        // Re-focusing an existing window moves it to the head without duplicates.
+        guard.note_window_focused("window-2");
+        guard.note_window_focused("window-2");
+        assert_eq!(
+            guard.focus_mru_snapshot(),
+            vec![
+                "window-2".to_owned(),
+                "window-10".to_owned(),
+                "main".to_owned(),
+            ]
+        );
+
+        // Destroying a window removes it from the MRU list while preserving order.
+        assert_eq!(guard.note_window_destroyed("window-2"), None);
+        assert_eq!(
+            guard.focus_mru_snapshot(),
+            vec!["window-10".to_owned(), "main".to_owned()]
         );
     }
 }

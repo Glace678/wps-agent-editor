@@ -119,6 +119,12 @@ pub fn run() {
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state
+                            .window_guard
+                            .lock()
+                            .note_window_focused(window.label());
+                    }
                     emit_window_occluded_if_generation(window, None, false);
                 } else {
                     // Querying `is_visible`/`is_minimized` dispatches onto the

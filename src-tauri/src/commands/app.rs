@@ -1287,33 +1287,73 @@ pub async fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResu
     Ok(success())
 }
 
-fn select_target_window_label<'a>(windows: &[(&'a str, bool)]) -> Option<&'a str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TargetWindowCandidate<'a> {
+    label: &'a str,
+    is_focused: bool,
+    is_minimized: bool,
+}
+
+fn select_target_window_label<'a, S: AsRef<str>>(
+    windows: &[TargetWindowCandidate<'a>],
+    focus_mru: &[S],
+) -> Option<&'a str> {
     windows
         .iter()
-        .find(|(_, focused)| *focused)
-        .map(|(label, _)| *label)
+        .find(|candidate| candidate.is_focused)
+        .map(|candidate| candidate.label)
+        .or_else(|| {
+            focus_mru.iter().find_map(|label| {
+                let label = label.as_ref();
+                windows
+                    .iter()
+                    .find(|candidate| candidate.label == label && !candidate.is_minimized)
+                    .map(|candidate| candidate.label)
+            })
+        })
+        .or_else(|| {
+            focus_mru.iter().find_map(|label| {
+                let label = label.as_ref();
+                windows
+                    .iter()
+                    .find(|candidate| candidate.label == label)
+                    .map(|candidate| candidate.label)
+            })
+        })
         .or_else(|| {
             windows
                 .iter()
-                .find(|(label, _)| *label == "main")
-                .map(|(label, _)| *label)
+                .find(|candidate| candidate.label == "main")
+                .map(|candidate| candidate.label)
         })
-        .or_else(|| windows.iter().map(|(label, _)| *label).min())
+        .or_else(|| windows.iter().map(|candidate| candidate.label).min())
 }
 
 pub(crate) fn target_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     let windows = app.webview_windows();
-    let candidates: Vec<(&str, bool)> = windows
+    if windows.is_empty() {
+        return None;
+    }
+    let focus_mru = app
+        .try_state::<AppState>()
+        .map(|state| state.window_guard.lock().focus_mru_snapshot())
+        .unwrap_or_default();
+    let candidates: Vec<TargetWindowCandidate<'_>> = windows
         .iter()
-        .map(|(label, window)| (label.as_str(), window.is_focused().unwrap_or(false)))
+        .map(|(label, window)| TargetWindowCandidate {
+            label: label.as_str(),
+            is_focused: window.is_focused().unwrap_or(false),
+            is_minimized: window.is_minimized().unwrap_or(false),
+        })
         .collect();
-    let chosen = select_target_window_label(&candidates)?;
+    let chosen = select_target_window_label(&candidates, &focus_mru)?;
     windows.get(chosen).cloned()
 }
 
-/// Notifies a single active window (preferring focused, then `main`, then any
-/// open window) that new recovery notices are ready to drain, preventing
-/// background windows from racing to empty the shared notice queue.
+/// Notifies a single active window (preferring focused, then most-recently-focused
+/// non-minimized, then most-recently-focused, then `main`, then any open window)
+/// that new recovery notices are ready to drain, preventing background windows
+/// from racing to empty the shared notice queue.
 pub(crate) fn emit_recovery_notices(app: &tauri::AppHandle) {
     let Some(window) = target_window(app) else {
         return;
@@ -2220,20 +2260,113 @@ mod tests {
     }
 
     #[test]
-    fn target_window_prefers_focused_then_main_then_any_open_window() {
+    fn select_target_window_label_prefers_focused_then_mru_then_main_then_lexicographical() {
+        let empty_mru: [&str; 0] = [];
+        let candidate = |label, is_focused, is_minimized| TargetWindowCandidate {
+            label,
+            is_focused,
+            is_minimized,
+        };
+
+        // Instantaneous focus always wins even when MRU has a different head.
         assert_eq!(
-            select_target_window_label(&[("main", false), ("document-2", true)]),
+            select_target_window_label(
+                &[
+                    candidate("main", false, false),
+                    candidate("document-2", true, false),
+                ],
+                &["main", "document-2"],
+            ),
             Some("document-2")
         );
+
+        // When no window is focused, skip minimized "main" in MRU and pick active "window-2".
         assert_eq!(
-            select_target_window_label(&[("document-2", false), ("main", false)]),
+            select_target_window_label(
+                &[
+                    candidate("main", false, true),
+                    candidate("window-2", false, false),
+                ],
+                &["main", "window-2"],
+            ),
+            Some("window-2")
+        );
+
+        // When all MRU windows are minimized, fall back to the newest surviving MRU entry.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("main", false, true),
+                    candidate("window-2", false, true),
+                ],
+                &["window-2", "main"],
+            ),
+            Some("window-2")
+        );
+
+        // After "main" is closed, "window-2" vs "window-10" routes by MRU instead of lexicographical order.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("window-10", false, false),
+                    candidate("window-2", false, false),
+                ],
+                &["window-2", "window-10"],
+            ),
+            Some("window-2")
+        );
+
+        // Destroyed windows are removed from WindowGuard MRU and never selected.
+        let mut guard = WindowGuard::default();
+        guard.note_window_focused("main");
+        guard.note_window_focused("window-10");
+        guard.note_window_focused("window-2");
+        assert_eq!(guard.note_window_destroyed("window-2"), None);
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("main", false, false),
+                    candidate("window-10", false, false),
+                ],
+                &guard.focus_mru_snapshot(),
+            ),
+            Some("window-10")
+        );
+
+        // Stale MRU labels that are no longer open are safely skipped.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("document-2", false, false),
+                    candidate("main", false, false),
+                ],
+                &["closed-window"],
+            ),
+            Some("main")
+        );
+
+        // Empty MRU preserves fallback to "main", then lexicographical minimum, then None.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("document-2", false, false),
+                    candidate("main", false, false),
+                ],
+                &empty_mru,
+            ),
             Some("main")
         );
         assert_eq!(
-            select_target_window_label(&[("document-2", false), ("document-1", false)]),
+            select_target_window_label(
+                &[
+                    candidate("document-2", false, false),
+                    candidate("document-1", false, false),
+                ],
+                &empty_mru,
+            ),
             Some("document-1")
         );
-        assert_eq!(select_target_window_label(&[]), None);
+        assert_eq!(select_target_window_label(&[], &empty_mru), None);
     }
 
     #[test]
