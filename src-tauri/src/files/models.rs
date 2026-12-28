@@ -113,6 +113,9 @@ pub struct FileOperationResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub recent: Option<Vec<RecentFile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub history_warning: Option<String>,
 }
 
 impl FileOperationResult {
@@ -123,6 +126,7 @@ impl FileOperationResult {
             path: None,
             grant_id: None,
             recent: None,
+            history_warning: None,
         }
     }
 }
@@ -135,6 +139,15 @@ pub enum FileDialogKind {
     All,
     Text,
     Presentation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFileFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

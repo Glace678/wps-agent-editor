@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
@@ -35,7 +35,7 @@ function formatSelectedProviderLabel(
   return t('providerSettings.enterApiKey')
 }
 
-export function AgentProviderPicker({
+export const AgentProviderPicker = memo(function AgentProviderPicker({
   id,
   ariaLabelledBy,
   providers,
@@ -55,7 +55,10 @@ export function AgentProviderPicker({
     () => searchProviderIndex(searchIndex, query).map(({ provider }) => provider),
     [query, searchIndex],
   )
-  const selectedProvider = providers.find((provider) => provider.id === value)
+  const selectedProvider = useMemo(
+    () => providers.find((provider) => provider.id === value),
+    [providers, value],
+  )
   const selectedLabel = formatSelectedProviderLabel(selectedProvider, loading, t)
 
   const {
@@ -98,12 +101,7 @@ export function AgentProviderPicker({
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                keyboard.focusOption(0)
-              }
-            }}
+            onKeyDown={keyboard.onSearchKeyDown}
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             placeholder={t('providerSettings.search')}
             aria-label={t('providerSettings.search')}
@@ -194,4 +192,4 @@ export function AgentProviderPicker({
       {popup}
     </>
   )
-}
+})
