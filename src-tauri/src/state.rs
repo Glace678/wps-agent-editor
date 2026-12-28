@@ -95,6 +95,7 @@ pub struct AppState {
     startup_files: parking_lot::Mutex<StartupFileQueue>,
     pub current_files:
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
+    current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
 }
 
@@ -139,6 +140,7 @@ impl AppState {
             recovery_notices,
             startup_files: parking_lot::Mutex::new(StartupFileQueue::default()),
             current_files: parking_lot::Mutex::new(HashMap::new()),
+            current_files_seq: parking_lot::Mutex::new(HashMap::new()),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
         })
     }
@@ -149,6 +151,17 @@ impl AppState {
         Self::new_with_dirs(app_data_dir, home_dir)
     }
 
+    /// Returns `true` when `seq` is strictly older than the highest sequence
+    /// number already committed for `window_label`. Unsequenced (`None`) calls
+    /// are never considered stale.
+    pub fn is_window_files_seq_stale(&self, window_label: &str, seq: Option<u64>) -> bool {
+        let Some(incoming) = seq else {
+            return false;
+        };
+        let seq_map = self.current_files_seq.lock();
+        matches!(seq_map.get(window_label), Some(&committed) if incoming < committed)
+    }
+
     /// Atomically replaces the set of open files tracked for `window_label`.
     /// Passing an empty list removes the window entry so closing the last tab
     /// immediately unblocks other windows.
@@ -157,17 +170,43 @@ impl AppState {
         window_label: &str,
         files: Vec<crate::files::models::GrantedPath>,
     ) {
+        let _ = self.set_window_open_files_with_seq(window_label, files, None);
+    }
+
+    /// Monotonic-sequence variant of [`Self::set_window_open_files`].
+    /// Computes canonical keys outside the `current_files` lock so zero disk
+    /// I/O occurs while the mutex is held. Returns `false` if `seq` is stale
+    /// and the write was silently ignored.
+    pub fn set_window_open_files_with_seq(
+        &self,
+        window_label: &str,
+        files: Vec<crate::files::models::GrantedPath>,
+        seq: Option<u64>,
+    ) -> bool {
+        let open_map = if files.is_empty() {
+            None
+        } else {
+            let mut map = HashMap::with_capacity(files.len());
+            for granted in files {
+                let key = simplified_canonical_key(Path::new(&granted.path));
+                map.insert(key, granted);
+            }
+            Some(map)
+        };
+
         let mut current = self.current_files.lock();
-        if files.is_empty() {
-            current.remove(window_label);
-            return;
+        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+            return false;
         }
-        let mut open_map = HashMap::with_capacity(files.len());
-        for granted in files {
-            let key = simplified_canonical_key(Path::new(&granted.path));
-            open_map.insert(key, granted);
+        match open_map {
+            Some(map) => {
+                current.insert(window_label.to_owned(), map);
+            }
+            None => {
+                current.remove(window_label);
+            }
         }
-        current.insert(window_label.to_owned(), open_map);
+        true
     }
 
     /// Compatibility helper for `documents_set_current_file`: merges `Some(file)`
@@ -178,9 +217,29 @@ impl AppState {
         window_label: &str,
         file: Option<crate::files::models::GrantedPath>,
     ) {
-        let mut current = self.current_files.lock();
-        if let Some(granted) = file {
+        let _ = self.set_window_current_file_with_seq(window_label, file, None);
+    }
+
+    /// Monotonic-sequence variant of [`Self::set_window_current_file`].
+    /// Computes the canonical key outside the `current_files` lock so zero
+    /// disk I/O occurs while the mutex is held. Returns `false` if `seq` is
+    /// stale and the write was silently ignored.
+    pub fn set_window_current_file_with_seq(
+        &self,
+        window_label: &str,
+        file: Option<crate::files::models::GrantedPath>,
+        seq: Option<u64>,
+    ) -> bool {
+        let entry = file.map(|granted| {
             let key = simplified_canonical_key(Path::new(&granted.path));
+            (key, granted)
+        });
+
+        let mut current = self.current_files.lock();
+        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+            return false;
+        }
+        if let Some((key, granted)) = entry {
             current
                 .entry(window_label.to_owned())
                 .or_default()
@@ -188,6 +247,50 @@ impl AppState {
         } else {
             current.remove(window_label);
         }
+        true
+    }
+
+    /// Atomically migrates `old_path` to `new_granted` in `window_label`'s
+    /// tracked open-file set after `files_rename` succeeds, preserving any
+    /// other open tabs in that window. Computes path keys outside the lock so
+    /// zero disk I/O occurs while `current_files` is locked.
+    pub fn migrate_window_renamed_file(
+        &self,
+        window_label: &str,
+        old_path: &Path,
+        new_granted: &crate::files::models::GrantedPath,
+    ) -> bool {
+        let old_key = simplified_canonical_key(old_path);
+        let old_raw = crate::files::path_key(dunce::simplified(old_path));
+        let new_key = simplified_canonical_key(Path::new(&new_granted.path));
+
+        let mut current = self.current_files.lock();
+        let Some(open_files) = current.get_mut(window_label) else {
+            return false;
+        };
+        let matched_keys: Vec<String> = open_files
+            .iter()
+            .filter_map(|(entry_key, granted)| {
+                let entry_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                if entry_key == &old_key
+                    || entry_key == &old_raw
+                    || entry_raw == old_key
+                    || entry_raw == old_raw
+                {
+                    Some(entry_key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if matched_keys.is_empty() {
+            return false;
+        }
+        for key in matched_keys {
+            open_files.remove(&key);
+        }
+        open_files.insert(new_key, new_granted.clone());
+        true
     }
 
     /// Returns `true` when another window currently has `path` open in any tab
@@ -202,11 +305,12 @@ impl AppState {
             if other_owner == owner {
                 return false;
             }
-            open_files.values().any(|granted| {
-                let open_path = Path::new(&granted.path);
-                let open_key = simplified_canonical_key(open_path);
-                let open_raw = crate::files::path_key(dunce::simplified(open_path));
-                open_key == target_key || open_raw == target_key || open_key == raw_key
+            open_files.iter().any(|(open_key, granted)| {
+                if open_key == &target_key || open_key == &raw_key {
+                    return true;
+                }
+                let open_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                open_raw == target_key || open_raw == raw_key
             })
         })
     }
@@ -255,11 +359,11 @@ impl AppState {
         };
         let (removed_current_files, remaining_current_file_keys, has_remaining_current_files) = {
             let mut current = self.current_files.lock();
+            self.current_files_seq.lock().remove(window_label);
             let removed = current.remove(window_label);
             let remaining_keys: HashSet<String> = current
                 .values()
-                .flat_map(|files| files.values())
-                .map(|granted| simplified_canonical_key(Path::new(&granted.path)))
+                .flat_map(|files| files.keys().cloned())
                 .collect();
             let has_remaining = current.values().any(|files| !files.is_empty());
             (removed, remaining_keys, has_remaining)
@@ -327,8 +431,8 @@ impl AppState {
             for (other_label, tabs) in current.iter() {
                 if is_active_other(other_label) && !tabs.is_empty() {
                     has_active = true;
-                    for granted in tabs.values() {
-                        active_keys.insert(simplified_canonical_key(Path::new(&granted.path)));
+                    for key in tabs.keys() {
+                        active_keys.insert(key.clone());
                     }
                 }
             }
@@ -362,6 +466,24 @@ impl AppState {
             }
         }
     }
+}
+
+fn accept_and_commit_seq(
+    seq_mutex: &parking_lot::Mutex<HashMap<String, u64>>,
+    window_label: &str,
+    seq: Option<u64>,
+) -> bool {
+    let Some(incoming) = seq else {
+        return true;
+    };
+    let mut seq_map = seq_mutex.lock();
+    if let Some(&committed) = seq_map.get(window_label) {
+        if incoming < committed {
+            return false;
+        }
+    }
+    seq_map.insert(window_label.to_owned(), incoming);
+    true
 }
 
 fn simplified_canonical_key(path: &Path) -> String {

@@ -1447,9 +1447,45 @@ async function main(): Promise<void> {
   agent.settleStreamingMessages(null, 'error')
   assert.equal(useAgentStore.getState().messages.peer[2]?.streamingRunId, undefined)
 
+async function testOpenFilesSyncMonotonicSeqContract(): Promise<void> {
+  const calls: Array<{ command: string; payload: Record<string, unknown> }> = []
+  configureTauriBindings({
+    channel: MockChannel,
+    listen: async () => () => undefined,
+    invoke: async <T>(command: string, args?: InvokeBody): Promise<T> => {
+      if (command === 'files_open') {
+        const path = (args as Record<string, unknown> | undefined)?.path
+        return { path, grantId: `grant:${String(path)}`, writable: true } as T
+      }
+      if (command === 'documents_set_current_file' || command === 'documents_set_open_files') {
+        calls.push({ command, payload: { ...(args as Record<string, unknown>) } })
+        return { success: true } as T
+      }
+      return { success: true } as T
+    },
+  })
+
+  await desktopApi.documents.setCurrentFile(null)
+  await desktopApi.documents.setOpenFiles([])
+  await desktopApi.documents.setCurrentFile(null)
+  await desktopApi.documents.setOpenFiles([], 100)
+  await desktopApi.documents.setCurrentFile(null)
+
+  assert.equal(calls.length, 5)
+  const seqs = calls.map((entry) => entry.payload.seq)
+  for (const value of seqs) {
+    assert.equal(typeof value, 'number')
+  }
+  assert.ok((seqs[0] as number) < (seqs[1] as number))
+  assert.ok((seqs[1] as number) < (seqs[2] as number))
+  assert.equal(seqs[3], 100)
+  assert.equal(seqs[4], 101)
+}
+
   await verifyWindowScopedTransportListen()
   await testSaveHistoryWarningContract()
   await testSelectSaveFileFilterContract()
+  await testOpenFilesSyncMonotonicSeqContract()
   console.log('Desktop Channel lifecycle checks passed')
 }
 

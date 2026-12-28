@@ -457,41 +457,80 @@ where
     Ok(())
 }
 
+async fn set_current_file_in_state<F, Fut>(
+    state: &AppState,
+    owner: &str,
+    path: Option<String>,
+    grant_id: Option<String>,
+    seq: Option<u64>,
+    resolve: F,
+) -> AppResult<()>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<crate::files::models::GrantedPath>>,
+{
+    if state.is_window_files_seq_stale(owner, seq) {
+        return Ok(());
+    }
+    if let Some(path) = path {
+        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
+        let granted = match resolve(path, grant_id).await {
+            Ok(granted) => granted,
+            Err(error) => {
+                if state.is_window_files_seq_stale(owner, seq) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        state.set_window_current_file_with_seq(owner, Some(granted), seq);
+    } else {
+        state.set_window_current_file_with_seq(owner, None, seq);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn documents_set_current_file(
     path: Option<String>,
     grant_id: Option<String>,
+    seq: Option<u64>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let owner = window.label().to_owned();
     let app = window.app_handle().clone();
-    if let Some(path) = path {
-        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
-        let granted = tokio::task::spawn_blocking(move || {
-            let state = app.state::<AppState>();
-            let granted = resolve_current_file_grant(&state.files.access, &owner, &path, grant_id)?;
-            if let Err(error) = state
-                .files
-                .access
-                .promote_save_dialog_to_current_document(&owner, &granted.grant_id)
-            {
-                log::warn!(
-                    "Failed to promote SaveDialog grant for active file {}: {}",
-                    granted.path,
-                    error
-                );
-            }
-            Ok::<_, AppError>(granted)
-        })
-        .await
-        .map_err(|error| {
-            AppError::internal(format!("Current file validation task failed: {error}"))
-        })??;
-        state.set_window_current_file(window.label(), Some(granted));
-    } else {
-        state.set_window_current_file(window.label(), None);
-    }
+    set_current_file_in_state(
+        &state,
+        window.label(),
+        path,
+        grant_id,
+        seq,
+        move |path, grant_id| async move {
+            crate::commands::files::run_blocking_file_task(
+                "Current file validation task",
+                move || {
+                    let state = app.state::<AppState>();
+                    let granted =
+                        resolve_current_file_grant(&state.files.access, &owner, &path, grant_id)?;
+                    if let Err(error) = state
+                        .files
+                        .access
+                        .promote_save_dialog_to_current_document(&owner, &granted.grant_id)
+                    {
+                        log::warn!(
+                            "Failed to promote SaveDialog grant for active file {}: {}",
+                            granted.path,
+                            error
+                        );
+                    }
+                    Ok(granted)
+                },
+            )
+            .await
+        },
+    )
+    .await?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -504,37 +543,92 @@ pub async fn documents_evict_idle_caches(
     Ok(serde_json::json!({ "success": true }))
 }
 
-pub(crate) fn set_open_files_for_owner(
+fn resolve_open_files_grants(
+    access: &crate::files::access::AccessRegistry,
     owner: &str,
     files: Vec<crate::files::models::PathAccessRequest>,
-    state: &AppState,
-) -> AppResult<()> {
+) -> AppResult<Vec<crate::files::models::GrantedPath>> {
     let mut resolved_files = Vec::with_capacity(files.len());
     for request in files {
-        let resolved = state.files.access.resolve(
-            owner,
-            &request.path,
-            &request.grant_id,
-            false,
-            Some(false),
-        )?;
+        let resolved =
+            access.resolve(owner, &request.path, &request.grant_id, false, Some(false))?;
         ensure_file_can_be_opened(&resolved)?;
         resolved_files.push(crate::files::models::GrantedPath {
             path: crate::files::path_string(&resolved)?,
             grant_id: request.grant_id,
         });
     }
+    Ok(resolved_files)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_open_files_for_owner(
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    state: &AppState,
+) -> AppResult<()> {
+    let resolved_files = resolve_open_files_grants(&state.files.access, owner, files)?;
     state.set_window_open_files(owner, resolved_files);
+    Ok(())
+}
+
+async fn set_open_files_in_state<F, Fut>(
+    state: &AppState,
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    seq: Option<u64>,
+    resolve: F,
+) -> AppResult<()>
+where
+    F: FnOnce(Vec<crate::files::models::PathAccessRequest>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<crate::files::models::GrantedPath>>>,
+{
+    if state.is_window_files_seq_stale(owner, seq) {
+        return Ok(());
+    }
+    let resolved_files = if files.is_empty() {
+        Vec::new()
+    } else {
+        match resolve(files).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if state.is_window_files_seq_stale(owner, seq) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        }
+    };
+    state.set_window_open_files_with_seq(owner, resolved_files, seq);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn documents_set_open_files(
     files: Vec<crate::files::models::PathAccessRequest>,
+    seq: Option<u64>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    set_open_files_for_owner(window.label(), files, &state)?;
+    let owner = window.label().to_owned();
+    let app = window.app_handle().clone();
+    set_open_files_in_state(
+        &state,
+        window.label(),
+        files,
+        seq,
+        move |files| async move {
+            crate::commands::files::run_blocking_file_task(
+                "Open files validation task",
+                move || {
+                    let state = app.state::<AppState>();
+                    resolve_open_files_grants(&state.files.access, &owner, files)
+                },
+            )
+            .await
+        },
+    )
+    .await?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -1734,5 +1828,189 @@ mod tests {
         // Passing an empty list clears the window's open set.
         set_open_files_for_owner("win-b", Vec::new(), &state).unwrap();
         assert!(!state.is_file_open_in_other_window("win-a", &file_a));
+    }
+
+    #[tokio::test]
+    async fn set_current_file_drops_stale_seq_completing_after_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let file_a = temp.path().join("slow-a.txt");
+        tokio::fs::write(&file_a, b"alpha").await.unwrap();
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let lock_free_during_resolve =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let state_slow = std::sync::Arc::clone(&state);
+        let lock_flag = std::sync::Arc::clone(&lock_free_during_resolve);
+        let path_a = grant_a.path.clone();
+        let grant_id_a = grant_a.grant_id.clone();
+
+        // Request 1: seq=1, Some(A) starts first but finishes late.
+        let slow_task = tokio::spawn(async move {
+            let state_for_resolver = std::sync::Arc::clone(&state_slow);
+            set_current_file_in_state(
+                &state_slow,
+                "win-1",
+                Some(path_a),
+                Some(grant_id_a),
+                Some(1),
+                move |path, grant_id| async move {
+                    let unlocked = state_for_resolver.current_files.try_lock().is_some();
+                    lock_flag.store(unlocked, std::sync::atomic::Ordering::SeqCst);
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    resolve_current_file_grant(
+                        &state_for_resolver.files.access,
+                        "win-1",
+                        &path,
+                        grant_id,
+                    )
+                },
+            )
+            .await
+        });
+
+        started_rx.await.unwrap();
+
+        // Request 2: seq=2, None arrives and commits while seq=1 is still resolving.
+        set_current_file_in_state(&state, "win-1", None, None, Some(2), |_, _| async move {
+            unreachable!("resolver must not run for None")
+        })
+        .await
+        .unwrap();
+
+        // Release slow seq=1 so it finishes after seq=2.
+        let _ = release_tx.send(());
+        slow_task.await.unwrap().unwrap();
+
+        assert!(
+            lock_free_during_resolve.load(std::sync::atomic::Ordering::SeqCst),
+            "current_files lock must not be held during path resolution"
+        );
+        assert!(
+            !state.current_files.lock().contains_key("win-1"),
+            "stale seq=1 Some(A) must not overwrite newer seq=2 None"
+        );
+        assert!(
+            !state.is_file_open_in_other_window("win-2", &canonical_a),
+            "other window must not be blocked after stale seq=1 is discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_open_files_drops_stale_seq_and_shares_seq_with_set_current_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let file_a = temp.path().join("tab-a.txt");
+        let file_b = temp.path().join("tab-b.txt");
+        tokio::fs::write(&file_a, b"alpha").await.unwrap();
+        tokio::fs::write(&file_b, b"beta").await.unwrap();
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&file_b).unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_b,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_slow = std::sync::Arc::clone(&state);
+        let req_a = vec![crate::files::models::PathAccessRequest {
+            path: grant_a.path.clone(),
+            grant_id: grant_a.grant_id.clone(),
+        }];
+
+        // Slow seq=1 set_open_files([A]).
+        let slow_open = tokio::spawn(async move {
+            let state_for_resolver = std::sync::Arc::clone(&state_slow);
+            set_open_files_in_state(
+                &state_slow,
+                "win-1",
+                req_a,
+                Some(1),
+                move |files| async move {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    resolve_open_files_grants(&state_for_resolver.files.access, "win-1", files)
+                },
+            )
+            .await
+        });
+
+        started_rx.await.unwrap();
+
+        // Faster seq=2 set_open_files([B]) commits first.
+        let req_b = vec![crate::files::models::PathAccessRequest {
+            path: grant_b.path.clone(),
+            grant_id: grant_b.grant_id.clone(),
+        }];
+        let access_ref = &state.files.access;
+        set_open_files_in_state(&state, "win-1", req_b, Some(2), move |files| async move {
+            resolve_open_files_grants(access_ref, "win-1", files)
+        })
+        .await
+        .unwrap();
+
+        let _ = release_tx.send(());
+        slow_open.await.unwrap().unwrap();
+
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_a));
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_b));
+
+        // Shared per-window seq: set_current_file with stale seq=1 must be ignored
+        // after set_open_files committed seq=2, and seq=3 None clears the window.
+        set_current_file_in_state(
+            &state,
+            "win-1",
+            Some(grant_a.path.clone()),
+            Some(grant_a.grant_id.clone()),
+            Some(1),
+            |_, _| async move { unreachable!("stale seq should short-circuit before resolver") },
+        )
+        .await
+        .unwrap();
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_a));
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_b));
+
+        set_current_file_in_state(&state, "win-1", None, None, Some(3), |_, _| async move {
+            unreachable!("resolver must not run for None")
+        })
+        .await
+        .unwrap();
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_b));
     }
 }
