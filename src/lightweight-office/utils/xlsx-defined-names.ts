@@ -1,7 +1,8 @@
 import type ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import type { Sheet } from '@fortune-sheet/core'
+import { rewriteFormulaSheetNames, type Sheet } from '@fortune-sheet/core'
 import { asArrayBuffer } from './xlsx-coordinates'
+import type { XlsxPreservedPartsSnapshot } from './xlsx-preserved-parts'
 import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
 
 export interface XlsxDefinedName {
@@ -31,6 +32,8 @@ export interface XlsxWorkbookMetadata {
   definedNames?: XlsxDefinedName[]
   /** Maps imported Fortune Sheet `sheet.id` -> original worksheet name for rename remapping. */
   importedSheetNames?: Record<string, string>
+  /** Snapshot of unmodeled OOXML parts for deterministic ZIP backfill on export. */
+  preservedParts?: XlsxPreservedPartsSnapshot
 }
 
 export interface ImportedSheetIdentity {
@@ -282,8 +285,15 @@ export function attachWorkbookMetadataToSheets(
   sheets: Sheet[],
   metadata: XlsxWorkbookMetadata | undefined,
 ): void {
-  if (!sheets.length || !metadata?.definedNames?.length) return
-  ;(sheets[0] as SheetWithWorkbookMetadata)[WORKBOOK_METADATA_CARRIER_KEY] = metadata
+  if (!sheets.length) {
+    return
+  }
+  if (!metadata?.definedNames?.length && !metadata?.preservedParts) {
+    return
+  }
+  for (const sheet of sheets) {
+    ;(sheet as SheetWithWorkbookMetadata)[WORKBOOK_METADATA_CARRIER_KEY] = metadata
+  }
 }
 
 export function extractWorkbookMetadataFromSheets(
@@ -304,127 +314,33 @@ export function resolveWorkbookMetadata(
   explicitDefinedNames?: XlsxDefinedName[],
 ): XlsxWorkbookMetadata | undefined {
   const carrier = extractWorkbookMetadataFromSheets(sheets)
-  const definedNames = explicitDefinedNames ?? explicitMetadata?.definedNames ?? carrier?.definedNames
-  const importedSheetNames = explicitMetadata?.importedSheetNames ?? carrier?.importedSheetNames
-  if (!definedNames?.length) return undefined
+  const definedNames = explicitDefinedNames ?? carrier?.definedNames ?? explicitMetadata?.definedNames
+  const importedSheetNames = carrier?.importedSheetNames ?? explicitMetadata?.importedSheetNames
+  const preservedParts = carrier?.preservedParts ?? explicitMetadata?.preservedParts
+  if (!definedNames?.length && !preservedParts) {
+    return undefined
+  }
   return {
-    definedNames,
+    ...(definedNames?.length ? { definedNames } : {}),
     ...(importedSheetNames ? { importedSheetNames } : {}),
+    ...(preservedParts ? { preservedParts } : {}),
   }
 }
 
-function formatExcelSheetPrefix(sheetName: string): string {
-  // Quote sheet names containing spaces, punctuation, leading digits, or A1/R1C1-like tokens.
-  const needsQuotes = !/^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_.\u00A0-\uFFFF]*$/.test(sheetName)
-    || /^[A-Za-z]{1,3}\d+$/.test(sheetName)
-    || /^[Rr]\d*[Cc]\d*$/.test(sheetName)
-  if (!needsQuotes) return sheetName
-  return `'${sheetName.replace(/'/g, "''")}'`
-}
-
-function isFormulaBoundaryChar(ch: string | undefined): boolean {
-  if (!ch) return true
-  return !/[A-Za-z0-9_.$'\u00A0-\uFFFF]/.test(ch)
-}
-
 /**
- * Rewrite worksheet name prefixes (`OldName!` or `'Old Name'!`) in a defined
- * name formula when sheets were renamed before export, skipping string literals.
+ * Rewrite single-sheet (`OldName!` / `'Old Name'!`) and 3D cross-sheet
+ * (`Start:End!` / `'Start:End'!`) worksheet prefixes in a defined name formula
+ * when sheets were renamed or deleted before export, delegating to the unified
+ * `@fortune-sheet/core` lexer/formatter.
  */
 function rewriteSheetNamesInFormula(
   formula: string,
   renamedSheets: ReadonlyMap<string, string>,
+  deletedSheetNames?: ReadonlySet<string>,
 ): string {
-  if (renamedSheets.size === 0 || !formula.includes('!')) return formula
-
-  const renamedByLower = new Map<string, string>()
-  for (const [oldName, newName] of renamedSheets.entries()) {
-    renamedByLower.set(oldName.toLowerCase(), newName)
-  }
-
-  let out = ''
-  let i = 0
-  const len = formula.length
-
-  while (i < len) {
-    const ch = formula[i]
-
-    // Skip double-quoted Excel string literals ("...""...").
-    if (ch === '"') {
-      const start = i
-      i += 1
-      while (i < len) {
-        if (formula[i] === '"') {
-          if (formula[i + 1] === '"') {
-            i += 2
-            continue
-          }
-          i += 1
-          break
-        }
-        i += 1
-      }
-      out += formula.slice(start, i)
-      continue
-    }
-
-    // Handle single-quoted sheet names: 'Old ''Name'''!
-    if (ch === '\'') {
-      const start = i
-      let j = i + 1
-      let unescaped = ''
-      let closed = false
-      while (j < len) {
-        if (formula[j] === '\'') {
-          if (formula[j + 1] === '\'') {
-            unescaped += '\''
-            j += 2
-            continue
-          }
-          closed = true
-          j += 1
-          break
-        }
-        unescaped += formula[j]
-        j += 1
-      }
-      if (closed && formula[j] === '!') {
-        const replacement = renamedByLower.get(unescaped.toLowerCase())
-        if (replacement !== undefined) {
-          out += `${formatExcelSheetPrefix(replacement)}!`
-          i = j + 1
-          continue
-        }
-      }
-      out += formula.slice(start, j)
-      i = j
-      continue
-    }
-
-    // Handle unquoted sheet names at token boundaries: OldName!
-    if (isFormulaBoundaryChar(i > 0 ? formula[i - 1] : undefined)) {
-      let matched = false
-      for (const [oldName, newName] of renamedSheets.entries()) {
-        const end = i + oldName.length
-        if (
-          end < len
-          && formula[end] === '!'
-          && formula.slice(i, end).toLowerCase() === oldName.toLowerCase()
-        ) {
-          out += `${formatExcelSheetPrefix(newName)}!`
-          i = end + 1
-          matched = true
-          break
-        }
-      }
-      if (matched) continue
-    }
-
-    out += ch
-    i += 1
-  }
-
-  return out
+  return rewriteFormulaSheetNames(formula, renamedSheets, {
+    deletedSheetNames,
+  })
 }
 
 function serializeDefinedNameXml(entry: XlsxDefinedName): string {
@@ -458,6 +374,7 @@ function resolveDefinedNamesForExport(
   const idToNewIndex = new Map<string, number>()
   const nameToNewIndex = new Map<string, number>()
   const renamedSheets = new Map<string, string>()
+  const survivingOriginalNames = new Set<string>()
   const copiedSheets: Array<{
     index: number
     sheet: Sheet
@@ -471,8 +388,11 @@ function resolveDefinedNamesForExport(
     if (sheet.id) {
       idToNewIndex.set(sheet.id, index)
       const originalName = metadata?.importedSheetNames?.[sheet.id]
-      if (originalName && exportedName && originalName !== exportedName) {
-        renamedSheets.set(originalName, exportedName)
+      if (originalName) {
+        survivingOriginalNames.add(originalName.toLowerCase())
+        if (exportedName && originalName !== exportedName) {
+          renamedSheets.set(originalName, exportedName)
+        }
       }
     }
     const copiedFromSheetId = (sheet as SheetWithWorkbookMetadata)[COPIED_FROM_SHEET_ID_KEY]
@@ -492,6 +412,18 @@ function resolveDefinedNamesForExport(
     }
   }
 
+  const deletedSheetNames = new Set<string>()
+  if (metadata?.importedSheetNames) {
+    for (const [sheetId, originalName] of Object.entries(metadata.importedSheetNames)) {
+      if (!idToNewIndex.has(sheetId) && originalName) {
+        const lower = originalName.toLowerCase()
+        if (!survivingOriginalNames.has(lower)) {
+          deletedSheetNames.add(lower)
+        }
+      }
+    }
+  }
+
   const resolved: XlsxDefinedName[] = []
   const seenKeys = new Set<string>()
 
@@ -506,14 +438,15 @@ function resolveDefinedNamesForExport(
         const byId = idToNewIndex.get(raw.localSheetRefId)
         if (byId !== undefined) {
           remappedLocalSheetId = byId
-        } else if (raw.localSheetRefName) {
-          const byName = nameToNewIndex.get(raw.localSheetRefName.toLowerCase())
-          if (byName !== undefined) {
-            remappedLocalSheetId = byName
-          } else {
-            // Scoped worksheet was deleted; drop rather than writing an invalid index.
-            continue
-          }
+        } else {
+          // Scoped worksheet was deleted; drop strictly by sheet ID without
+          // falling back to localSheetRefName (which would rebind on rename).
+          continue
+        }
+      } else if (raw.localSheetRefName) {
+        const byName = nameToNewIndex.get(raw.localSheetRefName.toLowerCase())
+        if (byName !== undefined) {
+          remappedLocalSheetId = byName
         } else {
           continue
         }
@@ -532,7 +465,7 @@ function resolveDefinedNamesForExport(
     if (seenKeys.has(dedupeKey)) continue
     seenKeys.add(dedupeKey)
 
-    const formula = rewriteSheetNamesInFormula(rawFormula, renamedSheets)
+    const formula = rewriteSheetNamesInFormula(rawFormula, renamedSheets, deletedSheetNames)
     resolved.push({
       ...raw,
       name,
@@ -572,7 +505,12 @@ function resolveDefinedNamesForExport(
         if (sourceNameForRewrite && sourceNameForRewrite !== copyInfo.exportedName) {
           cloneRenameMap.set(sourceNameForRewrite, copyInfo.exportedName)
         }
-        const formula = rewriteSheetNamesInFormula(rawFormula, cloneRenameMap)
+        let cloneDeletedSheetNames = deletedSheetNames
+        if (sourceNameForRewrite && deletedSheetNames.has(sourceNameForRewrite.toLowerCase())) {
+          cloneDeletedSheetNames = new Set(deletedSheetNames)
+          cloneDeletedSheetNames.delete(sourceNameForRewrite.toLowerCase())
+        }
+        const formula = rewriteSheetNamesInFormula(rawFormula, cloneRenameMap, cloneDeletedSheetNames)
         resolved.push({
           ...raw,
           name,

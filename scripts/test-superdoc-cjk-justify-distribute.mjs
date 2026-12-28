@@ -24,7 +24,8 @@ function extractBetween(source, startMarker, endMarker, label) {
   return source.slice(start, end)
 }
 
-function buildConverterHarness(source) {
+function buildConverterHarness(rawSource) {
+  const source = rawSource.replace(/\r\n/g, '\n')
   const justifyBlock = extractBetween(
     source,
     'const SPACE_CHARS = ',
@@ -49,7 +50,8 @@ function buildConverterHarness(source) {
   return factory()
 }
 
-function buildLayoutHarness(layoutSource, converterHelpers) {
+function buildLayoutHarness(rawLayoutSource, converterHelpers) {
+  const layoutSource = rawLayoutSource.replace(/\r\n/g, '\n')
   const cjkBlock = extractBetween(
     layoutSource,
     'var isCjkCodePoint = ',
