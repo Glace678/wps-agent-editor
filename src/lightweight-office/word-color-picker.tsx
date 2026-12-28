@@ -3,6 +3,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { ArrowLeft, Palette, RotateCcw } from 'lucide-react'
 import type { Editor } from '@superdoc-dev/react'
 import type { LanguageCode } from '../lib/i18n'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import {
   ExcelCircularColorPicker,
   hexToRgb,
@@ -73,6 +75,7 @@ export interface WordFontColorPickerProps {
   language?: LanguageCode
   onApply: (color: string) => void
   onReset: () => void
+  onClose?: () => void
   onModeChange?: (customOpen: boolean) => void
 }
 
@@ -82,6 +85,7 @@ export function WordFontColorPicker({
   language,
   onApply,
   onReset,
+  onClose,
   onModeChange,
 }: WordFontColorPickerProps) {
   const labels = useMemo(() => getWordColorPickerLabels(language), [language])
@@ -107,7 +111,15 @@ export function WordFontColorPicker({
       onPointerDown={(event) => event.stopPropagation()}
       onMouseDown={(event) => event.stopPropagation()}
       onClick={(event) => event.stopPropagation()}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (!isImeComposing(event) && event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          onClose?.()
+          return
+        }
+        event.stopPropagation()
+      }}
     >
       {!customOpen ? (
         <>
@@ -181,6 +193,7 @@ export function WordFontColorPicker({
             initialColor={selectedColor}
             onConfirm={onApply}
             onReset={onReset}
+            onClose={onClose}
           />
         </>
       )}
@@ -278,11 +291,32 @@ export function installWordFontColorPicker({
     return toolbarRoot.contains(trigger) || Boolean(trigger.closest('.word-editor-panel'))
   }
 
+  const scheduleEditorFocus = () => {
+    const restore = () => {
+      if (hasOpenModalDialog()) return
+      const editor = getActiveEditor()
+      const editorDom = (editor as unknown as { view?: { dom?: HTMLElement | null } })?.view?.dom
+      const target = (editorDom?.isConnected ? editorDom : null)
+        ?? toolbarRoot?.closest('.word-editor-panel')?.querySelector<HTMLElement>('.ProseMirror')
+        ?? document.querySelector<HTMLElement>('.word-editor-panel .ProseMirror')
+        ?? document.querySelector<HTMLElement>('.ProseMirror')
+      if (target?.isConnected) {
+        target.focus({ preventScroll: true })
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(restore)
+    } else {
+      queueMicrotask(restore)
+    }
+  }
+
   const closeMenu = (menu: HTMLElement, item = findColorItem(toolbar)) => {
     if (item?.expand && typeof item.expand === 'object') item.expand.value = false
     else {
       menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     }
+    scheduleEditorFocus()
   }
 
   const applyColor = (menu: HTMLElement, value: string) => {
@@ -387,10 +421,10 @@ export function installWordFontColorPicker({
   }
 
   const cleanupClosedMenus = () => {
-    for (const state of mounted.values()) {
-      if (!state.menu.isConnected) {
+    for (const state of [...mounted.values()]) {
+      if (!state.menu.isConnected || !isVisibleMenu(state.menu)) {
         disposeMenu(state)
-      } else if (isVisibleMenu(state.menu)) {
+      } else {
         // Vue can reconcile the render-only slot after a toolbar state update.
         // Move the existing root into the newest host so HSV state survives.
         syncMountedMenu(state)
@@ -523,6 +557,7 @@ export function installWordFontColorPicker({
         language={language}
         onApply={(color) => applyColor(menu, color)}
         onReset={() => resetColor(menu)}
+        onClose={() => closeMenu(menu)}
         onModeChange={() => {
           requestAnimationFrame(() => repositionMenu(menu))
         }}

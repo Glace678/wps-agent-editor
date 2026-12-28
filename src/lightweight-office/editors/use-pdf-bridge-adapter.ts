@@ -1,20 +1,35 @@
 import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import type {
+  PdfVirtualAnnotationBlock,
+  PdfVirtualBodyParagraphBlock,
+  PdfVirtualSnapshot,
+} from '@/types/document'
 import {
   documentBridge,
   type DocumentEditResult,
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
 } from '../agent/document-bridge'
-import type { MuPdfWorkerClient } from '../pdf/mupdf-client'
+import {
+  applyTextRanges,
+  filterPdfCandidatesByAnchors,
+  findPdfTextMatches,
+  selectPdfMatchCandidates,
+  type PdfTextMatchRange,
+} from '../agent/virtual-batch-state'
+import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import type {
   PdfAuxFontPayload,
   PdfBatchReplaceStep,
   PdfExtractTextOptions,
+  PdfFontDescriptor,
   PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfNormalizedRect,
   PdfPageInfo,
+  PdfReviewAnnotationRecord,
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfTextParagraph,
@@ -25,26 +40,42 @@ import { computeBodyLetterSpacingPt } from '../pdf/pdf-text-layout'
 import { fontDescriptor } from '../pdf/pdf-viewer-utils'
 import { DEFAULT_OFFICE_FONT_FAMILY, type SystemFontFace } from '../utils/system-fonts'
 
-type PdfAdapterAnnotation = PdfTextAnnotationRecord | Omit<PdfImageAnnotationRecord, 'previewPng'>
+type PdfAdapterAnnotation =
+  | PdfTextAnnotationRecord
+  | Omit<PdfImageAnnotationRecord, 'previewPng'>
+  | PdfReviewAnnotationRecord
+
+export interface PdfBodyDraftGuardEntry {
+  pageIndex?: number
+  annotation?: { pageIndex: number; rect?: PdfNormalizedRect }
+  redactionRect?: PdfNormalizedRect
+  redactionRects?: readonly PdfNormalizedRect[]
+}
 
 export interface UsePdfBridgeAdapterOptions {
   filePath: string
   pages: PdfPageInfo[]
   canAnnotate: boolean
+  canEdit?: boolean
+  canCopy?: boolean
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   pagesRef: MutableRefObject<PdfPageInfo[]>
   currentPageRef: MutableRefObject<number>
   annotationsRef: MutableRefObject<PdfAdapterAnnotation[]>
-  bodyDraftsRef?: { readonly current: ReadonlyMap<string, unknown> }
+  bodyDraftsRef?: { readonly current: ReadonlyMap<string, PdfBodyDraftGuardEntry> }
   editEpochRef: MutableRefObject<number>
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
   bodyEditedPagesRef: MutableRefObject<Set<number>>
   forcedRerenderRef: MutableRefObject<Set<number>>
   textLayersRef: MutableRefObject<Map<number, PdfTextLayer>>
+  renderTargetsRef?: { readonly current: ReadonlySet<number> }
+  refreshTextLayer?: (client: MuPdfWorkerClient, pageIndex: number, priority?: 'high' | 'low') => void
   setTextLayerVersion: Dispatch<SetStateAction<number>>
   setRenderDispatchTick: Dispatch<SetStateAction<number>>
   applyMutationResult: (result: PdfMutationResult) => void
+  setDirty?: (dirty: boolean) => void
+  onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
   eligibleFontFaces: SystemFontFace[]
   selectFontFace: (family: string, bold: boolean, italic: boolean) => SystemFontFace
   upsertText: (client: MuPdfWorkerClient, record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
@@ -53,87 +84,15 @@ export interface UsePdfBridgeAdapterOptions {
     record: PdfTextAnnotationRecord,
     apply: (primaryBytes?: ArrayBuffer, auxFonts?: PdfAuxFontPayload[]) => Promise<T>,
   ) => Promise<T>
-}
-
-function normalizeFuzzyChar(ch: string): string {
-  if (ch === '\u201C' || ch === '\u201D') return '"'
-  if (ch === '\u2018' || ch === '\u2019') return "'"
-  if (ch === '\u2013' || ch === '\u2014') return '-'
-  return ch
-}
-
-function buildFuzzyIndex(value: string): {
-  norm: string
-  rawStarts: number[]
-  rawEnds: number[]
-} {
-  let norm = ''
-  const rawStarts: number[] = []
-  const rawEnds: number[] = []
-  let i = 0
-  while (i < value.length) {
-    const ch = value[i]
-    if (ch === ' ' || ch === '\t' || ch === '\u00A0') {
-      const start = i
-      while (i < value.length && (value[i] === ' ' || value[i] === '\t' || value[i] === '\u00A0')) {
-        i += 1
-      }
-      norm += ' '
-      rawStarts.push(start)
-      rawEnds.push(i)
-    } else {
-      norm += normalizeFuzzyChar(ch)
-      rawStarts.push(i)
-      rawEnds.push(i + 1)
-      i += 1
-    }
-  }
-  return { norm, rawStarts, rawEnds }
-}
-
-interface TextMatchRange {
-  start: number
-  end: number
-}
-
-function findPdfTextMatches(source: string, search: string): TextMatchRange[] {
-  if (!search) return []
-  const exactRanges: TextMatchRange[] = []
-  let exactCursor = 0
-  while (exactCursor <= source.length - search.length) {
-    const found = source.indexOf(search, exactCursor)
-    if (found < 0) break
-    exactRanges.push({ start: found, end: found + search.length })
-    exactCursor = found + search.length
-  }
-  if (exactRanges.length > 0) return exactRanges
-
-  const { norm: normSource, rawStarts, rawEnds } = buildFuzzyIndex(source)
-  const { norm: normSearch } = buildFuzzyIndex(search)
-  if (!normSearch) return []
-  const fuzzyRanges: TextMatchRange[] = []
-  let cursor = 0
-  while (cursor <= normSource.length - normSearch.length) {
-    const found = normSource.indexOf(normSearch, cursor)
-    if (found < 0) break
-    const endIdx = found + normSearch.length - 1
-    fuzzyRanges.push({ start: rawStarts[found], end: rawEnds[endIdx] })
-    cursor = found + normSearch.length
-  }
-  return fuzzyRanges
-}
-
-function applyTextRanges(source: string, ranges: TextMatchRange[], replace: string): string {
-  if (ranges.length === 0) return source
-  let out = ''
-  let prev = 0
-  for (const range of ranges) {
-    out += source.slice(prev, range.start)
-    out += replace
-    prev = range.end
-  }
-  out += source.slice(prev)
-  return out
+  withWorkerBatchTextFonts?: <T>(
+    owner: object,
+    records: readonly PdfTextAnnotationRecord[],
+    apply: (
+      bytesByFontId: ReadonlyMap<string, ArrayBuffer>,
+      auxDescriptorsByRecord: ReadonlyMap<PdfTextAnnotationRecord, readonly PdfFontDescriptor[]>,
+    ) => Promise<T>,
+  ) => Promise<T>
+  goToPage?: (page: number) => void
 }
 
 /**
@@ -184,7 +143,7 @@ function spanStyleWithoutSpaceWidth(span: PdfTextSpan | undefined): Omit<PdfText
 export function remapPdfLineSpans(
   source: string,
   lineSpans: PdfTextSpan[][] | undefined,
-  ranges: TextMatchRange[],
+  ranges: readonly PdfTextMatchRange[],
   replace: string,
 ): PdfTextSpan[][] | undefined {
   if (!lineSpans || lineSpans.length === 0) return undefined
@@ -291,6 +250,42 @@ function rectsOverlap(a: PdfNormalizedRect, b: PdfNormalizedRect): boolean {
   )
 }
 
+function collectActiveDraftRectsForPage(
+  bodyDrafts: ReadonlyMap<string, PdfBodyDraftGuardEntry> | undefined,
+  pageIndex: number,
+): PdfNormalizedRect[] {
+  if (!bodyDrafts || bodyDrafts.size === 0) return []
+  const rects: PdfNormalizedRect[] = []
+  for (const draft of bodyDrafts.values()) {
+    if (!draft || typeof draft !== 'object') continue
+    const draftPageIndex = typeof draft.pageIndex === 'number'
+      ? draft.pageIndex
+      : draft.annotation?.pageIndex
+    if (draftPageIndex !== pageIndex) continue
+    if (Array.isArray(draft.redactionRects) && draft.redactionRects.length > 0) {
+      for (const rect of draft.redactionRects) {
+        if (rect) rects.push(rect)
+      }
+    } else if (draft.redactionRect) {
+      rects.push(draft.redactionRect)
+    } else if (draft.annotation?.rect) {
+      rects.push(draft.annotation.rect)
+    }
+  }
+  return rects
+}
+
+function paragraphOverlapsDrafts(
+  paragraph: PdfTextParagraph,
+  draftRects: readonly PdfNormalizedRect[],
+): boolean {
+  if (draftRects.length === 0) return false
+  const paraRects: readonly PdfNormalizedRect[] = paragraph.lines.length > 0
+    ? paragraph.lines
+    : [paragraph]
+  return paraRects.some((pRect) => draftRects.some((dRect) => rectsOverlap(pRect, dRect)))
+}
+
 export function computeNonOverlappingInsertRect(
   existingRects: readonly PdfNormalizedRect[],
   options: { position: 'cursor' | 'start' | 'end'; width: number; height: number },
@@ -331,14 +326,6 @@ export function computeNonOverlappingInsertRect(
   return normalizePdfRect({ x, y, width, height })
 }
 
-interface PdfReplaceCandidate {
-  occurrence: number
-  blockIndex: number
-  page: number
-  source: 'annotation' | 'body'
-  snippet: string
-}
-
 type PdfMatchCandidate =
   | {
       kind: 'annotation'
@@ -359,35 +346,11 @@ type PdfMatchCandidate =
       end: number
     }
 
-function filterPdfCandidatesByAnchors(
-  candidates: PdfMatchCandidate[],
-  before?: string,
-  after?: string,
-): PdfMatchCandidate[] {
-  if (!before && !after) return candidates
-  const normBefore = before ? buildFuzzyIndex(before).norm : ''
-  const normAfter = after ? buildFuzzyIndex(after).norm : ''
-  return candidates.filter((candidate) => {
-    if (before) {
-      const left = candidate.sourceText.slice(Math.max(0, candidate.start - before.length - 48), candidate.start)
-      if (!left.includes(before) && !buildFuzzyIndex(left).norm.includes(normBefore)) return false
-    }
-    if (after) {
-      const right = candidate.sourceText.slice(
-        candidate.end,
-        Math.min(candidate.sourceText.length, candidate.end + after.length + 48),
-      )
-      if (!right.includes(after) && !buildFuzzyIndex(right).norm.includes(normAfter)) return false
-    }
-    return true
-  })
-}
-
 type PlannedPdfMutation =
   | {
       kind: 'annotation'
       annot: PdfTextAnnotationRecord
-      ranges: TextMatchRange[]
+      ranges: PdfTextMatchRange[]
       next: string
       count: number
       pageIndex: number
@@ -396,7 +359,7 @@ type PlannedPdfMutation =
       kind: 'body'
       pageIndex: number
       paragraph: PdfTextParagraph
-      ranges: TextMatchRange[]
+      ranges: PdfTextMatchRange[]
       next: string
       count: number
     }
@@ -431,31 +394,119 @@ async function loadTextLayerForBridge(
   }
 }
 
+export const PDF_EXTRACT_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+export interface PdfCachedExtractEntry {
+  client: MuPdfWorkerClient
+  epoch: number
+  text: string
+  lastAccessedAt: number
+}
+
+const pdfExtractTextEncoder = new TextEncoder()
+let nextPdfExtractCacheParticipantSeq = 0
+
+function isWithinPdfExtractCacheLimit(text: string): boolean {
+  // Every UTF-16 code unit encodes to at least 1 and at most 3 UTF-8 bytes
+  // (surrogate pairs are 2 code units -> 4 UTF-8 bytes = 2 bytes/unit).
+  if (text.length > PDF_EXTRACT_CACHE_MAX_BYTES) return false
+  if (text.length * 3 <= PDF_EXTRACT_CACHE_MAX_BYTES) return true
+  return pdfExtractTextEncoder.encode(text).byteLength <= PDF_EXTRACT_CACHE_MAX_BYTES
+}
+
+export function registerPdfExtractCacheEviction(
+  cachedExtractRef: MutableRefObject<PdfCachedExtractEntry | null>,
+  filePath: string,
+): () => void {
+  nextPdfExtractCacheParticipantSeq += 1
+  const participantId = `pdfBridgeExtractCache:${nextPdfExtractCacheParticipantSeq}:${filePath}`
+  return registerCacheEvictionParticipant({
+    id: participantId,
+    evictIdle: (maxAgeMs: number, now: number = Date.now()): number => {
+      const entry = cachedExtractRef.current
+      if (!entry) return 0
+      if (now - entry.lastAccessedAt >= maxAgeMs) {
+        cachedExtractRef.current = null
+        return 1
+      }
+      return 0
+    },
+    clear: () => {
+      cachedExtractRef.current = null
+    },
+  })
+}
+
+const FALLBACK_MAX_TEXT_LAYERS = 20
+
 export function createPdfBridgeAdapter(
   getOptions: () => UsePdfBridgeAdapterOptions,
-  cachedExtractRef: MutableRefObject<{ client: MuPdfWorkerClient; epoch: number; text: string } | null> = { current: null },
+  cachedExtractRef: MutableRefObject<PdfCachedExtractEntry | null> = { current: null },
 ): PdfDocumentBridgeAdapter {
   const refreshPage = (client: MuPdfWorkerClient, pageIndex: number) => {
-    const { bodyEditedPagesRef, forcedRerenderRef, textLayersRef, clientRef, setTextLayerVersion, setRenderDispatchTick } = getOptions()
+    const {
+      bodyEditedPagesRef,
+      forcedRerenderRef,
+      textLayersRef,
+      renderTargetsRef,
+      refreshTextLayer,
+      clientRef,
+      setTextLayerVersion,
+      setRenderDispatchTick,
+    } = getOptions()
     bodyEditedPagesRef.current.add(pageIndex)
     forcedRerenderRef.current.add(pageIndex)
-    textLayersRef.current.delete(pageIndex)
-    client.invalidateTextLayer(pageIndex)
     setRenderDispatchTick((value) => value + 1)
+    if (refreshTextLayer) {
+      refreshTextLayer(client, pageIndex, 'high')
+      return
+    }
+    const removed = textLayersRef.current.delete(pageIndex)
+    client.invalidateTextLayer(pageIndex)
+    if (renderTargetsRef && !renderTargetsRef.current.has(pageIndex)) {
+      if (removed) setTextLayerVersion((value) => value + 1)
+      return
+    }
     void client.loadTextLayer(pageIndex, 'high')
       .then((layer) => {
-        if (clientRef.current === client) {
-          textLayersRef.current.set(pageIndex, layer)
-          setTextLayerVersion((value) => value + 1)
+        if (clientRef.current !== client) return
+        const cached = textLayersRef.current
+        cached.delete(pageIndex)
+        cached.set(pageIndex, layer)
+        if (cached.size > FALLBACK_MAX_TEXT_LAYERS) {
+          for (const key of [...cached.keys()]) {
+            if (cached.size <= FALLBACK_MAX_TEXT_LAYERS) break
+            if (!renderTargetsRef?.current.has(key)) cached.delete(key)
+          }
         }
+        setTextLayerVersion((value) => value + 1)
       })
       .catch(() => { /* best effort refresh */ })
+  }
+
+  const syncJournalDirty = async (
+    ctx: UsePdfBridgeAdapterOptions,
+    client: MuPdfWorkerClient,
+  ): Promise<void> => {
+    if (!ctx.setDirty || typeof client.getJournalState !== 'function') {
+      return
+    }
+    try {
+      const state = await client.getJournalState()
+      if (ctx.clientRef.current !== client) {
+        return
+      }
+      ctx.onJournalState?.({ canUndo: state.canUndo, canRedo: state.canRedo })
+      ctx.setDirty(state.dirty)
+    } catch {
+      // Best-effort sync on queue drain; must not mask the primary operation result.
+    }
   }
 
   const enqueueAgentMutation = (
     ctx: UsePdfBridgeAdapterOptions,
     client: MuPdfWorkerClient,
-    work: () => Promise<DocumentEditResult>,
+    work: (applyResult: (result: PdfMutationResult) => void) => Promise<DocumentEditResult>,
   ): Promise<DocumentEditResult> => {
     let resolveOuter!: (value: DocumentEditResult) => void
     let rejectOuter!: (reason: unknown) => void
@@ -465,16 +516,32 @@ export function createPdfBridgeAdapter(
     })
     ctx.queuedEditsRef.current += 1
     const run = async () => {
+      let appliedMutation = false
+      const applyResult = (result: PdfMutationResult) => {
+        appliedMutation = true
+        ctx.applyMutationResult(result)
+      }
+      let settled: { ok: true; value: DocumentEditResult } | { ok: false; error: unknown }
       try {
         if (ctx.clientRef.current !== client) {
-          resolveOuter({ success: false, changed: false, error: 'PDF changed before edit could run' })
-          return
+          settled = { ok: true, value: { success: false, changed: false, error: 'PDF changed before edit could run' } }
+        } else {
+          settled = { ok: true, value: await work(applyResult) }
         }
-        resolveOuter(await work())
       } catch (cause) {
-        rejectOuter(cause)
+        settled = { ok: false, error: cause }
       } finally {
-        if (ctx.clientRef.current === client) ctx.queuedEditsRef.current -= 1
+        if (ctx.clientRef.current === client) {
+          ctx.queuedEditsRef.current -= 1
+          if (ctx.queuedEditsRef.current === 0 && !appliedMutation) {
+            await syncJournalDirty(ctx, client)
+          }
+        }
+      }
+      if (settled.ok) {
+        resolveOuter(settled.value)
+      } else {
+        rejectOuter(settled.error)
       }
     }
     // Chain back onto mutationQueueRef so concurrent UI edits and Ctrl+S save
@@ -491,7 +558,31 @@ export function createPdfBridgeAdapter(
 
     canEdit(): boolean {
       const ctx = getOptions()
-      return Boolean(ctx.clientRef.current && ctx.canAnnotate)
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
+      return Boolean(ctx.clientRef.current && (ctx.canAnnotate || allowEdit))
+    },
+
+    async beginBatch(): Promise<void> {
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client || typeof client.beginBatch !== 'function') return
+      await enqueueAgentMutation(ctx, client, async () => {
+        await client.beginBatch()
+        return { success: true, changed: false }
+      })
+    },
+
+    async endBatch(): Promise<void> {
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client || typeof client.endBatch !== 'function') return
+      await enqueueAgentMutation(ctx, client, async (applyResult) => {
+        const result = await client.endBatch()
+        if (ctx.clientRef.current === client) {
+          applyResult(result)
+        }
+        return { success: true, changed: false }
+      })
     },
 
     async undoSteps(count: number, mutatedBodyPages: number[] = []): Promise<boolean> {
@@ -500,21 +591,28 @@ export function createPdfBridgeAdapter(
       const client = ctx.clientRef.current
       if (!client || typeof client.undo !== 'function') return false
 
-      const res = await enqueueAgentMutation(ctx, client, async () => {
+      const res = await enqueueAgentMutation(ctx, client, async (applyResult) => {
         let remaining = count
         let lastUndoResult: PdfMutationResult | null = null
         while (remaining > 0) {
           if (ctx.clientRef.current !== client) break
           try {
             ctx.editEpochRef.current += 1
-            lastUndoResult = await client.undo()
+            const undoResult = await client.undo({ discardRedo: true, rollbackActiveBatch: true })
+            if (!undoResult) break
+            lastUndoResult = undoResult
+            if (undoResult.batchRolledBack === true) {
+              remaining = 0
+              break
+            }
             remaining -= 1
+            if (remaining > 0 && undoResult.canUndo === false) break
           } catch {
             break
           }
         }
         if (ctx.clientRef.current === client) {
-          if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
+          if (lastUndoResult) applyResult(lastUndoResult)
           for (const pageIndex of new Set(mutatedBodyPages)) {
             refreshPage(client, pageIndex)
           }
@@ -526,19 +624,80 @@ export function createPdfBridgeAdapter(
     },
 
     async readDocument(readOptions?: PdfExtractTextOptions): Promise<string> {
-      const { clientRef, editEpochRef } = getOptions()
+      const { clientRef, editEpochRef, canCopy } = getOptions()
       const client = clientRef.current
-      if (!client) return ''
+      if (!client) {
+        return ''
+      }
+      if (canCopy === false) {
+        throw new MuPdfClientError('copy-not-permitted', 'This PDF does not allow copying or extracting text')
+      }
       const isDefaultFullRead = !readOptions?.startPage && !readOptions?.endPage && !readOptions?.search
+      const startEpoch = editEpochRef.current
       const cached = cachedExtractRef.current
-      if (isDefaultFullRead && cached && cached.client === client && cached.epoch === editEpochRef.current) {
+      if (isDefaultFullRead && cached && cached.client === client && cached.epoch === startEpoch) {
+        cached.lastAccessedAt = Date.now()
         return cached.text
       }
       const text = await client.extractText(readOptions)
-      if (isDefaultFullRead && clientRef.current === client) {
-        cachedExtractRef.current = { client, epoch: editEpochRef.current, text }
+      if (isDefaultFullRead && clientRef.current === client && editEpochRef.current === startEpoch) {
+        if (isWithinPdfExtractCacheLimit(text)) {
+          cachedExtractRef.current = {
+            client,
+            epoch: startEpoch,
+            text,
+            lastAccessedAt: Date.now(),
+          }
+        } else {
+          cachedExtractRef.current = null
+        }
       }
       return text
+    },
+
+    async captureVirtualSnapshot(): Promise<PdfVirtualSnapshot> {
+      const ctx = getOptions()
+      const client = ctx.clientRef.current
+      if (!client) {
+        throw new Error('PDF editor not ready')
+      }
+      const pageCount = ctx.pagesRef.current.length
+      const currentPage = ctx.currentPageRef.current
+      const annotations: PdfVirtualAnnotationBlock[] = []
+      for (const record of ctx.annotationsRef.current) {
+        if (record.type === 'text' && !ctx.bodyDraftsRef?.current.has(record.id)) {
+          annotations.push({
+            id: record.id,
+            pageIndex: record.pageIndex,
+            text: record.text,
+          })
+        }
+      }
+      const bodyParagraphs: PdfVirtualBodyParagraphBlock[] = []
+      for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
+        const layer = await loadTextLayerForBridge(
+          client,
+          pageIndex,
+          () => ctx.clientRef.current === client,
+        )
+        if (ctx.clientRef.current !== client) {
+          throw new Error('PDF changed during snapshot capture')
+        }
+        const pageDraftRects = collectActiveDraftRectsForPage(ctx.bodyDraftsRef?.current, pageIndex)
+        for (const paragraph of layer.paragraphs) {
+          bodyParagraphs.push({
+            pageIndex,
+            text: paragraph.text,
+            overlapsActiveDraft: paragraphOverlapsDrafts(paragraph, pageDraftRects),
+          })
+        }
+      }
+      return {
+        pageCount,
+        currentPage,
+        annotations,
+        bodyParagraphs,
+      }
     },
 
     replaceText(
@@ -549,11 +708,19 @@ export function createPdfBridgeAdapter(
     ): Promise<DocumentEditResult> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client) return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
-      if (!ctx.canAnnotate) return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
-      if (!search) return Promise.resolve({ success: false, changed: false, error: 'Empty search string' })
+      if (!client) {
+        return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
+      }
+      const allowAnnotate = ctx.canAnnotate
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
+      if (!allowAnnotate && !allowEdit) {
+        return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
+      }
+      if (!search) {
+        return Promise.resolve({ success: false, changed: false, error: 'Empty search string' })
+      }
 
-      return enqueueAgentMutation(ctx, client, async () => {
+      return enqueueAgentMutation(ctx, client, async (applyResult) => {
         // Phase 1: Pre-scan all non-draft text annotations and target page paragraphs with zero mutations.
         const blockFilter = typeof options?.blockIndex === 'number' && Number.isFinite(options.blockIndex)
           ? Math.floor(options.blockIndex)
@@ -583,6 +750,7 @@ export function createPdfBridgeAdapter(
         }
 
         const pageCount = ctx.pagesRef.current.length
+        let skippedDraftMatches = 0
         for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
           const layer = await loadTextLayerForBridge(
             client,
@@ -592,10 +760,16 @@ export function createPdfBridgeAdapter(
           if (ctx.clientRef.current !== client) {
             return { success: false, changed: false, error: 'PDF changed during edit' }
           }
+          const pageDraftRects = collectActiveDraftRectsForPage(ctx.bodyDraftsRef?.current, pageIndex)
           for (const paragraph of layer.paragraphs) {
             blockIndex += 1
             if (blockFilter !== undefined && blockIndex !== blockFilter) continue
             const ranges = findPdfTextMatches(paragraph.text, search)
+            if (ranges.length === 0) continue
+            if (paragraphOverlapsDrafts(paragraph, pageDraftRects)) {
+              skippedDraftMatches += ranges.length
+              continue
+            }
             for (const range of ranges) {
               rawCandidates.push({
                 kind: 'body',
@@ -611,47 +785,51 @@ export function createPdfBridgeAdapter(
         }
 
         const anchored = filterPdfCandidatesByAnchors(rawCandidates, options?.before, options?.after)
-        if (anchored.length === 0) {
-          return { success: false, changed: false, replaced: 0, error: 'MATCH_NOT_FOUND' }
-        }
-
-        let selected: PdfMatchCandidate[]
-        if (all) {
-          selected = anchored
-        } else if (typeof options?.occurrence === 'number' && Number.isFinite(options.occurrence)) {
-          const occ = Math.floor(options.occurrence)
-          if (occ < 1 || occ > anchored.length) {
+        const selection = selectPdfMatchCandidates(anchored, {
+          all,
+          occurrence: options?.occurrence,
+          skippedDraftMatches,
+        })
+        if (!selection.ok) {
+          if (selection.error === 'ACTIVE_DRAFT_CONFLICT') {
+            return {
+              success: false,
+              changed: false,
+              replaced: 0,
+              error: 'ACTIVE_DRAFT_CONFLICT',
+              skippedDraftMatches: selection.skippedDraftMatches,
+            }
+          }
+          if (selection.error === 'OCCURRENCE_OUT_OF_RANGE') {
             return {
               success: false,
               changed: false,
               replaced: 0,
               error: 'OCCURRENCE_OUT_OF_RANGE',
-              matchCount: anchored.length,
-              requestedOccurrence: occ,
+              matchCount: selection.matchCount,
+              requestedOccurrence: selection.requestedOccurrence,
             }
           }
-          selected = [anchored[occ - 1]]
-        } else if (anchored.length > 1) {
-          const candidates: PdfReplaceCandidate[] = anchored.slice(0, 8).map((candidate, idx) => ({
-            occurrence: idx + 1,
-            blockIndex: candidate.blockIndex,
-            page: candidate.pageIndex + 1,
-            source: candidate.kind,
-            snippet: candidate.sourceText.slice(0, 160),
-          }))
+          if (selection.error === 'AMBIGUOUS_MATCH') {
+            return {
+              success: false,
+              changed: false,
+              replaced: 0,
+              error: 'AMBIGUOUS_MATCH',
+              matchCount: selection.matchCount,
+              candidates: selection.candidates,
+            }
+          }
           return {
             success: false,
             changed: false,
             replaced: 0,
-            error: 'AMBIGUOUS_MATCH',
-            matchCount: anchored.length,
-            candidates,
+            error: 'MATCH_NOT_FOUND',
           }
-        } else {
-          selected = [anchored[0]]
         }
+        const selected = selection.selected
 
-        const grouped = new Map<number, { sample: PdfMatchCandidate; ranges: TextMatchRange[] }>()
+        const grouped = new Map<number, { sample: PdfMatchCandidate; ranges: PdfTextMatchRange[] }>()
         for (const candidate of selected) {
           const entry = grouped.get(candidate.blockIndex)
           if (entry) {
@@ -686,6 +864,23 @@ export function createPdfBridgeAdapter(
               next,
               count: ranges.length,
             })
+          }
+        }
+
+        if (planned.some((step) => step.kind === 'body') && !allowEdit) {
+          return {
+            success: false,
+            changed: false,
+            replaced: 0,
+            error: 'This PDF does not permit content modifications.',
+          }
+        }
+        if (planned.some((step) => step.kind === 'annotation') && !allowAnnotate) {
+          return {
+            success: false,
+            changed: false,
+            replaced: 0,
+            error: 'This PDF does not permit annotation changes.',
           }
         }
 
@@ -777,66 +972,139 @@ export function createPdfBridgeAdapter(
             }
           }
 
-          const attachedFontIds = new Set<string>()
-          const resolveAndDispatch = (
-            index: number,
-            steps: PdfBatchReplaceStep[],
-          ): Promise<PdfMutationResult> => {
-            if (index >= prepared.length) {
-              if (ctx.clientRef.current !== client) {
-                return Promise.reject(new Error('PDF changed during edit'))
-              }
+          let epochBumped = false
+          const dispatchBatchSteps = (steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> => {
+            if (ctx.clientRef.current !== client) {
+              return Promise.reject(new Error('PDF changed during edit'))
+            }
+            if (!epochBumped) {
+              epochBumped = true
               ctx.editEpochRef.current += 1
-              return client.batchReplaceText(steps)
             }
-            const item = prepared[index]
-            if (item.kind === 'delete') {
-              steps.push({ kind: 'delete', annotationId: item.annotationId })
-              return resolveAndDispatch(index + 1, steps)
-            }
-            const installsFonts = item.kind === 'annotation' || item.record.text.length > 0
-            return ctx.withWorkerTextFonts(client, item.record, (primaryBytes, rawAuxFonts) => {
-              let fontData = primaryBytes
-              if (fontData && installsFonts) {
-                if (attachedFontIds.has(item.record.font.fontId)) {
-                  fontData = undefined
-                } else {
-                  attachedFontIds.add(item.record.font.fontId)
+            return client.batchReplaceText(steps)
+          }
+
+          const executeBatch = (): Promise<PdfMutationResult> => {
+            if (ctx.withWorkerBatchTextFonts) {
+              const fontRecords: PdfTextAnnotationRecord[] = []
+              for (const item of prepared) {
+                if (item.kind === 'annotation' || (item.kind === 'body' && item.record.text.length > 0)) {
+                  fontRecords.push(item.record)
                 }
               }
-              const auxFonts = rawAuxFonts?.map((aux) => {
-                if (aux.data && installsFonts) {
-                  if (attachedFontIds.has(aux.descriptor.fontId)) {
-                    return { descriptor: aux.descriptor }
+              return ctx.withWorkerBatchTextFonts(client, fontRecords, (bytesByFontId, auxDescriptorsByRecord) => {
+                const steps: PdfBatchReplaceStep[] = []
+                const attachedFontIds = new Set<string>()
+                for (const item of prepared) {
+                  if (item.kind === 'delete') {
+                    steps.push({ kind: 'delete', annotationId: item.annotationId })
+                    continue
                   }
-                  attachedFontIds.add(aux.descriptor.fontId)
+                  if (item.kind === 'body' && item.record.text.length === 0) {
+                    steps.push({
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData: undefined,
+                      auxFonts: undefined,
+                    })
+                    continue
+                  }
+                  let fontData = bytesByFontId.get(item.record.font.fontId)
+                  if (fontData) {
+                    if (attachedFontIds.has(item.record.font.fontId)) fontData = undefined
+                    else attachedFontIds.add(item.record.font.fontId)
+                  }
+                  const auxDescriptors = auxDescriptorsByRecord.get(item.record)
+                  const auxFonts: PdfAuxFontPayload[] | undefined = auxDescriptors && auxDescriptors.length > 0
+                    ? auxDescriptors.map((descriptor) => {
+                        const bytes = bytesByFontId.get(descriptor.fontId)
+                        if (bytes) {
+                          if (attachedFontIds.has(descriptor.fontId)) return { descriptor }
+                          attachedFontIds.add(descriptor.fontId)
+                          return { descriptor, data: bytes }
+                        }
+                        return { descriptor }
+                      })
+                    : undefined
+                  steps.push(item.kind === 'annotation'
+                    ? { kind: 'annotation', annotation: item.record, fontData, auxFonts }
+                    : { kind: 'body', pageIndex: item.pageIndex, redactionRect: item.redactionRect, redactionRects: item.redactionRects, annotation: item.record, fontData, auxFonts })
                 }
-                return aux
+                return dispatchBatchSteps(steps)
               })
-              if (item.kind === 'annotation') {
-                steps.push({
-                  kind: 'annotation',
-                  annotation: item.record,
-                  fontData,
-                  auxFonts,
-                })
-              } else {
-                steps.push({
-                  kind: 'body',
-                  pageIndex: item.pageIndex,
-                  redactionRect: item.redactionRect,
-                  redactionRects: item.redactionRects,
-                  annotation: item.record,
-                  fontData,
-                  auxFonts,
-                })
+            }
+
+            const resolveAndDispatch = (
+              index: number,
+              steps: readonly PdfBatchReplaceStep[],
+              attachedFontIds: ReadonlySet<string>,
+            ): Promise<PdfMutationResult> => {
+              if (index >= prepared.length) {
+                return dispatchBatchSteps([...steps])
               }
-              return resolveAndDispatch(index + 1, steps)
-            })
+              const item = prepared[index]
+              if (item.kind === 'delete') {
+                return resolveAndDispatch(
+                  index + 1,
+                  [...steps, { kind: 'delete', annotationId: item.annotationId }],
+                  attachedFontIds,
+                )
+              }
+              if (item.kind === 'body' && item.record.text.length === 0) {
+                return resolveAndDispatch(
+                  index + 1,
+                  [
+                    ...steps,
+                    {
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData: undefined,
+                      auxFonts: undefined,
+                    },
+                  ],
+                  attachedFontIds,
+                )
+              }
+              return ctx.withWorkerTextFonts(client, item.record, (primaryBytes, rawAuxFonts) => {
+                const nextAttachedFontIds = new Set(attachedFontIds)
+                let fontData = primaryBytes
+                if (fontData) {
+                  if (nextAttachedFontIds.has(item.record.font.fontId)) fontData = undefined
+                  else nextAttachedFontIds.add(item.record.font.fontId)
+                }
+                const auxFonts = rawAuxFonts?.map((aux) => {
+                  if (aux.data) {
+                    if (nextAttachedFontIds.has(aux.descriptor.fontId)) return { descriptor: aux.descriptor }
+                    nextAttachedFontIds.add(aux.descriptor.fontId)
+                  }
+                  return aux
+                })
+                const nextStep: PdfBatchReplaceStep = item.kind === 'annotation'
+                  ? { kind: 'annotation', annotation: item.record, fontData, auxFonts }
+                  : {
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData,
+                      auxFonts,
+                    }
+                return resolveAndDispatch(index + 1, [...steps, nextStep], nextAttachedFontIds)
+              })
+            }
+
+            return resolveAndDispatch(0, [], new Set())
           }
 
           try {
-            const result = await resolveAndDispatch(0, [])
+            const result = await executeBatch()
             if (ctx.clientRef.current !== client) {
               let rolledBack = false
               try {
@@ -854,7 +1122,7 @@ export function createPdfBridgeAdapter(
                 error: 'PDF changed during edit',
               }
             }
-            ctx.applyMutationResult(result)
+            applyResult(result)
             for (const pageIndex of mutatedBodyPages) {
               refreshPage(client, pageIndex)
             }
@@ -893,14 +1161,17 @@ export function createPdfBridgeAdapter(
               if (ctx.clientRef.current === client) {
                 ctx.editEpochRef.current += 1
               }
-              lastUndoResult = await client.undo()
+              const undoResult = await client.undo({ discardRedo: true })
+              if (!undoResult) break
+              lastUndoResult = undoResult
               remaining -= 1
+              if (remaining > 0 && undoResult.canUndo === false) break
             } catch {
               break
             }
           }
           if (ctx.clientRef.current === client) {
-            if (lastUndoResult) ctx.applyMutationResult(lastUndoResult)
+            if (lastUndoResult) applyResult(lastUndoResult)
             for (const pageIndex of mutatedBodyPages) {
               refreshPage(client, pageIndex)
             }
@@ -940,7 +1211,7 @@ export function createPdfBridgeAdapter(
                   error: 'PDF changed during edit',
                 }
               }
-              ctx.applyMutationResult(result)
+              applyResult(result)
               totalReplaced += step.count
               updatedPages.add(step.pageIndex + 1)
             } else {
@@ -960,7 +1231,7 @@ export function createPdfBridgeAdapter(
                   error: 'PDF changed during edit',
                 }
               }
-              ctx.applyMutationResult(result)
+              applyResult(result)
               refreshPage(client, step.pageIndex)
               totalReplaced += step.count
               updatedPages.add(step.pageIndex + 1)
@@ -991,12 +1262,16 @@ export function createPdfBridgeAdapter(
     insertText(text: string, position: 'cursor' | 'start' | 'end' = 'cursor'): Promise<DocumentEditResult> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client) return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
-      if (!ctx.canAnnotate) return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
+      if (!client) {
+        return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
+      }
+      if (!ctx.canAnnotate) {
+        return Promise.resolve({ success: false, changed: false, error: 'This PDF does not permit annotation changes.' })
+      }
       const trimmed = text.trim()
       if (!trimmed) return Promise.resolve({ success: false, changed: false, error: 'Empty text' })
 
-      return enqueueAgentMutation(ctx, client, async () => {
+      return enqueueAgentMutation(ctx, client, async (applyResult) => {
         const total = ctx.pagesRef.current.length
         const pageIndex = position === 'start'
           ? 0
@@ -1028,11 +1303,32 @@ export function createPdfBridgeAdapter(
         }
         ctx.editEpochRef.current += 1
         const result = await ctx.upsertText(client, record)
-        if (ctx.clientRef.current !== client) return { success: false, changed: false, error: 'PDF changed during edit' }
-        ctx.applyMutationResult(result)
+        if (ctx.clientRef.current !== client) {
+          cachedExtractRef.current = null
+          let rolledBack = false
+          try {
+            if (typeof client.undo === 'function') {
+              await client.undo()
+              rolledBack = true
+            }
+          } catch {
+            rolledBack = false
+          }
+          return {
+            success: false,
+            changed: !rolledBack,
+            rolledBack,
+            error: 'PDF changed during edit',
+          }
+        }
+        applyResult(result)
         cachedExtractRef.current = null
         return { success: true, changed: true, page: pageIndex + 1, appliedSteps: 1 }
       })
+    },
+
+    goToPage(page: number) {
+      getOptions().goToPage?.(page)
     },
   }
 }
@@ -1040,18 +1336,21 @@ export function createPdfBridgeAdapter(
 export function usePdfBridgeAdapter(options: UsePdfBridgeAdapterOptions): void {
   const latestRef = useRef(options)
   latestRef.current = options
-  const cachedExtractRef = useRef<{ client: MuPdfWorkerClient; epoch: number; text: string } | null>(null)
+  const cachedExtractRef = useRef<PdfCachedExtractEntry | null>(null)
+  const hasPages = options.pages.length > 0
 
   useEffect(() => {
-    if (options.pages.length === 0) return
+    if (!hasPages) return
     const currentPath = options.filePath
     const adapter = createPdfBridgeAdapter(() => latestRef.current, cachedExtractRef)
+    const unregisterCache = registerPdfExtractCacheEviction(cachedExtractRef, currentPath)
 
     documentBridge.setPdfAdapter(adapter, currentPath)
 
     return () => {
+      unregisterCache()
       cachedExtractRef.current = null
       documentBridge.setPdfAdapter(null, currentPath)
     }
-  }, [options.canAnnotate, options.filePath, options.pages.length])
+  }, [options.filePath, hasPages])
 }

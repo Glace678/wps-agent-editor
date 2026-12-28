@@ -152,8 +152,8 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
   }, [agentId, conversationId])
 
   return (
-    <ScrollArea ref={areaRef} data-testid="agent-transcript" className="min-h-0 flex-1 px-3 py-2">
-      <div ref={contentRef} className="space-y-4 py-2">
+    <ScrollArea ref={areaRef} data-testid="agent-transcript" className="min-h-0 flex-1 px-3 py-2 [&_[data-radix-scroll-area-viewport]>div]:!block [&_[data-radix-scroll-area-viewport]>div]:!min-w-0">
+      <div ref={contentRef} className="w-full min-w-0 space-y-4 py-2">
         {/* Empty State Welcome Card with Starter Prompts */}
         {messages.length === 0 && (
           <AgentWelcomeCard
@@ -167,6 +167,7 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
 
         {/* Chat Message List */}
         <AgentMessageList
+          agentId={agentId}
           messages={messages}
           agentName={agentName}
           agentColor={agentColor}
@@ -176,7 +177,7 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
         {isRunning && (
           <div className="flex items-center gap-2 rounded-xl border border-border/50 bg-card/60 px-3 py-2 text-xs text-muted-foreground shadow-xs">
             <span className="relative flex h-2.5 w-2.5">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
+              <span className="absolute inline-flex h-full w-full animate-ping motion-reduce:animate-none pause-when-window-hidden rounded-full bg-primary opacity-75" />
               <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-primary" />
             </span>
             <span className="font-medium text-foreground">

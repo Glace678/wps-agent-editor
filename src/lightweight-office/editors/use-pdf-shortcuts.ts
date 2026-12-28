@@ -8,12 +8,14 @@ import {
   type WheelZoomGestureState,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { isImeComposing } from '@/lib/ime'
-import { isDigitKey, isEditableTarget, isZoomInKey, isZoomOutKey, isZoomResetKey } from '../pdf/pdf-viewer-utils'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
+import { isDigitKey, isEditableTarget } from '../pdf/pdf-viewer-utils'
 
 const WHEEL_ZOOM_MIN_INTERVAL_MS = 32
 
-/** True when keyboard focus is inside a modal dialog, terminal, Monaco editor, or external form control. */
+/** True when any modal dialog is open, or keyboard focus is inside a terminal, Monaco editor, or external form control. */
 export function isBlockedShortcutTarget(root: HTMLElement | null, target: EventTarget | null): boolean {
+  if (hasOpenModalDialog()) return true
   if (!(target instanceof Element)) return false
   if (target.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')) {
     return true
@@ -31,6 +33,14 @@ function isForeignInteractivePanel(root: HTMLElement | null, target: EventTarget
   return Boolean(target.closest('aside, [role="complementary"], [role="dialog"], [role="menu"], [role="menubar"]'))
 }
 
+function hasOpenPdfToolbarPopup(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-pdf-toolbar-popup="true"]'))
+}
+
+function isPdfPageInput(target: EventTarget | null): boolean {
+  return Boolean(target instanceof Element && target.closest('[data-testid="pdf-page-input"]'))
+}
+
 function isPdfAnnotationEditor(root: HTMLElement | null, target: EventTarget | null): boolean {
   return Boolean(
     root
@@ -44,6 +54,7 @@ interface EditKeys {
   rootRef: RefObject<HTMLDivElement>
   enabled: () => boolean
   historyEnabled?: () => boolean
+  isFindOpen?: () => boolean
   hasSelection: () => boolean
   clearSelection: () => void
   removeSelectedAnnotation: () => void
@@ -79,7 +90,11 @@ export function usePdfEditShortcuts(actions: EditKeys) {
       }
       if (!command && isForeignInteractivePanel(root, event.target)) return
       if (editEnabled) {
-        if (event.key === 'Escape') { actions.clearSelection(); return }
+        if (event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          if (hasOpenPdfToolbarPopup() || actions.isFindOpen?.()) return
+          actions.clearSelection()
+          return
+        }
         if ((event.key === 'Delete' || event.key === 'Backspace') && actions.hasSelection()) {
           event.preventDefault()
           event.stopImmediatePropagation()
@@ -115,7 +130,7 @@ interface ViewKeys {
   closeFind?: () => void
   zoomInPdf: () => void
   zoomOutPdf: () => void
-  zoomResetPdf: () => void
+  zoomResetPdf?: () => void
 }
 
 export function usePdfViewShortcuts({
@@ -130,7 +145,6 @@ export function usePdfViewShortcuts({
   closeFind,
   zoomInPdf,
   zoomOutPdf,
-  zoomResetPdf,
 }: ViewKeys) {
   const zoomActionsRef = useRef({ zoomInPdf, zoomOutPdf })
   zoomActionsRef.current = { zoomInPdf, zoomOutPdf }
@@ -246,7 +260,9 @@ export function usePdfViewShortcuts({
         && !event.ctrlKey
         && !event.metaKey
         && !event.altKey
+        && !hasOpenPdfToolbarPopup()
         && isFindOpen?.()
+        && !isPdfPageInput(event.target)
         && !isPdfAnnotationEditor(rootRef.current, event.target)
         && !isForeignInteractivePanel(rootRef.current, event.target)
       ) {
@@ -293,11 +309,6 @@ export function usePdfViewShortcuts({
         return
       }
       if (event.altKey) return
-      if (event.key === '+' || (!event.shiftKey && isZoomInKey(event))) {
-        event.preventDefault()
-        zoomInPdf()
-        return
-      }
       if (event.shiftKey) {
         if (isDigitKey(event, 1) && !editable) {
           event.preventDefault()
@@ -323,15 +334,9 @@ export function usePdfViewShortcuts({
       } else if ((event.key.toLowerCase() === 'g' || event.code === 'KeyG') && !editable) {
         event.preventDefault()
         focusPageInput()
-      } else if (isZoomOutKey(event)) {
-        event.preventDefault()
-        zoomOutPdf()
-      } else if (isZoomResetKey(event)) {
-        event.preventDefault()
-        zoomResetPdf()
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [closeFind, focusPageInput, isFindOpen, openFind, rootRef, rotateBy, scrollRef, setLayoutMode, toggleFit, zoomInPdf, zoomOutPdf, zoomResetPdf])
+  }, [closeFind, focusPageInput, isFindOpen, openFind, rootRef, rotateBy, scrollRef, setLayoutMode, toggleFit])
 }
