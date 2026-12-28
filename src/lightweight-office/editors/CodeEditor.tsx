@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { getCodeLanguage } from '@/lib/code-languages'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -876,6 +877,15 @@ export function CodeEditor({
     return () => observer.disconnect()
   }, [])
 
+  const scheduleEditorFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (hasOpenModalDialog()) return
+      const domNode = editorRef.current?.getDomNode?.()
+      if (domNode && !domNode.isConnected) return
+      editorRef.current?.focus()
+    })
+  }, [])
+
   useEffect(() => {
     if (!contextMenu) return
     const close = (event: MouseEvent) => {
@@ -889,6 +899,7 @@ export function CodeEditor({
       event.preventDefault()
       event.stopPropagation()
       setContextMenu(null)
+      scheduleEditorFocus()
     }
     const closeOnScroll = (event: Event) => {
       const target = event.target
@@ -912,7 +923,7 @@ export function CodeEditor({
       window.removeEventListener('blur', closeImmediately)
       scrollDisposable?.dispose()
     }
-  }, [contextMenu])
+  }, [contextMenu, scheduleEditorFocus])
 
   const submitInlineChat = () => {
     const instruction = inlineInstruction.trim()
@@ -1181,14 +1192,29 @@ export function CodeEditor({
                       event.preventDefault()
                       submitInlineChat()
                     }
-                    if (event.key === 'Escape') setInlineChatOpen(false)
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setInlineChatOpen(false)
+                      scheduleEditorFocus()
+                    }
                   }}
                 />
                 <Button type="button" size="sm" className="h-8 gap-1" onClick={submitInlineChat} disabled={!inlineInstruction.trim()}>
                   <Send className="h-3.5 w-3.5" />
                   {t('codeEditor.sendToChat')}
                 </Button>
-                <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => setInlineChatOpen(false)} aria-label={t('codeEditor.cancel')}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  onClick={() => {
+                    setInlineChatOpen(false)
+                    scheduleEditorFocus()
+                  }}
+                  aria-label={t('codeEditor.cancel')}
+                >
                   <X className="h-4 w-4" />
                 </Button>
               </div>

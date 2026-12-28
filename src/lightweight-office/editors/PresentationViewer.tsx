@@ -8,6 +8,8 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
@@ -477,7 +479,7 @@ export function PresentationViewer({
   )
 
   const inline = usePresentationInlineField({
-    viewer, viewerRef, slideHostRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation,
+    viewer, viewerRef, slideHostRef, stageFocusRef: rootRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation,
   })
 
   useEffect(() => {
@@ -789,6 +791,8 @@ export function PresentationViewer({
     }
   }, [])
 
+  const skipPageInputCommitOnBlurRef = useRef(false)
+
   const commitPageInput = () => {
     const requested = Number.parseInt(pageInput, 10)
     if (!Number.isFinite(requested)) {
@@ -799,6 +803,21 @@ export function PresentationViewer({
   }
 
   const onPageInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(event)) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      skipPageInputCommitOnBlurRef.current = true
+      setPageInput(String(currentSlide + 1))
+      event.currentTarget.blur()
+      requestAnimationFrame(() => {
+        if (hasOpenModalDialog()) return
+        if (rootRef.current?.isConnected) {
+          rootRef.current.focus({ preventScroll: true })
+        }
+      })
+      return
+    }
     if (event.key === 'Enter') {
       event.preventDefault()
       commitPageInput()
@@ -980,7 +999,13 @@ export function PresentationViewer({
             disabled={loading || slideCount === 0}
             data-testid="presentation-page-input"
             onChange={(event) => setPageInput(event.target.value.replace(/\D/g, '').slice(0, 5))}
-            onBlur={commitPageInput}
+            onBlur={() => {
+              if (skipPageInputCommitOnBlurRef.current) {
+                skipPageInputCommitOnBlurRef.current = false
+                return
+              }
+              commitPageInput()
+            }}
             onKeyDown={onPageInputKeyDown}
           />
           <span className="min-w-[34px] text-muted-foreground">/ {slideCount || 0}</span>

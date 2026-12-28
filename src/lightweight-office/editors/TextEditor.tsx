@@ -865,7 +865,7 @@ export function TextEditor({
   )
 
   const { findOpen, openFind, closeFind, navigateFind, setFindOpen, findBarProps } = useNotepadFind({
-    text, selection, textRef, textareaRef, currentSelection, focusSelection, replaceSelection, applyText,
+    text, selection, textRef, textareaRef, previewRef, currentSelection, focusSelection, replaceSelection, applyText,
   })
 
   const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {

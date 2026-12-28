@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as R
 import type { PptxViewer, TextIndexEntry } from '@aiden0z/pptx-renderer'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import type { PresentationEditOperation } from '@/types/presentation'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { editableTextOnSlide } from '../utils/presentation-editable-index'
@@ -13,6 +14,7 @@ interface InlineOptions {
   viewer: PptxViewer | null
   viewerRef: RefObject<PptxViewer>
   slideHostRef: RefObject<HTMLDivElement>
+  stageFocusRef?: RefObject<HTMLElement>
   file: PresentationFileSession
   currentSlide: number
   loading: boolean
@@ -36,7 +38,7 @@ export function findTopmostEditableShape(
   return undefined
 }
 
-export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation }: InlineOptions) {
+export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, stageFocusRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation }: InlineOptions) {
   const [edit, setEdit] = useState<InlineSelection | null>(null)
   const [text, setText] = useState('')
   const [slideRect, setSlideRect] = useState<SlideRect | null>(null)
@@ -67,12 +69,29 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
   }, [currentSlide, viewer])
 
   const close = useCallback(() => {
+    const hadSelection = selection.current !== null
     selection.current = null
     draft.current = ''
     setEdit(null)
     setText('')
     setSlideRect(null)
-  }, [])
+    if (!hadSelection) return
+    const restoreStageFocus = () => {
+      if (hasOpenModalDialog()) return
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      if (active && active !== document.body && active !== document.documentElement) return
+      const target = stageFocusRef?.current
+        ?? slideHostRef.current?.closest<HTMLElement>('[data-testid="presentation-viewer"]')
+      if (target?.isConnected) {
+        target.focus({ preventScroll: true })
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(restoreStageFocus)
+    } else {
+      queueMicrotask(restoreStageFocus)
+    }
+  }, [slideHostRef, stageFocusRef])
 
   const hasDraft = useCallback(
     () => Boolean(

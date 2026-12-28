@@ -1,4 +1,6 @@
 import type { LanguageCode } from '../lib/i18n'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isSymbolFontFamily, type SystemFontFace } from './utils/system-fonts'
 import {
   buildFontSearchTerms,
@@ -97,6 +99,22 @@ function closeFontPicker(): void {
     cancelable: true,
     view: window,
   }))
+}
+
+function scheduleProseMirrorFocus(): void {
+  const restore = () => {
+    if (hasOpenModalDialog()) return
+    const editor = document.querySelector<HTMLElement>('.word-editor-panel .ProseMirror')
+      ?? document.querySelector<HTMLElement>('.ProseMirror')
+    if (editor?.isConnected) {
+      editor.focus({ preventScroll: true })
+    }
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(restore)
+  } else {
+    queueMicrotask(restore)
+  }
 }
 
 function sizePickerForSearch(popup: HTMLElement, placeholder: string): void {
@@ -238,16 +256,20 @@ function decorateFontPicker(
   input.addEventListener('compositionend', stopInputEvent)
   input.addEventListener('keydown', (event) => {
     event.stopPropagation()
-    if (event.isComposing || event.keyCode === 229) return
+    if (isImeComposing(event)) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       moveActive(event.key === 'ArrowDown' ? 1 : -1)
     } else if (event.key === 'Enter' || event.key === 'Tab') {
       event.preventDefault()
       applyActive()
+      input.blur()
+      scheduleProseMirrorFocus()
     } else if (event.key === 'Escape') {
       event.preventDefault()
       closeFontPicker()
+      input.blur()
+      scheduleProseMirrorFocus()
     }
   })
   input.addEventListener('keyup', stopInputEvent)

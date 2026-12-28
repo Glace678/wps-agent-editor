@@ -2,6 +2,8 @@ import { useEffect } from 'react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { buildFontSearchTerms, normalizeFontSearchText } from '../utils/font-search'
 import { mountExcelCircularColorPicker, unmountExcelCircularColorPicker } from '../components/ExcelCircularColorPicker'
@@ -362,6 +364,16 @@ export function useExcelFontPickers({
         container.querySelector<HTMLElement>('.fortune-toolbar-combo-arrow')?.click()
       }
 
+      const scheduleWorksheetFocus = () => {
+        requestAnimationFrame(() => {
+          if (hasOpenModalDialog()) return
+          const overlay = shell.querySelector<HTMLElement>('.fortune-sheet-overlay')
+          if (overlay?.isConnected) {
+            overlay.focus({ preventScroll: true })
+          }
+        })
+      }
+
       const applyCellFormat = (attribute: 'ff' | 'fs', value: string | number) => {
         const api = workbookRef.current
         const selection = api?.getSelection() || selectionAtOpen
@@ -439,7 +451,7 @@ export function useExcelFontPickers({
         // Keep normal typing inside the editable picker instead of letting the
         // worksheet consume the key and steal focus from the input.
         event.stopPropagation()
-        if (event.isComposing || event.keyCode === 229) return
+        if (isImeComposing(event)) return
 
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault()
@@ -452,18 +464,22 @@ export function useExcelFontPickers({
           event.preventDefault()
           event.stopPropagation()
           applyInput()
+          scheduleWorksheetFocus()
           return
         }
 
         if (event.key === 'Tab') {
+          event.preventDefault()
           event.stopPropagation()
           applyInput()
+          scheduleWorksheetFocus()
           return
         }
 
         if (event.key === 'Escape') {
           event.preventDefault()
           closePicker()
+          scheduleWorksheetFocus()
         }
       }, { signal })
       input.addEventListener('keyup', (event) => event.stopPropagation(), { signal })
