@@ -319,6 +319,256 @@ async function main(): Promise<void> {
   assert.equal(execfunction(largeCtx, '=MIN(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
   assert.equal(execfunction(largeCtx, '=MAX(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
 
+  // 10. Numerical equivalence (incremental reverseDepIndex vs isForce=true) across
+  //     undo/redo, sort, insert/delete row/col, error propagation, and 3D references.
+  const coreMod = await import('@fortune-sheet/core')
+  const assertMatchesForceRecalc = (ctxToCheck: Context, label: string): void => {
+    const cloneCtx = coreMod.defaultContext({} as Parameters<typeof defaultContext>[0])
+    cloneCtx.luckysheetfile = structuredClone(ctxToCheck.luckysheetfile)
+    cloneCtx.currentSheetId = ctxToCheck.currentSheetId
+    cloneCtx.groupValuesRefreshData = []
+    for (const sh of cloneCtx.luckysheetfile) {
+      if (sh.calcChain && sh.calcChain.length > 0 && sh.data) {
+        setFormulaCellInfoMap(cloneCtx, sh.calcChain, sh.data)
+      }
+    }
+    const firstSheet = cloneCtx.luckysheetfile[0]
+    execFunctionGroup(cloneCtx, 0, 0, undefined, firstSheet.id, firstSheet.data, true)
+    groupValuesRefresh(cloneCtx)
+
+    for (let s = 0; s < ctxToCheck.luckysheetfile.length; s += 1) {
+      const incSheet = ctxToCheck.luckysheetfile[s]
+      const forceSheet = cloneCtx.luckysheetfile[s]
+      const incData = incSheet.data ?? []
+      const forceData = forceSheet.data ?? []
+      for (let r = 0; r < incData.length; r += 1) {
+        const incRow = incData[r] ?? []
+        const forceRow = forceData[r] ?? []
+        for (let c = 0; c < incRow.length; c += 1) {
+          const iv = incRow[c]?.v
+          const fv = forceRow[c]?.v
+          assert.equal(iv, fv, `${label}: sheet=${incSheet.name} r=${r} c=${c} incremental=${String(iv)} vs force=${String(fv)}`)
+        }
+      }
+    }
+  }
+
+  // 10a. Undo/Redo: edit -> undo -> redo -> subsequent edit on dependency cell
+  {
+    const sid = 'sheet_undo_redo'
+    const matrix: CellMatrix = [
+      [{ v: 10, m: '10', ct: { fa: 'General', t: 'n' } }, { v: 20, m: '20', f: '=A1*2', ct: { fa: 'General', t: 'n' } }, { v: 25, m: '25', f: '=B1+5', ct: { fa: 'General', t: 'n' } }],
+    ]
+    const undoCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+    undoCtx.luckysheetfile = [{
+      id: sid,
+      name: 'UndoSheet',
+      row: 1,
+      column: 3,
+      data: matrix,
+      calcChain: [
+        { r: 0, c: 1, id: sid, func: [true, 20, '=A1*2'] },
+        { r: 0, c: 2, id: sid, func: [true, 25, '=B1+5'] },
+      ],
+    }]
+    undoCtx.currentSheetId = sid
+    setFormulaCellInfoMap(undoCtx, undoCtx.luckysheetfile[0].calcChain, matrix)
+    editCellAndRecalc(undoCtx, sid, 0, 0, 30)
+    assert.equal(matrix[0][1]?.v, 60)
+    assert.equal(matrix[0][2]?.v, 65)
+
+    // Simulate Undo of B1 formula (=A1*2 -> =A1*3) via updateFormulaCache
+    matrix[0][1] = { v: 90, m: '90', f: '=A1*3', ct: { fa: 'General', t: 'n' } }
+    undoCtx.formulaCache.updateFormulaCache(
+      undoCtx,
+      {
+        patches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 0, 1], value: matrix[0][1] }],
+        inversePatches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 0, 1], value: matrix[0][1] }],
+      },
+      'undo',
+      matrix,
+    )
+    editCellAndRecalc(undoCtx, sid, 0, 0, 40)
+    assert.equal(matrix[0][1]?.v, 120)
+    assert.equal(matrix[0][2]?.v, 125)
+    assertMatchesForceRecalc(undoCtx, 'undo/redo after formula change')
+
+    // Simulate Redo back to =A1*2
+    matrix[0][1] = { v: 80, m: '80', f: '=A1*2', ct: { fa: 'General', t: 'n' } }
+    undoCtx.formulaCache.updateFormulaCache(
+      undoCtx,
+      {
+        patches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 0, 1], value: matrix[0][1] }],
+        inversePatches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 0, 1], value: matrix[0][1] }],
+      },
+      'redo',
+      matrix,
+    )
+    editCellAndRecalc(undoCtx, sid, 0, 0, 50)
+    assert.equal(matrix[0][1]?.v, 100)
+    assert.equal(matrix[0][2]?.v, 105)
+    assertMatchesForceRecalc(undoCtx, 'redo restored formula')
+  }
+
+  // 10b. Sort: sort range with formulas, then edit source cells
+  {
+    const sid = 'sheet_sort_equiv'
+    const matrix: CellMatrix = [
+      [{ v: 30, m: '30', ct: { fa: 'General', t: 'n' } }, { v: 60, m: '60', f: '=A1*2', ct: { fa: 'General', t: 'n' } }],
+      [{ v: 10, m: '10', ct: { fa: 'General', t: 'n' } }, { v: 20, m: '20', f: '=A2*2', ct: { fa: 'General', t: 'n' } }],
+      [{ v: 20, m: '20', ct: { fa: 'General', t: 'n' } }, { v: 40, m: '40', f: '=A3*2', ct: { fa: 'General', t: 'n' } }],
+      [{ v: 120, m: '120', f: '=SUM(B1:B3)', ct: { fa: 'General', t: 'n' } }, null],
+    ]
+    const sortCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+    sortCtx.allowEdit = true
+    sortCtx.luckysheetfile = [{
+      id: sid,
+      name: 'SortSheet',
+      row: 4,
+      column: 2,
+      data: matrix,
+      calcChain: [
+        { r: 0, c: 1, id: sid, func: [true, 60, '=A1*2'] },
+        { r: 1, c: 1, id: sid, func: [true, 20, '=A2*2'] },
+        { r: 2, c: 1, id: sid, func: [true, 40, '=A3*2'] },
+        { r: 3, c: 0, id: sid, func: [true, 120, '=SUM(B1:B3)'] },
+      ],
+    }]
+    sortCtx.currentSheetId = sid
+    setFormulaCellInfoMap(sortCtx, sortCtx.luckysheetfile[0].calcChain, matrix)
+    // Warm reverseDepIndex before sort
+    editCellAndRecalc(sortCtx, sid, 0, 0, 30)
+    coreMod.sortDataRange(sortCtx, matrix, matrix.slice(0, 3), 0, true, 0, 2, 0, 1)
+    assert.equal(matrix[0][0]?.v, 10)
+    assert.equal(matrix[0][1]?.v, 20)
+    // Edit newly sorted row 0 col 0 (10 -> 15) and verify downstream + SUM
+    editCellAndRecalc(sortCtx, sid, 0, 0, 15)
+    assert.equal(matrix[0][1]?.v, 30)
+    assert.equal(matrix[3][0]?.v, 130)
+    assertMatchesForceRecalc(sortCtx, 'sort + subsequent edit')
+  }
+
+  // 10c. Insert/Delete rows & cols + subsequent edit on shifted dependency cells
+  {
+    const sid = 'sheet_rowcol_equiv'
+    const matrix: CellMatrix = Array.from({ length: 6 }, () => Array.from({ length: 4 }, () => null))
+    matrix[0][0] = { v: 5, m: '5', ct: { fa: 'General', t: 'n' } }
+    matrix[1][0] = { v: 15, m: '15', ct: { fa: 'General', t: 'n' } }
+    matrix[0][1] = { v: 20, m: '20', f: '=SUM(A1:A2)', ct: { fa: 'General', t: 'n' } }
+    matrix[0][2] = { v: 40, m: '40', f: '=B1*2', ct: { fa: 'General', t: 'n' } }
+    const rcCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+    rcCtx.allowEdit = true
+    rcCtx.luckysheetfile = [{
+      id: sid,
+      name: 'RowColSheet',
+      row: 6,
+      column: 4,
+      data: matrix,
+      calcChain: [
+        { r: 0, c: 1, id: sid, func: [true, 20, '=SUM(A1:A2)'] },
+        { r: 0, c: 2, id: sid, func: [true, 40, '=B1*2'] },
+      ],
+    }]
+    rcCtx.currentSheetId = sid
+    setFormulaCellInfoMap(rcCtx, rcCtx.luckysheetfile[0].calcChain, matrix)
+    editCellAndRecalc(rcCtx, sid, 0, 0, 10)
+    assert.equal(matrix[0][2]?.v, 50)
+
+    coreMod.insertRowCol(rcCtx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: sid })
+    // Shifted: A2=10, A3=15, B2=SUM(A2:A3), C2=B2*2
+    editCellAndRecalc(rcCtx, sid, 1, 0, 25)
+    assert.equal(rcCtx.luckysheetfile[0].data?.[1]?.[1]?.v, 40)
+    assert.equal(rcCtx.luckysheetfile[0].data?.[1]?.[2]?.v, 80)
+    assertMatchesForceRecalc(rcCtx, 'insertRow + subsequent edit')
+
+    coreMod.deleteRowCol(rcCtx, { type: 'row', start: 0, end: 0, id: sid })
+    // Shifted back: A1=25, A2=15, B1=SUM(A1:A2), C1=B1*2
+    editCellAndRecalc(rcCtx, sid, 0, 0, 5)
+    assert.equal(rcCtx.luckysheetfile[0].data?.[0]?.[1]?.v, 20)
+    assert.equal(rcCtx.luckysheetfile[0].data?.[0]?.[2]?.v, 40)
+    assertMatchesForceRecalc(rcCtx, 'deleteRow + subsequent edit')
+  }
+
+  // 10d. Error propagation (#DIV/0!, #VALUE!, #REF!) & IFERROR capture/recovery
+  {
+    const sid = 'sheet_err_prop'
+    const matrix: CellMatrix = [
+      [
+        { v: 2, m: '2', ct: { fa: 'General', t: 'n' } },
+        { v: 5, m: '5', f: '=10/A1', ct: { fa: 'General', t: 'n' } },
+        { v: 6, m: '6', f: '=B1+1', ct: { fa: 'General', t: 'n' } },
+        { v: 6, m: '6', f: '=IFERROR(C1, 999)', ct: { fa: 'General', t: 'n' } },
+      ],
+    ]
+    const errCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+    errCtx.luckysheetfile = [{
+      id: sid,
+      name: 'ErrSheet',
+      row: 1,
+      column: 4,
+      data: matrix,
+      calcChain: [
+        { r: 0, c: 1, id: sid, func: [true, 5, '=10/A1'] },
+        { r: 0, c: 2, id: sid, func: [true, 6, '=B1+1'] },
+        { r: 0, c: 3, id: sid, func: [true, 6, '=IFERROR(C1, 999)'] },
+      ],
+    }]
+    errCtx.currentSheetId = sid
+    setFormulaCellInfoMap(errCtx, errCtx.luckysheetfile[0].calcChain, matrix)
+
+    // Trigger #DIV/0!
+    editCellAndRecalc(errCtx, sid, 0, 0, 0)
+    assert.equal(matrix[0][1]?.v, '#DIV/0!')
+    assert.equal(matrix[0][2]?.v, '#DIV/0!')
+    assert.equal(matrix[0][3]?.v, 999)
+    assertMatchesForceRecalc(errCtx, 'error propagation #DIV/0!')
+
+    // Trigger #VALUE!
+    editCellAndRecalc(errCtx, sid, 0, 0, 'not-a-number')
+    assert.equal(matrix[0][1]?.v, '#VALUE!')
+    assert.equal(matrix[0][2]?.v, '#VALUE!')
+    assert.equal(matrix[0][3]?.v, 999)
+    assertMatchesForceRecalc(errCtx, 'error propagation #VALUE!')
+
+    // Recover to valid number
+    editCellAndRecalc(errCtx, sid, 0, 0, 5)
+    assert.equal(matrix[0][1]?.v, 2)
+    assert.equal(matrix[0][2]?.v, 3)
+    assert.equal(matrix[0][3]?.v, 3)
+    assertMatchesForceRecalc(errCtx, 'error recovery after #VALUE!')
+  }
+
+  // 10e. 3D reference dependency registration & equivalence with isForce=true
+  {
+    const s1Data: CellMatrix = [[{ v: 10, m: '10', ct: { fa: 'General', t: 'n' } }]]
+    const s2Data: CellMatrix = [[{ v: 20, m: '20', ct: { fa: 'General', t: 'n' } }]]
+    const s3Data: CellMatrix = [[{ v: 30, m: '30', ct: { fa: 'General', t: 'n' } }]]
+    const sumData: CellMatrix = [[{ v: 60, m: '60', f: '=SUM(Sheet1:Sheet3!A1)', ct: { fa: 'General', t: 'n' } }]]
+    const ctx3d = defaultContext({} as Parameters<typeof defaultContext>[0])
+    ctx3d.luckysheetfile = [
+      { id: 's3d-1', name: 'Sheet1', order: 0, row: 1, column: 1, data: s1Data, calcChain: [] },
+      { id: 's3d-2', name: 'Sheet2', order: 1, row: 1, column: 1, data: s2Data, calcChain: [] },
+      { id: 's3d-3', name: 'Sheet3', order: 2, row: 1, column: 1, data: s3Data, calcChain: [] },
+      {
+        id: 's3d-sum',
+        name: 'Summary',
+        order: 3,
+        row: 1,
+        column: 1,
+        data: sumData,
+        calcChain: [{ r: 0, c: 0, id: 's3d-sum', func: [true, 60, '=SUM(Sheet1:Sheet3!A1)'] }],
+      },
+    ]
+    ctx3d.currentSheetId = 's3d-1'
+    setFormulaCellInfoMap(ctx3d, ctx3d.luckysheetfile[3].calcChain, sumData)
+    const depInfo = ctx3d.formulaCache.formulaCellInfoMap?.['r0c0is3d-sum']
+    assert.ok(depInfo, '3D formula must be registered in formulaCellInfoMap')
+    assert.equal(depInfo.formulaDependency.length, 3, '3D ref Sheet1:Sheet3!A1 must register all 3 sheet dependencies without silently dropping')
+    // Edit Sheet2!A1 -> must trigger Summary!A1 and match isForce=true
+    editCellAndRecalc(ctx3d, 's3d-2', 0, 0, 200)
+    assertMatchesForceRecalc(ctx3d, '3D ref Sheet1:Sheet3!A1 parity')
+  }
+
   console.log('test-excel-formula-recalc passed')
 }
 

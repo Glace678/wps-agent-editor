@@ -275,6 +275,177 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     core.groupValuesRefresh(formulaCtx)
     assert.equal(formulaData[0][1].v, 50, `${label}: formula-bearing sheet must recalculate on jfrefreshgrid`)
   })
+
+  test(`@fortune-sheet/core (${label}) 4001-formula 3-sheet incremental recalc meets latency & exact node budgets`, () => {
+    const dataRows = 10_000
+    const dataCols = 6
+    const calcRows = 4000
+    const windowSize = 19
+
+    const dataMatrix = Array.from({ length: dataRows }, (_, r) => {
+      const row: Array<{ v: number | string; m: string; ct: { fa: string; t: string } } | null> = new Array(dataCols).fill(null)
+      row[0] = { v: (r % 10) + 1, m: String((r % 10) + 1), ct: { fa: 'General', t: 'n' } }
+      if (r === 9500) {
+        row[4] = { v: 100, m: '100', ct: { fa: 'General', t: 'n' } }
+      }
+      return row
+    })
+
+    const calcCalcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string] }> = []
+    const calcMatrix = Array.from({ length: calcRows }, (_, r) => {
+      const formula = `=SUM(Data!A${r + 1}:A${r + windowSize})`
+      calcCalcChain.push({ r, c: 0, id: 'sheet-calc', func: [true, 0, formula] })
+      return [{ v: 0, m: '0', f: formula, ct: { fa: 'General', t: 'n' } }]
+    })
+
+    const summaryFormula = '=SUM(Data!A1:A10000)'
+    const summaryMatrix = [[{ v: 0, m: '0', f: summaryFormula, ct: { fa: 'General', t: 'n' } }]]
+    const summaryCalcChain = [{ r: 0, c: 0, id: 'sheet-summary', func: [true, 0, summaryFormula] }]
+
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = 'sheet-data'
+    ctx.allowEdit = true
+    ctx.groupValuesRefreshData = []
+    ctx.luckysheetfile = [
+      { id: 'sheet-data', name: 'Data', status: 1, order: 0, row: dataRows, column: dataCols, data: dataMatrix, calcChain: [], config: {} },
+      { id: 'sheet-calc', name: 'Calc', status: 0, order: 1, row: calcRows, column: 2, data: calcMatrix, calcChain: calcCalcChain, config: {} },
+      { id: 'sheet-summary', name: 'Summary', status: 0, order: 2, row: 10, column: 2, data: summaryMatrix, calcChain: summaryCalcChain, config: {} },
+    ]
+
+    core.setFormulaCellInfoMap(ctx, calcCalcChain, calcMatrix)
+    core.setFormulaCellInfoMap(ctx, summaryCalcChain, summaryMatrix)
+
+    // Warm up persistent reverseDepIndex and JIT hot paths before timing
+    for (let w = 0; w < 10; w += 1) {
+      core.setCellValue(ctx, 9500, 4, dataMatrix, 100 + w)
+      core.execFunctionGroup(ctx, 9500, 4, 100 + w, 'sheet-data', dataMatrix)
+      core.groupValuesRefresh(ctx)
+      ctx.formulaCache.execFunctionGlobalData = null
+      core.setCellValue(ctx, 2500, 0, dataMatrix, 50 + w)
+      core.execFunctionGroup(ctx, 2500, 0, 50 + w, 'sheet-data', dataMatrix)
+      core.groupValuesRefresh(ctx)
+      ctx.formulaCache.execFunctionGlobalData = null
+    }
+
+    const perfFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR || '1'))
+    const percentile = (values: number[], p: number): number => {
+      const sorted = values.slice().sort((a, b) => a - b)
+      const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p))
+      return sorted[idx]
+    }
+
+    let parserCalls = 0
+    const origParse = ctx.formulaCache.parser.parse.bind(ctx.formulaCache.parser)
+    ctx.formulaCache.parser.parse = (expression: string, options?: Record<string, unknown>) => {
+      parserCalls += 1
+      return origParse(expression, options)
+    }
+
+    // 1. Zero-dependency edit on Data!E9501 (r=9500, c=4)
+    const zeroDepTimes: number[] = []
+    for (let iter = 0; iter < 50; iter += 1) {
+      const nextVal = 1000 + iter
+      parserCalls = 0
+      const t0 = performance.now()
+      core.setCellValue(ctx, 9500, 4, dataMatrix, nextVal)
+      core.execFunctionGroup(ctx, 9500, 4, nextVal, 'sheet-data', dataMatrix)
+      const refreshedCount = ctx.groupValuesRefreshData.length
+      core.groupValuesRefresh(ctx)
+      ctx.formulaCache.execFunctionGlobalData = null
+      const dt = performance.now() - t0
+      assert.equal(refreshedCount, 0, `${label}: zero-dep edit must recalculate 0 nodes`)
+      assert.equal(parserCalls, 0, `${label}: zero-dep edit must make 0 parser calls`)
+      zeroDepTimes.push(dt)
+    }
+    const zeroP50 = percentile(zeroDepTimes, 0.5)
+    const zeroP95 = percentile(zeroDepTimes, 0.95)
+    assert.ok(zeroP50 <= 1.0 * perfFactor, `${label}: zero-dep P50=${zeroP50.toFixed(3)}ms exceeded ${(1.0 * perfFactor).toFixed(1)}ms`)
+    assert.ok(zeroP95 <= 2.0 * perfFactor, `${label}: zero-dep P95=${zeroP95.toFixed(3)}ms exceeded ${(2.0 * perfFactor).toFixed(1)}ms`)
+
+    // 2. 20-dependent edit on Data!A2501 (r=2500, c=0): 19 Calc sliding windows + 1 Summary
+    const dep20Times: number[] = []
+    for (let iter = 0; iter < 50; iter += 1) {
+      const nextVal = 100 + iter
+      parserCalls = 0
+      const t0 = performance.now()
+      core.setCellValue(ctx, 2500, 0, dataMatrix, nextVal)
+      core.execFunctionGroup(ctx, 2500, 0, nextVal, 'sheet-data', dataMatrix)
+      const refreshedCount = ctx.groupValuesRefreshData.length
+      core.groupValuesRefresh(ctx)
+      ctx.formulaCache.execFunctionGlobalData = null
+      const dt = performance.now() - t0
+      assert.equal(refreshedCount, 20, `${label}: Data!A2501 edit must recalculate exactly 20 nodes`)
+      assert.equal(parserCalls, 20, `${label}: Data!A2501 edit must make exactly 20 parser calls`)
+      dep20Times.push(dt)
+    }
+    const dep20P50 = percentile(dep20Times, 0.5)
+    const dep20P95 = percentile(dep20Times, 0.95)
+    assert.ok(dep20P50 <= 3.0 * perfFactor, `${label}: 20-dep P50=${dep20P50.toFixed(3)}ms exceeded ${(3.0 * perfFactor).toFixed(1)}ms`)
+    assert.ok(dep20P95 <= 5.0 * perfFactor, `${label}: 20-dep P95=${dep20P95.toFixed(3)}ms exceeded ${(5.0 * perfFactor).toFixed(1)}ms`)
+
+    console.log(
+      `  [${label} 4001-formula bench] zero-dep P50=${zeroP50.toFixed(3)}ms P95=${zeroP95.toFixed(3)}ms | 20-dep P50=${dep20P50.toFixed(3)}ms P95=${dep20P95.toFixed(3)}ms`,
+    )
+  })
+
+  test(`@fortune-sheet/core (${label}) zero-dep edit stays near-O(1) across 1000/3000/6000 formulas`, () => {
+    const measureZeroDepP50 = (formulaCount: number): number => {
+      const dataRows = formulaCount + 50
+      const dataMatrix = Array.from({ length: dataRows }, (_, r) => [
+        { v: (r % 5) + 1, m: String((r % 5) + 1), ct: { fa: 'General', t: 'n' } },
+        null,
+        null,
+        null,
+        r === dataRows - 1 ? { v: 1, m: '1', ct: { fa: 'General', t: 'n' } } : null,
+      ])
+      const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string] }> = []
+      const calcMatrix = Array.from({ length: formulaCount }, (_, r) => {
+        const formula = `=SUM(Data!A${r + 1}:A${r + 20})`
+        calcChain.push({ r, c: 0, id: 's-calc', func: [true, 0, formula] })
+        return [{ v: 0, m: '0', f: formula, ct: { fa: 'General', t: 'n' } }]
+      })
+      const ctx = core.defaultContext()
+      ctx.formulaCache = new core.FormulaCache()
+      ctx.currentSheetId = 's-data'
+      ctx.allowEdit = true
+      ctx.groupValuesRefreshData = []
+      ctx.luckysheetfile = [
+        { id: 's-data', name: 'Data', status: 1, order: 0, row: dataRows, column: 5, data: dataMatrix, calcChain: [], config: {} },
+        { id: 's-calc', name: 'Calc', status: 0, order: 1, row: formulaCount, column: 2, data: calcMatrix, calcChain, config: {} },
+      ]
+      core.setFormulaCellInfoMap(ctx, calcChain, calcMatrix)
+      const targetRow = dataRows - 1
+      core.execFunctionGroup(ctx, targetRow, 4, 1, 's-data', dataMatrix)
+      core.groupValuesRefresh(ctx)
+
+      const samples: number[] = []
+      for (let i = 0; i < 30; i += 1) {
+        const t0 = performance.now()
+        core.setCellValue(ctx, targetRow, 4, dataMatrix, 10 + i)
+        core.execFunctionGroup(ctx, targetRow, 4, 10 + i, 's-data', dataMatrix)
+        core.groupValuesRefresh(ctx)
+        samples.push(performance.now() - t0)
+      }
+      samples.sort((a, b) => a - b)
+      return samples[Math.floor(samples.length * 0.5)]
+    }
+
+    const p50_1000 = measureZeroDepP50(1000)
+    const p50_3000 = measureZeroDepP50(3000)
+    const p50_6000 = measureZeroDepP50(6000)
+    assert.ok(p50_1000 <= 1.5, `${label}: 1000-formula zero-dep P50=${p50_1000.toFixed(3)}ms exceeded 1.5ms`)
+    assert.ok(p50_3000 <= 1.5, `${label}: 3000-formula zero-dep P50=${p50_3000.toFixed(3)}ms exceeded 1.5ms`)
+    assert.ok(p50_6000 <= 1.5, `${label}: 6000-formula zero-dep P50=${p50_6000.toFixed(3)}ms exceeded 1.5ms`)
+    const baselineFloor = Math.max(p50_1000, 0.1)
+    assert.ok(
+      p50_6000 <= baselineFloor * 2,
+      `${label}: 6000-formula P50 (${p50_6000.toFixed(3)}ms) grew >2x over 1000-formula P50 (${p50_1000.toFixed(3)}ms)`,
+    )
+    console.log(
+      `  [${label} scaling bench] 1000=${p50_1000.toFixed(3)}ms | 3000=${p50_3000.toFixed(3)}ms | 6000=${p50_6000.toFixed(3)}ms`,
+    )
+  })
 }
 
 if (process.exitCode) {
