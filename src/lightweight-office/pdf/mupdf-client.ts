@@ -112,6 +112,15 @@ function stitchExtractTextChunks(
     totalMatches += parsed.matchCount
     if (parsed.body.length > 0) bodies.push(parsed.body)
   }
+  if (totalPages <= 0) {
+    return '[PDF Document: 0 pages]'
+  }
+  if (startPage > endPage) {
+    if (searchQuery) {
+      return `[PDF Search "${searchQuery}": 0 matching page(s) in 0 pages of ${totalPages}${flagSuffix}]`
+    }
+    return `[PDF Document: 0 pages of ${totalPages}${flagSuffix}]`
+  }
   if (searchQuery) {
     const header = `[PDF Search "${searchQuery}": ${totalMatches} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
     return bodies.length > 0 ? `${header}\n\n${bodies.join('\n\n')}` : header
@@ -804,7 +813,8 @@ export class MuPdfWorkerClient {
     }
     const searchQuery = options?.search?.trim() ?? ''
     const chunks: string[] = []
-    for (let chunkStart = startPage; chunkStart <= endPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
+    let effectiveEndPage = endPage
+    for (let chunkStart = startPage; chunkStart <= effectiveEndPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
       if (signal?.aborted) {
         throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
       }
@@ -814,7 +824,14 @@ export class MuPdfWorkerClient {
       if (this.documentEpoch !== startEpoch) {
         throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
       }
-      const chunkEnd = Math.min(endPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
+      const currentTotalPages = this.documentPageCount
+      if (currentTotalPages !== null) {
+        effectiveEndPage = Math.min(effectiveEndPage, currentTotalPages)
+      }
+      if (chunkStart > effectiveEndPage) {
+        break
+      }
+      const chunkEnd = Math.min(effectiveEndPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
       const chunk = await this.request<string>(
         {
           type: 'extractText',
@@ -841,7 +858,9 @@ export class MuPdfWorkerClient {
     if (plain) {
       return chunks.filter((chunk) => chunk.length > 0).join('\n\n')
     }
-    return stitchExtractTextChunks(chunks, startPage, endPage, totalPages, searchQuery)
+    const finalTotalPages = this.documentPageCount !== null ? this.documentPageCount : totalPages
+    const finalEndPage = Math.min(effectiveEndPage, finalTotalPages)
+    return stitchExtractTextChunks(chunks, startPage, finalEndPage, finalTotalPages, searchQuery)
   }
 
   private isSearchCancelled(epoch: number | undefined, startCancelGen: number, mySeq: number): boolean {

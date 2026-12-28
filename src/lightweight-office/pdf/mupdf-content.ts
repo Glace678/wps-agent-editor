@@ -503,22 +503,27 @@ export function extractText(
   const plain = options?.plain === true
   const totalPages = state.document.countPages()
   if (totalPages <= 0) return plain ? '' : '[PDF Document: 0 pages]'
-  const startPage = Math.min(
-    Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
-    totalPages,
-  )
-  const endPage = Math.min(
-    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
-    totalPages,
-  )
+  const rawStartPage = Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1
   const searchQuery = options?.search?.trim() ?? ''
-  const searchLower = searchQuery.toLowerCase()
   const flags: string[] = []
   if (!plain) {
     if (state.encrypted) flags.push('encrypted')
     if (!state.journalEnabled || !state.document.hasPermission('annotate')) flags.push('read-only')
   }
   const flagSuffix = flags.length > 0 ? ` | ${flags.join(', ')}` : ''
+  if (rawStartPage > totalPages) {
+    if (plain) return ''
+    if (searchQuery) {
+      return `[PDF Search "${searchQuery}": 0 matching page(s) in 0 pages of ${totalPages}${flagSuffix}]`
+    }
+    return `[PDF Document: 0 pages of ${totalPages}${flagSuffix}]`
+  }
+  const startPage = Math.max(1, rawStartPage)
+  const endPage = Math.min(
+    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+    totalPages,
+  )
+  const searchLower = searchQuery.toLowerCase()
   const sections: string[] = []
   for (let index = startPage - 1; index < endPage; index += 1) {
     const pageNum = index + 1

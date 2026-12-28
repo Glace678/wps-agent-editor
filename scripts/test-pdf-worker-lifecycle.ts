@@ -962,6 +962,74 @@ async function productionWorkerRoundTrip(): Promise<void> {
       client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
     ]), 'same-epoch FIFO render order')
     assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
+
+    // 5. Concurrent deletePages during chunked extractText must shrink page bounds and never repeat the last page.
+    const twentyFivePagePdf = withPdfHandles((own) => {
+      const outBuf = own(new module.Buffer())
+      const writer = own(new module.DocumentWriter(outBuf, 'pdf', 'compress'))
+      const helv = own(new module.Font('Helvetica'))
+      for (let i = 0; i < 25; i += 1) {
+        const dev = writer.beginPage([0, 0, 400, 500])
+        const txt = own(new module.Text())
+        txt.showString(helv, [12, 0, 0, -12, 40, 60], `UniquePageMarker${i + 1} End`)
+        dev.fillText(txt, module.Matrix.identity, module.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+        writer.endPage()
+      }
+      writer.close()
+      return Uint8Array.from(outBuf.asUint8Array())
+    })
+    const deleteTailIndices = Array.from({ length: 15 }, (_, idx) => idx + 10)
+    const countOccurrences = (haystack: string, needle: string): number => haystack.split(needle).length - 1
+
+    // 5a. Structured mode: concurrent extractText + deletePages(10..24) must include page 10 exactly once.
+    await deadline(client.open(twentyFivePagePdf.slice().buffer), 'open 25-page PDF for concurrent deletePages structured extractText')
+    const [concurrentStructured, deletedStructured] = await deadline(
+      Promise.all([client.extractText(), client.deletePages(deleteTailIndices)]),
+      'concurrent structured extractText + deletePages',
+    )
+    assert.equal(deletedStructured.pages?.length, 10)
+    assert.equal(
+      countOccurrences(concurrentStructured, 'UniquePageMarker10 End'),
+      1,
+      `expected page 10 exactly once in structured extractText, got:\n${concurrentStructured}`,
+    )
+    assert.ok(concurrentStructured.startsWith('[PDF Document: 10 pages]'), `expected 10-page header, got:\n${concurrentStructured.slice(0, 120)}`)
+    assert.equal(countOccurrences(concurrentStructured, 'UniquePageMarker11 End'), 0)
+
+    // 5b. Plain mode: concurrent extractText({ plain: true }) + deletePages(10..24) must include page 10 exactly once.
+    await deadline(client.open(twentyFivePagePdf.slice().buffer), 'open 25-page PDF for concurrent deletePages plain extractText')
+    const [concurrentPlain, deletedPlain] = await deadline(
+      Promise.all([client.extractText({ plain: true }), client.deletePages(deleteTailIndices)]),
+      'concurrent plain extractText + deletePages',
+    )
+    assert.equal(deletedPlain.pages?.length, 10)
+    assert.equal(
+      countOccurrences(concurrentPlain, 'UniquePageMarker10 End'),
+      1,
+      `expected page 10 exactly once in plain extractText, got:\n${concurrentPlain}`,
+    )
+    assert.equal(countOccurrences(concurrentPlain, 'UniquePageMarker11 End'), 0)
+
+    // 5c. Search mode: concurrent extractText({ search }) + deletePages(10..24) must not duplicate last-page match count.
+    await deadline(client.open(twentyFivePagePdf.slice().buffer), 'open 25-page PDF for concurrent deletePages search extractText')
+    const [concurrentSearch, deletedSearch] = await deadline(
+      Promise.all([client.extractText({ search: 'UniquePageMarker10' }), client.deletePages(deleteTailIndices)]),
+      'concurrent search extractText + deletePages',
+    )
+    assert.equal(deletedSearch.pages?.length, 10)
+    assert.ok(
+      concurrentSearch.startsWith('[PDF Search "UniquePageMarker10": 1 matching page(s) in pages 1-10 of 10]'),
+      `expected 1 matching page in 1-10 of 10, got:\n${concurrentSearch}`,
+    )
+    assert.equal(countOccurrences(concurrentSearch, 'UniquePageMarker10 End'), 1)
+
+    // 5d. Explicit out-of-bounds startPage > totalPages returns empty without re-scanning the last page.
+    const oobPlain = await deadline(client.extractText({ startPage: 15, plain: true }), 'out-of-bounds plain extractText')
+    assert.equal(oobPlain, '')
+    const oobStructured = await deadline(client.extractText({ startPage: 15 }), 'out-of-bounds structured extractText')
+    assert.equal(oobStructured, '[PDF Document: 0 pages of 10]')
+    const oobSearch = await deadline(client.extractText({ startPage: 15, search: 'UniquePageMarker10' }), 'out-of-bounds search extractText')
+    assert.equal(oobSearch, '[PDF Search "UniquePageMarker10": 0 matching page(s) in 0 pages of 10]')
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
