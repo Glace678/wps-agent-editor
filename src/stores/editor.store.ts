@@ -46,7 +46,10 @@ export function registerDocumentNavigationGuard(guard: NavigationGuard): () => v
 
 /** Commit navigation already approved by the editor's close/save dialog. */
 export function commitDocumentNavigation(path: string | null, name?: string | null): void {
-  useEditorStore.setState({ currentFile: path, fileName: name ?? (path ? baseName(path) || null : null) })
+  const nextFileName = name ?? (path ? baseName(path) || null : null)
+  const state = useEditorStore.getState()
+  if (state.currentFile === path && state.fileName === nextFileName) return
+  useEditorStore.setState({ currentFile: path, fileName: nextFileName })
 }
 
 export const useEditorStore = create<EditorState>((set) => ({
@@ -65,9 +68,9 @@ export const useEditorStore = create<EditorState>((set) => ({
     if (!same && navigationGuard?.(path, open)) return
     open()
   },
-  setEditorReady: (v) => set({ editorReady: v }),
-  setIsDirty: (v) => set({ isDirty: v }),
-  setSaveWarning: (saveWarning) => set({ saveWarning }),
+  setEditorReady: (v) => set((state) => (state.editorReady === v ? state : { editorReady: v })),
+  setIsDirty: (v) => set((state) => (state.isDirty === v ? state : { isDirty: v })),
+  setSaveWarning: (saveWarning) => set((state) => (state.saveWarning === saveWarning ? state : { saveWarning })),
 }))
 
 subscribeSaveHistoryWarning((warning) => {

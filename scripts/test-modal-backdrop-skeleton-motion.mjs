@@ -87,11 +87,14 @@ for (const relPath of TARGET_FILES) {
     'LightweightDocumentEditor must import isWindowEffectivelyHidden and subscribeWindowOccluded from @/lib/window-events',
   )
 
+  const skeletonBodyStart = src.indexOf('function renderDocumentSkeletonBody(')
   const skeletonStart = src.indexOf('function DocumentLoadingSkeleton(')
   assert.ok(skeletonStart !== -1, 'DocumentLoadingSkeleton must exist in LightweightDocumentEditor.tsx')
+  const sliceStart =
+    skeletonBodyStart !== -1 && skeletonBodyStart < skeletonStart ? skeletonBodyStart : skeletonStart
   const nextFnStart = src.indexOf('function EditorPanel(', skeletonStart)
   assert.ok(nextFnStart > skeletonStart, 'EditorPanel must follow DocumentLoadingSkeleton')
-  const skeletonSrc = src.slice(skeletonStart, nextFnStart)
+  const skeletonSrc = src.slice(sliceStart, nextFnStart)
 
   // Must subscribe to both native window occlusion and document visibilitychange,
   // and clean up both listeners on unmount.

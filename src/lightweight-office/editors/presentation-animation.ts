@@ -80,71 +80,163 @@ async function boundedMap<T, R>(
   return results
 }
 
+export interface PptxZipXmlReader {
+  readSlideXml(slideIndex: number): Promise<string>
+  readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]>
+  dispose(): void
+}
+
+interface OpenedPptxZip {
+  zip: JSZip
+  slidePaths: string[]
+}
+
+export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
+  let sourceInput: ArrayBuffer | null = input
+  let disposed = false
+  let openedZip: OpenedPptxZip | null = null
+  let openPromise: Promise<OpenedPptxZip | null> | null = null
+
+  const ensureOpen = (): Promise<OpenedPptxZip | null> => {
+    if (disposed) return Promise.resolve(null)
+    if (openedZip) return Promise.resolve(openedZip)
+    if (openPromise) return openPromise
+
+    const buffer = sourceInput
+    // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
+    if (!buffer || buffer.byteLength > MAX_PPTX_INPUT_BYTES) {
+      sourceInput = null
+      openPromise = Promise.resolve(null)
+      return openPromise
+    }
+
+    openPromise = (async () => {
+      const zip = await JSZip.loadAsync(buffer)
+      if (disposed) return null
+      if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) {
+        sourceInput = null
+        return null
+      }
+      const presentationEntry = zip.file('ppt/presentation.xml')
+      const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
+      if (!presentationEntry || !relationshipsEntry || typeof DOMParser === 'undefined') {
+        sourceInput = null
+        return null
+      }
+
+      const [presentationXml, relationshipsXml] = await Promise.all([
+        presentationEntry.async('string'),
+        relationshipsEntry.async('string'),
+      ])
+      if (disposed) return null
+
+      const parser = new DOMParser()
+      const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
+      const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
+      if (presentationDocument.querySelector('parsererror') || relationshipsDocument.querySelector('parsererror')) {
+        sourceInput = null
+        return null
+      }
+
+      const relationshipTargets = new Map<string, string>()
+      for (const relationship of allElements(relationshipsDocument).filter(
+        (element) => element.localName === 'Relationship',
+      )) {
+        const id = relationship.getAttribute('Id')
+        const target = relationship.getAttribute('Target')
+        if (id && target) relationshipTargets.set(id, target)
+      }
+
+      const orderedPaths = allElements(presentationDocument)
+        .filter((element) => element.localName === 'sldId')
+        .map((element) => (
+          element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
+          || element.getAttribute('r:id')
+          || Array.from(element.attributes).find(
+            (attribute) => attribute.localName === 'id' && attribute.namespaceURI === OFFICE_RELATIONSHIPS_NS,
+          )?.value
+          || null
+        ))
+        .map((relationshipId) => relationshipId ? relationshipTargets.get(relationshipId) : undefined)
+        .filter((target): target is string => Boolean(target))
+        .map((target) => normalizeZipPath('ppt', target))
+
+      const paths = orderedPaths.length > 0
+        ? orderedPaths
+        : Object.keys(zip.files)
+          .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+          .sort((left, right) => {
+            const leftNumber = Number(left.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
+            const rightNumber = Number(right.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
+            return leftNumber - rightNumber
+          })
+
+      if (disposed) return null
+      openedZip = {
+        zip,
+        slidePaths: paths.slice(0, MAX_PPTX_SLIDES),
+      }
+      sourceInput = null
+      return openedZip
+    })().catch((error) => {
+      if (disposed) return null
+      openPromise = null
+      throw error
+    })
+
+    return openPromise
+  }
+
+  return {
+    async readSlideXml(slideIndex: number): Promise<string> {
+      if (disposed || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= MAX_PPTX_SLIDES) {
+        return ''
+      }
+      const opened = await ensureOpen()
+      if (disposed || !opened) return ''
+      const slidePath = opened.slidePaths[slideIndex]
+      if (!slidePath) return ''
+      const entry = opened.zip.file(slidePath)
+      if (!entry) return ''
+      const text = await entry.async('string')
+      if (disposed) return ''
+      return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+    },
+
+    async readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]> {
+      if (disposed) return []
+      const opened = await ensureOpen()
+      if (disposed || !opened) return []
+      const requested = slideIndexes ? new Set(slideIndexes) : null
+      return boundedMap(opened.slidePaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
+        if (disposed || (requested && !requested.has(index))) return ''
+        const entry = opened.zip.file(slidePath)
+        if (!entry) return ''
+        const text = await entry.async('string')
+        if (disposed) return ''
+        return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+      })
+    },
+
+    dispose(): void {
+      disposed = true
+      sourceInput = null
+      openedZip = null
+      openPromise = null
+    },
+  }
+}
+
 export async function extractPresentationSlideXml(
   input: ArrayBuffer,
   slideIndexes?: readonly number[],
 ): Promise<string[]> {
-  // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
-  if (input.byteLength > MAX_PPTX_INPUT_BYTES) return []
-  const zip = await JSZip.loadAsync(input)
-  if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) return []
-  const presentationEntry = zip.file('ppt/presentation.xml')
-  const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
-  if (!presentationEntry || !relationshipsEntry || typeof DOMParser === 'undefined') return []
-
-  const [presentationXml, relationshipsXml] = await Promise.all([
-    presentationEntry.async('string'),
-    relationshipsEntry.async('string'),
-  ])
-  const parser = new DOMParser()
-  const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
-  const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
-  if (presentationDocument.querySelector('parsererror') || relationshipsDocument.querySelector('parsererror')) {
-    return []
+  const reader = createPptxZipXmlReader(input)
+  try {
+    return await reader.readSlideXmlBatch(slideIndexes)
+  } finally {
+    reader.dispose()
   }
-
-  const relationshipTargets = new Map<string, string>()
-  for (const relationship of allElements(relationshipsDocument).filter(
-    (element) => element.localName === 'Relationship',
-  )) {
-    const id = relationship.getAttribute('Id')
-    const target = relationship.getAttribute('Target')
-    if (id && target) relationshipTargets.set(id, target)
-  }
-
-  const orderedPaths = allElements(presentationDocument)
-    .filter((element) => element.localName === 'sldId')
-    .map((element) => (
-      element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
-      || element.getAttribute('r:id')
-      || Array.from(element.attributes).find(
-        (attribute) => attribute.localName === 'id' && attribute.namespaceURI === OFFICE_RELATIONSHIPS_NS,
-      )?.value
-      || null
-    ))
-    .map((relationshipId) => relationshipId ? relationshipTargets.get(relationshipId) : undefined)
-    .filter((target): target is string => Boolean(target))
-    .map((target) => normalizeZipPath('ppt', target))
-
-  const paths = orderedPaths.length > 0
-    ? orderedPaths
-    : Object.keys(zip.files)
-      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
-      .sort((left, right) => {
-        const leftNumber = Number(left.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
-        const rightNumber = Number(right.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
-        return leftNumber - rightNumber
-      })
-  const requested = slideIndexes ? new Set(slideIndexes) : null
-  const limitedPaths = paths.slice(0, MAX_PPTX_SLIDES)
-  return boundedMap(limitedPaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
-    if (requested && !requested.has(index)) return ''
-    const entry = zip.file(slidePath)
-    if (!entry) return ''
-    const text = await entry.async('string')
-    // Per-slide decompressed size cap.
-    return text.length > MAX_SLIDE_XML_BYTES ? '' : text
-  })
 }
 
 const ANIMATION_CLASSES = [
@@ -235,12 +327,31 @@ export function parsePresentationSlideMotion(sourceXml?: string): PresentationSl
   }
 }
 
+function isElementNode(node: unknown, ownerDocument?: Document | null): node is Element {
+  if (!node || typeof node !== 'object') return false
+  if (typeof Element !== 'undefined' && node instanceof Element) return true
+  const ViewElement = ownerDocument?.defaultView?.Element
+  return Boolean(ViewElement && node instanceof ViewElement)
+}
+
+function isStylableElement(target: Element): target is HTMLElement | SVGElement {
+  if (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement) return true
+  if (typeof SVGElement !== 'undefined' && target instanceof SVGElement) return true
+  const view = target.ownerDocument?.defaultView
+  return Boolean(
+    (view?.HTMLElement && target instanceof view.HTMLElement)
+    || (view?.SVGElement && target instanceof view.SVGElement),
+  )
+}
+
 function clearAnimationClasses(slideElement: HTMLElement | null): void {
   if (!slideElement) return
-  const targets = slideElement.querySelectorAll<HTMLElement>('[data-presentation-node-id]')
+  const targets = slideElement.querySelectorAll<Element>('[data-presentation-node-id]')
   for (const target of targets) {
     target.classList.remove(...ANIMATION_CLASSES)
-    target.style.removeProperty('--presentation-object-resume-delay')
+    if (isStylableElement(target)) {
+      target.style.removeProperty('--presentation-object-resume-delay')
+    }
   }
 }
 
@@ -268,7 +379,9 @@ function annotateSlideNodes(viewer: PptxViewer, slideIndex: number, slideElement
 
   nodes.forEach((node, index) => {
     const element = nodeElements[index]
-    if (element instanceof HTMLElement) element.dataset.presentationNodeId = String(node.id)
+    if (isElementNode(element, slideElement.ownerDocument)) {
+      element.setAttribute('data-presentation-node-id', String(node.id))
+    }
   })
 }
 
@@ -286,14 +399,18 @@ export function preparePresentationAnimations(
   )
 
   if (active && slideElement) {
-    const entranceIds = new Set(
-      motion.steps.flatMap((step) => step.actions)
-        .filter((action) => action.kind === 'entrance')
-        .map((action) => action.nodeId),
-    )
-    for (const nodeId of entranceIds) {
+    const firstKindByNodeId = new Map<string, PresentationAnimationKind>()
+    for (const step of motion.steps) {
+      for (const action of step.actions) {
+        if (!firstKindByNodeId.has(action.nodeId)) {
+          firstKindByNodeId.set(action.nodeId, action.kind)
+        }
+      }
+    }
+    for (const [nodeId, firstKind] of firstKindByNodeId) {
+      if (firstKind !== 'entrance') continue
       slideElement
-        .querySelector<HTMLElement>(`[data-presentation-node-id="${CSS.escape(nodeId)}"]`)
+        .querySelector<Element>(`[data-presentation-node-id="${CSS.escape(nodeId)}"]`)
         ?.classList.add('presentation-animation-target--pending')
     }
   }
@@ -307,13 +424,15 @@ export function runNextPresentationAnimation(runtime: PresentationAnimationRunti
   runtime.nextStep += 1
 
   for (const action of step.actions) {
-    const target = runtime.slideElement.querySelector<HTMLElement>(
+    const target = runtime.slideElement.querySelector<Element>(
       `[data-presentation-node-id="${CSS.escape(action.nodeId)}"]`,
     )
     if (!target) continue
     target.classList.remove(...ANIMATION_CLASSES)
-    target.style.removeProperty('--presentation-object-resume-delay')
-    void target.offsetWidth
+    if (isStylableElement(target)) {
+      target.style.removeProperty('--presentation-object-resume-delay')
+    }
+    void target.getBoundingClientRect()
     target.classList.add(`presentation-animation-target--${action.kind}`)
   }
   return true
@@ -325,7 +444,7 @@ function restoreCompletedSteps(runtime: PresentationAnimationRuntime, count: num
   runtime.nextStep = Math.min(count, runtime.steps.length)
   for (const step of runtime.steps.slice(0, runtime.nextStep)) {
     for (const action of step.actions) {
-      const target = runtime.slideElement.querySelector<HTMLElement>(
+      const target = runtime.slideElement.querySelector<Element>(
         `[data-presentation-node-id="${CSS.escape(action.nodeId)}"]`,
       )
       if (!target) continue
@@ -337,12 +456,12 @@ function restoreCompletedSteps(runtime: PresentationAnimationRuntime, count: num
 
 interface ActiveObjectMotion { kind: PresentationAnimationKind; started: number; duration: number }
 
-function animationTarget(runtime: PresentationAnimationRuntime, id: string): HTMLElement | undefined {
-  return runtime.slideElement?.querySelector<HTMLElement>(`[data-presentation-node-id="${CSS.escape(id)}"]`) ?? undefined
+function animationTarget(runtime: PresentationAnimationRuntime, id: string): Element | undefined {
+  return runtime.slideElement?.querySelector<Element>(`[data-presentation-node-id="${CSS.escape(id)}"]`) ?? undefined
 }
 
 /** Use the actual CSS duration, including user motion overrides; no second table of durations. */
-function animationDurationMs(target: HTMLElement): number {
+function animationDurationMs(target: Element): number {
   const value = target.ownerDocument.defaultView?.getComputedStyle(target).animationDuration ?? ''
   const duration = Number.parseFloat(value)
   if (!Number.isFinite(duration)) return 0
@@ -368,7 +487,9 @@ export class PresentationMotionController {
       const target = animationTarget(runtime, id)
       if (!target) continue
       target.classList.remove(...ANIMATION_CLASSES)
-      target.style.setProperty('--presentation-object-resume-delay', `${-elapsed}ms`)
+      if (isStylableElement(target)) {
+        target.style.setProperty('--presentation-object-resume-delay', `${-elapsed}ms`)
+      }
       target.classList.add(`presentation-animation-target--${motion.kind}`)
     }
   }
