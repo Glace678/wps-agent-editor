@@ -139,7 +139,10 @@ struct ResolvedProvider {
 
 enum ProviderPayload {
     Json(Value),
-    Events(Vec<(String, Value)>),
+    Events {
+        events: Vec<(String, Value)>,
+        saw_done: bool,
+    },
 }
 
 type DeltaObserver<'a> = dyn Fn(&str) -> AppResult<()> + Send + Sync + 'a;
@@ -261,7 +264,11 @@ fn resolve_provider(store: &ProviderStore, provider_id: &str) -> AppResult<Resol
             protocol: custom.protocol,
             is_local: false,
         }
-    } else if let Some(catalog) = catalog_provider(provider_id) {
+    } else if let Some(catalog) = store
+        .catalog()
+        .cached_provider(provider_id)
+        .or_else(|| catalog_provider(provider_id))
+    {
         ResolvedProvider {
             id: catalog.id,
             api: catalog.api,
