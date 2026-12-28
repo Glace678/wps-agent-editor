@@ -4,7 +4,7 @@ import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { canRedoJournal, getJournalStepCount, journalState, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
 import { extractPages, extractPagesFromBuffer, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, undoJournalOperation, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, undoJournalOperation, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation, type PdfWritePermission } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
@@ -14,6 +14,7 @@ const latestRenderEpochByScope: Record<PdfRenderScope, { documentId: string; epo
   viewport: null,
   thumbnail: null,
   print: null,
+  export: null,
 }
 let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
 
@@ -179,6 +180,10 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         needsPassword: true,
         encrypted: true,
         canAnnotate: false,
+        canEdit: false,
+        canAssemble: false,
+        canPrint: false,
+        canCopy: false,
         hasSignatures: false,
         pages: [],
         annotations: [],
@@ -221,6 +226,19 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
 
   requireAuthenticated(state)
   if (request.type === 'render') {
+    if (
+      request.scope === 'print'
+      && !state.document.hasPermission('print')
+      && !state.document.hasPermission('print-hq')
+    ) {
+      throw new PdfWorkerError('print-not-permitted', 'This PDF does not permit printing')
+    }
+    if (
+      (request.scope === 'export' || (request.format === 'png' && request.scope !== 'print'))
+      && !state.document.hasPermission('copy')
+    ) {
+      throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or exporting pages')
+    }
     const result = await renderPage(
       state,
       request.pageIndex,
@@ -302,7 +320,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Edit PDF text', () => {
       affectedPage = upsertTextAnnotation(state, request.annotation, request.fontData, request.auxFonts)
-    })
+    }, 'annotate')
     const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
@@ -320,7 +338,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         request.redactionRects,
         request.auxFonts,
       )
-    })
+    }, 'edit')
     const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
     return {
       result,
@@ -329,9 +347,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'batchReplaceText') {
     let dirtyPages: number[] = []
+    const requiredPermissions: PdfWritePermission[] = []
+    if (request.steps.some((step) => step.kind === 'body')) {
+      requiredPermissions.push('edit')
+    }
+    if (request.steps.some((step) => step.kind === 'annotation' || step.kind === 'delete')) {
+      requiredPermissions.push('annotate')
+    }
     withOperation(state, 'Replace PDF text', () => {
       dirtyPages = batchReplaceText(state, request.steps)
-    })
+    }, requiredPermissions)
     const result = mutationResult(state, { dirtyPages })
     return {
       result,
@@ -342,7 +367,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     const addedBytes = request.imageData.byteLength
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
-    })
+    }, 'annotate')
     state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, {
       dirtyPages: [request.annotation.pageIndex],
@@ -357,7 +382,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Create PDF markup annotation', () => {
       affectedPage = createMarkupAnnotation(state, request.annotation)
-    })
+    }, 'annotate')
     const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
@@ -368,7 +393,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     let affectedPage = request.pageIndex ?? 0
     withOperation(state, 'Update PDF annotation', () => {
       affectedPage = updateReviewAnnotation(state, request.annotationId, request.patch, request.pageIndex)
-    })
+    }, 'annotate')
     const result = mutationResult(state, { dirtyPages: [affectedPage] })
     return {
       result,
@@ -379,7 +404,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Move or resize PDF annotation', () => {
       affectedPage = updateAnnotationGeometry(state, request.annotation)
-    })
+    }, 'annotate')
     const result = mutationResult(state, {
       dirtyPages: [affectedPage],
       ...(request.annotation.type === 'image'
@@ -395,7 +420,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     let affectedPage: number | undefined
     withOperation(state, 'Delete PDF annotation', () => {
       affectedPage = deleteAnnotation(state, request.annotationId)
-    })
+    }, 'annotate')
     const result = mutationResult(
       state,
       affectedPage !== undefined ? { dirtyPages: [affectedPage] } : undefined,
@@ -408,7 +433,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'deletePageImage') {
     withOperation(state, 'Delete PDF image', () => {
       deletePageImage(state, request.pageIndex, request.rect)
-    })
+    }, 'edit')
     const result = mutationResult(state, { dirtyPages: [request.pageIndex] })
     return {
       result,
@@ -419,7 +444,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     const addedBytes = request.imageData.byteLength
     withOperation(state, 'Replace PDF image', () => {
       replacePageImage(state, request.pageIndex, request.rect, request.annotation, request.imageData)
-    })
+    }, 'edit')
     state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, {
       dirtyPages: [request.pageIndex],
@@ -435,7 +460,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Replace PDF image annotation', () => {
       affectedPage = replaceImageAnnotation(state, request.annotation, request.imageData)
-    })
+    }, 'annotate')
     state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, {
       dirtyPages: [affectedPage],
@@ -449,7 +474,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'rotatePages') {
     withOperation(state, 'Rotate PDF pages', () => {
       rotatePages(state, request.pageIndices, request.delta)
-    })
+    }, 'assemble')
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -459,7 +484,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'insertBlankPage') {
     withOperation(state, 'Insert blank PDF page', () => {
       insertBlankPage(state, request.index, request.width, request.height)
-    })
+    }, 'assemble')
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -469,7 +494,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'deletePages') {
     withOperation(state, 'Delete PDF pages', () => {
       deletePages(state, request.pageIndices)
-    })
+    }, 'assemble')
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -479,7 +504,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'reorderPages') {
     withOperation(state, 'Reorder PDF pages', () => {
       reorderPages(state, request.order)
-    })
+    }, 'assemble')
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -490,7 +515,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     const addedBytes = request.data.byteLength
     withOperation(state, 'Merge PDF pages', () => {
       mergePdf(state, request.data, request.insertAt)
-    })
+    }, 'assemble')
     state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
@@ -731,6 +756,7 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
       latestRenderEpochByScope.viewport
       || latestRenderEpochByScope.thumbnail
       || latestRenderEpochByScope.print
+      || latestRenderEpochByScope.export
       || latestSearchEpochByDoc
     ) {
       let evicted = false
