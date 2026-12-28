@@ -7,6 +7,7 @@ import type {
   DebugStartResult,
   RoutedDebugEvent,
 } from './code'
+import type { WireDocumentEvent } from './document'
 import type {
   AuthStatus,
   CodexImportResult,
@@ -25,14 +26,15 @@ import type {
   OpenedFile as RustOpenedFile,
   ProviderProtocol,
   RecentFile as RustRecentFile,
+  SaveFileFilter,
   TerminalStartResult,
   UpdateInfo,
 } from './generated'
 import type { AppError as RustAppError } from './generated/AppError'
 import type { ErrorCode } from './generated/ErrorCode'
-// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion
+// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion / SaveFileFilter
 // from the barrel ('@/types/desktop-api') like its sibling types.
-export type { FileStatInfo, FileVersion } from './generated'
+export type { FileStatInfo, FileVersion, SaveFileFilter } from './generated'
 import type { PresentationEditRequest, PresentationEditResult } from './presentation'
 import type {
   CustomProviderConfig,
@@ -90,7 +92,7 @@ export interface InvokeOptions {
 
 export interface DesktopChannel<T> {
   readonly id: number
-  onmessage: ((message: T) => void) | null
+  onmessage: (message: T) => void
   toJSON: () => string
 }
 
@@ -130,6 +132,15 @@ export interface FileRevealResult {
   errorCode?: FileOperationErrorCode
 }
 
+export interface FileHistoryRestoreResult extends FileRevealResult {
+  historyWarning?: string
+}
+
+/**
+ * Wire payload returned by `files_copy_to_clipboard` (`src-tauri/src/commands/files.rs`
+ * `ClipboardResult`). Backend `#[derive(ts_rs::TS)]` export is tracked in a separate
+ * Rust follow-up PR so this interface stays aligned with the current wire shape.
+ */
 export interface FileClipboardResult extends FileRevealResult {
   method?: 'file' | 'path'
 }
@@ -146,7 +157,7 @@ export interface FilesApi {
   selectFolder: () => Promise<GrantedPath | null>
   selectFile: (kind?: FileDialogKind) => Promise<GrantedPath | null>
   selectAttachments: () => Promise<GrantedPath[]>
-  selectSaveFile: (defaultName?: string) => Promise<GrantedPath | null>
+  selectSaveFile: (defaultName?: string, filters?: SaveFileFilter[]) => Promise<GrantedPath | null>
   stat: (filePath: string) => Promise<FileStatInfo>
   rename: (filePath: string, newName: string) => Promise<FileMutationResult>
   delete: (filePath: string) => Promise<FileMutationResult>
@@ -154,7 +165,7 @@ export interface FilesApi {
   removeRecent: (filePath: string) => Promise<GrantedRecentFile[]>
   copyToClipboard: (filePaths: string | string[]) => Promise<FileClipboardResult>
   historyList: (filePath: string) => Promise<FileVersion[]>
-  historyRestore: (filePath: string, versionId: string) => Promise<FileRevealResult>
+  historyRestore: (filePath: string, versionId: string) => Promise<FileHistoryRestoreResult>
   getGrantId: (filePath: string) => string | undefined
   registerGrant: (grant: GrantedPath) => void
   forgetGrant: (filePath: string) => void
@@ -220,6 +231,8 @@ export interface DocumentsApi {
     height: number
   }>
   setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
+  setOpenFiles: (filePaths: string[]) => Promise<{ success: boolean }>
+  evictIdleCaches: () => Promise<{ success: boolean }>
 }
 
 export interface AgentsApi {
@@ -250,7 +263,7 @@ export interface AgentsApi {
   }) => Promise<{ runId: string; result: AgentTaskResult[] }>
   cancel: (runId: string) => Promise<CommandSuccess>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<{ success: boolean }>
-  sendDocumentEvent: (event: unknown) => Promise<{ success: boolean }>
+  sendDocumentEvent: (event: WireDocumentEvent) => Promise<{ success: boolean }>
 }
 
 export interface ProvidersApi {
@@ -336,6 +349,8 @@ export interface AppApi {
   markStartupHealthy: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
+  confirm: (message: string, title?: string) => Promise<boolean>
+  alert: (message: string, title?: string) => Promise<void>
   listen: <T>(
     channel: string,
     callback: (payload: T) => void,
@@ -345,7 +360,7 @@ export interface AppApi {
 
 export interface RecoveryNotice {
   resource: string
-  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt'
+  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt' | 'skipped-invalid-url'
   path: string
   message: string
 }

@@ -1,20 +1,22 @@
 import { usePresentationThumbnailResize } from './use-presentation-thumbnail-resize'
 import { PresentationInlineField, usePresentationInlineField } from './PresentationInlineField'
+import { PresentationNotesPane, usePresentationNotes } from './PresentationNotesPane'
 import { desktopApi } from '@/platform'
 import { PptxViewer } from '@aiden0z/pptx-renderer'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, Printer, RefreshCw, StickyNote, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
+import { invalidatePreparedFileCache } from '../utils/file-io'
 import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
 import './presentation-viewer.css'
-import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RENDER_WIDTH, THUMBNAIL_RESIZER_WIDTH, THUMBNAIL_ROW_CHROME_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, estimatedThumbnailScale, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
+import { DEFAULT_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH, MAX_ZOOM, MIN_PRESENTATION_STAGE_WIDTH, MIN_THUMBNAIL_PANE_WIDTH, MIN_ZOOM, PRESENTATION_CONTROLS_HIDE_MS, THUMBNAIL_PANE_STORAGE_KEY, THUMBNAIL_RESIZER_WIDTH, WHEEL_NAVIGATION_IDLE_MS, WHEEL_NAVIGATION_THRESHOLD, ZOOM_STEP, clamp, isEditableTarget, presentationMenuContentClass, presentationMenuItemClass, readStoredThumbnailPaneWidth } from '../utils/presentation-viewer-constants'
 import { buildPresentationOutline, parseOutlineSlides } from '../utils/presentation-outline'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import {
@@ -39,6 +41,8 @@ interface PresentationViewerProps {
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
+  onRegisterUndo?: (fn: (() => boolean) | null) => void
+  onRegisterRedo?: (fn: (() => boolean) | null) => void
 }
 
 interface PresentationOutlineSlide {
@@ -53,6 +57,19 @@ interface WheelNavigationGesture {
   idleTimer: number | null
 }
 
+import {
+  buildThumbnailPaneStyle,
+  isInlineEditWheelTarget,
+  measureThumbnailPaneScale,
+  shouldDeferPresentationKeyToControl,
+} from '../utils/presentation-interactions'
+export {
+  buildThumbnailPaneStyle,
+  isInlineEditWheelTarget,
+  measureThumbnailPaneScale,
+  shouldDeferPresentationKeyToControl,
+}
+
 export function PresentationViewer({
   filePath,
   onReady,
@@ -61,6 +78,8 @@ export function PresentationViewer({
   onRegisterSave,
   onRegisterSaveAs,
   onRegisterPrint,
+  onRegisterUndo,
+  onRegisterRedo,
 }: PresentationViewerProps) {
   const { t } = useTranslation()
   const file = useMemo(() => new PresentationFileSession(filePath), [filePath])
@@ -81,6 +100,7 @@ export function PresentationViewer({
 
   const [retryToken, setRetryToken] = useState(0)
   const [contentRevision, setContentRevision] = useState(0)
+  const contentRevisionRef = useRef(0)
 
   const [zoom, setZoom] = useState(100)
   const [pageInput, setPageInput] = useState('1')
@@ -97,6 +117,11 @@ export function PresentationViewer({
   const [editSlideIndex, setEditSlideIndex] = useState<number | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editBody, setEditBody] = useState('')
+  const [printWithNotes, setPrintWithNotes] = useState(false)
+  const printWithNotesRef = useRef(printWithNotes)
+  printWithNotesRef.current = printWithNotes
+  const notesHeadingRef = useRef('')
+  notesHeadingRef.current = t('presentationViewer.speakerNotes')
   const thumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
   const preferredThumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
 
@@ -108,15 +133,30 @@ export function PresentationViewer({
   }, [file])
 
   const {
-    slideHostRef, viewerRef, viewer, loading, loadError, slideCount, currentSlide, aspectRatio,
-    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation,
+    slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
+    goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
   } = usePresentationSlides({
     file, contentRevision, retryToken, onReady, isPresentingRef,
   })
 
-  const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
+  const contentChanged = useCallback(() => {
+    const nextRevision = contentRevisionRef.current + 1
+    contentRevisionRef.current = nextRevision
+    setContentRevision(nextRevision)
+  }, [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
-  const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
+  const inlineCommitRef = useRef<(() => Promise<boolean>) | null>(null)
+  const readyViewerRef = useRef<PptxViewer | null>(null)
+  const loadedRevisionRef = useRef(-1)
+  const loadErrorRef = useRef(loadError)
+  const activeFileRef = useRef(file)
+  const reloadWaitersRef = useRef<Array<{
+    file: PresentationFileSession
+    targetRevision: number
+    resolve: () => void
+    reject: (reason?: unknown) => void
+  }>>([])
+  const { editBusy, editError, setEditError, executeEditOperation, inspectSlide, undo, redo } = usePresentationFileActions({
     file,
     adoptEditedSlide,
     contentChanged,
@@ -127,20 +167,129 @@ export function PresentationViewer({
     onRegisterSaveAs,
   })
 
+  activeFileRef.current = file
+  readyViewerRef.current = viewer
+  loadedRevisionRef.current = loadedRevision
+  loadErrorRef.current = loadError
+
+  const notes = usePresentationNotes({
+    file,
+    viewerReady: Boolean(viewer),
+    contentRevision,
+    currentSlide,
+    slideCount,
+    loading,
+    isPresenting,
+    inspectSlide,
+    executeEditOperation,
+  })
+
+  const getNotesForPrintRef = useRef(notes.getNotesForPrint)
+  getNotesForPrintRef.current = notes.getNotesForPrint
+  const getNotesSyncRef = useRef(notes.getNotesSync)
+  getNotesSyncRef.current = notes.getNotesSync
+  const preloadAllNotesRef = useRef(notes.preloadAllNotes)
+  preloadAllNotesRef.current = notes.preloadAllNotes
+
   useEffect(() => {
-    if (!viewer) {
-      onRegisterPrint?.(null)
+    const waiters = reloadWaitersRef.current
+    if (waiters.length === 0) return
+    const remaining: typeof waiters = []
+    for (const waiter of waiters) {
+      if (waiter.file !== file) {
+        waiter.reject(new Error('Presentation changed while waiting to print'))
+      } else if (loadError) {
+        waiter.reject(new Error(`Failed to reload presentation before printing: ${loadError}`))
+      } else if (viewer && loadedRevision >= waiter.targetRevision) {
+        waiter.resolve()
+      } else {
+        remaining.push(waiter)
+      }
+    }
+    reloadWaitersRef.current = remaining
+  }, [file, loadError, loadedRevision, viewer])
+
+  useEffect(() => () => {
+    const waiters = reloadWaitersRef.current
+    reloadWaitersRef.current = []
+    for (const waiter of waiters) {
+      waiter.reject(new Error('PresentationViewer unmounted before print reload completed'))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!onRegisterUndo) return
+    const handleUndo = () => {
+      const active = document.activeElement
+      if (
+        !file.canUndo || editDialogMode !== null || isPresentingRef.current || isEditableTarget(active)
+        || (active instanceof Element
+          && Boolean(active.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')))
+      ) {
+        return false
+      }
+      void undo()
+      return true
+    }
+    onRegisterUndo(handleUndo)
+    return () => onRegisterUndo(null)
+  }, [editDialogMode, file, onRegisterUndo, undo])
+
+  useEffect(() => {
+    if (!onRegisterRedo) return
+    const handleRedo = () => {
+      const active = document.activeElement
+      if (
+        !file.canRedo || editDialogMode !== null || isPresentingRef.current || isEditableTarget(active)
+        || (active instanceof Element
+          && Boolean(active.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')))
+      ) {
+        return false
+      }
+      void redo()
+      return true
+    }
+    onRegisterRedo(handleRedo)
+    return () => onRegisterRedo(null)
+  }, [editDialogMode, file, onRegisterRedo, redo])
+
+  const flushBeforePrint = useCallback(async () => {
+    const commitInline = inlineCommitRef.current
+    if (commitInline) {
+      const committed = await commitInline()
+      if (!committed) throw new Error('Failed to apply inline slide edit before printing')
+    }
+    if (activeFileRef.current !== file) throw new Error('Presentation changed while waiting to print')
+    const targetRevision = contentRevisionRef.current
+    if (activeFileRef.current === file && readyViewerRef.current && loadedRevisionRef.current >= targetRevision && !loadErrorRef.current) {
       return
     }
+    if (loadErrorRef.current) throw new Error(`Presentation failed to load before printing: ${loadErrorRef.current}`)
+    await new Promise<void>((resolve, reject) => {
+      reloadWaitersRef.current.push({ file, targetRevision, resolve, reject })
+    })
+  }, [file])
+
+  const flushBeforePrintRef = useRef(flushBeforePrint)
+  flushBeforePrintRef.current = flushBeforePrint
+
+  useEffect(() => {
     const controller = createPresentationPrintController({
-      getViewer: () => viewerRef.current ?? viewer,
+      getViewer: () => readyViewerRef.current,
+      flushBeforePrint: () => flushBeforePrintRef.current(),
+      onBeforePrintPrepare: (activeViewer) => beginPrintMediaScope(activeViewer as PptxViewer),
+      getIncludeNotes: () => printWithNotesRef.current,
+      preloadAllNotes: () => preloadAllNotesRef.current(),
+      getSlideNotes: (slideIndex) => getNotesForPrintRef.current(slideIndex),
+      getSlideNotesSync: (slideIndex) => getNotesSyncRef.current(slideIndex),
+      getNotesHeading: () => notesHeadingRef.current,
     })
     onRegisterPrint?.(controller.triggerPrint)
     return () => {
       onRegisterPrint?.(null)
       controller.dispose()
     }
-  }, [onRegisterPrint, viewer, viewerRef])
+  }, [beginPrintMediaScope, file, onRegisterPrint])
 
   useEffect(() => {
     if (loading || loadError || !viewer || editDialogMode !== null) return
@@ -211,19 +360,16 @@ export function PresentationViewer({
     if (!pane) return
 
     const updateScale = () => {
-      const frame = pane.querySelector<HTMLElement>('.presentation-thumbnail-frame')
-      const previewWidth = frame?.clientWidth
-        ?? Math.max(1, pane.clientWidth - THUMBNAIL_ROW_CHROME_WIDTH)
       pane.style.setProperty(
         '--presentation-thumbnail-scale',
-        String(previewWidth / THUMBNAIL_RENDER_WIDTH),
+        String(measureThumbnailPaneScale(pane, thumbnailPaneWidth)),
       )
     }
     updateScale()
     const observer = new ResizeObserver(updateScale)
     observer.observe(pane)
     return () => observer.disconnect()
-  }, [aspectRatio, isPresenting, showThumbnails, sidebarView, viewer])
+  }, [aspectRatio, isPresenting, showThumbnails, sidebarView, thumbnailPaneWidth, viewer])
 
   useEffect(() => {
     if (!viewer) {
@@ -335,18 +481,24 @@ export function PresentationViewer({
   })
 
   useEffect(() => {
+    inlineCommitRef.current = inline.commit
     beforeSaveRef.current = async () => {
-      const committed = await inline.commit()
-      if (!committed) throw new Error('Failed to apply inline slide edit before saving')
+      const [inlineCommitted, notesCommitted] = await Promise.all([
+        inline.commit(),
+        notes.commit(),
+      ])
+      if (!inlineCommitted) throw new Error('Failed to apply inline slide edit before saving')
+      if (!notesCommitted) throw new Error('Failed to apply speaker notes edit before saving')
     }
     return () => {
+      inlineCommitRef.current = null
       beforeSaveRef.current = null
     }
-  }, [inline.commit])
+  }, [inline.commit, notes.commit])
 
   useEffect(
-    () => registerDocumentDirtyProbe(filePath, inline.hasDraft),
-    [filePath, inline.hasDraft],
+    () => registerDocumentDirtyProbe(filePath, () => inline.hasDraft() || notes.hasDraft()),
+    [filePath, inline.hasDraft, notes.hasDraft],
   )
 
   const canReorderSlides = !isPresenting && editDialogMode === null && !loading && !editBusy && slideCount > 1
@@ -365,12 +517,17 @@ export function PresentationViewer({
   }, [editBusy, editDialogMode, executeEditOperation, inline, isPresenting, loading, slideCount])
 
   const addSlide = useCallback(() => {
-    void executeEditOperation({ type: 'add', afterSlideIndex: currentSlide })
-  }, [currentSlide, executeEditOperation])
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      await executeEditOperation({ type: 'add', afterSlideIndex: targetSlideIndex })
+    })()
+  }, [currentSlide, executeEditOperation, inline.commit])
 
   const openSlideTextEditor = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
+      if (!(await inline.commit())) return
       const result = await executeEditOperation({ type: 'inspect', slideIndex: targetSlideIndex })
       if (!result?.slide) return
       setEditSlideIndex(targetSlideIndex)
@@ -378,24 +535,46 @@ export function PresentationViewer({
       setEditBody(result.slide.body)
       setEditDialogMode('text')
     })()
-  }, [currentSlide, executeEditOperation])
+  }, [currentSlide, executeEditOperation, inline.commit])
 
   const openOutlineImporter = useCallback(() => {
-    setEditSlideIndex(currentSlide)
-    setEditTitle('')
-    setEditBody('')
-    setEditError('')
-    setEditDialogMode('outline')
-  }, [currentSlide, setEditError])
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      setEditSlideIndex(targetSlideIndex)
+      setEditTitle('')
+      setEditBody('')
+      setEditError('')
+      setEditDialogMode('outline')
+    })()
+  }, [currentSlide, inline.commit, setEditError])
 
   const reuseSlides = useCallback(() => {
+    const targetSlideIndex = currentSlide
     void (async () => {
+      if (!(await inline.commit())) return
       const selectedSource = await desktopApi.files.selectFile('presentation')
       if (!selectedSource) return
       const sourcePath = selectedSource.path
-      await executeEditOperation({ type: 'reuseSlides', afterSlideIndex: currentSlide, sourcePath })
+      await executeEditOperation({ type: 'reuseSlides', afterSlideIndex: targetSlideIndex, sourcePath })
     })()
-  }, [currentSlide, executeEditOperation])
+  }, [currentSlide, executeEditOperation, inline.commit])
+
+  const duplicateSlide = useCallback(() => {
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      await executeEditOperation({ type: 'duplicate', slideIndex: targetSlideIndex })
+    })()
+  }, [currentSlide, executeEditOperation, inline.commit])
+
+  const deleteSlide = useCallback(() => {
+    const targetSlideIndex = currentSlide
+    void (async () => {
+      if (!(await inline.commit())) return
+      await executeEditOperation({ type: 'delete', slideIndex: targetSlideIndex })
+    })()
+  }, [currentSlide, executeEditOperation, inline.commit])
 
   const submitEditDialog = useCallback(() => {
     void (async () => {
@@ -485,6 +664,7 @@ export function PresentationViewer({
     if (!stage || editDialogMode !== null) return
 
     const onStageNavigateWheel = (event: WheelEvent) => {
+      if (isInlineEditWheelTarget(event.target)) return
       if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
       if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || Math.abs(event.deltaY) < 0.01) return
 
@@ -580,15 +760,19 @@ export function PresentationViewer({
         void stopPresentation()
         return
       }
+      if (isEditableTarget(event.target)) return
       if (event.key === 'F5') {
         event.preventDefault()
-        void startPresentation(!event.shiftKey)
+        const fromBeginning = !event.shiftKey
+        void (async () => {
+          const committed = await inline.commit()
+          if (!committed) return
+          await startPresentation(fromBeginning)
+        })()
         return
       }
       if (isEditableTarget(event.target)) return
-
-      const hasZoomModifier = (event.ctrlKey || event.metaKey) && !event.altKey
-      if (hasZoomModifier && !isPresenting) {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !isPresenting) {
         if (event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
           if (canReorderSlides) {
             event.preventDefault()
@@ -599,25 +783,10 @@ export function PresentationViewer({
           }
           return
         }
-        const zoomInPressed = event.key === '+'
-          || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
-        if (zoomInPressed) {
-          event.preventDefault()
-          adjustZoom(ZOOM_STEP)
-          return
-        }
-        if (!event.shiftKey && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')) {
-          event.preventDefault()
-          adjustZoom(-ZOOM_STEP)
-          return
-        }
-        if (!event.shiftKey && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')) {
-          event.preventDefault()
-          setZoom(100)
-          return
-        }
       }
       if (event.altKey || event.ctrlKey || event.metaKey) return
+
+      if (shouldDeferPresentationKeyToControl(target, event.key)) return
 
       if (['ArrowRight', 'ArrowDown', 'PageDown'].includes(event.key) || (isPresenting && (event.key === ' ' || event.key === 'Enter'))) {
         event.preventDefault()
@@ -637,7 +806,7 @@ export function PresentationViewer({
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [adjustZoom, advancePresentation, canReorderSlides, currentSlide, editDialogMode, goToSlide, isPresenting, moveSlide, slideCount, startPresentation, stopPresentation])
+  }, [advancePresentation, canReorderSlides, currentSlide, editDialogMode, goToSlide, isPresenting, moveSlide, slideCount, startPresentation, stopPresentation])
 
   useEffect(() => {
     return () => {
@@ -681,10 +850,7 @@ export function PresentationViewer({
   }
 
   const thumbnailPaneMaxWidth = getThumbnailPaneMaxWidth()
-  const thumbnailPaneStyle = {
-    width: thumbnailPaneWidth,
-    '--presentation-thumbnail-scale': String(estimatedThumbnailScale(thumbnailPaneWidth)),
-  } as CSSProperties
+  const thumbnailPaneStyle = buildThumbnailPaneStyle(thumbnailPaneWidth)
 
   return (
     <TooltipProvider delayDuration={450}>
@@ -730,6 +896,7 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount === 0}
                 aria-label={t('presentationViewer.newSlide')}
                 data-testid="presentation-new-slide"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={addSlide}
               >
                 {editBusy ? <LoaderCircle className="animate-spin" /> : <Plus />}
@@ -781,6 +948,7 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount === 0}
                 aria-label={t('presentationViewer.editSlideText')}
                 data-testid="presentation-edit-slide"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={openSlideTextEditor}
               >
                 <Pencil />
@@ -793,7 +961,8 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount === 0}
                 aria-label={t('presentationViewer.duplicateSlide')}
                 data-testid="presentation-duplicate-slide"
-                onClick={() => void executeEditOperation({ type: 'duplicate', slideIndex: currentSlide })}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={duplicateSlide}
               >
                 <Copy />
               </button>
@@ -805,7 +974,8 @@ export function PresentationViewer({
                 disabled={loading || editBusy || slideCount <= 1}
                 aria-label={t('presentationViewer.deleteSlide')}
                 data-testid="presentation-delete-slide"
-                onClick={() => void executeEditOperation({ type: 'delete', slideIndex: currentSlide })}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={deleteSlide}
               >
                 <Trash2 />
               </button>
@@ -851,6 +1021,7 @@ export function PresentationViewer({
             disabled={loading || currentSlide <= 0}
             aria-label={t('presentationViewer.previousSlide')}
             data-testid="presentation-previous-slide"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => void goToSlide(currentSlide - 1)}
           >
             <ChevronLeft />
@@ -878,6 +1049,7 @@ export function PresentationViewer({
             disabled={loading || currentSlide >= slideCount - 1}
             aria-label={t('presentationViewer.nextSlide')}
             data-testid="presentation-next-slide"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => void goToSlide(currentSlide + 1)}
           >
             <ChevronRight />
@@ -885,7 +1057,46 @@ export function PresentationViewer({
         </PresentationToolbarTooltip>
 
         {!isPresenting ? (
-          <PresentationZoomControls zoom={zoom} onZoom={setClampedZoom} onFit={() => setZoom(100)} />
+          <>
+            <PresentationZoomControls zoom={zoom} onZoom={setClampedZoom} onFit={() => setZoom(100)} />
+            <div className="presentation-toolbar-separator" />
+            <PresentationToolbarTooltip
+              label={notes.showNotes ? t('presentationViewer.hideNotes') : t('presentationViewer.showNotes')}
+            >
+              <button
+                type="button"
+                className={cn(
+                  'presentation-icon-button',
+                  notes.showNotes && 'presentation-icon-button--active',
+                )}
+                disabled={loading || slideCount === 0}
+                aria-label={notes.showNotes ? t('presentationViewer.hideNotes') : t('presentationViewer.showNotes')}
+                aria-pressed={notes.showNotes}
+                data-testid="presentation-notes-toggle"
+                onClick={() => notes.setShowNotes((visible) => !visible)}
+              >
+                <StickyNote />
+              </button>
+            </PresentationToolbarTooltip>
+            <PresentationToolbarTooltip
+              label={printWithNotes ? t('presentationViewer.printWithNotesEnabled') : t('presentationViewer.printWithNotes')}
+            >
+              <button
+                type="button"
+                className={cn(
+                  'presentation-icon-button',
+                  printWithNotes && 'presentation-icon-button--active',
+                )}
+                disabled={loading || slideCount === 0}
+                aria-label={t('presentationViewer.printWithNotes')}
+                aria-pressed={printWithNotes}
+                data-testid="presentation-print-notes-toggle"
+                onClick={() => setPrintWithNotes((enabled) => !enabled)}
+              >
+                <Printer />
+              </button>
+            </PresentationToolbarTooltip>
+          </>
         ) : null}
 
         <div className="flex-1" />
@@ -933,6 +1144,7 @@ export function PresentationViewer({
           </>
         ) : null}
 
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <main
           ref={stageRef}
           className="presentation-stage relative min-h-0 min-w-0 flex-1 overflow-auto bg-[#d8dadd] dark:bg-[#0c0d0e]"
@@ -988,6 +1200,7 @@ export function PresentationViewer({
                   onClick={() => {
                     void (async () => {
                       file.bytes = null
+                      invalidatePreparedFileCache(filePath)
                       try {
                         await desktopApi.process.probeDependencies()
                       } catch (error) {
@@ -1004,6 +1217,8 @@ export function PresentationViewer({
             </div>
           ) : null}
         </main>
+        <PresentationNotesPane notes={notes} isPresenting={isPresenting} />
+        </div>
       </div>
       {editDialogMode ? (
         <PresentationEditDialog
