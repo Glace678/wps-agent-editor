@@ -54,6 +54,7 @@ export type ErrorCode =
   | 'presentation-media-limit'
   | 'presentation-node-not-found'
   | 'presentation-node-not-text'
+  | 'presentation-reuse-conformance-mismatch'
   | 'presentation-reuse-empty'
   | 'presentation-reuse-file-not-found'
   | 'presentation-reuse-invalid'
