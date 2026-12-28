@@ -413,6 +413,27 @@ export function getCachedWorkbookSheets(
   return getCachedWorkbookEntry(filePath, stat)?.sheets ?? null
 }
 
+export interface SetCachedWorkbookSheetsOptions {
+  /**
+   * When true, caller guarantees `sheets` is a fresh unshared snapshot that will
+   * not be mutated by Fortune Sheet, skipping the redundant deep clone.
+   */
+  skipClone?: boolean
+}
+
+/**
+ * Fast lower-bound budget check using populated cell count so oversized
+ * workbooks can skip retaining a serialized payload for deferred caching.
+ */
+export function canWorkbookCellCountFitInCache(cellCount: number): boolean {
+  if (cellCount <= 0) {
+    return true
+  }
+  const minEstimatedBytes = cellCount * ESTIMATED_BYTES_PER_CELL
+  const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
+  return minEstimatedBytes <= maxSingleWorkbookBytes && minEstimatedBytes <= maxCacheBytes
+}
+
 /**
  * Store a clean parsed workbook snapshot (before Fortune Sheet mutates it)
  * under the file's `(normalizedPath, size, modifiedAt)` stat signature.
@@ -423,6 +444,7 @@ export function setCachedWorkbookSheets(
   sheets: readonly Sheet[],
   fingerprint?: string,
   metadata?: CachedWorkbookMetadata,
+  options?: SetCachedWorkbookSheetsOptions,
 ): void {
   if (!stat || stat.modifiedAt == null || sheets.length === 0) {
     return
@@ -442,10 +464,13 @@ export function setCachedWorkbookSheets(
   }
 
   evictOldestIfNeeded(estimatedBytes)
+  const storedSheets = options?.skipClone === true
+    ? [...sheets]
+    : cloneSheetsSnapshot(sheets)
   workbookCache.set(key, {
     size: stat.size,
     modifiedAt: stat.modifiedAt,
-    sheets: cloneSheetsSnapshot(sheets),
+    sheets: storedSheets,
     fingerprint,
     hasUnsupportedCharts: metadata?.hasUnsupportedCharts,
     unsupportedChartCount: metadata?.unsupportedChartCount,

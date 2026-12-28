@@ -44,6 +44,10 @@ class MockPdfWorker extends EventTarget {
             encrypted: false,
             hasSignatures: false,
             canAnnotate: true,
+            canEdit: true,
+            canAssemble: true,
+            canPrint: true,
+            canCopy: true,
             needsPassword: false,
             pages: Array.from({ length: TOTAL_PAGES }, (_, index) => ({
               index,

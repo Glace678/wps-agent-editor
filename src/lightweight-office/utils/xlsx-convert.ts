@@ -92,7 +92,7 @@ import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
   collectPendingDuplicateValuePatches,
-  extractRawWorksheetCfDataBarShowValue,
+  extractRawWorksheetCfMetadata,
 } from './xlsx-conditional-format'
 import {
   createEmptyUnmodeledPartsDetection,
@@ -631,11 +631,11 @@ async function loadValidatedXlsxBufferToSheets(
     return false
   })
   const hasAnyAutoFilter = styledWorkbook.worksheets.some((styledSheet) => Boolean(styledSheet.autoFilter))
-  const hasAnyDataBarCf = styledWorkbook.worksheets.some((styledSheet) => {
+  const hasAnyConditionalFormatting = styledWorkbook.worksheets.some((styledSheet) => {
     const entries = (styledSheet as unknown as {
-      conditionalFormattings?: Array<{ rules?: Array<{ type?: string }> }>
+      conditionalFormattings?: Array<{ rules?: unknown[] }>
     }).conditionalFormattings
-    return Boolean(entries?.some((entry) => entry.rules?.some((rule) => rule.type === 'dataBar')))
+    return Boolean(entries && entries.length > 0)
   })
   const shouldScanComments = archiveInfo ? archiveInfo.hasCommentParts : true
   const shouldScanUnmodeledParts = archiveInfo ? archiveInfo.hasUnmodeledPartsCandidate : true
@@ -645,7 +645,7 @@ async function loadValidatedXlsxBufferToSheets(
   // plain workbooks.
   const optionalScanCount = (hasAnyDataValidation ? 1 : 0)
     + (hasAnyAutoFilter ? 1 : 0)
-    + (hasAnyDataBarCf ? 1 : 0)
+    + (hasAnyConditionalFormatting ? 1 : 0)
     + (shouldScanComments ? 1 : 0)
     + (shouldScanUnmodeledParts ? 1 : 0)
   let sharedImportZip: JSZip | undefined
@@ -668,8 +668,8 @@ async function loadValidatedXlsxBufferToSheets(
   const rawAutoFilters = hasAnyAutoFilter
     ? await extractRawWorksheetAutoFilters(buffer, sharedImportZip)
     : undefined
-  const rawCfDataBarShowValue = hasAnyDataBarCf
-    ? await extractRawWorksheetCfDataBarShowValue(buffer, sharedImportZip)
+  const rawCfMetadata = hasAnyConditionalFormatting
+    ? await extractRawWorksheetCfMetadata(buffer, sharedImportZip)
     : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
@@ -1047,7 +1047,7 @@ async function loadValidatedXlsxBufferToSheets(
       luckysheet_conditionformat_save: collectFortuneConditionalFormats(
         styledSheet,
         themeColors,
-        rawCfDataBarShowValue?.get(order),
+        rawCfMetadata?.get(order),
       ),
       ...(tabColor ? { color: tabColor } : {}),
       ...(hideGridLines ? { showGridLines: 0 } : {}),
