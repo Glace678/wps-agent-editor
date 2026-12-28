@@ -328,7 +328,7 @@ async function testPdfViewerSearchRefreshOnRotationAndReorder(): Promise<void> {
     postMessage(request: PdfWorkerRequest): void {
       const req = structuredClone(request)
       this.requests.push(req)
-      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelSearch') {
+      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelPageLinks' || req.type === 'cancelSearch') {
         return
       }
       queueMicrotask(() => {
@@ -343,6 +343,10 @@ async function testPdfViewerSearchRefreshOnRotationAndReorder(): Promise<void> {
               encrypted: false,
               hasSignatures: false,
               canAnnotate: true,
+              canEdit: true,
+              canAssemble: true,
+              canPrint: true,
+              canCopy: true,
               needsPassword: false,
               pages: currentPages.map((p) => ({ ...p })),
             }

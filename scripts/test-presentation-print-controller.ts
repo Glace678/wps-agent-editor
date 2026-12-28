@@ -4,9 +4,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import {
+  buildPresentationPrintPageRuleCss,
   computePrintReadyTimeoutMs,
   computePrintScale,
   createPresentationPrintController,
+  PORTRAIT_NOTES_PRINT_MAX_WIDTH,
+  PRESENTATION_PRINT_PAGE_RULES_ATTR,
   resolvePrintOrientation,
   type PresentationPrintViewerLike,
 } from '../src/lightweight-office/presentation-print'
@@ -640,7 +643,129 @@ async function main() {
     }
   }
 
-  // 8. Wiring & CSS contract checks.
+  // 8. Notes print mode caps 16:9 width to <= 680px and dynamically injects/removes default @page rules.
+  {
+    assert.equal(PORTRAIT_NOTES_PRINT_MAX_WIDTH, 680)
+    assert.equal(
+      computePrintScale(1280, 720, 440, PORTRAIT_NOTES_PRINT_MAX_WIDTH),
+      680 / 1280,
+      '1280x720 slide with notes must scale to fit 680px portrait printable width',
+    )
+    assert.equal(
+      computePrintScale(960, 540, 440, PORTRAIT_NOTES_PRINT_MAX_WIDTH),
+      680 / 960,
+      '960x540 slide with notes must scale to fit 680px portrait printable width',
+    )
+    assert.equal(
+      buildPresentationPrintPageRuleCss('landscape', false),
+      '@page { size: landscape; margin: 0.4in; }',
+    )
+    assert.equal(
+      buildPresentationPrintPageRuleCss('portrait', false),
+      '@page { size: portrait; margin: 0.4in; }',
+    )
+    assert.equal(
+      buildPresentationPrintPageRuleCss('landscape', true),
+      '@page { size: portrait; margin: 0.45in; }',
+    )
+
+    const styleSelector = `style[${PRESENTATION_PRINT_PAGE_RULES_ATTR}="true"]`
+
+    // 8a. 16:9 deck with includeNotes=true renders at 680x382.5px and injects portrait default @page.
+    const notesFake = createFakeViewer({
+      slideCount: 2,
+      slideWidth: 1280,
+      slideHeight: 720,
+    })
+    const notesController = createPresentationPrintController({
+      getViewer: () => notesFake.viewer,
+      getIncludeNotes: () => true,
+      getSlideNotesSync: (idx) => `Speaker note ${idx + 1}`,
+      getNotesHeading: () => 'Notes',
+    })
+
+    try {
+      assert.equal(dom.window.document.querySelector(styleSelector), null)
+      assert.equal(notesController.prepareForPrint(), true)
+
+      const frame = dom.window.document.querySelector('.presentation-print-slide-frame') as HTMLElement | null
+      assert.ok(frame, 'notes print mode must mount slide frame')
+      const renderedWidth = Number.parseFloat(frame.style.width)
+      const renderedHeight = Number.parseFloat(frame.style.height)
+      assert.ok(renderedWidth <= 680, `notes slide width must be <= 680px, got ${renderedWidth}px`)
+      assert.equal(renderedWidth, 680)
+      assert.equal(renderedHeight, 382.5)
+      assert.deepEqual(notesFake.renderedScales, [0.53125, 0.53125])
+
+      const styleEl = dom.window.document.head.querySelector(styleSelector)
+      assert.ok(styleEl, 'prepareForPrint must inject default @page style into document.head')
+      assert.equal(styleEl.textContent, '@page { size: portrait; margin: 0.45in; }')
+
+      // Repeated prepareForPrint must not duplicate the injected @page style element.
+      assert.equal(notesController.prepareForPrint(), true)
+      assert.equal(dom.window.document.querySelectorAll(styleSelector).length, 1)
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector(styleSelector),
+        null,
+        'afterprint must remove injected presentation default @page style element',
+      )
+    } finally {
+      notesController.dispose()
+    }
+
+    // 8b. Regular landscape 16:9 deck injects landscape default @page and cleans up on dispose.
+    const landscapeFake = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 1280,
+      slideHeight: 720,
+    })
+    const landscapeController = createPresentationPrintController({
+      getViewer: () => landscapeFake.viewer,
+      getIncludeNotes: () => false,
+    })
+    try {
+      assert.equal(landscapeController.prepareForPrint(), true)
+      const styleEl = dom.window.document.head.querySelector(styleSelector)
+      assert.ok(styleEl, 'landscape slide print must inject default @page style into document.head')
+      assert.equal(styleEl.textContent, '@page { size: landscape; margin: 0.4in; }')
+    } finally {
+      landscapeController.dispose()
+    }
+    assert.equal(
+      dom.window.document.querySelector(styleSelector),
+      null,
+      'dispose must remove injected presentation default @page style element',
+    )
+
+    // 8c. Portrait deck without notes injects portrait default @page with 0.4in margin.
+    const portraitFake = createFakeViewer({
+      slideCount: 1,
+      slideWidth: 540,
+      slideHeight: 960,
+    })
+    const portraitController = createPresentationPrintController({
+      getViewer: () => portraitFake.viewer,
+      getIncludeNotes: () => false,
+    })
+    try {
+      assert.equal(portraitController.prepareForPrint(), true)
+      const styleEl = dom.window.document.head.querySelector(styleSelector)
+      assert.ok(styleEl, 'portrait slide print must inject default @page style into document.head')
+      assert.equal(styleEl.textContent, '@page { size: portrait; margin: 0.4in; }')
+      portraitController.restoreAfterPrint()
+      assert.equal(
+        dom.window.document.querySelector(styleSelector),
+        null,
+        'restoreAfterPrint must remove injected presentation default @page style element',
+      )
+    } finally {
+      portraitController.dispose()
+    }
+  }
+
+  // 9. Wiring & CSS contract checks.
   {
     const editorSrc = fs.readFileSync(
       path.join(rootDir, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
