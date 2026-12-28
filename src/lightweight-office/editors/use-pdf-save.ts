@@ -9,6 +9,7 @@ import { pdfMessage } from '../pdf/pdf-messages'
 import { editedPdfName, errorMessage, exportedImageName, exportedPdfName, samePath } from '../pdf/pdf-viewer-utils'
 import { resolvePdfSaveTarget } from '../pdf/pdf-save-target'
 import { saveFileBuffer, toArrayBuffer } from '../utils/file-io'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 
 export type PdfExportFormat = 'pdf' | 'png'
 
@@ -98,7 +99,7 @@ export function usePdfSave({
         stat: path => desktopApi.files.stat(path),
         warnSigned: () => window.alert(pdfMessage(language, 'signed')),
         confirmReload: () => window.confirm(pdfMessage(language, 'conflict')),
-        chooseCopy: async () => (await desktopApi.files.selectSaveFile(editedPdfName(filePath)))?.path ?? null,
+        chooseCopy: async () => selectGuardedSaveAsPath(editedPdfName(filePath), filePath),
       })
       if (!current() || target.action === 'stale') throw staleDocument()
       if (target.action === 'cancelled') throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
@@ -230,9 +231,8 @@ export function usePdfSave({
       await mutationQueueRef.current
       if (!current()) throw staleDocument()
       if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
-      const chosen = await desktopApi.files.selectSaveFile(editedPdfName(filePath))
+      const targetPath = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
       if (!current()) throw staleDocument()
-      const targetPath = chosen?.path ?? null
       if (!targetPath) throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
       const sameTarget = samePath(targetPath, filePath)
       await enqueuePdfSaveStep(mutationQueueRef, async () => {
@@ -304,9 +304,8 @@ export function usePdfSave({
       const defaultName = format === 'pdf'
         ? exportedPdfName(filePath)
         : exportedImageName(filePath, uniquePages)
-      const chosen = await desktopApi.files.selectSaveFile(defaultName)
+      const targetPath = await selectGuardedSaveAsPath(defaultName, filePath)
       if (!current()) throw staleDocument()
-      const targetPath = chosen?.path ?? null
       if (!targetPath) throw new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled'))
 
       let outputBytes: Uint8Array

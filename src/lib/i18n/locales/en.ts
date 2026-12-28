@@ -73,6 +73,7 @@ export const en = {
     resizePanels: 'Drag to resize panels',
     documentZoom: 'Document zoom {percent}%',
     externalSaveConflict: 'This file was changed by another program. Select OK to reload it and discard these edits, or Cancel to save the edits under a new name.',
+    saveAsDirtyTabBlocked: 'The target file is already open in this window with unsaved changes. Save or close that tab first, or choose a different file name.',
   },
   presentationViewer: {
     toolbar: 'Presentation controls',

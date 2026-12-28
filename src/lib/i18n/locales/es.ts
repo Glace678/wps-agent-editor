@@ -75,6 +75,7 @@ export const es = {
     resizePanels: 'Arrastra para cambiar el tamaño de los paneles',
     documentZoom: 'Zoom del documento {percent}%',
     externalSaveConflict: 'Este archivo fue modificado por otro programa. Aceptar lo recarga y descarta estos cambios; Cancelar guarda los cambios con un nombre nuevo.',
+    saveAsDirtyTabBlocked: 'El archivo de destino ya está abierto en esta ventana con cambios sin guardar. Guarda o cierra esa pestaña primero, o elige otro nombre de archivo.',
   },
   presentationViewer: {
     toolbar: 'Controles de presentación',

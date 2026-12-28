@@ -28,6 +28,7 @@ import { createWordDirtyState } from './word-dirty-state'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import {
@@ -1701,13 +1702,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         || (isLegacySource && target === resolveSavePathForWord(filePath))
       ) {
         const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
-        const selected = await desktopApi.files.selectSaveFile(defaultName)
+        const selected = await selectGuardedSaveAsPath(defaultName, filePath)
         if (instanceRef.current !== instance) return
         if (!selected) {
           if (mode === 'save-as') return
           throw new Error(t('errors.cancelled'))
         }
-        target = selected.path
+        target = selected
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return

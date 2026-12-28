@@ -75,6 +75,7 @@ export const ja = {
     resizePanels: 'ドラッグしてパネルの幅を変更',
     documentZoom: '文書のズーム {percent}%',
     externalSaveConflict: 'このファイルは別のプログラムによって変更されました。OK で再読み込みして編集を破棄、キャンセルで新しい名前で保存します。',
+    saveAsDirtyTabBlocked: '保存先のファイルはこのウィンドウで開かれており、未保存の変更があります。先にそのタブを保存または閉じるか、別のファイル名を選択してください。',
   },
   presentationViewer: {
     toolbar: 'プレゼンテーション コントロール',

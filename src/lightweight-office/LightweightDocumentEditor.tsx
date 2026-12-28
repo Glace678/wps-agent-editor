@@ -12,7 +12,14 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
+import {
+  applySaveAsTabTransition,
+  canSaveAsToPath,
+  registerOpenTabsProvider,
+} from './utils/save-as-guard'
 import { tabIndexByOffset } from './document-tabs'
+
+export { canSaveAsToPath }
 import { DocumentTabBar } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
@@ -528,6 +535,11 @@ export function LightweightDocumentEditor() {
     [resolveDirtyDocuments],
   )
 
+  useEffect(
+    () => registerOpenTabsProvider(() => tabsRef.current),
+    [],
+  )
+
   const handleGuardSave = useCallback(async () => {
     const tab = guardPromptTab
     const prompt = guardResolveRef.current
@@ -588,29 +600,20 @@ export function LightweightDocumentEditor() {
     if (currentFile) invalidatePreparedFileCache(currentFile)
     if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
       invalidatePreparedFileCache(savedPath)
-      const sourceTab = currentFile
-        ? tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
-        : undefined
-      const existingTargetTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, savedPath))
-
-      if (existingTargetTab && existingTargetTab.id !== sourceTab?.id) {
-        if (sourceTab) draftRevisions.current.delete(sourceTab.id)
-        const nextTabs = tabsRef.current
-          .filter((tab) => tab.id !== sourceTab?.id)
-          .map((tab) => tab.id === existingTargetTab.id ? { ...tab, dirty: false } : tab)
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
-        activateTab(existingTargetTab.id)
-      } else if (sourceTab) {
-        const nextName = savedPath.split(/[/\\]/).pop() || savedPath
-        const nextKind = getDocKind(savedPath)
-        const nextTabs = tabsRef.current.map((tab) => (
-          tab.id === sourceTab.id
-            ? { ...tab, path: savedPath, name: nextName, kind: nextKind, dirty: false }
-            : tab
-        ))
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
+      const transition = applySaveAsTabTransition({
+        tabs: tabsRef.current,
+        currentFile,
+        savedPath,
+        draftRevisions: draftRevisions.current,
+        guardDiscarded: guardDiscardedRef.current,
+      })
+      tabsRef.current = transition.tabs
+      setTabs(transition.tabs)
+      if (transition.mergedTargetTabId) {
+        activateTab(transition.mergedTargetTabId)
+      }
+      if (transition.shouldResetEditor) {
+        setEditorReset((reset) => reset + 1)
       }
 
       if (currentFile && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, currentFile))) {

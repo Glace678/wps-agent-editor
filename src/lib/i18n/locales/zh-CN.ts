@@ -75,6 +75,7 @@ export const zhCN = {
     resizePanels: '拖动调节面板宽度',
     documentZoom: '文档缩放 {percent}%',
     externalSaveConflict: '文件已被其他程序修改。选择“确定”将重新加载并放弃当前编辑；选择“取消”将把当前编辑另存为新文件。',
+    saveAsDirtyTabBlocked: '目标文件已在当前窗口打开且存在未保存修改，请先保存或关闭该标签页，或选择其他文件名。',
   },
   presentationViewer: {
     toolbar: '幻灯片控制',

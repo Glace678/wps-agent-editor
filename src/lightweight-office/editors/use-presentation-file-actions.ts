@@ -9,6 +9,7 @@ import { registerDocumentSaveAs } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { readFileBaselineStat } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 
 interface Actions {
   file: PresentationFileSession
@@ -21,9 +22,9 @@ interface Actions {
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
 }
 
-async function promptSaveAsTarget(path: string): Promise<string | null> {
+async function promptSaveAsTarget(path: string, sourcePath: string): Promise<string | null> {
   const defaultName = path.split(/[/\\]/).pop() || 'presentation.pptx'
-  return (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
+  return selectGuardedSaveAsPath(defaultName, sourcePath)
 }
 
 export function usePresentationFileActions({
@@ -79,20 +80,20 @@ export function usePresentationFileActions({
     const isConvertedSiblingTarget = !isSamePath(suggestedPath, file.path) && !file.hasSavedTarget
     if (isConvertedSiblingTarget) {
       if (!desktopApi.files.getGrantId(suggestedPath)) {
-        return promptSaveAsTarget(suggestedPath)
+        return promptSaveAsTarget(suggestedPath, file.path)
       }
       try {
         const existing = await desktopApi.files.stat(suggestedPath)
         if (existing.exists) {
-          return promptSaveAsTarget(suggestedPath)
+          return promptSaveAsTarget(suggestedPath, file.path)
         }
       } catch {
-        return promptSaveAsTarget(suggestedPath)
+        return promptSaveAsTarget(suggestedPath, file.path)
       }
       return suggestedPath
     }
     if (desktopApi.files.getGrantId(suggestedPath)) return suggestedPath
-    return promptSaveAsTarget(suggestedPath)
+    return promptSaveAsTarget(suggestedPath, file.path)
   }, [file])
 
   const writeAndInvalidate = useCallback(async (path: string, buffer: ArrayBuffer) => {
@@ -115,7 +116,7 @@ export function usePresentationFileActions({
           stat: (path) => desktopApi.files.stat(path),
           confirm: (message) => window.confirm(message),
           conflictMessage: t('appShell.externalSaveConflict'),
-          selectSaveAsTarget: promptSaveAsTarget,
+          selectSaveAsTarget: (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
           reload: async (path) => {
             invalidatePreparedFileCache(path)
             const statPromise = readFileBaselineStat(path, (p) => desktopApi.files.stat(p))
@@ -151,7 +152,7 @@ export function usePresentationFileActions({
     try {
       await beforeSaveRef?.current?.()
       await file.save(
-        promptSaveAsTarget,
+        (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
         writeAndInvalidate,
         (target) => {
           onSaveSuccess?.(target)

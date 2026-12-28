@@ -14,6 +14,7 @@ import { documentBridge } from '../agent/document-bridge'
 import { parseA1Ref } from '../agent/excel-document-ops'
 import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, type FileBaselineStat } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { authoredCells } from '../utils/excel-cell-data'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
@@ -368,9 +369,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         let target = savePathRef.current
         if (decision === 'save-as' || !desktopApi.files.getGrantId(target)) {
           const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
-          const selected = await desktopApi.files.selectSaveFile(defaultName)
+          const selected = await selectGuardedSaveAsPath(defaultName, filePath)
           if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
-          target = selected.path
+          target = selected
         }
         const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
         if (hasUnsupportedChartsRef.current && overwritesOriginal) {

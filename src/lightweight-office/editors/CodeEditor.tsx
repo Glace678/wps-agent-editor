@@ -24,6 +24,7 @@ import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
 import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
 import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
@@ -232,11 +233,11 @@ export function CodeEditor({
         }
         if (decision === 'save-as') {
           const defaultName = baseName(targetPath) || 'file.txt'
-          const selected = await desktopApi.files.selectSaveFile(defaultName)
+          const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
           if (!selected || !isStillCurrent()) {
             throw new Error(t('errors.cancelled'))
           }
-          writePath = selected.path
+          writePath = selected
         }
       }
 

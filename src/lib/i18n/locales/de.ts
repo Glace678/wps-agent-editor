@@ -75,6 +75,7 @@ export const de = {
     resizePanels: 'Ziehen, um die Größe der Bereiche anzupassen',
     documentZoom: 'Dokumentzoom {percent}%',
     externalSaveConflict: 'Diese Datei wurde von einem anderen Programm geändert. Mit OK wird sie neu geladen und diese Änderungen werden verworfen; mit Abbrechen werden die Änderungen unter einem neuen Namen gespeichert.',
+    saveAsDirtyTabBlocked: 'Die Zieldatei ist in diesem Fenster bereits mit ungespeicherten Änderungen geöffnet. Speichern oder schließen Sie diesen Tab zuerst oder wählen Sie einen anderen Dateinamen.',
   },
   presentationViewer: {
     toolbar: 'Präsentationssteuerung',

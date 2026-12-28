@@ -75,6 +75,7 @@ export const pt = {
     resizePanels: 'Arraste para redimensionar os painéis',
     documentZoom: 'Zoom do documento {percent}%',
     externalSaveConflict: 'Este arquivo foi alterado por outro programa. OK recarrega e descarta estas edições; Cancelar salva as edições com um novo nome.',
+    saveAsDirtyTabBlocked: 'O arquivo de destino já está aberto nesta janela com alterações não salvas. Salve ou feche essa aba primeiro, ou escolha outro nome de arquivo.',
   },
   presentationViewer: {
     toolbar: 'Controles da apresentação',

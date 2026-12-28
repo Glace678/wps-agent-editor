@@ -13,6 +13,7 @@ import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortc
 import { documentBridge } from '../agent/document-bridge'
 import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
 import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
@@ -509,7 +510,7 @@ export function TextEditor({
         if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
-          target = (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
+          target = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
         }
         const current = tabsRef.current.find((tab) => tab.id === tabId)
         if (!target || !current || current.path !== requested.path) return false

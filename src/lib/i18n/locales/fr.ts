@@ -75,6 +75,7 @@ export const fr = {
     resizePanels: 'Faire glisser pour redimensionner les panneaux',
     documentZoom: 'Zoom du document {percent}%',
     externalSaveConflict: 'Ce fichier a été modifié par un autre programme. OK le recharge et abandonne ces modifications ; Annuler enregistre les modifications sous un nouveau nom.',
+    saveAsDirtyTabBlocked: 'Le fichier cible est déjà ouvert dans cette fenêtre avec des modifications non enregistrées. Enregistrez ou fermez d’abord cet onglet, ou choisissez un autre nom de fichier.',
   },
   presentationViewer: {
     toolbar: 'Commandes de présentation',
