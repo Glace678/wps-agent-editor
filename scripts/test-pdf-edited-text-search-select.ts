@@ -340,6 +340,10 @@ async function testBrowseSelectionAndEditGuard(): Promise<void> {
               encrypted: false,
               hasSignatures: false,
               canAnnotate: true,
+              canEdit: true,
+              canAssemble: true,
+              canPrint: true,
+              canCopy: true,
               needsPassword: false,
               pages: [{ index: 0, width: 300, height: 400 }],
             }

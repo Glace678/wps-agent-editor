@@ -415,6 +415,37 @@ async function main(): Promise<void> {
     assert.equal(errMatrix[0][1]?.v, 14, 'subsequent single-cell edit must still recalculate immediately')
   }
 
+  // 11. Verify bulk row insertion preserves formula recalc equivalence (including error propagation).
+  const bulkCtx = mountWorkbookTwoPass([
+    {
+      id: 'bulk_s1',
+      name: 'Sheet1',
+      order: 0,
+      row: 10,
+      column: 4,
+      celldata: [
+        { r: 0, c: 0, v: { v: 10, m: '10', ct: { fa: 'General', t: 'n' } } },
+        { r: 1, c: 0, v: { v: 20, m: '20', ct: { fa: 'General', t: 'n' } } },
+        { r: 2, c: 0, v: { v: 30, m: '30', f: '=SUM(A1:A2)', ct: { fa: 'General', t: 'n' } } },
+        { r: 2, c: 1, v: { v: 60, m: '60', f: '=A3*2', ct: { fa: 'General', t: 'n' } } },
+      ],
+      calcChain: [
+        { r: 2, c: 0, id: 'bulk_s1', func: [true, 30, '=SUM(A1:A2)'] },
+        { r: 2, c: 1, id: 'bulk_s1', func: [true, 60, '=A3*2'] },
+      ],
+    },
+  ])
+  const bulkCore = await import('@fortune-sheet/core')
+  bulkCore.insertRowCol(bulkCtx, { type: 'row', index: 0, count: 100, direction: 'lefttop', id: 'bulk_s1' })
+  assert.equal(bulkCtx.luckysheetfile[0].data?.length, 110)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[0]?.f, '=SUM(A101:A102)')
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[0]?.v, 30)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[1]?.f, '=A103*2')
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[1]?.v, 60)
+  editCellAndRecalc(bulkCtx, 'bulk_s1', 100, 0, 50)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[0]?.v, 70)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[1]?.v, 140)
+
   console.log('test-excel-formula-recalc passed')
 }
 

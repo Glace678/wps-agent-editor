@@ -30,9 +30,40 @@ import { modelDisplayName, stripCustomPrefix } from '@/lib/agent-model'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { isImeComposing } from '@/lib/ime'
 import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
-import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AuthStatus, ProviderDefinition, ProviderModel } from '@/types/provider'
+
+type ProviderSearchModule = typeof import('@/lib/provider-search')
+
+let cachedProviderSearchModule: ProviderSearchModule | null = null
+let providerSearchModulePromise: Promise<ProviderSearchModule> | null = null
+let providerSearchLoader: () => Promise<ProviderSearchModule> = () => import('@/lib/provider-search')
+
+function loadProviderSearchModule(): Promise<ProviderSearchModule> {
+  if (cachedProviderSearchModule) {
+    return Promise.resolve(cachedProviderSearchModule)
+  }
+  if (!providerSearchModulePromise) {
+    providerSearchModulePromise = providerSearchLoader()
+      .then((mod) => {
+        cachedProviderSearchModule = mod
+        return mod
+      })
+      .catch((error: unknown) => {
+        providerSearchModulePromise = null
+        throw error
+      })
+  }
+  return providerSearchModulePromise
+}
+
+export function __setProviderSearchLoaderForTests(
+  loader: (() => Promise<ProviderSearchModule>) | null,
+): void {
+  providerSearchLoader = loader ?? (() => import('@/lib/provider-search'))
+  cachedProviderSearchModule = null
+  providerSearchModulePromise = null
+}
 
 export const HEADER_ROW_HEIGHT_PX = 28
 export const OPTION_ROW_HEIGHT_PX = 28
@@ -300,6 +331,10 @@ export function AgentModelPicker({
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_LISTBOX_VIEWPORT_HEIGHT_PX)
   const [providers, setProviders] = useState<ProviderDefinition[]>([])
   const [loading, setLoading] = useState(false)
+  const [providerSearchModule, setProviderSearchModule] = useState<ProviderSearchModule | null>(
+    () => cachedProviderSearchModule,
+  )
+  const [searchModuleFailed, setSearchModuleFailed] = useState(false)
   const [savingModel, setSavingModel] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -393,6 +428,29 @@ export function AgentModelPicker({
   return () => { cancelled = true }
   }, [open])
 
+  useEffect(() => {
+    if (!open || providerSearchModule !== null) {
+      return
+    }
+    let cancelled = false
+    setSearchModuleFailed(false)
+    void loadProviderSearchModule()
+      .then((mod) => {
+        if (!cancelled) {
+          setProviderSearchModule(mod)
+        }
+      })
+      .catch((loadError: unknown) => {
+        console.error('[AgentModelPicker] Failed to load provider search module:', loadError)
+        if (!cancelled) {
+          setSearchModuleFailed(true)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, providerSearchModule])
+
   const normalizedModel = stripCustomPrefix(model)
 
   const searchableProviders = useMemo(() => {
@@ -411,23 +469,54 @@ export function AgentModelPicker({
   }, [normalizedModel, open, providerId, providers])
 
   const providerSearchIndex = useMemo(
-    () => (open && searchableProviders.length > 0
-      ? createProviderSearchIndex(searchableProviders, language)
+    () => (open && providerSearchModule && searchableProviders.length > 0
+      ? providerSearchModule.createProviderSearchIndex(searchableProviders, language)
       : null),
-    [language, open, searchableProviders],
+    [language, open, providerSearchModule, searchableProviders],
   )
 
   const groups = useMemo<ModelPickerGroup[]>(() => {
-    if (!open || !providerSearchIndex) return []
-    return searchProviderIndex(providerSearchIndex, query, { scope: 'provider-names-and-models' })
-      .map((result) => ({
-        provider: result.provider,
-        models: result.matchedModels.length > 0
-          ? result.matchedModels
-          : result.provider.models,
-      }))
+    if (!open) {
+      return []
+    }
+    if (providerSearchModule && providerSearchIndex) {
+      return providerSearchModule.searchProviderIndex(providerSearchIndex, query, { scope: 'provider-names-and-models' })
+        .map((result) => ({
+          provider: result.provider,
+          models: result.matchedModels.length > 0
+            ? result.matchedModels
+            : result.provider.models,
+        }))
+        .filter((group) => group.models.length > 0)
+    }
+    if (!searchModuleFailed) {
+      return []
+    }
+    const normalizedQuery = query.trim().toLowerCase()
+    if (!normalizedQuery) {
+      return searchableProviders
+        .filter((provider) => provider.models.length > 0)
+        .map((provider) => ({ provider, models: provider.models }))
+    }
+    return searchableProviders
+      .map((provider) => {
+        const providerMatches = provider.name.toLowerCase().includes(normalizedQuery)
+          || provider.id.toLowerCase().includes(normalizedQuery)
+        const matchedModels = providerMatches
+          ? provider.models
+          : provider.models.filter((item) => (
+            item.name.toLowerCase().includes(normalizedQuery)
+            || item.id.toLowerCase().includes(normalizedQuery)
+          ))
+        return { provider, models: matchedModels }
+      })
       .filter((group) => group.models.length > 0)
-  }, [open, providerSearchIndex, query])
+  }, [open, providerSearchIndex, providerSearchModule, query, searchModuleFailed, searchableProviders])
+
+  const searchModuleLoading = open
+    && searchableProviders.length > 0
+    && providerSearchModule === null
+    && !searchModuleFailed
 
   const { rows, optionRows, totalHeight } = useMemo(
     () => flattenModelGroups(groups),
@@ -495,7 +584,7 @@ export function AgentModelPicker({
   useLayoutEffect(() => {
     if (!open) return
     updatePopupPosition(false)
-  }, [open, updatePopupPosition, loading, rows.length, error])
+  }, [open, updatePopupPosition, loading, searchModuleLoading, rows.length, error])
 
   useEffect(() => {
     if (!open) return
@@ -654,7 +743,7 @@ export function AgentModelPicker({
   }
 
   const renderModelListContent = () => {
-    if (loading) {
+    if (loading || searchModuleLoading) {
       return (
         <div className="flex h-20 items-center justify-center text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />

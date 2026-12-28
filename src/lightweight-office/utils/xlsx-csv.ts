@@ -1,7 +1,7 @@
 import type { Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, validCellCoord } from './xlsx-coordinates'
-import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
+import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-defaults'
 
 function decodeCsvBuffer(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer)
