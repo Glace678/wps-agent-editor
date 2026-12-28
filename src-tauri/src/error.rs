@@ -87,6 +87,8 @@ pub mod codes {
     pub const PRESENTATION_MEDIA_LIMIT: &str = "presentation-media-limit";
     pub const PRESENTATION_NODE_NOT_FOUND: &str = "presentation-node-not-found";
     pub const PRESENTATION_NODE_NOT_TEXT: &str = "presentation-node-not-text";
+    pub const PRESENTATION_REUSE_CONFORMANCE_MISMATCH: &str =
+        "presentation-reuse-conformance-mismatch";
     pub const PRESENTATION_REUSE_EMPTY: &str = "presentation-reuse-empty";
     pub const PRESENTATION_REUSE_FILE_NOT_FOUND: &str = "presentation-reuse-file-not-found";
     pub const PRESENTATION_REUSE_INVALID: &str = "presentation-reuse-invalid";
@@ -212,6 +214,7 @@ pub mod codes {
         PRESENTATION_MEDIA_LIMIT,
         PRESENTATION_NODE_NOT_FOUND,
         PRESENTATION_NODE_NOT_TEXT,
+        PRESENTATION_REUSE_CONFORMANCE_MISMATCH,
         PRESENTATION_REUSE_EMPTY,
         PRESENTATION_REUSE_FILE_NOT_FOUND,
         PRESENTATION_REUSE_INVALID,
