@@ -651,19 +651,18 @@ impl ConversationStore {
         };
         self.write_record(&record)?;
         self.write_epoch.fetch_add(1, Ordering::AcqRel);
-        // Build the candidate index outside `summaries.write()` so concurrent
-        // `list()` readers never block on `fsync`, and write `index.json` before
-        // mutating in-memory summaries so an I/O error leaves memory unchanged.
+        // The primary `{id}.json` record is now committed on disk. Build the
+        // next summary snapshot outside `summaries.write()` so concurrent
+        // `list()` readers never block on I/O, publish it to memory
+        // unconditionally, and best-effort persist the derived `index.json`.
         let mut candidate: Vec<Arc<ConversationSummary>> = current.iter().cloned().collect();
         upsert_summary_into(&mut candidate, Arc::new(summary));
-        atomic_write_json(
-            &self.index_path,
-            &ConversationIndexRef {
-                version: DATA_SCHEMA_VERSION,
-                conversations: &candidate,
-            },
-        )?;
-        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
+        let next = Arc::new(candidate);
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
+        self.persist_index_best_effort(
+            next.as_slice(),
+            &format!("save conversation {}", record.summary.id),
+        );
         Ok(record)
     }
 
@@ -703,25 +702,20 @@ impl ConversationStore {
             return Ok(true);
         }
 
-        // The record files are already unlinked from disk; update in-memory
-        // summaries and advance `write_epoch` before propagating any index
-        // write error so memory never retains a ghost summary and background
-        // reconciliation detects the disk mutation.
-        let candidate: Vec<Arc<ConversationSummary>> = current
-            .iter()
-            .filter(|summary| summary.id != id)
-            .cloned()
-            .collect();
-        let write_result = atomic_write_json(
-            &self.index_path,
-            &ConversationIndexRef {
-                version: DATA_SCHEMA_VERSION,
-                conversations: &candidate,
-            },
+        // The record files are already unlinked from disk (commit point);
+        // update in-memory summaries and advance `write_epoch` unconditionally,
+        // then best-effort persist the derived `index.json` without failing the
+        // delete so callers always evict caches and clean up UI state.
+        let next = Arc::new(
+            current
+                .iter()
+                .filter(|summary| summary.id != id)
+                .cloned()
+                .collect::<Vec<_>>(),
         );
-        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
         self.write_epoch.fetch_add(1, Ordering::AcqRel);
-        write_result?;
+        self.persist_index_best_effort(next.as_slice(), &format!("delete conversation {id}"));
         Ok(true)
     }
 
@@ -889,17 +883,33 @@ impl ConversationStore {
                     upsert_summary_into(&mut next_summaries, Arc::new(summary));
                 }
             }
-            atomic_write_json(
-                &self.index_path,
-                &ConversationIndexRef {
-                    version: DATA_SCHEMA_VERSION,
-                    conversations: &next_summaries,
-                },
-            )?;
-            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(next_summaries));
+            let next = Arc::new(next_summaries);
+            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
             self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.persist_index_best_effort(
+                next.as_slice(),
+                &format!(
+                    "import_codex (imported={}, updated={})",
+                    result.imported, result.updated
+                ),
+            );
         }
         Ok(result)
+    }
+
+    fn persist_index_best_effort(&self, summaries: &[Arc<ConversationSummary>], context: &str) {
+        if let Err(error) = atomic_write_json(
+            &self.index_path,
+            &ConversationIndexRef {
+                version: DATA_SCHEMA_VERSION,
+                conversations: summaries,
+            },
+        ) {
+            log::warn!(
+                "Conversation index write failed after {context} (path={}): {error}",
+                self.index_path.display()
+            );
+        }
     }
 
     fn write_record(&self, record: &ConversationRecord) -> AppResult<()> {

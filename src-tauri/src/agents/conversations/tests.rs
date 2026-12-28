@@ -252,7 +252,7 @@ fn delete_removes_record_and_backup_file() {
 }
 
 #[test]
-fn save_preserves_in_memory_summaries_when_index_write_fails() {
+fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conversations");
     let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
@@ -278,10 +278,10 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
     fs::remove_file(&index_path).unwrap();
     fs::create_dir(&index_path).unwrap();
 
-    let update_err = store
+    let updated = store
         .save(ConversationSaveRequest {
             id: existing_id.into(),
-            title: Some("Unsaved Update".into()),
+            title: Some("Committed Update".into()),
             messages: vec![
                 ConversationMessage {
                     role: ChatRole::User,
@@ -303,13 +303,14 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
                 },
             ],
         })
-        .unwrap_err();
-    assert!(!update_err.message.is_empty());
+        .unwrap();
+    assert_eq!(updated.summary.title, "Committed Update");
+    assert_eq!(updated.summary.message_count, 2);
 
-    let insert_err = store
+    let inserted = store
         .save(ConversationSaveRequest {
-            id: "conv-unsaved-new".into(),
-            title: Some("Should Not Appear".into()),
+            id: "conv-committed-new".into(),
+            title: Some("Committed New".into()),
             messages: vec![ConversationMessage {
                 role: ChatRole::User,
                 content: "hello".into(),
@@ -320,14 +321,95 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
                 model: None,
             }],
         })
-        .unwrap_err();
-    assert!(!insert_err.message.is_empty());
+        .unwrap();
+    assert_eq!(inserted.summary.title, "Committed New");
 
+    // Primary records on disk and in-memory summaries must both reflect the committed writes.
+    assert_eq!(
+        store.get(existing_id).unwrap().summary.title,
+        "Committed Update"
+    );
+    assert_eq!(
+        store.get("conv-committed-new").unwrap().summary.title,
+        "Committed New"
+    );
     let summaries = store.list();
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].id, existing_id);
-    assert_eq!(summaries[0].title, "Original");
-    assert_eq!(summaries[0].message_count, 1);
+    assert_eq!(summaries.len(), 2);
+    let existing_summary = summaries
+        .iter()
+        .find(|summary| summary.id == existing_id)
+        .expect("updated conversation must be in memory");
+    assert_eq!(existing_summary.title, "Committed Update");
+    assert_eq!(existing_summary.message_count, 2);
+    let new_summary = summaries
+        .iter()
+        .find(|summary| summary.id == "conv-committed-new")
+        .expect("new conversation must be in memory");
+    assert_eq!(new_summary.title, "Committed New");
+
+    // Restore `index.json` writability and save another conversation; the rebuilt index
+    // must persist all latest summaries without overwriting with stale data.
+    fs::remove_dir(&index_path).unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-after-recovery".into(),
+            title: Some("After Recovery".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "recovered".into(),
+                attachments: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let persisted_index: ConversationIndex =
+        read_versioned_json(&index_path, "conversation index", &new_recovery_notices()).unwrap();
+    assert_eq!(persisted_index.conversations.len(), 3);
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == existing_id && summary.title == "Committed Update"));
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == "conv-committed-new" && summary.title == "Committed New"));
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == "conv-after-recovery" && summary.title == "After Recovery"));
+}
+
+#[test]
+fn save_returns_err_and_leaves_summaries_unchanged_when_primary_record_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let blocked_id = "conv-blocked-primary";
+    fs::create_dir(root.join(format!("{blocked_id}.json"))).unwrap();
+
+    let epoch_before = store.write_epoch.load(Ordering::Acquire);
+    let err = store
+        .save(ConversationSaveRequest {
+            id: blocked_id.into(),
+            title: Some("Must Fail".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "cannot write".into(),
+                attachments: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert!(!err.message.is_empty());
+    assert!(store.list().is_empty());
+    assert_eq!(store.write_epoch.load(Ordering::Acquire), epoch_before);
 }
 
 #[test]
@@ -911,8 +993,10 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
     fs::create_dir(&index_path).unwrap();
 
     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-    let err = store.delete(id).unwrap_err();
-    assert!(!err.message.is_empty());
+    assert!(
+        store.delete(id).unwrap(),
+        "delete must return Ok(true) once the primary record files are removed even if index.json write fails"
+    );
     assert!(!root.join(format!("{id}.json")).exists());
     assert!(
         store.list().is_empty(),
@@ -923,6 +1007,77 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
         epoch_before + 1,
         "write_epoch must advance after unlinking disk files even if index.json write fails"
     );
+}
+
+#[test]
+fn import_codex_commits_and_syncs_memory_when_index_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let sessions = home.join(".codex/sessions/2026/08/30");
+    fs::create_dir_all(&sessions).unwrap();
+    let id = "01a0508c-c581-73f1-80e2-158bf3a087f5";
+    let rollout = sessions.join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Imported hello\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::with_codex_home(
+        root.clone(),
+        home.join(".codex"),
+        new_recovery_notices(),
+    )
+    .unwrap();
+
+    // Block atomic replacement of `index.json` cross-platform by placing a directory there.
+    let index_path = root.join("index.json");
+    if index_path.exists() {
+        fs::remove_file(&index_path).unwrap();
+    }
+    fs::create_dir(&index_path).unwrap();
+
+    let result = store.import_codex().unwrap();
+    assert_eq!(result.imported, 1);
+    assert_eq!(result.failed, 0);
+    assert!(root.join(format!("{id}.json")).is_file());
+    assert!(
+        store.list().iter().any(|summary| summary.id == id),
+        "imported conversation must be synced into in-memory summaries even if index.json write fails"
+    );
+
+    // Restore index writability and verify the next save flushes both summaries.
+    fs::remove_dir(&index_path).unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-post-import".into(),
+            title: Some("Post Import".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "after import".into(),
+                attachments: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let persisted_index: ConversationIndex =
+        read_versioned_json(&index_path, "conversation index", &new_recovery_notices()).unwrap();
+    assert_eq!(persisted_index.conversations.len(), 2);
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == id));
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == "conv-post-import"));
 }
 
 struct CountingReader {
