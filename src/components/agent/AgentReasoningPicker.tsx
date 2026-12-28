@@ -3,6 +3,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { Check, ChevronDown, Loader2 } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { getCachedProvider, loadProviderById } from '@/lib/provider-catalog-cache'
+import { onProviderCatalogMutated } from '@/platform/desktop'
 import {
   normalizeAgentReasoningSelection,
   normalizeReasoningForProfile,
@@ -43,6 +44,7 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [catalogVersion, setCatalogVersion] = useState(0)
   const configuredSelectionKey = reasoningSelectionKey(normalizeAgentReasoningSelection(value))
   const configuredSelection = useMemo(
     () => parseReasoningSelectionKey(configuredSelectionKey),
@@ -51,6 +53,10 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   const selection = profile
     ? normalizeReasoningForProfile(profile, configuredSelection)
     : configuredSelection
+
+  useEffect(() => onProviderCatalogMutated(() => {
+    setCatalogVersion((version) => version + 1)
+  }), [])
 
   useEffect(() => {
     let cancelled = false
@@ -66,7 +72,7 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
       }
     })
     return () => { cancelled = true }
-  }, [model, providerId])
+  }, [catalogVersion, model, providerId])
 
   useEffect(() => {
     if (!profile) return

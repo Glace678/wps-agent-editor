@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { Suspense, lazy, useCallback, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
 import {
@@ -15,6 +15,7 @@ import { isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
 import { handleBinaryDocSave, type BinaryDocKind } from './utils/binary-doc-save'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 
 const ShortcutSettingsPanel = lazy(() =>
   import('@/components/shortcuts/ShortcutSettingsPanel').then((mod) => ({
@@ -69,19 +70,116 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
 
 export { formatBinarySaveError, handleBinaryDocSave, isSaveCancelledError, type BinaryDocKind } from './utils/binary-doc-save'
 
+export type ActiveEditorEditAction =
+  | 'undo'
+  | 'redo'
+  | 'cut'
+  | 'copy'
+  | 'paste'
+  | 'pasteTextOnly'
+  | 'selectAll'
+
+export type ActiveEditorCommandAction = ActiveEditorEditAction | 'saveAs'
+
+export interface ActiveEditorCommandHandlers {
+  undo?: (invocation?: OfficeActionInvocation) => boolean | void
+  redo?: (invocation?: OfficeActionInvocation) => boolean | void
+  cut?: (invocation?: OfficeActionInvocation) => boolean | void
+  copy?: (invocation?: OfficeActionInvocation) => boolean | void
+  paste?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
+  pasteTextOnly?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
+  selectAll?: (invocation?: OfficeActionInvocation) => boolean | void
+  saveAs?: () => Promise<void> | void
+  /**
+   * True when the active editor renders its document on a non-editable canvas
+   * (e.g. Excel, PDF, Presentation) so `selectAll` must not fall back to
+   * `document.execCommand('selectAll')` and select app chrome text.
+   */
+  ownsNonEditableDocument?: boolean
+}
+
 type AsyncDocumentAction = () => Promise<void>
 
-let registeredSaveAsHandler: AsyncDocumentAction | null = null
+interface ActiveEditorCommandEntry {
+  token: number
+  handlers: ActiveEditorCommandHandlers
+}
+
+const activeEditorCommandStack: ActiveEditorCommandEntry[] = []
+let activeEditorCommandToken = 0
+
+function findActiveEditorCommand<K extends ActiveEditorCommandAction>(
+  action: K,
+): ActiveEditorCommandHandlers[K] | null {
+  for (let index = activeEditorCommandStack.length - 1; index >= 0; index -= 1) {
+    const fn = activeEditorCommandStack[index].handlers[action]
+    if (fn) return fn
+  }
+  return null
+}
+
+/**
+ * Register typed Edit / Save As command handlers for the active editor.
+ * Returns an unregister function that removes only this registration.
+ */
+export function registerActiveEditorCommands(
+  handlers: ActiveEditorCommandHandlers | null,
+): () => void {
+  if (!handlers) return () => {}
+  const token = ++activeEditorCommandToken
+  activeEditorCommandStack.push({ token, handlers })
+  return () => {
+    const index = activeEditorCommandStack.findIndex((entry) => entry.token === token)
+    if (index !== -1) activeEditorCommandStack.splice(index, 1)
+  }
+}
+
+export function hasActiveNonEditableDocumentOwner(): boolean {
+  for (let index = activeEditorCommandStack.length - 1; index >= 0; index -= 1) {
+    const owns = activeEditorCommandStack[index].handlers.ownsNonEditableDocument
+    if (owns !== undefined) return owns
+  }
+  return false
+}
+
+export function executeActiveEditorEditAction(
+  action: ActiveEditorEditAction,
+  invocation?: OfficeActionInvocation,
+): boolean {
+  const handler = findActiveEditorCommand(action)
+  if (!handler) return false
+  const result = handler(invocation)
+  if (result === false) return false
+  if (result && typeof (result as Promise<void>).then === 'function') {
+    void Promise.resolve(result).catch((error) => {
+      console.error('[document-shortcuts] Active editor edit action failed:', action, error)
+    })
+  }
+  return true
+}
+
+export function executeActiveEditorSaveAs(
+  onSaveError?: (error: unknown) => void,
+): boolean {
+  const handler = findActiveEditorCommand('saveAs')
+  if (!handler) return false
+  const result = handler()
+  if (result && typeof (result as Promise<void>).then === 'function') {
+    void Promise.resolve(result).catch((error) => {
+      if (onSaveError) onSaveError(error)
+      else console.error('Document saveAs failed', error)
+    })
+  }
+  return true
+}
 
 /**
  * Register a Save As handler for the active binary document viewer.
  * Returns an unregister function that clears only this registration.
  */
 export function registerDocumentSaveAs(handler: AsyncDocumentAction | null): () => void {
-  registeredSaveAsHandler = handler
-  return () => {
-    if (registeredSaveAsHandler === handler) registeredSaveAsHandler = null
-  }
+  if (!handler) return () => {}
+  return registerActiveEditorCommands({ saveAs: handler })
 }
 
 const WORD_DELEGATED_ACTIONS: readonly OfficeActionId[] = [
@@ -130,6 +228,8 @@ export function useBinaryDocShortcuts(
   editorHandlersRef?: MutableRefObject<ShortcutHandlerMap | null>,
   saveAsRef?: MutableRefObject<(() => Promise<void>) | null>,
   onSaveError?: (error: unknown) => void,
+  selectAllRef?: MutableRefObject<(() => boolean) | null>,
+  copyRef?: MutableRefObject<(() => boolean) | null>,
 ) {
   const { t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
@@ -146,17 +246,29 @@ export function useBinaryDocShortcuts(
         }
       }
     }
-    const runWordEditMenuAction = (
-      action: WordEditMenuAction,
+    const runEditMenuCommand = (
+      action: ActiveEditorEditAction,
       invocation?: OfficeActionInvocation,
     ): boolean => {
       // Keep native WebView / editor handling for keyboard shortcuts.
-      // Only top-menu invocations route through the SuperDoc command bridge.
-      if (invocation?.source !== 'menu' || kind !== 'word') return false
-      return documentBridge.executeWordEditAction(action, {
-        pasteHint: invocation.pasteHint,
-      })
+      // Only menu invocations route through the active-editor command bridge.
+      if (invocation?.source !== 'menu') return false
+      if (kind === 'word') {
+        if (documentBridge.executeWordEditAction(action as WordEditMenuAction, {
+          pasteHint: invocation.pasteHint,
+        })) {
+          return true
+        }
+      }
+      return executeActiveEditorEditAction(action, invocation)
     }
+    const resolvedSaveAsError =
+      onSaveError ??
+      (kind === 'word' || kind === 'excel'
+        ? (error: unknown) => {
+            void handleBinaryDocSave(() => Promise.reject(error), { kind, t })
+          }
+        : undefined)
     return {
       ...delegated,
       save: () => {
@@ -164,17 +276,38 @@ export function useBinaryDocShortcuts(
       },
       saveAs: (invocation) => {
         const delegatedSaveAs = kind === 'word' ? editorHandlersRef?.current?.saveAs : undefined
-        if (delegatedSaveAs) return delegatedSaveAs(invocation)
-        const handler = saveAsRef?.current ?? registeredSaveAsHandler
-        if (!handler) return false
-        const pending = handler()
-        if (pending) {
-          void pending.catch((error) => {
-            if (onSaveError) onSaveError(error)
-            else console.error('Document saveAs failed', error)
-          })
+        if (delegatedSaveAs) {
+          let result: void | boolean | Promise<void>
+          try {
+            result = delegatedSaveAs(invocation)
+          } catch (error) {
+            if (resolvedSaveAsError) {
+              resolvedSaveAsError(error)
+              return true
+            }
+            throw error
+          }
+          if (result === false) return false
+          if (result && typeof (result as Promise<void>).then === 'function') {
+            if (resolvedSaveAsError) {
+              void Promise.resolve(result).catch(resolvedSaveAsError)
+              return true
+            }
+            return result
+          }
+          return result
         }
-        return true
+        if (saveAsRef?.current) {
+          const pending = saveAsRef.current()
+          if (pending) {
+            void pending.catch((error) => {
+              if (resolvedSaveAsError) resolvedSaveAsError(error)
+              else console.error('Document saveAs failed', error)
+            })
+          }
+          return true
+        }
+        return executeActiveEditorSaveAs(resolvedSaveAsError)
       },
       newWindow: () => {
         void desktopApi.app.newWindow()
@@ -213,24 +346,47 @@ export function useBinaryDocShortcuts(
       closeWindow: () => {
         void desktopApi.app.close()
       },
-      // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel delegates to Fortune Sheet.
+      // Zoom: Word delegates via WORD_DELEGATED_ACTIONS; Excel / PDF / Presentation
+      // route through the central DocumentZoom bridge (overrideZoomBridge ?? defaultZoomBridge).
+      zoomIn: (invocation) => {
+        if (kind === 'word') return delegated.zoomIn ? delegated.zoomIn(invocation) : false
+        return invokeDocumentZoomCommand('zoomIn')
+      },
+      zoomOut: (invocation) => {
+        if (kind === 'word') return delegated.zoomOut ? delegated.zoomOut(invocation) : false
+        return invokeDocumentZoomCommand('zoomOut')
+      },
+      zoomReset: (invocation) => {
+        if (kind === 'word') return delegated.zoomReset ? delegated.zoomReset(invocation) : false
+        return invokeDocumentZoomCommand('zoomReset')
+      },
       // Keyboard clipboard/history chords stay with the native webview (return false),
-      // while menu clicks in Word route through the SuperDoc edit-action bridge and
+      // while menu clicks route through the active-editor command bridge and
       // PDF edit-mode undo/redo routes through undoRef/redoRef.
-      cut: (invocation) => runWordEditMenuAction('cut', invocation),
-      copy: (invocation) => runWordEditMenuAction('copy', invocation),
-      paste: (invocation) => runWordEditMenuAction('paste', invocation),
-      selectAll: (invocation) => runWordEditMenuAction('selectAll', invocation),
+      cut: (invocation) => runEditMenuCommand('cut', invocation),
+      copy: (invocation) => {
+        if (runEditMenuCommand('copy', invocation)) return true
+        return kind === 'pdf' ? (copyRef?.current?.() ?? false) : false
+      },
+      paste: (invocation) => runEditMenuCommand('paste', invocation),
+      pasteTextOnly: (invocation) => {
+        if (kind === 'word') return delegated.pasteTextOnly ? delegated.pasteTextOnly(invocation) : false
+        return executeActiveEditorEditAction('pasteTextOnly', invocation)
+      },
+      selectAll: (invocation) => {
+        if (runEditMenuCommand('selectAll', invocation)) return true
+        return kind === 'pdf' ? (selectAllRef?.current?.() ?? false) : false
+      },
       undo: (invocation) => {
-        if (runWordEditMenuAction('undo', invocation)) return true
+        if (runEditMenuCommand('undo', invocation)) return true
         return undoRef?.current?.() ?? false
       },
       redo: (invocation) => {
-        if (runWordEditMenuAction('redo', invocation)) return true
+        if (runEditMenuCommand('redo', invocation)) return true
         return redoRef?.current?.() ?? false
       },
     }
-  }, [editorHandlersRef, kind, onSaveError, printRef, redoRef, saveAsRef, saveRef, setCurrentFile, t, tabNav, undoRef])
+  }, [copyRef, editorHandlersRef, kind, onSaveError, printRef, redoRef, saveAsRef, saveRef, selectAllRef, setCurrentFile, t, tabNav, undoRef])
 
   useOfficeShortcuts(kind === 'excel' ? 'excel' : 'word', handlers, Boolean(kind))
 }
@@ -288,10 +444,29 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     startY: number
     offsetX: number
     offsetY: number
+    parentLeft: number
+    parentTop: number
+    containerWidth: number
+    containerHeight: number
+    buttonWidth: number
+    buttonHeight: number
+    lastClientX: number
+    lastClientY: number
     moved: boolean
+    appliedTransformLayout: boolean
     latestPosition: ShortcutPosition | null
   } | null>(null)
+  const dragRafRef = useRef<number | null>(null)
   const suppressClickRef = useRef(false)
+
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+    }
+  }, [])
 
   const clampAndSnap = useCallback((x: number, y: number): ShortcutPosition => {
     const button = buttonRef.current
@@ -314,6 +489,8 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     const parent = button?.parentElement
     if (!button || !parent) return
 
+    let resizeRafId: number | null = null
+
     const reclamp = () => {
       if (parent.clientWidth <= 0 || parent.clientHeight <= 0) return
       setPosition((prev) => {
@@ -323,28 +500,91 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
       })
     }
 
+    const scheduleReclamp = () => {
+      if (resizeRafId !== null) return
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null
+        reclamp()
+      })
+    }
+
     reclamp()
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(reclamp) : null
-    observer?.observe(parent)
-    window.addEventListener('resize', reclamp)
+
+    let observer: ResizeObserver | null = null
+    let useWindowResizeFallback = false
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(scheduleReclamp)
+      observer.observe(parent)
+    } else {
+      useWindowResizeFallback = true
+      window.addEventListener('resize', scheduleReclamp)
+    }
+
     return () => {
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId)
+        resizeRafId = null
+      }
       observer?.disconnect()
-      window.removeEventListener('resize', reclamp)
+      if (useWindowResizeFallback) {
+        window.removeEventListener('resize', scheduleReclamp)
+      }
     }
   }, [clampAndSnap, hasPosition])
+
+  const computeDraggedPosition = (
+    drag: NonNullable<typeof dragRef.current>,
+    clientX: number,
+    clientY: number,
+  ): ShortcutPosition =>
+    clampAndSnapShortcutPosition(
+      clientX - drag.parentLeft - drag.offsetX,
+      clientY - drag.parentTop - drag.offsetY,
+      drag.containerWidth,
+      drag.containerHeight,
+      drag.buttonWidth,
+      drag.buttonHeight,
+    )
+
+  const applyDragTransform = (
+    button: HTMLButtonElement,
+    drag: NonNullable<typeof dragRef.current>,
+    next: ShortcutPosition,
+  ) => {
+    if (!drag.appliedTransformLayout) {
+      button.style.left = '0px'
+      button.style.top = '0px'
+      button.style.right = 'auto'
+      button.style.bottom = 'auto'
+      drag.appliedTransformLayout = true
+    }
+    button.style.transform = `translate3d(${next.x}px, ${next.y}px, 0)`
+  }
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return
     const button = event.currentTarget
-    const rect = button.getBoundingClientRect()
+    const parent = button.parentElement
     suppressClickRef.current = false
+    if (!parent) return
+    const rect = button.getBoundingClientRect()
+    const parentRect = parent.getBoundingClientRect()
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       offsetX: event.clientX - rect.left,
       offsetY: event.clientY - rect.top,
+      parentLeft: parentRect.left,
+      parentTop: parentRect.top,
+      containerWidth: parent.clientWidth,
+      containerHeight: parent.clientHeight,
+      buttonWidth: button.offsetWidth,
+      buttonHeight: button.offsetHeight,
+      lastClientX: event.clientX,
+      lastClientY: event.clientY,
       moved: false,
+      appliedTransformLayout: position !== null,
       latestPosition: position,
     }
     button.setPointerCapture(event.pointerId)
@@ -356,30 +596,44 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
     if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD_PX) {
       return
     }
-    const parent = buttonRef.current?.parentElement
-    if (!parent) return
-    const parentRect = parent.getBoundingClientRect()
-    const next = clampAndSnap(
-      event.clientX - parentRect.left - drag.offsetX,
-      event.clientY - parentRect.top - drag.offsetY,
-    )
     drag.moved = true
-    drag.latestPosition = next
-    setPosition(next)
+    drag.lastClientX = event.clientX
+    drag.lastClientY = event.clientY
+    if (dragRafRef.current !== null) return
+    dragRafRef.current = requestAnimationFrame(() => {
+      dragRafRef.current = null
+      const activeDrag = dragRef.current
+      const button = buttonRef.current
+      if (!activeDrag || !button) return
+      const next = computeDraggedPosition(activeDrag, activeDrag.lastClientX, activeDrag.lastClientY)
+      activeDrag.latestPosition = next
+      applyDragTransform(button, activeDrag, next)
+    })
   }
 
   const endDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
     const drag = dragRef.current
     if (!drag || drag.pointerId !== event.pointerId) return
-    if (buttonRef.current?.hasPointerCapture(event.pointerId)) {
-      buttonRef.current.releasePointerCapture(event.pointerId)
+    const hadPendingFrame = dragRafRef.current !== null
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = null
+    }
+    const button = buttonRef.current
+    if (button?.hasPointerCapture(event.pointerId)) {
+      button.releasePointerCapture(event.pointerId)
     }
     dragRef.current = null
     if (drag.moved) {
       if (event.type === 'pointerup') suppressClickRef.current = true
-      if (drag.latestPosition) {
-        try { localStorage.setItem(SHORTCUT_POSITION_KEY, JSON.stringify(drag.latestPosition)) } catch { /* ignore */ }
+      const finalPosition = hadPendingFrame || !drag.latestPosition
+        ? computeDraggedPosition(drag, drag.lastClientX, drag.lastClientY)
+        : drag.latestPosition
+      if (button) {
+        applyDragTransform(button, drag, finalPosition)
       }
+      setPosition(finalPosition)
+      try { localStorage.setItem(SHORTCUT_POSITION_KEY, JSON.stringify(finalPosition)) } catch { /* ignore */ }
     }
   }
 
@@ -391,7 +645,13 @@ export function ShortcutFloatButton({ onClick }: { onClick: () => void }) {
           type="button"
           className="absolute z-20 flex h-8 items-center gap-1.5 rounded-md border border-black/10 bg-white/95 px-2.5 text-[12px] shadow-sm hover:bg-white dark:border-white/10 dark:bg-[#2a2a2a]/95 dark:hover:bg-[#2a2a2a] touch-none"
           style={position
-            ? { left: position.x, top: position.y, right: 'auto', bottom: 'auto' }
+            ? {
+                left: 0,
+                top: 0,
+                right: 'auto',
+                bottom: 'auto',
+                transform: `translate3d(${position.x}px, ${position.y}px, 0)`,
+              }
             : { right: 12, bottom: 48 }}
           onClick={(event) => {
             if (suppressClickRef.current) {
