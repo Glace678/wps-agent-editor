@@ -26,6 +26,7 @@ import {
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
+  shouldIgnoreNativeMenuAction,
 } from '@/lib/app-menu-events'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { AgentList } from './AgentList'
@@ -1004,8 +1005,14 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [t])
 
   useEffect(() => {
-    const openNewAgent = () => handleNewAgent()
-    const runMultiAgent = () => setShowCollaborationConfig(true)
+    const openNewAgent = () => {
+      if (shouldIgnoreNativeMenuAction()) return
+      handleNewAgent()
+    }
+    const runMultiAgent = () => {
+      if (shouldIgnoreNativeMenuAction()) return
+      setShowCollaborationConfig(true)
+    }
     window.addEventListener(APP_MENU_NEW_AGENT_EVENT, openNewAgent)
     if (AGENT_COLLABORATION_ENABLED) {
       window.addEventListener(APP_MENU_RUN_MULTI_AGENT_EVENT, runMultiAgent)

@@ -140,6 +140,19 @@ export function isImeComposing(
 }
 
 /**
+ * Returns `true` when `doc` (defaulting to global `document`) currently has an
+ * active IME composition session (between `compositionstart` and
+ * `compositionend`). Used by event sources without a DOM `KeyboardEvent`, such
+ * as Tauri native `menu:*` events.
+ */
+export function isDocumentImeComposing(
+  doc: Document | null | undefined = getDefaultDocument(),
+): boolean {
+  const tracker = ensureImeCompositionTracking(doc)
+  return Boolean(tracker?.composing)
+}
+
+/**
  * Test-only helper to reset composition tracking state for a document.
  */
 export function __resetImeCompositionStateForTests(doc: Document | null | undefined = getDefaultDocument()): void {

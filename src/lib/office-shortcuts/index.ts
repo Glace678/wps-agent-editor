@@ -39,6 +39,7 @@ export {
 } from './match'
 
 export {
+  CHORD_OVERRIDES_EVENT,
   __setActiveForTests,
   dispatchOfficeShortcut,
   getActiveShortcutContext,
@@ -50,6 +51,12 @@ export {
   resolveOfficeShortcut,
   saveChordOverrides,
 } from './registry'
+
+export {
+  NATIVE_MENU_SHORTCUT_BINDINGS,
+  buildNativeMenuAccelerators,
+  chordToNativeAccelerator,
+} from './native-menu-sync'
 
 export { useOfficeShortcuts } from './useOfficeShortcuts'
 export {

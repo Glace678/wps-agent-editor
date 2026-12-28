@@ -7,12 +7,13 @@ use crate::{
     window_guard::{DeferredRestartOutcome, ExitMode},
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 #[cfg(target_os = "macos")]
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, MenuItemKind, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::Wry;
 use tauri::{
@@ -1413,7 +1414,9 @@ const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
     NativeMenuItemSpec {
         id: "force-reload",
         label: "Force Reload",
-        accelerator: Some("CmdOrCtrl+Alt+R"),
+        // Leave unbound natively so common custom shortcuts (e.g. Cmd+Alt+R
+        // for view.zoomReset) are not hijacked before reaching the renderer.
+        accelerator: None,
     },
     NativeMenuItemSpec {
         id: "reset-zoom",
@@ -1539,6 +1542,204 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
         menu_builder = menu_builder.item(&built);
     }
     menu_builder.build()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SYNCABLE_NATIVE_MENU_IDS: &[&str] = &[
+    "open-file",
+    "save",
+    "save-as",
+    "print",
+    "reset-zoom",
+    "zoom-in",
+    "zoom-out",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeMenuAcceleratorUpdate {
+    id: &'static str,
+    accelerator: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_reserved_lifecycle_accelerator(accelerator: &str) -> bool {
+    accelerator.eq_ignore_ascii_case("CmdOrCtrl+Q")
+        || accelerator.eq_ignore_ascii_case("CmdOrCtrl+Shift+W")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_native_menu_key(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        " " | "space" | "spacebar" => "Space".to_owned(),
+        "+" | "plus" => "Plus".to_owned(),
+        "=" | "equal" | "equals" => "=".to_owned(),
+        "-" | "minus" => "-".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "esc" | "escape" => "Escape".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "del" | "delete" => "Delete".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "up" | "arrowup" => "Up".to_owned(),
+        "down" | "arrowdown" => "Down".to_owned(),
+        "left" | "arrowleft" => "Left".to_owned(),
+        "right" | "arrowright" => "Right".to_owned(),
+        "insert" => "Insert".to_owned(),
+        _ if lower.starts_with('f')
+            && lower[1..]
+                .parse::<u8>()
+                .ok()
+                .is_some_and(|n| (1..=24).contains(&n)) =>
+        {
+            lower.to_ascii_uppercase()
+        }
+        _ if trimmed.chars().count() == 1 => trimmed.to_ascii_uppercase(),
+        _ => return None,
+    };
+    Some(normalized)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_native_menu_accelerator(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let (mods_str, key_str) = match trimmed.rfind('+') {
+        Some(pos) => {
+            let after = trimmed[pos + 1..].trim();
+            if after.is_empty() {
+                (trimmed[..pos].trim_end_matches('+'), "+")
+            } else {
+                (&trimmed[..pos], after)
+            }
+        }
+        None => ("", trimmed),
+    };
+
+    let mut cmd_or_ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+
+    if !mods_str.is_empty() {
+        for token in mods_str.split('+') {
+            let part = token.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "ctrl" | "control" | "cmd" | "command"
+                | "meta" => {
+                    cmd_or_ctrl = true;
+                }
+                "alt" | "option" => {
+                    alt = true;
+                }
+                "shift" => {
+                    shift = true;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let key = normalize_native_menu_key(key_str)?;
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if cmd_or_ctrl {
+        parts.push("CmdOrCtrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(&key);
+    let candidate = parts.join("+");
+    if is_reserved_lifecycle_accelerator(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_native_menu_accelerator_updates(
+    accelerators: &HashMap<String, Option<String>>,
+) -> Vec<NativeMenuAcceleratorUpdate> {
+    let mut updates = Vec::new();
+    for &id in SYNCABLE_NATIVE_MENU_IDS {
+        if let Some(raw) = accelerators.get(id) {
+            updates.push(NativeMenuAcceleratorUpdate {
+                id,
+                accelerator: normalize_native_menu_accelerator(raw.as_deref()),
+            });
+        }
+    }
+    updates
+}
+
+#[cfg(target_os = "macos")]
+fn collect_native_menu_items(
+    items: Vec<MenuItemKind<Wry>>,
+    out: &mut HashMap<String, MenuItem<Wry>>,
+) {
+    for kind in items {
+        match kind {
+            MenuItemKind::MenuItem(item) => {
+                out.insert(item.id().as_ref().to_owned(), item);
+            }
+            MenuItemKind::Submenu(submenu) => {
+                if let Ok(children) = submenu.items() {
+                    collect_native_menu_items(children, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tauri::command]
+pub fn sync_native_menu_accelerators(
+    accelerators: HashMap<String, Option<String>>,
+    app: tauri::AppHandle,
+) -> AppResult<SuccessResult> {
+    #[cfg(target_os = "macos")]
+    {
+        let updates = resolve_native_menu_accelerator_updates(&accelerators);
+        if let Some(menu) = app.menu() {
+            if let Ok(top_items) = menu.items() {
+                let mut by_id = HashMap::new();
+                collect_native_menu_items(top_items, &mut by_id);
+                for update in updates {
+                    if let Some(item) = by_id.get(update.id) {
+                        if let Err(error) = item.set_accelerator(update.accelerator.as_deref()) {
+                            log::warn!(
+                                "Failed to set macOS menu accelerator for '{}' to {:?}: {error}; clearing accelerator",
+                                update.id,
+                                update.accelerator
+                            );
+                            let _ = item.set_accelerator(None::<&str>);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&accelerators, &app);
+    }
+    Ok(success())
 }
 
 #[cfg(target_os = "macos")]
@@ -2168,7 +2369,10 @@ mod tests {
             .iter()
             .find(|spec| spec.id == "force-reload")
             .expect("force-reload menu item must exist");
-        assert_eq!(force_reload.accelerator, Some("CmdOrCtrl+Alt+R"));
+        assert_eq!(
+            force_reload.accelerator, None,
+            "force-reload must not hardcode CmdOrCtrl+Alt+R so custom shortcuts can bind it"
+        );
         assert_eq!(
             route_menu_action("reload"),
             Some(MenuActionDispatch::Reload { force: false })
@@ -2251,6 +2455,68 @@ mod tests {
                 ("reset-zoom", Some("CmdOrCtrl+0")),
                 ("zoom-in", Some("CmdOrCtrl+=")),
                 ("zoom-out", Some("CmdOrCtrl+-")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_native_menu_accelerator_mapping_normalizes_clears_and_protects_lifecycle_items() {
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl+Alt+r")),
+            Some("CmdOrCtrl+Alt+R".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("CmdOrCtrl+=")),
+            Some("CmdOrCtrl+=".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl++")),
+            Some("CmdOrCtrl+Plus".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl+Shift+Space")),
+            Some("CmdOrCtrl+Shift+Space".to_owned())
+        );
+        assert_eq!(normalize_native_menu_accelerator(Some("   ")), None);
+        assert_eq!(normalize_native_menu_accelerator(None), None);
+        // Lifecycle accelerators (Cmd+Q / Cmd+Shift+W) must never be claimed by syncable items.
+        assert_eq!(normalize_native_menu_accelerator(Some("Ctrl+Q")), None);
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("CmdOrCtrl+Shift+W")),
+            None
+        );
+
+        let mut payload = HashMap::new();
+        payload.insert("save".to_owned(), Some("Ctrl+Alt+S".to_owned()));
+        payload.insert("reset-zoom".to_owned(), Some("Ctrl+Alt+R".to_owned()));
+        payload.insert("zoom-in".to_owned(), None);
+        payload.insert("zoom-out".to_owned(), Some("".to_owned()));
+        // Non-syncable / lifecycle IDs must be ignored completely.
+        payload.insert("quit-app".to_owned(), None);
+        payload.insert("close-window".to_owned(), None);
+        payload.insert("force-reload".to_owned(), Some("Ctrl+Alt+R".to_owned()));
+        payload.insert("unknown-id".to_owned(), Some("Ctrl+K".to_owned()));
+
+        let updates = resolve_native_menu_accelerator_updates(&payload);
+        assert_eq!(
+            updates,
+            vec![
+                NativeMenuAcceleratorUpdate {
+                    id: "save",
+                    accelerator: Some("CmdOrCtrl+Alt+S".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "reset-zoom",
+                    accelerator: Some("CmdOrCtrl+Alt+R".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-in",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-out",
+                    accelerator: None,
+                },
             ]
         );
     }

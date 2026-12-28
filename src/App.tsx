@@ -18,7 +18,15 @@ import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
+import {
+  CHORD_OVERRIDES_EVENT,
+  buildNativeMenuAccelerators,
+  getChordOverrides,
+  initChordOverridesFromStorage,
+  invokeOfficeAction,
+  loadChordOverrides,
+  type OfficeActionId,
+} from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
 import { hasActiveNonEditableDocumentOwner } from '@/lightweight-office/document-shortcuts'
@@ -26,6 +34,7 @@ import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
+  shouldIgnoreNativeMenuAction,
 } from '@/lib/app-menu-events'
 import type { RecoveryNotice } from '@/types/desktop-api'
 
@@ -286,7 +295,39 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!isTauriAvailable() || desktopApi.app.platform !== 'darwin') return
+    initChordOverridesFromStorage()
+
+    const syncAccelerators = (overrides: Record<string, string>) => {
+      void desktopApi.app
+        .syncNativeMenuAccelerators(buildNativeMenuAccelerators(overrides))
+        .catch((error: unknown) => {
+          console.warn('[native-menu] Failed to sync macOS menu accelerators', error)
+        })
+    }
+
+    syncAccelerators(getChordOverrides())
+
+    const onLocalOverridesChange = () => {
+      syncAccelerators(getChordOverrides())
+    }
+    const onStorageOverridesChange = (event: StorageEvent) => {
+      if (event.key === 'office-shortcut-overrides' || event.key === null) {
+        syncAccelerators(loadChordOverrides())
+      }
+    }
+
+    window.addEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
+    window.addEventListener('storage', onStorageOverridesChange)
+    return () => {
+      window.removeEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
+      window.removeEventListener('storage', onStorageOverridesChange)
+    }
+  }, [])
+
+  useEffect(() => {
     const disposeOpenFile = subscribeDesktopEvent('menu:open-file', async () => {
+      if (shouldIgnoreNativeMenuAction()) return
       const selectedFile = await desktopApi.files.selectFile()
       if (!selectedFile) return
       const filePath = selectedFile.path
@@ -315,6 +356,7 @@ export default function App() {
     })
 
     const disposeOpenFolder = subscribeDesktopEvent('menu:open-folder', async () => {
+      if (shouldIgnoreNativeMenuAction()) return
       const selectedFolder = await desktopApi.files.selectFolder()
       if (selectedFolder) {
         const folder = selectedFolder.path
@@ -327,58 +369,73 @@ export default function App() {
 
     // File menu Save / Save As / Print → same Office action handlers as Ctrl+S / Ctrl+Shift+S / Ctrl+P
     const disposeSave = subscribeDesktopEvent('menu:save', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       invokeOfficeAction('save')
     })
 
     const disposeSaveAs = subscribeDesktopEvent('menu:save-as', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       invokeOfficeAction('saveAs', { source: 'menu' })
     })
 
     const disposePrint = subscribeDesktopEvent('menu:print', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       if (!invokeOfficeAction('print')) {
         window.print()
       }
     })
 
     const disposeUndo = subscribeDesktopEvent('menu:undo', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('undo', 'undo')
     })
     const disposeRedo = subscribeDesktopEvent('menu:redo', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('redo', 'redo')
     })
     const disposeCut = subscribeDesktopEvent('menu:cut', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('cut', 'cut')
     })
     const disposeCopy = subscribeDesktopEvent('menu:copy', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('copy', 'copy')
     })
     const disposePaste = subscribeDesktopEvent('menu:paste', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('paste', 'paste', t('menu.pasteHint'))
     })
     const disposeSelectAll = subscribeDesktopEvent('menu:select-all', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('selectAll', 'selectAll')
     })
 
     const disposeZoomReset = subscribeDesktopEvent('menu:reset-zoom', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomReset')
     })
     const disposeZoomIn = subscribeDesktopEvent('menu:zoom-in', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomIn')
     })
     const disposeZoomOut = subscribeDesktopEvent('menu:zoom-out', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomOut')
     })
 
     const disposeOpenTerminal = subscribeDesktopEvent('menu:open-terminal', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       usePanelStore.getState().openTab('terminal')
     })
 
     const disposeNewAgent = subscribeDesktopEvent('menu:new-agent', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       window.dispatchEvent(new Event(APP_MENU_NEW_AGENT_EVENT))
     })
 
     const disposeRunMultiAgent = AGENT_COLLABORATION_ENABLED
       ? subscribeDesktopEvent('menu:run-multi-agent', () => {
+          if (shouldIgnoreNativeMenuAction()) return
           window.dispatchEvent(new Event(APP_MENU_RUN_MULTI_AGENT_EVENT))
         })
       : () => {}

@@ -115,6 +115,7 @@ export const STRUCTURAL_TESTS = [
   'test-monaco-action-disposal.ts',
   'test-monaco-workers-and-text-history.ts',
   'test-native-dialogs.ts',
+  'test-native-menu-guard-and-sync.ts',
   'test-notepad-clipboard-paste.ts',
   'test-notepad-format-menu-compact.mjs',
   'test-notepad-menubar-narrow.mjs',
