@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState, type MutableRefObject } from 'react'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
+import { confirmDialog } from '@/platform/dialogs'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { registerDocumentSaveAs } from '../document-shortcuts'
+import { registerActiveEditorCommands } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { readFileBaselineStat } from '../utils/save-conflict'
@@ -13,7 +14,11 @@ import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 
 interface Actions {
   file: PresentationFileSession
-  adoptEditedSlide: (index: number, count: number) => void
+  adoptEditedSlide: (
+    index: number,
+    count: number,
+    options?: { preserveCurrentSlide?: boolean },
+  ) => void
   contentChanged: () => void
   beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
@@ -114,7 +119,7 @@ export function usePresentationFileActions({
         },
         {
           stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
+          confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
           selectSaveAsTarget: (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
           reload: async (path) => {
@@ -179,7 +184,10 @@ export function usePresentationFileActions({
 
   useEffect(() => {
     onRegisterSaveAs?.(saveAs)
-    const unregisterBridge = registerDocumentSaveAs(saveAs)
+    const unregisterBridge = registerActiveEditorCommands({
+      ownsNonEditableDocument: true,
+      saveAs,
+    })
     return () => {
       onRegisterSaveAs?.(null)
       unregisterBridge()
@@ -195,14 +203,49 @@ export function usePresentationFileActions({
     return t('presentationViewer.editFailedGeneric')
   }, [t])
 
+  const syncDirtyState = useCallback(() => {
+    if (file.isDirty) {
+      onDirty?.()
+    } else {
+      onSaveSuccess?.()
+    }
+  }, [file, onDirty, onSaveSuccess])
+
+  const undo = useCallback(async (): Promise<boolean> => {
+    setEditError('')
+    const entry = await file.undo()
+    if (!entry) return false
+    adoptEditedSlide(entry.slideIndex, entry.slideCount)
+    contentChanged()
+    syncDirtyState()
+    return true
+  }, [adoptEditedSlide, contentChanged, file, syncDirtyState])
+
+  const redo = useCallback(async (): Promise<boolean> => {
+    setEditError('')
+    const entry = await file.redo()
+    if (!entry) return false
+    adoptEditedSlide(entry.slideIndex, entry.slideCount)
+    contentChanged()
+    syncDirtyState()
+    return true
+  }, [adoptEditedSlide, contentChanged, file, syncDirtyState])
+
   const executeEditOperation = useCallback(async (
     operation: PresentationEditOperation,
   ): Promise<PresentationEditResult | null> => {
     setEditError('')
+    const isVisualMutation = operation.type !== 'updateNotes'
     try {
       return await file.edit(operation, (request) => desktopApi.documents.editPresentation(request), (result) => {
-        adoptEditedSlide(result.currentSlideIndex, result.slideCount)
-        contentChanged()
+        if (isVisualMutation) {
+          adoptEditedSlide(
+            result.currentSlideIndex,
+            result.slideCount,
+            operation.type === 'updateNodeText' ? { preserveCurrentSlide: true } : undefined,
+          )
+          contentChanged()
+        }
         onDirty?.()
       }, setEditBusy)
     } catch (error) {
@@ -212,5 +255,18 @@ export function usePresentationFileActions({
     }
   }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
 
-  return { editBusy, editError, setEditError, executeEditOperation, save, saveAs }
+  const inspectSlide = useCallback(async (slideIndex: number) => {
+    try {
+      const result = await file.inspect(
+        { type: 'inspect', slideIndex },
+        (request) => desktopApi.documents.editPresentation(request),
+      )
+      return result?.slide ?? null
+    } catch (error) {
+      console.warn('[PresentationViewer] Failed to inspect slide:', error)
+      return null
+    }
+  }, [file])
+
+  return { editBusy, editError, setEditError, executeEditOperation, inspectSlide, undo, redo, save, saveAs }
 }

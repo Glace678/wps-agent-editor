@@ -11,6 +11,8 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 interface FormulaParserInstance {
   parse(expression: string): { error: string | null; result: unknown }
   on(event: string, listener: (...args: unknown[]) => void): void
+  setVariable(name: string, value: unknown): FormulaParserInstance
+  setFunction(name: string, fn: (params: unknown[]) => unknown): FormulaParserInstance
 }
 
 type ParserCtor = new () => FormulaParserInstance
@@ -98,6 +100,55 @@ function runParserSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('1=1'), { error: null, result: true }, `${label}: 1=1`)
   assert.deepEqual(parser.parse('1<>2'), { error: null, result: true }, `${label}: 1<>2`)
   assert.deepEqual(parser.parse('1<2'), { error: null, result: true }, `${label}: 1<2`)
+
+  // Bare boolean and null literals (case-insensitive) must tokenize as VARIABLE, not RELATIVE_CELL.
+  assert.deepEqual(parser.parse('TRUE'), { error: null, result: true }, `${label}: TRUE`)
+  assert.deepEqual(parser.parse('FALSE'), { error: null, result: false }, `${label}: FALSE`)
+  assert.deepEqual(parser.parse('true'), { error: null, result: true }, `${label}: true`)
+  assert.deepEqual(parser.parse('False'), { error: null, result: false }, `${label}: False`)
+  assert.deepEqual(parser.parse('NULL'), { error: null, result: null }, `${label}: NULL`)
+  assert.deepEqual(parser.parse('null'), { error: null, result: null }, `${label}: null`)
+  assert.deepEqual(parser.parse('TRUE()'), { error: null, result: true }, `${label}: TRUE()`)
+  assert.deepEqual(parser.parse('FALSE()'), { error: null, result: false }, `${label}: FALSE()`)
+  assert.deepEqual(parser.parse('IF(TRUE, 1, 2)'), { error: null, result: 1 }, `${label}: IF(TRUE, 1, 2)`)
+  assert.deepEqual(parser.parse('IF(FALSE, 1, 2)'), { error: null, result: 2 }, `${label}: IF(FALSE, 1, 2)`)
+  assert.deepEqual(parser.parse('IF(false, 1, 2)'), { error: null, result: 2 }, `${label}: IF(false, 1, 2)`)
+  assert.deepEqual(parser.parse('IFS(1=2, "no", TRUE, "yes")'), { error: null, result: 'yes' }, `${label}: IFS with TRUE`)
+  assert.deepEqual(parser.parse('AND(TRUE, true)'), { error: null, result: true }, `${label}: AND(TRUE, true)`)
+  assert.deepEqual(parser.parse('OR(FALSE, true)'), { error: null, result: true }, `${label}: OR(FALSE, true)`)
+  assert.deepEqual(parser.parse('NOT(false)'), { error: null, result: true }, `${label}: NOT(false)`)
+
+  // Verify boolean literal arguments pass as JS booleans to custom functions such as TEXTJOIN.
+  parser.setFunction('TEXTJOIN', (params) => {
+    const [delimiter, ignoreEmpty, ...rest] = params
+    assert.equal(typeof ignoreEmpty, 'boolean', `${label}: TEXTJOIN ignoreEmpty is boolean`)
+    const items = rest.map((item) => String(item ?? ''))
+    return (ignoreEmpty ? items.filter((item) => item !== '') : items).join(String(delimiter ?? ''))
+  })
+  assert.deepEqual(parser.parse('TEXTJOIN(", ", TRUE, "a", "", "c")'), { error: null, result: 'a, c' }, `${label}: TEXTJOIN with TRUE`)
+  assert.deepEqual(parser.parse('TEXTJOIN(", ", FALSE, "a", "", "c")'), { error: null, result: 'a, , c' }, `${label}: TEXTJOIN with FALSE`)
+
+  // Sheet-prefixed / absolute non-cells and unknown identifiers must still return #NAME?.
+  assert.deepEqual(parser.parse('FOOBAR'), { error: '#NAME?', result: null }, `${label}: FOOBAR`)
+  assert.deepEqual(parser.parse('Sheet1!TRUE'), { error: '#NAME?', result: null }, `${label}: Sheet1!TRUE`)
+  assert.deepEqual(parser.parse('$TRUE'), { error: '#NAME?', result: null }, `${label}: $TRUE`)
+
+  // Registered custom variables must resolve via _callCellValue defensive guard without #NAME?.
+  parser.setVariable('CUSTOMVAR', 42)
+  assert.deepEqual(parser.parse('CUSTOMVAR'), { error: null, result: 42 }, `${label}: CUSTOMVAR`)
+  assert.deepEqual(parser.parse('Sheet1!CUSTOMVAR'), { error: '#NAME?', result: null }, `${label}: Sheet1!CUSTOMVAR`)
+
+  // Whole-column and whole-row range references must continue tokenizing as ranges.
+  const rangeCalls: Array<{ start: unknown; end: unknown }> = []
+  parser.on('callRangeValue', (start, end, _opts, done) => {
+    rangeCalls.push({ start, end })
+    const cb = done as (value: unknown) => void
+    cb([[10], [20]])
+  })
+  assert.deepEqual(parser.parse('SUM(A:A)'), { error: null, result: 30 }, `${label}: SUM(A:A)`)
+  assert.deepEqual(parser.parse('SUM(1:2)'), { error: null, result: 30 }, `${label}: SUM(1:2)`)
+  assert.deepEqual(parser.parse('SUM(Sheet1!A:B)'), { error: null, result: 30 }, `${label}: SUM(Sheet1!A:B)`)
+  assert.equal(rangeCalls.length, 3, `${label}: range calls recorded`)
 }
 
 const EXCEL_ERROR_TOKENS = new Set([
@@ -192,6 +243,55 @@ async function runCoreAndRoundtripSuite(): Promise<void> {
   }
 }
 
+async function runBooleanLiteralCoreSuite(): Promise<void> {
+  const data: Array<Array<Cell | null>> = [
+    [{ v: 'k1', m: 'k1' }, { v: 10, m: '10' }, { v: 'a', m: 'a' }],
+    [{ v: 'k2', m: 'k2' }, { v: 20, m: '20' }, { v: '', m: '' }],
+    [{ v: 'k3', m: 'k3' }, { v: 30, m: '30' }, { v: 'c', m: 'c' }],
+  ]
+  const ctx = {
+    currentSheetId: 'sheet-bools',
+    luckysheetfile: [
+      {
+        id: 'sheet-bools',
+        name: 'Sheet1',
+        data,
+      },
+    ],
+    formulaCache: new FormulaCache(),
+  }
+
+  const cases: Array<{ formula: string; expected: string | number | boolean }> = [
+    { formula: '=TRUE', expected: true },
+    { formula: '=FALSE', expected: false },
+    { formula: '=true', expected: true },
+    { formula: '=False', expected: false },
+    { formula: '=TRUE()', expected: true },
+    { formula: '=FALSE()', expected: false },
+    { formula: '=VLOOKUP("k2", A1:B3, 2, FALSE)', expected: 20 },
+    { formula: '=VLOOKUP("k2", A1:B3, 2, false)', expected: 20 },
+    { formula: '=HLOOKUP(10, B1:C3, 2, FALSE)', expected: 20 },
+    { formula: '=IFNA(VLOOKUP("missing", A1:B3, 2, FALSE), "fallback")', expected: 'fallback' },
+    { formula: '=IFS(1=2, "no", TRUE, "yes")', expected: 'yes' },
+    { formula: '=IF(TRUE, "yes", "no")', expected: 'yes' },
+    { formula: '=IF(false, "yes", "no")', expected: 'no' },
+    { formula: '=AND(TRUE, true)', expected: true },
+    { formula: '=OR(FALSE, true)', expected: true },
+    { formula: '=SUM(B:B)', expected: 60 },
+    { formula: '=SUM(1:2)', expected: 30 },
+    { formula: '=SUM(Sheet1!B:B)', expected: 60 },
+    { formula: '=FOOBAR', expected: '#NAME?' },
+    { formula: '=Sheet1!TRUE', expected: '#NAME?' },
+  ]
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const { formula, expected } = cases[i]
+    const [ok, evaluated] = execfunction(ctx as never, formula, 10 + i, 0, 'sheet-bools', undefined, false, true)
+    assert.equal(ok, true, `execfunction ok for ${formula}`)
+    assert.equal(evaluated, expected, `execfunction result for ${formula}`)
+  }
+}
+
 async function main(): Promise<void> {
   const cjsMod = require('@fortune-sheet/formula-parser') as { Parser: ParserCtor }
   const esmEntry = pathToFileURL(
@@ -202,6 +302,7 @@ async function main(): Promise<void> {
   runParserSuite('cjs', cjsMod.Parser)
   runParserSuite('esm', esmMod.Parser)
   await runCoreAndRoundtripSuite()
+  await runBooleanLiteralCoreSuite()
   console.log('excel formula error regression tests passed')
 }
 

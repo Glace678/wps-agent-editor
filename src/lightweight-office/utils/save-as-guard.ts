@@ -1,6 +1,7 @@
 import { isSamePath } from '@/lib/path'
 import { t } from '@/lib/i18n/translate'
 import { desktopApi } from '@/platform'
+import { alertDialog } from '@/platform/dialogs'
 import { hasUnreportedDraft, useEditorStore } from '@/stores/editor.store'
 import { getDocKind } from './file-io'
 
@@ -29,12 +30,12 @@ export type SaveAsPathCheckResult =
 
 type OpenTabsProvider = () => readonly OpenDocumentTabState[]
 
-let openTabsProvider: OpenTabsProvider | null = null
+const openTabsProviders = new Set<OpenTabsProvider>()
 
 export function registerOpenTabsProvider(provider: OpenTabsProvider): () => void {
-  openTabsProvider = provider
+  openTabsProviders.add(provider)
   return () => {
-    if (openTabsProvider === provider) openTabsProvider = null
+    openTabsProviders.delete(provider)
   }
 }
 
@@ -54,19 +55,20 @@ export function canSaveAsToPath(
     return { allowed: true }
   }
 
-  const tabs = openTabsProvider?.()
-  if (tabs) {
-    const existingTargetTab = tabs.find(
-      (tab) => isSamePath(tab.path, targetPath)
-        && (!effectiveSource || !isSamePath(tab.path, effectiveSource)),
-    )
-    if (existingTargetTab && (existingTargetTab.dirty || hasUnreportedDraft(existingTargetTab.path))) {
-      return {
-        allowed: false,
-        reason: 'dirty-open-tab',
-        errorKey: 'appShell.saveAsDirtyTabBlocked',
-        tabId: existingTargetTab.id,
-        tabPath: existingTargetTab.path,
+  if (openTabsProviders.size > 0) {
+    for (const provider of openTabsProviders) {
+      const existingTargetTab = provider().find(
+        (tab) => isSamePath(tab.path, targetPath)
+          && (!effectiveSource || !isSamePath(tab.path, effectiveSource)),
+      )
+      if (existingTargetTab && (existingTargetTab.dirty || hasUnreportedDraft(existingTargetTab.path))) {
+        return {
+          allowed: false,
+          reason: 'dirty-open-tab',
+          errorKey: 'appShell.saveAsDirtyTabBlocked',
+          tabId: existingTargetTab.id,
+          tabPath: existingTargetTab.path,
+        }
       }
     }
     return { allowed: true }
@@ -92,13 +94,12 @@ export function canSaveAsToPath(
 }
 
 function defaultNotify(message: string): void {
-  if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-    window.alert(message)
-  }
+  void alertDialog(message)
 }
 
 export interface SelectGuardedSaveAsPathOptions {
   selectSaveFile?: (defaultName?: string) => Promise<{ path: string } | null>
+  wrapSelectPromise?: (promise: Promise<{ path: string } | null>) => Promise<{ path: string } | null>
   notify?: (message: string) => void
   translate?: (key: SaveAsGuardErrorKey) => string
 }
@@ -116,7 +117,8 @@ export async function selectGuardedSaveAsPath(
   options?: SelectGuardedSaveAsPathOptions,
 ): Promise<string | null> {
   const selectFile = options?.selectSaveFile ?? ((name?: string) => desktopApi.files.selectSaveFile(name))
-  const selected = await selectFile(defaultName)
+  const selectPromise = selectFile(defaultName)
+  const selected = await (options?.wrapSelectPromise ? options.wrapSelectPromise(selectPromise) : selectPromise)
   const targetPath = selected?.path ?? null
   if (!targetPath) return null
 
