@@ -345,9 +345,71 @@ function testGetFilterColumnValuesLinearPerformanceAndCorrectness(): void {
   assert.equal(new Set(col1.datesUncheck).size, col1.datesUncheck.length, 'datesUncheck must be deduplicated')
 }
 
+async function testLeadingChartsheetDoesNotOffsetAutoFilter(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('FilteredAfterChart')
+  ws.getCell('A1').value = 'Status'
+  ws.getCell('B1').value = 'Score'
+  ws.getCell('A2').value = 'Keep'
+  ws.getCell('B2').value = 10
+  ws.getCell('A3').value = 'Drop'
+  ws.getCell('B3').value = 20
+  ws.getRow(3).hidden = true
+  ws.autoFilter = 'A1:B3'
+
+  const rawBuf = asArrayBuffer((await wb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  for (const omitRelType of [false, true]) {
+    const zip = await JSZip.loadAsync(rawBuf)
+    zip.file(
+      'xl/chartsheets/sheet1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    )
+    const wbXml = await zip.file('xl/workbook.xml')!.async('string')
+    zip.file(
+      'xl/workbook.xml',
+      wbXml.replace('<sheets>', '<sheets><sheet name="Chart1" sheetId="99" r:id="rIdChart1"/>'),
+    )
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+    const patchedRelsXml = omitRelType
+      ? relsXml
+          .replace(
+            /<Relationship\b([^>]*\bId="[^"]+")[^>]*\bTarget="worksheets\/sheet1\.xml"[^>]*\/>/i,
+            '<Relationship$1 Target="/xl/worksheets/sheet1.xml"/>',
+          )
+          .replace(
+            '</Relationships>',
+            '<Relationship Id="rIdChart1" Target="/xl/chartsheets/sheet1.xml"/></Relationships>',
+          )
+      : relsXml.replace(
+          '</Relationships>',
+          '<Relationship Id="rIdChart1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>',
+        )
+    zip.file('xl/_rels/workbook.xml.rels', patchedRelsXml)
+
+    const sheetXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+    zip.file(
+      'xl/worksheets/sheet1.xml',
+      sheetXml.replace(
+        '<autoFilter ref="A1:B3"/>',
+        '<autoFilter ref="A1:B3"><filterColumn colId="0"><filters><filter val="Keep"/></filters></filterColumn></autoFilter>',
+      ),
+    )
+
+    const buf = await zip.generateAsync({ type: 'arraybuffer' })
+    const imported = await xlsxBufferToSheets(buf)
+    assert.equal(imported.length, 1)
+    assert.equal(imported[0].name, 'FilteredAfterChart')
+    assert.deepEqual(imported[0].filter_select, { row: [0, 2], column: [0, 1] })
+    assert.ok(imported[0].filter?.['0'], 'autoFilter criteria must align with worksheet after leading chartsheet')
+    assert.deepEqual(imported[0].filter['0'].rowhidden, { '2': 0 })
+    assert.equal(imported[0].filter['0'].optionstate, true)
+  }
+}
+
 async function main(): Promise<void> {
   await testXlsxFilterCriteriaRoundtrip()
   await testExternalOoxmlFilterColumnImport()
+  await testLeadingChartsheetDoesNotOffsetAutoFilter()
   testSingleCellCreateFilterExpansion()
   testGetFilterColumnValuesLinearPerformanceAndCorrectness()
   console.log('test-excel-autofilter-roundtrip: all assertions passed')
