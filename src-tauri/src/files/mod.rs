@@ -4,14 +4,49 @@ pub mod dialogs;
 pub mod history;
 pub mod models;
 pub mod operations;
+pub(crate) mod path_locks;
 pub mod recent;
 pub mod session;
 
 use crate::{
-    error::{codes, AppResult},
+    error::{codes, AppError, AppResult},
     state::{new_recovery_notices, RecoveryNotices},
 };
-use std::{ffi::OsStr, path::PathBuf};
+use parking_lot::Mutex;
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+/// Caps global concurrent directory searches so rapid searches across windows
+/// cannot saturate Tokio's blocking pool or starve `files_list`/`files_get_home`.
+pub const MAX_CONCURRENT_FILE_SEARCHES: usize = 2;
+
+pub struct SearchCancellationGuard {
+    active_searches: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    window_label: String,
+    request_id: u64,
+}
+
+impl Drop for SearchCancellationGuard {
+    fn drop(&mut self) {
+        let mut active = self.active_searches.lock();
+        if active
+            .get(&self.window_label)
+            .is_some_and(|(id, _)| *id == self.request_id)
+        {
+            active.remove(&self.window_label);
+        }
+    }
+}
 
 pub struct FileServices {
     pub access: access::AccessRegistry,
@@ -19,6 +54,10 @@ pub struct FileServices {
     pub recent: recent::RecentStore,
     pub session: session::FileSessionStore,
     home_dir: PathBuf,
+    active_searches: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
+    next_search_id: AtomicU64,
+    search_semaphore: Arc<Semaphore>,
+    swept_dirs: Mutex<HashSet<String>>,
 }
 
 impl FileServices {
@@ -32,37 +71,113 @@ impl FileServices {
         notices: RecoveryNotices,
     ) -> AppResult<Self> {
         std::fs::create_dir_all(&app_data_dir)?;
+        let history = history::HistoryStore::new_with_recovery(
+            app_data_dir.join("file-history"),
+            notices.clone(),
+        );
+        let recent = recent::RecentStore::new_with_recovery(
+            app_data_dir.join("recent-files.json"),
+            notices.clone(),
+        );
+        let session = session::FileSessionStore::new_with_recovery(
+            app_data_dir.join("file-session.json"),
+            notices,
+        );
+        let (user_sweep_dirs, swept_dir_keys) = collect_persisted_sweep_dirs(&session, &recent);
+
         // wps_10 B4: a previous instance killed by crash/power loss can leave
         // atomic-write `.wae.<uuid>.tmp` files behind. Sweep off the startup
         // critical path while skipping any file modified within the grace window
         // so concurrent in-process atomic writes are never touched.
         let sweep_root = app_data_dir.clone();
-        let sweep_cutoff = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(2))
-            .unwrap_or(std::time::UNIX_EPOCH);
+        let sweep_cutoff = temp_sweep_cutoff();
         let _ = std::thread::Builder::new()
             .name("wae-temp-sweep".to_owned())
-            .spawn(move || sweep_stale_temp_files(&sweep_root, sweep_cutoff));
+            .spawn(move || {
+                sweep_stale_temp_files(&sweep_root, sweep_cutoff);
+                for dir in user_sweep_dirs {
+                    sweep_stale_temp_files_in_dir(&dir, sweep_cutoff);
+                }
+            });
         Ok(Self {
             access: access::AccessRegistry::default(),
-            history: history::HistoryStore::new_with_recovery(
-                app_data_dir.join("file-history"),
-                notices.clone(),
-            ),
-            recent: recent::RecentStore::new_with_recovery(
-                app_data_dir.join("recent-files.json"),
-                notices.clone(),
-            ),
-            session: session::FileSessionStore::new_with_recovery(
-                app_data_dir.join("file-session.json"),
-                notices,
-            ),
+            history,
+            recent,
+            session,
             home_dir,
+            active_searches: Arc::new(Mutex::new(HashMap::new())),
+            next_search_id: AtomicU64::new(1),
+            search_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SEARCHES)),
+            swept_dirs: Mutex::new(swept_dir_keys),
         })
     }
 
-    pub fn home_dir(&self) -> &std::path::Path {
+    pub fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    /// Registers a new search for `window_label`, immediately cancelling any
+    /// previous in-flight search belonging to the same window.
+    pub fn begin_window_search(
+        &self,
+        window_label: &str,
+    ) -> (CancellationToken, SearchCancellationGuard) {
+        let request_id = self.next_search_id.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        let previous = self
+            .active_searches
+            .lock()
+            .insert(window_label.to_owned(), (request_id, token.clone()));
+        if let Some((_, previous_token)) = previous {
+            previous_token.cancel();
+        }
+        let guard = SearchCancellationGuard {
+            active_searches: Arc::clone(&self.active_searches),
+            window_label: window_label.to_owned(),
+            request_id,
+        };
+        (token, guard)
+    }
+
+    /// Cancels and removes any active file search for `window_label`.
+    pub fn cancel_window_search(&self, window_label: &str) {
+        let removed = self.active_searches.lock().remove(window_label);
+        if let Some((_, token)) = removed {
+            token.cancel();
+        }
+    }
+
+    pub async fn acquire_search_permit(&self) -> AppResult<OwnedSemaphorePermit> {
+        Arc::clone(&self.search_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("File search concurrency semaphore closed: {error}"))
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_search_count(&self) -> usize {
+        self.active_searches.lock().len()
+    }
+
+    /// Trigger a one-time, non-recursive background sweep of stale
+    /// `.wae.<uuid>.tmp` files directly inside an already-granted directory.
+    /// Deduplicated per process by `path_key` so repeated directory listings
+    /// do not rescan the same folder.
+    pub fn sweep_granted_dir_once(&self, directory: &Path) {
+        let key = path_key(dunce::simplified(directory));
+        {
+            let mut swept = self.swept_dirs.lock();
+            if !swept.insert(key) {
+                return;
+            }
+        }
+        let dir = directory.to_path_buf();
+        let cutoff = temp_sweep_cutoff();
+        let _ = std::thread::Builder::new()
+            .name("wae-dir-temp-sweep".to_owned())
+            .spawn(move || sweep_stale_temp_files_in_dir(&dir, cutoff));
     }
 }
 
@@ -212,6 +327,63 @@ pub(crate) fn path_key(path: &std::path::Path) -> String {
 }
 
 const MAX_SWEEP_ENTRIES: usize = 10_000;
+const TEMP_SWEEP_GRACE_WINDOW: Duration = Duration::from_secs(2);
+
+fn temp_sweep_cutoff() -> SystemTime {
+    SystemTime::now()
+        .checked_sub(TEMP_SWEEP_GRACE_WINDOW)
+        .unwrap_or(UNIX_EPOCH)
+}
+
+fn collect_persisted_sweep_dirs(
+    session: &session::FileSessionStore,
+    recent: &recent::RecentStore,
+) -> (Vec<PathBuf>, HashSet<String>) {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_dir = |candidate: &Path| {
+        if candidate.as_os_str().is_empty() {
+            return;
+        }
+        let key = path_key(dunce::simplified(candidate));
+        if seen.insert(key) {
+            dirs.push(candidate.to_path_buf());
+        }
+    };
+
+    if let Ok(stored) = session.load() {
+        if let Some(entry) = stored.main_directory.as_ref() {
+            push_dir(Path::new(&entry.path));
+        }
+        if let Some(entry) = stored.current_directory.as_ref() {
+            push_dir(Path::new(&entry.path));
+        }
+        for entry in &stored.recent_directories {
+            push_dir(Path::new(&entry.path));
+        }
+        for entry in &stored.open_files {
+            if let Some(parent) = Path::new(&entry.path).parent() {
+                push_dir(parent);
+            }
+        }
+        if let Some(active) = stored.active_file.as_deref() {
+            if let Some(parent) = Path::new(active).parent() {
+                push_dir(parent);
+            }
+        }
+    }
+
+    if let Ok(entries) = recent.list_sync() {
+        for entry in &entries {
+            if let Some(parent) = Path::new(&entry.path).parent() {
+                push_dir(parent);
+            }
+        }
+    }
+
+    (dirs, seen)
+}
 
 /// Returns `true` only for atomic-write temporary files written by
 /// [`crate::files::atomic::write_atomic`]: `.wae.<hyphenated-uuid>.tmp`.
@@ -225,7 +397,7 @@ fn is_wae_temp_file_name(name: &str) -> bool {
     uuid.len() == 36 && uuid::Uuid::parse_str(uuid).is_ok()
 }
 
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -299,6 +471,14 @@ pub fn sweep_stale_temp_files_in_dir(directory: &std::path::Path, cutoff: std::t
     }
 }
 
+fn is_reparse_point_or_unreadable(metadata: std::io::Result<std::fs::Metadata>) -> bool {
+    metadata.map(|meta| is_reparse_point(&meta)).unwrap_or(true)
+}
+
+fn should_descend_into_dir(path: &Path, depth: u8, max_depth: u8) -> bool {
+    depth < max_depth && !is_reparse_point_or_unreadable(std::fs::symlink_metadata(path))
+}
+
 /// Recursively remove atomic-write temporary files (`.wae.<uuid>.tmp`,
 /// written dotfile-style by [`crate::files::atomic::write_atomic`]) left over
 /// when a previous instance crashed or lost power. Bounded in depth and file
@@ -335,12 +515,9 @@ fn sweep_stale_temp_files(root: &std::path::Path, cutoff: std::time::SystemTime)
             if kind.is_dir() {
                 // Never follow a directory symlink/junction out of app_data: a
                 // planted reparse point would otherwise let the sweep walk outside
-                // its storage root. Depth/entry caps bound runaway recursion as a
-                // backstop.
-                let is_link = std::fs::symlink_metadata(&path)
-                    .map(|meta| is_reparse_point(&meta))
-                    .unwrap_or(false);
-                if !is_link && depth < MAX_DEPTH {
+                // its storage root. Fail closed if symlink_metadata cannot be read.
+                // Depth/entry caps bound runaway recursion as a backstop.
+                if should_descend_into_dir(&path, depth, MAX_DEPTH) {
                     queue.push_back((path, depth + 1));
                 }
             } else if kind.is_file() {
@@ -726,6 +903,196 @@ mod temp_sweep_tests {
         assert!(
             outside_wae.exists(),
             "sweep_stale_temp_files_in_dir must refuse a symlinked directory"
+        );
+    }
+
+    fn set_stale_mtime(path: &Path) {
+        let stale_time = SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+    }
+
+    fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    #[test]
+    fn new_with_recovery_sweeps_persisted_user_directories_and_preserves_fresh_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let session_dir = temp.path().join("session-docs");
+        let recent_dir = temp.path().join("recent-docs");
+        std::fs::create_dir_all(&app_data).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&recent_dir).unwrap();
+
+        let session_doc = session_dir.join("report.docx");
+        let recent_doc = recent_dir.join("notes.md");
+        std::fs::write(&session_doc, b"report").unwrap();
+        std::fs::write(&recent_doc, b"notes").unwrap();
+
+        let stale_session_tmp = session_dir.join(format!(".wae.{VALID_UUID}.tmp"));
+        let fresh_session_tmp = session_dir.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let foreign_session_tmp = session_dir.join(format!(".otherapp.{VALID_UUID}.tmp"));
+        let stale_recent_tmp = recent_dir.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+
+        for path in [
+            &stale_session_tmp,
+            &fresh_session_tmp,
+            &foreign_session_tmp,
+            &stale_recent_tmp,
+        ] {
+            std::fs::write(path, b"tmp").unwrap();
+        }
+        set_stale_mtime(&stale_session_tmp);
+        set_stale_mtime(&stale_recent_tmp);
+
+        let session_store = session::FileSessionStore::new(app_data.join("file-session.json"));
+        session_store
+            .save(&session::StoredFileSession {
+                open_files: vec![session::StoredSessionPath {
+                    path: path_string(&session_doc).unwrap(),
+                    writable: true,
+                }],
+                ..session::StoredFileSession::default()
+            })
+            .unwrap();
+
+        let recent_payload = serde_json::json!({
+            "version": crate::state::DATA_SCHEMA_VERSION,
+            "entries": [{
+                "path": path_string(&recent_doc).unwrap(),
+                "name": "notes.md",
+                "openedAt": 1,
+                "writable": true
+            }]
+        });
+        std::fs::write(
+            app_data.join("recent-files.json"),
+            serde_json::to_vec(&recent_payload).unwrap(),
+        )
+        .unwrap();
+
+        let services = FileServices::new_with_recovery(
+            app_data,
+            temp.path().to_path_buf(),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                !stale_session_tmp.exists() && !stale_recent_tmp.exists()
+            }),
+            "startup sweep must remove stale .wae.<uuid>.tmp in persisted session/recent directories"
+        );
+        assert!(
+            fresh_session_tmp.exists(),
+            "fresh .wae.<uuid>.tmp within grace window must be preserved"
+        );
+        assert!(
+            foreign_session_tmp.exists(),
+            "foreign .otherapp.<uuid>.tmp must be preserved"
+        );
+        assert!(
+            session_doc.exists(),
+            "regular session document must be preserved"
+        );
+        assert!(
+            recent_doc.exists(),
+            "regular recent document must be preserved"
+        );
+
+        // Startup directories are recorded in swept_dirs so subsequent calls are deduplicated.
+        let later_stale = session_dir.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&later_stale, b"later").unwrap();
+        set_stale_mtime(&later_stale);
+        services.sweep_granted_dir_once(&session_dir);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            later_stale.exists(),
+            "sweep_granted_dir_once must deduplicate directories already swept in this process"
+        );
+    }
+
+    #[test]
+    fn sweep_granted_dir_once_cleans_stale_temp_files_once_per_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let user_dir = temp.path().join("user-docs");
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let stale_wae = user_dir.join(format!(".wae.{VALID_UUID}.tmp"));
+        let fresh_wae = user_dir.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let foreign_tmp = user_dir.join(format!(".otherapp.{VALID_UUID}.tmp"));
+        let regular_doc = user_dir.join("draft.txt");
+
+        for path in [&stale_wae, &fresh_wae, &foreign_tmp, &regular_doc] {
+            std::fs::write(path, b"data").unwrap();
+        }
+        set_stale_mtime(&stale_wae);
+
+        let services = FileServices::new(app_data, temp.path().to_path_buf()).unwrap();
+        services.sweep_granted_dir_once(&user_dir);
+
+        assert!(
+            wait_until(Duration::from_secs(2), || !stale_wae.exists()),
+            "first sweep_granted_dir_once must remove stale .wae.<uuid>.tmp"
+        );
+        assert!(
+            fresh_wae.exists(),
+            "fresh .wae.<uuid>.tmp must be preserved"
+        );
+        assert!(foreign_tmp.exists(), "foreign temp file must be preserved");
+        assert!(regular_doc.exists(), "regular document must be preserved");
+
+        // Second call for the same directory is deduplicated in-process.
+        let second_stale = user_dir.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&second_stale, b"data").unwrap();
+        set_stale_mtime(&second_stale);
+        services.sweep_granted_dir_once(&user_dir);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            second_stale.exists(),
+            "second sweep_granted_dir_once for the same directory must be skipped"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_temp_files_metadata_error_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid_dir = temp.path().join("valid-subdir");
+        std::fs::create_dir(&valid_dir).unwrap();
+        let missing_dir = temp.path().join("vanished-subdir");
+
+        assert!(
+            is_reparse_point_or_unreadable(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            "symlink_metadata error must fail closed and treat entry as unsafe"
+        );
+        assert!(
+            !should_descend_into_dir(&missing_dir, 0, 6),
+            "unreadable or vanished directory path must not be enqueued for recursion"
+        );
+        assert!(
+            should_descend_into_dir(&valid_dir, 0, 6),
+            "normal directory below max depth should be eligible for recursion"
+        );
+        assert!(
+            !should_descend_into_dir(&valid_dir, 6, 6),
+            "directory at max depth must not be enqueued for recursion"
         );
     }
 }

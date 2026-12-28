@@ -1,4 +1,6 @@
-export function ProviderEnableSwitch({
+import { memo } from 'react'
+
+export const ProviderEnableSwitch = memo(function ProviderEnableSwitch({
   checked,
   label,
   onChange,
@@ -6,7 +8,7 @@ export function ProviderEnableSwitch({
 }: {
   checked: boolean
   label: string
-  onChange: () => void
+  onChange: (providerId: string) => void
   providerId: string
 }) {
   return (
@@ -22,7 +24,7 @@ export function ProviderEnableSwitch({
       }`}
       onClick={(event) => {
         event.stopPropagation()
-        onChange()
+        onChange(providerId)
       }}
     >
       <span
@@ -33,4 +35,4 @@ export function ProviderEnableSwitch({
       />
     </button>
   )
-}
+})
