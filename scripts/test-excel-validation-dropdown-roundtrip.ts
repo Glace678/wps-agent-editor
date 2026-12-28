@@ -154,7 +154,8 @@ async function testRoundTripPreservesDropdownRangesNamedRangesAndAllowBlank(): P
 
   // A1: =StatusList unquoted, allowBlank false (no allowBlank="1")
   const a1Tag = extractValidationTagBySqref(exportedXml, 'A1')
-  assert.match(a1Tag, /<formula1>=StatusList<\/formula1>/)
+  assert.match(a1Tag, /<formula1>StatusList<\/formula1>/)
+  assert.doesNotMatch(a1Tag, /&quot;/)
   assert.doesNotMatch(a1Tag, /allowBlank="1"/)
 
   // A2: StatusList unquoted, allowBlank="1"
@@ -164,7 +165,8 @@ async function testRoundTripPreservesDropdownRangesNamedRangesAndAllowBlank(): P
 
   // A3: =INDIRECT(B3) unquoted, allowBlank false
   const a3Tag = extractValidationTagBySqref(exportedXml, 'A3')
-  assert.match(a3Tag, /<formula1>=INDIRECT\(B3\)<\/formula1>/)
+  assert.match(a3Tag, /<formula1>INDIRECT\(B3\)<\/formula1>/)
+  assert.doesNotMatch(a3Tag, /&quot;/)
   assert.doesNotMatch(a3Tag, /allowBlank="1"/)
 
   // A4: Sheet2!$A:$A unquoted, allowBlank false (was explicit allowBlank="0")
@@ -263,7 +265,8 @@ async function testDirectFortuneEntriesOmitAllowBlankDefaultsTrue(): Promise<voi
 
   const a2Tag = extractValidationTagBySqref(exportedXml, 'A2')
   assert.doesNotMatch(a2Tag, /allowBlank="1"/)
-  assert.match(a2Tag, /<formula1>=StatusList<\/formula1>/)
+  assert.match(a2Tag, /<formula1>StatusList<\/formula1>/)
+  assert.doesNotMatch(a2Tag, /&quot;/)
 
   const a3Tag = extractValidationTagBySqref(exportedXml, 'A3')
   assert.match(a3Tag, /allowBlank="1"/)
