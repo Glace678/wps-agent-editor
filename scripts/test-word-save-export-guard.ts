@@ -59,14 +59,16 @@ async function main() {
   {
     const originalFile = new File([new Uint8Array([1, 2, 3, 4])], 'draft.docx', { type: DOCX_MIME })
     const exportErr = new Error('serializer crash')
+    let handledDuringExport = false
     const result = await runSimulatedSave({
       sourceDocument: originalFile,
       exportDocx: async (tracker) => {
-        recordWordExportException(tracker, exportErr)
+        handledDuringExport = recordWordExportException(tracker, exportErr)
         return new Blob([new Uint8Array([9, 9, 9])], { type: DOCX_MIME })
       },
     })
 
+    assert.equal(handledDuringExport, true, 'recordWordExportException must return true during an active export')
     assert.equal(result.caughtError, exportErr, 'export exception must be surfaced to caller')
     assert.equal(result.writtenBuffers.length, 0, 'saveFileBuffer must not run when export emitted exception')
     assert.equal(result.saveSuccessCount, 0, 'onSaveSuccess must not run when export emitted exception')
@@ -146,10 +148,14 @@ async function main() {
     assert.equal(missingResult.dirty, true)
   }
 
-  // 6. Unrelated onException outside an export does not poison a subsequent save.
+  // 6. Unrelated onException outside an export returns false and does not poison a subsequent save.
   {
     const tracker: WordExportTracker = { current: null }
-    recordWordExportException(tracker, new Error('unrelated non-export editor error'))
+    const handledOutsideExport = recordWordExportException(
+      tracker,
+      new Error('unrelated non-export editor error'),
+    )
+    assert.equal(handledOutsideExport, false, 'recordWordExportException must return false outside an export')
 
     const originalFile = new File([new Uint8Array([1, 2, 3])], 'later-save.docx', { type: DOCX_MIME })
     const result = await runSimulatedSave({
@@ -198,8 +204,13 @@ async function main() {
     )
     assert.match(
       wordEditorSrc,
-      /onException=\{\(event\) => \{[\s\S]*?recordWordExportException\(activeExportRef,\s*event\.error\)/,
-      'WordEditor onException must record export-scoped exceptions via recordWordExportException',
+      /onException=\{\(event\) => \{[\s\S]*?const\s+(\w+)\s*=\s*recordWordExportException\(activeExportRef,\s*event\.error\)[\s\S]*?if\s*\(\1\)\s*\{\s*return\s*\}[\s\S]*?setError\(/,
+      'WordEditor onException must return early before setError when recordWordExportException handles an active export error',
+    )
+    assert.match(
+      wordEditorSrc,
+      /const locateAgentOffset = async[\s\S]*?let scrolled = false[\s\S]*?scrolled = Boolean\(await presentation\.scrollToPositionAsync\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(isStale\?\.\(\)\) return null[\s\S]*?scrolled = Boolean\(presentation\.scrollToPosition\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(scrolled\) return null[\s\S]*?return locateAgentOffsetSync\(clamped\)/,
+      'WordEditor locateAgentOffset must skip locateAgentOffsetSync when presentation scrolling succeeds',
     )
   }
 
