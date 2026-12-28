@@ -21,6 +21,7 @@ pub(super) async fn run_directed_agent_task(
         runtime,
         window,
         run_id,
+        instance_id,
         ..
     } = context;
 
@@ -32,10 +33,10 @@ pub(super) async fn run_directed_agent_task(
 
     let mut start = AgentCollaborationEvent::new(run_id, "run-start");
     start.content = Some(task.clone());
-    runtime.emit_event(window, &start)?;
+    runtime.emit_event(window, instance_id, &start)?;
     let mut created = AgentCollaborationEvent::new(run_id, "task-created").for_agent(&root);
     created.content = Some(task.clone());
-    runtime.emit_event(window, &created)?;
+    runtime.emit_event(window, instance_id, &created)?;
 
     let director_prompt = format!(
         "You are the director Agent of a {peer_count}-Agent collaboration. Plan the task, delegate sub-tasks to the peer Agents best suited for them (repeated and follow-up delegations are allowed), wait for the returned results, and then write the final answer yourself. You may also use document tools directly. Never fabricate a peer result; only use results returned by delegate_task.\n\nOriginal task:\n{task}",
@@ -61,7 +62,7 @@ pub(super) async fn run_directed_agent_task(
     )
     .await;
 
-    let (results, terminal_event) = finalize_directed_run(
+    let finalized = finalize_directed_run(
         run_id,
         &selected,
         &root.id,
@@ -69,14 +70,15 @@ pub(super) async fn run_directed_agent_task(
         &counters,
         context.cancellation.is_cancelled(),
     )?;
-    runtime.emit_terminal_event(window, &terminal_event).await?;
-    Ok(results)
+    emit_finalized_run_outcome(runtime, window.label(), run_id, instance_id, finalized).await
 }
 
 /// Settles the director's outcome against the shared cancellation token:
 /// normal completion emits `run-complete`, cancellation (whether reported by
 /// `root_result` or observed on the token) preserves completed peer results in
-/// `run-cancelled`, and non-cancelled director errors still propagate.
+/// `run-cancelled`, and non-cancelled director errors preserve earlier peer
+/// failure diagnostics while emitting a terminal `error` event carrying the
+/// completed peer summary and propagating `Err`.
 pub(super) fn finalize_directed_run(
     run_id: &str,
     selected: &[AgentConfig],
@@ -84,7 +86,7 @@ pub(super) fn finalize_directed_run(
     root_result: AppResult<AgentTaskResult>,
     counters: &Mutex<DelegationCounters>,
     is_cancelled: bool,
-) -> AppResult<(Vec<AgentTaskResult>, AgentCollaborationEvent)> {
+) -> AppResult<FinalizedRunOutcome> {
     match root_result {
         Ok(result) => {
             let (results, content) =
@@ -96,7 +98,10 @@ pub(super) fn finalize_directed_run(
             };
             let mut event = AgentCollaborationEvent::new(run_id, event_type);
             event.content = Some(content);
-            Ok((results, event))
+            Ok(FinalizedRunOutcome {
+                result: Ok(results),
+                terminal_event: event,
+            })
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
             let (results, content) = collect_directed_run_summary(
@@ -108,9 +113,54 @@ pub(super) fn finalize_directed_run(
             )?;
             let mut event = AgentCollaborationEvent::new(run_id, "run-cancelled");
             event.content = Some(content);
-            Ok((results, event))
+            Ok(FinalizedRunOutcome {
+                result: Ok(results),
+                terminal_event: event,
+            })
         }
-        Err(error) => Err(error),
+        Err(mut error) => {
+            let director_error_message = error.message.clone();
+            let peer_failures = counters.lock().failures.clone();
+            if !peer_failures.is_empty() {
+                let peer_summary = peer_failures
+                    .iter()
+                    .map(|(agent_id, message)| format!("{agent_id}: {message}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                error.message =
+                    format!("{director_error_message} (earlier peer failures: {peer_summary})");
+                let peer_failures_json = peer_failures
+                    .iter()
+                    .map(|(agent_id, message)| {
+                        json!({
+                            "agentId": agent_id,
+                            "error": truncate_chars(message, 1024),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut detail_map = Map::new();
+                detail_map.insert("directorError".to_owned(), json!(director_error_message));
+                detail_map.insert("peerFailures".to_owned(), Value::Array(peer_failures_json));
+                if let Some(existing_details) = error.details.take() {
+                    detail_map.insert("causeDetails".to_owned(), existing_details);
+                }
+                error = error.with_details(Value::Object(detail_map));
+            }
+            let (_results, content) = collect_directed_run_summary(
+                selected,
+                root_id,
+                None,
+                counters,
+                Some(director_error_message),
+            )?;
+            let mut event = AgentCollaborationEvent::new(run_id, "error");
+            event.error = Some(error.message.clone());
+            event.content = Some(content);
+            Ok(FinalizedRunOutcome {
+                result: Err(error),
+                terminal_event: event,
+            })
+        }
     }
 }
 
@@ -209,4 +259,202 @@ pub(super) fn build_run_complete_content(
         "skipped": payload_skipped,
         "failures": payload_failures
     }))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_agent(id: &str, name: &str) -> AgentConfig {
+        AgentConfig {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            reasoning: None,
+            color: String::new(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    fn test_result(agent: &AgentConfig, response: &str) -> AgentTaskResult {
+        AgentTaskResult::from_agent(
+            agent,
+            format!("inv-{}", agent.id),
+            response.to_owned(),
+            Vec::new(),
+            AgentCacheUsage::default(),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directed_failure_preserves_peer_failures_and_emits_scoped_error() {
+        let director = test_agent("director", "Director");
+        let peer_ok = test_agent("peer-ok", "Peer OK");
+        let peer_fail = test_agent("peer-fail", "Peer Fail");
+        let peer_unused = test_agent("peer-unused", "Peer Unused");
+        let selected = vec![
+            director.clone(),
+            peer_ok.clone(),
+            peer_fail.clone(),
+            peer_unused.clone(),
+        ];
+
+        let counters = Mutex::new(DelegationCounters::default());
+        {
+            let mut guard = counters.lock();
+            guard
+                .results
+                .entry(peer_ok.id.clone())
+                .or_default()
+                .push(test_result(&peer_ok, "Peer OK document edit"));
+            guard
+                .failures
+                .push((peer_fail.id.clone(), "HTTP 502 Bad Gateway".to_owned()));
+        }
+
+        let outcome = finalize_directed_run(
+            "run-dir-fail",
+            &selected,
+            &director.id,
+            Err(AppError::new(
+                codes::PROVIDER_ERROR,
+                "HTTP 429 rate limit exceeded",
+            )),
+            &counters,
+            false,
+        )
+        .unwrap();
+        let err = outcome.result.unwrap_err();
+        let terminal = outcome.terminal_event;
+
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert!(err.message.contains("HTTP 429 rate limit exceeded"));
+        assert!(err.message.contains("peer-fail"));
+        assert!(err.message.contains("HTTP 502 Bad Gateway"));
+
+        let details = err.details.as_ref().expect("details should be populated");
+        assert_eq!(details["directorError"], "HTTP 429 rate limit exceeded");
+        let peer_failures = details["peerFailures"].as_array().unwrap();
+        assert_eq!(peer_failures.len(), 1);
+        assert_eq!(peer_failures[0]["agentId"], "peer-fail");
+        assert_eq!(peer_failures[0]["error"], "HTTP 502 Bad Gateway");
+
+        assert_eq!(terminal.event_type, "error");
+        let terminal_err = terminal.error.as_deref().unwrap();
+        assert!(terminal_err.contains("HTTP 429 rate limit exceeded"));
+        assert!(terminal_err.contains("peer-fail"));
+
+        let content: Value = serde_json::from_str(terminal.content.as_deref().unwrap()).unwrap();
+        let results = content["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["agentId"], "peer-ok");
+        assert_eq!(results[0]["response"], "Peer OK document edit");
+
+        let skipped: Vec<&str> = content["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["agentId"].as_str().unwrap())
+            .collect();
+        assert_eq!(skipped, vec!["peer-unused"]);
+
+        let failures = content["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0]["agentId"], "peer-fail");
+        assert_eq!(failures[0]["error"], "HTTP 502 Bad Gateway");
+        assert_eq!(failures[1]["agentId"], "director");
+        assert_eq!(failures[1]["error"], "HTTP 429 rate limit exceeded");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directed_failure_without_peer_failures_keeps_message_unchanged_and_emits_diagnostics()
+    {
+        let director = test_agent("director", "Director");
+        let peer_ok = test_agent("peer-ok", "Peer OK");
+        let peer_unused = test_agent("peer-unused", "Peer Unused");
+        let selected = vec![director.clone(), peer_ok.clone(), peer_unused.clone()];
+
+        let counters = Mutex::new(DelegationCounters::default());
+        counters
+            .lock()
+            .results
+            .entry(peer_ok.id.clone())
+            .or_default()
+            .push(test_result(&peer_ok, "Peer OK completed"));
+
+        let outcome = finalize_directed_run(
+            "run-dir-empty-fail",
+            &selected,
+            &director.id,
+            Err(AppError::new(codes::PROVIDER_ERROR, "upstream 500")),
+            &counters,
+            false,
+        )
+        .unwrap();
+        let err = outcome.result.unwrap_err();
+        let terminal = outcome.terminal_event;
+
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert_eq!(err.message, "upstream 500");
+        assert!(err.details.is_none());
+
+        assert_eq!(terminal.event_type, "error");
+        assert_eq!(terminal.error.as_deref(), Some("upstream 500"));
+
+        let content: Value = serde_json::from_str(terminal.content.as_deref().unwrap()).unwrap();
+        let results = content["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["agentId"], "peer-ok");
+        let skipped: Vec<&str> = content["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["agentId"].as_str().unwrap())
+            .collect();
+        assert_eq!(skipped, vec!["peer-unused"]);
+        let failures = content["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["agentId"], "director");
+        assert_eq!(failures[0]["error"], "upstream 500");
+    }
+
+    #[test]
+    fn directed_failure_ignores_closed_channel_and_preserves_cause_details() {
+        let director = test_agent("director", "Director");
+        let peer_fail = test_agent("peer-fail", "Peer Fail");
+        let selected = vec![director.clone(), peer_fail.clone()];
+
+        let counters = Mutex::new(DelegationCounters::default());
+        counters
+            .lock()
+            .failures
+            .push((peer_fail.id.clone(), "peer timeout".to_owned()));
+
+        let root_err = AppError::new(codes::PROVIDER_ERROR, "director 503")
+            .with_details(json!({ "status": 503 }));
+
+        let err = finalize_directed_run(
+            "run-expired",
+            &selected,
+            &director.id,
+            Err(root_err),
+            &counters,
+            false,
+        )
+        .unwrap()
+        .result
+        .unwrap_err();
+
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert!(err.message.contains("director 503"));
+        assert!(err.message.contains("peer-fail"));
+        let details = err.details.as_ref().expect("details should be populated");
+        assert_eq!(details["directorError"], "director 503");
+        assert_eq!(details["causeDetails"]["status"], 503);
+        assert_eq!(details["peerFailures"][0]["agentId"], "peer-fail");
+    }
 }
