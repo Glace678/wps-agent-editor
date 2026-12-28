@@ -3506,13 +3506,15 @@ export function PdfViewer({
       discardFreshAnnotations()
       blurActiveTextEditor()
       flushBodyDrafts()
-      structureEditedRef.current = true
       queueMutation(
         client,
         () => client.mergePdf(data, insertAt),
         'merge pdf',
         false,
-        () => invalidatePagesAfterStructureChange(client),
+        () => {
+          structureEditedRef.current = true
+          invalidatePagesAfterStructureChange(client)
+        },
       )
     } catch (cause) {
       if (current()) showOperationError('merge pdf', cause)

@@ -936,6 +936,9 @@ export function mergePdf(
   data: ArrayBuffer,
   insertAt?: number,
 ): void {
+  if (!state.document.hasPermission('assemble')) {
+    throw new PdfWorkerError('assemble-denied', 'This PDF does not allow assembling or merging pages')
+  }
   if (!(data instanceof ArrayBuffer) || data.byteLength === 0) {
     throw new PdfWorkerError('invalid-pdf', 'The PDF file to merge is empty or invalid')
   }
@@ -954,8 +957,18 @@ export function mergePdf(
     )
   }
   try {
-    if (sourceDoc.needsPassword()) {
+    const needsPassword = sourceDoc.needsPassword()
+    const encryption = needsPassword
+      ? undefined
+      : sourceDoc.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+    if (needsPassword || (encryption && encryption !== 'none')) {
       throw new PdfWorkerError('password-required', 'Encrypted PDFs cannot be merged directly')
+    }
+    if (!sourceDoc.hasPermission('copy') || !sourceDoc.hasPermission('assemble')) {
+      throw new PdfWorkerError(
+        'copy-not-permitted',
+        'This PDF does not allow copying or assembling pages for merge',
+      )
     }
     const sourceCount = sourceDoc.countPages()
     if (sourceCount <= 0) {
