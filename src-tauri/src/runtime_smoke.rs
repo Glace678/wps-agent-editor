@@ -47,6 +47,7 @@ struct SmokeReport {
     spreadsheet_raw_round_trip: bool,
     presentation_ooxml_edit: bool,
     agent_streaming: bool,
+    drag_drop_single_file_grant: bool,
     agent_deltas: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<String>,
@@ -134,7 +135,8 @@ fn validate_report_path(path: &Path, root: &Path) -> AppResult<PathBuf> {
 pub(crate) fn start(app: AppHandle, spec: SmokeSpec) {
     tauri::async_runtime::spawn(async move {
         let mut report = SmokeReport::new();
-        let result = run_checks(&mut report).await;
+        let state = tauri::Manager::try_state::<crate::state::AppState>(&app);
+        let result = run_checks(&mut report, state.as_deref()).await;
         if let Err(error) = result {
             report.error_code = Some(error.code);
             report.error_message = Some(error.message);
@@ -150,7 +152,10 @@ pub(crate) fn start(app: AppHandle, spec: SmokeSpec) {
     });
 }
 
-async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
+async fn run_checks(
+    report: &mut SmokeReport,
+    app_state: Option<&crate::state::AppState>,
+) -> AppResult<()> {
     let temporary = tempfile::tempdir()?;
 
     let atomic_path = temporary.path().join("atomic.txt");
@@ -286,6 +291,125 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
         ));
     }
     report.agent_streaming = true;
+
+    let state = app_state.ok_or_else(|| {
+        AppError::new(
+            codes::RUNTIME_SMOKE_FAILED,
+            "AppState is unavailable for drag-drop smoke verification",
+        )
+    })?;
+    run_drag_drop_grant_check(temporary.path(), state)?;
+    report.drag_drop_single_file_grant = true;
+    Ok(())
+}
+
+fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> AppResult<()> {
+    let drop_dir = root.join("drag-drop-files");
+    fs::create_dir_all(&drop_dir)?;
+
+    let dropped_file = drop_dir.join("dropped.md");
+    let sibling_file = drop_dir.join("sibling-denied.md");
+    let nested_dir = drop_dir.join("nested-dir");
+    fs::write(&dropped_file, b"# DragDrop Smoke\n")?;
+    fs::write(&sibling_file, b"must remain denied\n")?;
+    fs::create_dir_all(&nested_dir)?;
+
+    let smoke_window = "runtime-smoke-drag-drop";
+    let other_window = "runtime-smoke-other-window";
+    #[cfg(unix)]
+    let batch = {
+        let mut items = vec![nested_dir, dropped_file.clone()];
+        let etc_passwd = Path::new("/etc/passwd");
+        if etc_passwd.is_file() {
+            let link = drop_dir.join("passwd-link.txt");
+            let _ = std::os::unix::fs::symlink(etc_passwd, &link);
+            items.push(link);
+        }
+        items
+    };
+    #[cfg(not(unix))]
+    let batch = vec![nested_dir, dropped_file.clone()];
+
+    let granted_count = crate::enqueue_drag_drop_files(state, smoke_window, &batch);
+    if granted_count != 1 {
+        state.revoke_window(smoke_window);
+        return Err(AppError::new(
+            codes::RUNTIME_SMOKE_FAILED,
+            format!("Expected 1 drag-drop grant, got {granted_count}"),
+        ));
+    }
+
+    let queued = state.take_startup_files(smoke_window);
+    if queued.len() != 1 {
+        state.revoke_window(smoke_window);
+        return Err(AppError::new(
+            codes::RUNTIME_SMOKE_FAILED,
+            format!("Expected 1 queued drag-drop file, got {}", queued.len()),
+        ));
+    }
+    let grant = &queued[0];
+    let resolved = crate::commands::files::resolve_open_target(
+        &state.files.access,
+        smoke_window,
+        &grant.path,
+        &grant.grant_id,
+    )?;
+    if fs::read(&resolved)? != b"# DragDrop Smoke\n" {
+        state.revoke_window(smoke_window);
+        return Err(AppError::new(
+            codes::RUNTIME_SMOKE_FAILED,
+            "Opened drag-dropped file content did not match fixture",
+        ));
+    }
+
+    // Negative check 1: sibling file in the same directory must be denied.
+    let sibling_path = sibling_file.to_string_lossy();
+    match crate::commands::files::resolve_open_target(
+        &state.files.access,
+        smoke_window,
+        &sibling_path,
+        &grant.grant_id,
+    ) {
+        Err(error) if error.code == codes::ACCESS_DENIED => {}
+        other => {
+            state.revoke_window(smoke_window);
+            return Err(AppError::new(
+                codes::RUNTIME_SMOKE_FAILED,
+                format!("Expected access-denied for sibling file, got {other:?}"),
+            ));
+        }
+    }
+
+    // Negative check 2: another window must not be able to use smoke_window's grant.
+    match crate::commands::files::resolve_open_target(
+        &state.files.access,
+        other_window,
+        &grant.path,
+        &grant.grant_id,
+    ) {
+        Err(error) if error.code == codes::ACCESS_DENIED => {}
+        other => {
+            state.revoke_window(smoke_window);
+            return Err(AppError::new(
+                codes::RUNTIME_SMOKE_FAILED,
+                format!("Expected access-denied for cross-window grant reuse, got {other:?}"),
+            ));
+        }
+    }
+
+    // Negative check 3: batch exceeding MAX_DRAG_DROP_FILES_PER_DROP must be rejected.
+    let over_limit: Vec<PathBuf> = (0..=crate::MAX_DRAG_DROP_FILES_PER_DROP)
+        .map(|_| dropped_file.clone())
+        .collect();
+    if crate::enqueue_drag_drop_files(state, smoke_window, &over_limit) != 0 {
+        state.revoke_window(smoke_window);
+        return Err(AppError::new(
+            codes::RUNTIME_SMOKE_FAILED,
+            "Over-limit drag-drop batch was not rejected",
+        ));
+    }
+
+    state.revoke_window(smoke_window);
     Ok(())
 }
 
@@ -414,14 +538,19 @@ mod tests {
 
     #[tokio::test]
     async fn installed_runtime_canary_exercises_documents_and_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let state = crate::state::AppState::for_test(dir.path().join("app-data"), home).unwrap();
         let mut report = SmokeReport::new();
-        run_checks(&mut report).await.unwrap();
+        run_checks(&mut report, Some(&state)).await.unwrap();
         assert!(report.atomic_file_round_trip);
         assert!(report.wae1_binary_round_trip);
         assert!(report.word_raw_round_trip);
         assert!(report.spreadsheet_raw_round_trip);
         assert!(report.presentation_ooxml_edit);
         assert!(report.agent_streaming);
+        assert!(report.drag_drop_single_file_grant);
         assert_eq!(report.agent_deltas, ["Hel", "lo"]);
     }
 

@@ -1,5 +1,5 @@
 import type { AgentEditCommand, DocumentOperationResult } from '@/types/document'
-import { escapeHtmlText } from '../editors/notepad-tables'
+import { escapeHtmlText } from '../utils/html-escape'
 
 export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
 
