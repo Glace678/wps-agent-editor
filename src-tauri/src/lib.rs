@@ -191,6 +191,9 @@ pub fn run() {
                 runtime_smoke::start(app.handle().clone(), spec);
                 return Ok(());
             }
+            if let Some(main_window) = app.get_webview_window("main") {
+                commands::app::apply_main_window_geometry(&main_window);
+            }
             register_initial_file(&state, "main");
             app.manage(state);
             documents::fonts::prewarm_catalog();
