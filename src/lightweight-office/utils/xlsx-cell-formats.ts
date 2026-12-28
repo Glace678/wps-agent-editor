@@ -1,7 +1,9 @@
 import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, RichText as ExcelRichText, Style as ExcelStyle } from 'exceljs'
 import { locale } from '@fortune-sheet/core'
 import type { Cell, Context } from '@fortune-sheet/core'
-import { DEFAULT_OFFICE_FONT_FAMILY } from './system-fonts'
+import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-defaults'
+
+export { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE }
 
 export type ExtendedExcelColor = Partial<ExcelColor> & {
   auto?: boolean
@@ -27,12 +29,7 @@ const INDEXED_COLORS = [
   '003366', '339966', '003300', '333300', '993300', '993366', '333399', '333333',
 ] as const
 
-/* Fortune Sheet falls back to 10pt Times New Roman when a workbook cell has
-   no explicit font metadata. Segoe UI at 11pt has much stronger Windows
-   hinting for small digits while explicit workbook fonts remain untouched. */
-export const DEFAULT_SPREADSHEET_FONT = DEFAULT_OFFICE_FONT_FAMILY
-
-export const DEFAULT_SPREADSHEET_FONT_SIZE = 11
+/* Spreadsheet default font constants are defined in ./xlsx-defaults and re-exported above. */
 
 export function normalizeRgb(value: string | undefined): string | undefined {
   if (!value) return undefined
