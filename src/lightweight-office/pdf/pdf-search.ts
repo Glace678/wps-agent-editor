@@ -127,3 +127,33 @@ export function computeMatchScrollTop(
     : 48
   return Math.max(0, Math.round(matchTop - offset))
 }
+
+/**
+ * Compute target scrollLeft to bring a canonical match rect comfortably into the viewport
+ * under the active viewer rotation, clamping to horizontal overflow bounds when known.
+ */
+export function computeMatchScrollLeft(
+  pageLeft: number,
+  pageWidth: number,
+  rect: PdfNormalizedRect | undefined,
+  rotation: PdfRotation,
+  viewportWidth: number,
+  scrollWidth?: number,
+): number {
+  const clamp = (value: number): number => {
+    const nonNegative = Math.max(0, Math.round(value))
+    if (scrollWidth !== undefined && Number.isFinite(scrollWidth) && viewportWidth > 0) {
+      const maxScrollLeft = Math.max(0, Math.round(scrollWidth - viewportWidth))
+      return Math.min(nonNegative, maxScrollLeft)
+    }
+    return nonNegative
+  }
+  if (!rect) return clamp(pageLeft - 16)
+  const viewRect = pdfCanonicalToViewRect(rect, rotation)
+  const matchLeft = pageLeft + viewRect.x * pageWidth
+  const matchWidth = viewRect.width * pageWidth
+  const offset = viewportWidth > 0
+    ? Math.max(48, (viewportWidth - matchWidth) / 2)
+    : 48
+  return clamp(matchLeft - offset)
+}

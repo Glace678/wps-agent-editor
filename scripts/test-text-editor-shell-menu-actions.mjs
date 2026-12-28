@@ -136,6 +136,13 @@ async function run() {
         quitCalls += 1
         return { success: true }
       }
+      if (command === 'app_dialog_confirm') {
+        confirmCalls += 1
+        return confirmReturn
+      }
+      if (command === 'app_dialog_alert') {
+        return { success: true }
+      }
       if (command === 'files_select_save_file') {
         return { path: '/tmp/synthetic-text-editor-shell/saved-untitled.txt', grantId: 'synthetic-save-grant' }
       }

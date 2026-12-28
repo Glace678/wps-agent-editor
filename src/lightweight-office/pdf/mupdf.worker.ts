@@ -1,21 +1,27 @@
-import type { PdfOpenResult, PdfWorkerMemoryTelemetry, PdfWorkerRequest, PdfWorkerResponse } from './mupdf-protocol'
+import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
-import { extractPages, extractText, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
-import { batchReplaceText, createImageAnnotation, deleteAnnotation, deletePageImage, deletePages, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replacePageImage, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from './mupdf-edits'
+import { extractPages, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
+import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
 
 const pendingQueue: PdfWorkerRequest[] = []
 let draining = false
-let latestRenderEpochByDoc: { documentId: string; epoch: number } | null = null
+const latestRenderEpochByScope: Record<PdfRenderScope, { documentId: string; epoch: number } | null> = {
+  viewport: null,
+  thumbnail: null,
+  print: null,
+}
 let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
 
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
     && request.type !== 'loadTextLayer'
+    && request.type !== 'loadOutline'
+    && request.type !== 'loadPageLinks'
     && request.type !== 'extractText'
     && request.type !== 'searchText'
     && request.type !== 'renderStampPreview'
@@ -23,11 +29,14 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
     && request.type !== 'cancelSearch'
+    && request.type !== 'cancelExtractText'
 }
 
 function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'render') return request.priority === 'low' ? 2 : 0
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'loadPageLinks') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'loadOutline') return 2
   if (request.type === 'renderStampPreview') return 2
   if (request.type === 'searchText') return 4
   if (request.type === 'extractText') return 5
@@ -91,8 +100,19 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     return { result: { ready: true } }
   }
   if (request.type === 'optimizeSavedPdf') {
-    const result = optimizeSavedPdfBuffer(request.data)
-    return { result, transfer: [result.data] }
+    let secret = request.password
+    try {
+      const result = optimizeSavedPdfBuffer(request.data, {
+        encrypted: request.encrypted,
+        ...(secret !== undefined ? { password: secret } : {}),
+      })
+      return { result, transfer: [result.data] }
+    } finally {
+      secret = undefined
+      if ('password' in request) {
+        ;(request as { password?: string }).password = undefined
+      }
+    }
   }
   if (request.type === 'open') {
     // Construct the new document BEFORE disposing the current one: if opening
@@ -118,10 +138,14 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         authenticated: !needsPassword,
         journalEnabled: false,
         savedJournalPosition: 0,
+        journalEpoch: 0,
+        journalCheckpointDeferDepth: 0,
         fonts: new PdfFontLruCache<CachedMuPdfFont>(),
         fontDescriptors: new Map(),
         annotationsByPage: new Map(),
         annotationPageById: new Map(),
+        hasSelectableText: 'unknown',
+        selectableTextProbedThroughPage: 0,
       }
       const result: PdfOpenResult = needsPassword ? {
         needsPassword: true,
@@ -189,10 +213,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       renderedPixelsSinceTrim = 0
       renderCountSinceTrim = 0
     }
-    const supersededWhileRendering = !request.includeWaeAnnotations
+    const renderScope = resolvePdfRenderScope(request)
+    const latestForScope = renderScope === 'exempt' ? null : latestRenderEpochByScope[renderScope]
+    const supersededWhileRendering = latestForScope !== null
       && request.epoch !== undefined
-      && latestRenderEpochByDoc?.documentId === request.documentId
-      && request.epoch < latestRenderEpochByDoc.epoch
+      && latestForScope.documentId === request.documentId
+      && request.epoch < latestForScope.epoch
     if (supersededWhileRendering) {
       result.bitmap?.close()
       throw new PdfWorkerError('render-superseded', 'Superseded by a newer render request')
@@ -209,6 +235,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         startPage: request.startPage,
         endPage: request.endPage,
         search: request.search,
+        plain: request.plain,
       }),
     }
   }
@@ -217,6 +244,9 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       result: searchDocumentText(state, request.query, {
         maxHits: request.maxHits,
         epoch: request.epoch,
+        startPage: request.startPage,
+        endPage: request.endPage,
+        skipSelectableTextProbe: request.skipSelectableTextProbe,
       }),
     }
   }
@@ -229,6 +259,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
     }
     return { result: textLayerForPage(state, request.pageIndex) }
+  }
+  if (request.type === 'loadOutline') {
+    return { result: loadOutline(state) }
+  }
+  if (request.type === 'loadPageLinks') {
+    return { result: loadPageLinks(state, request.pageIndex) }
   }
   if (request.type === 'renderStampPreview') {
     const result = renderStampPreview(state, request.annotationId, request.pageIndex)
@@ -287,6 +323,28 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       transfer: mutationTransfer(result),
     }
   }
+  if (request.type === 'createMarkup') {
+    let affectedPage = request.annotation.pageIndex
+    withOperation(state, 'Create PDF markup annotation', () => {
+      affectedPage = createMarkupAnnotation(state, request.annotation)
+    })
+    const result = mutationResult(state, { dirtyPages: [affectedPage] })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'updateMarkup') {
+    let affectedPage = request.pageIndex ?? 0
+    withOperation(state, 'Update PDF annotation', () => {
+      affectedPage = updateReviewAnnotation(state, request.annotationId, request.patch, request.pageIndex)
+    })
+    const result = mutationResult(state, { dirtyPages: [affectedPage] })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
   if (request.type === 'updateGeometry') {
     let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Move or resize PDF annotation', () => {
@@ -333,6 +391,20 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     })
     const result = mutationResult(state, {
       dirtyPages: [request.pageIndex],
+      previewImageIds: new Set([request.annotation.id]),
+    })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'replaceImageAnnotation') {
+    let affectedPage = request.annotation.pageIndex
+    withOperation(state, 'Replace PDF image annotation', () => {
+      affectedPage = replaceImageAnnotation(state, request.annotation, request.imageData)
+    })
+    const result = mutationResult(state, {
+      dirtyPages: [affectedPage],
       previewImageIds: new Set([request.annotation.id]),
     })
     return {
@@ -396,9 +468,32 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   }
   if (request.type === 'undo' || request.type === 'redo') {
     if (!state.journalEnabled) throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
-    if (request.type === 'undo' && state.document.canUndo()) state.document.undo()
-    if (request.type === 'redo' && state.document.canRedo()) state.document.redo()
+    if (request.type === 'undo') {
+      if (!state.document.canUndo()) {
+        throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
+      }
+      state.document.undo()
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
+    if (request.type === 'redo' && state.document.canRedo()) {
+      state.document.redo()
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
     const result = mutationResult(state, { fullRebuild: true, includePages: true })
+    return {
+      result,
+      transfer: mutationTransfer(result),
+    }
+  }
+  if (request.type === 'beginBatch') {
+    beginJournalBatch(state)
+    return { result: { active: true } }
+  }
+  if (request.type === 'endBatch') {
+    const checkpointed = endJournalBatch(state)
+    const result = mutationResult(state, checkpointed ? { fullRebuild: true } : { dirtyPages: [] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -407,12 +502,16 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   if (request.type === 'save') {
     const result = saveDocument(state, {
       ephemeralThresholdBytes: request.ephemeralThresholdBytes,
+      skipSubsetting: request.skipSubsetting,
     })
     return { result, transfer: [result.data] }
   }
   if (request.type === 'markSaved') {
-    markDocumentSaved(state)
-    const result = mutationResult(state)
+    markDocumentSaved(state, {
+      journalPosition: request.journalPosition,
+      journalEpoch: request.journalEpoch,
+    })
+    const result = mutationResult(state, { dirtyPages: [] })
     return {
       result,
       transfer: mutationTransfer(result),
@@ -441,12 +540,25 @@ function postError(
   })
 }
 
-function recordLatestRenderEpoch(documentId: string, epoch: number | undefined): void {
+function recordLatestRenderEpoch(
+  scope: PdfRenderScope,
+  documentId: string,
+  epoch: number | undefined,
+): void {
   if (epoch === undefined) return
-  if (!latestRenderEpochByDoc || latestRenderEpochByDoc.documentId !== documentId) {
-    latestRenderEpochByDoc = { documentId, epoch }
-  } else if (epoch > latestRenderEpochByDoc.epoch) {
-    latestRenderEpochByDoc.epoch = epoch
+  const currentScopeEpoch = latestRenderEpochByScope[scope]
+  if (!currentScopeEpoch || currentScopeEpoch.documentId !== documentId) {
+    latestRenderEpochByScope[scope] = { documentId, epoch }
+  } else if (epoch > currentScopeEpoch.epoch) {
+    currentScopeEpoch.epoch = epoch
+  }
+}
+
+function clearRenderEpochs(documentId?: string): void {
+  for (const scope of ['viewport', 'thumbnail', 'print'] as const) {
+    if (documentId === undefined || latestRenderEpochByScope[scope]?.documentId === documentId) {
+      latestRenderEpochByScope[scope] = null
+    }
   }
 }
 
@@ -472,21 +584,37 @@ function cancelQueuedSearches(documentId: string, minEpoch?: number): void {
   }
 }
 
+function cancelQueuedExtractText(documentId: string, targetRequestId: string): void {
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (
+      existing.type === 'extractText'
+      && existing.documentId === documentId
+      && existing.requestId === targetRequestId
+    ) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'extract-text-aborted', 'Text extraction was aborted')
+    }
+  }
+}
+
 function cancelQueuedRenders(
   documentId: string,
   keepPages?: readonly number[],
   minEpoch?: number,
+  scope: PdfRenderScope = 'viewport',
 ): void {
   const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  const cancelAllInScope = keepSet === null && minEpoch === undefined
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
     if (existing.type !== 'render' || existing.documentId !== documentId) continue
-    if (existing.includeWaeAnnotations) continue
+    if (resolvePdfRenderScope(existing) !== scope) continue
     const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
     const staleEpoch = minEpoch !== undefined
       && existing.epoch !== undefined
       && existing.epoch < minEpoch
-    if (outsideViewport || staleEpoch) {
+    if (cancelAllInScope || outsideViewport || staleEpoch) {
       pendingQueue.splice(i, 1)
       postError(existing, 'render-superseded', 'Superseded by a newer viewport')
     }
@@ -537,22 +665,31 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
     if (firstBarrier === 0) return pendingQueue.shift()
     const readWindowEnd = firstBarrier === -1 ? pendingQueue.length : firstBarrier
     // Evict any stale-epoch renders or searches before running.
-    if (latestRenderEpochByDoc || latestSearchEpochByDoc) {
+    if (
+      latestRenderEpochByScope.viewport
+      || latestRenderEpochByScope.thumbnail
+      || latestRenderEpochByScope.print
+      || latestSearchEpochByDoc
+    ) {
       let evicted = false
       for (let i = readWindowEnd - 1; i >= 0; i -= 1) {
         const item = pendingQueue[i]
+        if (item.type === 'render') {
+          const itemScope = resolvePdfRenderScope(item)
+          const latestForScope = itemScope === 'exempt' ? null : latestRenderEpochByScope[itemScope]
+          if (
+            latestForScope
+            && item.documentId === latestForScope.documentId
+            && item.epoch !== undefined
+            && item.epoch < latestForScope.epoch
+          ) {
+            pendingQueue.splice(i, 1)
+            postError(item, 'render-superseded', 'Superseded by a newer render request')
+            evicted = true
+            continue
+          }
+        }
         if (
-          latestRenderEpochByDoc
-          && item.type === 'render'
-          && !item.includeWaeAnnotations
-          && item.documentId === latestRenderEpochByDoc.documentId
-          && item.epoch !== undefined
-          && item.epoch < latestRenderEpochByDoc.epoch
-        ) {
-          pendingQueue.splice(i, 1)
-          postError(item, 'render-superseded', 'Superseded by a newer render request')
-          evicted = true
-        } else if (
           latestSearchEpochByDoc
           && item.type === 'searchText'
           && item.documentId === latestSearchEpochByDoc.documentId
@@ -614,8 +751,9 @@ async function runNextStep(): Promise<void> {
 self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   const request = event.data
   if (request.type === 'cancelRenders') {
-    recordLatestRenderEpoch(request.documentId, request.minEpoch)
-    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch)
+    const scope: PdfRenderScope = request.scope ?? 'viewport'
+    recordLatestRenderEpoch(scope, request.documentId, request.minEpoch)
+    cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch, scope)
     return
   }
   if (request.type === 'cancelTextLayers') {
@@ -627,13 +765,18 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     cancelQueuedSearches(request.documentId, request.minEpoch)
     return
   }
+  if (request.type === 'cancelExtractText') {
+    cancelQueuedExtractText(request.documentId, request.targetRequestId)
+    return
+  }
   if (request.type === 'render') {
-    if (!request.includeWaeAnnotations) {
-      recordLatestRenderEpoch(request.documentId, request.epoch)
+    const renderScope = resolvePdfRenderScope(request)
+    if (renderScope !== 'exempt') {
+      recordLatestRenderEpoch(renderScope, request.documentId, request.epoch)
       for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
         const existing = pendingQueue[i]
         if (existing.type !== 'render' || existing.documentId !== request.documentId) continue
-        if (existing.includeWaeAnnotations) continue
+        if (resolvePdfRenderScope(existing) !== renderScope) continue
         const staleEpoch = request.epoch !== undefined
           && existing.epoch !== undefined
           && existing.epoch < request.epoch
@@ -660,12 +803,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       }
     }
   } else if (request.type === 'open') {
-    latestRenderEpochByDoc = null
+    clearRenderEpochs()
     latestSearchEpochByDoc = null
   } else if (request.type === 'close') {
-    if (latestRenderEpochByDoc?.documentId === request.documentId) {
-      latestRenderEpochByDoc = null
-    }
+    clearRenderEpochs(request.documentId)
     if (latestSearchEpochByDoc?.documentId === request.documentId) {
       latestSearchEpochByDoc = null
     }
