@@ -298,6 +298,19 @@ impl WindowGuard {
         was_armed
     }
 
+    /// Abort an active quit flow if `label` is currently participating (present
+    /// in `pending` or `acknowledged`). Used when a participating window reloads
+    /// so `quit.armed` does not stay wedged after the renderer resets.
+    pub(crate) fn cancel_quit_if_participant(&mut self, label: &str) -> bool {
+        if !self.quit.armed {
+            return false;
+        }
+        if !self.quit.pending.contains(label) && !self.quit.acknowledged.contains(label) {
+            return false;
+        }
+        self.cancel_quit()
+    }
+
     /// Advance the per-window occlusion generation before spawning an async
     /// visibility probe so any newer focus/resize/destroy invalidates it.
     pub(crate) fn bump_occlusion_generation(&mut self, label: &str) -> u64 {
@@ -1110,6 +1123,64 @@ mod tests {
             guard.lock().confirm_quit("main"),
             Some(ExitMode::Exit),
             "existing window confirmation still completes exit normally"
+        );
+    }
+
+    #[test]
+    fn cancel_quit_if_participant_disarms_after_ack_and_prevents_subsequent_destroy_exit() {
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).expect("arms quit");
+        assert!(guard.ack_quit("main"));
+        assert!(guard.is_quit_armed());
+
+        // Reloading an acknowledged participant disarms quit.armed completely.
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+        assert!(
+            !guard.cancel_quit_if_participant("main"),
+            "second cancel on already-disarmed guard returns false"
+        );
+
+        // Stale fallback timer from the cancelled quit must be a no-op.
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome::default()
+        );
+
+        // Destroying main later must NOT trigger Exit.
+        assert_eq!(guard.note_window_destroyed("main"), None);
+
+        // Subsequent arm_quit succeeds normally.
+        assert!(
+            guard.arm_quit(["doc-1"]).is_some(),
+            "subsequent arm_quit must succeed after participant reload cancelled quit"
+        );
+    }
+
+    #[test]
+    fn cancel_quit_if_participant_ignores_non_participants_and_cancels_deferred_restart() {
+        let mut guard = WindowGuard::default();
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("doc-1"), None);
+
+        // Unknown or already-confirmed window must not cancel the active quit.
+        assert!(!guard.cancel_quit_if_participant("unknown"));
+        assert!(!guard.cancel_quit_if_participant("doc-1"));
+        assert!(guard.is_quit_armed());
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+
+        // Deferred restart participant reload sends Cancelled and disarms guard.
+        let (_deferred_gen, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(guard.ack_quit("main"));
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+        assert_eq!(
+            rx.try_recv().expect("cancelled outcome"),
+            DeferredRestartOutcome::Cancelled
         );
     }
 }

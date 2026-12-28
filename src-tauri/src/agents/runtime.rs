@@ -534,6 +534,29 @@ impl AgentRuntime {
         Ok(true)
     }
 
+    pub fn cancel_all_runs(&self) -> usize {
+        let removed_runs = {
+            let mut runs = self.active_runs.lock();
+            runs.drain().collect::<Vec<_>>()
+        };
+        for (_, run) in &removed_runs {
+            run.cancellation.cancel();
+            run.forwarder.abort();
+        }
+
+        let pending = {
+            let mut commands = self.pending_documents.lock();
+            commands
+                .drain()
+                .map(|(_, pending)| pending)
+                .collect::<Vec<_>>()
+        };
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
+        }
+        removed_runs.len()
+    }
+
     pub fn cancel_window_runs(&self, window_label: &str) -> usize {
         let removed_runs = {
             let mut runs = self.active_runs.lock();

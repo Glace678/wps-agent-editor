@@ -727,10 +727,12 @@ where
 
 /// Shared finalization path for every guarded quit/restart: marks exit approved
 /// so `RunEvent::ExitRequested` lets termination proceed without recursion,
-/// revokes file grants/PTYs/agents for every open window, and invokes the final
-/// shell action (`exit(0)` or `request_restart()`).
+/// cancels all active agent runs across windows, revokes file grants/PTYs/agents
+/// for every open window, and invokes the final shell action (`exit(0)` or
+/// `request_restart()`).
 pub(crate) fn finalize_exit(app: &tauri::AppHandle, state: &AppState, mode: ExitMode) {
     state.window_guard.lock().approve_exit();
+    state.agent_runtime.cancel_all_runs();
     for label in app.webview_windows().keys() {
         state.revoke_window(label);
     }
@@ -867,6 +869,47 @@ fn build_force_reload_url(current: &url::Url, nonce: &str) -> Option<url::Url> {
     Some(next)
 }
 
+fn cancel_quit_for_reloading_window_with_emitter<I, S, F>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    reloading_label: &str,
+    window_labels: I,
+    mut emit_cancel: F,
+) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: FnMut(&str),
+{
+    let cancelled = guard.lock().cancel_quit_if_participant(reloading_label);
+    if cancelled {
+        for label in window_labels {
+            let peer = label.as_ref();
+            if peer != reloading_label {
+                emit_cancel(peer);
+            }
+        }
+    }
+    cancelled
+}
+
+pub(crate) fn cancel_quit_for_reloading_window(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    reloading_label: &str,
+) -> bool {
+    let windows = app.webview_windows();
+    cancel_quit_for_reloading_window_with_emitter(
+        &state.window_guard,
+        reloading_label,
+        windows.keys().map(String::as_str),
+        |peer| {
+            if let Some(window) = windows.get(peer) {
+                let _ = window.emit_to(window.label(), QUIT_CANCEL_EVENT, ());
+            }
+        },
+    )
+}
+
 #[tauri::command]
 pub fn app_reload_confirmed(
     force: Option<bool>,
@@ -874,6 +917,7 @@ pub fn app_reload_confirmed(
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
     state.cleanup_window_runtime(window.label());
+    cancel_quit_for_reloading_window(window.app_handle(), &state, window.label());
     if force.unwrap_or(false) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2934,5 +2978,39 @@ mod tests {
             Some(ExitMode::Restart),
             "upgraded quit flow must finalize in Restart mode"
         );
+    }
+
+    #[test]
+    fn cancel_quit_for_reloading_window_broadcasts_cancel_only_to_peers() {
+        let guard = Mutex::new(WindowGuard::default());
+        assert!(guard.lock().arm_quit(["main", "doc-1", "doc-2"]).is_some());
+        assert!(guard.lock().ack_quit("main"));
+
+        let mut notified = Vec::new();
+        let cancelled = cancel_quit_for_reloading_window_with_emitter(
+            &guard,
+            "main",
+            ["main", "doc-1", "doc-2"],
+            |peer| {
+                assert!(
+                    guard.try_lock().is_some(),
+                    "window_guard lock must be released before emitting quit-cancel"
+                );
+                notified.push(peer.to_owned());
+            },
+        );
+        assert!(cancelled);
+        assert!(!guard.lock().is_quit_armed());
+        assert_eq!(notified, vec!["doc-1".to_owned(), "doc-2".to_owned()]);
+
+        // Calling again after disarm must be a no-op with zero broadcasts.
+        notified.clear();
+        assert!(!cancel_quit_for_reloading_window_with_emitter(
+            &guard,
+            "main",
+            ["main", "doc-1", "doc-2"],
+            |peer| notified.push(peer.to_owned()),
+        ));
+        assert!(notified.is_empty());
     }
 }
