@@ -261,7 +261,11 @@ fn resolve_provider(store: &ProviderStore, provider_id: &str) -> AppResult<Resol
             protocol: custom.protocol,
             is_local: false,
         }
-    } else if let Some(catalog) = catalog_provider(provider_id) {
+    } else if let Some(catalog) = store
+        .catalog()
+        .cached_provider(provider_id)
+        .or_else(|| catalog_provider(provider_id))
+    {
         ResolvedProvider {
             id: catalog.id,
             api: catalog.api,

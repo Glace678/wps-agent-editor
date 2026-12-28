@@ -151,6 +151,7 @@ async function run() {
       }
       if (command === 'session_set_documents') return { success: true }
       if (command === 'documents_set_current_file') return { success: true }
+      if (command === 'documents_set_open_files') return { success: true }
       return null
     },
   })

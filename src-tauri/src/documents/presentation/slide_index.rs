@@ -31,12 +31,16 @@ pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
                 )));
             }
             let target = resolve_relationship_target(presentation_part, &relationship.target)?;
-            if !seen.insert(target.clone()) {
+            if !seen.insert(target.to_ascii_lowercase()) {
                 return Err(invalid_presentation(format!(
                     "Multiple slide IDs reference the same part: {target}"
                 )));
             }
-            package.part(&target)?;
+            if !package.contains(&target) {
+                return Err(invalid_presentation(format!(
+                    "OOXML part is missing: {target}"
+                )));
+            }
             Ok(target)
         })
         .collect()
@@ -241,6 +245,7 @@ pub(super) fn parse_content_types(xml: &[u8]) -> AppResult<ContentTypes> {
     )?;
     let mut reader = Reader::from_reader(xml);
     let mut result = ContentTypes::default();
+    let mut seen_overrides = HashSet::new();
     loop {
         match reader.read_event().map_err(xml_error)? {
             Event::Empty(event) | Event::Start(event)
@@ -267,10 +272,11 @@ pub(super) fn parse_content_types(xml: &[u8]) -> AppResult<ContentTypes> {
                 let part = decode_content_type_part_name(&encoded_part)?;
                 let content_type =
                     required_attribute_exact(&event, b"ContentType", reader.decoder())?;
-                if result
-                    .overrides
-                    .insert(part.clone(), content_type)
-                    .is_some()
+                if !seen_overrides.insert(part.to_ascii_lowercase())
+                    || result
+                        .overrides
+                        .insert(part.clone(), content_type)
+                        .is_some()
                 {
                     return Err(invalid_presentation(format!(
                         "Duplicate content type override: {part}"
@@ -452,5 +458,121 @@ mod tests {
         let err = parse_slide_refs(duplicate_list.as_bytes()).unwrap_err();
         assert_eq!(err.code, "invalid-presentation");
         assert_eq!(err.message, "Duplicate presentation slide list");
+    }
+
+    #[test]
+    fn slide_order_keeps_twenty_slides_uninflated_and_checks_existence() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut ct_overrides = String::new();
+        let mut sld_ids = String::new();
+        let mut rels = String::new();
+        for index in 1..=20 {
+            ct_overrides.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{index}.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>"
+            ));
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{index}\"/>",
+                255 + index
+            ));
+            rels.push_str(&format!(
+                "<Relationship Id=\"rId{index}\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide{index}.xml\"/>"
+            ));
+        }
+
+        let content_types = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>{ct_overrides}</Types>"
+        );
+        let presentation_xml = format!(
+            "<p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst>{sld_ids}</p:sldIdLst></p:presentation>"
+        );
+        let presentation_rels =
+            format!("<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{rels}</Relationships>");
+
+        for (name, content) in [
+            (CONTENT_TYPES_PART, content_types.as_bytes()),
+            (PRESENTATION_PART, presentation_xml.as_bytes()),
+            (PRESENTATION_RELS_PART, presentation_rels.as_bytes()),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(content).unwrap();
+        }
+        let slide_xml = format!(
+            "<p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+        );
+        for index in 1..=20 {
+            writer
+                .start_file(format!("ppt/slides/slide{index}.xml"), opts)
+                .unwrap();
+            writer.write_all(slide_xml.as_bytes()).unwrap();
+        }
+        let pptx = writer.finish().unwrap().into_inner();
+
+        let package = Package::open(&pptx).unwrap();
+        let order = slide_order(&package).unwrap();
+        assert_eq!(order.len(), 20);
+        for slide in &order {
+            assert!(
+                !package.is_inflated(slide),
+                "slide_order must not inflate {slide}"
+            );
+        }
+
+        // Removing one slide makes slide_order report the exact missing-part error.
+        let mut missing_pkg = package;
+        missing_pkg.remove_part("ppt/slides/slide20.xml");
+        let err = slide_order(&missing_pkg).unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert_eq!(err.message, "OOXML part is missing: ppt/slides/slide20.xml");
+    }
+
+    #[test]
+    fn slide_order_rejects_case_variant_duplicate_slide_targets() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let content_types = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/></Types>"
+        );
+        let presentation_xml = format!(
+            "<p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+        );
+        let presentation_rels = format!(
+            "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/Slide1.xml\"/></Relationships>"
+        );
+        let slide_xml = format!(
+            "<p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+        );
+        for (name, bytes) in [
+            (CONTENT_TYPES_PART, content_types.as_bytes()),
+            (PRESENTATION_PART, presentation_xml.as_bytes()),
+            (PRESENTATION_RELS_PART, presentation_rels.as_bytes()),
+            ("ppt/slides/slide1.xml", slide_xml.as_bytes()),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        let pptx = writer.finish().unwrap().into_inner();
+        let package = Package::open(&pptx).unwrap();
+        let err = slide_order(&package).unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(err
+            .message
+            .contains("Multiple slide IDs reference the same part"));
+    }
+
+    #[test]
+    fn parse_content_types_rejects_case_variant_duplicate_overrides() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="{PACKAGE_CONTENT_TYPES_NS}">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="{SLIDE_CONTENT_TYPE}"/>
+  <Override PartName="/ppt/slides/Slide1.xml" ContentType="{SLIDE_CONTENT_TYPE}"/>
+</Types>"#
+        );
+        let err = parse_content_types(xml.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(err.message.contains("Duplicate content type override"));
     }
 }
