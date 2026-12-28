@@ -751,6 +751,7 @@ mod tests {
         assert_no_temp_files(temp.path());
 
         let mut cleanup_perms = std::fs::metadata(&target).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         cleanup_perms.set_readonly(false);
         std::fs::set_permissions(&target, cleanup_perms).unwrap();
     }
