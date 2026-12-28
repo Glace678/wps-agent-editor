@@ -410,11 +410,295 @@ async function main() {
       'DOCX_UNZIP_CONCURRENCY = 4',
       'runWithConcurrency(',
       'readZipEntryBytesSync(',
+      'static resolveMediaDataUri(media, keyOrUrl)',
+      'var blobUrlToZipper = new Map();',
       'u8 = null;',
     ]) {
       assert.ok(
         cjsZipperSrc.includes(marker),
         `CJS DocxZipper chunk (${cjsZipperFiles[0]}) must match ESM marker: ${marker}`,
+      )
+    }
+  }
+
+  // 6. SuperDoc clipboard serialization converts ephemeral blob: URLs to persistent
+  //    data:image/...;base64,... URIs (with 25 MiB cap) so external apps and cross-document
+  //    paste remain readable after DocxZipper.revokeMediaUrls().
+  {
+    const converterFiles = readdirSync(chunksDir)
+      .filter((name) => /^SuperConverter-.*\.es\.js$/.test(name))
+      .sort()
+    assert.equal(converterFiles.length, 1, `Expected one ESM SuperConverter chunk, found ${converterFiles.length}`)
+    const converterMod = (await import(
+      pathToFileURL(path.join(chunksDir, converterFiles[0])).href,
+    )) as Record<string, unknown>
+
+    const collectReferencedImageMediaForClipboard = converterMod.fa as (
+      sliceJson: string,
+      editor: unknown,
+      options?: { maxBytes?: number },
+    ) => string
+    const inlineClipboardContainerBlobImages = converterMod.inlineClipboardContainerBlobImages as (
+      container: unknown,
+      editor: unknown,
+      options?: { maxBytes?: number },
+    ) => { inlinedCount: number; skippedOverLimitCount: number; totalBytes: number }
+    const applySuperdocClipboardMedia = converterMod.applySuperdocClipboardMedia as (
+      editor: unknown,
+      clipboardData: { getData?: (mime: string) => string } | null,
+      sliceJson?: string | null,
+      mediaJson?: string,
+    ) => string | null
+    const maxClipboardMediaBytes = converterMod.MAX_CLIPBOARD_MEDIA_BYTES as number
+
+    assert.equal(typeof collectReferencedImageMediaForClipboard, 'function')
+    assert.equal(typeof inlineClipboardContainerBlobImages, 'function')
+    assert.equal(typeof applySuperdocClipboardMedia, 'function')
+    assert.equal(maxClipboardMediaBytes, 25 * 1024 * 1024, 'clipboard media cap must align with 25 MiB')
+
+    const resolveMediaDataUri = (DocxZipper as unknown as {
+      resolveMediaDataUri: (media: Record<string, string> | null, keyOrUrl: string) => string | null
+    }).resolveMediaDataUri
+    assert.equal(typeof resolveMediaDataUri, 'function')
+
+    const docxBytes = await buildDocxWithImages(SAMPLE_PNG_BYTES, { imageCount: 1, compression: 'DEFLATE' })
+    const originalCreate = URL.createObjectURL
+    const originalRevoke = URL.revokeObjectURL
+    const activeUrls = new Set<string>()
+    let seq = 0
+
+    URL.createObjectURL = ((blob: Blob) => {
+      assert.ok(blob instanceof Blob)
+      const url = `blob:test-clipboard-doc-a/${++seq}`
+      activeUrls.add(url)
+      return url
+    }) as typeof URL.createObjectURL
+    URL.revokeObjectURL = ((url: string) => {
+      activeUrls.delete(url)
+    }) as typeof URL.revokeObjectURL
+
+    try {
+      const zipperA: DocxZipperInstance = new DocxZipper()
+      await zipperA.getDocxData(docxBytes, false)
+      const blobUrl = zipperA.media['word/media/image1.png']
+      assert.ok(blobUrl.startsWith('blob:'), 'DocxZipper.media should hold a blob: URL before revoke')
+
+      const preExistingDataUri = `data:image/png;base64,${SAMPLE_PNG_BASE64}`
+      const editorA = {
+        storage: {
+          image: {
+            media: {
+              ...zipperA.media,
+              'word/media/inline-data.png': preExistingDataUri,
+            },
+            mediaFiles: zipperA.mediaFiles,
+          },
+        },
+        options: {
+          media: zipperA.media,
+          mediaFiles: zipperA.mediaFiles,
+        },
+      }
+
+      const sliceJson = JSON.stringify({
+        content: [
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'image', attrs: { src: 'word/media/image1.png' } },
+              { type: 'image', attrs: { src: 'word/media/inline-data.png' } },
+            ],
+          },
+          {
+            type: 'shapeGroup',
+            attrs: {
+              shapes: [{ attrs: { src: 'word/media/image1.png' } }],
+            },
+          },
+        ],
+      })
+
+      // 6a. collectReferencedImageMediaForClipboard converts blob: URLs to data:image/png;base64,...
+      //     and preserves existing data: URIs without leaking any blob: prefix.
+      const mediaJson = collectReferencedImageMediaForClipboard(sliceJson, editorA)
+      assert.ok(mediaJson.length > 0, 'collectReferencedImageMediaForClipboard must return serialized media JSON')
+      assert.ok(!mediaJson.includes('blob:'), 'clipboard media JSON must not contain any blob: URL')
+      const parsedMedia = JSON.parse(mediaJson) as Record<string, string>
+      assert.ok(
+        parsedMedia['word/media/image1.png'].startsWith('data:image/png;base64,'),
+        'blob-backed image must resolve to data:image/png;base64,...',
+      )
+      const decodedCopiedPng = Buffer.from(
+        parsedMedia['word/media/image1.png'].slice('data:image/png;base64,'.length),
+        'base64',
+      )
+      assert.deepEqual(decodedCopiedPng, SAMPLE_PNG_BYTES, 'copied PNG data URI must match original bytes')
+      assert.equal(
+        parsedMedia['word/media/inline-data.png'],
+        preExistingDataUri,
+        'existing data: URI must be preserved unchanged',
+      )
+
+      // 6b. inlineClipboardContainerBlobImages rewrites <img src="blob:..."> (both with data-src
+      //     and with only src="blob:...") into persistent data:image/png;base64,... for text/html.
+      const makeMockImg = (initialAttrs: Record<string, string>) => {
+        const attrs = new Map<string, string>(Object.entries(initialAttrs))
+        return {
+          getAttribute(name: string): string | null {
+            return attrs.get(name) ?? null
+          },
+          setAttribute(name: string, value: string): void {
+            attrs.set(name, value)
+          },
+          removeAttribute(name: string): void {
+            attrs.delete(name)
+          },
+          toHtml(): string {
+            const parts: string[] = []
+            for (const [k, v] of attrs.entries()) {
+              parts.push(`${k}="${v}"`)
+            }
+            return `<img ${parts.join(' ')}>`
+          },
+        }
+      }
+
+      const imgWithDataSrc = makeMockImg({ 'data-src': 'word/media/image1.png', src: blobUrl })
+      const imgWithBlobOnly = makeMockImg({ src: blobUrl })
+      const imgAlreadyData = makeMockImg({ src: preExistingDataUri })
+      const mockContainer = {
+        querySelectorAll(selector: string) {
+          if (selector === 'img') {
+            return [imgWithDataSrc, imgWithBlobOnly, imgAlreadyData]
+          }
+          return []
+        },
+      }
+      const inlineResult = inlineClipboardContainerBlobImages(mockContainer, editorA)
+      assert.equal(inlineResult.inlinedCount, 2, 'both blob: <img> nodes must be rewritten to data: URIs')
+      assert.equal(inlineResult.skippedOverLimitCount, 0)
+      const serializedHtml = [imgWithDataSrc, imgWithBlobOnly, imgAlreadyData].map((el) => el.toHtml()).join('')
+      assert.ok(!serializedHtml.includes('blob:'), 'serialized text/html must not contain any blob: prefix')
+      assert.ok(
+        imgWithDataSrc.getAttribute('src')?.startsWith('data:image/png;base64,'),
+        'data-src mapped <img> must have data:image/png;base64,... src',
+      )
+      assert.ok(
+        imgWithBlobOnly.getAttribute('src')?.startsWith('data:image/png;base64,'),
+        'blob-only <img> must resolve via reverse lookup to data:image/png;base64,... src',
+      )
+      assert.equal(imgAlreadyData.getAttribute('src'), preExistingDataUri)
+
+      // 6c. 25 MiB cap enforcement: over-limit images are skipped (never leaking blob:) with a warning.
+      const prevWarn = console.warn
+      const warnings: string[] = []
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map((arg) => String(arg)).join(' '))
+      }
+      try {
+        const cappedMediaJson = collectReferencedImageMediaForClipboard(sliceJson, editorA, { maxBytes: 16 })
+        assert.equal(cappedMediaJson, '', 'over-limit image must be skipped from clipboard media JSON')
+        const cappedImg = makeMockImg({ 'data-src': 'word/media/image1.png', src: blobUrl })
+        const cappedContainer = {
+          querySelectorAll(selector: string) {
+            if (selector === 'img') {
+              return [cappedImg]
+            }
+            return []
+          },
+        }
+        const cappedInline = inlineClipboardContainerBlobImages(cappedContainer, editorA, { maxBytes: 16 })
+        assert.equal(cappedInline.inlinedCount, 0)
+        assert.equal(cappedInline.skippedOverLimitCount, 1)
+        assert.equal(cappedImg.getAttribute('src'), null, 'over-limit blob src must be removed rather than leaked')
+        assert.equal(cappedImg.getAttribute('data-clipboard-image-omitted'), 'size-limit')
+        assert.ok(warnings.length >= 2, 'over-limit skips must emit console.warn notices')
+      } finally {
+        console.warn = prevWarn
+      }
+
+      // 6d. After DocxZipper.revokeMediaUrls(zipperA.media), Doc A blob URLs are 100% revoked
+      //     and pasting into Document B still yields a complete, byte-exact data:image/png;base64,...
+      DocxZipper.revokeMediaUrls(zipperA.media)
+      assert.equal(activeUrls.size, 0, 'Doc A object URLs must be revoked before pasting into Doc B')
+      assert.equal(
+        resolveMediaDataUri(zipperA.media, blobUrl),
+        null,
+        'revoked DocxZipper blob URL must be removed from lookup table to prevent leaks',
+      )
+
+      const editorB = {
+        storage: {
+          image: {
+            media: {
+              'word/media/image1.png': 'data:image/png;base64,EXISTING_DOC_B_IMAGE',
+            } as Record<string, string>,
+          },
+        },
+        options: {},
+      }
+      const rewrittenSliceJson = applySuperdocClipboardMedia(
+        editorB,
+        {
+          getData(mime: string) {
+            if (mime === 'application/x-superdoc-media') {
+              return mediaJson
+            }
+            return ''
+          },
+        },
+        sliceJson,
+        mediaJson,
+      )
+      assert.ok(rewrittenSliceJson, 'applySuperdocClipboardMedia must return updated slice JSON for Doc B')
+      const rewrittenSlice = JSON.parse(rewrittenSliceJson) as {
+        content: Array<{ content?: Array<{ attrs?: { src?: string } }> }>
+      }
+      const pastedSrcKey = rewrittenSlice.content[0]?.content?.[0]?.attrs?.src
+      assert.ok(pastedSrcKey && pastedSrcKey !== 'word/media/image1.png', 'colliding image path in Doc B must be renamed')
+      const pastedDataUri = editorB.storage.image.media[pastedSrcKey]
+      assert.ok(
+        typeof pastedDataUri === 'string' && pastedDataUri.startsWith('data:image/png;base64,'),
+        'pasted image in Doc B must remain a readable data:image/png;base64,... URI after Doc A revoke',
+      )
+      const decodedPastedPng = Buffer.from(
+        pastedDataUri.slice('data:image/png;base64,'.length),
+        'base64',
+      )
+      assert.deepEqual(decodedPastedPng, SAMPLE_PNG_BYTES, 'pasted PNG bytes in Doc B must match original byte-for-byte')
+    } finally {
+      URL.createObjectURL = originalCreate
+      URL.revokeObjectURL = originalRevoke
+    }
+
+    // 6e. Verify CJS chunk parity for SuperConverter and src layout chunks.
+    const cjsConverterFiles = readdirSync(chunksDir)
+      .filter((name) => /^SuperConverter-.*\.cjs$/.test(name))
+      .sort()
+    assert.equal(cjsConverterFiles.length, 1)
+    const cjsConverterSrc = readFileSync(path.join(chunksDir, cjsConverterFiles[0]), 'utf8')
+    for (const marker of [
+      'const MAX_CLIPBOARD_MEDIA_BYTES = 25 * 1024 * 1024;',
+      'function resolvePersistentClipboardImageDataUri(',
+      'function inlineClipboardContainerBlobImages(',
+      'inlineClipboardContainerBlobImages(div, editor);',
+    ]) {
+      assert.ok(cjsConverterSrc.includes(marker), `CJS SuperConverter chunk must include: ${marker}`)
+    }
+
+    const srcChunks = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(srcChunks.length, 2)
+    for (const chunk of srcChunks) {
+      const srcContent = readFileSync(path.join(chunksDir, chunk), 'utf8')
+      assert.ok(
+        srcContent.includes('inlineClipboardContainerBlobImages(container, editor);'),
+        `${chunk} buildSelectionClipboardHtml must inline blob: images before serializing HTML`,
+      )
+      assert.ok(
+        srcContent.includes('inlineClipboardContainerBlobImages(div$1, editor);'),
+        `${chunk} copyHandler fallback must inline blob: images before serializing HTML`,
       )
     }
   }

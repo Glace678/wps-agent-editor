@@ -174,7 +174,10 @@ for (const chunk of layoutChunks) {
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
       && source.includes('a.widowControl !== b$1.widowControl')
-      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers =')
+      && source.includes('inlineClipboardContainerBlobImages(container, editor);')
+      && source.includes('inlineClipboardContainerBlobImages(div$1, editor);')
+      && source.includes('this.storage.image.mediaFiles = this.options.mediaFiles;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -196,6 +199,8 @@ for (const chunk of docxZipperChunks) {
       && source.includes('DOCX_UNZIP_CONCURRENCY = 4')
       && source.includes('runWithConcurrency(')
       && source.includes('readZipEntryBytesSync(')
+      && source.includes('static resolveMediaDataUri(media, keyOrUrl)')
+      && source.includes('var blobUrlToZipper = new Map();')
       && source.includes('this.zip = new import_jszip_min.default();'),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
@@ -246,7 +251,11 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && source.includes('const MAX_CLIPBOARD_MEDIA_BYTES = 25 * 1024 * 1024;')
+      && source.includes('function resolvePersistentClipboardImageDataUri(')
+      && source.includes('function inlineClipboardContainerBlobImages(')
+      && source.includes('inlineClipboardContainerBlobImages(div, editor);'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
