@@ -3,11 +3,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
+import { JSDOM } from 'jsdom'
+import { act, createElement, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
-import { resolvePdfRenderScope, type PdfWorkerRequest } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { resolvePdfRenderScope, type PdfPageInfo, type PdfRenderResult, type PdfWorkerRequest } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { PdfPageOrganizer } from '../src/lightweight-office/editors/PdfPageOrganizer'
 import {
   MAX_ORGANIZER_THUMBNAILS,
   clearOrganizerThumbnailLru,
+  deleteOrganizerThumbnailLru,
   evictOrganizerThumbnailLru,
   releaseOrganizerThumbnail,
   setOrganizerThumbnailLru,
@@ -114,11 +119,17 @@ function testThumbnailLruCapAndLifecycle(): void {
   assert.equal(closedIds.length, prevClosedCount + 1)
   assert.equal(closedIds[closedIds.length - 1], 'p-500')
 
+  // Single-page deletion closes only that page's ImageBitmap and preserves other entries.
+  assert.equal(deleteOrganizerThumbnailLru(cache, 500), true)
+  assert.equal(cache.has(500), false)
+  assert.equal(closedIds[closedIds.length - 1], 'p-500-v2')
+  assert.equal(deleteOrganizerThumbnailLru(cache, 500), false)
+
   // Clear / unmount closes every retained bitmap and empties the cache.
   const retainedBeforeClear = cache.size
   assert.equal(clearOrganizerThumbnailLru(cache), true)
   assert.equal(cache.size, 0)
-  assert.equal(closedIds.length, prevClosedCount + 1 + retainedBeforeClear)
+  assert.equal(closedIds.length, prevClosedCount + 2 + retainedBeforeClear)
   assert.ok(closedIds.includes('p-500-v2'))
   assert.equal(clearOrganizerThumbnailLru(cache), false)
 
@@ -362,6 +373,379 @@ async function testWorkerQueueScopedCancellation(): Promise<void> {
   }
 }
 
+type MockRenderOptions = Parameters<MuPdfWorkerClient['render']>[3]
+
+interface DeferredRender {
+  pageIndex: number
+  options?: MockRenderOptions
+  resolve: (result: PdfRenderResult) => void
+  reject: (error: unknown) => void
+  settled: boolean
+}
+
+function createDeferredRender(pageIndex: number, options?: MockRenderOptions): {
+  promise: Promise<PdfRenderResult>
+  handle: DeferredRender
+} {
+  let resolve!: (result: PdfRenderResult) => void
+  let reject!: (error: unknown) => void
+  const handle: DeferredRender = {
+    pageIndex,
+    options,
+    resolve: (result) => {
+      if (handle.settled) return
+      handle.settled = true
+      resolve(result)
+    },
+    reject: (error) => {
+      if (handle.settled) return
+      handle.settled = true
+      reject(error)
+    },
+    settled: false,
+  }
+  const promise = new Promise<PdfRenderResult>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, handle }
+}
+
+async function flushAsyncTicks(rounds = 4): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise((resolve) => realTimeout(resolve, 0))
+  }
+}
+
+async function testOrganizerInFlightDedupAndErrorHandling(): Promise<void> {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const observedElements = new Map<number, HTMLElement>()
+  let observerCallback: ((entries: Array<{ target: Element; isIntersecting: boolean }>) => void) | null = null
+
+  class FakeIntersectionObserver {
+    constructor(cb: (entries: Array<{ target: Element; isIntersecting: boolean }>) => void) {
+      observerCallback = cb
+    }
+    observe(el: Element): void {
+      const raw = (el as HTMLElement).dataset.organizerPageIndex
+      if (raw !== undefined) {
+        observedElements.set(Number.parseInt(raw, 10), el as HTMLElement)
+      }
+    }
+    disconnect(): void {
+      observedElements.clear()
+      observerCallback = null
+    }
+  }
+
+  const keys = [
+    'window',
+    'document',
+    'HTMLElement',
+    'Element',
+    'Node',
+    'Event',
+    'KeyboardEvent',
+    'MouseEvent',
+    'IntersectionObserver',
+    'requestAnimationFrame',
+    'cancelAnimationFrame',
+    'IS_REACT_ACT_ENVIRONMENT',
+  ] as const
+  const previous = new Map<string, PropertyDescriptor | undefined>(
+    keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+  )
+
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {}
+  // Stub canvas 2d context so PdfOrganizerThumbnailCanvas blits without JSDOM canvas errors.
+  const origGetContext = dom.window.HTMLCanvasElement.prototype.getContext
+  dom.window.HTMLCanvasElement.prototype.getContext = (() => ({
+    clearRect() {},
+    drawImage() {},
+    putImageData() {},
+  })) as unknown as typeof origGetContext
+
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    MouseEvent: dom.window.MouseEvent,
+    IntersectionObserver: FakeIntersectionObserver,
+    requestAnimationFrame: (cb: FrameRequestCallback) => realTimeout(() => cb(performance.now()), 0) as unknown as number,
+    cancelAnimationFrame: (id: number) => clearRealTimeout(id as unknown as ReturnType<typeof realTimeout>),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+
+  const closedBitmaps: string[] = []
+  const renderCallsByPage = new Map<number, number>()
+  const pendingByPage = new Map<number, DeferredRender[]>()
+  const activeHandles = new Set<DeferredRender>()
+  let bitmapSeq = 0
+
+  const mockClient = {
+    render(pageIndex: number, _width: number, _rotation: number, options?: MockRenderOptions) {
+      renderCallsByPage.set(pageIndex, (renderCallsByPage.get(pageIndex) ?? 0) + 1)
+      const { promise, handle } = createDeferredRender(pageIndex, options)
+      const list = pendingByPage.get(pageIndex) ?? []
+      list.push(handle)
+      pendingByPage.set(pageIndex, list)
+      activeHandles.add(handle)
+      return promise
+    },
+    cancelRenders(options?: { keepPages?: number[]; minEpoch?: number; scope?: string }) {
+      if (options?.scope && options.scope !== 'thumbnail') return
+      const keep = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+      const minEpoch = options?.minEpoch
+      for (const handle of [...activeHandles]) {
+        if (handle.settled) {
+          activeHandles.delete(handle)
+          continue
+        }
+        const outside = keep !== null && !keep.has(handle.pageIndex)
+        const stale = minEpoch !== undefined && handle.options?.epoch !== undefined && handle.options.epoch < minEpoch
+        if (outside || stale) {
+          activeHandles.delete(handle)
+          handle.reject(new MuPdfClientError('render-superseded', 'Superseded'))
+        }
+      }
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const pages: PdfPageInfo[] = Array.from({ length: 30 }, (_, index) => ({
+    index,
+    width: 595,
+    height: 842,
+    rotation: 0,
+  }))
+
+  let bumpPageVersion!: (pageIndex: number) => void
+  function Harness() {
+    const clientRef = useRef<MuPdfWorkerClient | null>(mockClient)
+    const [thumbnailVersion] = useState(0)
+    const [thumbnailPageVersions, setThumbnailPageVersions] = useState<ReadonlyMap<number, number>>(() => new Map())
+    bumpPageVersion = (pageIndex: number) => {
+      setThumbnailPageVersions((prev) => {
+        const next = new Map(prev)
+        next.set(pageIndex, (prev.get(pageIndex) ?? 0) + 1)
+        return next
+      })
+    }
+    return createElement(PdfPageOrganizer, {
+      pages,
+      currentPage: 1,
+      selectedPages: [0],
+      canAssemble: true,
+      busy: false,
+      clientRef,
+      thumbnailVersion,
+      thumbnailPageVersions,
+      rotation: 0,
+      onSelectPages: () => {},
+      onGoToPage: () => {},
+      onInsertBlankPage: () => {},
+      onMergePdf: () => {},
+      onRotatePages: () => {},
+      onDeletePages: () => {},
+      onReorderPages: () => {},
+      onExportPages: () => {},
+    })
+  }
+
+  const originalWarn = console.warn
+  const warnCalls: unknown[][] = []
+  console.warn = (...args: unknown[]) => {
+    warnCalls.push(args)
+  }
+
+  const container = dom.window.document.getElementById('root')!
+  const rootHandle = createRoot(container)
+
+  const resolvePage = (pageIndex: number) => {
+    const list = pendingByPage.get(pageIndex)
+    const handle = list?.shift()
+    assert.ok(handle, `Expected pending render handle for page ${pageIndex}`)
+    activeHandles.delete(handle)
+    const id = `bmp-${pageIndex}-${++bitmapSeq}`
+    handle.resolve({
+      pageIndex,
+      width: 160,
+      height: 226,
+      bitmap: makeMockBitmap(id, closedBitmaps),
+    })
+    return id
+  }
+
+  const rejectPage = (pageIndex: number, error: unknown) => {
+    const list = pendingByPage.get(pageIndex)
+    const handle = list?.shift()
+    assert.ok(handle, `Expected pending render handle for page ${pageIndex}`)
+    activeHandles.delete(handle)
+    handle.reject(error)
+  }
+
+  try {
+    await act(async () => {
+      rootHandle.render(createElement(Harness))
+      await flushAsyncTicks()
+    })
+
+    // Initial render starts sequentially at page 0 (in-flight).
+    assert.equal(renderCallsByPage.get(0), 1, 'Page 0 render should be dispatched once initially')
+    assert.equal(renderCallsByPage.get(1) ?? 0, 0, 'Page 1 should wait until page 0 finishes in sequential loop')
+
+    // 1. Micro-scroll adds page 12 to visibleIndices while page 0 is still in-flight.
+    //    Page 0 must NOT be dispatched a second time; the new loop skips in-flight page 0 and starts page 1.
+    const page12El = observedElements.get(12)
+    assert.ok(page12El, 'IntersectionObserver must observe page 12 card')
+    await act(async () => {
+      observerCallback?.([{ target: page12El, isIntersecting: true }])
+      await flushAsyncTicks()
+    })
+
+    assert.equal(
+      renderCallsByPage.get(0),
+      1,
+      'Micro-scrolling visibleIndices must NOT re-dispatch client.render for already in-flight page 0',
+    )
+    assert.equal(
+      renderCallsByPage.get(1),
+      1,
+      'After skipping in-flight page 0, the new effect loop should start rendering page 1',
+    )
+
+    // Completing the original in-flight page 0 render must commit its bitmap to the canvas (not discard it).
+    const page0BmpId = resolvePage(0)
+    await act(async () => {
+      await flushAsyncTicks()
+    })
+    assert.ok(
+      container.querySelector('[data-pdf-organizer-canvas="1"]'),
+      'In-flight page 0 render must commit its thumbnail canvas after micro-scroll',
+    )
+    assert.equal(closedBitmaps.includes(page0BmpId), false, 'Committed page 0 bitmap must remain open')
+
+    // Complete page 1 as well, which advances the sequential loop to page 2.
+    resolvePage(1)
+    await act(async () => {
+      await flushAsyncTicks()
+    })
+    assert.ok(container.querySelector('[data-pdf-organizer-canvas="2"]'), 'Page 1 thumbnail canvas must render')
+    assert.equal(renderCallsByPage.get(2), 1, 'Sequential loop should advance to page 2')
+
+    // 2. Non-cancellation error on page 2 must be logged via console.warn and mark failed placeholder state,
+    //    while continuing to render subsequent visible page 3.
+    const nonCancelErr = new MuPdfClientError('render-failed', 'Simulated corrupt stream on page 2')
+    rejectPage(2, nonCancelErr)
+    await act(async () => {
+      await flushAsyncTicks()
+    })
+
+    assert.equal(warnCalls.length, 1, 'Non-cancellation render error must call console.warn once')
+    assert.ok(
+      String(warnCalls[0]?.[0] ?? '').includes('[PdfPageOrganizer]'),
+      'console.warn must include PdfPageOrganizer context prefix',
+    )
+    const warnMeta = warnCalls[0]?.[1] as { pageIndex?: number; cause?: unknown } | undefined
+    assert.equal(warnMeta?.pageIndex, 2, 'console.warn metadata must record failing pageIndex')
+    assert.equal(warnMeta?.cause, nonCancelErr, 'console.warn metadata must include the error cause')
+
+    const page3Placeholder = container.querySelector('[data-testid="pdf-organizer-page-placeholder-3"]')
+    assert.ok(page3Placeholder, 'Failed page 2 must keep placeholder element')
+    assert.equal(
+      page3Placeholder.getAttribute('data-thumbnail-error'),
+      'true',
+      'Failed page 2 placeholder must expose data-thumbnail-error="true"',
+    )
+    assert.equal(renderCallsByPage.get(3), 1, 'Non-cancellation error on page 2 must not block page 3 from rendering')
+
+    // Micro-scrolling while page 2 stays visible must NOT immediately retry failed page 2.
+    const page13El = observedElements.get(13)
+    assert.ok(page13El)
+    await act(async () => {
+      observerCallback?.([{ target: page13El, isIntersecting: true }])
+      await flushAsyncTicks()
+    })
+    assert.equal(
+      renderCallsByPage.get(2),
+      1,
+      'Failed page 2 must not infinite-retry while remaining continuously visible',
+    )
+
+    // 3. Targeted per-page invalidation on page 0 must re-render ONLY page 0 (not cached page 1).
+    const page1CallsBefore = renderCallsByPage.get(1) ?? 0
+    await act(async () => {
+      bumpPageVersion(0)
+      await flushAsyncTicks()
+    })
+    assert.ok(closedBitmaps.includes(page0BmpId), 'Invalidated page 0 must close its previous ImageBitmap')
+    assert.equal(renderCallsByPage.get(0), 2, 'Targeted invalidation must re-render page 0')
+    assert.equal(renderCallsByPage.get(1), page1CallsBefore, 'Targeted invalidation of page 0 must NOT re-render page 1')
+    resolvePage(0)
+    await act(async () => {
+      await flushAsyncTicks()
+    })
+
+    // 4. Scrolling failed page 2 out of viewport and back into viewport must clear its failed state and retry.
+    const page2El = observedElements.get(2)
+    assert.ok(page2El)
+    await act(async () => {
+      observerCallback?.([{ target: page2El, isIntersecting: false }])
+      await flushAsyncTicks()
+    })
+    await act(async () => {
+      observerCallback?.([{ target: page2El, isIntersecting: true }])
+      await flushAsyncTicks()
+    })
+    // Complete page 3 (if still pending) so the loop reaches retried page 2.
+    if ((pendingByPage.get(3)?.length ?? 0) > 0) {
+      resolvePage(3)
+      await act(async () => {
+        await flushAsyncTicks()
+      })
+    }
+    assert.equal(
+      renderCallsByPage.get(2),
+      2,
+      'Failed page 2 must retry after leaving and re-entering visibleIndices',
+    )
+    resolvePage(2)
+    await act(async () => {
+      await flushAsyncTicks()
+    })
+    assert.ok(
+      container.querySelector('[data-pdf-organizer-canvas="3"]'),
+      'Retried page 2 must render its thumbnail canvas on recovery',
+    )
+
+    // 5. Cancellation error codes must remain silent (no additional console.warn calls).
+    const warnsBeforeCancel = warnCalls.length
+    const nextPendingPage = [...pendingByPage.entries()].find(([, list]) => list.length > 0)?.[0]
+    if (nextPendingPage !== undefined) {
+      rejectPage(nextPendingPage, new MuPdfClientError('render-superseded', 'Cancelled'))
+      await act(async () => {
+        await flushAsyncTicks()
+      })
+      assert.equal(warnCalls.length, warnsBeforeCancel, 'render-superseded must not trigger console.warn')
+    }
+  } finally {
+    console.warn = originalWarn
+    await act(async () => {
+      rootHandle.unmount()
+    })
+    for (const [key, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+    dom.window.close()
+  }
+}
+
 function testOrganizerSourceContracts(): void {
   const src = fs.readFileSync(
     path.join(root, 'src/lightweight-office/editors/PdfPageOrganizer.tsx'),
@@ -370,6 +754,8 @@ function testOrganizerSourceContracts(): void {
   assert.ok(src.includes("format: 'bitmap'"), 'PdfPageOrganizer must request format: bitmap')
   assert.ok(src.includes('includeWaeAnnotations: true'), 'PdfPageOrganizer must bake WAE annotations')
   assert.ok(src.includes("scope: 'thumbnail'"), 'PdfPageOrganizer must use thumbnail render scope')
+  assert.ok(src.includes('inFlightThumbnailsRef'), 'PdfPageOrganizer must track in-flight renders in inFlightThumbnailsRef')
+  assert.ok(src.includes('console.warn'), 'PdfPageOrganizer must log non-cancellation render errors via console.warn')
   assert.equal(src.includes("format: 'png'"), false, 'PdfPageOrganizer must not request PNG format')
   assert.equal(src.includes('URL.createObjectURL'), false, 'PdfPageOrganizer must not create Blob URLs')
   assert.equal(src.includes('setTimeout(resolve, 60)'), false, 'PdfPageOrganizer must not poll 60ms on render-superseded')
@@ -377,6 +763,44 @@ function testOrganizerSourceContracts(): void {
   assert.ok(src.includes("contentVisibility: 'auto'"), 'Organizer cards must apply content-visibility: auto')
   assert.ok(src.includes('containIntrinsicSize'), 'Organizer cards must set explicit contain-intrinsic-size')
   assert.ok(src.includes('role="img"'), 'Thumbnail canvas must preserve role="img"')
+
+  const viewerSrc = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/editors/PdfViewer.tsx'),
+    'utf8',
+  )
+  assert.ok(
+    viewerSrc.includes('thumbnailPageVersions={thumbnailPageVersions}'),
+    'PdfViewer must pass thumbnailPageVersions to PdfPageOrganizer',
+  )
+  for (const fnName of [
+    'commitText',
+    'updateSelectedText',
+    'createMarkupFromSelection',
+    'addNoteAnnotation',
+    'handleUpdateReviewAnnotation',
+    'handleDeleteReviewAnnotation',
+    'handleImageFile',
+    'removeSelectedAnnotation',
+  ]) {
+    const start = viewerSrc.indexOf(`const ${fnName} = useCallback`)
+    assert.ok(start >= 0, `PdfViewer.tsx must define ${fnName}`)
+    const end = viewerSrc.indexOf('  }, [', start)
+    assert.ok(end > start, `PdfViewer.tsx must close useCallback for ${fnName}`)
+    const slice = viewerSrc.slice(start, end + 6)
+    assert.ok(
+      slice.includes('invalidateThumbnailPages'),
+      `${fnName} in PdfViewer.tsx must invalidate thumbnails after mutation commit`,
+    )
+  }
+
+  const dragSrc = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/editors/use-pdf-annotation-drag.tsx'),
+    'utf8',
+  )
+  assert.ok(
+    dragSrc.includes('onAnnotationCommitted?.(committed.pageIndex)'),
+    'usePdfAnnotationDrag must notify onAnnotationCommitted on pointerup commit',
+  )
 }
 
 async function main(): Promise<void> {
@@ -384,6 +808,7 @@ async function main(): Promise<void> {
   testRenderScopeResolution()
   await testScopedWorkerCancellation()
   await testWorkerQueueScopedCancellation()
+  await testOrganizerInFlightDedupAndErrorHandling()
   testOrganizerSourceContracts()
   console.log('PDF organizer ImageBitmap LRU and scoped cancellation tests passed')
 }
