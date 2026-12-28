@@ -132,6 +132,20 @@ if (initialGzipBytes > maximum) {
     + `(${baseline.maxRegressionPercent}% above the ${baseline.recordedAt} baseline)`)
 }
 
+const STALE_BASELINE_RATIO = 0.7
+const staleThreshold = Math.floor(baseline.initialGzipBytes * STALE_BASELINE_RATIO)
+if (initialGzipBytes < staleThreshold) {
+  const reductionPercent = (
+    ((baseline.initialGzipBytes - initialGzipBytes) / baseline.initialGzipBytes) * 100
+  ).toFixed(1)
+  console.warn(
+    `[web-bundle] WARNING: Initial gzip payload (${initialGzipBytes} B) is ${reductionPercent}% below `
+    + `the ${baseline.recordedAt} baseline (${baseline.initialGzipBytes} B, warn threshold ${staleThreshold} B). `
+    + 'Run "node scripts/update-web-bundle-baseline.mjs" to re-anchor scripts/web-bundle-baseline.json '
+    + `so the ${baseline.maxRegressionPercent}% regression budget remains effective.`,
+  )
+}
+
 console.log(`Web bundle contract passed: ${initialGzipBytes} gzip bytes `
   + `(baseline ${baseline.initialGzipBytes}, limit ${maximum})`)
 for (const item of gzipSizes) {

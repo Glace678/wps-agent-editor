@@ -27,7 +27,7 @@ export const EXPECTED_DTOS = new Set([
   'CollaborationMode',
   'CodeRunResult', 'CodexImportFailure', 'CodexImportResult', 'CommandSuccess',
   'ConversationAttachment', 'ConversationMessage', 'ConversationRecord', 'ConversationSaveRequest',
-  'ConversationSource', 'ConversationSummary', 'CustomProviderConfig',
+  'ConversationSource', 'ConversationSummary', 'ConversationToolCall', 'CustomProviderConfig',
   'CustomProviderTestInput', 'CustomProviderTestResult', 'DebugBreakpoint',
   'DebugCommand', 'DebugStartResult', 'DependencyStatus', 'ErrorCode', 'ExecutedToolCall',
   'FileDialogKind', 'FileEntry', 'FileOperationResult', 'FileSessionSaveRequest',
