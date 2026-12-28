@@ -609,7 +609,8 @@ async function verifyEnhancedWordOperations(): Promise<void> {
   assert.equal(validCrossBlock.success, true)
   assert.equal(validCrossBlock.replaced, 1)
 
-  // (c) Partial batch_edits failure after mutating step advances revision & syncs runRevisions
+  // (c) Partial batch_edits failure after mutating step advances revision without
+  // advancing runRevisions, forcing the agent to re-read before subsequent writes.
   documentBridge.beginRun('partial-batch-run', 'structured-word.docx')
   const revBeforePartial = documentBridge.getState().revision
   const partialBatch = await documentBridge.execute({
@@ -619,11 +620,26 @@ async function verifyEnhancedWordOperations(): Promise<void> {
       { tool: 'insert_text', args: { text: 'Mutated before miss', position: 'end' } },
       { tool: 'replace_text', args: { search: 'NON_EXISTENT_NEEDLE', replace: 'X' } },
     ],
-  }) as { success: boolean; changed: boolean; revision: number }
+  }) as { success: boolean; changed: boolean; rolledBack?: boolean; revision: number }
   assert.equal(partialBatch.success, false)
   assert.equal(partialBatch.changed, true)
+  assert.notEqual(partialBatch.rolledBack, true)
   assert.equal(partialBatch.revision, revBeforePartial + 1)
-  // Subsequent tool call succeeds because runRevisions synced to the mutated revision.
+  // Subsequent tool call without re-reading must hit Document revision conflict.
+  const blockedAfterPartial = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'partial-batch-run',
+    text: 'Should conflict after unrolled-back failure',
+    position: 'end',
+  }) as { success: boolean; error?: string }
+  assert.equal(blockedAfterPartial.success, false)
+  assert.match(blockedAfterPartial.error ?? '', /Document revision conflict/)
+  // Re-reading the document resyncs runRevisions so a follow-up write can proceed.
+  const resyncRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'partial-batch-run',
+  }) as { success: boolean }
+  assert.equal(resyncRead.success, true)
   const followUp = await documentBridge.execute({
     action: 'insertText',
     runId: 'partial-batch-run',
@@ -5605,6 +5621,339 @@ async function verifyCase01RevisionAndRollbackGuards(): Promise<void> {
   }
 }
 
+async function verifyCase03Case04AndPdfAsyncRevisionGuards(): Promise<void> {
+  // CASE-03a: Batch 2 fails with unrolled-back mutation (AGENT_OPERATION_CANCELLED + undoSteps fails).
+  // runRevisions must NOT advance; Batch 3 in the same run must be rejected with Document revision conflict.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let pdfContent = 'Original'
+    let replaceCalls = 0
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      async replaceText(search, replace) {
+        replaceCalls += 1
+        if (replaceCalls === 2) {
+          await step1Gate
+        }
+        pdfContent = pdfContent.replace(search, replace)
+        return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+      },
+      async undoSteps() {
+        // Rollback fails -> changed: true, rolledBack: false
+        return false
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'case-03a.pdf')
+    documentBridge.beginRun('case-03a-run', 'case-03a.pdf')
+
+    const batch1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03a-run',
+      operationId: 'case-03a-b1',
+      edits: [{ tool: 'replace_text', args: { search: 'Original', replace: 'Batch1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 1)
+    assert.equal(pdfContent, 'Batch1')
+
+    const batch2Promise = documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03a-run',
+      operationId: 'case-03a-b2',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Batch1', replace: 'Batch2Partial' } },
+        { tool: 'replace_text', args: { search: 'Batch2Partial', replace: 'Batch2Full' } },
+      ],
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    documentBridge.cancelOperation('case-03a-b2')
+    releaseStep1()
+    const batch2 = await batch2Promise as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      error?: string
+      revision?: number
+    }
+    assert.equal(batch2.success, false)
+    assert.equal(batch2.error, 'AGENT_OPERATION_CANCELLED')
+    assert.equal(batch2.changed, true)
+    assert.equal(batch2.rolledBack, false)
+    assert.equal(batch2.revision, 2)
+    assert.equal(pdfContent, 'Batch2Partial')
+
+    // Batch 3 must be rejected with Document revision conflict and must not mutate document.
+    const batch3 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03a-run',
+      operationId: 'case-03a-b3',
+      edits: [{ tool: 'replace_text', args: { search: 'Batch2Partial', replace: 'Batch3Corrupted' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch3.success, false)
+    assert.match(batch3.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(batch3.revision, 2)
+    assert.equal(pdfContent, 'Batch2Partial')
+    assert.equal(replaceCalls, 2)
+
+    documentBridge.endRun('case-03a-run')
+    documentBridge.clear()
+  }
+
+  // CASE-03b: Normal sub-step failure with unrolled-back mutation on Excel also blocks Batch 3.
+  {
+    const sheetData: any[][] = [[{ v: 'init', m: 'init' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const brokenHandle = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+    }
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = { v, m: String(v) }
+        if (v === 'partial-mut') {
+          documentBridge.setExcel(brokenHandle as never, 'case-03b.xlsx')
+        }
+      },
+    }
+    documentBridge.setExcel(workbook as never, 'case-03b.xlsx')
+    documentBridge.beginRun('case-03b-run', 'case-03b.xlsx')
+
+    const b1 = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'case-03b-run',
+      ref: 'A1',
+      value: 'b1-ok',
+    }) as { success: boolean; revision?: number }
+    assert.equal(b1.success, true)
+    assert.equal(b1.revision, 1)
+
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03b-run',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'partial-mut' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'fails-on-broken-handle' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; revision?: number }
+    assert.equal(b2.success, false)
+    assert.equal(b2.changed, true)
+    assert.equal(b2.rolledBack, false)
+    assert.equal(b2.revision, 2)
+    assert.equal(sheetData[0][0].v, 'partial-mut')
+
+    // Restore working handle on same file; Batch 3 must still hit Document revision conflict.
+    documentBridge.setExcel(workbook as never, 'case-03b.xlsx')
+    const b3 = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'case-03b-run',
+      ref: 'A1',
+      value: 'b3-overwrite',
+    }) as { success: boolean; error?: string }
+    assert.equal(b3.success, false)
+    assert.match(b3.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(sheetData[0][0].v, 'partial-mut')
+
+    documentBridge.endRun('case-03b-run')
+    documentBridge.clear()
+  }
+
+  // CASE-04: Immediate user edit or Undo within 150ms after Excel Batch 1 changes workbook
+  // fingerprint -> state.revision increments 1 -> 2, Batch 2 hits Document revision conflict
+  // and preserves the user's edit.
+  for (const mode of ['edit', 'undo'] as const) {
+    const sheetData: any[][] = [[{ v: 'orig', m: 'orig' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = { v, m: String(v) }
+      },
+    }
+
+    documentBridge.setExcel(workbook as never, `case-04-${mode}.xlsx`)
+    documentBridge.beginRun(`case-04-${mode}-run`, `case-04-${mode}.xlsx`)
+
+    const batch1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: `case-04-${mode}-run`,
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 1)
+    assert.equal(sheetData[0][0].v, 'agent-b1')
+
+    // User immediately edits or presses Ctrl+Z (0ms after Batch 1, well inside old 150ms window).
+    const expectedValue = mode === 'undo' ? 'orig' : 'user-fix'
+    sheetData[0][0] = { v: expectedValue, m: expectedValue }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 2)
+
+    const batch2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: `case-04-${mode}-run`,
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b2-overwrite' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch2.success, false)
+    assert.match(batch2.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(batch2.revision, 2)
+    assert.equal(sheetData[0][0].v, expectedValue)
+
+    documentBridge.endRun(`case-04-${mode}-run`)
+    documentBridge.clear()
+  }
+
+  // Control group: Same-fingerprint FortuneSheet echo after Excel Batch 1 keeps revision at 1
+  // and lets Batch 2 succeed; back-to-back batches clear stale expected fingerprint on entry.
+  {
+    const sheetData: any[][] = [[{ v: 'init', m: 'init' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = { v, m: String(v) }
+      },
+    }
+
+    documentBridge.setExcel(workbook as never, 'case-04-control.xlsx')
+    documentBridge.beginRun('case-04-control-run', 'case-04-control.xlsx')
+
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-04-control-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(b1.success, true)
+    assert.equal(b1.revision, 1)
+
+    // Same-fingerprint FortuneSheet echo (even with volatile UI selection change) is absorbed.
+    ;(sheets[0] as Record<string, unknown>).luckysheet_select_save = [{ row: [0, 0], column: [0, 0] }]
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    // Batch 2 succeeds cleanly.
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-04-control-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-2' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(b2.success, true)
+    assert.equal(b2.revision, 2)
+
+    // Back-to-back Batch 3 without echo from Batch 2: stale fingerprint is cleared on Batch 3 entry.
+    const b3 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-04-control-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-3' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(b3.success, true)
+    assert.equal(b3.revision, 3)
+
+    // Genuine user edit immediately after Batch 3 still bumps revision to 4.
+    sheetData[0][0] = { v: 'user-after-b3', m: 'user-after-b3' }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 4)
+
+    documentBridge.endRun('case-04-control-run')
+    documentBridge.clear()
+  }
+
+  // Requirement 3: During async PDF executeBatchEdits await, direct markUserEdit() is NOT
+  // swallowed by suppressUserRevision; it increments state.revision immediately and blocks Batch 2.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let syncEchoObservedRevision = -1
+    let pdfContent = 'PDF alpha beta'
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      replaceText(search, replace) {
+        // Synchronous callback frame inside adapter invocation still suppresses echo.
+        documentBridge.markUserEdit()
+        syncEchoObservedRevision = documentBridge.getState().revision
+        return (async () => {
+          await step1Gate
+          pdfContent = pdfContent.replace(search, replace)
+          return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+        })()
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'case-pdf-async.pdf')
+    documentBridge.beginRun('case-pdf-async-run', 'case-pdf-async.pdf')
+
+    const batch1Promise = documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-pdf-async-run',
+      operationId: 'case-pdf-async-b1',
+      edits: [{ tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } }],
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Sync echo inside replaceText invocation was suppressed (revision stayed 0).
+    assert.equal(syncEchoObservedRevision, 0)
+
+    // User edit arriving during the async await MUST immediately bump state.revision (0 -> 1).
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    releaseStep1()
+    const batch1 = await batch1Promise as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 2)
+
+    // Because user edited during Batch 1, runRevisions was not fast-forwarded -> Batch 2 conflicts.
+    const batch2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-pdf-async-run',
+      operationId: 'case-pdf-async-b2',
+      edits: [{ tool: 'replace_text', args: { search: 'beta', replace: 'BETA' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch2.success, false)
+    assert.match(batch2.error ?? '', /Document revision conflict: expected 0, current 2/)
+    assert.equal(batch2.revision, 2)
+
+    documentBridge.endRun('case-pdf-async-run')
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -5630,6 +5979,7 @@ async function main(): Promise<void> {
   await verifyExcelCellEditGuardAndFormulaPrefixAlignment()
   await verifyPreviewLocateAndConfirmGate()
   await verifyCase01RevisionAndRollbackGuards()
+  await verifyCase03Case04AndPdfAsyncRevisionGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

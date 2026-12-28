@@ -19,6 +19,7 @@ import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
 import { isSamePath } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
+import { fingerprintExcelSheets } from '../utils/excel-dirty'
 import {
   beginWordBatchTracking,
   deleteWordBlockEnhanced,
@@ -174,25 +175,40 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   documentGeneration += 1
   operationQueue.clear()
   runRevisions.clear()
+  agentMutating = false
   suppressUserRevision = false
   suppressPlainTextNotifications = false
   plainTextNotificationPending = false
   state.revision = 0
-  pendingAgentEcho = false
-  if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
-  pendingEchoTimer = null
+  lastAgentWorkbookFingerprint = null
   notifyIdentityResetListeners()
 }
+let agentMutating = false
 let suppressUserRevision = false
 let suppressPlainTextNotifications = false
 let plainTextNotificationPending = false
-// One-shot absorption of the async editor update that the agent's own mutation
-// provokes. A fixed wall-clock grace window would also swallow genuine user
-// edits typed shortly after an agent edit, so instead we absorb exactly one echo
-// and clear the flag (via a short safety timer) when no echo ever arrives.
-let pendingAgentEcho = false
-let pendingEchoTimer: ReturnType<typeof setTimeout> | null = null
-const AGENT_ECHO_TIMEOUT_MS = 150
+// Expected workbook content fingerprint recorded right after an Excel agent
+// mutation or rollback. Only a subsequent markUserEdit() whose workbook content
+// still matches this fingerprint is absorbed as FortuneSheet's async echo; any
+// real user edit or Undo changes the fingerprint and bumps state.revision.
+let lastAgentWorkbookFingerprint: string | null = null
+
+function computeCurrentWorkbookFingerprint(): string | null {
+  if (state.kind !== 'excel' || !state.workbook) return null
+  const sheets = state.workbook.getAllSheets?.()
+  if (!Array.isArray(sheets)) return null
+  return fingerprintExcelSheets(sheets)
+}
+
+function invokeWithSyncSuppression<T>(fn: () => T): T {
+  const previous = suppressUserRevision
+  suppressUserRevision = true
+  try {
+    return fn()
+  } finally {
+    suppressUserRevision = previous
+  }
+}
 
 function notifyPlainTextListeners(): void {
   if (suppressPlainTextNotifications) {
@@ -792,7 +808,7 @@ export const documentBridge = {
   },
 
   isAgentMutating(): boolean {
-    return suppressUserRevision
+    return agentMutating
   },
 
   beginRun(runId: string, filePath: string | null): void {
@@ -904,9 +920,11 @@ export const documentBridge = {
         })
         let appliedMutation = false
         let excelMutatedOrRolledBack = false
+        const isMutatingOp = operation.action !== 'readDocument'
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
+          const revisionBeforeExec = state.revision
           const expectedGeneration = (boundTarget ? boundTarget.generation : generation) ?? documentGeneration
           const executionGuard: ExecutionGuard = {
             stillCurrent,
@@ -922,7 +940,11 @@ export const documentBridge = {
               return null
             },
           }
-          suppressUserRevision = operation.action !== 'readDocument'
+          if (isMutatingOp) {
+            lastAgentWorkbookFingerprint = null
+            agentMutating = true
+            suppressUserRevision = state.kind !== 'pdf'
+          }
           const result = await executeVisibleCommand(operation, executionGuard)
           if (!stillCurrent()) return stale()
           const normalized = (result && typeof result === 'object')
@@ -932,9 +954,6 @@ export const documentBridge = {
             return stale()
           }
           if (!normalized.success) {
-            const isCancelledResult = normalized.cancelled === true
-              || normalized.error === 'AGENT_RUN_CANCELLED'
-              || normalized.error === 'AGENT_OPERATION_CANCELLED'
             if (
               operation.action !== 'readDocument'
               && normalized.changed === true
@@ -943,13 +962,6 @@ export const documentBridge = {
               appliedMutation = true
               state.revision += 1
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-              if (
-                operation.runId
-                && !operationQueue.isCancelled(operation.runId)
-                && !(isCancelledResult && normalized.error === 'AGENT_RUN_CANCELLED')
-              ) {
-                runRevisions.set(operation.runId, state.revision)
-              }
             }
             if (
               operation.action !== 'readDocument'
@@ -960,6 +972,7 @@ export const documentBridge = {
             emitDocumentEvent('operation-rejected', operation, { message: normalized.error })
             return { ...normalized, operationId, revision: state.revision }
           }
+          const userEditedDuringExec = state.revision !== revisionBeforeExec
           appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
           if (appliedMutation) {
             excelMutatedOrRolledBack = true
@@ -975,7 +988,7 @@ export const documentBridge = {
             ...(appliedRange ? { range: appliedRange } : {}),
           })
           if (appliedMutation) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-          if (operation.runId && !operationQueue.isCancelled(operation.runId)) {
+          if (operation.runId && !operationQueue.isCancelled(operation.runId) && !userEditedDuringExec) {
             runRevisions.set(operation.runId, state.revision)
           }
           return { ...normalized, operationId, revision: state.revision }
@@ -989,19 +1002,16 @@ export const documentBridge = {
           return { success: false, operationId, revision: state.revision, error: message }
         } finally {
           const expectedGen = boundTarget ? boundTarget.generation : generation
-          if (expectedGen === documentGeneration) suppressUserRevision = false
+          if (expectedGen === documentGeneration) {
+            agentMutating = false
+            suppressUserRevision = false
+          }
           if (
             (appliedMutation || excelMutatedOrRolledBack)
             && stillCurrent()
             && state.kind === 'excel'
           ) {
-            // Arm one-shot absorption for FortuneSheet's async echo update after an Excel mutation or rollback.
-            pendingAgentEcho = true
-            if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
-            pendingEchoTimer = setTimeout(() => {
-              pendingAgentEcho = false
-              pendingEchoTimer = null
-            }, AGENT_ECHO_TIMEOUT_MS)
+            lastAgentWorkbookFingerprint = computeCurrentWorkbookFingerprint()
           }
         }
       },
@@ -1020,15 +1030,13 @@ export const documentBridge = {
 
   markUserEdit(): void {
     if (suppressUserRevision) return
-    if (pendingAgentEcho) {
-      // This is the echo of our own agent mutation, not a real user edit: absorb
-      // exactly one and then let subsequent genuine user edits bump the revision.
-      pendingAgentEcho = false
-      if (pendingEchoTimer !== null) {
-        clearTimeout(pendingEchoTimer)
-        pendingEchoTimer = null
+    if (lastAgentWorkbookFingerprint !== null) {
+      const expectedFingerprint = lastAgentWorkbookFingerprint
+      lastAgentWorkbookFingerprint = null
+      const currentFingerprint = computeCurrentWorkbookFingerprint()
+      if (currentFingerprint !== null && currentFingerprint === expectedFingerprint) {
+        return
       }
-      return
     }
     state.revision += 1
     emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
@@ -1337,16 +1345,19 @@ async function executeBatchEdits(
     }
 
     if (batchKind === 'pdf') {
+      const undoSteps = pdfAdapterSnapshot?.undoSteps
       if (
         !pdfAdapterSnapshot
-        || typeof pdfAdapterSnapshot.undoSteps !== 'function'
+        || typeof undoSteps !== 'function'
         || state.pdfAdapter !== pdfAdapterSnapshot
         || pdfAppliedSteps <= 0
       ) {
         return false
       }
       try {
-        const undone = await pdfAdapterSnapshot.undoSteps(pdfAppliedSteps, [...pdfMutatedBodyPages])
+        const undone = await invokeWithSyncSuppression(() => (
+          undoSteps.call(pdfAdapterSnapshot, pdfAppliedSteps, [...pdfMutatedBodyPages])
+        ))
         return Boolean(undone) && !pdfRollbackDegraded
       } catch {
         return false
@@ -1385,8 +1396,9 @@ async function executeBatchEdits(
   }
 
   try {
-    if (batchKind === 'pdf' && pdfAdapterSnapshot && typeof pdfAdapterSnapshot.beginBatch === 'function') {
-      await pdfAdapterSnapshot.beginBatch()
+    const beginBatch = pdfAdapterSnapshot?.beginBatch
+    if (batchKind === 'pdf' && pdfAdapterSnapshot && typeof beginBatch === 'function') {
+      await invokeWithSyncSuppression(() => beginBatch.call(pdfAdapterSnapshot))
       pdfBatchActive = true
     }
     for (let i = 0; i < subCommands.length; i++) {
@@ -1533,9 +1545,10 @@ async function executeBatchEdits(
       results,
     }
   } finally {
-    if (pdfBatchActive && pdfAdapterSnapshot && typeof pdfAdapterSnapshot.endBatch === 'function') {
+    const endBatch = pdfAdapterSnapshot?.endBatch
+    if (pdfBatchActive && pdfAdapterSnapshot && typeof endBatch === 'function') {
       try {
-        await pdfAdapterSnapshot.endBatch()
+        await invokeWithSyncSuppression(() => endBatch.call(pdfAdapterSnapshot))
       } catch {
         // Best-effort deferred checkpoint release; must not mask batch result or rollback outcome.
       }
@@ -1764,8 +1777,10 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
   }
 
   if (state.kind === 'pdf') {
-    if (state.pdfAdapter?.insertText) {
-      return await state.pdfAdapter.insertText(text, position)
+    const adapter = state.pdfAdapter
+    const insertText = adapter?.insertText
+    if (adapter && insertText) {
+      return await invokeWithSyncSuppression(() => insertText.call(adapter, text, position))
     }
     return { success: false, changed: false, error: 'PDF text insertion is not available for this document' }
   }
@@ -1796,7 +1811,9 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
   }
 
   if (state.kind === 'pdf') {
-    if (state.pdfAdapter?.replaceText) {
+    const adapter = state.pdfAdapter
+    const replaceText = adapter?.replaceText
+    if (adapter && replaceText) {
       const options: PdfReplaceTextOptions = {
         ...(command.occurrence !== undefined ? { occurrence: command.occurrence } : {}),
         ...(command.before !== undefined ? { before: command.before } : {}),
@@ -1804,9 +1821,11 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
         ...(command.blockIndex !== undefined ? { blockIndex: command.blockIndex } : {}),
       }
       const hasOptions = Object.keys(options).length > 0
-      return await (hasOptions
-        ? state.pdfAdapter.replaceText(search, replace, all, options)
-        : state.pdfAdapter.replaceText(search, replace, all))
+      return await invokeWithSyncSuppression(() => (
+        hasOptions
+          ? replaceText.call(adapter, search, replace, all, options)
+          : replaceText.call(adapter, search, replace, all)
+      ))
     }
     return { success: false, changed: false, error: 'PDF text replacement is not available for this document' }
   }
