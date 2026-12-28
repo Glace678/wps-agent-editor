@@ -275,10 +275,72 @@ function testBothCoreBundlesPatched(): void {
   }
 }
 
+function testDefinedNamesIndexAndThreeD(): void {
+  const ctx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  const makeGrid = (a1: number, a2: number, a3: number): CellMatrix => {
+    const grid: CellMatrix = Array.from({ length: 6 }, () => Array.from({ length: 4 }, () => null))
+    grid[0][0] = { v: a1, m: String(a1), ct: { fa: 'General', t: 'n' } }
+    grid[1][0] = { v: a2, m: String(a2), ct: { fa: 'General', t: 'n' } }
+    grid[2][0] = { v: a3, m: String(a3), ct: { fa: 'General', t: 'n' } }
+    return grid
+  }
+  const sheets: Sheet[] = [
+    { id: 's1', name: 'Sheet1', order: 0, row: 6, column: 4, data: makeGrid(10, 200, 30), calcChain: [] },
+    { id: 's2', name: 'Sheet2', order: 1, row: 6, column: 4, data: makeGrid(20, 40, 60), calcChain: [] },
+    { id: 's3', name: 'Sheet3', order: 2, row: 6, column: 4, data: makeGrid(30, 50, 70), calcChain: [] },
+    { id: 's4', name: 'Summary', order: 3, row: 6, column: 4, data: makeGrid(0, 0, 0), calcChain: [] },
+  ]
+  sheets[3].data![0][1] = { f: '=PickSecond', v: 200, m: '200', ct: { fa: 'General', t: 'n' } }
+  sheets[3].data![1][1] = { f: '=SUM(AllFirst)', v: 60, m: '60', ct: { fa: 'General', t: 'n' } }
+  sheets[3].calcChain = [
+    { r: 0, c: 1, id: 's4', func: [true, 200, '=PickSecond'] },
+    { r: 1, c: 1, id: 's4', func: [true, 60, '=SUM(AllFirst)'] },
+  ]
+
+  ctx.luckysheetfile = sheets
+  ctx.currentSheetId = 's4'
+  ctx.groupValuesRefreshData = []
+  ctx.allowEdit = true
+  ;(ctx as Context & { workbookMetadata?: { definedNames: Array<{ name: string; formula: string }> } }).workbookMetadata = {
+    definedNames: [
+      { name: 'PickSecond', formula: 'INDEX(Sheet1!$A$1:$A$3,2,1)' },
+      { name: 'AllFirst', formula: 'Sheet1:Sheet3!$A$1' },
+    ],
+  }
+  setFormulaCellInfoMap(ctx, sheets[3].calcChain, sheets[3].data)
+
+  const infoMap = ctx.formulaCache.formulaCellInfoMap ?? {}
+  assert.ok(infoMap['r0c1is4']?.formulaDependency?.length > 0, 'INDEX defined name must extract dependency')
+  assert.equal(infoMap['r1c1is4']?.formulaDependency?.length, 3, '3D defined name must register all 3 sheet dependencies')
+
+  // Initial eval matches expected values.
+  assert.equal(execfunction(ctx, '=PickSecond', 0, 1, 's4')[1], 200)
+  assert.equal(execfunction(ctx, '=SUM(AllFirst)', 1, 1, 's4')[1], 60)
+
+  // Incremental edit on Sheet1!A2 -> PickSecond updates from 200 to 999.
+  editCellAndRecalc(ctx, 's1', 1, 0, 999)
+  assert.equal(sheets[3].data?.[0]?.[1]?.v, 999)
+  assert.equal(
+    sheets[3].data?.[0]?.[1]?.v,
+    execfunction(ctx, '=PickSecond', 0, 1, 's4', undefined, false, true)[1],
+    'INDEX defined name incremental recalc must match full recalc',
+  )
+
+  // Incremental edit on middle sheet Sheet2!A1 -> SUM(AllFirst) updates from 60 to 140.
+  editCellAndRecalc(ctx, 's2', 0, 0, 100)
+  assert.equal(sheets[3].data?.[1]?.[1]?.v, 140)
+  assert.equal(
+    sheets[3].data?.[1]?.[1]?.v,
+    execfunction(ctx, '=SUM(AllFirst)', 1, 1, 's4', undefined, false, true)[1],
+    '3D defined name incremental recalc must match full recalc',
+  )
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
+  testDefinedNamesIndexAndThreeD()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }

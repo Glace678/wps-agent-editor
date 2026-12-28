@@ -275,6 +275,58 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     core.groupValuesRefresh(formulaCtx)
     assert.equal(formulaData[0][1].v, 50, `${label}: formula-bearing sheet must recalculate on jfrefreshgrid`)
   })
+
+  test(`@fortune-sheet/core (${label}) single-cell recalc keeps exact incremental node count and low P50/P95`, () => {
+    const rows = 200
+    const cols = 10
+    const data = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => {
+        if (c === 0) {
+          return { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } }
+        }
+        if (c === 1) {
+          return { v: (r + 1) * 2, m: String((r + 1) * 2), f: `=A${r + 1}*2`, ct: { fa: 'General', t: 'n' } }
+        }
+        if (c === 2) {
+          return { v: (r + 1) * 2 + 1, m: String((r + 1) * 2 + 1), f: `=B${r + 1}+1`, ct: { fa: 'General', t: 'n' } }
+        }
+        return null
+      }),
+    )
+    const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string] }> = []
+    for (let r = 0; r < rows; r += 1) {
+      calcChain.push({ r, c: 1, id: 's1', func: [true, (r + 1) * 2, `=A${r + 1}*2`] })
+      calcChain.push({ r, c: 2, id: 's1', func: [true, (r + 1) * 2 + 1, `=B${r + 1}+1`] })
+    }
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.luckysheetfile = [
+      { id: 's1', name: 'Sheet1', order: 0, status: 1, row: rows, column: cols, data, calcChain },
+    ]
+    ctx.currentSheetId = 's1'
+    ctx.allowEdit = true
+    core.setFormulaCellInfoMap(ctx, calcChain, data)
+
+    const samples: number[] = []
+    let totalNodes = 0
+    const iterations = 100
+    for (let i = 0; i < iterations; i += 1) {
+      const r = i % rows
+      const t0 = performance.now()
+      core.setCellValue(ctx, r, 0, data, i + 10)
+      core.execFunctionGroup(ctx, r, 0, i + 10, 's1', data)
+      totalNodes += ctx.groupValuesRefreshData.length
+      core.groupValuesRefresh(ctx)
+      samples.push(performance.now() - t0)
+    }
+    samples.sort((a, b) => a - b)
+    const p50 = samples[Math.floor(iterations * 0.5)]
+    const p95 = samples[Math.floor(iterations * 0.95)]
+    const avgNodes = totalNodes / iterations
+    assert.equal(avgNodes, 2, `${label}: single-cell edit must recalculate exactly 2 dependent nodes`)
+    assert.ok(p50 < 25, `${label}: single-cell recalc P50 (${p50.toFixed(3)}ms) must stay well under budget`)
+    assert.ok(p95 < 50, `${label}: single-cell recalc P95 (${p95.toFixed(3)}ms) must stay well under budget`)
+  })
 }
 
 if (process.exitCode) {

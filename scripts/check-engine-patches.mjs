@@ -358,7 +358,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('if (row[0] < 1 || row[1] < 1 || col[0] < 0 || col[1] < 0)')
       && content.includes('var hasHeader = arguments.length > 3 ? arguments[3] : undefined;')
       && content.includes('function unquoteSheetNameForFormula(rawName)')
-      && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet)')
+      && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet, luckysheetfile)')
       && content.includes('function recalcAffectedFormulasAfterRowCol(ctx, affectedFormulas)')
       && content.includes('var MAX_INSERT_ROWS = 1048576;')
       && content.includes('var MAX_INSERT_COLS = 16384;')
@@ -396,7 +396,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
-      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)')
+      && content.includes('function resolveThreeDRange(ctx, txt)')
+      && content.includes('function extractGetCellDataRefs(expr, cellRangeFunction)')
+      && !content.includes('if (THREE_D_SHEET_REF_REGEXP.test(txt))')
+      && !content.includes('catch (_unused) {}'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -448,6 +452,7 @@ for (const dir of ['es', 'lib']) {
   check(
     gpSrc.includes('yy.toFormulaError')
       && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && gpSrc.includes('var threeDSheetName =')
       && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
       && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
@@ -456,13 +461,16 @@ for (const dir of ['es', 'lib']) {
   const parserSrc = existsSync(parserFile) ? readText(parserFile) : ''
   check(
     parserSrc.includes('upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL"')
-      && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"'),
+      && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"')
+      && parserSrc.includes('endCell.sheetName = resolvedEndSheetName;')
+      && !parserSrc.includes('if (endSheetName != null && startSheetName != endSheetName)'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
   const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
   check(
-    cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+    cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && cellSrc.includes('function splitSheetRangeName(sheetNameStr)'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
 }
