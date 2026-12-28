@@ -13,6 +13,7 @@ pub(super) async fn execute_delegation(
         runtime,
         window,
         run_id,
+        instance_id,
         ..
     } = context;
     let fail = |message: &str| json!({ "success": false, "error": message });
@@ -46,7 +47,7 @@ pub(super) async fn execute_delegation(
         Err(error) => return Ok(fail(&error.message)),
     };
 
-    let delegation_index = {
+    {
         let mut counters = capability.counters.lock();
         if counters.delegations >= MAX_DELEGATIONS_PER_RUN {
             return Ok(fail(&format!(
@@ -54,8 +55,7 @@ pub(super) async fn execute_delegation(
             )));
         }
         counters.delegations += 1;
-        counters.delegations
-    };
+    }
 
     let mut delegated = AgentCollaborationEvent::new(run_id, "agent-delegated");
     delegated.from_agent_id = Some(caller.id.clone());
@@ -63,7 +63,7 @@ pub(super) async fn execute_delegation(
     delegated.to_agent_id = Some(target.id.clone());
     delegated.to_agent_name = Some(target.name.clone());
     delegated.content = Some(task.clone());
-    runtime.emit_event(window, &delegated)?;
+    runtime.emit_event(window, instance_id, &delegated)?;
 
     let child_prompt = format!(
         "Your peer Agent \"{from}\" ({provider}/{model}) delegated a sub-task to you within a larger collaboration. Complete it from your assigned role; use document tools only when the sub-task requires a real edit. Return your result as your final reply.\n\nSub-task:\n{task}",
@@ -89,7 +89,7 @@ pub(super) async fn execute_delegation(
                 content: child_prompt,
                 attachments: None,
             }],
-            conversation_id: format!("{run_id}:delegate:{delegation_index}:{}", target.id),
+            conversation_id: delegated_conversation_id(run_id, &target.id),
             allow_document_tools: true,
             // A chain that reaches the depth limit becomes a leaf invocation.
             delegation: (child_chain.len() < MAX_DELEGATION_DEPTH).then_some(child_capability),
@@ -101,6 +101,7 @@ pub(super) async fn execute_delegation(
         runtime,
         window.label(),
         run_id,
+        instance_id,
         &target,
         &capability.counters,
         child_result,
@@ -111,10 +112,12 @@ pub(super) async fn execute_delegation(
 /// Settles one child delegation outcome: records completed results, propagates
 /// cancellation, or records non-cancelled failures and emits a scoped `"error"`
 /// event before returning a recoverable `success:false` tool result.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn settle_delegation_result(
     runtime: &AgentRuntime,
     window_label: &str,
     run_id: &str,
+    instance_id: u64,
     target: &AgentConfig,
     counters: &Mutex<DelegationCounters>,
     child_result: AppResult<AgentTaskResult>,
@@ -144,7 +147,14 @@ pub(super) fn settle_delegation_result(
             }))
         }
         Err(error) if error.code == codes::CANCELLED || is_cancelled => {
-            Err(provider::cancelled_error())
+            let cancelled = provider::cancelled_error();
+            let reason = if error.code == codes::CANCELLED {
+                error.message
+            } else {
+                cancelled.message.clone()
+            };
+            counters.lock().failures.push((target.id.clone(), reason));
+            Err(cancelled)
         }
         Err(error) => {
             counters
@@ -153,7 +163,7 @@ pub(super) fn settle_delegation_result(
                 .push((target.id.clone(), error.message.clone()));
             let mut event = AgentCollaborationEvent::new(run_id, "error").for_agent(target);
             event.error = Some(error.message.clone());
-            runtime.emit_event_for_window(window_label, &event)?;
+            runtime.emit_event_for_window(window_label, instance_id, &event)?;
             Ok(json!({ "success": false, "error": error.message }))
         }
     }
@@ -235,4 +245,40 @@ pub(super) fn delegation_protocol_text(
         ));
     }
     protocol
+}
+
+fn delegated_conversation_id(run_id: &str, target_agent_id: &str) -> String {
+    format!("{run_id}:delegate:{target_agent_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegated_conversation_id_and_prompt_cache_key_stay_stable_across_repeated_delegations() {
+        let run_id = "run-delegate-1";
+        let target_id = "reviewer";
+        let other_target_id = "editor";
+
+        let first_conversation_id = delegated_conversation_id(run_id, target_id);
+        let second_conversation_id = delegated_conversation_id(run_id, target_id);
+        let other_target_conversation_id = delegated_conversation_id(run_id, other_target_id);
+        let other_run_conversation_id = delegated_conversation_id("run-delegate-2", target_id);
+
+        assert_eq!(first_conversation_id, "run-delegate-1:delegate:reviewer");
+        assert_eq!(first_conversation_id, second_conversation_id);
+        assert_eq!(
+            provider::prompt_cache_key("openai", "gpt-5", &first_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &second_conversation_id)
+        );
+        assert_ne!(
+            provider::prompt_cache_key("openai", "gpt-5", &first_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &other_target_conversation_id)
+        );
+        assert_ne!(
+            provider::prompt_cache_key("openai", "gpt-5", &first_conversation_id),
+            provider::prompt_cache_key("openai", "gpt-5", &other_run_conversation_id)
+        );
+    }
 }
