@@ -4,7 +4,6 @@ import '../word-editor.css'
 import '../word-color-picker.css'
 import { SuperDocEditor } from '@superdoc-dev/react'
 import { MousePointer2 } from 'lucide-react'
-import DOMPurify from 'dompurify'
 import type { DocumentMode, Editor, SuperDocInstance } from '@superdoc-dev/react'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
@@ -16,18 +15,37 @@ import {
   normalizeWheelZoomDelta,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isImeComposing } from '@/lib/ime'
+import { isImeComposing, isImeCompositionActive } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isSamePath } from '@/lib/path'
 import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
-import { createWordDirtyState } from './word-dirty-state'
+import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
+import {
+  executeWordMenuCutFallback,
+  executeWordMenuPasteFallback,
+  pastePlainTextIntoWordEditor,
+  type WordClipboardEditorLike,
+} from './word-clipboard'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
-import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../utils/save-conflict'
+import {
+  beginPendingConflictReload,
+  cancelPendingConflictReload,
+  checkSaveConflict,
+  rejectPendingConflictReload,
+  resolvePendingConflictReload,
+  type FileBaselineStat,
+  type PendingConflictReload,
+  type SaveConflictDecision,
+} from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
+import { confirmDialog } from '@/platform/dialogs'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import {
@@ -71,6 +89,7 @@ import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
   WordViewStatusBar,
+  sanitizeWordAlternateViewHtml,
   type WordOutlineItem,
   type WordViewMode,
   type WordViewSnapshot,
@@ -85,8 +104,73 @@ const CONVERTER_ERROR_CODES = new Set([
   'conversion-failed',
 ])
 
+type WordLoadError =
+  | 'dependency-missing'
+  | 'timeout'
+  | 'file-too-large'
+  | 'conversion-failed'
+  | 'document'
+  | null
+
+export interface PopoverPollRafStore {
+  findReplace: number | null
+  linkPopover: number | null
+}
+
+export function cancelPopoverRafSlot(
+  store: PopoverPollRafStore,
+  slot: keyof PopoverPollRafStore,
+): void {
+  const pendingId = store[slot]
+  if (pendingId !== null) {
+    cancelAnimationFrame(pendingId)
+    store[slot] = null
+  }
+}
+
+export function cancelAllPopoverRafPolls(store: PopoverPollRafStore): void {
+  cancelPopoverRafSlot(store, 'findReplace')
+  cancelPopoverRafSlot(store, 'linkPopover')
+}
+
+export function startPopoverRafPoll(
+  store: PopoverPollRafStore,
+  slot: keyof PopoverPollRafStore,
+  maxAttempts: number,
+  tryResolve: () => boolean,
+): void {
+  cancelPopoverRafSlot(store, slot)
+  let attempts = 0
+  const poll = () => {
+    store[slot] = null
+    if (tryResolve()) return
+    attempts += 1
+    if (attempts < maxAttempts) {
+      store[slot] = requestAnimationFrame(poll)
+    }
+  }
+  store[slot] = requestAnimationFrame(poll)
+}
+
 function isLegacyWordFile(filePath: string): boolean {
   return LEGACY_WORD_EXTENSIONS.has(getExtension(filePath))
+}
+
+function classifyWordLoadError(filePath: string, error: unknown): Exclude<WordLoadError, null> {
+  const appError = AppError.from(error)
+  if (isLegacyWordFile(filePath) && CONVERTER_ERROR_CODES.has(appError.code)) {
+    return appError.code as Exclude<WordLoadError, 'document' | null>
+  }
+  return 'document'
+}
+
+/**
+ * Bridge identity must stay bound to the active tab's original open path
+ * (e.g. .doc / .odt) so AgentSidebar's beginRun target matches, while
+ * savePathRef keeps the rewritten .docx Save As target.
+ */
+export function resolveWordBridgePath(filePath: string): string {
+  return filePath
 }
 
 function formatWordConverterErrorDetail(error: unknown): string {
@@ -103,6 +187,7 @@ interface WordEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
@@ -358,10 +443,6 @@ function isEditableFormControl(target: EventTarget | null): boolean {
   return Boolean(target.closest('input, textarea, select, [data-shortcut-recorder]'))
 }
 
-function hasOpenModalDialog(): boolean {
-  return Boolean(globalThis.document.querySelector('[role="dialog"][aria-modal="true"]'))
-}
-
 function isUnrelatedPanelTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false
   return Boolean(
@@ -454,11 +535,6 @@ function isImeComposingKeyEvent(event: KeyboardEvent): boolean {
   return isImeComposing(event) || event.key === 'Dead'
 }
 
-// Start fetching & parsing the lazy SuperDoc engine chunk as soon as WordEditor
-// loads so it overlaps with Rust document preparation and font enumeration
-// instead of waiting serially until <SuperDocEditor> mounts.
-void import('superdoc').catch(() => {})
-
 function clampWordPercent(value: number): number {
   return Math.min(500, Math.max(10, Math.round(value)))
 }
@@ -525,7 +601,7 @@ function focusFindReplaceInputs(surface: Element, expandReplace: boolean): void 
   }
 }
 
-export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint, onRegisterShortcuts }: WordEditorProps) {
+export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSuccess, onRegisterSave, onRegisterPrint, onRegisterShortcuts }: WordEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const { zoom, setZoomPercent } = useDocumentZoom()
@@ -534,11 +610,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [totalPages, setTotalPages] = useState<number | null>(null)
   const savePathRef = useRef(filePath)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
-  const isComposingRef = useRef(false)
   // Stat of the file as last loaded/saved; compared before overwriting to
   // detect an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
-  const pendingConflictReloadRef = useRef<string | null>(null)
+  const pendingConflictReloadRef = useRef<PendingConflictReload | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
   const [loadedDocument, setLoadedDocument] = useState<{
     path: string
@@ -553,7 +628,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const documentRef = useRef<File | null>(null)
   documentRef.current = document
   const activeExportRef = useRef<ActiveWordExport | null>(null)
-  const [error, setError] = useState<'document' | 'legacy' | null>(null)
+  const [error, setError] = useState<WordLoadError>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
   const [documentMode, setDocumentMode] = useState<DocumentMode>('editing')
@@ -573,6 +648,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const dirtyStateRef = useRef(createWordDirtyState())
   const onDirtyRef = useRef(onDirty)
   onDirtyRef.current = onDirty
+  const onDirtyChangeRef = useRef(onDirtyChange)
+  onDirtyChangeRef.current = onDirtyChange
   const languageRef = useRef<LanguageCode>(language)
   languageRef.current = language
   const userRef = useRef({ name: t('wordEditor.user'), email: 'user@local' })
@@ -588,6 +665,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const isReadyRef = useRef(false)
   const activeLoadKeyRef = useRef<string | null>(null)
   const initGateTimerRef = useRef<number | null>(null)
+  const popoverPollRafIdsRef = useRef<PopoverPollRafStore>({
+    findReplace: null,
+    linkPopover: null,
+  })
   const editorRootRef = useRef<HTMLDivElement | null>(null)
   const [agentPointer, setAgentPointer] = useState<{ label: string; left: number; top: number } | null>(null)
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
@@ -599,7 +680,52 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [eyeCare, setEyeCare] = useState(false)
   const [viewSnapshot, setViewSnapshot] = useState<WordViewSnapshot>({ html: '', outline: [] })
   const [insertTableDialogOpen, setInsertTableDialogOpen] = useState(false)
+  const insertTableFocusRafRef = useRef<number | null>(null)
+  const insertTableFocusDisposedRef = useRef(false)
   const outlineNavTokenRef = useRef(0)
+
+  useEffect(() => {
+    insertTableFocusDisposedRef.current = false
+    return () => {
+      insertTableFocusDisposedRef.current = true
+      if (insertTableFocusRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(insertTableFocusRafRef.current)
+        insertTableFocusRafRef.current = null
+      }
+    }
+  }, [])
+
+  const restoreInsertTableEditorFocus = useCallback((targetEditor: Editor) => {
+    if (insertTableFocusDisposedRef.current) return
+    const rec = targetEditor as unknown as {
+      isDestroyed?: boolean
+      commands?: { focus?: () => unknown }
+      view?: { focus?: () => void; isDestroyed?: boolean; dom?: HTMLElement | null }
+    }
+    if (rec.isDestroyed || rec.view?.isDestroyed) return
+    if (rec.view?.dom && !rec.view.dom.isConnected) return
+    try {
+      if (typeof rec.commands?.focus === 'function') rec.commands.focus()
+      else rec.view?.focus?.()
+    } catch (err) {
+      console.warn('[WordEditor] restore focus after insertTable failed:', err)
+    }
+  }, [])
+
+  const scheduleInsertTableEditorFocus = useCallback((targetEditor: Editor) => {
+    if (insertTableFocusDisposedRef.current) return
+    if (typeof requestAnimationFrame === 'function') {
+      if (insertTableFocusRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(insertTableFocusRafRef.current)
+      }
+      insertTableFocusRafRef.current = requestAnimationFrame(() => {
+        insertTableFocusRafRef.current = null
+        restoreInsertTableEditorFocus(targetEditor)
+      })
+    } else {
+      queueMicrotask(() => restoreInsertTableEditorFocus(targetEditor))
+    }
+  }, [restoreInsertTableEditorFocus])
 
   const armDirtyTracking = useCallback(() => {
     if (!isReadyRef.current || isInitializedRef.current) return
@@ -610,15 +736,28 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     isInitializedRef.current = true
   }, [])
 
+  const isViewingMode = useCallback((): boolean => documentModeRef.current === 'viewing', [])
+  const canMutateDocument = useCallback(
+    (): boolean => !isViewingMode() && viewModeRef.current === 'page' && !hasOpenModalDialog(),
+    [isViewingMode],
+  )
+
+  useEffect(() => {
+    documentBridge.setWordDocumentMode(documentMode)
+    if (documentMode === 'viewing') {
+      setInsertTableDialogOpen(false)
+    }
+  }, [documentMode, editorInstance, superdocInstance])
+
   handleAddCommentRef.current = () => {
     const inst = instanceRef.current
-    if (!inst || documentModeRef.current === 'viewing') return
+    if (!inst || isViewingMode()) return
     armDirtyTracking()
     // Defer past the toolbar button's click event bubble; SuperDoc's comment
     // composer mounts with a document click-outside listener that otherwise
     // catches this same click and immediately cancels the pending comment.
     window.setTimeout(() => {
-      if (instanceRef.current !== inst || documentModeRef.current === 'viewing') return
+      if (instanceRef.current !== inst || isViewingMode()) return
       const commentsStore = (inst as unknown as {
         commentsStore?: { showAddComment?: (superdoc: SuperDocInstance) => unknown } | null
       }).commentsStore
@@ -630,9 +769,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     if (!editor) return
     try {
       const info = editor.doc.info({})
-      const html = DOMPurify.sanitize(editor.doc.getHtml({}), {
-        FORBID_TAGS: ['script', 'style'],
-      })
+      const html = sanitizeWordAlternateViewHtml(editor.doc.getHtml({}))
       const doc = (editor as unknown as { state?: { doc?: ProseMirrorNodeLike } }).state?.doc
       const docHeadings = collectDocHeadings(doc)
       setViewSnapshot({
@@ -773,20 +910,22 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
       ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
     const scrollOptions = { block: 'center' as const, behavior: 'auto' as const }
+    let scrolled = false
     if (typeof presentation?.scrollToPositionAsync === 'function') {
       try {
-        await presentation.scrollToPositionAsync(clamped, scrollOptions)
+        scrolled = Boolean(await presentation.scrollToPositionAsync(clamped, scrollOptions))
       } catch {
         /* Fall back to direct coords lookup when async presentation scroll fails. */
       }
       if (isStale?.()) return null
     } else if (typeof presentation?.scrollToPosition === 'function') {
       try {
-        presentation.scrollToPosition(clamped, scrollOptions)
+        scrolled = Boolean(presentation.scrollToPosition(clamped, scrollOptions))
       } catch {
         /* Fall back to direct coords lookup when presentation scroll fails. */
       }
     }
+    if (scrolled) return null
     return locateAgentOffsetSync(clamped)
   }
 
@@ -806,11 +945,15 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
       if (event.engine !== 'superdoc' || !event.operationId) return
-      if (event.type !== 'operation-prepared' && event.type !== 'operation-applied') return
+      if (
+        event.type !== 'operation-prepared'
+        && event.type !== 'operation-applied'
+        && event.type !== 'cursor-moved'
+      ) return
 
       const hasOffset = typeof event.position?.offset === 'number' && Number.isFinite(event.position.offset)
       if (event.type === 'operation-prepared' && !hasOffset) return
-      if (event.type === 'operation-applied' && !hasOffset && !event.text) return
+      if ((event.type === 'operation-applied' || event.type === 'cursor-moved') && !hasOffset && !event.text) return
 
       const token = ++locateToken
       const isStale = () => disposed || locateToken !== token
@@ -908,18 +1051,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const onDirectEdit = (event: Event) => {
       if (isEditorDomTarget(event.target)) armDirtyTracking()
     }
-    const onCompositionStart = (event: Event) => {
-      if (isEditorDomTarget(event.target)) isComposingRef.current = true
-    }
-    const onCompositionEnd = () => {
-      isComposingRef.current = false
-    }
-    const onBlur = (event: Event) => {
-      if (isEditorDomTarget(event.target)) isComposingRef.current = false
-    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (!isEditorDomTarget(event.target)) return
-      if (isComposingRef.current || isImeComposingKeyEvent(event)) return
+      if (isImeComposingKeyEvent(event)) return
       if (NON_EDIT_KEYS.has(event.key)) return
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const key = event.key.toLowerCase()
@@ -936,20 +1070,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     globalThis.document.addEventListener('paste', onDirectEdit, true)
     globalThis.document.addEventListener('cut', onDirectEdit, true)
     globalThis.document.addEventListener('drop', onDirectEdit, true)
-    globalThis.document.addEventListener('compositionstart', onCompositionStart, true)
-    globalThis.document.addEventListener('compositionend', onCompositionEnd, true)
-    globalThis.document.addEventListener('blur', onBlur, true)
     globalThis.document.addEventListener('keydown', onKeyDown, true)
     globalThis.document.addEventListener('pointerdown', onToolbarAction, true)
     return () => {
-      isComposingRef.current = false
       globalThis.document.removeEventListener('beforeinput', onDirectEdit, true)
       globalThis.document.removeEventListener('paste', onDirectEdit, true)
       globalThis.document.removeEventListener('cut', onDirectEdit, true)
       globalThis.document.removeEventListener('drop', onDirectEdit, true)
-      globalThis.document.removeEventListener('compositionstart', onCompositionStart, true)
-      globalThis.document.removeEventListener('compositionend', onCompositionEnd, true)
-      globalThis.document.removeEventListener('blur', onBlur, true)
       globalThis.document.removeEventListener('keydown', onKeyDown, true)
       globalThis.document.removeEventListener('pointerdown', onToolbarAction, true)
     }
@@ -974,9 +1101,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return installWordTablePicker({
       language,
       getEditor: () => resolveWordEditor(editorRef.current, instanceRef.current ?? superdocInstance),
-      onOpenCustomDialog: () => setInsertTableDialogOpen(true),
+      onOpenCustomDialog: () => {
+        if (!isViewingMode()) setInsertTableDialogOpen(true)
+      },
     })
-  }, [editorInstance, language, superdocInstance])
+  }, [editorInstance, isViewingMode, language, superdocInstance])
 
   // Word 对齐方式下拉高对比度状态同步与消除白框
   useEffect(() => {
@@ -1007,9 +1136,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // initialization updates don't immediately mark the file dirty.
     isInitializedRef.current = false
     isReadyRef.current = false
-    dirtyStateRef.current.reset()
-    if (pendingConflictReloadRef.current !== filePath) {
-      pendingConflictReloadRef.current = null
+    if (pendingConflictReloadRef.current?.filePath !== filePath) {
+      cancelPendingConflictReload(pendingConflictReloadRef, {
+        preserveFilePath: filePath,
+        reason: 'Conflict reload cancelled due to file switch',
+      })
+      dirtyStateRef.current.reset()
     }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
@@ -1030,7 +1162,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         // Capture the on-disk stat (F5 conflict detection) in parallel with preparing the Word bytes.
         const [openStat, wordFile] = await Promise.all([
           desktopApi.files.stat(filePath),
-          readWordBuffer(filePath),
+          readWordBuffer(filePath, { skipCache: true }),
         ])
         if (cancelled) return
         if (openStat.exists) baselineStatRef.current = openStat
@@ -1054,11 +1186,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
         if (!cancelled) {
-          if (pendingConflictReloadRef.current === filePath) {
-            pendingConflictReloadRef.current = null
-          }
+          rejectPendingConflictReload(pendingConflictReloadRef, filePath, err)
           setErrorDetail(formatWordConverterErrorDetail(err))
-          setError(isLegacy ? 'legacy' : 'document')
+          setError(classifyWordLoadError(filePath, err))
         }
       }
     }
@@ -1069,7 +1199,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
       isReadyRef.current = false
       isInitializedRef.current = false
-      dirtyStateRef.current.reset()
+      if (pendingConflictReloadRef.current?.filePath !== filePath) {
+        dirtyStateRef.current.reset()
+      }
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
         initGateTimerRef.current = null
@@ -1082,6 +1214,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       documentBridge.clear()
     }
   }, [clearViewSnapshotTimer, filePath, reloadToken])
+
+  useEffect(() => () => {
+    cancelPendingConflictReload(pendingConflictReloadRef, {
+      reason: 'Conflict reload cancelled because editor unmounted',
+    })
+  }, [])
 
   // 缩放走 SuperDoc 原生 API：外部 CSS zoom 会破坏它的指针坐标换算（无法编辑）
   const zoomRef = useRef(zoom)
@@ -1253,44 +1391,6 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
   }, [applyZoomWithAnchor])
 
-  // Word 自管快捷键（Ctrl+=, Ctrl+-, Ctrl+0, NumpadAdd/Subtract/0, Ctrl++）以视口中心为焦点平稳缩放
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
-      if (isComposingRef.current || isImeComposingKeyEvent(e)) return
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
-      if (hasOpenModalDialog()) return
-      if (isUnrelatedPanelTarget(e.target)) return
-      if (isEditableFormControl(e.target)) return
-      const isZoomIn = e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd'
-      const isZoomOut = e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract'
-      const isZoomReset = !e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')
-
-      if (isZoomIn) {
-        e.preventDefault()
-        e.stopPropagation()
-        const currentPercent = Math.round(zoomRef.current * 100)
-        applyZoomWithAnchor(clampWordPercent(currentPercent + 10))
-        return
-      }
-      if (isZoomOut) {
-        e.preventDefault()
-        e.stopPropagation()
-        const currentPercent = Math.round(zoomRef.current * 100)
-        applyZoomWithAnchor(clampWordPercent(currentPercent - 10))
-        return
-      }
-      if (isZoomReset) {
-        e.preventDefault()
-        e.stopPropagation()
-        applyZoomWithAnchor(100)
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [applyZoomWithAnchor])
-
   /**
    * Word 表格拖动调整大小后的撤销/重做修复。
    *
@@ -1324,7 +1424,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isComposingRef.current || isImeComposingKeyEvent(e)) return
+      if (isImeComposingKeyEvent(e)) return
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
       if (viewModeRef.current !== 'page' || hasOpenModalDialog()) return
       if (!isInsideWordCanvas(e.target)) return
@@ -1335,6 +1435,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         || ((e.key === 'z' || e.key === 'Z') && e.shiftKey)
 
       if (!isUndo && !isRedo) return
+
+      if (isViewingMode()) {
+        e.preventDefault()
+        e.stopPropagation()
+        return
+      }
 
       const activeEditor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
       if ((activeEditor as { view?: { composing?: boolean } } | null)?.view?.composing) return
@@ -1363,18 +1469,28 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
 
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [editorInstance, superdocInstance])
+  }, [editorInstance, isViewingMode, superdocInstance])
 
-  // Track the last non-menu focused element so top-bar Edit menu clicks do not
-  // steal actions intended for Agent Chat, Search, or modal inputs.
+  // Track the last non-menu focused/clicked element so top-bar Edit menu clicks do not
+  // steal actions intended for Agent Chat, Search, or modal inputs — AND clear stale
+  // external focus when clicking back onto the non-focusable Viewing canvas.
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       if (!(event.target instanceof Element)) return
       if (isAppMenuTarget(event.target)) return
       lastNonMenuFocusRef.current = event.target
     }
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Element)) return
+      if (isAppMenuTarget(event.target)) return
+      lastNonMenuFocusRef.current = event.target
+    }
     globalThis.document.addEventListener('focusin', onFocusIn, true)
-    return () => globalThis.document.removeEventListener('focusin', onFocusIn, true)
+    globalThis.document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      globalThis.document.removeEventListener('focusin', onFocusIn, true)
+      globalThis.document.removeEventListener('pointerdown', onPointerDown, true)
+    }
   }, [])
 
   // Register Word Edit-menu command bridge (Undo, Redo, Cut, Copy, Paste, Select All).
@@ -1423,10 +1539,17 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         }
       }
 
+      if (
+        isViewingMode()
+        && (action === 'undo' || action === 'redo' || action === 'cut' || action === 'paste')
+      ) {
+        return true
+      }
+
       const cmds = activeEditor.commands
 
       if (action === 'undo' || action === 'redo') {
-        if (isComposingRef.current || activeEditor.view?.composing) return false
+        if (isImeCompositionActive() || activeEditor.view?.composing) return false
         focusWordEditor(activeEditor)
         armDirtyTracking()
         const fn = cmds?.[action]
@@ -1492,20 +1615,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           /* fall through to direct ProseMirror deletion */
         }
         if (activeEditor.state?.doc === beforeDoc) {
-          if (selectedText) {
-            void navigator.clipboard?.writeText?.(selectedText).catch(() => {})
-          }
-          if (typeof cmds?.deleteSelection === 'function') {
-            try {
-              cmds.deleteSelection()
-            } catch {
-              if (activeEditor.state?.tr && activeEditor.view?.dispatch) {
-                activeEditor.view.dispatch(activeEditor.state.tr.deleteSelection().scrollIntoView())
-              }
-            }
-          } else if (activeEditor.state?.tr && activeEditor.view?.dispatch) {
-            activeEditor.view.dispatch(activeEditor.state.tr.deleteSelection().scrollIntoView())
-          }
+          const capturedLoadKey = activeLoadKeyRef.current
+          void executeWordMenuCutFallback({
+            selectedText,
+            isCurrent: () => activeLoadKeyRef.current === capturedLoadKey,
+            getEditor: () => resolveWordEditor(
+              editorRef.current ?? editorInstance,
+              instanceRef.current ?? superdocInstance,
+            ) as WordClipboardEditorLike | null,
+            armDirtyTracking,
+            focusEditor: (editor) => focusWordEditor(editor as WordCommandEditor),
+            onError: showPasteHint,
+            errorMessage: t('errors.clipboard-write-failed'),
+          })
+          return true
         }
         focusWordEditor(activeEditor)
         return true
@@ -1527,123 +1650,18 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         }
 
         const capturedLoadKey = activeLoadKeyRef.current
-        const hint = options?.pasteHint ?? 'Press Ctrl+V to paste'
-        void (async () => {
-          // Prefer rich HTML/image clipboard via synthetic ClipboardEvent('paste')
-          // so ProseMirror/SuperDoc preserves formatting and inline images (#297).
-          if (
-            typeof navigator !== 'undefined'
-            && typeof navigator.clipboard?.read === 'function'
-            && typeof DataTransfer !== 'undefined'
-            && typeof ClipboardEvent !== 'undefined'
-          ) {
-            try {
-              const items = await navigator.clipboard.read()
-              if (activeLoadKeyRef.current !== capturedLoadKey) return
-              let html: string | null = null
-              let text: string | null = null
-              const images: File[] = []
-              for (const item of items) {
-                for (const type of item.types) {
-                  try {
-                    if (type === 'text/html') {
-                      const val = await (await item.getType(type)).text()
-                      if (val) html = html ? `${html}${val}` : val
-                    } else if (type === 'text/plain') {
-                      const val = await (await item.getType(type)).text()
-                      if (val) text = text ? `${text}${val}` : val
-                    } else if (type.startsWith('image/')) {
-                      const blob = await item.getType(type)
-                      const ext = type.slice('image/'.length).split(';')[0]?.replace(/[^a-z0-9+.-]/gi, '').toLowerCase() || 'png'
-                      images.push(new File([blob], `pasted-image-${images.length + 1}.${ext}`, { type }))
-                    }
-                  } catch {
-                    /* ignore individual unreadable MIME entries */
-                  }
-                }
-              }
-              if (activeLoadKeyRef.current !== capturedLoadKey) return
-              if (html || images.length > 0) {
-                const currentEditor = resolveWordEditor(
-                  editorRef.current ?? editorInstance,
-                  instanceRef.current ?? superdocInstance,
-                ) as WordCommandEditor | null
-                const dom = currentEditor?.view?.dom
-                if (currentEditor && dom) {
-                  focusWordEditor(currentEditor)
-                  armDirtyTracking()
-                  const docBeforeRich = currentEditor.state?.doc
-                  const dataTransfer = new DataTransfer()
-                  if (html) dataTransfer.setData('text/html', html)
-                  if (text) dataTransfer.setData('text/plain', text)
-                  for (const image of images) dataTransfer.items.add(image)
-                  const pasteEvent = new ClipboardEvent('paste', {
-                    bubbles: true,
-                    cancelable: true,
-                    clipboardData: dataTransfer,
-                  })
-                  const notCanceled = dom.dispatchEvent(pasteEvent)
-                  if ((!notCanceled || pasteEvent.defaultPrevented) && currentEditor.state?.doc !== docBeforeRich) {
-                    focusWordEditor(currentEditor)
-                    return
-                  }
-                }
-              }
-            } catch {
-              /* Fall back to plain-text clipboard read below. */
-            }
-          }
-
-          const read = await readClipboardText()
-          if (activeLoadKeyRef.current !== capturedLoadKey) return
-          if (!read.ok) {
-            showPasteHint(hint)
-            return
-          }
-          if (!read.text) return
-
-          const currentEditor = resolveWordEditor(
+        const hint = options?.pasteHint ?? t('menu.pasteHint')
+        void executeWordMenuPasteFallback({
+          hint,
+          isCurrent: () => activeLoadKeyRef.current === capturedLoadKey && canMutateDocument(),
+          getEditor: () => resolveWordEditor(
             editorRef.current ?? editorInstance,
             instanceRef.current ?? superdocInstance,
-          ) as WordCommandEditor | null
-          if (!currentEditor) return
-          focusWordEditor(currentEditor)
-          armDirtyTracking()
-
-          const docBeforeInsert = currentEditor.state?.doc
-          let inserted = false
-          const isSingleLine = !/[\r\n]/.test(read.text)
-          if (isSingleLine && currentEditor.state?.tr && currentEditor.view?.dispatch) {
-            try {
-              const sel = currentEditor.state.selection
-              const tr = sel
-                ? currentEditor.state.tr.insertText(read.text, sel.from, sel.to)
-                : currentEditor.state.tr.insertText(read.text)
-              currentEditor.view.dispatch(tr.scrollIntoView())
-              inserted = currentEditor.state?.doc !== docBeforeInsert
-            } catch {
-              inserted = false
-            }
-          }
-          if (!inserted) {
-            try {
-              if (typeof currentEditor.commands?.insertContent === 'function') {
-                const result = currentEditor.commands.insertContent(read.text, { contentType: 'text' })
-                inserted = result !== false && currentEditor.state?.doc !== docBeforeInsert
-              }
-            } catch {
-              inserted = false
-            }
-          }
-          if (!inserted && currentEditor.state?.tr && currentEditor.view?.dispatch) {
-            const sel = currentEditor.state.selection
-            const tr = sel
-              ? currentEditor.state.tr.insertText(read.text, sel.from, sel.to)
-              : currentEditor.state.tr.insertText(read.text)
-            currentEditor.view.dispatch(tr.scrollIntoView())
-          }
-          focusWordEditor(currentEditor)
-        })()
+          ) as WordClipboardEditorLike | null,
+          armDirtyTracking,
+          focusEditor: (editor) => focusWordEditor(editor as WordCommandEditor),
+          onHint: showPasteHint,
+        })
         return true
       }
 
@@ -1654,13 +1672,20 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     return () => {
       documentBridge.setWordEditHandler(null)
     }
-  }, [armDirtyTracking, editorInstance, superdocInstance])
+  }, [armDirtyTracking, canMutateDocument, editorInstance, isViewingMode, superdocInstance, t])
+
+  const readWordDocFingerprint = useCallback((): string | null => {
+    const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+    const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
+    return fingerprintWordDoc(doc)
+  }, [])
 
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
     const instance = instanceRef.current
     if (!instance) return Promise.resolve()
     const save = saveChainRef.current.then(async () => {
       if (instanceRef.current !== instance) return
+      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const sourceDocument = documentRef.current
       const blob = await exportWordDocumentForSave({
@@ -1680,13 +1705,14 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
           filePath,
           baseline: baselineStatRef.current,
           stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
+          confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
         })
         if (instanceRef.current !== instance) return
         if (decision === 'reload') {
-          pendingConflictReloadRef.current = filePath
+          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           setReloadToken((value) => value + 1)
+          await pendingReload.promise
           return
         }
       }
@@ -1701,39 +1727,46 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         || (isLegacySource && target === resolveSavePathForWord(filePath))
       ) {
         const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
-        const selected = await desktopApi.files.selectSaveFile(defaultName)
+        const selected = await selectGuardedSaveAsPath(defaultName, filePath)
         if (instanceRef.current !== instance) return
         if (!selected) {
           if (mode === 'save-as') return
           throw new Error(t('errors.cancelled'))
         }
-        target = selected.path
+        target = selected
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
       await saveFileBuffer(target, bytes)
       if (instanceRef.current !== instance) return
-      savePathRef.current = target
-      // Our write becomes the new conflict baseline. Never fail an already
-      // completed save if the follow-up stat call fails.
+      const previousBaselineStat = baselineStatRef.current
+      let nextBaselineStat: FileBaselineStat | null = null
+      // Our write becomes the new conflict baseline once committed. Never fail
+      // an already completed save if the follow-up stat call fails.
       try {
         const nextStat = await desktopApi.files.stat(target)
-        if (instanceRef.current === instance) baselineStatRef.current = nextStat
+        if (instanceRef.current !== instance) return
+        nextBaselineStat = nextStat.exists ? nextStat : null
       } catch (err) {
         console.warn('[WordEditor] post-save stat failed:', err)
-        if (instanceRef.current === instance) baselineStatRef.current = null
+        if (instanceRef.current !== instance) return
+        nextBaselineStat = null
       }
-      if (instanceRef.current !== instance) return
+      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       if (!isSamePath(target, filePath)) {
         if (dirtyStateRef.current.hasEditsSince(saveEpoch)) {
+          baselineStatRef.current = previousBaselineStat
           onDirtyRef.current()
           return
         }
+        savePathRef.current = target
+        baselineStatRef.current = nextBaselineStat
         dirtyStateRef.current.completeSave(saveEpoch)
         onSaveSuccess(target)
         setCurrentFile(target)
         return
       }
+      baselineStatRef.current = nextBaselineStat
       if (dirtyStateRef.current.completeSave(saveEpoch)) {
         onSaveSuccess(target)
       } else {
@@ -1743,7 +1776,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
     return save
-  }, [filePath, onSaveSuccess, setCurrentFile, t])
+  }, [filePath, onSaveSuccess, readWordDocFingerprint, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(() => enqueueWordSave('save'))
@@ -1751,8 +1784,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   }, [enqueueWordSave, onRegisterSave])
 
   useEffect(
-    () => registerDocumentDirtyProbe(filePath, () => dirtyStateRef.current.isDirty()),
-    [filePath],
+    () => registerDocumentDirtyProbe(filePath, () => {
+      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
+      return dirtyStateRef.current.isDirty()
+    }),
+    [filePath, readWordDocFingerprint],
   )
 
   // Print lifecycle: un-virtualize all SuperDoc pages before print and restore on afterprint.
@@ -1780,11 +1816,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const getActiveEditor = (): Editor | null =>
       resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
 
-    const canRunEditingCommand = (): boolean =>
-      viewModeRef.current === 'page' && !hasOpenModalDialog()
+    const canRunEditingCommand = (): boolean => canMutateDocument()
 
     const canRunZoomShortcut = (): boolean => {
-      if (hasOpenModalDialog() || isComposingRef.current) return false
+      if (hasOpenModalDialog() || isImeCompositionActive()) return false
       const activeEl = globalThis.document.activeElement
       if (isUnrelatedPanelTarget(activeEl) || isEditableFormControl(activeEl)) return false
       return true
@@ -1794,6 +1829,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       if (hasOpenModalDialog()) return false
       const existing = globalThis.document.querySelector('.sd-find-replace')
       if (existing) {
+        cancelPopoverRafSlot(popoverPollRafIdsRef.current, 'findReplace')
         focusFindReplaceInputs(existing, expandReplace)
         return true
       }
@@ -1809,6 +1845,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         superdocRoot.tabIndex = -1
       }
       focusTarget.focus({ preventScroll: true })
+      if (superdocRoot && !superdocRoot.contains(globalThis.document.activeElement)) {
+        if (superdocRoot.tabIndex < 0 && !superdocRoot.hasAttribute('tabindex')) {
+          superdocRoot.tabIndex = -1
+        }
+        superdocRoot.focus({ preventScroll: true })
+      }
 
       const dispatchTarget = superdocRoot ?? editorDom ?? root
       if (!dispatchTarget) return false
@@ -1823,19 +1865,12 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         }))
       })
 
-      let attempts = 0
-      const pollForSurface = () => {
+      startPopoverRafPoll(popoverPollRafIdsRef.current, 'findReplace', 30, () => {
         const surface = globalThis.document.querySelector('.sd-find-replace')
-        if (surface) {
-          focusFindReplaceInputs(surface, expandReplace)
-          return
-        }
-        attempts += 1
-        if (attempts < 30) {
-          requestAnimationFrame(pollForSurface)
-        }
-      }
-      requestAnimationFrame(pollForSurface)
+        if (!surface) return false
+        focusFindReplaceInputs(surface, expandReplace)
+        return true
+      })
       return true
     }
 
@@ -1853,94 +1888,148 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       return true
     }
 
+    let linkPopoverRequestId = 0
+    let linkPopoverRafId: number | null = null
+    const cancelPendingLinkPopover = () => {
+      linkPopoverRequestId += 1
+      if (linkPopoverRafId !== null) {
+        cancelAnimationFrame(linkPopoverRafId)
+        linkPopoverRafId = null
+      }
+    }
+    const isControlDisabled = (el: HTMLElement | null): boolean =>
+      Boolean(
+        el && (
+          (el as HTMLButtonElement).disabled
+          || el.getAttribute('aria-disabled') === 'true'
+          || el.classList.contains('sd-disabled')
+          || el.closest('.sd-disabled')
+        ),
+      )
+    const focusLinkPopoverInput = (popover: Element): void => {
+      const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
+        ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
+      if (urlInput) {
+        urlInput.focus({ preventScroll: true })
+        urlInput.select()
+      }
+    }
+
     const openLinkPopover = (): boolean => {
+      // Consume Ctrl+K as a no-op in Viewing mode before canRunEditingCommand().
+      if (isViewingMode()) return true
       if (!canRunEditingCommand()) return false
+      const existingPopover = globalThis.document.querySelector('.link-input-ctn')
+      if (existingPopover) {
+        cancelPendingLinkPopover()
+        focusLinkPopoverInput(existingPopover)
+        return true
+      }
+      type ToolbarItemState = {
+        name?: { value?: string }
+        type?: string
+        expand?: { value: boolean }
+        disabled?: { value?: boolean }
+      }
       const inst = (instanceRef.current ?? superdocInstance) as WordSuperdocWithCleanups | null
       const toolbar = inst?.toolbar as {
-        getToolbarItemByName?: (name: string) => { expand?: { value: boolean } } | undefined
+        toolbarItems?: ToolbarItemState[]
+        overflowItems?: ToolbarItemState[]
+        getToolbarItemByName?: (name: string) => ToolbarItemState | undefined
       } | null | undefined
-
-      let opened = false
+      const root = editorRootRef.current
       const linkItem = toolbar?.getToolbarItemByName?.('link')
-      if (linkItem?.expand) {
-        linkItem.expand.value = true
-        opened = true
-      } else {
-        const linkBtn = editorRootRef.current?.querySelector<HTMLElement>(
-          '[aria-label="Link dropdown"], [data-item="btn-link"]',
-        )
-        if (linkBtn) {
-          linkBtn.click()
-          opened = true
+      if (linkItem?.disabled?.value) return false
+      const findPrimaryLinkButton = (): HTMLElement | null => {
+        if (!root) return null
+        for (const c of root.querySelectorAll<HTMLElement>('[aria-label="Link dropdown"], [data-item="btn-link"]')) {
+          if (!c.closest('.superdoc-toolbar-overflow')) return c
         }
+        return null
       }
+      const findOverflowLinkButton = (): HTMLElement | null =>
+        root?.querySelector<HTMLElement>(
+          '.superdoc-toolbar-overflow [aria-label="Link dropdown"], .superdoc-toolbar-overflow [data-item="btn-link"]',
+        ) ?? null
+      const scheduleFocusLinkInput = (requestId: number) => {
+        let attempts = 0
+        const focusLinkInput = () => {
+          linkPopoverRafId = null
+          if (requestId !== linkPopoverRequestId) return
+          const popover = globalThis.document.querySelector('.link-input-ctn')
+          if (popover) { focusLinkPopoverInput(popover); return }
+          attempts += 1
+          if (attempts < 20) linkPopoverRafId = requestAnimationFrame(focusLinkInput)
+        }
+        linkPopoverRafId = requestAnimationFrame(focusLinkInput)
+      }
+      const primaryLinkBtn = findPrimaryLinkButton()
+      const isLinkInOverflow = Boolean(
+        toolbar?.overflowItems?.some((item) => item === linkItem || item.name?.value === 'link'),
+      )
+      if (isLinkInOverflow && !primaryLinkBtn) {
+        const overflowItem = toolbar?.getToolbarItemByName?.('overflow')
+          ?? toolbar?.toolbarItems?.find((item) => item.type === 'overflow' || item.name?.value === 'overflow')
+        const isOverflowOpen = Boolean(overflowItem?.expand?.value)
+          || Boolean(root?.querySelector('.superdoc-toolbar-overflow'))
+        const openFromOverflow = (btn: HTMLElement): boolean => {
+          if (isControlDisabled(btn) || linkItem?.disabled?.value) return false
+          btn.click()
+          if (linkItem?.expand && !linkItem.expand.value) linkItem.expand.value = true
+          scheduleFocusLinkInput(linkPopoverRequestId)
+          return true
+        }
+        if (!isOverflowOpen) {
+          if (overflowItem?.disabled?.value) return false
+          const trigger = root?.querySelector<HTMLElement>(
+            '.overflow-menu-trigger button, [aria-label="Overflow items"], [data-item="btn-overflow"]',
+          ) ?? null
+          if (isControlDisabled(trigger)) return false
+          cancelPendingLinkPopover()
+          if (trigger) trigger.click()
+          else if (overflowItem?.expand) overflowItem.expand.value = true
+          else return false
+        } else {
+          cancelPendingLinkPopover()
+          const btn = findOverflowLinkButton()
+          if (btn) return openFromOverflow(btn)
+        }
+        const requestId = linkPopoverRequestId
+        let mountAttempts = 0
+        const pollOverflow = () => {
+          linkPopoverRafId = null
+          if (requestId !== linkPopoverRequestId) return
+          const btn = findOverflowLinkButton()
+          if (btn) { openFromOverflow(btn); return }
+          mountAttempts += 1
+          if (mountAttempts < 20) linkPopoverRafId = requestAnimationFrame(pollOverflow)
+        }
+        linkPopoverRafId = requestAnimationFrame(pollOverflow)
+        return true
+      }
+      cancelPendingLinkPopover()
+      let opened = false
+      if (linkItem?.expand) { linkItem.expand.value = true; opened = true }
+      else if (primaryLinkBtn && !isControlDisabled(primaryLinkBtn)) { primaryLinkBtn.click(); opened = true }
       if (!opened) return false
-
-      let attempts = 0
-      const focusLinkInput = () => {
-        const popover = globalThis.document.querySelector('.link-input-ctn')
-        if (popover) {
-          const urlInput = popover.querySelector<HTMLInputElement>('.url-input-row input:not([readonly])')
-            ?? popover.querySelector<HTMLInputElement>('input:not([readonly])')
-          if (urlInput) {
-            urlInput.focus({ preventScroll: true })
-            urlInput.select()
-          }
-          return
-        }
-        attempts += 1
-        if (attempts < 20) {
-          requestAnimationFrame(focusLinkInput)
-        }
-      }
-      requestAnimationFrame(focusLinkInput)
+      scheduleFocusLinkInput(linkPopoverRequestId)
       return true
     }
 
-    const pastePlainText = async (): Promise<void> => {
+    const pastePlainText = async (pasteHint?: string): Promise<void> => {
       if (!canRunEditingCommand()) return
-      const activeEditor = getActiveEditor()
-      const view = (activeEditor as {
-        view?: {
-          state?: {
-            selection?: { from: number; to: number }
-            tr?: {
-              insertText: (text: string, from?: number, to?: number) => { scrollIntoView: () => unknown }
-            }
-          }
-          dispatch?: (tr: unknown) => void
-          focus?: () => void
-        }
-      } | null)?.view
-      if (!activeEditor || !view?.state?.tr || !view.dispatch) return
-
-      let rawText = ''
-      try {
-        if (!navigator.clipboard?.readText) return
-        rawText = await navigator.clipboard.readText()
-      } catch {
-        return
-      }
-      if (!rawText) return
-
-      armDirtyTracking()
-      view.focus?.()
-      const lines = rawText.replace(/\r\n?/g, '\n').split('\n')
-      const cmds = (activeEditor as { commands?: Record<string, (...args: unknown[]) => unknown> }).commands
-
-      for (let i = 0; i < lines.length; i += 1) {
-        if (i > 0 && typeof cmds?.splitBlock === 'function') {
-          cmds.splitBlock()
-        }
-        const line = lines[i]
-        const currentView = (getActiveEditor() as typeof activeEditor & { view?: typeof view } | null)?.view ?? view
-        const state = currentView?.state
-        if (!state?.tr || !state.selection || !currentView?.dispatch) break
-        if (line.length > 0 || (i === 0 && state.selection.from !== state.selection.to)) {
-          const tr = state.tr.insertText(line, state.selection.from, state.selection.to).scrollIntoView()
-          currentView.dispatch(tr)
-        }
-      }
+      const capturedLoadKey = activeLoadKeyRef.current
+      await pastePlainTextIntoWordEditor({
+        hint: pasteHint ?? t('menu.pasteHint'),
+        readText: async () => {
+          const read = await readClipboardText()
+          if (!read.ok) throw new Error('clipboard-read-failed')
+          return read.text
+        },
+        isCurrent: () => activeLoadKeyRef.current === capturedLoadKey && canRunEditingCommand(),
+        getEditor: () => getActiveEditor() as WordClipboardEditorLike | null,
+        armDirtyTracking,
+      })
     }
 
     const saveAs = (): Promise<void> => enqueueWordSave('save-as')
@@ -2014,11 +2103,15 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const handlers: ShortcutHandlerMap = {
       saveAs,
       find: () => openFindReplace(false),
-      replace: () => openFindReplace(true),
+      replace: () => {
+        if (isViewingMode() && viewModeRef.current === 'page' && !hasOpenModalDialog()) return true
+        if (!canRunEditingCommand()) return false
+        return openFindReplace(true)
+      },
       findNext: () => navigateFindMatch('next'),
       findPrevious: () => navigateFindMatch('prev'),
       hyperlink: () => openLinkPopover(),
-      pasteTextOnly: () => pastePlainText(),
+      pasteTextOnly: (invocation) => pastePlainText(invocation?.pasteHint),
       alignLeft: () => setAlignment('left'),
       alignCenter: () => setAlignment('center'),
       alignRight: () => setAlignment('right'),
@@ -2045,31 +2138,71 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     onRegisterShortcuts(handlers)
-    return () => onRegisterShortcuts(null)
+    return () => {
+      cancelPendingLinkPopover()
+      cancelAllPopoverRafPolls(popoverPollRafIdsRef.current)
+      onRegisterShortcuts(null)
+    }
   }, [
     applyZoomWithAnchor,
     armDirtyTracking,
+    canMutateDocument,
     editorInstance,
     enqueueWordSave,
+    isViewingMode,
     onRegisterShortcuts,
     superdocInstance,
+    t,
   ])
 
   if (error) {
+    const errorDescription = error === 'dependency-missing'
+      ? t('wordEditor.legacyDocCorrupt')
+      : error === 'timeout'
+        ? t('errors.timeout')
+        : error === 'file-too-large'
+          ? t('errors.file-too-large')
+          : error === 'conversion-failed'
+            ? t('errors.conversion-failed')
+            : null
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive">
+      <LiveFeedback
+        variant="error"
+        data-testid="word-load-error"
+        data-error-code={error}
+        className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-sm text-destructive"
+      >
         <p className="font-medium">{t('wordEditor.cannotLoad')}</p>
-        {error === 'legacy' && (
+        {errorDescription && (
           <p className="max-w-md text-center text-muted-foreground">
-            {t('wordEditor.legacyDocCorrupt')}
+            {errorDescription}
           </p>
         )}
-        {errorDetail && (
+        {errorDetail && errorDetail !== errorDescription && (
           <p className="max-w-md break-words text-center text-xs text-muted-foreground">
             {errorDetail}
           </p>
         )}
-      </div>
+        <button
+          type="button"
+          className="mt-1 inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
+          data-testid="word-load-retry"
+          onClick={() => {
+            void (async () => {
+              setError(null)
+              setErrorDetail('')
+              try {
+                await desktopApi.process.probeDependencies()
+              } catch (probeError) {
+                console.warn('[WordEditor] Failed to refresh converter dependencies:', probeError)
+              }
+              setReloadToken((value) => value + 1)
+            })()
+          }}
+        >
+          {t('wordEditor.retry')}
+        </button>
+      </LiveFeedback>
     )
   }
 
@@ -2141,19 +2274,22 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               setEditorInstance(nextInst.activeEditor)
             }
             setSuperdocInstance(event.superdoc)
-            documentBridge.setWord(event.superdoc, savePathRef.current)
+            documentBridge.setWord(event.superdoc, resolveWordBridgePath(filePath))
             isReadyRef.current = true
-            if (pendingConflictReloadRef.current === filePath) {
-              pendingConflictReloadRef.current = null
+            resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
               dirtyStateRef.current.reset()
               onSaveSuccess()
-            }
+            })
+            dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
             onReady()
             // 延迟启用 dirty 检测，避免初始化时的更新触发；真实用户编辑手势会立即解锁。
             if (initGateTimerRef.current != null) clearTimeout(initGateTimerRef.current)
             initGateTimerRef.current = window.setTimeout(() => {
               initGateTimerRef.current = null
               isInitializedRef.current = true
+              if (!dirtyStateRef.current.isDirty()) {
+                dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
+              }
             }, 500)
 
             // 溢出策略：窄容器时保留左侧 UI（撤销/重做、搜索、缩放、字体字号、格式），
@@ -2259,6 +2395,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               isReady: isReadyRef.current,
               isArmed: isInitializedRef.current,
               isAgentMutating: documentBridge.isAgentMutating(),
+              docFingerprint: readWordDocFingerprint(),
             })
             if (result.armed && !isInitializedRef.current) {
               armDirtyTracking()
@@ -2267,16 +2404,24 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               documentBridge.markUserEdit()
             }
             if (result.shouldMarkDirty) {
-              onDirtyRef.current()
+              if (onDirtyChangeRef.current) onDirtyChangeRef.current(true)
+              else onDirtyRef.current()
+            } else if (result.hasDocChange && !result.isDirty) {
+              onDirtyChangeRef.current?.(false)
             }
           }}
           onException={(event) => {
-            recordWordExportException(activeExportRef, event.error)
-            console.error('[WordEditor] editor exception:', event.error)
-            if (pendingConflictReloadRef.current === filePath) {
-              pendingConflictReloadRef.current = null
+            const handledExportError = recordWordExportException(activeExportRef, event.error)
+            if (handledExportError) {
+              return
             }
-            setError(isLegacyWordFile(filePath) ? 'legacy' : 'document')
+            console.error('[WordEditor] editor exception:', event.error)
+            rejectPendingConflictReload(
+              pendingConflictReloadRef,
+              filePath,
+              event.error ?? new Error('Word editor failed to reload document'),
+            )
+            setError(classifyWordLoadError(filePath, event.error))
           }}
         />
         {viewMode !== 'page' && (
@@ -2383,22 +2528,26 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         open={insertTableDialogOpen}
         onClose={() => setInsertTableDialogOpen(false)}
         onInsert={(rows, cols, fixedWidthCm) => {
+          if (isViewingMode() || viewModeRef.current !== 'page') return false
           const editor = resolveWordEditor(editorRef.current ?? editorInstance, instanceRef.current ?? superdocInstance)
-          if (editor) {
-            try {
-              // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
-              const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
-                ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
-                : undefined
-              const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
-              if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
-                ;(editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload)
-              } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
-                ;(editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run()
-              }
-            } catch (err) {
-              console.warn('[WordEditor] insertTable failed:', err)
+          if (!editor) return false
+          try {
+            // SuperDoc's insertTable expects columnWidths in CSS px at 96 DPI (1 in = 2.54 cm).
+            const columnWidths = typeof fixedWidthCm === 'number' && Number.isFinite(fixedWidthCm) && fixedWidthCm > 0
+              ? Array.from({ length: cols }, () => Math.max(24, Math.round((fixedWidthCm * 96) / 2.54)))
+              : undefined
+            const payload = columnWidths ? { rows, cols, columnWidths } : { rows, cols }
+            let inserted = false
+            if (typeof (editor.commands as Record<string, unknown>)?.insertTable === 'function') {
+              inserted = Boolean((editor.commands as Record<string, (args: { rows: number; cols: number; columnWidths?: number[] }) => boolean>).insertTable(payload))
+            } else if (typeof (editor as unknown as { chain?: () => { insertTable?: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain === 'function') {
+              inserted = Boolean((editor as unknown as { chain: () => { insertTable: (args: { rows: number; cols: number; columnWidths?: number[] }) => { run: () => boolean } } }).chain().insertTable(payload).run())
             }
+            if (inserted) scheduleInsertTableEditorFocus(editor)
+            return inserted
+          } catch (err) {
+            console.warn('[WordEditor] insertTable failed:', err)
+            return false
           }
         }}
       />

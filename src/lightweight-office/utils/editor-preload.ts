@@ -37,6 +37,27 @@ function isPanelResizing(): boolean {
   )
 }
 
+/**
+ * Matches `detectMemoryTier` in `@/lib/memory-tier`:
+ * - `<= 2 GiB`: low
+ * - `< 8 GiB`: medium
+ * - `>= 8 GiB` or unavailable: high
+ */
+function isConstrainedMemoryTier(): boolean {
+  const reported =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory
+      : undefined
+  if (typeof reported !== 'number' || !Number.isFinite(reported) || reported <= 0) {
+    return false
+  }
+  return reported < 8
+}
+
+function shouldSkipSpeculativeHoverPreload(kind: PreloadableEditorKind): boolean {
+  return kind === 'word' && isConstrainedMemoryTier()
+}
+
 function cancelPendingIdlePreload(): void {
   if (hoverIdleHandle === null) return
   const handle = hoverIdleHandle
@@ -103,6 +124,10 @@ function startEditorLoad(kind: PreloadableEditorKind, speculative: boolean): voi
 
 function enqueueSpeculativePreload(kind: PreloadableEditorKind): void {
   if (loadedKinds.has(kind) || inFlightKinds.has(kind)) return
+  if (shouldSkipSpeculativeHoverPreload(kind)) {
+    queuedSpeculativeKind = null
+    return
+  }
   if (isPanelResizing()) {
     queuedSpeculativeKind = null
     return
@@ -132,10 +157,18 @@ export function scheduleHoverEditorPreload(filePath: string, delayMs = 80): void
   cancelHoverEditorPreload()
   const kind = getDocKind(filePath)
   if (kind === 'unknown' || loadedKinds.has(kind) || inFlightKinds.has(kind)) return
+  if (shouldSkipSpeculativeHoverPreload(kind)) return
   if (isPanelResizing()) return
   hoverPreloadTimer = setTimeout(() => {
     hoverPreloadTimer = null
-    if (loadedKinds.has(kind) || inFlightKinds.has(kind) || isPanelResizing()) return
+    if (
+      loadedKinds.has(kind)
+      || inFlightKinds.has(kind)
+      || shouldSkipSpeculativeHoverPreload(kind)
+      || isPanelResizing()
+    ) {
+      return
+    }
     scheduleIdlePreload(() => {
       enqueueSpeculativePreload(kind)
     })
