@@ -147,6 +147,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-footnote-layout.mjs',
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-rtl-alignment-and-tabs.mjs',
+  'test-superdoc-ruby-and-symbol.mjs',
   'test-superdoc-script-fonts.mjs',
   'test-superdoc-section-break-parity.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',

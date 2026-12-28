@@ -114,6 +114,11 @@ for (const chunk of layoutChunks) {
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('const RubyInline = Node$1.create({')
+      && source.includes('const SymbolInline = Node$1.create({')
+      && source.includes('const renderRubyRun = (run, context) => {')
+      && source.includes('var getRubyRunSize = (run, measureText$1) => {')
+      && source.includes('const isRubyRun = (run) => run.kind === "ruby";')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
@@ -161,7 +166,12 @@ for (const chunk of converterChunks) {
       && source.includes('function resolveDocxFontFamilyStack(')
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
-      && source.includes('function injectTocFieldInstructionIntoContent('),
+      && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('const rubyNodeHandlerEntity = {')
+      && source.includes('const symbolNodeHandlerEntity = {')
+      && source.includes('function mapSymbolFontChar(')
+      && source.includes('function rubyInlineNodeToRun(')
+      && source.includes('function symbolInlineNodeToRun('),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
