@@ -6,8 +6,12 @@ use std::{
 #[cfg(any(target_os = "macos", test))]
 use std::{
     collections::HashSet,
-    io::Read,
     path::{Path, PathBuf},
+};
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+use std::{
+    io::Read,
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -17,9 +21,9 @@ use std::{
 const PATH_MARKER_START: &str = "__WAE_PATH_START__";
 #[cfg(any(target_os = "macos", test))]
 const PATH_MARKER_END: &str = "__WAE_PATH_END__";
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const LOGIN_SHELL_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Returns the process-wide enriched `PATH` value without mutating global
@@ -182,7 +186,7 @@ fn probe_default_login_shell_path(timeout: Duration) -> Option<OsString> {
     probe_login_shell_path(&shell, timeout)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn probe_login_shell_path(shell: &Path, timeout: Duration) -> Option<OsString> {
     let script = login_shell_probe_script(shell);
     let mut command = Command::new(shell);
@@ -190,7 +194,7 @@ fn probe_login_shell_path(shell: &Path, timeout: Duration) -> Option<OsString> {
     probe_path_from_command(command, timeout)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn probe_path_from_command(mut command: Command, timeout: Duration) -> Option<OsString> {
     command
         .stdin(Stdio::null())

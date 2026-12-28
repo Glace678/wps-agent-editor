@@ -30,6 +30,9 @@ export function normalizeEventKey(event: KeyEventLike): string {
   return lower
 }
 
+const MAX_PARSED_CHORD_CACHE_SIZE = 512
+const parsedChordCache = new Map<string, ParsedChord>()
+
 /**
  * Parse Office-style chords like "Ctrl+S", "Ctrl++", "Ctrl+Shift+Z", "Alt+F4".
  * Note: naive split('+') breaks on "Ctrl++" (trailing Plus) — peel modifiers instead.
@@ -39,6 +42,8 @@ export function parseChord(chord: string): ParsedChord {
   if (typeof chord !== 'string' || chord.trim().length === 0) {
     throw new TypeError('parseChord requires a non-empty chord string')
   }
+  const cached = parsedChordCache.get(chord)
+  if (cached) return cached
   let rest = chord
     .trim()
     .replace(/CmdOrCtrl/gi, 'Ctrl')
@@ -77,7 +82,12 @@ export function parseChord(chord: string): ParsedChord {
   else if (key.length === 1) key = key.toLowerCase()
   else key = p
 
-  return { ctrl, alt, shift, key }
+  const parsed = Object.freeze({ ctrl, alt, shift, key })
+  if (parsedChordCache.size >= MAX_PARSED_CHORD_CACHE_SIZE) {
+    parsedChordCache.clear()
+  }
+  parsedChordCache.set(chord, parsed)
+  return parsed
 }
 
 /**
@@ -100,13 +110,15 @@ export function matchKeyEvent(event: KeyEventLike, chord: string): boolean {
     (eventKey === '+' || event.code === 'Equal')
   if (parsed.shift !== event.shiftKey && !shiftedMainKeyboardPlus) return false
 
-  // Zoom: Ctrl+= and Ctrl++ both produce various key values
-  if (parsed.key === '+' || parsed.key === '=') {
+  // Zoom: keep Ctrl+= and Ctrl++ distinct so rebinding view.zoomIn releases Ctrl+=
+  if (parsed.key === '=') {
+    return eventKey === '=' || (!event.shiftKey && event.code === 'Equal')
+  }
+  if (parsed.key === '+') {
     return (
       eventKey === '+'
-      || eventKey === '='
       || event.code === 'NumpadAdd'
-      || event.code === 'Equal'
+      || shiftedMainKeyboardPlus
     )
   }
   if (parsed.key === '-') {
@@ -184,6 +196,11 @@ export function captureShortcutChord(
 
   const key = capturedKeyLabel(event)
   if (!key) return null
+
+  // Reject bare Tab and Shift+Tab so focus navigation is never captured as a chord.
+  if (key === 'Tab' && !modifiers.has('Ctrl') && !modifiers.has('Alt')) {
+    return null
+  }
 
   // On common layouts the Shift used to type "+" belongs to the key itself.
   if (key === '+' && event.code === 'Equal') modifiers.delete('Shift')
@@ -290,6 +307,192 @@ export interface ResolveOptions {
   filterByContext?: boolean
 }
 
+const MOD_CTRL = 1
+const MOD_ALT = 2
+const MOD_SHIFT = 4
+
+function modifierBitmask(ctrl: boolean, alt: boolean, shift: boolean): number {
+  return (ctrl ? MOD_CTRL : 0) | (alt ? MOD_ALT : 0) | (shift ? MOD_SHIFT : 0)
+}
+
+interface CompiledBindingEntry {
+  readonly binding: ShortcutBinding
+  readonly parsed: ParsedChord
+  readonly order: number
+}
+
+export interface CompiledShortcutIndex {
+  readonly buckets: ReadonlyArray<ReadonlyMap<string, readonly CompiledBindingEntry[]>>
+  readonly hasBareKeyBindings: boolean
+}
+
+function addToBucket(
+  buckets: Array<Map<string, CompiledBindingEntry[]>>,
+  mask: number,
+  key: string,
+  entry: CompiledBindingEntry,
+): void {
+  const map = buckets[mask]
+  let list = map.get(key)
+  if (!list) {
+    list = []
+    map.set(key, list)
+  }
+  if (list.length === 0 || list[list.length - 1] !== entry) list.push(entry)
+}
+
+function parseEffectiveChord(binding: ShortcutBinding, chordOverrides?: Record<string, string>): ParsedChord {
+  const override = chordOverrides?.[binding.id]
+  if (typeof override === 'string' && override.trim().length > 0) {
+    try {
+      return parseChord(override)
+    } catch {
+      // Fall back to default chord if an unvalidated override string cannot be parsed.
+    }
+  }
+  return parseChord(binding.defaultChord)
+}
+
+export function compileShortcutIndex(chordOverrides?: Record<string, string>): CompiledShortcutIndex {
+  const buckets: Array<Map<string, CompiledBindingEntry[]>> = Array.from(
+    { length: 8 },
+    () => new Map<string, CompiledBindingEntry[]>(),
+  )
+  let hasBareKeyBindings = false
+  for (let order = 0; order < OFFICE_SHORTCUT_CATALOG.length; order += 1) {
+    const binding = OFFICE_SHORTCUT_CATALOG[order]
+    const parsed = parseEffectiveChord(binding, chordOverrides)
+    const mask = modifierBitmask(parsed.ctrl, parsed.alt, parsed.shift)
+    if (mask === 0) hasBareKeyBindings = true
+    const entry: CompiledBindingEntry = { binding, parsed, order }
+    addToBucket(buckets, mask, parsed.key, entry)
+    if (parsed.key === '+' && !parsed.shift) {
+      const shiftedMask = mask | MOD_SHIFT
+      addToBucket(buckets, shiftedMask, '+', entry)
+      addToBucket(buckets, shiftedMask, '=', entry)
+    }
+  }
+  return { buckets, hasBareKeyBindings }
+}
+
+const DEFAULT_SHORTCUT_INDEX: CompiledShortcutIndex = compileShortcutIndex()
+
+interface OverridesIndexCacheEntry {
+  snapshot: Record<string, string>
+  keyCount: number
+  index: CompiledShortcutIndex
+}
+
+const overridesIndexCache = new WeakMap<Record<string, string>, OverridesIndexCacheEntry>()
+
+function isEmptyOverrides(overrides: Record<string, string> | undefined): boolean {
+  if (!overrides) return true
+  for (const key in overrides) {
+    if (Object.prototype.hasOwnProperty.call(overrides, key)) return false
+  }
+  return true
+}
+
+function getOrCompileShortcutIndex(chordOverrides?: Record<string, string>): CompiledShortcutIndex {
+  if (isEmptyOverrides(chordOverrides)) return DEFAULT_SHORTCUT_INDEX
+  const overrides = chordOverrides!
+  const cached = overridesIndexCache.get(overrides)
+  if (cached) {
+    let count = 0
+    let same = true
+    for (const key in overrides) {
+      if (!Object.prototype.hasOwnProperty.call(overrides, key)) continue
+      if (overrides[key] !== cached.snapshot[key]) { same = false; break }
+      count += 1
+    }
+    if (same && count === cached.keyCount) return cached.index
+  }
+  const snapshot: Record<string, string> = {}
+  let keyCount = 0
+  for (const key in overrides) {
+    if (!Object.prototype.hasOwnProperty.call(overrides, key)) continue
+    snapshot[key] = overrides[key]
+    keyCount += 1
+  }
+  const index = compileShortcutIndex(snapshot)
+  overridesIndexCache.set(overrides, { snapshot, keyCount, index })
+  return index
+}
+
+function entryMatchesContextAndShift(
+  entry: CompiledBindingEntry,
+  event: KeyEventLike,
+  eventKey: string,
+  context: ShortcutContext | null,
+  filterByContext: boolean,
+): boolean {
+  if (filterByContext && context) {
+    const contexts = entry.binding.contexts
+    if (!contexts.includes('all') && !contexts.includes(context)) return false
+  }
+  if (entry.parsed.shift !== event.shiftKey) {
+    const shiftedMainKeyboardPlus =
+      entry.parsed.key === '+' &&
+      event.shiftKey &&
+      (eventKey === '+' || event.code === 'Equal')
+    if (!shiftedMainKeyboardPlus) return false
+  }
+  return true
+}
+
+export function resolveActionFromIndex(
+  event: KeyEventLike,
+  index: CompiledShortcutIndex,
+  context: ShortcutContext | null,
+  filterByContext = true,
+): { actionId: OfficeActionId; binding: ShortcutBinding } | null {
+  const mask = modifierBitmask(event.ctrlKey || event.metaKey, event.altKey, event.shiftKey)
+  if (mask === 0 && !index.hasBareKeyBindings) return null
+
+  const bucket = index.buckets[mask]
+  if (bucket.size === 0) return null
+
+  const eventKey = normalizeEventKey(event)
+  const primary = bucket.get(eventKey)
+  const minusFallback =
+    event.code === 'Minus' && eventKey !== '-' ? bucket.get('-') : undefined
+
+  if (!primary && !minusFallback) return null
+
+  if (!minusFallback) {
+    for (let i = 0; i < primary!.length; i += 1) {
+      const entry = primary![i]
+      if (entryMatchesContextAndShift(entry, event, eventKey, context, filterByContext)) {
+        return { actionId: entry.binding.actionId, binding: entry.binding }
+      }
+    }
+    return null
+  }
+
+  if (!primary) {
+    for (let i = 0; i < minusFallback.length; i += 1) {
+      const entry = minusFallback[i]
+      if (entryMatchesContextAndShift(entry, event, eventKey, context, filterByContext)) {
+        return { actionId: entry.binding.actionId, binding: entry.binding }
+      }
+    }
+    return null
+  }
+
+  let i = 0
+  let j = 0
+  while (i < primary.length || j < minusFallback.length) {
+    const entry =
+      j >= minusFallback.length || (i < primary.length && primary[i].order <= minusFallback[j].order)
+        ? primary[i++]
+        : minusFallback[j++]
+    if (entryMatchesContextAndShift(entry, event, eventKey, context, filterByContext)) {
+      return { actionId: entry.binding.actionId, binding: entry.binding }
+    }
+  }
+  return null
+}
+
 /**
  * Resolve a key event to an action using the shared catalog.
  * Does not branch default chords by editor kind — same registry for all.
@@ -298,21 +501,9 @@ export function resolveActionFromEvent(
   event: KeyEventLike,
   options: ResolveOptions,
 ): { actionId: OfficeActionId; binding: ShortcutBinding } | null {
-  const { context, chordOverrides = {}, filterByContext = true } = options
-
-  for (const binding of OFFICE_SHORTCUT_CATALOG) {
-    if (filterByContext && context) {
-      const ok =
-        binding.contexts.includes('all') || binding.contexts.includes(context)
-      if (!ok) continue
-    }
-
-    const chord = chordOverrides[binding.id] ?? binding.defaultChord
-    if (matchKeyEvent(event, chord)) {
-      return { actionId: binding.actionId, binding }
-    }
-  }
-  return null
+  const { context, chordOverrides, filterByContext = true } = options
+  const index = getOrCompileShortcutIndex(chordOverrides)
+  return resolveActionFromIndex(event, index, context, filterByContext)
 }
 
 /** Build actionId → defaultChord map (first binding wins) for tests/settings. */

@@ -5,6 +5,51 @@ pub mod reaper;
 pub mod runner;
 pub mod terminal;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Reads an async stream into memory up to `limit_bytes` and continues draining
+/// any remaining bytes until EOF or read error so a child process cannot
+/// deadlock on a full stdout/stderr pipe.
+pub(crate) async fn read_capped_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                let remaining = limit_bytes.saturating_sub(kept.len());
+                kept.extend_from_slice(&buffer[..count.min(remaining)]);
+                truncated |= count > remaining;
+            }
+        }
+    }
+    (kept, truncated)
+}
+
+/// Waits up to `drain_timeout` for a capped-stream reader task to finish.
+/// If a descendant still holds the pipe open past the deadline, aborts the
+/// task and flags the output as truncated.
+pub(crate) async fn join_capped_output(
+    task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    drain_timeout: std::time::Duration,
+) -> (Vec<u8>, bool) {
+    let Some(mut task) = task else {
+        return (Vec::new(), false);
+    };
+    match tokio::time::timeout(drain_timeout, &mut task).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => (Vec::new(), false),
+        Err(_) => {
+            task.abort();
+            (Vec::new(), true)
+        }
+    }
+}
+
 /// A pipe read can end between bytes of a UTF-8 scalar. Keep only that partial
 /// scalar across reads; complete but invalid byte sequences are rendered as �.
 #[derive(Default)]

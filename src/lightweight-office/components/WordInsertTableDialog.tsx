@@ -7,7 +7,7 @@ import { useModalDialog } from '@/lib/use-modal-dialog'
 export interface WordInsertTableDialogProps {
   open: boolean
   onClose: () => void
-  onInsert: (rows: number, cols: number, fixedWidth?: number) => void
+  onInsert: (rows: number, cols: number, fixedWidth?: number) => boolean | void
 }
 
 const STORAGE_KEY = 'word-table-insert-default-dims'
@@ -210,10 +210,22 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   const [fixedWidth, setFixedWidth] = useState('2.50')
   const [remember, setRemember] = useState(initial.remember)
   const colsInputRef = useRef<HTMLInputElement>(null)
-  const dialogRef = useModalDialog<HTMLDivElement>({ open, onClose })
+  const skipRestoreFocusOnCloseRef = useRef(false)
+  const dialogRef = useModalDialog<HTMLDivElement>({
+    open,
+    onClose,
+    shouldRestoreFocus: () => {
+      if (skipRestoreFocusOnCloseRef.current) {
+        skipRestoreFocusOnCloseRef.current = false
+        return false
+      }
+      return true
+    },
+  })
 
   useEffect(() => {
     if (!open) return
+    skipRestoreFocusOnCloseRef.current = false
     const current = getInitialDimensions()
     setColsInput(String(current.cols))
     setRowsInput(String(current.rows))
@@ -268,7 +280,10 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
       }
     }
     const widthVal = widthMode === 'fixed' ? parseFixedWidth(fixedWidth) : undefined
-    onInsert(safeRows, safeCols, widthVal)
+    const inserted = onInsert(safeRows, safeCols, widthVal)
+    if (inserted !== false) {
+      skipRestoreFocusOnCloseRef.current = true
+    }
     onClose()
   }
 

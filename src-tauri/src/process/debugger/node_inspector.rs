@@ -6,6 +6,10 @@ use std::thread::JoinHandle;
 pub(super) const NODE_REQUEST_QUEUE_CAPACITY: usize = 64;
 pub(super) const MAX_PENDING_NODE_EVALUATIONS: usize = 32;
 pub(super) const NODE_EVALUATION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const ESBUILD_TRANSPILE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const ESBUILD_STDERR_LIMIT_BYTES: usize = 64 * 1024;
+const ESBUILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const ESBUILD_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct PendingNodeEvaluations {
     entries: HashMap<u64, (String, Instant)>,
@@ -331,6 +335,143 @@ pub(super) fn spawn_node_stderr_reader(
         .map_err(|error| AppError::internal(error.to_string()))
 }
 
+fn run_bounded_transpile(
+    command: &mut Command,
+    timeout: Duration,
+    stderr_limit: usize,
+) -> AppResult<()> {
+    reaper::configure_std_process_group(command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| AppError::new(codes::DEBUG_TRANSPILE_FAILED, error.to_string()))?;
+    let pid = child.id();
+    reaper::bind_std_child(&child);
+
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    if let Some(mut reader) = child.stderr.take() {
+        let _ = std::thread::Builder::new()
+            .name("esbuild-stderr".to_owned())
+            .spawn(move || {
+                let mut kept = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match reader.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            let remaining = stderr_limit.saturating_sub(kept.len());
+                            if remaining > 0 {
+                                kept.extend_from_slice(&buffer[..count.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                let _ = stderr_tx.send(kept);
+            });
+    } else {
+        let _ = stderr_tx.send(Vec::new());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    // Terminate the entire process tree before reaping so the PID
+                    // cannot be recycled before signaling.
+                    reaper::terminate_process_tree_sync(Some(pid));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(AppError::new(
+                        codes::DEBUG_TRANSPILE_FAILED,
+                        format!(
+                            "TypeScript transpilation timed out after {} seconds",
+                            timeout.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(ESBUILD_POLL_INTERVAL.min(deadline - now));
+            }
+            Err(error) => {
+                reaper::terminate_process_tree_sync(Some(pid));
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(AppError::new(
+                    codes::DEBUG_TRANSPILE_FAILED,
+                    error.to_string(),
+                ));
+            }
+        }
+    }?;
+
+    if !status.success() {
+        let stderr_bytes = stderr_rx
+            .recv_timeout(ESBUILD_STDERR_DRAIN_TIMEOUT)
+            .unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(AppError::new(
+            codes::DEBUG_TRANSPILE_FAILED,
+            stderr.chars().take(8 * 1024).collect::<String>(),
+        ));
+    }
+    Ok(())
+}
+
+struct UnregisteredNodeChild<'a> {
+    child: Option<Child>,
+    pid: u32,
+    session_id: &'a str,
+    stderr_gate: Option<NodeStderrGate>,
+}
+
+impl<'a> UnregisteredNodeChild<'a> {
+    fn new(child: Child, pid: u32, session_id: &'a str) -> Self {
+        Self {
+            child: Some(child),
+            pid,
+            session_id,
+            stderr_gate: None,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("UnregisteredNodeChild must hold a Child until into_child")
+    }
+
+    fn set_stderr_gate(&mut self, stderr_gate: NodeStderrGate) {
+        self.stderr_gate = Some(stderr_gate);
+    }
+
+    fn into_child(mut self) -> Child {
+        self.stderr_gate = None;
+        self.child
+            .take()
+            .expect("UnregisteredNodeChild must hold a Child until into_child")
+    }
+}
+
+impl Drop for UnregisteredNodeChild<'_> {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Some(stderr_gate) = self.stderr_gate.take() {
+            stderr_gate.abort();
+        }
+        reaper::terminate_process_tree_sync(Some(self.pid));
+        if let Err(kill_error) = child.kill() {
+            log::debug!(
+                "child kill during unregistered node cleanup failed for session {}: {kill_error}",
+                self.session_id
+            );
+        }
+        let _ = child.wait();
+    }
+}
+
 pub(super) fn start_node(
     window: WebviewWindow,
     events: Channel<Value>,
@@ -368,21 +509,11 @@ pub(super) fn start_node(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            esbuild_cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        }
-        let output = esbuild_cmd
-            .output()
-            .map_err(|error| AppError::new(codes::DEBUG_TRANSPILE_FAILED, error.to_string()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AppError::new(
-                codes::DEBUG_TRANSPILE_FAILED,
-                stderr.chars().take(8 * 1024).collect::<String>(),
-            ));
-        }
+        run_bounded_transpile(
+            &mut esbuild_cmd,
+            ESBUILD_TRANSPILE_TIMEOUT,
+            ESBUILD_STDERR_LIMIT_BYTES,
+        )?;
         (compiled, Some(temp_dir))
     } else {
         (file_path.clone(), None)
@@ -402,7 +533,7 @@ pub(super) fn start_node(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     reaper::configure_std_process_group(&mut command);
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(start_failure("dependency-missing"));
@@ -411,11 +542,14 @@ pub(super) fn start_node(
     };
     let pid = child.id();
     reaper::bind_std_child(&child);
-    let stdout = child
+    let mut unregistered = UnregisteredNodeChild::new(child, pid, &id);
+    let stdout = unregistered
+        .child_mut()
         .stdout
         .take()
         .ok_or_else(|| AppError::internal("Node debugger stdout was not captured"))?;
-    let stderr = child
+    let stderr = unregistered
+        .child_mut()
         .stderr
         .take()
         .ok_or_else(|| AppError::internal("Node debugger stderr was not captured"))?;
@@ -430,6 +564,7 @@ pub(super) fn start_node(
     let output_bytes = Arc::new(AtomicUsize::new(0));
     let stderr_counter = output_bytes.clone();
     let stderr_gate = NodeStderrGate::new();
+    unregistered.set_stderr_gate(stderr_gate.clone());
     let stderr_handle = spawn_node_stderr_reader(
         stderr,
         url_sender,
@@ -444,14 +579,6 @@ pub(super) fn start_node(
         Err(error) => {
             // wps_10 D1: previously this timeout carried no cause at all.
             log::warn!("inspector URL not received within start timeout for session {id}: {error}");
-            stderr_gate.abort();
-            reaper::terminate_process_tree_sync(Some(pid));
-            if let Err(kill_error) = child.kill() {
-                log::debug!(
-                    "child kill after inspector timeout failed for session {id}: {kill_error}"
-                );
-            }
-            let _ = child.wait();
             return Ok(start_failure("failed"));
         }
     };
@@ -459,17 +586,11 @@ pub(super) fn start_node(
         Ok(socket) => socket,
         Err(error) => {
             log::warn!("inspector connection failed for session {id}: {error}");
-            stderr_gate.abort();
-            reaper::terminate_process_tree_sync(Some(pid));
-            if let Err(kill_error) = child.kill() {
-                log::debug!("child kill after inspector connect failure failed for session {id}: {kill_error}");
-            }
-            let _ = child.wait();
             return Err(error);
         }
     };
 
-    let child = Mutex::new(DebugChild::new(child));
+    let child = Mutex::new(DebugChild::new(unregistered.into_child()));
     let (sender, receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
     let session = Arc::new(DebugSession {
         id: id.clone(),
@@ -605,6 +726,18 @@ fn spawn_node_loop(
     );
 }
 
+fn teardown_node_init_failure(session: &Arc<DebugSession>, readers: Vec<JoinHandle<()>>) {
+    emit_event(
+        session,
+        json!({ "event": "error", "messageKey": "debugger.initFailed" }),
+    );
+    session.stopping.store(true, Ordering::SeqCst);
+    let code = terminate_child(session);
+    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+    emit_exit_once(session, code);
+    remove_session(session);
+}
+
 pub(super) fn spawn_node_loop_with_max_age(
     session: Arc<DebugSession>,
     mut socket: WebSocket<InspectorStream>,
@@ -628,15 +761,7 @@ pub(super) fn spawn_node_loop_with_max_age(
                         "failed to start node inspector async runtime for session {}: {error}",
                         session.id
                     );
-                    emit_event(
-                        &session,
-                        json!({ "event": "error", "messageKey": "debugger.initFailed" }),
-                    );
-                    session.stopping.store(true, Ordering::SeqCst);
-                    let code = terminate_child(&session);
-                    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
-                    emit_exit_once(&session, code);
-                    remove_session(&session);
+                    teardown_node_init_failure(&session, readers);
                     return;
                 }
             };
@@ -649,15 +774,7 @@ pub(super) fn spawn_node_loop_with_max_age(
                             "failed to switch node inspector socket to async for session {}: {error}",
                             session.id
                         );
-                        emit_event(
-                            &session,
-                            json!({ "event": "error", "messageKey": "debugger.initFailed" }),
-                        );
-                        session.stopping.store(true, Ordering::SeqCst);
-                        let code = terminate_child(&session);
-                        join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
-                        emit_exit_once(&session, code);
-                        remove_session(&session);
+                        teardown_node_init_failure(&session, readers);
                         return;
                     }
                 };
@@ -689,15 +806,7 @@ pub(super) fn spawn_node_loop_with_max_age(
                     .await
                     .is_err()
                 {
-                    emit_event(
-                        &session,
-                        json!({ "event": "error", "messageKey": "debugger.initFailed" }),
-                    );
-                    session.stopping.store(true, Ordering::SeqCst);
-                    let code = terminate_child(&session);
-                    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
-                    emit_exit_once(&session, code);
-                    remove_session(&session);
+                    teardown_node_init_failure(&session, readers);
                     return;
                 }
                 let file_url = url::Url::from_file_path(&session.inspector_path)
@@ -1455,5 +1564,207 @@ mod tests {
         drop(recorded);
 
         stop_session(&session);
+    }
+
+    #[test]
+    fn run_bounded_transpile_kills_hung_process_tree_on_timeout() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30 & wait"]);
+            cmd
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let error = run_bounded_transpile(
+            &mut command,
+            Duration::from_millis(150),
+            ESBUILD_STDERR_LIMIT_BYTES,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, codes::DEBUG_TRANSPILE_FAILED);
+        assert!(
+            error.message.contains("timed out"),
+            "unexpected timeout error message: {}",
+            error.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung transpile must terminate promptly after timeout"
+        );
+    }
+
+    #[test]
+    fn run_bounded_transpile_caps_oversized_stderr() {
+        let mut command = if cfg!(windows) {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Error.Write('x' * 4096); exit 1",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "head -c 4096 /dev/zero | tr '\\0' 'x' >&2; exit 1"]);
+            cmd
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let stderr_cap = 256;
+        let error =
+            run_bounded_transpile(&mut command, Duration::from_secs(5), stderr_cap).unwrap_err();
+        assert_eq!(error.code, codes::DEBUG_TRANSPILE_FAILED);
+        assert_eq!(error.message.len(), stderr_cap);
+        assert!(error.message.bytes().all(|b| b == b'x'));
+    }
+
+    #[test]
+    fn unregistered_node_child_drop_terminates_and_reaps_child_and_aborts_gate() {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd.exe");
+            command.args(["/D", "/C", "ping -n 6 127.0.0.1 >NUL"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "sleep 5"]);
+            command
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        reaper::configure_std_process_group(&mut command);
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        reaper::bind_std_child(&child);
+
+        let stderr_gate = NodeStderrGate::new();
+        let mut guard = UnregisteredNodeChild::new(child, pid, "unregistered-drop-test");
+        guard.set_stderr_gate(stderr_gate.clone());
+        let mut stdout = guard.child_mut().stdout.take().expect("piped stdout");
+
+        let started = Instant::now();
+        drop(guard);
+
+        assert!(
+            matches!(stderr_gate.deliver("late"), StderrDelivery::Aborted),
+            "dropping UnregisteredNodeChild must abort its stderr gate"
+        );
+        let mut buf = [0_u8; 16];
+        assert_eq!(
+            stdout.read(&mut buf).unwrap(),
+            0,
+            "child stdout must hit EOF once UnregisteredNodeChild terminates the child"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "child must be terminated immediately rather than sleeping to completion"
+        );
+        #[cfg(unix)]
+        {
+            let mut status: libc::c_int = 0;
+            let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            assert_eq!(
+                rc, -1,
+                "child must already be reaped by UnregisteredNodeChild::drop"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+
+    #[test]
+    fn unregistered_node_child_into_child_transfers_ownership_without_killing() {
+        let child = super::super::tests::spawn_test_child();
+        let pid = child.id();
+        let stderr_gate = NodeStderrGate::new();
+        let mut guard = UnregisteredNodeChild::new(child, pid, "unregistered-transfer-test");
+        guard.set_stderr_gate(stderr_gate.clone());
+
+        let mut transferred = guard.into_child();
+        assert!(
+            matches!(stderr_gate.deliver("buffered"), StderrDelivery::Buffered),
+            "into_child must not abort the stderr gate"
+        );
+        assert!(
+            transferred.try_wait().unwrap().is_none(),
+            "into_child must leave the child running"
+        );
+
+        reaper::terminate_process_tree_sync(Some(pid));
+        let _ = transferred.kill();
+        let _ = transferred.wait();
+    }
+
+    #[test]
+    fn teardown_node_init_failure_emits_events_joins_readers_and_removes_session() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
+        let (channel, events) = super::super::tests::capturing_channel();
+        let session = super::super::tests::test_session_with_channel(
+            "test-node-init-teardown",
+            "init-teardown-session",
+            super::super::tests::spawn_test_child(),
+            channel,
+            DebugControl::Node(sender),
+        );
+        sessions().lock().insert(
+            session_key(&session.window_label, &session.id),
+            session.clone(),
+        );
+
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_finished_flag = reader_finished.clone();
+        let reader_session = session.clone();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            emit_event(
+                &reader_session,
+                json!({ "event": "output", "kind": "stderr", "text": "drained\n" }),
+            );
+            reader_finished_flag.store(true, Ordering::SeqCst);
+        });
+
+        teardown_node_init_failure(&session, vec![reader]);
+
+        assert!(session.stopping.load(Ordering::SeqCst));
+        assert!(reader_finished.load(Ordering::SeqCst));
+        assert!(
+            try_reap_child(&session).unwrap().is_some(),
+            "teardown_node_init_failure must terminate and reap the child"
+        );
+        assert!(
+            find_session(&session.window_label, &session.id).is_none(),
+            "teardown_node_init_failure must remove the session from the active table"
+        );
+
+        let recorded = events.lock();
+        let event_names: Vec<&str> = recorded
+            .iter()
+            .filter_map(|event| event["event"].as_str())
+            .collect();
+        assert_eq!(
+            event_names,
+            vec!["error", "output", "exit"],
+            "teardown must emit initFailed error, drain readers, then emit exit"
+        );
+        assert_eq!(recorded[0]["messageKey"], "debugger.initFailed");
     }
 }
