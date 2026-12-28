@@ -6,6 +6,8 @@ import {
   type XlsxDefinedName,
   type XlsxWorkbookMetadata,
 } from './xlsx-defined-names'
+import type { XlsxUnmodeledPartsDetectionResult } from './xlsx-charts'
+import type { XlsxPreservedPartsSnapshot } from './xlsx-preserved-parts'
 
 export interface XlsxImportWorkerRequest {
   requestId: number
@@ -25,6 +27,10 @@ export interface XlsxImportWorkerSuccessResponse {
   provisionalFingerprint: string
   hasUnsupportedCharts: boolean
   unsupportedChartCount: number
+  hasUnmodeledParts?: boolean
+  unmodeledPartCount?: number
+  counts?: XlsxUnmodeledPartsDetectionResult['counts']
+  preservedParts?: XlsxPreservedPartsSnapshot
   cellCount: number
 }
 

@@ -1,6 +1,10 @@
 import { AppError } from '@/platform/app-error'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { fingerprintExcelSheets } from './excel-dirty'
-import { xlsxBufferToSheetsWithMetadata, type XlsxImportResult } from './xlsx-convert'
+import { createEmptyUnmodeledPartCounts } from './xlsx-charts'
+import { attachWorkbookMetadataToSheets } from './xlsx-defined-names'
+import type { XlsxImportResult } from './xlsx-convert'
+import { loadXlsxConvert } from './xlsx-convert-loader'
 import {
   countSheetCells,
   decodeXlsxImportPayload,
@@ -85,6 +89,16 @@ export function disposeXlsxImportWorker(): void {
   }
 }
 
+registerCacheEvictionParticipant({
+  id: 'xlsxImportWorker',
+  evictIdle: () => {
+    if (idleWorker === null) return 0
+    disposeXlsxImportWorker()
+    return 1
+  },
+  clear: () => disposeXlsxImportWorker(),
+})
+
 function createDefaultXlsxImportWorker(): Worker {
   return new Worker(new URL('./xlsx-import.worker.ts', import.meta.url), {
     type: 'module',
@@ -94,6 +108,7 @@ function createDefaultXlsxImportWorker(): Worker {
 
 async function importXlsxOnMainThread(buffer: ArrayBuffer): Promise<XlsxWorkbookImportResult> {
   try {
+    const { xlsxBufferToSheetsWithMetadata } = await loadXlsxConvert()
     const imported = await xlsxBufferToSheetsWithMetadata(buffer)
     const provisionalFingerprint = fingerprintExcelSheets(imported.sheets)
     const cellCount = countSheetCells(imported.sheets)
@@ -227,14 +242,23 @@ export async function importXlsxWorkbook(
 
       try {
         const decoded = decodeXlsxImportPayload(event.data.payloadBuffer)
+        const fullMetadata = event.data.preservedParts
+          ? { ...(decoded.workbookMetadata ?? {}), preservedParts: event.data.preservedParts }
+          : decoded.workbookMetadata
+        if (fullMetadata) {
+          attachWorkbookMetadataToSheets(decoded.sheets, fullMetadata)
+        }
         resolve({
           sheets: decoded.sheets,
           ...(decoded.definedNames && decoded.definedNames.length > 0
             ? { definedNames: decoded.definedNames }
             : {}),
-          ...(decoded.workbookMetadata ? { workbookMetadata: decoded.workbookMetadata } : {}),
+          ...(fullMetadata ? { workbookMetadata: fullMetadata } : {}),
           hasUnsupportedCharts: event.data.hasUnsupportedCharts,
           unsupportedChartCount: event.data.unsupportedChartCount,
+          hasUnmodeledParts: event.data.hasUnmodeledParts ?? event.data.hasUnsupportedCharts,
+          unmodeledPartCount: event.data.unmodeledPartCount ?? event.data.unsupportedChartCount,
+          counts: event.data.counts ?? createEmptyUnmodeledPartCounts(),
           provisionalFingerprint: event.data.provisionalFingerprint,
           cellCount: event.data.cellCount,
           serializedPayloadBuffer: event.data.payloadBuffer,

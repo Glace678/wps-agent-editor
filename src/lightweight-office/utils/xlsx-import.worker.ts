@@ -22,10 +22,23 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
     const imported = await xlsxBufferToSheetsWithMetadata(request.buffer)
     const provisionalFingerprint = fingerprintExcelSheets(imported.sheets)
     const cellCount = countSheetCells(imported.sheets)
+    const preservedParts = imported.workbookMetadata?.preservedParts
+    const jsonSafeMetadata = imported.workbookMetadata
+      ? {
+          ...(imported.workbookMetadata.definedNames?.length
+            ? { definedNames: imported.workbookMetadata.definedNames }
+            : {}),
+          ...(imported.workbookMetadata.importedSheetNames
+            ? { importedSheetNames: imported.workbookMetadata.importedSheetNames }
+            : {}),
+        }
+      : undefined
     const payloadBuffer = encodeXlsxImportPayload({
       sheets: imported.sheets,
       definedNames: imported.definedNames,
-      workbookMetadata: imported.workbookMetadata,
+      workbookMetadata: jsonSafeMetadata && Object.keys(jsonSafeMetadata).length > 0
+        ? jsonSafeMetadata
+        : undefined,
     })
     const response: XlsxImportWorkerSuccessResponse = {
       requestId: request.requestId,
@@ -34,6 +47,10 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
       provisionalFingerprint,
       hasUnsupportedCharts: imported.hasUnsupportedCharts,
       unsupportedChartCount: imported.unsupportedChartCount,
+      hasUnmodeledParts: imported.hasUnmodeledParts,
+      unmodeledPartCount: imported.unmodeledPartCount,
+      counts: imported.counts,
+      ...(preservedParts ? { preservedParts } : {}),
       cellCount,
     }
     workerScope.postMessage(response, [payloadBuffer])
