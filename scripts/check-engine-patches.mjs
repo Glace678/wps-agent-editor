@@ -358,7 +358,16 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var frozenRowFocus = frozen.range && frozen.range.row_focus != null ? frozen.range.row_focus : 0;')
       && content.includes('var nextRowFocus = frozenRowFocus - (Math.min(end, frozenRowFocus) - start + 1);')
       && content.includes('var nextColFocus = frozenColFocus - (Math.min(end, frozenColFocus) - start + 1);')
-      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content),
+      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content)
+      && content.includes('calc: "#CALC!"')
+      && content.includes('gd: "#GETTING_DATA"')
+      && content.includes('fld: "#FIELD!"')
+      && content.includes('conn: "#CONNECT!"')
+      && content.includes('blk: "#BLOCKED!"')
+      && content.includes('unk: "#UNKNOWN!"')
+      && content.includes('if (vupdate === "" && cell.f != null && cell.f !== "") {')
+      && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
+      && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

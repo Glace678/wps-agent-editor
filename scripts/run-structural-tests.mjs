@@ -88,6 +88,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-rowcol-formula-scope.ts',
   'test-excel-save-conflict.ts',
   'test-excel-serial-date-epoch.ts',
+  'test-excel-set-cell-value-roundtrip.ts',
   'test-excel-sheet-rename-formulas.ts',
   'test-excel-shortcuts-f4-zoom-reset.mjs',
   'test-excel-sort-regressions.mjs',
