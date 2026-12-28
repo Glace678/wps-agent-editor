@@ -23,6 +23,8 @@ export interface PdfPageInfo {
   index: number
   width: number
   height: number
+  /** Effective page `/Rotate` angle (0 | 90 | 180 | 270), including inherited `/Pages /Rotate`. */
+  rotation?: PdfRotation
 }
 
 export interface PdfNormalizedRect {
@@ -712,6 +714,7 @@ function validPageInfo(page: unknown): boolean {
     && Number.isInteger(page.index)
     && Number.isFinite(page.width)
     && Number.isFinite(page.height)
+    && (page.rotation === undefined || page.rotation === 0 || page.rotation === 90 || page.rotation === 180 || page.rotation === 270)
 }
 
 export function isPdfMutationResult(value: unknown): value is PdfMutationResult {

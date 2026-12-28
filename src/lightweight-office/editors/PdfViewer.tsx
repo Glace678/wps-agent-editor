@@ -1022,6 +1022,7 @@ export function PdfViewer({
 
   const invalidatePagesAfterStructureChange = useCallback((client: MuPdfWorkerClient) => {
     clearRenderedPages()
+    clearPreviewUrls()
     selectPageImage(null)
     textLayersRef.current.clear()
     pageLinksRef.current.clear()
@@ -1033,9 +1034,10 @@ export function PdfViewer({
     setPageLinksVersion((value) => value + 1)
     setStructureVersion((value) => value + 1)
     setThumbnailVersion((value) => value + 1)
+    setPreviewRevision((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
     setSearchRevision((value) => value + 1)
-  }, [clearRenderedPages, selectPageImage])
+  }, [clearPreviewUrls, clearRenderedPages, selectPageImage])
 
   /** 撤销/重做/延迟提交可能恢复或涂除正文、或改变页面结构/旋转/图片批注：失效相关页并按可见窗口重拉位图、文字层与 Stamp 预览。 */
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
@@ -3906,6 +3908,9 @@ export function PdfViewer({
                               >
                                 {annotation.type === 'text' ? (
                                   <PdfAnnotationText annotation={annotation} fontScale={fontScale} editMode={editMode}
+                                    pageRotation={page.rotation ?? 0}
+                                    boxWidthPx={annotation.rect.width * canonicalWidth}
+                                    boxHeightPx={annotation.rect.height * canonicalHeight}
                                     draftBackground={bodyDraft ? (bodyDraft.backgroundColor ?? '#ffffff') : undefined}
                                     boxPaddingPx={annotation.baseline === undefined
                                       ? Math.min(4, (annotation.rect.width * page.width) / 8, (annotation.rect.height * page.height) / 8) * fontScale
