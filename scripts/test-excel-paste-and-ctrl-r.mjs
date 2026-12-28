@@ -724,6 +724,76 @@ for (const [label, core] of [
     assert.equal(data[3][0].v, 2, `${label}: external paste writes parsed value`)
     assert.equal(data[3][2].v, 'externally modified', `${label}: external paste writes modified text`)
   })
+
+  test(`${label}: tiled copy-paste (timesH > 1, timesC > 1) isolates inlineStr, ps comments, custom ct, and merged cells without reference aliasing`, () => {
+    const ctx = makeContext(12, 12)
+    ctx.formulaCache = new core.FormulaCache()
+    const data = ctx.luckysheetfile[0].data
+    ctx.config = ctx.luckysheetfile[0].config
+    ctx.config.merge = { '0_2': { r: 0, c: 2, rs: 2, cs: 1 } }
+
+    data[0][0] = {
+      ct: {
+        fa: 'General',
+        t: 'inlineStr',
+        s: [{ v: 'Bold', bl: 1 }, { v: 'Plain', fc: '#123456' }],
+      },
+      ps: { value: 'note-0', left: 10, top: 20, width: 100, height: 60, isshow: false },
+    }
+    data[0][1] = { v: 12.5, m: '12.50', ct: { fa: '0.00', t: 'n' } }
+    data[0][2] = { v: 'Merged', m: 'Merged', mc: { r: 0, c: 2, rs: 2, cs: 1 } }
+    data[1][0] = { v: 'row2', m: 'row2', ct: { fa: '@', t: 's' } }
+    data[1][1] = { v: 7, m: '7', ct: { fa: 'General', t: 'n' } }
+    data[1][2] = { mc: { r: 0, c: 2 } }
+
+    const copyRange = [{ row: [0, 1], column: [0, 2] }]
+    const html = core.rangeValueToHtml(ctx, 'sheet-1', copyRange)
+    ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: true }
+    ctx.luckysheet_paste_iscut = false
+    // Paste 2x3 block into a 4x6 target (timesH = 2, timesC = 2 => 4 tiled copies)
+    ctx.luckysheet_select_save = [{ row: [4, 7], column: [0, 5], row_focus: 4, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html }))
+
+    // Verify all 4 tiles received values and proper merged cell anchors
+    for (const [rBase, cBase] of [[4, 0], [4, 3], [6, 0], [6, 3]]) {
+      assert.equal(data[rBase][cBase].ct.s[0].v, 'Bold', `${label}: tile (${rBase},${cBase}) inlineStr`)
+      assert.equal(data[rBase][cBase].ps.value, 'note-0', `${label}: tile (${rBase},${cBase}) ps comment`)
+      assert.equal(data[rBase][cBase + 1].ct.fa, '0.00', `${label}: tile (${rBase},${cBase}) custom ct`)
+      assert.deepEqual(
+        data[rBase][cBase + 2].mc,
+        { r: rBase, c: cBase + 2, rs: 2, cs: 1 },
+        `${label}: tile (${rBase},${cBase}) merge anchor`,
+      )
+      assert.deepEqual(
+        data[rBase + 1][cBase + 2].mc,
+        { r: rBase, c: cBase + 2 },
+        `${label}: tile (${rBase},${cBase}) merge slave`,
+      )
+      assert.deepEqual(
+        ctx.config.merge[`${rBase}_${cBase + 2}`],
+        { r: rBase, c: cBase + 2, rs: 2, cs: 1 },
+        `${label}: tile (${rBase},${cBase}) registered in cfg.merge`,
+      )
+    }
+
+    // Mutate tile (4,0) deeply and confirm source and all other tiles remain completely untouched
+    data[4][0].ct.s[0].v = 'MUTATED_RUN'
+    data[4][0].ps.value = 'MUTATED_NOTE'
+    data[4][1].ct.fa = '0.0000'
+    data[4][2].mc.rs = 99
+
+    assert.equal(data[0][0].ct.s[0].v, 'Bold', `${label}: source inlineStr unaffected`)
+    assert.equal(data[0][0].ps.value, 'note-0', `${label}: source ps unaffected`)
+    assert.equal(data[0][1].ct.fa, '0.00', `${label}: source ct unaffected`)
+    assert.equal(data[0][2].mc.rs, 2, `${label}: source mc unaffected`)
+    for (const [rBase, cBase] of [[4, 3], [6, 0], [6, 3]]) {
+      assert.equal(data[rBase][cBase].ct.s[0].v, 'Bold', `${label}: sibling tile (${rBase},${cBase}) inlineStr unaffected`)
+      assert.equal(data[rBase][cBase].ps.value, 'note-0', `${label}: sibling tile (${rBase},${cBase}) ps unaffected`)
+      assert.equal(data[rBase][cBase + 1].ct.fa, '0.00', `${label}: sibling tile (${rBase},${cBase}) ct unaffected`)
+      assert.equal(data[rBase][cBase + 2].mc.rs, 2, `${label}: sibling tile (${rBase},${cBase}) mc unaffected`)
+    }
+  })
 }
 
 if (process.exitCode) {

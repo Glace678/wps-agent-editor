@@ -78,7 +78,7 @@ class MockPdfWorker extends EventTarget {
           this.images = structuredClone(MockPdfWorker.fixture.textLayer.images)
           const opened: PdfOpenResult = {
             ...this.mutationResult(),
-            encrypted: false, hasSignatures: false, canAnnotate: true, needsPassword: false,
+            encrypted: false, hasSignatures: false, canAnnotate: true, canEdit: true, canAssemble: true, canPrint: true, canCopy: true, needsPassword: false,
             pages: [{ index: 0, width: 595, height: 842 }],
           }
           result = opened

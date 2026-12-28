@@ -500,16 +500,44 @@ function testSourceGuardsAndNoCircularImports(): void {
   const desktopSrc = readSource('src/platform/desktop.ts')
   assert.doesNotMatch(
     desktopSrc,
-    /(?:import|export)\s[\s\S]*?from\s+['"][^'"]*(?:lightweight-office|file-io)[^'"]*['"]/,
-    'src/platform/desktop.ts must never import file-io or lightweight-office',
+    /(?:import|export)\s[\s\S]*?from\s+['"][^'"]*(?:lightweight-office|file-io|cache-lifecycle)[^'"]*['"]/,
+    'src/platform/desktop.ts must never import file-io, lightweight-office, or cache-lifecycle',
   )
-  assert.match(desktopSrc, /from ['"]@\/lib\/cache-lifecycle['"]/)
+  assert.match(desktopSrc, /export function subscribeDesktopFileMutation\(/)
+  assert.match(desktopSrc, /export function evictDesktopBackendIdleCaches\(/)
 
   const cacheLifecycleSrc = readSource('src/lib/cache-lifecycle.ts')
   assert.doesNotMatch(
     cacheLifecycleSrc,
-    /(?:import|export)\s[\s\S]*?from\s+['"][^'"]*(?:@\/platform|@\/lightweight-office|desktop|file-io)[^'"]*['"]/,
-    'src/lib/cache-lifecycle.ts must stay a leaf module with no platform/lightweight-office imports',
+    /(?:import|export)\s[\s\S]*?from\s+['"][^'"]*(?:@\/lightweight-office|file-io)[^'"]*['"]/,
+    'src/lib/cache-lifecycle.ts must never import lightweight-office or file-io',
+  )
+  assert.match(
+    cacheLifecycleSrc,
+    /from\s+['"]@\/platform\/desktop['"]/,
+    'src/lib/cache-lifecycle.ts must unidirectionally import desktop mutation and eviction hooks from @/platform/desktop',
+  )
+  assert.match(
+    cacheLifecycleSrc,
+    /\blet backendIdleCacheEvictor\b/,
+    'src/lib/cache-lifecycle.ts must declare backendIdleCacheEvictor with let once the cycle is eliminated',
+  )
+  assert.doesNotMatch(
+    cacheLifecycleSrc,
+    /\bvar backendIdleCacheEvictor\b/,
+    'src/lib/cache-lifecycle.ts must not rely on var TDZ hoisting for backendIdleCacheEvictor',
+  )
+
+  const windowEventsSrc = readSource('src/lib/window-events.ts')
+  assert.match(
+    windowEventsSrc,
+    /import\s+\{\s*isTauriAvailable\s*\}\s+from\s+['"]@\/platform\/transport['"]/,
+    'src/lib/window-events.ts must import isTauriAvailable directly from @/platform/transport',
+  )
+  assert.doesNotMatch(
+    windowEventsSrc,
+    /from\s+['"]@\/platform['"]/,
+    'src/lib/window-events.ts must not import from the @/platform barrel',
   )
 
   const pdfSaveSrc = readSource('src/lightweight-office/editors/use-pdf-save.ts')
