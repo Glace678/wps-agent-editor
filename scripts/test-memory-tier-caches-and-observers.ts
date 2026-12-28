@@ -13,8 +13,12 @@ import {
   AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
   CACHE_IDLE_TTL_MS,
   detectMemoryTier,
+  getPptThumbnailLruCapacity,
   MONACO_MODEL_CACHE_BUDGETS,
   PDF_FONT_CACHE_BUDGETS,
+  PPT_HISTORY_BUDGETS,
+  PPT_MEDIA_CACHE_BUDGETS,
+  PPT_THUMBNAIL_LRU_CAPACITY,
   PREPARED_FILE_CACHE_BUDGETS,
   resolveCacheBudget,
   XLSX_WORKBOOK_CACHE_BUDGETS,
@@ -32,7 +36,14 @@ import {
   getPreparedFileCacheStats,
   readFileBuffer,
   readFileBytes,
+  readPresentationBuffer,
 } from '../src/lightweight-office/utils/file-io'
+import {
+  resolvePresentationMediaCacheBudgetBytes,
+  resolveThumbnailLruCapacity,
+} from '../src/lightweight-office/utils/presentation-viewer-constants'
+import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session'
+import { registerPresentationCacheEviction } from '../src/lightweight-office/editors/use-presentation-slides'
 import {
   clearWorkbookSheetsCache,
   getWorkbookSheetsCacheStats,
@@ -109,15 +120,49 @@ async function main() {
     XLSX_WORKBOOK_CACHE_BUDGETS,
     MONACO_MODEL_CACHE_BUDGETS,
     AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
+    PPT_MEDIA_CACHE_BUDGETS,
+    PPT_HISTORY_BUDGETS,
   ]) {
     assert.ok(table.low.maxBytes < table.medium.maxBytes)
     assert.ok(table.medium.maxBytes < table.high.maxBytes)
     assert.ok(table.low.maxEntries < table.medium.maxEntries)
     assert.ok(table.medium.maxEntries < table.high.maxEntries)
   }
+  assert.ok(PPT_THUMBNAIL_LRU_CAPACITY.low < PPT_THUMBNAIL_LRU_CAPACITY.medium)
+  assert.ok(PPT_THUMBNAIL_LRU_CAPACITY.medium < PPT_THUMBNAIL_LRU_CAPACITY.high)
+  assert.equal(getPptThumbnailLruCapacity(4), PPT_THUMBNAIL_LRU_CAPACITY.low)
+  assert.equal(getPptThumbnailLruCapacity(8), PPT_THUMBNAIL_LRU_CAPACITY.medium)
+  assert.equal(getPptThumbnailLruCapacity(16), PPT_THUMBNAIL_LRU_CAPACITY.high)
+  assert.equal(resolveThumbnailLruCapacity(4), PPT_THUMBNAIL_LRU_CAPACITY.low)
+  assert.equal(resolvePresentationMediaCacheBudgetBytes(4), PPT_MEDIA_CACHE_BUDGETS.low.maxBytes)
+  assert.equal(resolvePresentationMediaCacheBudgetBytes(8), PPT_MEDIA_CACHE_BUDGETS.medium.maxBytes)
+  assert.equal(resolvePresentationMediaCacheBudgetBytes(16), PPT_MEDIA_CACHE_BUDGETS.high.maxBytes)
   assert.ok(CACHE_IDLE_TTL_MS.low < CACHE_IDLE_TTL_MS.medium)
   assert.ok(CACHE_IDLE_TTL_MS.medium < CACHE_IDLE_TTL_MS.high)
   assert.equal(DEFAULT_HIDDEN_EVICT_DELAY_MS, 120_000)
+
+  // PresentationFileSession resolves default history budget from memory tier.
+  withDeviceMemory(4, () => {
+    const lowSession = new PresentationFileSession('/tmp/low-tier-deck.pptx')
+    assert.deepEqual(lowSession.historyBudget, {
+      maxEntries: PPT_HISTORY_BUDGETS.low.maxEntries,
+      maxBytes: PPT_HISTORY_BUDGETS.low.maxBytes,
+    })
+  })
+  withDeviceMemory(8, () => {
+    const mediumSession = new PresentationFileSession('/tmp/medium-tier-deck.pptx')
+    assert.deepEqual(mediumSession.historyBudget, {
+      maxEntries: PPT_HISTORY_BUDGETS.medium.maxEntries,
+      maxBytes: PPT_HISTORY_BUDGETS.medium.maxBytes,
+    })
+  })
+  withDeviceMemory(16, () => {
+    const highSession = new PresentationFileSession('/tmp/high-tier-deck.pptx')
+    assert.deepEqual(highSession.historyBudget, {
+      maxEntries: PPT_HISTORY_BUDGETS.high.maxEntries,
+      maxBytes: PPT_HISTORY_BUDGETS.high.maxBytes,
+    })
+  })
 
   // Low-RAM tier enforces reduced workbook entry cap (2 vs 8 on high).
   clearWorkbookSheetsCache()
@@ -344,7 +389,162 @@ async function main() {
   assert.match(monacoSrc, /MONACO_MODEL_CACHE_BUDGETS/)
   assert.match(monacoSrc, /registerCacheEvictionParticipant/)
 
-  // 5. FortuneSheet @fortune-sheet/core getMeasureText cache key consistency,
+  // 5. PPT cache eviction participant (idle TTL + hidden clear) and source guards.
+  let pptLastActivityAt = 1_000
+  let zipDisposeCalls = 0
+  let bridgeClearCalls = 0
+  let mediaEvictCalls = 0
+  const derivedReasons: Array<'idle' | 'clear'> = []
+  const unregisterPptParticipant = registerPresentationCacheEviction({
+    filePath: '/tmp/lifecycle-deck.pptx',
+    getLastActivityAt: () => pptLastActivityAt,
+    disposeZipXmlReader: () => {
+      zipDisposeCalls += 1
+      return 1
+    },
+    clearBridgeTextCache: () => {
+      bridgeClearCalls += 1
+      return 1
+    },
+    evictUnpinnedMedia: () => {
+      mediaEvictCalls += 1
+      return 2
+    },
+    evictDerivedCaches: (reason) => {
+      derivedReasons.push(reason)
+      return 3
+    },
+  })
+  try {
+    assert.ok(
+      getRegisteredCacheParticipantIds().some((id) => id.includes('/tmp/lifecycle-deck.pptx')),
+      'PPT cache eviction participant must be registered in cache-lifecycle',
+    )
+    // Fresh activity must not be evicted by idle sweep.
+    assert.equal(evictIdleCaches(60_000, 30_000), 0)
+    assert.equal(zipDisposeCalls, 0)
+
+    // Stale activity must be evicted by idle sweep.
+    const idleEvicted = evictIdleCaches(60_000, 62_000)
+    assert.equal(idleEvicted, 7)
+    assert.equal(zipDisposeCalls, 1)
+    assert.equal(bridgeClearCalls, 1)
+    assert.equal(mediaEvictCalls, 1)
+    assert.deepEqual(derivedReasons, ['idle'])
+
+    // Window-hidden clear evicts unconditionally regardless of recent activity.
+    pptLastActivityAt = Date.now()
+    clearAllRegisteredCaches()
+    assert.equal(zipDisposeCalls, 2)
+    assert.equal(bridgeClearCalls, 2)
+    assert.equal(mediaEvictCalls, 2)
+    assert.deepEqual(derivedReasons, ['idle', 'clear'])
+  } finally {
+    unregisterPptParticipant()
+  }
+  assert.equal(
+    getRegisteredCacheParticipantIds().some((id) => id.includes('/tmp/lifecycle-deck.pptx')),
+    false,
+    'unregistering PPT cache participant must remove it from cache-lifecycle',
+  )
+
+  const pptSlidesSrc = readSource('src/lightweight-office/editors/use-presentation-slides.ts')
+  assert.match(pptSlidesSrc, /registerCacheEvictionParticipant/)
+  assert.match(pptSlidesSrc, /resolvePresentationMediaCacheBudgetBytes/)
+  const pptNavSrc = readSource('src/lightweight-office/editors/PresentationSlideNavigator.tsx')
+  assert.match(pptNavSrc, /resolveThumbnailLruCapacity/)
+
+  // 6. withLazyBuffer double-buffer accounting & LRU eviction on non-zero-offset views.
+  clearPreparedFileCache()
+  const prevStatForLazy = desktopApi.files.stat
+  const prevPreparePresentation = desktopApi.documents.preparePresentation
+  try {
+    const chunkBytes = 4 * 1024 * 1024
+    const makeFramedSlice = (fillByte: number): Uint8Array => {
+      const backing = new Uint8Array(chunkBytes + 16)
+      backing.fill(fillByte, 16)
+      return backing.subarray(16)
+    }
+    const lazyStat = {
+      exists: true,
+      size: chunkBytes,
+      modifiedAt: 1700000099999,
+      createdAt: 1700000099999,
+      extension: 'pptx',
+      isDirectory: false,
+    }
+    desktopApi.files.stat = async () => lazyStat
+    desktopApi.documents.preparePresentation = async (targetPath: string) => ({
+      data: makeFramedSlice(targetPath.endsWith('a.pptx') ? 0x1a : 0x2b),
+      encoding: 'binary',
+      convertedFromLegacy: false,
+      converter: null,
+      normalizedWmfCount: 0,
+    })
+
+    // On low memory tier (preparedFileCache maxBytes = 12 MiB, maxEntryBytes = 6 MiB):
+    // 1) A 4 MiB non-zero-offset view fits before `.buffer` materialization (4 MiB <= 6 MiB).
+    // 2) Accessing `.buffer` allocates a second 4 MiB ArrayBuffer (total 8 MiB > 6 MiB maxEntryBytes),
+    //    so preparedFileCache updates accounting and evicts the oversized entry.
+    await withDeviceMemoryAsync(4, async () => {
+      clearPreparedFileCache()
+      const lowEntry = await readPresentationBuffer('/tmp/lazy-low-a.pptx')
+      assert.equal(getPreparedFileCacheStats().entries, 1)
+      assert.equal(getPreparedFileCacheStats().bytes, chunkBytes)
+      const materialized = lowEntry.buffer
+      assert.equal(materialized.byteLength, chunkBytes)
+      assert.equal(new Uint8Array(materialized)[0], 0x1a)
+      assert.equal(
+        getPreparedFileCacheStats().entries,
+        0,
+        'materializing a second ArrayBuffer beyond maxEntryBytes must evict the entry',
+      )
+      assert.equal(getPreparedFileCacheStats().bytes, 0)
+    })
+
+    // On medium memory tier (maxBytes = 24 MiB, maxEntryBytes = 12 MiB):
+    // Two 4 MiB entries + materializing both = 16 MiB (fits); verify exact 2x accounting & cache hit retention.
+    await withDeviceMemoryAsync(8, async () => {
+      clearPreparedFileCache()
+      const first = await readPresentationBuffer('/tmp/lazy-med-a.pptx')
+      assert.equal(getPreparedFileCacheStats().bytes, chunkBytes)
+      assert.equal(first.buffer.byteLength, chunkBytes)
+      assert.equal(
+        getPreparedFileCacheStats().bytes,
+        chunkBytes * 2,
+        'materialized non-zero-offset view must account for both Uint8Array and copied ArrayBuffer',
+      )
+      // Repeated `.buffer` access must not double-count.
+      assert.equal(first.buffer.byteLength, chunkBytes)
+      assert.equal(getPreparedFileCacheStats().bytes, chunkBytes * 2)
+
+      // Subsequent cache lookup must still hit (payloadBytes validation must not fail).
+      const cachedHit = await readPresentationBuffer('/tmp/lazy-med-a.pptx')
+      assert.equal(cachedHit, first)
+      assert.equal(getPreparedFileCacheStats().bytes, chunkBytes * 2)
+
+      // Fill cache to trigger LRU eviction when another entry materializes its buffer.
+      const second = await readPresentationBuffer('/tmp/lazy-med-b.pptx')
+      const third = await readPresentationBuffer('/tmp/lazy-med-c.pptx')
+      const fourth = await readPresentationBuffer('/tmp/lazy-med-d.pptx')
+      assert.equal(getPreparedFileCacheStats().entries, 4)
+      assert.equal(getPreparedFileCacheStats().bytes, chunkBytes * 5)
+      // Materialize second, third, fourth (+12 MiB -> would be 32 MiB > 24 MiB) -> must evict LRU entries.
+      assert.equal(second.buffer.byteLength, chunkBytes)
+      assert.equal(third.buffer.byteLength, chunkBytes)
+      assert.equal(fourth.buffer.byteLength, chunkBytes)
+      assert.ok(
+        getPreparedFileCacheStats().bytes <= PREPARED_FILE_CACHE_BUDGETS.medium.maxBytes,
+        'materializing lazy buffers must trigger LRU eviction to stay within maxBytes',
+      )
+    })
+  } finally {
+    desktopApi.files.stat = prevStatForLazy
+    desktopApi.documents.preparePresentation = prevPreparePresentation
+    clearPreparedFileCache()
+  }
+
+  // 6. FortuneSheet @fortune-sheet/core getMeasureText cache key consistency,
   //    alphabetic non-double-scaling, 4096-entry bound, and clearMeasureTextCache.
   clearMeasureTextCache()
   let measureCalls = 0

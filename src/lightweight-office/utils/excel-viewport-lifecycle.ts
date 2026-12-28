@@ -1,13 +1,16 @@
 export const MAX_EXCEL_DEVICE_PIXEL_RATIO = 2
 
-export function getCappedExcelDevicePixelRatio(rawDpr?: number): number {
-  const candidate = rawDpr !== undefined
-    ? rawDpr
-    : (typeof window !== 'undefined' ? window.devicePixelRatio : 1)
+export function getCappedExcelDevicePixelRatio(overrideScaleFactor?: number): number {
+  const hasValidOverride =
+    typeof overrideScaleFactor === 'number'
+    && Number.isFinite(overrideScaleFactor)
+    && overrideScaleFactor > 0
+  const fallbackDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1
+  const candidate = hasValidOverride ? overrideScaleFactor : fallbackDpr
   const normalized = typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0
     ? candidate
     : 1
-  return Math.min(normalized, MAX_EXCEL_DEVICE_PIXEL_RATIO)
+  return Math.min(Math.max(normalized, 1), MAX_EXCEL_DEVICE_PIXEL_RATIO)
 }
 
 export interface CanvasDimensionsLike {
