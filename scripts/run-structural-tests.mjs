@@ -51,6 +51,7 @@ export const STRUCTURAL_TESTS = [
   'test-command-contract-drift.ts',
   'test-ctrl-w-close-tab.mjs',
   'test-debug-console-batching-and-isolation.ts',
+  'test-desktop-smoke-harness.mjs',
   'test-dev-server-port.mjs',
   'test-dialog-reasoning-catalog-wizard-caches.ts',
   'test-document-tab-bar-layers-focus.mjs',
