@@ -2,7 +2,7 @@ import type { LanguageCode } from '@/lib/i18n'
 import { detectImageMime, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, readImageDimensions } from './pdf-image-header'
 import { normalizePdfRect, pdfViewToCanonicalRect } from './pdf-coordinates'
 import { pdfMessage } from './pdf-messages'
-import type { PdfImageAnnotationRecord, PdfRotation } from './mupdf-protocol'
+import { isPdfImageMimeType, type PdfImageAnnotationRecord, type PdfRotation } from './mupdf-protocol'
 
 interface ImageTarget {
   pageIndex: number
@@ -49,7 +49,7 @@ export async function preparePdfImageBytes(
 ): Promise<PreparedPdfImageBytes | null> {
   if (file.size <= 0 || file.size > MAX_IMAGE_BYTES) throw new Error(pdfMessage(language, 'imageTooLarge'))
   const mime = file.type
-  if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp') throw new Error(pdfMessage(language, 'invalidImage'))
+  if (!isPdfImageMimeType(mime)) throw new Error(pdfMessage(language, 'invalidImage'))
   const rawData = await file.arrayBuffer()
   if (!isCurrent()) return null
   if (detectImageMime(new Uint8Array(rawData)) !== mime) throw new Error(pdfMessage(language, 'invalidImage'))
