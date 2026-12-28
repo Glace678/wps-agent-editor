@@ -26,10 +26,16 @@ import type {
   PdfAnnotationRecord,
   PdfExternalAnnotationSubtype,
   PdfNormalizedQuad,
-  PdfNormalizedRect,
   PdfReviewAnnotationPatch,
   PdfReviewAnnotationRecord,
 } from '../pdf/mupdf-protocol'
+import {
+  pdfQuadPolygonPoints,
+  pdfQuadStrikeoutSegment,
+  pdfQuadToRect,
+  pdfQuadUnderlineSegment,
+  pdfRectToOrientedQuad,
+} from '../pdf/pdf-coordinates'
 
 type ReviewVisualKind = 'highlight' | 'underline' | 'strikeout' | 'note' | 'freetext'
 
@@ -60,21 +66,6 @@ function externalSubtypeToKind(subtype: PdfExternalAnnotationSubtype): ReviewVis
 
 export function reviewVisualKind(record: PdfReviewAnnotationRecord): ReviewVisualKind {
   return record.type === 'external' ? externalSubtypeToKind(record.subtype) : record.type
-}
-
-function quadToRect(quad: PdfNormalizedQuad): PdfNormalizedRect {
-  const xs = [quad[0], quad[2], quad[4], quad[6]]
-  const ys = [quad[1], quad[3], quad[5], quad[7]]
-  const minX = Math.max(0, Math.min(...xs))
-  const maxX = Math.min(1, Math.max(...xs))
-  const minY = Math.max(0, Math.min(...ys))
-  const maxY = Math.min(1, Math.max(...ys))
-  return {
-    x: minX,
-    y: minY,
-    width: Math.max(0.002, maxX - minX),
-    height: Math.max(0.002, maxY - minY),
-  }
 }
 
 function ReviewKindIcon({ kind, className }: { kind: ReviewVisualKind; className?: string }) {
@@ -119,10 +110,12 @@ export function PdfReviewAnnotationOverlay({
   }
 
   if (kind === 'highlight' || kind === 'underline' || kind === 'strikeout') {
-    const rects = annotation.quadPoints && annotation.quadPoints.length > 0
-      ? annotation.quadPoints.map(quadToRect)
-      : [annotation.rect]
+    const quads: PdfNormalizedQuad[] = annotation.quadPoints && annotation.quadPoints.length > 0
+      ? annotation.quadPoints
+      : [pdfRectToOrientedQuad(annotation.rect, 0)]
+    const rects = quads.map(pdfQuadToRect)
     const highlightOpacity = Math.max(0.22, Math.min(0.55, annotation.opacity || 0.4))
+    const visualOpacity = kind === 'highlight' ? highlightOpacity : (annotation.opacity || 1)
     // In browse mode, keep markup quads pointer-events: none so native drag-selection
     // across highlighted text is never blocked (PdfViewer handles collapsed-click selection).
     const interactiveQuads = pointerEnabled && editMode
@@ -132,6 +125,42 @@ export function PdfReviewAnnotationOverlay({
         data-review-annot-type={annotation.type}
         className="pointer-events-none absolute inset-0"
       >
+        <svg
+          aria-hidden="true"
+          data-review-markup-visual={kind}
+          className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+          viewBox="0 0 100 100"
+          preserveAspectRatio="none"
+          style={{
+            opacity: visualOpacity,
+            mixBlendMode: kind === 'highlight' ? 'multiply' : undefined,
+          }}
+        >
+          {quads.map((quad, index) => {
+            if (kind === 'highlight') {
+              const points = pdfQuadPolygonPoints(quad)
+                .map((point) => `${point.x * 100},${point.y * 100}`)
+                .join(' ')
+              return <polygon key={index} points={points} fill={color} />
+            }
+            const segment = kind === 'underline'
+              ? pdfQuadUnderlineSegment(quad)
+              : pdfQuadStrikeoutSegment(quad)
+            return (
+              <line
+                key={index}
+                x1={segment.x1 * 100}
+                y1={segment.y1 * 100}
+                x2={segment.x2 * 100}
+                y2={segment.y2 * 100}
+                stroke={color}
+                strokeWidth={2}
+                strokeLinecap="butt"
+                vectorEffect="non-scaling-stroke"
+              />
+            )
+          })}
+        </svg>
         {rects.map((rect, index) => (
           <div
             key={index}
@@ -147,25 +176,13 @@ export function PdfReviewAnnotationOverlay({
               width: `${rect.width * 100}%`,
               height: `${rect.height * 100}%`,
               pointerEvents: interactiveQuads ? 'auto' : 'none',
-              backgroundColor: kind === 'highlight' ? color : undefined,
-              opacity: kind === 'highlight' ? highlightOpacity : (annotation.opacity || 1),
-              mixBlendMode: kind === 'highlight' ? 'multiply' : undefined,
-              borderBottom: kind === 'underline' ? `2px solid ${color}` : undefined,
             }}
             onPointerDown={(event) => {
               if (!interactiveQuads) return
               event.stopPropagation()
               onSelect(annotation)
             }}
-          >
-            {kind === 'strikeout' && (
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute left-0 right-0 top-1/2 -translate-y-1/2"
-                style={{ height: 2, backgroundColor: color }}
-              />
-            )}
-          </div>
+          />
         ))}
       </div>
     )

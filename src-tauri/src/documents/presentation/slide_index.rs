@@ -178,6 +178,74 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
     ))
 }
 
+pub(super) const DEFAULT_SLIDE_CX: u32 = 9_144_000;
+pub(super) const DEFAULT_SLIDE_CY: u32 = 6_858_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlideSize {
+    pub(super) cx: u32,
+    pub(super) cy: u32,
+}
+
+impl Default for SlideSize {
+    fn default() -> Self {
+        Self {
+            cx: DEFAULT_SLIDE_CX,
+            cy: DEFAULT_SLIDE_CY,
+        }
+    }
+}
+
+pub(super) fn parse_slide_size(xml: &[u8]) -> AppResult<SlideSize> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    let mut depth = 0_usize;
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace_matches(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    is_presentation_namespace,
+                );
+                if depth == 1 && in_presentation_ns && tag.local_name().as_ref() == b"sldSz" {
+                    let cx = optional_attribute_exact(tag, b"cx", reader.decoder())?
+                        .and_then(|raw| raw.parse::<u32>().ok())
+                        .filter(|&value| value > 0)
+                        .unwrap_or(DEFAULT_SLIDE_CX);
+                    let cy = optional_attribute_exact(tag, b"cy", reader.decoder())?
+                        .and_then(|raw| raw.parse::<u32>().ok())
+                        .filter(|&value| value > 0)
+                        .unwrap_or(DEFAULT_SLIDE_CY);
+                    return Ok(SlideSize { cx, cy });
+                }
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation(
+                            "Presentation XML depth limit exceeded",
+                        ));
+                    }
+                }
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof => return Ok(SlideSize::default()),
+            _ => {}
+        }
+    }
+    Err(invalid_presentation(
+        "Presentation XML event limit exceeded",
+    ))
+}
+
 pub(super) fn bound_namespace(namespace: ResolveResult<'_>, expected: &str) -> bool {
     matches!(namespace, ResolveResult::Bound(namespace) if namespace.as_ref() == expected.as_bytes())
 }
