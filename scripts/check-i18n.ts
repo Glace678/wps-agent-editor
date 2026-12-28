@@ -291,7 +291,8 @@ const englishKeys = [...english.keys()].sort()
 // 986 -> 988: #672 added taskStatus.retry and taskStatus.restoreDraft (+2).
 // 988 -> 989: #679 added appShell.saveAsDirtyTabBlocked (+1).
 // 989 -> 995: #683 added presentationViewer speaker notes & printWithNotes keys (+6).
-assert(englishKeys.length === 995, `Expected 995 translation keys, received ${englishKeys.length}.`)
+// 995 -> 996: added codeEditor.saveAsKeptEdits for in-flight Save As edit retention (+1).
+assert(englishKeys.length === 996, `Expected 996 translation keys, received ${englishKeys.length}.`)
 
 const flattenedByLocale = new Map<LanguageCode, Map<string, string>>()
 const localeBodies = {} as Record<LanguageCode, string>

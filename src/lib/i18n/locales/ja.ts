@@ -877,6 +877,7 @@ export const ja = {
     debugUnsupported: 'このファイル形式はデバッグに対応していません。',
     debugStartFailed: 'デバッグセッションを開始できませんでした。',
     debugSessionEnded: 'デバッグセッションが終了しました。',
+    saveAsKeptEdits: 'スナップショットを {name} に保存しました。新しい編集内容を保持するため現在のファイルに留まりました。',
   },
   bottomPanel: {
     problems: '問題',

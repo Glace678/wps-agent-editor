@@ -1,5 +1,6 @@
 import { confirmDialog, desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import * as monaco from 'monaco-editor'
@@ -308,6 +309,9 @@ export function CodeEditor({
         const defaultName = baseName(requestedPath) || 'file.txt'
         const selected = await selectGuardedSaveAsPath(defaultName, requestedPath)
         if (!selected || !isStillCurrent()) {
+          if (selected && !isSamePath(selected, requestedPath) && !isSamePath(filePathRef.current, selected)) {
+            releaseDocumentGrant(selected)
+          }
           throw new Error(t('errors.cancelled'))
         }
         const writePath = selected
@@ -316,16 +320,26 @@ export function CodeEditor({
         invalidatePreparedFileCache(writePath)
         const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
-        if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
-        baselineStatRef.current = nextBaseline
-        if (!isSamePath(writePath, requestedPath)) {
-          onSaveSuccess(writePath)
-          setCurrentFile(writePath, baseName(writePath))
-          if (modelRef.current !== model || model.getValue() !== savedValue) {
-            onDirtyRef.current()
+        const isDifferentPath = !isSamePath(writePath, requestedPath)
+        if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) {
+          if (isDifferentPath && !isSamePath(filePathRef.current, writePath)) {
+            releaseDocumentGrant(writePath)
           }
           return
         }
+        if (isDifferentPath) {
+          if (modelRef.current !== model || model.getValue() !== savedValue) {
+            onDirtyRef.current()
+            releaseDocumentGrant(writePath)
+            setStatus(t('codeEditor.saveAsKeptEdits', { name: baseName(writePath) }))
+            return
+          }
+          baselineStatRef.current = nextBaseline
+          onSaveSuccess(writePath)
+          setCurrentFile(writePath, baseName(writePath))
+          return
+        }
+        baselineStatRef.current = nextBaseline
         if (modelRef.current !== model || model.getValue() !== savedValue) {
           onDirtyRef.current()
           return

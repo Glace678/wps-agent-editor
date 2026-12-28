@@ -877,6 +877,7 @@ export const fr = {
     debugUnsupported: 'Le débogage n’est pas pris en charge pour ce type de fichier.',
     debugStartFailed: 'Impossible de démarrer la session de débogage.',
     debugSessionEnded: 'Session de débogage terminée.',
+    saveAsKeptEdits: 'Une copie a été enregistrée sous {name} ; le fichier actuel reste ouvert pour conserver les modifications récentes.',
   },
   bottomPanel: {
     problems: 'Problèmes',

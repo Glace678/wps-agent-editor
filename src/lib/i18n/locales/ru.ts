@@ -877,6 +877,7 @@ export const ru = {
     debugUnsupported: 'Отладка для этого типа файлов не поддерживается.',
     debugStartFailed: 'Не удалось запустить сеанс отладки.',
     debugSessionEnded: 'Сеанс отладки завершён.',
+    saveAsKeptEdits: 'Копия сохранена в {name}; текущий файл оставлен открытым, чтобы сохранить новые изменения.',
   },
   bottomPanel: {
     problems: 'Проблемы',

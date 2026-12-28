@@ -877,6 +877,7 @@ export const es = {
     debugUnsupported: 'La depuración no es compatible con este tipo de archivo.',
     debugStartFailed: 'No se pudo iniciar la sesión de depuración.',
     debugSessionEnded: 'La sesión de depuración ha finalizado.',
+    saveAsKeptEdits: 'Se guardó una copia en {name}; se mantuvo el archivo actual para conservar los cambios más recientes.',
   },
   bottomPanel: {
     problems: 'Problemas',

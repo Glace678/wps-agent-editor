@@ -877,6 +877,7 @@ export const ar = {
     debugUnsupported: 'التصحيح غير مدعوم لنوع الملف هذا.',
     debugStartFailed: 'تعذر بدء جلسة التصحيح.',
     debugSessionEnded: 'انتهت جلسة التصحيح.',
+    saveAsKeptEdits: 'تم حفظ نسخة في {name}؛ تم البقاء في الملف الحالي للاحتفاظ بالتعديلات الأحدث.',
   },
   bottomPanel: {
     problems: 'المشاكل',

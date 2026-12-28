@@ -875,6 +875,7 @@ export const en = {
     debugUnsupported: 'Debugging is not supported for this file type.',
     debugStartFailed: 'Could not start the debug session.',
     debugSessionEnded: 'Debug session ended.',
+    saveAsKeptEdits: 'Saved a snapshot to {name}; stayed on the current file to keep newer edits.',
   },
   bottomPanel: {
     problems: 'Problems',

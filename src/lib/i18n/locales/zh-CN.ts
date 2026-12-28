@@ -877,6 +877,7 @@ export const zhCN = {
     debugUnsupported: '此文件类型不支持调试。',
     debugStartFailed: '无法启动调试会话。',
     debugSessionEnded: '调试会话已结束。',
+    saveAsKeptEdits: '已将快照另存为 {name}，当前文件保留最新未保存修改。',
   },
   bottomPanel: {
     problems: '问题',

@@ -877,6 +877,7 @@ export const de = {
     debugUnsupported: 'Debugging wird für diesen Dateityp nicht unterstützt.',
     debugStartFailed: 'Die Debugsitzung konnte nicht gestartet werden.',
     debugSessionEnded: 'Debugsitzung beendet.',
+    saveAsKeptEdits: 'Kopie unter {name} gespeichert; die aktuelle Datei bleibt geöffnet, um neuere Änderungen zu erhalten.',
   },
   bottomPanel: {
     problems: 'Probleme',
