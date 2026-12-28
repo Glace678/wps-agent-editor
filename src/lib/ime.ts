@@ -18,16 +18,29 @@ export interface ImeKeyboardEventLike {
   keyCode?: number
   key?: string
   target?: unknown
+  composedPath?: () => EventTarget[]
   nativeEvent?: {
     isComposing?: boolean
     keyCode?: number
     key?: string
     target?: unknown
+    composedPath?: () => EventTarget[]
   } | null
+}
+
+export interface IsImeComposingOptions {
+  nowMs?: number
+  /**
+   * When `true`, also guard trailing `Tab` keydowns inside the post-`compositionend`
+   * grace window (for inputs/pickers where `Tab` commits or submits a value rather
+   * than merely moving focus).
+   */
+  includeTab?: boolean
 }
 
 interface CompositionTracker {
   composing: boolean
+  activeTarget: EventTarget | null
   lastCompositionEndAt: number
 }
 
@@ -38,8 +51,88 @@ function getDefaultDocument(): Document | null {
   return document
 }
 
+function getEventPrimaryTarget(event?: ImeKeyboardEventLike | Event | null): EventTarget | null {
+  if (!event) return null
+  const native = 'nativeEvent' in event ? event.nativeEvent : undefined
+  const pathFn = native?.composedPath ?? event.composedPath
+  if (typeof pathFn === 'function') {
+    try {
+      const path = pathFn.call(native?.composedPath ? native : event)
+      if (Array.isArray(path) && path.length > 0 && path[0] != null) {
+        return path[0]
+      }
+    } catch {
+      // Ignore synthetic/detached event implementations whose composedPath throws.
+    }
+  }
+  const target = native?.target ?? event.target ?? null
+  return (target && typeof target === 'object') ? (target as EventTarget) : null
+}
+
+function isDisconnectedNode(target: EventTarget | null): boolean {
+  return Boolean(
+    target
+    && typeof target === 'object'
+    && 'isConnected' in target
+    && (target as { isConnected?: unknown }).isConnected === false,
+  )
+}
+
+function isDocumentOrWindowTarget(target: EventTarget, doc: Document | null): boolean {
+  if (doc) {
+    if (
+      target === doc
+      || target === doc.defaultView
+      || target === doc.body
+      || target === doc.documentElement
+    ) {
+      return true
+    }
+  }
+  if (typeof target === 'object' && target !== null) {
+    if ('window' in target && (target as { window?: unknown }).window === target) {
+      return true
+    }
+    if ('documentElement' in target && typeof (target as Document).addEventListener === 'function') {
+      return true
+    }
+  }
+  return false
+}
+
+function isSameOrRelatedTarget(activeTarget: EventTarget, eventTarget: EventTarget): boolean {
+  if (activeTarget === eventTarget) return true
+  const aNode = activeTarget as {
+    contains?: (other: unknown) => boolean
+    getRootNode?: () => unknown
+  }
+  const bNode = eventTarget as {
+    contains?: (other: unknown) => boolean
+    getRootNode?: () => unknown
+  }
+  try {
+    if (typeof aNode.contains === 'function' && aNode.contains(eventTarget)) return true
+    if (typeof bNode.contains === 'function' && bNode.contains(activeTarget)) return true
+  } catch {
+    // Ignore cross-realm or non-Node targets.
+  }
+  try {
+    const aRoot = typeof aNode.getRootNode === 'function' ? aNode.getRootNode() : null
+    if (aRoot && typeof aRoot === 'object' && 'host' in aRoot && (aRoot as { host?: unknown }).host === eventTarget) {
+      return true
+    }
+    const bRoot = typeof bNode.getRootNode === 'function' ? bNode.getRootNode() : null
+    if (bRoot && typeof bRoot === 'object' && 'host' in bRoot && (bRoot as { host?: unknown }).host === activeTarget) {
+      return true
+    }
+  } catch {
+    // Ignore cross-realm or non-Node targets.
+  }
+  return false
+}
+
 function resolveDocument(event?: ImeKeyboardEventLike | null): Document | null {
-  const target = event?.nativeEvent?.target ?? event?.target
+  const target = getEventPrimaryTarget(event) ?? event?.nativeEvent?.target ?? event?.target
   if (target && typeof target === 'object') {
     const ownerDocument = (target as { ownerDocument?: unknown }).ownerDocument
     if (
@@ -52,14 +145,24 @@ function resolveDocument(event?: ImeKeyboardEventLike | null): Document | null {
     if (typeof (target as Document).addEventListener === 'function' && 'documentElement' in target) {
       return target as Document
     }
+    const winDoc = (target as { document?: unknown }).document
+    if (
+      winDoc
+      && typeof winDoc === 'object'
+      && typeof (winDoc as Document).addEventListener === 'function'
+      && 'documentElement' in winDoc
+    ) {
+      return winDoc as Document
+    }
   }
   return getDefaultDocument()
 }
 
 /**
- * Ensures capture-phase `compositionstart` and `compositionend` listeners are
- * attached to `doc` (or the global `document` when omitted). Safe to call in
- * SSR / Node environments where `document` is absent.
+ * Ensures capture-phase `compositionstart`, `compositionend`, `blur`, and
+ * `focusout` listeners (plus `window` `blur`) are attached to `doc` (or the
+ * global `document` when omitted). Safe to call in SSR / Node environments
+ * where `document` is absent.
  */
 export function ensureImeCompositionTracking(doc: Document | null | undefined = getDefaultDocument()): CompositionTracker | null {
   if (!doc || typeof doc.addEventListener !== 'function') return null
@@ -69,16 +172,23 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
 
   const state: CompositionTracker = {
     composing: false,
+    activeTarget: null,
     lastCompositionEndAt: Number.NEGATIVE_INFINITY,
   }
   trackers.set(doc, state)
+
+  const resetActiveComposition = () => {
+    state.composing = false
+    state.activeTarget = null
+  }
 
   // Capture phase ensures tracking still runs even when inner controls stop
   // bubbling propagation on compositionstart / compositionend.
   doc.addEventListener(
     'compositionstart',
-    () => {
+    (event) => {
       state.composing = true
+      state.activeTarget = getEventPrimaryTarget(event)
     },
     true,
   )
@@ -86,10 +196,19 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
     'compositionend',
     () => {
       state.composing = false
+      state.activeTarget = null
       state.lastCompositionEndAt = Date.now()
     },
     true,
   )
+  // Self-heal when a composing element loses focus or the window blurs without
+  // delivering a matching `compositionend` event.
+  doc.addEventListener('blur', resetActiveComposition, true)
+  doc.addEventListener('focusout', resetActiveComposition, true)
+  const win = doc.defaultView
+  if (win && typeof win.addEventListener === 'function') {
+    win.addEventListener('blur', resetActiveComposition, true)
+  }
 
   return state
 }
@@ -98,13 +217,30 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
 ensureImeCompositionTracking()
 
 /**
+ * Returns `true` when `doc` currently has an active IME composition session,
+ * auto-healing stale state if the composing target has disconnected from the DOM.
+ */
+export function isImeCompositionActive(doc: Document | null | undefined = getDefaultDocument()): boolean {
+  const tracker = ensureImeCompositionTracking(doc)
+  if (!tracker || !tracker.composing) return false
+
+  if (isDisconnectedNode(tracker.activeTarget)) {
+    tracker.composing = false
+    tracker.activeTarget = null
+    return false
+  }
+
+  return true
+}
+
+/**
  * Returns `true` when `event` is part of an active IME composition session or
- * is a trailing `Enter`/`Escape` keydown emitted inside the Safari / macOS
- * WKWebView post-`compositionend` grace window.
+ * is a trailing `Enter`/`Escape` (or `Tab` when `includeTab: true`) keydown
+ * emitted inside the Safari / macOS WKWebView post-`compositionend` grace window.
  */
 export function isImeComposing(
   event: ImeKeyboardEventLike | null | undefined,
-  nowMs?: number,
+  nowMsOrOptions?: number | IsImeComposingOptions,
 ): boolean {
   if (!event) return false
 
@@ -120,15 +256,41 @@ export function isImeComposing(
     return true
   }
 
-  const tracker = ensureImeCompositionTracking(resolveDocument(event))
+  const doc = resolveDocument(event)
+  const tracker = ensureImeCompositionTracking(doc)
   if (!tracker) return false
+
+  if (tracker.composing) {
+    if (isDisconnectedNode(tracker.activeTarget)) {
+      tracker.composing = false
+      tracker.activeTarget = null
+    } else {
+      const eventTarget = getEventPrimaryTarget(event)
+      const explicitNotComposing = event.isComposing === false || native?.isComposing === false
+      if (
+        tracker.activeTarget
+        && eventTarget
+        && explicitNotComposing
+        && !isDocumentOrWindowTarget(eventTarget, doc)
+        && !isSameOrRelatedTarget(tracker.activeTarget, eventTarget)
+      ) {
+        tracker.composing = false
+        tracker.activeTarget = null
+      }
+    }
+  }
 
   if (tracker.composing) {
     return true
   }
 
+  const nowMs = typeof nowMsOrOptions === 'number' ? nowMsOrOptions : nowMsOrOptions?.nowMs
+  const includeTab = typeof nowMsOrOptions === 'object' && nowMsOrOptions !== null
+    ? Boolean(nowMsOrOptions.includeTab)
+    : false
+
   const key = event.key ?? native?.key
-  if (key === 'Enter' || key === 'Escape') {
+  if (key === 'Enter' || key === 'Escape' || (includeTab && key === 'Tab')) {
     const now = typeof nowMs === 'number' ? nowMs : Date.now()
     const elapsed = now - tracker.lastCompositionEndAt
     if (elapsed >= 0 && elapsed <= IME_COMPOSITION_END_GRACE_MS) {
@@ -140,6 +302,18 @@ export function isImeComposing(
 }
 
 /**
+ * Returns `true` when `doc` (defaulting to global `document`) currently has an
+ * active IME composition session (between `compositionstart` and
+ * `compositionend`), with disconnected-target auto-healing. Used by event
+ * sources without a DOM `KeyboardEvent`, such as Tauri native `menu:*` events.
+ */
+export function isDocumentImeComposing(
+  doc: Document | null | undefined = getDefaultDocument(),
+): boolean {
+  return isImeCompositionActive(doc)
+}
+
+/**
  * Test-only helper to reset composition tracking state for a document.
  */
 export function __resetImeCompositionStateForTests(doc: Document | null | undefined = getDefaultDocument()): void {
@@ -147,6 +321,7 @@ export function __resetImeCompositionStateForTests(doc: Document | null | undefi
   const tracker = trackers.get(doc)
   if (tracker) {
     tracker.composing = false
+    tracker.activeTarget = null
     tracker.lastCompositionEndAt = Number.NEGATIVE_INFINITY
   }
 }
