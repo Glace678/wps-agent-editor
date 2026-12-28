@@ -1,4 +1,5 @@
-import type { PdfExtractTextOptions, PdfNormalizedRect, PdfPageImage, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import type { PdfExtractTextOptions, PdfNormalizedRect, PdfOutlineItem, PdfPageImage, PdfPageLink, PdfRenderFormat, PdfRenderResult, PdfRotation, PdfSaveResult, PdfSearchMatch, PdfSearchTextOptions, PdfSearchTextResult, PdfTextLayer, PdfTextLine, PdfTextSpan } from './mupdf-protocol'
+import { normalizeSafePdfExternalUrl } from './pdf-links'
 import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS, normalizeQuadToRect } from './pdf-search'
 import { inferBlockAlign, textParagraphs } from './pdf-text-paragraphs'
 import { normalizePdfUnicodeText, parsePdfFontName } from './pdf-text-normalize'
@@ -6,7 +7,8 @@ import { MAX_PAGE_PIXELS, MAX_PAGE_SIDE, MAX_SAVE_BYTES } from './worker/wae-lim
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { normalizeRect, pageBounds, rotationMatrix } from './mupdf-geometry'
-import { journalState, pageTextAnnotations, readWaeRecord } from './mupdf-annotations'
+import { journalState, pageTextAnnotations, readAnnotationRecord } from './mupdf-annotations'
+import { graftPagesWithAnnotations } from './mupdf-graft'
 
 export interface RenderPageOptions {
   includeWaeAnnotations?: boolean
@@ -49,8 +51,11 @@ export async function renderPage(
       page.runPageContents(device, matrix)
       const annotations = page.getAnnotations()
       try {
-        for (const annotation of annotations) {
-          if (includeWaeAnnotations || !readWaeRecord(page, pageIndex, annotation, false)) {
+        for (let i = 0; i < annotations.length; i += 1) {
+          const annotation = annotations[i]!
+          const record = includeWaeAnnotations ? null : readAnnotationRecord(page, pageIndex, annotation, false, i)
+          // Keep third-party FreeText rasterized by MuPDF so original font/border/AP fidelity is preserved.
+          if (includeWaeAnnotations || !record || (record.type === 'external' && record.subtype === 'FreeText')) {
             annotation.run(device, matrix)
           }
         }
@@ -103,11 +108,37 @@ function colorToHex(color: number[] | null | undefined): string | undefined {
   return `#${channel(color[0])}${channel(color[1])}${channel(color[2])}`
 }
 
+function cardinalLineAngle(direction: [number, number], wmode: number): PdfRotation | undefined {
+  const [dx, dy] = direction
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return undefined
+  if (Math.abs(dy) <= 0.1 && dx >= 0.9) return 0
+  if (Math.abs(dy) <= 0.1 && dx <= -0.9) return 180
+  if (Math.abs(dx) <= 0.1 && dy >= 0.9) return 90
+  if (Math.abs(dx) <= 0.1 && dy <= -0.9) return 270
+  if (wmode === 1 && Math.hypot(dx, dy) < 0.1) return 90
+  return undefined
+}
+
+function computeInvertedBaseline(
+  bbox: [number, number, number, number],
+  originY: number,
+  size: number,
+): number {
+  const lineHeight = bbox[3] - bbox[1]
+  const safeHeight = Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : 0
+  const offset = bbox[3] - originY
+  if (Number.isFinite(offset) && offset > 0 && offset <= safeHeight) {
+    return offset
+  }
+  const ascentEstimate = Number.isFinite(size) && size > 0 ? size * 0.8 : safeHeight * 0.8
+  return Math.min(safeHeight, Math.max(0, ascentEstimate))
+}
+
 interface ActiveTextLine {
   truncated?: boolean
   bbox: [number, number, number, number]
   wmode: number
-  horizontal: boolean
+  angle?: PdfRotation
   text: string
   spans: PdfTextSpan[]
   hasBodyStyle: boolean
@@ -148,19 +179,22 @@ export function textLayerForPage(
       if (!active) return
       const line = active
       active = null
-      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.wmode === 1 || !line.horizontal || line.truncated) return
+      if (lines.length >= MAX_TEXT_LINES_PER_PAGE || line.angle === undefined || line.truncated) return
       const text = line.text.trim()
       const [x0, y0, x1, y1] = line.bbox
       if (!text || x1 - x0 <= 0 || y1 - y0 <= 0) return
       const rect = normalizeRect(page, line.bbox)
       if (rect.width <= 0 || rect.height <= 0) return
       const spans = trimLineSpans(line.spans)
+      const isVertical = line.wmode === 1 || line.angle === 90 || line.angle === 270
       lines.push({
         text: text.length > MAX_TEXT_LINE_CHARS ? text.slice(0, MAX_TEXT_LINE_CHARS) : text,
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
+        ...(isVertical ? { vertical: true } : {}),
+        ...(line.angle !== 0 ? { angle: line.angle } : {}),
         fontFamily: line.fontFamily,
         fontSize: typeof line.fontSize === 'number' && Number.isFinite(line.fontSize)
           ? Math.min(Math.max(line.fontSize, 0.1), 288)
@@ -194,7 +228,7 @@ export function textLayerForPage(
           active = {
             bbox: [bbox[0], bbox[1], bbox[2], bbox[3]],
             wmode,
-            horizontal: Math.abs(direction[1]) <= 0.1 && Math.abs(direction[0]) >= 0.9,
+            angle: cardinalLineAngle(direction, wmode),
             text: '',
             spans: [],
             hasBodyStyle: false,
@@ -227,7 +261,14 @@ export function textLayerForPage(
             if (active.fontFamily === undefined || (!active.hasBodyStyle && isBodyChar)) {
               active.fontFamily = rawFont
               active.fontSize = size
-              active.baseline = origin[1] - active.bbox[1]
+              const rawBaseline = active.angle === 90
+                ? active.bbox[2] - origin[0]
+                : active.angle === 270
+                  ? origin[0] - active.bbox[0]
+                  : active.angle === 180
+                    ? computeInvertedBaseline(active.bbox, origin[1], size)
+                    : origin[1] - active.bbox[1]
+              active.baseline = Number.isFinite(rawBaseline) ? rawBaseline : undefined
               active.fontBold = bold
               active.fontItalic = italic
               active.fontMono = mono
@@ -264,6 +305,7 @@ export function textLayerForPage(
         endTextBlock() {
           finalizeLine()
           const blockLines = lines.slice(blockStart)
+          if (blockLines.length === 0) return
           const blockAlign = inferBlockAlign(blockLines, bounds[2] - bounds[0])
           paragraphs.push(...textParagraphs(
             blockLines, bounds[2] - bounds[0], bounds[3] - bounds[1], blockAlign,
@@ -296,6 +338,35 @@ export function textLayerForPage(
 const EXTRACT_TEXT_SHRINK_INTERVAL = 10
 const SEARCH_TEXT_SHRINK_INTERVAL = 10
 
+function appendWaeTextAnnotationMatches(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  needleLower: string,
+  maxHits: number,
+  matches: PdfSearchMatch[],
+): { hasText: boolean; truncated: boolean } {
+  const annotations = pageTextAnnotations(page, pageIndex)
+  if (annotations.length === 0) return { hasText: false, truncated: false }
+  let truncated = false
+  for (const annotation of annotations) {
+    if (annotation.rect.width <= 0 || annotation.rect.height <= 0) continue
+    const haystack = annotation.text.toLowerCase()
+    let offset = 0
+    while (offset <= haystack.length - needleLower.length) {
+      const found = haystack.indexOf(needleLower, offset)
+      if (found < 0) break
+      if (matches.length >= maxHits) {
+        truncated = true
+        break
+      }
+      matches.push({ pageIndex, rects: [{ ...annotation.rect }] })
+      offset = found + needleLower.length
+    }
+    if (truncated) break
+  }
+  return { hasText: true, truncated }
+}
+
 export function searchDocumentText(
   state: OpenDocumentState,
   query: string,
@@ -308,9 +379,33 @@ export function searchDocumentText(
       query: needle,
       matches: [],
       truncated: false,
-      hasSelectableText: totalPages > 0,
+      hasSelectableText: totalPages > 0 && state.hasSelectableText !== false,
+      ...(state.hasSelectableText === false ? { selectableTextKnownFalse: true } : {}),
     }
   }
+  if (state.hasSelectableText === false) {
+    return {
+      query: needle,
+      matches: [],
+      truncated: false,
+      hasSelectableText: false,
+      selectableTextKnownFalse: true,
+    }
+  }
+  const rawStartPage = Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1
+  if (rawStartPage > totalPages) {
+    return {
+      query: needle,
+      matches: [],
+      truncated: false,
+      hasSelectableText: state.hasSelectableText === true,
+    }
+  }
+  const startPage = Math.max(1, rawStartPage)
+  const endPage = Math.min(
+    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+    totalPages,
+  )
   const maxHits = Math.max(
     1,
     Math.min(
@@ -318,47 +413,78 @@ export function searchDocumentText(
       MAX_PDF_SEARCH_MAX_HITS,
     ),
   )
+  const needleLower = needle.toLowerCase()
   const matches: PdfSearchMatch[] = []
   let truncated = false
-  let hasSelectableText = false
+  const cachedSelectable = state.hasSelectableText
+  let hasSelectableText = cachedSelectable === true
+  const skipProbe = options?.skipSelectableTextProbe === true || cachedSelectable === true
+  let processedPages = 0
 
-  for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
-    const page = state.document.loadPage(pageIndex)
-    try {
-      const bounds = pageBounds(page)
-      const rawHits = page.search(needle, 'ignore-case')
-      if (rawHits.length > 0) {
-        hasSelectableText = true
-        for (const hitQuads of rawHits) {
-          const rects: PdfNormalizedRect[] = []
-          for (const quad of hitQuads) {
-            const rect = normalizeQuadToRect(quad, bounds)
-            if (rect) rects.push(rect)
+  try {
+    for (let pageIndex = startPage - 1; pageIndex < endPage; pageIndex += 1) {
+      const page = state.document.loadPage(pageIndex)
+      try {
+        const bounds = pageBounds(page)
+        const rawHits = page.search(needle, 'ignore-case')
+        if (rawHits.length > 0) {
+          hasSelectableText = true
+          state.hasSelectableText = true
+          for (const hitQuads of rawHits) {
+            const rects: PdfNormalizedRect[] = []
+            for (const quad of hitQuads) {
+              const rect = normalizeQuadToRect(quad, bounds)
+              if (rect) rects.push(rect)
+            }
+            if (rects.length === 0) continue
+            if (matches.length >= maxHits) {
+              truncated = true
+              break
+            }
+            matches.push({ pageIndex, rects })
           }
-          if (rects.length === 0) continue
-          if (matches.length >= maxHits) {
-            truncated = true
-            break
-          }
-          matches.push({ pageIndex, rects })
         }
-      } else if (!hasSelectableText) {
-        const structuredText = page.toStructuredText('')
-        try {
-          if (structuredText.asText().trim().length > 0) {
+        if (!truncated) {
+          const waeHits = appendWaeTextAnnotationMatches(page, pageIndex, needleLower, maxHits, matches)
+          if (waeHits.hasText) {
             hasSelectableText = true
+            state.hasSelectableText = true
           }
-        } finally {
-          destroyObject(structuredText)
+          if (waeHits.truncated) truncated = true
         }
-      }
-      if (truncated) break
-    } finally {
-      destroyObject(page)
-      if ((pageIndex + 1) % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
+        if (!truncated && !hasSelectableText && !skipProbe) {
+          const probedThrough = state.selectableTextProbedThroughPage ?? 0
+          if (pageIndex >= probedThrough) {
+            const structuredText = page.toStructuredText('')
+            try {
+              if (structuredText.asText().trim().length > 0) {
+                hasSelectableText = true
+                state.hasSelectableText = true
+              } else if (pageIndex === probedThrough) {
+                state.selectableTextProbedThroughPage = pageIndex + 1
+              }
+            } finally {
+              destroyObject(structuredText)
+            }
+          }
+        }
+        if (truncated) break
+      } finally {
+        destroyObject(page)
+        processedPages += 1
+        if (processedPages % SEARCH_TEXT_SHRINK_INTERVAL === 0) {
+          trimStore(0)
+        }
       }
     }
+  } finally {
+    if (processedPages > 0 && processedPages % SEARCH_TEXT_SHRINK_INTERVAL !== 0) {
+      trimStore(0)
+    }
+  }
+
+  if (!hasSelectableText && !skipProbe && !truncated && (state.selectableTextProbedThroughPage ?? 0) >= totalPages) {
+    state.hasSelectableText = false
   }
 
   return {
@@ -366,6 +492,7 @@ export function searchDocumentText(
     matches,
     truncated,
     hasSelectableText,
+    ...(state.hasSelectableText === false ? { selectableTextKnownFalse: true } : {}),
   }
 }
 
@@ -373,73 +500,100 @@ export function extractText(
   state: OpenDocumentState,
   options?: PdfExtractTextOptions,
 ): string {
+  const plain = options?.plain === true
   const totalPages = state.document.countPages()
-  if (totalPages <= 0) return '[PDF Document: 0 pages]'
-  const startPage = Math.min(
-    Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
-    totalPages,
-  )
+  if (totalPages <= 0) return plain ? '' : '[PDF Document: 0 pages]'
+  const rawStartPage = Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1
+  const searchQuery = options?.search?.trim() ?? ''
+  const flags: string[] = []
+  if (!plain) {
+    if (state.encrypted) flags.push('encrypted')
+    if (!state.journalEnabled || !state.document.hasPermission('annotate')) flags.push('read-only')
+  }
+  const flagSuffix = flags.length > 0 ? ` | ${flags.join(', ')}` : ''
+  if (rawStartPage > totalPages) {
+    if (plain) return ''
+    if (searchQuery) {
+      return `[PDF Search "${searchQuery}": 0 matching page(s) in 0 pages of ${totalPages}${flagSuffix}]`
+    }
+    return `[PDF Document: 0 pages of ${totalPages}${flagSuffix}]`
+  }
+  const startPage = Math.max(1, rawStartPage)
   const endPage = Math.min(
     Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
     totalPages,
   )
-  const searchQuery = options?.search?.trim() ?? ''
   const searchLower = searchQuery.toLowerCase()
-  const flags: string[] = []
-  if (state.encrypted) flags.push('encrypted')
-  if (!state.journalEnabled || !state.document.hasPermission('annotate')) flags.push('read-only')
-  const flagSuffix = flags.length > 0 ? ` | ${flags.join(', ')}` : ''
   const sections: string[] = []
-  for (let index = startPage - 1; index < endPage; index += 1) {
-    const pageNum = index + 1
-    const page = state.document.loadPage(index)
-    try {
-      const structuredText = page.toStructuredText('preserve-images')
-      let bodyText = ''
-      let hasImages = false
+  let processedPages = 0
+  try {
+    for (let index = startPage - 1; index < endPage; index += 1) {
+      const pageNum = index + 1
+      const page = state.document.loadPage(index)
       try {
-        bodyText = structuredText.asText().trim()
-        if (!bodyText) {
-          structuredText.walk({
-            onImageBlock(_bbox, _matrix, image) {
-              hasImages = true
-              destroyObject(image)
-            },
-          })
+        const structuredText = page.toStructuredText(plain ? '' : 'preserve-images')
+        let bodyText = ''
+        let hasImages = false
+        try {
+          bodyText = structuredText.asText().trim()
+          if (!plain && !bodyText) {
+            structuredText.walk({
+              onImageBlock(_bbox, _matrix, image) {
+                hasImages = true
+                destroyObject(image)
+              },
+            })
+          }
+        } finally {
+          destroyObject(structuredText)
         }
+        const annotations = pageTextAnnotations(page, index)
+        const bodyEdits = annotations.filter((a) => a.baseline !== undefined)
+        const freeNotes = annotations.filter((a) => a.baseline === undefined)
+        if (plain) {
+          const plainParts: string[] = []
+          if (bodyText) plainParts.push(bodyText)
+          if (bodyEdits.length > 0) plainParts.push(bodyEdits.map((a) => a.text).join('\n'))
+          if (freeNotes.length > 0) plainParts.push(freeNotes.map((a) => a.text).join('\n'))
+          const pageContent = plainParts.join('\n')
+          if (pageContent && (!searchLower || pageContent.toLowerCase().includes(searchLower))) {
+            sections.push(pageContent)
+          }
+          continue
+        }
+        const parts: string[] = []
+        if (bodyText) {
+          parts.push(bodyText)
+        } else if (bodyEdits.length === 0 && freeNotes.length === 0) {
+          parts.push(
+            hasImages
+              ? `[Page ${pageNum}: no selectable text; image-only/scanned]`
+              : `[Page ${pageNum}: blank page]`,
+          )
+        }
+        if (bodyEdits.length > 0) {
+          parts.push(`[Edited Body Text on Page ${pageNum}]\n${bodyEdits.map((a) => a.text).join('\n')}`)
+        }
+        if (freeNotes.length > 0) {
+          parts.push(`[Annotations on Page ${pageNum}]\n${freeNotes.map((a) => `- ${a.text}`).join('\n')}`)
+        }
+        const pageContent = parts.join('\n\n')
+        if (searchLower && !pageContent.toLowerCase().includes(searchLower)) continue
+        sections.push(`--- Page ${pageNum} / ${totalPages} ---\n${pageContent}`)
       } finally {
-        destroyObject(structuredText)
-      }
-      const annotations = pageTextAnnotations(page, index)
-      const bodyEdits = annotations.filter((a) => a.baseline !== undefined)
-      const freeNotes = annotations.filter((a) => a.baseline === undefined)
-      const parts: string[] = []
-      if (bodyText) {
-        parts.push(bodyText)
-      } else if (bodyEdits.length === 0 && freeNotes.length === 0) {
-        parts.push(
-          hasImages
-            ? `[Page ${pageNum}: no selectable text; image-only/scanned]`
-            : `[Page ${pageNum}: blank page]`,
-        )
-      }
-      if (bodyEdits.length > 0) {
-        parts.push(`[Edited Body Text on Page ${pageNum}]\n${bodyEdits.map((a) => a.text).join('\n')}`)
-      }
-      if (freeNotes.length > 0) {
-        parts.push(`[Annotations on Page ${pageNum}]\n${freeNotes.map((a) => `- ${a.text}`).join('\n')}`)
-      }
-      const pageContent = parts.join('\n\n')
-      if (searchLower && !pageContent.toLowerCase().includes(searchLower)) continue
-      sections.push(`--- Page ${pageNum} / ${totalPages} ---\n${pageContent}`)
-    } finally {
-      destroyObject(page)
-      const processedPages = index - (startPage - 1) + 1
-      if (processedPages % EXTRACT_TEXT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
+        destroyObject(page)
+        processedPages += 1
+        if (processedPages % EXTRACT_TEXT_SHRINK_INTERVAL === 0) {
+          trimStore(0)
+        }
       }
     }
+  } finally {
+    if (processedPages > 0 && processedPages % EXTRACT_TEXT_SHRINK_INTERVAL !== 0) {
+      trimStore(0)
+    }
   }
+  if (plain) return sections.join('\n\n')
   if (searchQuery) {
     const header = `[PDF Search "${searchQuery}": ${sections.length} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
     return sections.length > 0 ? `${header}\n\n${sections.join('\n\n')}` : header
@@ -452,10 +606,21 @@ export function extractText(
 
 export interface SaveDocumentOptions {
   ephemeralThresholdBytes?: number
+  skipSubsetting?: boolean
 }
 
-export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSaveResult {
+export interface OptimizeSavedPdfOptions {
+  encrypted?: boolean
+  password?: string
+}
+
+export function optimizeSavedPdfBuffer(
+  rawData: ArrayBuffer | Uint8Array,
+  options?: OptimizeSavedPdfOptions,
+): PdfSaveResult {
   trimStore(0)
+  const encrypted = options?.encrypted === true
+  let secret = options?.password
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
@@ -464,6 +629,19 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     scratch = new mupdf.PDFDocument(bytes)
+    if (encrypted) {
+      if (scratch.authenticatePassword(secret ?? '') <= 0) {
+        throw new PdfWorkerError(
+          'optimize-auth-failed',
+          'Could not authenticate encrypted PDF for optimization',
+        )
+      }
+    } else if (scratch.needsPassword()) {
+      throw new PdfWorkerError(
+        'optimize-auth-failed',
+        'Could not authenticate encrypted PDF for optimization',
+      )
+    }
     try {
       scratch.subsetFonts()
     } catch (error) {
@@ -472,9 +650,10 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
         error instanceof Error ? error.message : 'Could not subset embedded fonts',
       )
     }
-    finalBuffer = scratch.saveToBuffer(
-      'compress=yes,compress-fonts=yes,garbage=deduplicate',
-    )
+    const finalSaveOptions = encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate'
+      : 'compress=yes,compress-fonts=yes,garbage=deduplicate'
+    finalBuffer = scratch.saveToBuffer(finalSaveOptions)
     destroyObject(scratch)
     scratch = undefined
     if (finalBuffer.length <= 0) {
@@ -488,6 +667,10 @@ export function optimizeSavedPdfBuffer(rawData: ArrayBuffer | Uint8Array): PdfSa
     finalBuffer = undefined
     return { data }
   } finally {
+    secret = undefined
+    if (options && 'password' in options) {
+      options.password = undefined
+    }
     destroyObject(finalBuffer)
     destroyObject(scratch)
     trimStore(0)
@@ -506,6 +689,12 @@ export function saveDocument(
   let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  const journalSnapshot = state.journalEnabled && typeof state.document.getJournal === 'function'
+    ? {
+        journalPosition: state.document.getJournal().position,
+        journalEpoch: state.journalEpoch ?? 0,
+      }
+    : {}
   try {
     const rawSaveOptions = state.encrypted
       ? 'compress=yes,compress-fonts=yes,encrypt=keep'
@@ -515,10 +704,24 @@ export function saveDocument(
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
 
+    if (options?.skipSubsetting) {
+      if (rawBuffer.length > MAX_SAVE_BYTES) {
+        throw new PdfWorkerError('pdf-too-large', 'The edited PDF exceeds the 100 MiB save limit')
+      }
+      const data = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return {
+        data,
+        ...journalState(state),
+        ...journalSnapshot,
+        checkpointed: false,
+      }
+    }
+
     const threshold = options?.ephemeralThresholdBytes
     if (
-      !state.encrypted
-      && typeof threshold === 'number'
+      typeof threshold === 'number'
       && Number.isFinite(threshold)
       && threshold >= 0
       && rawBuffer.length >= threshold
@@ -529,7 +732,9 @@ export function saveDocument(
       return {
         data: rawData,
         needsOptimization: true,
+        ...(state.encrypted ? { encrypted: true } : {}),
         ...journalState(state),
+        ...journalSnapshot,
         checkpointed: false,
       }
     }
@@ -564,6 +769,7 @@ export function saveDocument(
       return {
         data,
         ...journalState(state),
+        ...journalSnapshot,
         checkpointed: false,
       }
     }
@@ -591,6 +797,7 @@ export function saveDocument(
     return {
       data,
       ...journalState(state),
+      ...journalSnapshot,
       checkpointed: false,
     }
   } finally {
@@ -603,11 +810,16 @@ export function saveDocument(
 
 const EXPORT_GRAFT_SHRINK_INTERVAL = 10
 
-export function extractPages(
-  state: OpenDocumentState,
-  pageIndices: number[],
-): PdfSaveResult {
-  const totalPages = state.document.countPages()
+export interface ExtractPagesOptions {
+  ephemeralThresholdBytes?: number
+}
+
+export interface ExtractPagesFromBufferOptions {
+  encrypted?: boolean
+  password?: string
+}
+
+function validateExtractPageIndices(pageIndices: number[], totalPages: number): void {
   if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
     throw new PdfWorkerError('invalid-page', 'At least one PDF page must be selected for export')
   }
@@ -616,26 +828,325 @@ export function extractPages(
       throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
     }
   }
-  const output = new mupdf.PDFDocument()
-  let buffer: InstanceType<typeof mupdf.Buffer> | undefined
+}
+
+export function extractPagesFromBuffer(
+  rawData: ArrayBuffer | Uint8Array,
+  pageIndices: number[],
+  options?: ExtractPagesFromBufferOptions,
+): PdfSaveResult {
+  trimStore(0)
+  const encrypted = options?.encrypted === true
+  let secret = options?.password
+  let source: InstanceType<typeof mupdf.PDFDocument> | undefined
+  let output: InstanceType<typeof mupdf.PDFDocument> | undefined
+  let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   try {
-    for (let i = 0; i < pageIndices.length; i += 1) {
-      output.graftPage(-1, state.document, pageIndices[i]!)
-      if ((i + 1) % EXPORT_GRAFT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
+    const bytes = rawData instanceof Uint8Array ? rawData : new Uint8Array(rawData)
+    if (bytes.byteLength <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    source = new mupdf.PDFDocument(bytes)
+    if (source.needsPassword()) {
+      if (!encrypted || source.authenticatePassword(secret ?? '') <= 0) {
+        throw new PdfWorkerError('password-required', 'Could not authenticate encrypted PDF for page export')
       }
     }
+    if (!source.hasPermission('copy')) {
+      throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting pages')
+    }
+    validateExtractPageIndices(pageIndices, source.countPages())
+
+    if (encrypted) {
+      source.rearrangePages(pageIndices)
+      try {
+        source.subsetFonts()
+      } catch (error) {
+        console.warn('Font subsetting failed on encrypted scratch PDF copy during page export', error)
+      }
+      finalBuffer = source.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate')
+      destroyObject(source)
+      source = undefined
+    } else {
+      output = new mupdf.PDFDocument()
+      graftPagesWithAnnotations({
+        destDoc: output,
+        sourceDoc: source,
+        pages: pageIndices.map((sourcePageIndex) => ({
+          sourcePageIndex,
+          destPageIndex: -1,
+        })),
+        shrinkInterval: EXPORT_GRAFT_SHRINK_INTERVAL,
+      })
+      destroyObject(source)
+      source = undefined
+      try {
+        output.subsetFonts()
+      } catch (error) {
+        console.warn('Font subsetting failed on grafted PDF copy during page export', error)
+      }
+      finalBuffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+      destroyObject(output)
+      output = undefined
+    }
+    if (finalBuffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (finalBuffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
+    }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    destroyObject(finalBuffer)
+    finalBuffer = undefined
+    return { data }
+  } finally {
+    secret = undefined
+    if (options && 'password' in options) {
+      options.password = undefined
+    }
+    destroyObject(finalBuffer)
+    destroyObject(output)
+    destroyObject(source)
+    trimStore(0)
+  }
+}
+
+export function extractPages(
+  state: OpenDocumentState,
+  pageIndices: number[],
+  options?: ExtractPagesOptions,
+): PdfSaveResult {
+  if (!state.document.hasPermission('copy')) {
+    throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting pages')
+  }
+  validateExtractPageIndices(pageIndices, state.document.countPages())
+
+  const threshold = options?.ephemeralThresholdBytes
+  const hasThreshold = typeof threshold === 'number' && Number.isFinite(threshold) && threshold >= 0
+
+  if (hasThreshold && (state.documentByteLength ?? 0) >= threshold) {
+    trimStore(0)
+    let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+    try {
+      const rawSaveOptions = state.encrypted
+        ? 'compress=yes,compress-fonts=yes,encrypt=keep'
+        : 'compress=yes,compress-fonts=yes'
+      rawBuffer = state.document.saveToBuffer(rawSaveOptions)
+      if (rawBuffer.length <= 0) {
+        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      const rawData = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return {
+        data: rawData,
+        needsEphemeralExtract: true,
+        ...(state.encrypted ? { encrypted: true } : {}),
+      }
+    } finally {
+      destroyObject(rawBuffer)
+      trimStore(0)
+    }
+  }
+
+  if (state.encrypted) {
+    trimStore(0)
+    let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+    let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
+    let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+    try {
+      rawBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep')
+      if (rawBuffer.length <= 0) {
+        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      if (hasThreshold && rawBuffer.length >= threshold) {
+        const rawData = copyArrayBuffer(rawBuffer.asUint8Array())
+        destroyObject(rawBuffer)
+        rawBuffer = undefined
+        return {
+          data: rawData,
+          needsEphemeralExtract: true,
+          encrypted: true,
+        }
+      }
+      scratch = new mupdf.PDFDocument(rawBuffer)
+      // Release rawBuffer before rearranging pages and allocating finalBuffer to bound WASM heap peaks.
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+
+      if (scratch.needsPassword()) {
+        if (scratch.authenticatePassword(state.password ?? '') <= 0) {
+          throw new PdfWorkerError('password-required', 'Could not authenticate encrypted PDF for page export')
+        }
+      }
+      scratch.rearrangePages(pageIndices)
+      try {
+        scratch.subsetFonts()
+      } catch (error) {
+        console.warn('Font subsetting failed on encrypted scratch PDF copy during page export', error)
+      }
+      finalBuffer = scratch.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate')
+      destroyObject(scratch)
+      scratch = undefined
+      if (finalBuffer.length <= 0) {
+        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      if (finalBuffer.length > MAX_SAVE_BYTES) {
+        throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
+      }
+      const data = copyArrayBuffer(finalBuffer.asUint8Array())
+      destroyObject(finalBuffer)
+      finalBuffer = undefined
+      return { data }
+    } finally {
+      destroyObject(finalBuffer)
+      destroyObject(scratch)
+      destroyObject(rawBuffer)
+      trimStore(0)
+    }
+  }
+
+  let output: InstanceType<typeof mupdf.PDFDocument> | undefined = new mupdf.PDFDocument()
+  let buffer: InstanceType<typeof mupdf.Buffer> | undefined
+  try {
+    graftPagesWithAnnotations({
+      destDoc: output,
+      sourceDoc: state.document,
+      pages: pageIndices.map((sourcePageIndex) => ({
+        sourcePageIndex,
+        destPageIndex: -1,
+      })),
+      shrinkInterval: EXPORT_GRAFT_SHRINK_INTERVAL,
+    })
+    try {
+      output.subsetFonts()
+    } catch (error) {
+      console.warn('Font subsetting failed on grafted PDF copy during page export', error)
+    }
     buffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+    destroyObject(output)
+    output = undefined
     if (buffer.length <= 0) {
       throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
     }
     if (buffer.length > MAX_SAVE_BYTES) {
       throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
     }
-    return { data: copyArrayBuffer(buffer.asUint8Array()) }
+    const data = copyArrayBuffer(buffer.asUint8Array())
+    destroyObject(buffer)
+    buffer = undefined
+    return { data }
   } finally {
     destroyObject(buffer)
     destroyObject(output)
     trimStore(0)
+  }
+}
+
+const MAX_OUTLINE_DEPTH = 32
+const MAX_OUTLINE_NODES = 10_000
+const MAX_PAGE_LINKS = 1_000
+const EXTERNAL_URI_SCHEME_RE = /^\w[\w+-.]*:/
+
+type RawMuPdfOutlineItem = {
+  title?: string
+  uri?: string
+  open?: boolean
+  page?: number
+  down?: RawMuPdfOutlineItem[]
+}
+
+export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
+  const raw = state.document.loadOutline() as RawMuPdfOutlineItem[] | null
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const pageCount = state.document.countPages()
+  let visitedNodes = 0
+
+  const convert = (items: RawMuPdfOutlineItem[], depth: number): PdfOutlineItem[] => {
+    if (depth > MAX_OUTLINE_DEPTH || visitedNodes >= MAX_OUTLINE_NODES) return []
+    const out: PdfOutlineItem[] = []
+    for (const item of items) {
+      if (visitedNodes >= MAX_OUTLINE_NODES) break
+      if (!item || typeof item !== 'object') continue
+      visitedNodes += 1
+      const title = typeof item.title === 'string' ? item.title.trim() : ''
+      let pageIndex: number | null = null
+      if (
+        typeof item.page === 'number'
+        && Number.isInteger(item.page)
+        && item.page >= 0
+        && item.page < pageCount
+      ) {
+        pageIndex = item.page
+      } else if (
+        typeof item.uri === 'string'
+        && item.uri.length > 0
+        && !EXTERNAL_URI_SCHEME_RE.test(item.uri)
+      ) {
+        try {
+          const resolved = state.document.resolveLink(item.uri)
+          if (Number.isInteger(resolved) && resolved >= 0 && resolved < pageCount) {
+            pageIndex = resolved
+          }
+        } catch {
+          // Ignore unresolvable outline destinations so sibling bookmarks still load.
+        }
+      }
+      const children = Array.isArray(item.down) && item.down.length > 0
+        ? convert(item.down, depth + 1)
+        : []
+      if (!title && children.length === 0) continue
+      out.push({
+        title,
+        pageIndex,
+        ...(typeof item.open === 'boolean' ? { open: item.open } : {}),
+        children,
+      })
+    }
+    return out
+  }
+
+  return convert(raw, 0)
+}
+
+export function loadPageLinks(state: OpenDocumentState, pageIndex: number): PdfPageLink[] {
+  const pageCount = state.document.countPages()
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) {
+    throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
+  }
+  const page = state.document.loadPage(pageIndex)
+  try {
+    const links = page.getLinks()
+    try {
+      const results: PdfPageLink[] = []
+      for (const link of links) {
+        if (results.length >= MAX_PAGE_LINKS) break
+        const bounds = link.getBounds()
+        const rect = normalizeRect(page, bounds)
+        if (rect.width <= 0 || rect.height <= 0) continue
+        const uri = link.getURI()
+        if (!uri) continue
+        if (link.isExternal()) {
+          const safeUrl = normalizeSafePdfExternalUrl(uri)
+          if (safeUrl) {
+            results.push({ kind: 'external', rect, url: safeUrl })
+          }
+          continue
+        }
+        try {
+          const targetPage = state.document.resolveLink(link)
+          if (Number.isInteger(targetPage) && targetPage >= 0 && targetPage < pageCount) {
+            results.push({ kind: 'internal', rect, pageIndex: targetPage })
+          }
+        } catch {
+          // Ignore unresolvable internal link targets.
+        }
+      }
+      return results
+    } finally {
+      links.forEach(destroyObject)
+    }
+  } finally {
+    destroyObject(page)
   }
 }

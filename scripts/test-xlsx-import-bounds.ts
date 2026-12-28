@@ -7,7 +7,7 @@ import {
   validateXlsxZipArchive,
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
-import { collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
+import { applyFortuneImages, collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
 
 // Valid 1x1 raster payloads (magic-byte verified).
 const PNG_1X1_BASE64 =
@@ -151,13 +151,13 @@ function createMockWorkbookAndSheet(
   entries: Array<{
     imageId: number
     extension?: string
-    buffer?: Uint8Array | ArrayBuffer
+    buffer?: ArrayBuffer | ArrayBufferView
     base64?: string
     width?: number
     height?: number
   }>,
 ) {
-  const byId = new Map<number, { extension?: string; buffer?: Uint8Array | ArrayBuffer; base64?: string }>()
+  const byId = new Map<number, { extension?: string; buffer?: ArrayBuffer | ArrayBufferView; base64?: string }>()
   const sheetImages = entries.map((item) => {
     byId.set(item.imageId, {
       extension: item.extension,
@@ -368,6 +368,112 @@ async function run() {
     assert.deepEqual(new Uint8Array(Buffer.from(gifB64, 'base64')).subarray(0, 6), GIF_1X1_BYTES.subarray(0, 6))
     const jpegB64 = reImported[0].images?.[1]?.src.split(',')[1] ?? ''
     assert.deepEqual(new Uint8Array(Buffer.from(jpegB64, 'base64')).subarray(0, 3), JPEG_1X1_BYTES.subarray(0, 3))
+  }
+
+  // 10. Case-insensitive Data URI parsing, unsupported formats, and empty payloads in collectFortuneImages
+  {
+    const { workbook, worksheet } = createMockWorkbookAndSheet([
+      { imageId: 1, base64: `data:image/PNG;base64,${PNG_1X1_BASE64}` },
+      { imageId: 2, base64: `  DATA:IMAGE/JPG;BASE64,${JPEG_1X1_BASE64}  ` },
+      { imageId: 3, extension: 'jpg', base64: `data:image/JPEG;base64,${JPEG_1X1_BASE64}` },
+      { imageId: 4, base64: `data:image/GiF;base64,${GIF_1X1_BASE64}` },
+      { imageId: 5, base64: `data:image/webp;base64,${PNG_1X1_BASE64}` }, // unsupported format -> skipped
+      { imageId: 6, base64: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}` }, // unsupported -> skipped
+      { imageId: 7, base64: 'data:image/png;base64,' }, // empty payload -> skipped
+      { imageId: 8, base64: 'data:image/png;base64,   ' }, // whitespace-only payload -> skipped
+    ])
+    const images = collectFortuneImages(workbook, worksheet, undefined)
+    assert.equal(images?.length, 4, 'Only valid png/jpg/jpeg/gif Data URIs should be collected')
+    assert.deepEqual(
+      images?.map((img) => img.src),
+      [
+        `data:image/png;base64,${PNG_1X1_BASE64}`,
+        `data:image/jpeg;base64,${JPEG_1X1_BASE64}`,
+        `data:image/jpeg;base64,${JPEG_1X1_BASE64}`,
+        `data:image/gif;base64,${GIF_1X1_BASE64}`,
+      ],
+    )
+  }
+
+  // 11. applyFortuneImages Data URI normalization (case-insensitive, jpg->jpeg, rejections, no-trim boundary)
+  {
+    const addedImages: Array<{ extension: string; base64: string }> = []
+    const placedIds: number[] = []
+    const mockWorkbook = {
+      addImage(img: { extension: string; base64: string }) {
+        addedImages.push(img)
+        return addedImages.length
+      },
+    } as unknown as ExcelJS.Workbook
+    const mockWorksheet = {
+      addImage(id: number) {
+        placedIds.push(id)
+      },
+    } as unknown as ExcelJS.Worksheet
+
+    applyFortuneImages(mockWorkbook, mockWorksheet, {
+      name: 'Images',
+      images: [
+        { id: '1', left: 0, top: 0, width: 20, height: 20, src: `data:image/PNG;base64,${PNG_1X1_BASE64}` },
+        { id: '2', left: 30, top: 0, width: 20, height: 20, src: `data:image/jpg;base64,${JPEG_1X1_BASE64}` },
+        { id: '3', left: 60, top: 0, width: 20, height: 20, src: `DATA:IMAGE/JPG;BASE64,${JPEG_1X1_BASE64}` },
+        { id: '4', left: 90, top: 0, width: 20, height: 20, src: `data:image/JPEG;base64,${JPEG_1X1_BASE64}` },
+        { id: '5', left: 120, top: 0, width: 20, height: 20, src: `data:image/GiF;base64,${GIF_1X1_BASE64}` },
+        // Rejected cases: unsupported formats, empty payload, leading/trailing whitespace (applyFortuneImages does not trim)
+        { id: '6', left: 150, top: 0, width: 20, height: 20, src: `data:image/webp;base64,${PNG_1X1_BASE64}` },
+        { id: '7', left: 180, top: 0, width: 20, height: 20, src: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}` },
+        { id: '8', left: 210, top: 0, width: 20, height: 20, src: 'data:image/png;base64,' },
+        { id: '9', left: 240, top: 0, width: 20, height: 20, src: ` data:image/png;base64,${PNG_1X1_BASE64}` },
+      ],
+    })
+
+    assert.equal(placedIds.length, 5)
+    assert.deepEqual(addedImages, [
+      { extension: 'png', base64: PNG_1X1_BASE64 },
+      { extension: 'jpeg', base64: JPEG_1X1_BASE64 },
+      { extension: 'jpeg', base64: JPEG_1X1_BASE64 },
+      { extension: 'jpeg', base64: JPEG_1X1_BASE64 },
+      { extension: 'gif', base64: GIF_1X1_BASE64 },
+    ])
+  }
+
+  // 12. bufferToBytes with non-zero byteOffset Uint8Array/Buffer/DataView sub-slices and ArrayBuffer
+  {
+    const wrapWithSentinel = (payload: Uint8Array, prefixLen: number, suffixLen: number) => {
+      const backing = new Uint8Array(prefixLen + payload.byteLength + suffixLen)
+      backing.fill(0xaa)
+      backing.set(payload, prefixLen)
+      return { backing, offset: prefixLen, length: payload.byteLength }
+    }
+
+    const pngWrap = wrapWithSentinel(PNG_1X1_BYTES, 7, 5)
+    const pngSubarray = pngWrap.backing.subarray(pngWrap.offset, pngWrap.offset + pngWrap.length)
+
+    const jpegWrap = wrapWithSentinel(JPEG_1X1_BYTES, 11, 9)
+    const jpegBufferSlice = Buffer.from(jpegWrap.backing.buffer, jpegWrap.offset, jpegWrap.length)
+
+    const gifWrap = wrapWithSentinel(GIF_1X1_BYTES, 4, 6)
+    const gifDataView = new DataView(gifWrap.backing.buffer, gifWrap.offset, gifWrap.length)
+
+    const pngArrayBuffer = PNG_1X1_BYTES.slice().buffer
+
+    const { workbook, worksheet } = createMockWorkbookAndSheet([
+      { imageId: 1, extension: 'png', buffer: pngSubarray },
+      { imageId: 2, extension: 'jpg', buffer: jpegBufferSlice },
+      { imageId: 3, extension: 'gif', buffer: gifDataView },
+      { imageId: 4, extension: 'png', buffer: pngArrayBuffer },
+    ])
+    const images = collectFortuneImages(workbook, worksheet, undefined)
+    assert.equal(images?.length, 4, 'All valid sub-slice views and ArrayBuffer payloads must be decoded')
+    assert.deepEqual(
+      images?.map((img) => img.src),
+      [
+        `data:image/png;base64,${PNG_1X1_BASE64}`,
+        `data:image/jpeg;base64,${JPEG_1X1_BASE64}`,
+        `data:image/gif;base64,${GIF_1X1_BASE64}`,
+        `data:image/png;base64,${PNG_1X1_BASE64}`,
+      ],
+    )
   }
 
   console.log('xlsx-import-bounds tests passed')
