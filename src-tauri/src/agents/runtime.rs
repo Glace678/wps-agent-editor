@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Duration,
 };
@@ -165,6 +165,11 @@ struct ActiveRun {
     /// `agents_run_task` to avoid emitting a duplicate `error` event when
     /// orchestration already emitted a richer terminal error payload.
     run_terminal_emitted: bool,
+    /// Set once business execution has produced its final `Ok` result and is
+    /// entering `finish_run` drain/teardown. Concurrent `agents_cancel` calls
+    /// observe this flag and report `already_finished: Some(true)` instead of
+    /// racing with event-channel drain.
+    completing: bool,
 }
 
 struct PendingDocumentCommand {
@@ -203,6 +208,11 @@ impl ActiveRunGuard<'_> {
 
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
+    }
+
+    pub fn mark_completing(&self) {
+        self.runtime
+            .mark_run_completing(&self.run_id, self.instance_id);
     }
 
     pub async fn finish(mut self) {
@@ -281,10 +291,12 @@ pub struct AgentRuntime {
     /// coalescing concurrent attachment extractions within the same window so
     /// only one caller parses the file and windows never share extracted text.
     attachment_in_flight: Mutex<HashMap<AttachmentInFlightKey, AttachmentInFlightSender>>,
-    /// Per-document serialization for tool execution (wps_06 C3). Document
-    /// tools operate on the window's active document, so the window label is
-    /// the document key.
-    document_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-document serialization for tool execution (wps_06 C3). Keyed by
+    /// normalized canonical document path (`doc:<path_key>`) so multiple
+    /// windows editing the same physical document serialize, falling back to
+    /// `win:<window_label>` for untitled drafts. Weak references allow dead
+    /// entries to be pruned automatically once no caller holds the mutex.
+    document_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl AgentRuntime {
@@ -329,6 +341,7 @@ impl AgentRuntime {
                 stream_buffer,
                 forwarder,
                 run_terminal_emitted: false,
+                completing: false,
             },
         );
         Ok(ActiveRunGuard {
@@ -457,6 +470,17 @@ impl AgentRuntime {
         })
     }
 
+    pub fn mark_run_completing(&self, run_id: &str, instance_id: u64) {
+        if let Some(run) = self
+            .active_runs
+            .lock()
+            .get_mut(run_id)
+            .filter(|run| run.instance_id == instance_id)
+        {
+            run.completing = true;
+        }
+    }
+
     fn cancel_run_with_emitter<F>(
         &self,
         run_id: &str,
@@ -471,15 +495,19 @@ impl AgentRuntime {
                 run.instance_id,
                 run.window_label.clone(),
                 run.cancellation.clone(),
+                run.completing,
             )
         });
-        let Some((instance_id, owner_label, cancellation)) = run else {
+        let Some((instance_id, owner_label, cancellation, completing)) = run else {
             return Ok(false);
         };
         if owner_label != window_label {
             return Err(AppError::denied(
                 "An Agent run can only be cancelled by its owning window",
             ));
+        }
+        if completing {
+            return Ok(false);
         }
         cancellation.cancel();
 
@@ -554,9 +582,14 @@ impl AgentRuntime {
         let cancelled = self.cancel_window_runs(window_label);
         // cancel_window only fires on window destroy (lib.rs WindowEvent::
         // Destroyed) or failed window build, after which this label is never
-        // reused. Drop the per-document serialization lock entry; in-flight
-        // holders cloned the Arc and keep their mutex alive.
-        self.document_locks.lock().remove(window_label);
+        // reused. Drop any window-scoped fallback lock entry and prune dead
+        // weak document-lock entries without disturbing live doc locks held by
+        // other windows.
+        let mut locks = self.document_locks.lock();
+        locks.remove(window_label);
+        locks.remove(&format!("win:{window_label}"));
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        drop(locks);
         self.evict_attachment_cache_for_window(window_label);
         cancelled
     }

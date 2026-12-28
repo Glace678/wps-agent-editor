@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
+import type { FileStatInfo } from '../src/types/file'
 import { getShrinkStoreCalls, initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { canRedoJournal, journalState, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { optimizeSavedPdfBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
-import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { beginJournalBatch, endJournalBatch, undoJournalOperation, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import type { PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
@@ -723,11 +726,382 @@ function verifyRawBufferDestroyedBeforeFinalBuffer(userPassword: string, ownerPa
   }
 }
 
+async function verifyPostSaveMarkSavedFailureFallback(): Promise<void> {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-pdf-mark-saved-fallback-'))
+  const dom = new JSDOM('<!doctype html><html><body><div id="host"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+
+  const savedGlobals: Array<[string, PropertyDescriptor | undefined]> = []
+  const globalsToPatch: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [key, value] of Object.entries(globalsToPatch)) {
+    savedGlobals.push([key, Object.getOwnPropertyDescriptor(globalThis, key)])
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+
+  const { configureTauriBindings, desktopApi } = await import('../src/platform')
+  const { useEditorStore } = await import('../src/stores/editor.store')
+  const { usePdfSave } = await import('../src/lightweight-office/editors/use-pdf-save')
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+
+  const pdfPath = path.join(tempDir, 'doc.pdf')
+  fs.writeFileSync(pdfPath, '%PDF-1.4 initial')
+
+  const statTempFile = (target: string): FileStatInfo => {
+    const extension = path.extname(target).slice(1).toLowerCase()
+    try {
+      const info = fs.statSync(target)
+      return {
+        exists: true,
+        size: info.size,
+        modifiedAt: Math.trunc(info.mtimeMs),
+        createdAt: Math.trunc(info.birthtimeMs),
+        extension,
+      }
+    } catch {
+      return { exists: false, size: 0, modifiedAt: 0, createdAt: 0, extension }
+    }
+  }
+
+  const originalAlert = dom.window.alert
+  const originalConfirm = dom.window.confirm
+  const originalWarn = console.warn
+  const alerts: string[] = []
+  const warnings: unknown[][] = []
+  dom.window.alert = (message?: string) => { alerts.push(String(message ?? '')) }
+  dom.window.confirm = () => false
+  console.warn = (...args: unknown[]) => { warnings.push(args) }
+
+  const grantToPath = new Map<string, string>()
+  let failBinaryWrite: Error | null = null
+  let onBinaryWrite: (() => void) | null = null
+
+  configureTauriBindings({
+    invoke: async <T,>(command: string, args?: unknown, options?: { headers?: Record<string, string> }): Promise<T> => {
+      if (command === 'files_stat') {
+        const payload = (args ?? {}) as { path: string }
+        return statTempFile(payload.path) as unknown as T
+      }
+      if (command === 'files_select_save_file') {
+        grantToPath.set('grant-doc', pdfPath)
+        return { path: pdfPath, grantId: 'grant-doc' } as unknown as T
+      }
+      if (command === 'documents_save_binary') {
+        if (failBinaryWrite) throw failBinaryWrite
+        const grantId = options?.headers?.['x-wae-grant-id'] ?? ''
+        const target = grantToPath.get(grantId)
+        assert.ok(target, `expected active grant for binary save, got ${grantId}`)
+        const bytes = args instanceof Uint8Array ? args : new Uint8Array(args as ArrayBuffer)
+        fs.writeFileSync(target, Buffer.from(bytes))
+        onBinaryWrite?.()
+        return undefined as unknown as T
+      }
+      if (command === 'app_dialog_alert') {
+        const payload = (args ?? {}) as { message?: string }
+        dom.window.alert(payload.message ?? '')
+        return undefined as unknown as T
+      }
+      if (command === 'app_dialog_confirm') {
+        const payload = (args ?? {}) as { message?: string }
+        return Boolean(dom.window.confirm(payload.message ?? '')) as unknown as T
+      }
+      throw new Error(`Unexpected Tauri command: ${command}`)
+    },
+  })
+
+  const rootEl = dom.window.document.querySelector('#host')!
+  const reactRoot = createRoot(rootEl)
+
+  let registeredSave: (() => Promise<void>) | null = null
+  let saveAsDoc: (() => Promise<void>) | null = null
+  let markSavedImpl: () => Promise<{ canUndo: boolean; canRedo: boolean; dirty: boolean }> = async () => {
+    throw new Error('simulated worker crash during markSaved')
+  }
+
+  const makeClient = () => ({
+    isDegraded: false,
+    save: async () => ({
+      data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]).buffer,
+      journalPosition: 1,
+      journalEpoch: 0,
+    }),
+    markSaved: async () => markSavedImpl(),
+  })
+
+  const clientRef = { current: makeClient() as never }
+  const dirtyRef = { current: true }
+  const baselineRef = { current: statTempFile(pdfPath) as FileStatInfo | null }
+  const editEpochRef = { current: 1 }
+  const queuedEditsRef = { current: 0 }
+  const mutationQueueRef = { current: Promise.resolve() }
+  const saveSuccessCalls: Array<string | undefined> = []
+
+  function Harness() {
+    const api = usePdfSave({
+      filePath: pdfPath,
+      language: 'en',
+      hasSignatures: false,
+      clientRef,
+      dirtyRef,
+      baselineRef,
+      editEpochRef,
+      queuedEditsRef,
+      mutationQueueRef,
+      hasUncommittedText: () => false,
+      discardFreshAnnotations: () => {},
+      blurActiveTextEditor: () => {},
+      flushBodyDrafts: () => {},
+      preserveViewForReload: () => {},
+      requestReload: () => {},
+      onSaveSuccess: (savedPath?: string) => {
+        saveSuccessCalls.push(savedPath)
+      },
+      onRegisterSave: (fn) => { registeredSave = fn },
+    })
+    saveAsDoc = api.saveAsDocument
+    return null
+  }
+
+  const resetCase = () => {
+    clientRef.current = makeClient() as never
+    dirtyRef.current = true
+    baselineRef.current = statTempFile(pdfPath)
+    editEpochRef.current = 1
+    queuedEditsRef.current = 0
+    mutationQueueRef.current = Promise.resolve()
+    saveSuccessCalls.length = 0
+    alerts.length = 0
+    warnings.length = 0
+    failBinaryWrite = null
+    onBinaryWrite = null
+    markSavedImpl = async () => {
+      throw new Error('simulated worker crash during markSaved')
+    }
+    grantToPath.set('grant-doc', pdfPath)
+    desktopApi.files.registerGrant({ path: pdfPath, grantId: 'grant-doc' })
+    useEditorStore.setState({ currentFile: pdfPath, isDirty: true })
+  }
+
+  try {
+    resetCase()
+    await act(async () => {
+      reactRoot.render(createElement(Harness))
+    })
+    assert.ok(registeredSave, 'usePdfSave must register saveDocument')
+    assert.ok(saveAsDoc, 'usePdfSave must expose saveAsDocument')
+
+    // 1. saveDocument: markSaved rejects with no concurrent edits -> clean fallback succeeds without alert
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dirtyRef.current, false, 'saveDocument: dirtyRef must be cleared on clean epoch fallback')
+    assert.deepEqual(saveSuccessCalls, [undefined], 'saveDocument: onSaveSuccess must fire when markSaved fails after commit')
+    assert.deepEqual(alerts, [], 'saveDocument: must not show alertDialog when markSaved fails after disk commit')
+    assert.ok(
+      warnings.some((args) => String(args[0]).includes('[PdfViewer] Post-save markSaved failed:')),
+      'saveDocument: must log warning when markSaved fails',
+    )
+
+    // 2. saveDocument: markSaved rejects with concurrent edit arriving during markSaved -> stays dirty
+    resetCase()
+    markSavedImpl = async () => {
+      editEpochRef.current += 1
+      throw new Error('simulated worker timeout during markSaved')
+    }
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dirtyRef.current, true, 'saveDocument: dirtyRef must remain true when concurrent edit arrives during markSaved')
+    assert.deepEqual(saveSuccessCalls, [], 'saveDocument: onSaveSuccess must be skipped when concurrent edit arrived')
+    assert.deepEqual(alerts, [], 'saveDocument: must not show alertDialog when markSaved fails with concurrent edit')
+
+    // 3. saveDocument: markSaved rejects with queued edits still pending -> stays dirty
+    resetCase()
+    onBinaryWrite = () => {
+      queuedEditsRef.current = 1
+    }
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dirtyRef.current, true, 'saveDocument: dirtyRef must remain true when queuedEditsRef > 0')
+    assert.deepEqual(saveSuccessCalls, [], 'saveDocument: onSaveSuccess must be skipped when queuedEditsRef > 0')
+    assert.deepEqual(alerts, [], 'saveDocument: must not show alertDialog when queuedEditsRef > 0')
+
+    // 4. saveDocument: document switches (!current()) during markSaved before rejection -> no state pollution
+    resetCase()
+    markSavedImpl = async () => {
+      clientRef.current = null as never
+      throw new Error('worker disposed on document switch')
+    }
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dirtyRef.current, true, 'saveDocument: must not clear dirtyRef after document switch')
+    assert.deepEqual(saveSuccessCalls, [], 'saveDocument: must not fire onSaveSuccess after document switch')
+    assert.deepEqual(alerts, [], 'saveDocument: must not alert after document switch')
+
+    // 5. saveAsDocument (same-path overwrite): markSaved rejects with no concurrent edits -> clean fallback succeeds
+    resetCase()
+    await act(async () => {
+      await saveAsDoc!()
+    })
+    assert.equal(dirtyRef.current, false, 'saveAsDocument: dirtyRef must be cleared on clean epoch fallback')
+    assert.deepEqual(saveSuccessCalls, [undefined], 'saveAsDocument: onSaveSuccess must fire when markSaved fails after commit')
+    assert.deepEqual(alerts, [], 'saveAsDocument: must not show alertDialog when markSaved fails after disk commit')
+    assert.ok(
+      warnings.some((args) => String(args[0]).includes('[PdfViewer] Post-save markSaved failed:')),
+      'saveAsDocument: must log warning when markSaved fails',
+    )
+
+    // 6. saveAsDocument (same-path overwrite): markSaved rejects with concurrent edit -> stays dirty
+    resetCase()
+    markSavedImpl = async () => {
+      editEpochRef.current += 1
+      throw new Error('simulated worker crash during saveAs markSaved')
+    }
+    await act(async () => {
+      await saveAsDoc!()
+    })
+    assert.equal(dirtyRef.current, true, 'saveAsDocument: dirtyRef must remain true when concurrent edit arrives')
+    assert.deepEqual(saveSuccessCalls, [], 'saveAsDocument: onSaveSuccess must be skipped when concurrent edit arrives')
+    assert.deepEqual(alerts, [], 'saveAsDocument: must not show alertDialog when markSaved fails')
+
+    // 7. saveAsDocument (same-path overwrite): document switches during markSaved before rejection -> no state pollution
+    resetCase()
+    markSavedImpl = async () => {
+      clientRef.current = null as never
+      throw new Error('worker disposed during saveAs markSaved')
+    }
+    await act(async () => {
+      await saveAsDoc!()
+    })
+    assert.equal(dirtyRef.current, true, 'saveAsDocument: must not clear dirtyRef after document switch')
+    assert.deepEqual(saveSuccessCalls, [], 'saveAsDocument: must not fire onSaveSuccess after document switch')
+    assert.deepEqual(alerts, [], 'saveAsDocument: must not alert after document switch')
+
+    // 8. Pre-commit disk write failure still rejects, alerts, and preserves dirty state
+    resetCase()
+    failBinaryWrite = new Error('simulated disk full error')
+    await assert.rejects(
+      async () => {
+        await act(async () => {
+          await registeredSave!()
+        })
+      },
+      /simulated disk full error/,
+    )
+    assert.equal(dirtyRef.current, true, 'pre-commit saveFileBuffer failure must keep dirtyRef=true')
+    assert.deepEqual(saveSuccessCalls, [], 'pre-commit saveFileBuffer failure must not call onSaveSuccess')
+    assert.equal(alerts.length, 1, 'pre-commit saveFileBuffer failure must show alertDialog')
+
+    await act(async () => {
+      reactRoot.unmount()
+    })
+  } finally {
+    desktopApi.files.forgetGrant(pdfPath)
+    configureTauriBindings(undefined)
+    dom.window.alert = originalAlert
+    dom.window.confirm = originalConfirm
+    console.warn = originalWarn
+    for (const [key, desc] of savedGlobals) {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+    dom.window.close()
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+}
+
+function verifyBatchJournalAtomicityAndRollbackRedoIsolation(pdfBytes: ArrayBuffer): void {
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const state: OpenDocumentState = {
+    documentId: 'test-pdf-batch-journal-isolation',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+
+  try {
+    openResult(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0)
+
+    // Batch 1: 2 steps wrapped in beginJournalBatch/endJournalBatch must merge into 1 journal op.
+    beginJournalBatch(state)
+    withOperation(state, 'Batch 1 step 1', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('B1-STEP-1'))
+    })
+    withOperation(state, 'Batch 1 step 2', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('B1-STEP-2'))
+    })
+    endJournalBatch(state)
+
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+    assert.equal(state.document.getJournal().steps.length, 1, '2-step Batch 1 must merge into 1 compound journal op')
+    assert.equal(journalState(state).canUndo, true)
+    assert.equal(journalState(state).canRedo, false)
+
+    // Single undo() must revert the entire 2-step Batch 1 back to 0 annotations.
+    undoJournalOperation(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0, '1x undo must revert entire 2-step Batch 1')
+    assert.equal(journalState(state).canUndo, false)
+    assert.equal(journalState(state).canRedo, true)
+
+    // Redo restores Batch 1 cleanly.
+    assert.equal(canRedoJournal(state), true)
+    state.document.redo()
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+    assert.equal(journalState(state).canRedo, false)
+
+    // Batch 2: 1 step mutates, then fails and rolls back with discardRedo + rollbackActiveBatch.
+    beginJournalBatch(state)
+    withOperation(state, 'Batch 2 partial step', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('B2-FAILED-PARTIAL'))
+    })
+    assert.equal(countPageAnnotations(state.document, 0), 3)
+
+    const rollbackOutcome = undoJournalOperation(state, {
+      discardRedo: true,
+      rollbackActiveBatch: true,
+    })
+    endJournalBatch(state)
+
+    assert.equal(rollbackOutcome.batchRolledBack, true)
+    assert.equal(countPageAnnotations(state.document, 0), 2, 'Batch 2 rollback must preserve Batch 1 annotations')
+    assert.equal(journalState(state).canRedo, false, 'Batch 2 rollback must leave canRedo === false')
+    assert.equal(canRedoJournal(state), false, 'canRedoJournal must block replaying failed Batch 2')
+    assert.equal(journalState(state).canUndo, true, 'Batch 1 must remain undoable after Batch 2 rollback')
+
+    // Undoing Batch 1 in 1 step still works, and redoing Batch 1 stops before failed Batch 2.
+    undoJournalOperation(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0)
+    assert.equal(canRedoJournal(state), true, 'Batch 1 remains redoable after user undoes Batch 1')
+    state.document.redo()
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+    assert.equal(canRedoJournal(state), false, 'redo ceiling must still block failed Batch 2 after redoing Batch 1')
+  } finally {
+    for (const font of state.fonts.values()) destroyObject(font)
+    destroyObject(state.document)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
 
   const unencryptedBytes = createSamplePdf()
   verifySaveUndoRedo('unencrypted', unencryptedBytes)
+  verifyBatchJournalAtomicityAndRollbackRedoIsolation(unencryptedBytes)
 
   const userPassword = `user-${crypto.randomUUID()}`
   const ownerPassword = `owner-${crypto.randomUUID()}`
@@ -746,8 +1120,9 @@ async function main(): Promise<void> {
   verifyRawBufferDestroyedBeforeFinalBuffer(userPassword, ownerPassword)
   verifyErrorGuardsAndNoLiveMutation()
   verifyStagedBufferCleanupAndEphemeralSplit(unencryptedBytes, encryptedBytes, userPassword)
+  await verifyPostSaveMarkSavedFailureFallback()
 
-  console.log('test-pdf-save-undo: all unencrypted, AES-256 encrypted, font subsetting, staged/ephemeral, fallback, and guard checks passed')
+  console.log('test-pdf-save-undo: all unencrypted, AES-256 encrypted, font subsetting, staged/ephemeral, fallback, guard, and markSaved isolation checks passed')
 }
 
 main().catch((error) => {
