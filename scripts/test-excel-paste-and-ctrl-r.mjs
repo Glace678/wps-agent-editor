@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
+import { applyPatches, enablePatches, produceWithPatches } from 'immer'
+import { JSDOM } from 'jsdom'
+import * as coreEsm from '@fortune-sheet/core'
+
+const {
   FormulaCache,
   defaultContext,
   deleteSelectedCellText,
+  filterPatch,
   genarate,
   groupValuesRefresh,
   handlePaste,
@@ -14,7 +20,12 @@ import {
   jfrefreshgrid,
   selectionCache,
   updateCell,
-} from '@fortune-sheet/core'
+} = coreEsm
+
+const require = createRequire(import.meta.url)
+const coreCjs = require('@fortune-sheet/core')
+
+enablePatches()
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -227,7 +238,7 @@ test('HTML table paste reads borderRight (not borderLeft) and reuses preParsedEl
       return null
     },
     querySelectorAll(sel) {
-      return sel === 'td' ? [mockTd] : []
+      return sel === 'td, th' || sel === 'td' ? [mockTd] : []
     },
   }
   const mockEle = {
@@ -367,12 +378,10 @@ test('TSV paste parses types consistently across null, cleared {}, styled Genera
   const data = ctx.luckysheetfile[0].data
   const rowPayload = '\t0\tfalse\t#DIV/0!\t2026-01-15\t00123\t\'00123\t=1+1'
 
-  // Row 0: null cells (baseline)
   ctx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
   selectionCache.isPasteAction = true
   handlePaste(ctx, makePasteEvent({ plain: rowPayload }))
 
-  // Row 1: pre-populate and clear with deleteSelectedCellText (leaves {} objects)
   for (let c = 0; c < 8; c += 1) {
     data[1][c] = { v: 'old', m: 'old', ct: { fa: 'General', t: 'g' } }
   }
@@ -382,22 +391,10 @@ test('TSV paste parses types consistently across null, cleared {}, styled Genera
   selectionCache.isPasteAction = true
   handlePaste(ctx, makePasteEvent({ plain: rowPayload }))
 
-  // Row 2: styled General cells with stale f, inlineStr, and qp
   for (let c = 0; c < 8; c += 1) {
     data[2][c] = {
-      v: 999,
-      m: '999',
-      f: '=999',
-      qp: 1,
-      bg: '#ffeeaa',
-      fc: '#112233',
-      ff: 'Arial',
-      fs: 12,
-      bl: 1,
-      it: 1,
-      ht: 0,
-      vt: 0,
-      tb: 2,
+      v: 999, m: '999', f: '=999', qp: 1, bg: '#ffeeaa', fc: '#112233',
+      ff: 'Arial', fs: 12, bl: 1, it: 1, ht: 0, vt: 0, tb: 2,
       ct: { fa: 'General', t: 'inlineStr', s: [{ v: 'rich' }] },
     }
   }
@@ -406,48 +403,21 @@ test('TSV paste parses types consistently across null, cleared {}, styled Genera
   handlePaste(ctx, makePasteEvent({ plain: rowPayload }))
 
   for (const r of [0, 1, 2]) {
-    assert.equal(data[r][0].v, '', `row ${r} col 0 blank value`)
-    assert.equal(data[r][0].m, '', `row ${r} col 0 blank display`)
-    assert.equal(data[r][0].ct.t, 'g', `row ${r} col 0 blank type`)
-
-    assert.equal(data[r][1].v, 0, `row ${r} col 1 zero value`)
-    assert.equal(data[r][1].ct.t, 'n', `row ${r} col 1 zero type`)
-
-    assert.equal(data[r][2].v, false, `row ${r} col 2 bool value`)
-    assert.equal(data[r][2].m, 'FALSE', `row ${r} col 2 bool display`)
-    assert.equal(data[r][2].ct.t, 'b', `row ${r} col 2 bool type`)
-
-    assert.equal(data[r][3].v, '#DIV/0!', `row ${r} col 3 error value`)
-    assert.equal(data[r][3].ct.t, 'e', `row ${r} col 3 error type`)
-
-    assert.equal(typeof data[r][4].v, 'number', `row ${r} col 4 date serial`)
-    assert.equal(data[r][4].m, '2026-01-15', `row ${r} col 4 date display`)
-    assert.equal(data[r][4].ct.t, 'd', `row ${r} col 4 date type`)
-
-    assert.equal(data[r][5].v, 123, `row ${r} col 5 numeric leading-zero value`)
-    assert.equal(data[r][5].ct.t, 'n', `row ${r} col 5 numeric type`)
-
-    assert.equal(data[r][6].v, '00123', `row ${r} col 6 apostrophe value without quote`)
-    assert.equal(data[r][6].m, '00123', `row ${r} col 6 apostrophe display without quote`)
-    assert.deepEqual(data[r][6].ct, { fa: '@', t: 's' }, `row ${r} col 6 apostrophe ct`)
-    assert.equal(data[r][6].qp, 1, `row ${r} col 6 apostrophe qp`)
-
-    assert.equal(data[r][7].f, '=1+1', `row ${r} col 7 formula`)
-    assert.equal(data[r][7].v, 2, `row ${r} col 7 formula value`)
-    assert.equal(data[r][7].ct.t, 'n', `row ${r} col 7 formula type`)
+    assert.equal(data[r][0].v, ''); assert.equal(data[r][0].m, ''); assert.equal(data[r][0].ct.t, 'g')
+    assert.equal(data[r][1].v, 0); assert.equal(data[r][1].ct.t, 'n')
+    assert.equal(data[r][2].v, false); assert.equal(data[r][2].m, 'FALSE'); assert.equal(data[r][2].ct.t, 'b')
+    assert.equal(data[r][3].v, '#DIV/0!'); assert.equal(data[r][3].ct.t, 'e')
+    assert.equal(typeof data[r][4].v, 'number'); assert.equal(data[r][4].m, '2026-01-15'); assert.equal(data[r][4].ct.t, 'd')
+    assert.equal(data[r][5].v, 123); assert.equal(data[r][5].ct.t, 'n')
+    assert.equal(data[r][6].v, '00123'); assert.equal(data[r][6].m, '00123')
+    assert.deepEqual(data[r][6].ct, { fa: '@', t: 's' }); assert.equal(data[r][6].qp, 1)
+    assert.equal(data[r][7].f, '=1+1'); assert.equal(data[r][7].v, 2); assert.equal(data[r][7].ct.t, 'n')
   }
-
-  // Row 2 style preservation and stale field cleanup
   for (let c = 0; c < 8; c += 1) {
-    assert.equal(data[2][c].bg, '#ffeeaa')
-    assert.equal(data[2][c].fc, '#112233')
-    assert.equal(data[2][c].ff, 'Arial')
-    assert.equal(data[2][c].fs, 12)
-    assert.equal(data[2][c].bl, 1)
-    assert.equal(data[2][c].it, 1)
-    assert.equal(data[2][c].ht, 0)
-    assert.equal(data[2][c].vt, 0)
-    assert.equal(data[2][c].tb, 2)
+    assert.equal(data[2][c].bg, '#ffeeaa'); assert.equal(data[2][c].fc, '#112233')
+    assert.equal(data[2][c].ff, 'Arial'); assert.equal(data[2][c].fs, 12)
+    assert.equal(data[2][c].bl, 1); assert.equal(data[2][c].it, 1)
+    assert.equal(data[2][c].ht, 0); assert.equal(data[2][c].vt, 0); assert.equal(data[2][c].tb, 2)
     assert.equal(data[2][c].ct.s, undefined)
     if (c !== 7) assert.equal(data[2][c].f, undefined)
     if (c !== 6) assert.equal(data[2][c].qp, undefined)
@@ -457,8 +427,6 @@ test('TSV paste parses types consistently across null, cleared {}, styled Genera
 test('TSV paste preserves @ text format verbatim and preserves compatible custom number/date formats', () => {
   const ctx = makeContext(6, 10)
   const data = ctx.luckysheetfile[0].data
-
-  // Row 0: @ text format cells
   for (let c = 0; c < 8; c += 1) {
     data[0][c] = { ct: { fa: '@', t: 's' }, bg: '#eef' }
   }
@@ -475,7 +443,6 @@ test('TSV paste preserves @ text format verbatim and preserves compatible custom
     assert.equal(data[0][c].bg, '#eef')
   }
 
-  // Row 1: custom number/date formats
   data[1][0] = { v: 1, m: '1.00', ct: { fa: '0.00', t: 'n' } }
   data[1][1] = { v: 1, m: '1.00', ct: { fa: '0.00', t: 'n' } }
   data[1][2] = { v: 46000, m: '2025/12/09', ct: { fa: 'yyyy/mm/dd', t: 'd' } }
@@ -484,22 +451,13 @@ test('TSV paste preserves @ text format verbatim and preserves compatible custom
   selectionCache.isPasteAction = true
   handlePaste(ctx, makePasteEvent({ plain: '42\tfalse\t2026-01-15\t#DIV/0!' }))
 
-  // Same type keeps custom format
-  assert.equal(data[1][0].v, 42)
-  assert.equal(data[1][0].ct.fa, '0.00')
-  assert.equal(data[1][0].m, '42.00')
-  assert.equal(typeof data[1][2].v, 'number')
-  assert.equal(data[1][2].ct.fa, 'yyyy/mm/dd')
-  assert.equal(data[1][2].m, '2026/01/15')
-
-  // Type change updates ct
-  assert.equal(data[1][1].v, false)
-  assert.equal(data[1][1].ct.t, 'b')
-  assert.equal(data[1][3].v, '#DIV/0!')
-  assert.equal(data[1][3].ct.t, 'e')
+  assert.equal(data[1][0].v, 42); assert.equal(data[1][0].ct.fa, '0.00'); assert.equal(data[1][0].m, '42.00')
+  assert.equal(typeof data[1][2].v, 'number'); assert.equal(data[1][2].ct.fa, 'yyyy/mm/dd'); assert.equal(data[1][2].m, '2026/01/15')
+  assert.equal(data[1][1].v, false); assert.equal(data[1][1].ct.t, 'b')
+  assert.equal(data[1][3].v, '#DIV/0!'); assert.equal(data[1][3].ct.t, 'e')
 })
 
-test('@fortune-sheet/react Workbook.onPaste parses HTML once and expands both rows and columns for HTML and plain-text TSV', () => {
+test('@fortune-sheet/react Workbook.onPaste parses HTML once and expands both rows and columns in a single setContextWithProduce transaction', () => {
   for (const file of ['index.esm.js', 'index.js']) {
     const src = readFileSync(
       path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', file),
@@ -508,8 +466,335 @@ test('@fortune-sheet/react Workbook.onPaste parses HTML once and expands both ro
     assert.match(src, /var colToBeAdded = pasteCols \+ range\[0\]\.column\[0\] - curCols;/)
     assert.match(src, /type:\s*"column"/)
     assert.match(src, /handlePaste\(draftCtx,\s*e,\s*parsedEle\)/)
+    const onPasteMatch = src.match(/var onPaste = (?:React\.)?useCallback\(function \(e\) \{\s*var _document\$activeEleme;[\s\S]*?\}, \[context, setContextWithProduce\]\);/)
+    assert.ok(onPasteMatch, `expected Workbook.onPaste in ${file}`)
+    const produceCalls = onPasteMatch[0].match(/setContextWithProduce\(/g) || []
+    assert.equal(produceCalls.length, 1, `expected single setContextWithProduce transaction in ${file}, found ${produceCalls.length}`)
   }
 })
+
+test('menu paste without prior Ctrl+V succeeds on single selection while preserving read-only, empty-selection, and cell-edit guards', () => {
+  const ctx = makeContext(5, 5)
+  selectionCache.isPasteAction = false
+  handlePaste(ctx, makePasteEvent({ plain: 'MenuA\tMenuB\n10\t20' }))
+  assert.equal(ctx.luckysheetfile[0].data[0][0].v, 'MenuA')
+  assert.equal(ctx.luckysheetfile[0].data[0][1].v, 'MenuB')
+  assert.equal(ctx.luckysheetfile[0].data[1][0].v, 10)
+  assert.equal(ctx.luckysheetfile[0].data[1][1].v, 20)
+
+  const roCtx = makeContext(5, 5)
+  roCtx.allowEdit = false
+  selectionCache.isPasteAction = false
+  handlePaste(roCtx, makePasteEvent({ plain: 'Blocked' }))
+  assert.equal(roCtx.luckysheetfile[0].data[0][0], null)
+
+  const noSelCtx = makeContext(5, 5)
+  noSelCtx.luckysheet_select_save = []
+  selectionCache.isPasteAction = false
+  handlePaste(noSelCtx, makePasteEvent({ plain: 'Blocked' }))
+  assert.equal(noSelCtx.luckysheetfile[0].data[0][0], null)
+
+  const multiSelCtx = makeContext(5, 5)
+  multiSelCtx.luckysheet_select_save = [
+    { row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 },
+    { row: [2, 2], column: [2, 2], row_focus: 2, column_focus: 2 },
+  ]
+  selectionCache.isPasteAction = false
+  handlePaste(multiSelCtx, makePasteEvent({ plain: 'Blocked' }))
+  assert.equal(multiSelCtx.luckysheetfile[0].data[0][0], null)
+
+  const editCtx = makeContext(5, 5)
+  editCtx.luckysheetCellUpdate = [0, 0]
+  selectionCache.isPasteAction = false
+  const inserted = []
+  const prevDoc = globalThis.document
+  globalThis.document = { execCommand(cmd, _ui, val) { inserted.push([cmd, val]); return true } }
+  try {
+    handlePaste(editCtx, makePasteEvent({ plain: 'inline text' }))
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  }
+  assert.deepEqual(inserted, [['insertText', 'inline text']])
+  assert.equal(editCtx.luckysheetfile[0].data[0][0], null)
+})
+
+test('HTML table with <thead><th> headers, mixed th/td, and colspan/rowspan wider in later rows parses all cells cleanly', () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  const prevDoc = globalThis.document
+  globalThis.document = dom.window.document
+  try {
+    const ctx = makeContext(10, 10)
+    const html = '<table><thead><tr><th>Item</th><th>Qty</th></tr></thead><tbody><tr><th rowspan="2">Group</th><td>Apple</td><td>5</td></tr><tr><td colspan="2">Total</td></tr></tbody></table>'
+    selectionCache.isPasteAction = false
+    handlePaste(ctx, makePasteEvent({ html, plain: 'Item\tQty\nGroup\tApple\t5\nTotal' }))
+    const data = ctx.luckysheetfile[0].data
+    assert.equal(data[0][0].v, 'Item'); assert.equal(data[0][1].v, 'Qty')
+    assert.equal(data[1][0].v, 'Group'); assert.equal(data[1][0].mc.rs, 2)
+    assert.equal(data[1][1].v, 'Apple'); assert.equal(data[1][2].v, 5)
+    assert.equal(data[2][0].mc.r, 1); assert.equal(data[2][1].v, 'Total'); assert.equal(data[2][1].mc.cs, 2)
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+    dom.window.close()
+  }
+})
+
+test('plain text and non-table HTML containing "table" substring fall back to plain-text paste instead of being dropped', () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  const prevDoc = globalThis.document
+  globalThis.document = dom.window.document
+  try {
+    const ctx1 = makeContext(5, 5)
+    selectionCache.isPasteAction = false
+    handlePaste(ctx1, makePasteEvent({ plain: 'portable' }))
+    assert.equal(ctx1.luckysheetfile[0].data[0][0].v, 'portable')
+
+    const ctx2 = makeContext(5, 5)
+    selectionCache.isPasteAction = false
+    handlePaste(ctx2, makePasteEvent({ html: '<p>See table 1 for details</p>', plain: 'See table 1 for details' }))
+    assert.equal(ctx2.luckysheetfile[0].data[0][0].v, 'See table 1 for details')
+
+    const ctx3 = makeContext(5, 5)
+    selectionCache.isPasteAction = false
+    handlePaste(ctx3, makePasteEvent({ html: '<table></table>', plain: 'fallback-empty-table' }))
+    assert.equal(ctx3.luckysheetfile[0].data[0][0].v, 'fallback-empty-table')
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+    dom.window.close()
+  }
+})
+
+test('expanding row+column paste in a single produceWithPatches transaction rolls back atomically in one Ctrl+Z undo step', () => {
+  const initialCtx = makeContext(3, 2)
+  initialCtx.luckysheetfile[0].data[0][0] = { v: 'orig', m: 'orig' }
+  const range = initialCtx.luckysheet_select_save
+  const payload = 'A\tB\tC\tD\n1\t2\t3\t4\n5\t6\t7\t8\n9\t10\t11\t12'
+  const [afterPaste, patches, inversePatches] = produceWithPatches(initialCtx, (draftCtx) => {
+    const sheetData = draftCtx.luckysheetfile[0].data
+    insertRowCol(draftCtx, { type: 'row', index: sheetData.length - 1, count: 4 - sheetData.length, direction: 'rightbottom', id: draftCtx.currentSheetId })
+    draftCtx.luckysheet_select_save = range
+    insertRowCol(draftCtx, { type: 'column', index: sheetData[0].length - 1, count: 4 - sheetData[0].length, direction: 'rightbottom', id: draftCtx.currentSheetId })
+    draftCtx.luckysheet_select_save = range
+    handlePaste(draftCtx, makePasteEvent({ plain: payload }))
+  })
+  assert.ok(patches.length > 0)
+  const filteredInverse = filterPatch(inversePatches)
+  assert.ok(filteredInverse.length > 0)
+  assert.equal(afterPaste.luckysheetfile[0].data.length, 4)
+  assert.equal(afterPaste.luckysheetfile[0].data[0].length, 4)
+  assert.equal(afterPaste.luckysheetfile[0].data[0][0].v, 'A')
+  assert.equal(afterPaste.luckysheetfile[0].data[3][3].v, 12)
+  const afterUndo = applyPatches(afterPaste, filteredInverse)
+  assert.equal(afterUndo.luckysheetfile[0].data.length, 3)
+  assert.equal(afterUndo.luckysheetfile[0].data[0].length, 2)
+  assert.equal(afterUndo.luckysheetfile[0].data[0][0].v, 'orig')
+  assert.equal(afterUndo.luckysheetfile[0].data[1][1], null)
+})
+
+test('document-shortcuts.tsx and ExcelEditor.tsx wire menu paste gate and Ctrl+Shift+V pasteTextOnly plain-text bypass', () => {
+  const shortcutsSrc = readFileSync(
+    path.join(root, 'src', 'lightweight-office', 'document-shortcuts.tsx'),
+    'utf8',
+  )
+  assert.match(shortcutsSrc, /'pasteTextOnly'/)
+  assert.match(shortcutsSrc, /pasteTextOnly:\s*\(invocation\)\s*=>\s*\{[\s\S]*?executeActiveEditorEditAction\('pasteTextOnly',\s*invocation\)/)
+
+  const excelSrc = readFileSync(
+    path.join(root, 'src', 'lightweight-office', 'editors', 'ExcelEditor.tsx'),
+    'utf8',
+  )
+  assert.match(excelSrc, /selectionCache\.isPasteAction\s*=\s*true/)
+  assert.match(excelSrc, /pasteTextOnly:\s*\(invocation\)\s*=>/)
+  assert.match(excelSrc, /readExcelClipboardForPaste\(\{\s*textOnly:\s*true\s*\}\)/)
+  assert.match(excelSrc, /if\s*\(!textOnly && payload\.html\)\s*dataTransfer\.setData\('text\/html', payload\.html\)/)
+  assert.match(excelSrc, /showPasteHint\(invocation\?\.pasteHint \?\? 'Press Ctrl\+V to paste'\)/)
+})
+
+function makeMockHtmlTableEle(rows) {
+  const trs = rows.map((cells) => ({
+    getAttribute() { return null },
+    querySelectorAll(sel) {
+      if (sel !== 'td' && sel !== 'td, th') return []
+      return cells.map((text) => ({
+        className: '',
+        innerText: text,
+        innerHTML: text,
+        colSpan: 1,
+        rowSpan: 1,
+        getAttribute() { return null },
+        style: {
+          backgroundColor: '', fontWeight: '400', fontStyle: 'normal',
+          fontFamily: '', fontSize: '', color: '', textAlign: '', verticalAlign: '',
+          borderTop: '', borderBottom: '', borderLeft: '', borderRight: '',
+        },
+      }))
+    },
+  }))
+  return {
+    removed: false,
+    querySelectorAll(sel) { return sel === 'table tr' ? trs : [] },
+    remove() { this.removed = true },
+  }
+}
+
+for (const [label, core] of [
+  ['ESM', coreEsm],
+  ['CJS', coreCjs],
+]) {
+  test(`${label}: internal copy-paste preserves formulas, @ leading zeros, HTML special chars, missing-m 0/false, newlines, inlineStr, and empty cells`, () => {
+    const ctx = makeContext(12, 12)
+    ctx.formulaCache = new core.FormulaCache()
+    const data = ctx.luckysheetfile[0].data
+
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    core.jfrefreshgrid(ctx, null, undefined)
+    core.groupValuesRefresh(ctx)
+    data[0][1] = { v: '00123', m: '00123', ct: { fa: '@', t: 's' } }
+    data[0][2] = { v: 'a < b & c > d', m: 'a < b & c > d', ct: { fa: 'General', t: 'g' } }
+    data[0][3] = { v: 0 }
+    data[1][0] = { v: false }
+    data[1][1] = { v: 'line1\nline2', m: 'line1\nline2', ct: { fa: 'General', t: 'g' } }
+    data[1][2] = { ct: { fa: 'General', t: 'inlineStr', s: [{ v: 'Rich <' }, { v: 'Text>' }] } }
+    data[1][3] = {}
+    data[1][4] = null
+
+    const copyRange = [{ row: [0, 1], column: [0, 4] }]
+    const generatedHtml = core.rangeValueToHtml(ctx, 'sheet-1', copyRange)
+    assert.ok(generatedHtml.includes('fortune-copy-action-table'))
+    assert.ok(generatedHtml.includes('a &lt; b & c &gt; d'))
+
+    ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
+    ctx.luckysheet_select_save = [{ row: [4, 4], column: [0, 0], row_focus: 4, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html: generatedHtml }))
+
+    assert.equal(data[4][0].f, '=1+1')
+    assert.equal(data[4][0].v, 2)
+    assert.equal(data[4][1].v, '00123')
+    assert.equal(data[4][1].m, '00123')
+    assert.equal(data[4][1].ct.fa, '@')
+    assert.equal(data[4][2].v, 'a < b & c > d')
+    assert.equal(data[4][3].v, 0)
+    assert.equal(data[5][0].v, false)
+    assert.equal(data[5][1].v, 'line1\nline2')
+    assert.equal(data[5][2].ct.t, 'inlineStr')
+    assert.equal(data[5][2].ct.s.map((run) => run.v).join(''), 'Rich <Text>')
+    assert.equal(data[5][4], null)
+
+    const browserSerializedHtml = generatedHtml
+      .replace('a &lt; b & c &gt; d', 'a &lt; b &amp; c &gt; d')
+      .replace('line1\nline2', 'line1<br>line2')
+    ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
+    ctx.luckysheet_select_save = [{ row: [7, 7], column: [0, 0], row_focus: 7, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html: browserSerializedHtml }))
+
+    assert.equal(data[7][0].f, '=1+1')
+    assert.equal(data[7][1].v, '00123')
+    assert.equal(data[7][2].v, 'a < b & c > d')
+    assert.equal(data[8][1].v, 'line1\nline2')
+  })
+
+  test(`${label}: externally modified clipboard HTML still falls back to external HTML parsing`, () => {
+    const ctx = makeContext(10, 10)
+    ctx.formulaCache = new core.FormulaCache()
+    const data = ctx.luckysheetfile[0].data
+
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    core.jfrefreshgrid(ctx, null, undefined)
+    core.groupValuesRefresh(ctx)
+    data[0][1] = { v: '00123', m: '00123', ct: { fa: '@', t: 's' } }
+    data[0][2] = { v: 'a < b & c > d', m: 'a < b & c > d', ct: { fa: 'General', t: 'g' } }
+
+    const copyRange = [{ row: [0, 0], column: [0, 2] }]
+    const tamperedHtml = core
+      .rangeValueToHtml(ctx, 'sheet-1', copyRange)
+      .replace('a &lt; b & c &gt; d', 'externally modified')
+
+    ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
+    ctx.luckysheet_select_save = [{ row: [3, 3], column: [0, 0], row_focus: 3, column_focus: 0 }]
+    const mockEle = makeMockHtmlTableEle([['2', '00123', 'externally modified']])
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html: tamperedHtml }), mockEle)
+
+    assert.equal(mockEle.removed, true, `${label}: external HTML parser consumed preParsedEle`)
+    assert.equal(data[3][0].f, undefined, `${label}: external paste does not copy internal formula`)
+    assert.equal(data[3][0].v, 2, `${label}: external paste writes parsed value`)
+    assert.equal(data[3][2].v, 'externally modified', `${label}: external paste writes modified text`)
+  })
+
+  test(`${label}: tiled copy-paste (timesH > 1, timesC > 1) isolates inlineStr, ps comments, custom ct, and merged cells without reference aliasing`, () => {
+    const ctx = makeContext(12, 12)
+    ctx.formulaCache = new core.FormulaCache()
+    const data = ctx.luckysheetfile[0].data
+    ctx.config = ctx.luckysheetfile[0].config
+    ctx.config.merge = { '0_2': { r: 0, c: 2, rs: 2, cs: 1 } }
+
+    data[0][0] = {
+      ct: {
+        fa: 'General',
+        t: 'inlineStr',
+        s: [{ v: 'Bold', bl: 1 }, { v: 'Plain', fc: '#123456' }],
+      },
+      ps: { value: 'note-0', left: 10, top: 20, width: 100, height: 60, isshow: false },
+    }
+    data[0][1] = { v: 12.5, m: '12.50', ct: { fa: '0.00', t: 'n' } }
+    data[0][2] = { v: 'Merged', m: 'Merged', mc: { r: 0, c: 2, rs: 2, cs: 1 } }
+    data[1][0] = { v: 'row2', m: 'row2', ct: { fa: '@', t: 's' } }
+    data[1][1] = { v: 7, m: '7', ct: { fa: 'General', t: 'n' } }
+    data[1][2] = { mc: { r: 0, c: 2 } }
+
+    const copyRange = [{ row: [0, 1], column: [0, 2] }]
+    const html = core.rangeValueToHtml(ctx, 'sheet-1', copyRange)
+    ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: true }
+    ctx.luckysheet_paste_iscut = false
+    // Paste 2x3 block into a 4x6 target (timesH = 2, timesC = 2 => 4 tiled copies)
+    ctx.luckysheet_select_save = [{ row: [4, 7], column: [0, 5], row_focus: 4, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html }))
+
+    // Verify all 4 tiles received values and proper merged cell anchors
+    for (const [rBase, cBase] of [[4, 0], [4, 3], [6, 0], [6, 3]]) {
+      assert.equal(data[rBase][cBase].ct.s[0].v, 'Bold', `${label}: tile (${rBase},${cBase}) inlineStr`)
+      assert.equal(data[rBase][cBase].ps.value, 'note-0', `${label}: tile (${rBase},${cBase}) ps comment`)
+      assert.equal(data[rBase][cBase + 1].ct.fa, '0.00', `${label}: tile (${rBase},${cBase}) custom ct`)
+      assert.deepEqual(
+        data[rBase][cBase + 2].mc,
+        { r: rBase, c: cBase + 2, rs: 2, cs: 1 },
+        `${label}: tile (${rBase},${cBase}) merge anchor`,
+      )
+      assert.deepEqual(
+        data[rBase + 1][cBase + 2].mc,
+        { r: rBase, c: cBase + 2 },
+        `${label}: tile (${rBase},${cBase}) merge slave`,
+      )
+      assert.deepEqual(
+        ctx.config.merge[`${rBase}_${cBase + 2}`],
+        { r: rBase, c: cBase + 2, rs: 2, cs: 1 },
+        `${label}: tile (${rBase},${cBase}) registered in cfg.merge`,
+      )
+    }
+
+    // Mutate tile (4,0) deeply and confirm source and all other tiles remain completely untouched
+    data[4][0].ct.s[0].v = 'MUTATED_RUN'
+    data[4][0].ps.value = 'MUTATED_NOTE'
+    data[4][1].ct.fa = '0.0000'
+    data[4][2].mc.rs = 99
+
+    assert.equal(data[0][0].ct.s[0].v, 'Bold', `${label}: source inlineStr unaffected`)
+    assert.equal(data[0][0].ps.value, 'note-0', `${label}: source ps unaffected`)
+    assert.equal(data[0][1].ct.fa, '0.00', `${label}: source ct unaffected`)
+    assert.equal(data[0][2].mc.rs, 2, `${label}: source mc unaffected`)
+    for (const [rBase, cBase] of [[4, 3], [6, 0], [6, 3]]) {
+      assert.equal(data[rBase][cBase].ct.s[0].v, 'Bold', `${label}: sibling tile (${rBase},${cBase}) inlineStr unaffected`)
+      assert.equal(data[rBase][cBase].ps.value, 'note-0', `${label}: sibling tile (${rBase},${cBase}) ps unaffected`)
+      assert.equal(data[rBase][cBase + 1].ct.fa, '0.00', `${label}: sibling tile (${rBase},${cBase}) ct unaffected`)
+      assert.equal(data[rBase][cBase + 2].mc.rs, 2, `${label}: sibling tile (${rBase},${cBase}) mc unaffected`)
+    }
+  })
+}
 
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)

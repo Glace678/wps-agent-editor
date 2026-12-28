@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
   documentBridge,
+  setDocumentBridgeModuleLoadersForTesting,
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
@@ -16,7 +17,13 @@ import {
 import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
-import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createAgentCommandHandler,
+  createExecutionLedger,
+  recordLedgerEntry,
+  rollbackLedgerFile,
+} from '../src/lightweight-office/agent/useAgentBridge'
+import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
   evictIdleCaches,
@@ -609,7 +616,8 @@ async function verifyEnhancedWordOperations(): Promise<void> {
   assert.equal(validCrossBlock.success, true)
   assert.equal(validCrossBlock.replaced, 1)
 
-  // (c) Partial batch_edits failure after mutating step advances revision & syncs runRevisions
+  // (c) Partial batch_edits failure after mutating step advances revision without
+  // advancing runRevisions, forcing the agent to re-read before subsequent writes.
   documentBridge.beginRun('partial-batch-run', 'structured-word.docx')
   const revBeforePartial = documentBridge.getState().revision
   const partialBatch = await documentBridge.execute({
@@ -619,11 +627,26 @@ async function verifyEnhancedWordOperations(): Promise<void> {
       { tool: 'insert_text', args: { text: 'Mutated before miss', position: 'end' } },
       { tool: 'replace_text', args: { search: 'NON_EXISTENT_NEEDLE', replace: 'X' } },
     ],
-  }) as { success: boolean; changed: boolean; revision: number }
+  }) as { success: boolean; changed: boolean; rolledBack?: boolean; revision: number }
   assert.equal(partialBatch.success, false)
   assert.equal(partialBatch.changed, true)
+  assert.notEqual(partialBatch.rolledBack, true)
   assert.equal(partialBatch.revision, revBeforePartial + 1)
-  // Subsequent tool call succeeds because runRevisions synced to the mutated revision.
+  // Subsequent tool call without re-reading must hit Document revision conflict.
+  const blockedAfterPartial = await documentBridge.execute({
+    action: 'insertText',
+    runId: 'partial-batch-run',
+    text: 'Should conflict after unrolled-back failure',
+    position: 'end',
+  }) as { success: boolean; error?: string }
+  assert.equal(blockedAfterPartial.success, false)
+  assert.match(blockedAfterPartial.error ?? '', /Document revision conflict/)
+  // Re-reading the document resyncs runRevisions so a follow-up write can proceed.
+  const resyncRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'partial-batch-run',
+  }) as { success: boolean }
+  assert.equal(resyncRead.success, true)
   const followUp = await documentBridge.execute({
     action: 'insertText',
     runId: 'partial-batch-run',
@@ -1952,7 +1975,7 @@ async function verifyExcelHandleReceiptsAndSettleWindowEdits(): Promise<void> {
   assert.doesNotMatch(excelEditorSrc, /mountedWorkbookRef/)
   assert.match(
     excelEditorSrc,
-    /const handleWorkbookRef = useCallback\(\(api: WorkbookInstance \| null\) => \{\s*workbookRef\.current = api\s*if \(!api\) return\s*documentBridge\.setExcel\(api, filePath\)/,
+    /const handleWorkbookRef = useCallback\(\(api: WorkbookInstance \| null\) => \{\s*workbookRef\.current = api\s*if \(!api\) return\s*(?:if \(!isLoadedExcelWorkbookCurrent\(loadedWorkbookRef\.current, filePath, reloadToken\)\) \{\s*workbookRef\.current = null\s*return\s*\}\s*)?documentBridge\.setExcel\(api, filePath\)/,
   )
   assert.match(
     excelEditorSrc,
@@ -2842,29 +2865,31 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.match(badSheetFail.error ?? '', /SHEET_NOT_FOUND/)
     assert.equal(setCalls, 0)
 
-    // (d) Mid-batch failure (step 1 writes formula to A1, step 2 tries to overwrite A1 without allowOverwriteFormula)
-    // rolls back A1 to 'orig-A1' and recalculates formulas without advancing revision.
+    // (d) Chained formula-overwrite guard: step 1 writes formula to A1, step 2 tries to overwrite A1
+    // without allowOverwriteFormula -> rejected during virtual-state pre-validation before mutating A1.
+    setCalls = 0
     recalcCalls = 0
-    const excelRollback = await documentBridge.execute({
+    const excelChainedFormulaReject = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
         { tool: 'set_cell_value', args: { ref: 'A1', value: 'plain-overwrite' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number; error?: string }
-    assert.equal(excelRollback.success, false)
-    assert.equal(excelRollback.changed, false)
-    assert.equal(excelRollback.rolledBack, true)
-    assert.equal(excelRollback.appliedCount, 0)
-    assert.equal(excelRollback.failedIndex, 1)
-    assert.match(excelRollback.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(excelChainedFormulaReject.success, false)
+    assert.equal(excelChainedFormulaReject.changed, false)
+    assert.equal(excelChainedFormulaReject.appliedCount, 0)
+    assert.equal(excelChainedFormulaReject.failedIndex, 1)
+    assert.match(excelChainedFormulaReject.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(setCalls, 0, 'pre-validation must reject chained formula overwrite before mutating A1')
+    assert.equal(recalcCalls, 0)
     assert.equal(sheetData[0][0].v, 'orig-A1')
     assert.equal(sheetData[0][0].f, undefined)
-    assert.ok(recalcCalls >= 2, 'rollback must trigger formula recalculation')
     assert.equal(documentBridge.getState().revision, 0)
 
-    // (e) Mid-batch runtime throw on step 2 rolls back step 1 cleanly.
+    // (e) Mid-batch runtime throw on step 2 rolls back step 1 cleanly and recalculates formulas.
     setCalls = 0
+    recalcCalls = 0
     failOnWriteCall = 2
     const excelThrowRollback = await documentBridge.execute({
       action: 'batchEdits',
@@ -2880,6 +2905,7 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(excelThrowRollback.appliedCount, 0)
     assert.equal(sheetData[0][0].v, 'orig-A1')
     assert.equal(sheetData[0][2].v, 10)
+    assert.ok(recalcCalls >= 2, 'rollback must trigger formula recalculation')
     assert.equal(documentBridge.getState().revision, 0)
 
     // (f) Partial-rollback fallback: if inverse write fails, report rolledBack: false, changed: true, advance revision.
@@ -3125,11 +3151,13 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
       ready?: boolean
       bodyText?: string
       failUndo?: boolean
+      failReplaceOnCall?: number
     } = {}) => {
       let annotations: PdfTextAnnotationRecord[] = []
       let bodyText = config.bodyText ?? 'Original PDF body text'
       const undoStack: Array<{ annotations: PdfTextAnnotationRecord[]; bodyText: string }> = []
       let undoCalls = 0
+      let replaceBodyCalls = 0
       const forcedRerenderRef = { current: new Set<number>() }
       const bodyEditedPagesRef = { current: new Set<number>() }
       const textLayersRef = { current: new Map<number, PdfTextLayer>() }
@@ -3163,6 +3191,10 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
         }),
         invalidateTextLayer: () => {},
         replaceBodyText: async (_pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) => {
+          replaceBodyCalls += 1
+          if (config.failReplaceOnCall !== undefined && replaceBodyCalls === config.failReplaceOnCall) {
+            throw new Error('SIMULATED_WORKER_STEP_FAILURE')
+          }
           undoStack.push({ annotations: [...annotations], bodyText })
           bodyText = record.text
           return makeMutationResult()
@@ -3258,14 +3290,14 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.match(unreadyRes.error ?? '', /not ready/)
     assert.deepEqual(unreadyRes.results, [])
 
-    // (b) R4 scenario on PDF: step 1 insert_text('STEP1_NOTE'), step 2 replace_text misses -> rolled back cleanly.
-    const pdfR4 = createPdfHarness()
+    // (b) R4 scenario on PDF: step 1 insert_text('STEP1_NOTE'), step 2 runtime worker failure -> rolled back cleanly.
+    const pdfR4 = createPdfHarness({ failReplaceOnCall: 1 })
     documentBridge.setPdfAdapter(pdfR4.adapter, 'r4.pdf')
     const pdfR4Res = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'insert_text', args: { text: 'STEP1_NOTE', position: 'end' } },
-        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PDF_TEXT', replace: 'X' } },
+        { tool: 'replace_text', args: { search: 'Original PDF body text', replace: 'X' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
     assert.equal(pdfR4Res.success, false)
@@ -3278,13 +3310,13 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(documentBridge.getState().revision, 0)
 
     // (c) Body-page PDF rollback refreshes mutated body page 0.
-    const pdfBody = createPdfHarness({ bodyText: 'Contract Alpha clause' })
+    const pdfBody = createPdfHarness({ bodyText: 'Contract Alpha clause', failReplaceOnCall: 2 })
     documentBridge.setPdfAdapter(pdfBody.adapter, 'body.pdf')
     const pdfBodyRes = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'replace_text', args: { search: 'Alpha', replace: 'Beta' } },
-        { tool: 'replace_text', args: { search: 'MISSING_CLAUSE', replace: 'X' } },
+        { tool: 'replace_text', args: { search: 'clause', replace: 'section' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
     assert.equal(pdfBodyRes.success, false)
@@ -3296,13 +3328,13 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(documentBridge.getState().revision, 0)
 
     // (d) Degraded PDF worker fallback when client.undo() throws.
-    const pdfDegraded = createPdfHarness({ failUndo: true })
+    const pdfDegraded = createPdfHarness({ failUndo: true, failReplaceOnCall: 1 })
     documentBridge.setPdfAdapter(pdfDegraded.adapter, 'degraded.pdf')
     const pdfDegradedRes = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'insert_text', args: { text: 'STUCK_PDF_NOTE', position: 'end' } },
-        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PDF_TEXT', replace: 'X' } },
+        { tool: 'replace_text', args: { search: 'Original PDF body text', replace: 'X' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
     assert.equal(pdfDegradedRes.success, false)
@@ -3350,6 +3382,7 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
         return { annotations: [], canUndo: remainingUndoable > 0, canRedo: true, dirty: true }
       },
     } as unknown as MuPdfWorkerClient
+    let lifecycleUpsertCount = 0
     const lifecycleAdapter = createPdfBridgeAdapter(() => ({
       filePath: 'empty-undo.pdf',
       pages: [{ index: 0, width: 612, height: 792 }],
@@ -3370,6 +3403,10 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
       eligibleFontFaces: [lifecycleFace],
       selectFontFace: () => lifecycleFace,
       upsertText: async () => {
+        lifecycleUpsertCount += 1
+        if (lifecycleUpsertCount === 2) {
+          throw new Error('SIMULATED_SECOND_STEP_FAILURE')
+        }
         lifecycleEvents.push('upsertText')
         return { annotations: [], canUndo: false, canRedo: false, dirty: true }
       },
@@ -3380,7 +3417,7 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
       action: 'batchEdits',
       edits: [
         { tool: 'insert_text', args: { text: 'NOTE_A', position: 'end' } },
-        { tool: 'replace_text', args: { search: 'MISSING_TEXT', replace: 'X' } },
+        { tool: 'insert_text', args: { text: 'NOTE_B', position: 'end' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
     assert.equal(emptyUndoRes.success, false)
@@ -3717,7 +3754,17 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       calculateFormula: () => {},
     })
 
-    const handleV2 = makeHandle(v2Writes)
+    let blockV2Step2Once = true
+    const handleV2 = {
+      ...makeHandle(v2Writes),
+      isEditingCell: () => {
+        if (blockV2Step2Once) {
+          blockV2Step2Once = false
+          return true
+        }
+        return false
+      },
+    }
     const handleV1 = makeHandle(v1Writes, (r, c, v) => {
       // Simulate FortuneSheet refreshing its imperative handle on React commit right after Edit 1.
       if (r === 0 && c === 0 && v === '=1+1') {
@@ -3733,7 +3780,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       runId: 'excel-refresh-rollback-run',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
-        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked-overwrite' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'blocked-by-inline-edit' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; error?: string }
 
@@ -3741,7 +3788,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
     assert.equal(res.changed, false)
     assert.equal(res.rolledBack, true, 'handle refresh on same file must still roll back via new handle')
     assert.equal(res.appliedCount, 0)
-    assert.match(res.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.match(res.error ?? '', /EXCEL_CELL_EDIT_IN_PROGRESS/)
     assert.equal(v1Writes.length, 1, 'old handle must only see Edit 1, not rollback')
     assert.equal(v2Writes.length, 1, 'new handle must receive the rollback write')
     assert.equal(sheetData[0][0].v, 'orig-A1')
@@ -3783,6 +3830,9 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
         return cell.v ?? null
       },
       setCellValue: (r: number, c: number, v: unknown) => {
+        if (v === 'trigger-midbatch-fail') {
+          throw new Error('simulated mid-batch write failure')
+        }
         while (sheetData.length <= r) sheetData.push([])
         if (v === null) sheetData[r][c] = null
         else if (typeof v === 'object') sheetData[r][c] = structuredClone(v)
@@ -3799,7 +3849,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       runId: 'echo-then-user-run',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
-        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'trigger-midbatch-fail' } },
       ],
     }) as { success: boolean; rolledBack?: boolean }
     assert.equal(rb.success, false)
@@ -3865,7 +3915,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
       action: 'batchEdits',
       edits: [
         { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
-        { tool: 'set_cell_value', args: { ref: 'A1', value: 'blocked' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'post-switch' } },
       ],
     }) as { success: boolean; stale?: boolean; rolledBack?: boolean }
 
@@ -3964,6 +4014,13 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
         if (target[r]) target[r][c] = null
       },
       calculateFormula: () => { separateRecalcCalls += 1 },
+      isEditingCell: () => {
+        if (batchCallsLog.length === 2 && !blockedStep3Once) {
+          blockedStep3Once = true
+          return true
+        }
+        return false
+      },
       batchCallApis: (calls: Array<{ name: string; args: any[] }>) => {
         if (throwOnNextBatch) {
           throwOnNextBatch = false
@@ -3979,6 +4036,7 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
         }
       },
     }
+    let blockedStep3Once = false
 
     documentBridge.setExcel(workbook as never, 'rich-batch-rollback.xlsx')
     const rbRes = await documentBridge.execute({
@@ -3996,8 +4054,8 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
             ],
           },
         },
-        // Step 3 fails FORMULA_OVERWRITE_BLOCKED on Sales!A1
-        { tool: 'set_cell_value', args: { ref: 'Sales!A1', value: 'blocked-plain' } },
+        // Step 3 fails mid-batch via isEditingCell to exercise batched rich-text rollback
+        { tool: 'set_cell_value', args: { ref: 'Sales!C1', value: 'blocked-by-inline-edit' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
 
@@ -5605,6 +5663,2575 @@ async function verifyCase01RevisionAndRollbackGuards(): Promise<void> {
   }
 }
 
+async function verifyCase02SharedVirtualBatchState(): Promise<void> {
+  // Helper: mutable mock Word editor supporting deleteBlock, replaceText, appendParagraph, insertText, and formatText
+  const createMutableWordEditor = (initialParagraphs: string[]) => {
+    let paragraphs = [...initialParagraphs]
+    let selection = { from: 1, to: 1 }
+    let dispatchCount = 0
+    const formattedRanges: Array<{ from: number; to: number; bold?: boolean }> = []
+
+    const buildDoc = () => {
+      const blocks = paragraphs.map((text) => ({
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: text.length + 2,
+        childCount: 1,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+        },
+      }))
+      const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+      return {
+        childCount: blocks.length,
+        content: { size: contentSize },
+        textContent: paragraphs.join('\n'),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < blocks.length; i++) {
+            fn(blocks[i], offset, i)
+            offset += blocks[i].nodeSize
+          }
+        },
+      }
+    }
+
+    const editor = {
+      state: {
+        get doc() { return buildDoc() },
+        get selection() { return selection },
+        get tr() {
+          const ops: Array<{ kind: 'delete'; from: number; to: number } | { kind: 'insertText'; text: string; from: number; to: number }> = []
+          return {
+            ops,
+            setMeta() { return this },
+            delete(from: number, to: number) {
+              ops.push({ kind: 'delete', from, to })
+              return this
+            },
+            insertText(text: string, from: number, to: number) {
+              ops.push({ kind: 'insertText', text, from, to })
+              return this
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { ops?: Array<{ kind: 'delete'; from: number; to: number } | { kind: 'insertText'; text: string; from: number; to: number }> }) {
+          dispatchCount += 1
+          for (const op of tr.ops ?? []) {
+            if (op.kind === 'delete') {
+              let offset = 0
+              for (let i = 0; i < paragraphs.length; i++) {
+                const size = paragraphs[i].length + 2
+                if (op.from === offset && op.to === offset + size) {
+                  paragraphs = [...paragraphs.slice(0, i), ...paragraphs.slice(i + 1)]
+                  break
+                }
+                offset += size
+              }
+            } else if (op.kind === 'insertText') {
+              let offset = 0
+              for (let i = 0; i < paragraphs.length; i++) {
+                const size = paragraphs[i].length + 2
+                const contentFrom = offset + 1
+                const contentTo = offset + 1 + paragraphs[i].length
+                if (op.from >= contentFrom && op.to <= contentTo) {
+                  const localStart = op.from - contentFrom
+                  const localEnd = op.to - contentFrom
+                  paragraphs = [
+                    ...paragraphs.slice(0, i),
+                    paragraphs[i].slice(0, localStart) + op.text + paragraphs[i].slice(localEnd),
+                    ...paragraphs.slice(i + 1),
+                  ]
+                  break
+                }
+                offset += size
+              }
+            }
+          }
+        },
+      },
+      commands: {
+        insertContentAt(pos: number, html: string) {
+          dispatchCount += 1
+          const matches = [...html.matchAll(/<p>([\s\S]*?)<\/p>/gi)].map((m) => m[1])
+          const newParas = matches.length > 0 ? matches : [html.replace(/<[^>]+>/g, '')]
+          const doc = buildDoc()
+          if (pos <= 0) {
+            paragraphs = [...newParas, ...paragraphs]
+          } else if (pos >= doc.content.size) {
+            paragraphs = [...paragraphs, ...newParas]
+          } else {
+            let offset = 0
+            let inserted = false
+            for (let i = 0; i < paragraphs.length; i++) {
+              offset += paragraphs[i].length + 2
+              if (pos <= offset) {
+                paragraphs = [...paragraphs.slice(0, i + 1), ...newParas, ...paragraphs.slice(i + 1)]
+                inserted = true
+                break
+              }
+            }
+            if (!inserted) paragraphs = [...paragraphs, ...newParas]
+          }
+          return true
+        },
+        setTextSelection(sel: { from: number; to: number }) {
+          selection = { ...sel }
+          return true
+        },
+        setBold() {
+          dispatchCount += 1
+          formattedRanges.push({ from: selection.from, to: selection.to, bold: true })
+          return true
+        },
+      },
+    }
+
+    return {
+      editor,
+      getParagraphs: () => [...paragraphs],
+      getDispatchCount: () => dispatchCount,
+      getFormattedRanges: () => [...formattedRanges],
+    }
+  }
+
+  // CASE-02 Subcase 1: Word [deleteBlock(1), replaceText(blockIndex: 2, search: 'SHARED', replace: 'MODIFIED')]
+  // Preview must target shifted P3 ('P3-SHARED' -> 'P3-MODIFIED'), matching execution ['P2-SHARED', 'P3-MODIFIED'].
+  {
+    const mock = createMutableWordEditor(['P1-drop', 'P2-SHARED', 'P3-SHARED'])
+    documentBridge.setWord({ activeEditor: mock.editor } as never, 'case-02-word-shift.docx')
+    const revBefore = documentBridge.getState().revision
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'delete_block', args: { blockIndex: 1 } },
+        { tool: 'replace_text', args: { blockIndex: 2, search: 'SHARED', replace: 'MODIFIED' } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true, 'CASE-02.1 preview must be applicable')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, 'P1-drop')
+    assert.equal(preview.hunks[0]?.after, '')
+    assert.equal(preview.hunks[1]?.before, 'P3-SHARED', 'CASE-02.1 preview hunk #2 must reflect shifted P3-SHARED, not P2-SHARED')
+    assert.equal(preview.hunks[1]?.after, 'P3-MODIFIED', 'CASE-02.1 preview hunk #2 after must be P3-MODIFIED')
+    assert.equal(mock.getDispatchCount(), 0, 'preview must be pure and never dispatch to Word editor')
+    assert.deepEqual(mock.getParagraphs(), ['P1-drop', 'P2-SHARED', 'P3-SHARED'])
+    assert.equal(documentBridge.getState().revision, revBefore)
+
+    const execRes = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(execRes.success, true)
+    assert.equal(execRes.appliedCount, 2)
+    assert.deepEqual(mock.getParagraphs(), ['P2-SHARED', 'P3-MODIFIED'])
+    documentBridge.clear()
+  }
+
+  // CASE-02 Subcase 2: Word [appendParagraph('P3-NEW'), formatText(blockIndex: 3, bold: true)]
+  // Preview and pre-validation must both recognize the newly appended Block #3.
+  {
+    const mock = createMutableWordEditor(['P1', 'P2'])
+    documentBridge.setWord({ activeEditor: mock.editor } as never, 'case-02-word-append-format.docx')
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'append_paragraph', args: { text: 'P3-NEW' } },
+        { tool: 'format_text', args: { blockIndex: 3, bold: true } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true, 'CASE-02.2 preview must allow formatting newly appended Block #3')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.after, 'P3-NEW')
+    assert.equal(preview.hunks[1]?.before, 'P3-NEW')
+    assert.equal(preview.hunks[1]?.after, 'P3-NEW [bold]')
+    assert.equal(mock.getDispatchCount(), 0, 'preview must not mutate Word document')
+
+    const execRes = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(execRes.success, true, 'CASE-02.2 execution must pass pre-validation and succeed')
+    assert.equal(execRes.appliedCount, 2)
+    assert.deepEqual(mock.getParagraphs(), ['P1', 'P2', 'P3-NEW'])
+    assert.equal(mock.getFormattedRanges().length, 1)
+    assert.equal(mock.getFormattedRanges()[0]?.bold, true)
+
+    // Multi-line insert advances block count by 2; out-of-range block #6 must still be rejected.
+    const multiInsertValid = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { afterBlock: 1, text: 'LineA\nLineB' } },
+        { tool: 'format_text', args: { blockIndex: 5, bold: true } },
+      ],
+    })
+    assert.equal(multiInsertValid.canApply, true)
+    const multiInsertOob = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { afterBlock: 1, text: 'LineA\nLineB' } },
+        { tool: 'format_text', args: { blockIndex: 6, bold: true } },
+      ],
+    })
+    assert.equal(multiInsertOob.canApply, false)
+    assert.match(multiInsertOob.error ?? '', /BLOCK_NOT_FOUND/)
+
+    // Double deletion shrinks 3-block doc to 1 block; targeting blockIndex: 2 must be rejected.
+    const doubleDeleteOob = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'delete_block', args: { blockIndex: 1 } },
+        { tool: 'delete_block', args: { blockIndex: 2 } },
+        { tool: 'replace_text', args: { blockIndex: 2, search: 'P', replace: 'Q' } },
+      ],
+    })
+    assert.equal(doubleDeleteOob.canApply, false)
+    assert.match(doubleDeleteOob.error ?? '', /BLOCK_NOT_FOUND/)
+
+    documentBridge.clear()
+  }
+
+  // CASE-02 Subcase 3: Excel [setCellValue(A1, 5, allowOverwriteFormula: true), setCellValue(A1, 10)]
+  // Clearing formula on step 1 must allow step 2 to write to A1 without allowOverwriteFormula.
+  {
+    const sheetData: Array<Array<{ v?: unknown; m?: string; f?: string } | null>> = [
+      [{ v: 3, m: '3', f: '=SUM(B1:B2)' }, { v: 1, m: '1' }],
+      [null, { v: 2, m: '2' }],
+    ]
+    const sheets = [{ id: 'sheet-1', name: 'Sheet1', status: 1, data: sheetData }]
+    let writeCalls = 0
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return undefined
+        if (opts?.type === 'f') return cell.f
+        if (opts?.type === 'm') return cell.m
+        return cell.v
+      },
+      setCellValue: (r: number, c: number, val: unknown) => {
+        writeCalls += 1
+        while (sheetData.length <= r) sheetData.push([])
+        if (val === null) {
+          sheetData[r][c] = null
+        } else if (typeof val === 'string' && val.startsWith('=') && val.trimEnd().length > 1) {
+          sheetData[r][c] = { v: 0, m: '0', f: val.trimEnd() }
+        } else {
+          sheetData[r][c] = { v: val, m: String(val) }
+        }
+      },
+      calculateFormula: () => {},
+    }
+    documentBridge.setExcel(workbook as never, 'case-02-excel-chain.xlsx')
+    const revBefore = documentBridge.getState().revision
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 5, allowOverwriteFormula: true } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 10 } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true, 'CASE-02.3 preview must allow chained write after formula cleared')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, '=SUM(B1:B2)')
+    assert.equal(preview.hunks[0]?.after, '5')
+    assert.equal(preview.hunks[1]?.before, '5', 'CASE-02.3 preview hunk #2 must reflect virtual value 5')
+    assert.equal(preview.hunks[1]?.after, '10')
+    assert.equal(writeCalls, 0, 'Excel preview must not mutate workbook')
+    assert.equal(documentBridge.getState().revision, revBefore)
+
+    // Also verify negative case: writing a NEW formula in step 1 blocks plain overwrite in step 2.
+    const formulaReintroduced = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'B1', value: '=SUM(B2:B3)' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 99 } },
+      ],
+    })
+    assert.equal(formulaReintroduced.canApply, false)
+    assert.match(formulaReintroduced.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+
+    const execRes = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(execRes.success, true, 'CASE-02.3 execution must succeed')
+    assert.equal(execRes.appliedCount, 2)
+    assert.equal(sheetData[0][0]?.v, 10)
+    assert.equal(sheetData[0][0]?.f, undefined)
+    documentBridge.clear()
+  }
+
+  // Requirement 4: PDF batch preview detects same-page / chained-target dependencies and warns explicitly.
+  {
+    documentBridge.setPdfAdapter({
+      readDocument: async () => '[Page 1]\nIntro clause\n\n[Page 2]\nAlpha term and Beta term',
+      canEdit: () => true,
+      isReady: () => true,
+    }, '/mock/chained-pdf.pdf')
+
+    const chainedPdfPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha term', replace: 'Gamma term' } },
+        { tool: 'replace_text', args: { search: 'Beta term', replace: 'Delta term' } },
+      ],
+    })
+    assert.equal(chainedPdfPreview.canApply, true)
+    assert.ok(Array.isArray(chainedPdfPreview.warnings) && chainedPdfPreview.warnings.length === 1, 'same-page PDF batch must emit chained dependency warning')
+    assert.match(chainedPdfPreview.hunks[1]?.label ?? '', /depends on #1/)
+    assert.match(chainedPdfPreview.summary, /chained dependency warning/i)
+
+    // Independent edits on different pages should not trigger false warnings.
+    const independentPdfPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Intro clause', replace: 'Updated intro' } },
+        { tool: 'replace_text', args: { search: 'Beta term', replace: 'Delta term' } },
+      ],
+    })
+    assert.equal(independentPdfPreview.canApply, true)
+    assert.equal(independentPdfPreview.warnings, undefined)
+    documentBridge.clear()
+  }
+}
+
+async function verifyPreviewCancelBarrierAndEndRunCleanup(): Promise<void> {
+  const makeDeferredPreview = (filePath: string) => {
+    let resolvePreview!: (value: {
+      action: 'replaceText'
+      engine: 'text'
+      filePath: string
+      locationLabel: string
+      summary: string
+      hunks: []
+      baseRevision: number
+      canApply: boolean
+    }) => void
+    const promise = new Promise<{
+      action: 'replaceText'
+      engine: 'text'
+      filePath: string
+      locationLabel: string
+      summary: string
+      hunks: []
+      baseRevision: number
+      canApply: boolean
+    }>((resolve) => {
+      resolvePreview = resolve
+    })
+    return {
+      promise,
+      resolve: () => resolvePreview({
+        action: 'replaceText',
+        engine: 'text',
+        filePath,
+        locationLabel: 'Line 1',
+        summary: 'Replace text',
+        hunks: [],
+        baseRevision: documentBridge.getState().revision,
+        canApply: true,
+      }),
+    }
+  }
+
+  // CASE-01a: cancelRun arrives while confirm-mode preview is in flight.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Hello Preview Cancel', '/mock/cancel-run.txt', 'system')
+    documentBridge.beginRun('run-preview-cancel', '/mock/cancel-run.txt')
+
+    const deferred = makeDeferredPreview('/mock/cancel-run.txt')
+    const upsertedStatuses: string[] = []
+    const emittedEvents: string[] = []
+    let waiterCalls = 0
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: () => deferred.promise,
+      onProposalUpsert: (proposal) => { upsertedStatuses.push(proposal.status) },
+      waitForProposalDecision: () => {
+        waiterCalls += 1
+        return new Promise(() => {})
+      },
+      emitDocumentEvent: (type) => { emittedEvents.push(type) },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const handlePromise = handler({
+      requestId: 'req-preview-cancel-run',
+      command: {
+        action: 'replaceText',
+        search: 'Hello',
+        replace: 'Hi',
+        runId: 'run-preview-cancel',
+        operationId: 'op-preview-cancel-run',
+      },
+    })
+
+    // Cancel the run while preview is still pending.
+    documentBridge.cancelRun('run-preview-cancel')
+    deferred.resolve()
+
+    await handlePromise
+    assert.equal(upsertedStatuses.includes('pending'), false, 'cancelled preview must not upsert a pending proposal')
+    assert.equal(waiterCalls, 0, 'cancelled preview must not register a proposal decision waiter')
+    assert.equal(emittedEvents.includes('approval-required'), false)
+    assert.equal(emittedEvents.includes('run-paused'), false)
+    assert.deepEqual(sentResults.get('req-preview-cancel-run'), {
+      success: false,
+      changed: false,
+      cancelled: true,
+      operationId: 'op-preview-cancel-run',
+      error: 'AGENT_RUN_CANCELLED',
+    })
+    documentBridge.endRun('run-preview-cancel')
+    documentBridge.clear()
+  }
+
+  // CASE-01b: cancelOperation arrives while Batch 1 preview is in flight; Batch 2 still succeeds.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Batch One And Two', '/mock/cancel-op.txt', 'system')
+    documentBridge.beginRun('run-preview-cancel-op', '/mock/cancel-op.txt')
+
+    const deferredBatch1 = makeDeferredPreview('/mock/cancel-op.txt')
+    const upserted: Array<{ operationId: string; status: string }> = []
+    const emittedEvents: Array<{ type: string; operationId?: string }> = []
+    const pendingWaiters = new Map<string, (decision: 'approved' | 'rejected' | 'cancelled' | 'stale') => void>()
+    const sentResults = new Map<string, unknown>()
+
+    let resolveBatch2WaiterRegistered!: () => void
+    const batch2WaiterRegistered = new Promise<void>((resolve) => {
+      resolveBatch2WaiterRegistered = resolve
+    })
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => (cmd.operationId === 'op-batch-1' ? deferredBatch1.promise : documentBridge.preview(cmd)),
+      onProposalUpsert: (proposal) => { upserted.push({ operationId: proposal.operationId, status: proposal.status }) },
+      waitForProposalDecision: (id) => new Promise((resolve) => {
+        pendingWaiters.set(id, resolve)
+        if (id === 'op-batch-2') resolveBatch2WaiterRegistered()
+      }),
+      emitDocumentEvent: (type, cmd) => { emittedEvents.push({ type, operationId: cmd.operationId }) },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const batch1Promise = handler({
+      requestId: 'req-batch-1',
+      command: {
+        action: 'replaceText',
+        search: 'One',
+        replace: '1',
+        runId: 'run-preview-cancel-op',
+        operationId: 'op-batch-1',
+      },
+    })
+
+    documentBridge.cancelOperation('op-batch-1')
+    deferredBatch1.resolve()
+    await batch1Promise
+
+    assert.equal(
+      upserted.some((p) => p.operationId === 'op-batch-1' && p.status === 'pending'),
+      false,
+      'cancelled operation must not upsert a pending proposal',
+    )
+    assert.equal(pendingWaiters.has('op-batch-1'), false)
+    assert.equal(emittedEvents.some((e) => e.operationId === 'op-batch-1'), false)
+    assert.deepEqual(sentResults.get('req-batch-1'), {
+      success: false,
+      changed: false,
+      cancelled: true,
+      operationId: 'op-batch-1',
+      error: 'AGENT_OPERATION_CANCELLED',
+    })
+
+    // Subsequent Batch 2 on the same run must still work normally.
+    const batch2Promise = handler({
+      requestId: 'req-batch-2',
+      command: {
+        action: 'replaceText',
+        search: 'Two',
+        replace: '2',
+        runId: 'run-preview-cancel-op',
+        operationId: 'op-batch-2',
+      },
+    })
+    await batch2WaiterRegistered
+    assert.ok(pendingWaiters.has('op-batch-2'), 'Batch 2 should enter confirmation gate normally')
+    pendingWaiters.get('op-batch-2')!('approved')
+    await batch2Promise
+    assert.equal(documentBridge.getState().plainText, 'Batch One And 2')
+    documentBridge.endRun('run-preview-cancel-op')
+    documentBridge.clear()
+  }
+
+  // CASE-01c: Tab switch, tab bounce (generation change), and isTargetSelected=false during preview.
+  for (const mode of ['switch-tab', 'tab-bounce', 'deselect-target'] as const) {
+    documentBridge.clear()
+    documentBridge.setPlainText('Tab A content', '/mock/tab-a.txt', 'system')
+    documentBridge.beginRun(`run-stale-${mode}`, '/mock/tab-a.txt')
+
+    const deferred = makeDeferredPreview('/mock/tab-a.txt')
+    let selectedPath = '/mock/tab-a.txt'
+    const upsertedStatuses: string[] = []
+    const emittedEvents: string[] = []
+    let waiterCalls = 0
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: () => deferred.promise,
+      onProposalUpsert: (proposal) => { upsertedStatuses.push(proposal.status) },
+      waitForProposalDecision: () => {
+        waiterCalls += 1
+        return new Promise(() => {})
+      },
+      emitDocumentEvent: (type) => { emittedEvents.push(type) },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: (target) => selectedPath === target,
+    })
+
+    const handlePromise = handler({
+      requestId: `req-stale-${mode}`,
+      command: {
+        action: 'replaceText',
+        search: 'Tab A',
+        replace: 'Tab X',
+        runId: `run-stale-${mode}`,
+        operationId: `op-stale-${mode}`,
+      },
+    })
+
+    if (mode === 'switch-tab') {
+      selectedPath = '/mock/tab-b.txt'
+      documentBridge.setPlainText('Tab B content', '/mock/tab-b.txt', 'system')
+    } else if (mode === 'tab-bounce') {
+      documentBridge.setPlainText('Tab B content', '/mock/tab-b.txt', 'system')
+      documentBridge.setPlainText('Tab A reloaded', '/mock/tab-a.txt', 'system')
+    } else {
+      selectedPath = '/mock/tab-b.txt'
+    }
+    deferred.resolve()
+    await handlePromise
+
+    assert.equal(upsertedStatuses.includes('pending'), false, `stale preview (${mode}) must not upsert pending`)
+    assert.equal(waiterCalls, 0, `stale preview (${mode}) must not register decision waiter`)
+    assert.equal(emittedEvents.includes('approval-required'), false)
+    assert.equal(emittedEvents.includes('run-paused'), false)
+    assert.deepEqual(sentResults.get(`req-stale-${mode}`), {
+      success: false,
+      changed: false,
+      stale: true,
+      operationId: `op-stale-${mode}`,
+      error: 'STALE_DOCUMENT_TARGET',
+    })
+    documentBridge.endRun(`run-stale-${mode}`)
+    documentBridge.clear()
+  }
+
+  // endRun + AgentSidebar finally cleanup: no pending proposals remain for the ended runId.
+  {
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    documentBridge.setPlainText('EndRun target', '/mock/end-run.txt', 'system')
+    documentBridge.beginRun('run-end-cleanup', '/mock/end-run.txt')
+
+    const unsubscribeRunEnd = documentBridge.subscribeRunEnd((runId) => {
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
+    })
+
+    try {
+      const sentResults = new Map<string, unknown>()
+      let resolveProposalInserted!: () => void
+      const proposalInserted = new Promise<void>((resolve) => {
+        resolveProposalInserted = resolve
+      })
+      const handler = createAgentCommandHandler({
+        execute: (cmd) => documentBridge.execute(cmd),
+        sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+        getEditPolicy: () => 'confirm',
+        preview: (cmd) => documentBridge.preview(cmd),
+        onProposalUpsert: (proposal) => {
+          useAgentStore.getState().upsertDocumentProposal(proposal)
+          if (proposal.operationId === 'op-end-cleanup') resolveProposalInserted()
+        },
+        onProposalStatusChange: (id, status, extra) =>
+          useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+        waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+        getDocumentRevision: () => documentBridge.getState().revision,
+        getCurrentFilePath: () => documentBridge.getState().filePath,
+        isTargetSelected: () => true,
+      })
+
+      // Seed an unrelated run's pending proposal to ensure run-scoped cleanup only touches target runId.
+      useAgentStore.getState().upsertDocumentProposal({
+        operationId: 'op-other-run',
+        runId: 'run-other',
+        action: 'replaceText',
+        policy: 'confirm',
+        status: 'pending',
+        preview: {
+          action: 'replaceText',
+          engine: 'text',
+          filePath: '/mock/end-run.txt',
+          locationLabel: '',
+          summary: 'other',
+          hunks: [],
+          baseRevision: 0,
+          canApply: true,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      })
+
+      const confirmPromise = handler({
+        requestId: 'req-end-cleanup',
+        command: {
+          action: 'replaceText',
+          search: 'EndRun',
+          replace: 'Mutated',
+          runId: 'run-end-cleanup',
+          operationId: 'op-end-cleanup',
+        },
+      })
+      await proposalInserted
+      assert.equal(
+        useAgentStore.getState().documentProposals.some(
+          (p) => p.runId === 'run-end-cleanup' && p.status === 'pending',
+        ),
+        true,
+      )
+
+      // Simulate AgentSidebar finally calling documentBridge.endRun(runId).
+      documentBridge.endRun('run-end-cleanup')
+      await confirmPromise
+
+      const remainingForRun = useAgentStore.getState().documentProposals.filter(
+        (p) => p.runId === 'run-end-cleanup' && p.status === 'pending',
+      )
+      assert.equal(remainingForRun.length, 0, 'endRun must leave zero pending proposals for the ended runId')
+      assert.equal(
+        useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-end-cleanup')?.status,
+        'cancelled',
+      )
+      assert.equal(
+        useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-other-run')?.status,
+        'pending',
+        'unrelated run proposals must remain untouched',
+      )
+      assert.deepEqual(sentResults.get('req-end-cleanup'), {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId: 'op-end-cleanup',
+        error: 'AGENT_RUN_CANCELLED',
+      })
+    } finally {
+      unsubscribeRunEnd()
+      useAgentStore.getState().clearDocumentProposals()
+      documentBridge.clear()
+    }
+
+    // Structural check: AgentSidebar.tsx finally blocks must invoke cancelDocumentProposalsForRun alongside endRun.
+    const sidebarSource = readFileSync(
+      resolve(import.meta.dirname, '../src/components/agent/AgentSidebar.tsx'),
+      'utf8',
+    )
+    const endRunCleanupMatches = sidebarSource.match(
+      /documentBridge\.endRun\([^)]+\)\s*\n\s*useAgentStore\.getState\(\)\.cancelDocumentProposalsForRun\([^)]+\)/g,
+    )
+    assert.ok(
+      endRunCleanupMatches && endRunCleanupMatches.length >= 3,
+      'AgentSidebar.tsx must call cancelDocumentProposalsForRun alongside documentBridge.endRun in finally/unmount cleanup',
+    )
+  }
+}
+
+async function verifyCase03Case04AndPdfAsyncRevisionGuards(): Promise<void> {
+  // CASE-03a: Batch 2 fails with unrolled-back mutation (AGENT_OPERATION_CANCELLED + undoSteps fails).
+  // runRevisions must NOT advance; Batch 3 in the same run must be rejected with Document revision conflict.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let pdfContent = 'Original'
+    let replaceCalls = 0
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      async replaceText(search, replace) {
+        replaceCalls += 1
+        if (replaceCalls === 2) {
+          await step1Gate
+        }
+        pdfContent = pdfContent.replace(search, replace)
+        return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+      },
+      async undoSteps() {
+        // Rollback fails -> changed: true, rolledBack: false
+        return false
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'case-03a.pdf')
+    documentBridge.beginRun('case-03a-run', 'case-03a.pdf')
+
+    const batch1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03a-run',
+      operationId: 'case-03a-b1',
+      edits: [{ tool: 'replace_text', args: { search: 'Original', replace: 'Batch1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 1)
+    assert.equal(pdfContent, 'Batch1')
+
+    const batch2Promise = documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03a-run',
+      operationId: 'case-03a-b2',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Batch1', replace: 'Batch2Partial' } },
+        { tool: 'replace_text', args: { search: 'Batch2Partial', replace: 'Batch2Full' } },
+      ],
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    documentBridge.cancelOperation('case-03a-b2')
+    releaseStep1()
+    const batch2 = await batch2Promise as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      error?: string
+      revision?: number
+    }
+    assert.equal(batch2.success, false)
+    assert.equal(batch2.error, 'AGENT_OPERATION_CANCELLED')
+    assert.equal(batch2.changed, true)
+    assert.equal(batch2.rolledBack, false)
+    assert.equal(batch2.revision, 2)
+    assert.equal(pdfContent, 'Batch2Partial')
+
+    // Batch 3 must be rejected with Document revision conflict and must not mutate document.
+    const batch3 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03a-run',
+      operationId: 'case-03a-b3',
+      edits: [{ tool: 'replace_text', args: { search: 'Batch2Partial', replace: 'Batch3Corrupted' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch3.success, false)
+    assert.match(batch3.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(batch3.revision, 2)
+    assert.equal(pdfContent, 'Batch2Partial')
+    assert.equal(replaceCalls, 2)
+
+    documentBridge.endRun('case-03a-run')
+    documentBridge.clear()
+  }
+
+  // CASE-03b: Normal sub-step failure with unrolled-back mutation on Excel also blocks Batch 3.
+  {
+    const sheetData: any[][] = [[{ v: 'init', m: 'init' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const brokenHandle = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+    }
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = { v, m: String(v) }
+        if (v === 'partial-mut') {
+          documentBridge.setExcel(brokenHandle as never, 'case-03b.xlsx')
+        }
+      },
+    }
+    documentBridge.setExcel(workbook as never, 'case-03b.xlsx')
+    documentBridge.beginRun('case-03b-run', 'case-03b.xlsx')
+
+    const b1 = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'case-03b-run',
+      ref: 'A1',
+      value: 'b1-ok',
+    }) as { success: boolean; revision?: number }
+    assert.equal(b1.success, true)
+    assert.equal(b1.revision, 1)
+
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-03b-run',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'partial-mut' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'fails-on-broken-handle' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; revision?: number }
+    assert.equal(b2.success, false)
+    assert.equal(b2.changed, true)
+    assert.equal(b2.rolledBack, false)
+    assert.equal(b2.revision, 2)
+    assert.equal(sheetData[0][0].v, 'partial-mut')
+
+    // Restore working handle on same file; Batch 3 must still hit Document revision conflict.
+    documentBridge.setExcel(workbook as never, 'case-03b.xlsx')
+    const b3 = await documentBridge.execute({
+      action: 'setCellValue',
+      runId: 'case-03b-run',
+      ref: 'A1',
+      value: 'b3-overwrite',
+    }) as { success: boolean; error?: string }
+    assert.equal(b3.success, false)
+    assert.match(b3.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(sheetData[0][0].v, 'partial-mut')
+
+    documentBridge.endRun('case-03b-run')
+    documentBridge.clear()
+  }
+
+  // CASE-04: Immediate user edit or Undo within 150ms after Excel Batch 1 changes workbook
+  // fingerprint -> state.revision increments 1 -> 2, Batch 2 hits Document revision conflict
+  // and preserves the user's edit.
+  for (const mode of ['edit', 'undo'] as const) {
+    const sheetData: any[][] = [[{ v: 'orig', m: 'orig' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = { v, m: String(v) }
+      },
+    }
+
+    documentBridge.setExcel(workbook as never, `case-04-${mode}.xlsx`)
+    documentBridge.beginRun(`case-04-${mode}-run`, `case-04-${mode}.xlsx`)
+
+    const batch1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: `case-04-${mode}-run`,
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 1)
+    assert.equal(sheetData[0][0].v, 'agent-b1')
+
+    // User immediately edits or presses Ctrl+Z (0ms after Batch 1, well inside old 150ms window).
+    const expectedValue = mode === 'undo' ? 'orig' : 'user-fix'
+    sheetData[0][0] = { v: expectedValue, m: expectedValue }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 2)
+
+    const batch2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: `case-04-${mode}-run`,
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b2-overwrite' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch2.success, false)
+    assert.match(batch2.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(batch2.revision, 2)
+    assert.equal(sheetData[0][0].v, expectedValue)
+
+    documentBridge.endRun(`case-04-${mode}-run`)
+    documentBridge.clear()
+  }
+
+  // Control group: Same-fingerprint FortuneSheet echo after Excel Batch 1 keeps revision at 1
+  // and lets Batch 2 succeed; back-to-back batches clear stale expected fingerprint on entry.
+  {
+    const sheetData: any[][] = [[{ v: 'init', m: 'init' }]]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        sheetData[r][c] = { v, m: String(v) }
+      },
+    }
+
+    documentBridge.setExcel(workbook as never, 'case-04-control.xlsx')
+    documentBridge.beginRun('case-04-control-run', 'case-04-control.xlsx')
+
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-04-control-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(b1.success, true)
+    assert.equal(b1.revision, 1)
+
+    // Same-fingerprint FortuneSheet echo (even with volatile UI selection change) is absorbed.
+    ;(sheets[0] as Record<string, unknown>).luckysheet_select_save = [{ row: [0, 0], column: [0, 0] }]
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    // Batch 2 succeeds cleanly.
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-04-control-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-2' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(b2.success, true)
+    assert.equal(b2.revision, 2)
+
+    // Back-to-back Batch 3 without echo from Batch 2: stale fingerprint is cleared on Batch 3 entry.
+    const b3 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-04-control-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-3' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(b3.success, true)
+    assert.equal(b3.revision, 3)
+
+    // Genuine user edit immediately after Batch 3 still bumps revision to 4.
+    sheetData[0][0] = { v: 'user-after-b3', m: 'user-after-b3' }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 4)
+
+    documentBridge.endRun('case-04-control-run')
+    documentBridge.clear()
+  }
+
+  // Requirement 3: During async PDF executeBatchEdits await, direct markUserEdit() is NOT
+  // swallowed by suppressUserRevision; it increments state.revision immediately and blocks Batch 2.
+  {
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let syncEchoObservedRevision = -1
+    let pdfContent = 'PDF alpha beta'
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      replaceText(search, replace) {
+        // Synchronous callback frame inside adapter invocation still suppresses echo.
+        documentBridge.markUserEdit()
+        syncEchoObservedRevision = documentBridge.getState().revision
+        return (async () => {
+          await step1Gate
+          pdfContent = pdfContent.replace(search, replace)
+          return { success: true, changed: true, replaced: 1, appliedSteps: 1, mutatedBodyPages: [0] }
+        })()
+      },
+    }
+
+    documentBridge.setPdfAdapter(pdfAdapter, 'case-pdf-async.pdf')
+    documentBridge.beginRun('case-pdf-async-run', 'case-pdf-async.pdf')
+
+    const batch1Promise = documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-pdf-async-run',
+      operationId: 'case-pdf-async-b1',
+      edits: [{ tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } }],
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Sync echo inside replaceText invocation was suppressed (revision stayed 0).
+    assert.equal(syncEchoObservedRevision, 0)
+
+    // User edit arriving during the async await MUST immediately bump state.revision (0 -> 1).
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    releaseStep1()
+    const batch1 = await batch1Promise as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 2)
+
+    // Because user edited during Batch 1, runRevisions was not fast-forwarded -> Batch 2 conflicts.
+    const batch2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'case-pdf-async-run',
+      operationId: 'case-pdf-async-b2',
+      edits: [{ tool: 'replace_text', args: { search: 'beta', replace: 'BETA' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch2.success, false)
+    assert.match(batch2.error ?? '', /Document revision conflict: expected 0, current 2/)
+    assert.equal(batch2.revision, 2)
+
+    documentBridge.endRun('case-pdf-async-run')
+    documentBridge.clear()
+  }
+}
+
+async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
+  // 1. CASE-05 (CodeEditor): Batch 1 -> failed Batch 2 rollback via native undo + redo truncation.
+  // Pressing Ctrl+Z once after Batch 2 rollback must undo Batch 1 directly (never revive B2_FAILED_PARTIAL),
+  // and Redo must not replay B2_FAILED_PARTIAL.
+  {
+    type StackEntry = { id: number; before: string; after: string; beforeVer: number; afterVer: number }
+    let nextId = 1
+    let versionId = 1
+    let value = 'INITIAL_CODE'
+    let cursor = { lineNumber: 1, column: 1 }
+    let past: StackEntry[] = []
+    let future: StackEntry[] = []
+    let openElement = false
+    const sources: string[] = []
+
+    const lines = () => value.split('\n')
+    const offsetOf = (line: number, col: number) => {
+      const arr = lines()
+      let off = 0
+      for (let i = 0; i < line - 1; i++) off += arr[i].length + 1
+      return off + (col - 1)
+    }
+
+    const monacoAdapter: CodeEditorAdapter & { redo: () => void; getStacks: () => { past: number; future: number } } = {
+      getValue: () => value,
+      getPosition: () => cursor,
+      getLineCount: () => lines().length,
+      getLineMaxColumn: (ln) => (lines()[ln - 1]?.length ?? 0) + 1,
+      pushUndoStop: () => {
+        openElement = false
+      },
+      getAlternativeVersionId: () => versionId,
+      captureHistorySnapshot: () => ({
+        ids: [...past.map((e) => e.id), ...future.slice().reverse().map((e) => e.id)],
+      }),
+      truncateRedoToSnapshot: (snapshot) => {
+        const snap = snapshot as { ids?: number[] } | null
+        if (!snap || !Array.isArray(snap.ids)) return false
+        const allowed = new Set(snap.ids)
+        future = future.filter((entry) => allowed.has(entry.id))
+        return true
+      },
+      executeEdits: (source, edits) => {
+        sources.push(source)
+        const before = value
+        const beforeVer = versionId
+        let next = value
+        for (const e of edits) {
+          const start = offsetOf(e.range.startLineNumber, e.range.startColumn)
+          const end = offsetOf(e.range.endLineNumber, e.range.endColumn)
+          next = next.slice(0, start) + e.text + next.slice(end)
+        }
+        value = next
+        versionId += 1
+        future = []
+        if (openElement && past.length > 0) {
+          past[past.length - 1].after = value
+          past[past.length - 1].afterVer = versionId
+        } else {
+          past.push({ id: nextId++, before, after: value, beforeVer, afterVer: versionId })
+          openElement = true
+        }
+      },
+      undo: () => {
+        openElement = false
+        const entry = past.pop()
+        if (!entry) return
+        value = entry.before
+        versionId = entry.beforeVer
+        future.push(entry)
+      },
+      redo: () => {
+        openElement = false
+        const entry = future.pop()
+        if (!entry) return
+        value = entry.after
+        versionId = entry.afterVer
+        past.push(entry)
+      },
+      setPosition: (pos) => { cursor = { ...pos } },
+      revealPositionInCenter: () => {},
+      getStacks: () => ({ past: past.length, future: future.length }),
+    }
+
+    documentBridge.setPlainText(value, 'case-05-code.ts', 'system')
+    documentBridge.setCodeEditor(monacoAdapter, 'case-05-code.ts')
+
+    // Batch 1 succeeds
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'INITIAL_CODE', replace: 'B1_COMMITTED' } },
+      ],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+    assert.equal(monacoAdapter.getValue(), 'B1_COMMITTED')
+
+    // Batch 2 partially mutates then fails -> rolled back via native undo + redo truncation
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'B1_COMMITTED', replace: 'B2_FAILED_PARTIAL' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_SYMBOL', replace: 'X' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    assert.equal(monacoAdapter.getValue(), 'B1_COMMITTED')
+    assert.equal(sources.includes('agent-rollback'), false, 'CodeEditor rollback must not push forward agent-rollback edit')
+    assert.deepEqual(monacoAdapter.getStacks(), { past: 1, future: 0 }, 'failed Batch 2 must not remain on Redo stack')
+
+    // Redo must be a no-op (must never replay B2_FAILED_PARTIAL)
+    monacoAdapter.redo()
+    assert.equal(monacoAdapter.getValue(), 'B1_COMMITTED')
+
+    // Single Ctrl+Z must directly undo Batch 1 back to INITIAL_CODE (never revive B2_FAILED_PARTIAL)
+    monacoAdapter.undo!()
+    assert.equal(monacoAdapter.getValue(), 'INITIAL_CODE')
+    documentBridge.clear()
+  }
+
+  // 2. CASE-05 (Excel): Batch 1 -> failed Batch 2 rollback via native handleUndo + clearRedoHistory.
+  // Pressing Ctrl+Z once after Batch 2 rollback must undo Batch 1 directly (never revive B2_FAILED_PARTIAL).
+  {
+    const sheetData: any[][] = [[{ v: 'INITIAL_CELL', m: 'INITIAL_CELL' }]]
+    const sheets = [{ id: 'sheet-1', name: 'Sheet1', status: 1, data: sheetData }]
+    const undoList: Array<{ prev: unknown; next: unknown }> = []
+    let redoList: Array<{ prev: unknown; next: unknown }> = []
+    let forwardRollbackWrites = 0
+    let blockStep2Once = false
+
+    const workbook = {
+      isEditingCell: () => {
+        if (blockStep2Once) {
+          blockStep2Once = false
+          return true
+        }
+        return false
+      },
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        const prev = sheetData[r]?.[c] ? { ...sheetData[r][c] } : null
+        const nextCell = typeof v === 'string' && v.startsWith('=')
+          ? { f: v, v: 2, m: '2' }
+          : { v, m: String(v) }
+        undoList.push({ prev, next: nextCell })
+        redoList = []
+        if (v === 'B1_COMMITTED' && prev?.f === '=1+1') {
+          forwardRollbackWrites += 1
+        }
+        if (v === '=1+1') blockStep2Once = true
+        sheetData[r][c] = nextCell
+      },
+      handleUndo: () => {
+        const entry = undoList.pop()
+        if (!entry) return
+        redoList.push(entry)
+        sheetData[0][0] = entry.prev ? { ...(entry.prev as Record<string, unknown>) } : null
+      },
+      handleRedo: () => {
+        const entry = redoList.pop()
+        if (!entry) return
+        undoList.push(entry)
+        sheetData[0][0] = entry.next ? { ...(entry.next as Record<string, unknown>) } : null
+      },
+      getHistoryDepth: () => ({ undo: undoList.length, redo: redoList.length }),
+      clearRedoHistory: () => { redoList = [] },
+      trimUndoHistory: (target: number) => { if (undoList.length > target) undoList.length = target },
+      calculateFormula: () => {},
+    }
+
+    documentBridge.setExcel(workbook as never, 'case-05-excel.xlsx')
+
+    // Batch 1 succeeds
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'B1_COMMITTED' } }],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+    assert.equal(sheetData[0][0].v, 'B1_COMMITTED')
+
+    // Batch 2 writes formula then fails formula guard on step 2 -> rolled back via handleUndo + clearRedoHistory
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: '=1+1' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'BLOCKED_BY_INLINE_EDIT' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    assert.equal(sheetData[0][0].v, 'B1_COMMITTED')
+    assert.equal(forwardRollbackWrites, 0, 'Excel rollback must use native handleUndo rather than forward write-back')
+    assert.deepEqual(workbook.getHistoryDepth(), { undo: 1, redo: 0 })
+
+    // Redo must be a no-op
+    workbook.handleRedo()
+    assert.equal(sheetData[0][0].v, 'B1_COMMITTED')
+
+    // Single Ctrl+Z must directly undo Batch 1 back to INITIAL_CELL
+    workbook.handleUndo()
+    assert.equal(sheetData[0][0].v, 'INITIAL_CELL')
+    documentBridge.clear()
+  }
+
+  // 3. CASE-06 (Word): Preserve Batch 1 protection boundary (CASE-06-CONTROL) AND clear ProseMirror history$.undone
+  // so editor.commands.redo() never replays P2-B2-FAILED (CASE-06-DEFECT).
+  {
+    class MockBranch {
+      static empty = new MockBranch([])
+      readonly events: string[][]
+      constructor(events: string[][]) {
+        this.events = events
+      }
+      get eventCount(): number {
+        return this.events.length
+      }
+      push(snapshot: string[]): MockBranch {
+        return new MockBranch([...this.events, snapshot])
+      }
+      pop(): { snapshot: string[]; remaining: MockBranch } | null {
+        if (this.events.length === 0) return null
+        return {
+          snapshot: this.events[this.events.length - 1],
+          remaining: new MockBranch(this.events.slice(0, -1)),
+        }
+      }
+    }
+
+    class MockHistoryState {
+      constructor(
+        public done: MockBranch,
+        public undone: MockBranch,
+        public prevRanges: unknown,
+        public prevTime: number,
+        public prevComposition: number,
+      ) {}
+    }
+
+    const makeWordDoc = (paras: string[]) => {
+      const blocks = paras.map((text) => ({
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: text.length + 2,
+        childCount: 1,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+        },
+      }))
+      const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+      return {
+        childCount: blocks.length,
+        content: { size: contentSize },
+        textContent: paras.join('\n'),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < blocks.length; i++) {
+            fn(blocks[i], offset, i)
+            offset += blocks[i].nodeSize
+          }
+        },
+      }
+    }
+
+    let paragraphs = ['P1-B1']
+    let historyState = new MockHistoryState(MockBranch.empty.push([]), MockBranch.empty, null, 0, -1)
+
+    const wordEditor = {
+      state: {
+        get doc() { return makeWordDoc(paragraphs) },
+        selection: { from: 1, to: 1 },
+        get history$() { return historyState },
+        get tr() {
+          const metas = new Map<string, any>()
+          return {
+            setMeta(key: string, val: any) {
+              metas.set(key, val)
+              return this
+            },
+            getMeta(key: string) {
+              return metas.get(key)
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { getMeta: (k: string) => any }) {
+          const histMeta = tr.getMeta('history$')
+          if (histMeta?.historyState) {
+            historyState = histMeta.historyState
+          } else if (tr.getMeta('closeHistory$')) {
+            historyState = new MockHistoryState(historyState.done, historyState.undone, null, 0, -1)
+          }
+        },
+      },
+      commands: {
+        insertContentAt(_pos: number, html: string) {
+          const plain = html.replace(/<[^>]+>/g, '')
+          historyState = new MockHistoryState(historyState.done.push([...paragraphs]), MockBranch.empty, null, Date.now(), -1)
+          paragraphs = [...paragraphs, plain]
+        },
+        insertContent(html: string) {
+          const plain = html.replace(/<[^>]+>/g, '')
+          historyState = new MockHistoryState(historyState.done.push([...paragraphs]), MockBranch.empty, null, Date.now(), -1)
+          paragraphs = [...paragraphs, plain]
+        },
+        setTextSelection() {},
+        undo() {
+          const popped = historyState.done.pop()
+          if (!popped) return false
+          const current = [...paragraphs]
+          paragraphs = popped.snapshot
+          historyState = new MockHistoryState(popped.remaining, historyState.undone.push(current), null, 0, -1)
+          return true
+        },
+        redo() {
+          const popped = historyState.undone.pop()
+          if (!popped) return false
+          const current = [...paragraphs]
+          paragraphs = popped.snapshot
+          historyState = new MockHistoryState(historyState.done.push(current), popped.remaining, null, 0, -1)
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'case-06-word.docx')
+
+    // Batch 2 inserts P2-B2-FAILED then fails on step 2
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'P2-B2-FAILED', position: 'end' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PHRASE', replace: 'X' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    // CASE-06-CONTROL: Batch 1 ('P1-B1') is preserved and undo depth for Batch 1 stays 1.
+    assert.deepEqual(paragraphs, ['P1-B1'])
+    assert.equal(historyState.done.eventCount, 1)
+    // CASE-06-DEFECT fixed: Redo stack is empty, so redo() does NOT replay P2-B2-FAILED.
+    assert.equal(historyState.undone.eventCount, 0)
+    assert.equal(wordEditor.commands.redo(), false)
+    assert.deepEqual(paragraphs, ['P1-B1'])
+
+    documentBridge.clear()
+  }
+
+  // 4. PDF adapter undoSteps passes { discardRedo: true, rollbackActiveBatch: true } and stops after 1 call when batchRolledBack === true.
+  {
+    const undoArgs: Array<{ discardRedo?: boolean; rollbackActiveBatch?: boolean } | undefined> = []
+    const compoundClient = {
+      async undo(opts?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }) {
+        undoArgs.push(opts)
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true, batchRolledBack: true }
+      },
+    } as unknown as MuPdfWorkerClient
+    const fallbackFace: SystemFontFace = {
+      fontId: 'builtin:Helvetica',
+      familyName: 'Helvetica',
+      displayName: 'Helvetica',
+      faceName: 'Regular',
+      faceIndex: 0,
+      weight: 400,
+      style: 'normal',
+      stretch: 100,
+      embedding: 'installable',
+      subsetAllowed: true,
+      outlineEmbeddingAllowed: true,
+    }
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: 'compound-rollback.pdf',
+      pages: [{ index: 0, width: 612, height: 792 }],
+      canAnnotate: true,
+      clientRef: { current: compoundClient },
+      pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef: { current: 1 },
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }))
+
+    const undone = await adapter.undoSteps!(3, [])
+    assert.equal(undone, true)
+    assert.equal(undoArgs.length, 1, 'compound batch rollback must undo once instead of over-undoing into Batch 1')
+    assert.deepEqual(undoArgs[0], { discardRedo: true, rollbackActiveBatch: true })
+  }
+}
+
+async function verifyMultiTargetRunBindingsExecutionLedgerAndRollback(): Promise<void> {
+  const runId = 'multi-target-ledger-run'
+  const fileA = '/tmp/wae-multi/doc-a.md'
+  const fileB = '/tmp/wae-multi/doc-b.md'
+  const fileC = '/tmp/wae-multi/doc-c.md'
+  const deckPath = '/tmp/wae-multi/slides.pptx'
+
+  // 1. Mount Tab A, begin run on A, and bind additional target B for the same run.
+  documentBridge.setPlainText('Initial A content', fileA)
+  documentBridge.beginRun(runId, fileA)
+  documentBridge.bindRunTarget(runId, fileB)
+
+  const editA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Updated A',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated A content')
+  assert.ok(
+    typeof editA.rollbackToken === 'string' && editA.rollbackToken.startsWith('bridge-rb-'),
+    'applied active-tab text write must return a rollbackToken',
+  )
+
+  // 2. Active-tab per-file rollback restores exact pre-edit content.
+  const ledger = createExecutionLedger(runId)
+  recordLedgerEntry(ledger, {
+    path: fileA,
+    role: 'write_target',
+    status: 'applied',
+    baseRevision: '0',
+    newRevision: String(editA.revision ?? 1),
+    rollbackToken: editA.rollbackToken,
+  })
+  recordLedgerEntry(ledger, {
+    path: fileB,
+    role: 'write_target',
+    status: 'failed',
+    errorCode: 'REVISION_CONFLICT',
+    errorMessage: 'Document revision conflict',
+  })
+  recordLedgerEntry(ledger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'skipped',
+  })
+  assert.equal(ledger.partialSuccess, true, 'applied + failed/skipped must set partialSuccess=true')
+
+  const rolledBackA = await rollbackLedgerFile(ledger, fileA)
+  assert.equal(rolledBackA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Initial A content')
+  assert.equal(ledger.entries[0].status, 'rolled_back')
+
+  // 3. Switch active tab to B: targeting A returns STALE_DOCUMENT_TARGET while
+  // targeting B succeeds with its own independent generation and revision!
+  documentBridge.setPlainText('Initial B content', fileB)
+  const staleA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Should Fail',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a-stale',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleA.success, false)
+  assert.equal(staleA.stale, true)
+  assert.equal(staleA.error, 'STALE_DOCUMENT_TARGET')
+
+  const editB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial B',
+    replace: 'Updated B',
+    runId,
+    targetPath: fileB,
+    operationId: 'multi-op-b1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editB.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated B content')
+
+  // 4. Revision drift on B returns structured errorCode: 'REVISION_CONFLICT'.
+  documentBridge.markUserEdit()
+  const conflictB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Updated B',
+    replace: 'Drift Overwrite',
+    runId,
+    targetPath: fileB,
+    baseRevision: editB.revision,
+    operationId: 'multi-op-b-conflict',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(conflictB.success, false)
+  assert.equal(conflictB.errorCode, 'REVISION_CONFLICT')
+  assert.match(conflictB.error ?? '', /revision conflict/i)
+
+  // 5. Inactive file rollback routes through restoreInactiveFile callback.
+  const inactiveLedger = createExecutionLedger('inactive-rb-run')
+  recordLedgerEntry(inactiveLedger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'applied',
+    rollbackToken: 'hist-snap-v1',
+  })
+  const restoredCalls: Array<{ filePath: string; versionId: string }> = []
+  const rbInactive = await rollbackLedgerFile(inactiveLedger, fileC, {
+    restoreInactiveFile: async (filePath, versionId) => {
+      restoredCalls.push({ filePath, versionId })
+      return { success: true }
+    },
+  })
+  assert.equal(rbInactive.success, true)
+  assert.deepEqual(restoredCalls, [{ filePath: fileC, versionId: 'hist-snap-v1' }])
+  assert.equal(inactiveLedger.entries[0].status, 'rolled_back')
+
+  // 6. Presentation (.pptx) write explicitly returns READ_ONLY_PRESENTATION + errorCode.
+  documentBridge.setPresentation('Slide 1', deckPath)
+  documentBridge.bindRunTarget(runId, deckPath)
+  const pptWrite = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Slide 1',
+    replace: 'Hacked',
+    runId,
+    targetPath: deckPath,
+    operationId: 'multi-op-ppt',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(pptWrite.success, false)
+  assert.equal(pptWrite.errorCode, 'READ_ONLY_PRESENTATION')
+  assert.equal(pptWrite.error, 'READ_ONLY_PRESENTATION')
+
+  documentBridge.endRun(runId)
+  documentBridge.clear()
+}
+
+async function verifyLazyModuleLoadingAndRetryContracts(): Promise<void> {
+  const counts = {
+    documentPreview: 0,
+    wordDocumentOps: 0,
+    excelDocumentOps: 0,
+    virtualBatchState: 0,
+    excelDirty: 0,
+  }
+  const failOnce = {
+    documentPreview: false,
+    wordDocumentOps: false,
+    excelDocumentOps: false,
+    virtualBatchState: false,
+    excelDirty: false,
+  }
+
+  const installInstrumentedLoaders = (): void => {
+    setDocumentBridgeModuleLoadersForTesting({
+      documentPreview: async () => {
+        counts.documentPreview += 1
+        if (failOnce.documentPreview) {
+          failOnce.documentPreview = false
+          throw new Error('SIMULATED_PREVIEW_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/document-preview')
+      },
+      wordDocumentOps: async () => {
+        counts.wordDocumentOps += 1
+        if (failOnce.wordDocumentOps) {
+          failOnce.wordDocumentOps = false
+          throw new Error('SIMULATED_WORD_OPS_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/word-document-ops')
+      },
+      excelDocumentOps: async () => {
+        counts.excelDocumentOps += 1
+        if (failOnce.excelDocumentOps) {
+          failOnce.excelDocumentOps = false
+          throw new Error('SIMULATED_EXCEL_OPS_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/excel-document-ops')
+      },
+      virtualBatchState: async () => {
+        counts.virtualBatchState += 1
+        if (failOnce.virtualBatchState) {
+          failOnce.virtualBatchState = false
+          throw new Error('SIMULATED_VIRTUAL_BATCH_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/virtual-batch-state')
+      },
+      excelDirty: async () => {
+        counts.excelDirty += 1
+        if (failOnce.excelDirty) {
+          failOnce.excelDirty = false
+          throw new Error('SIMULATED_EXCEL_DIRTY_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/utils/excel-dirty')
+      },
+    })
+  }
+
+  try {
+    // 1. Plain-text operations must not load any Word/Excel/preview/batch/dirty modules.
+    installInstrumentedLoaders()
+    documentBridge.setPlainText('hello world', 'lazy-plain.txt', 'system')
+    documentBridge.beginRun('lazy-plain-run', 'lazy-plain.txt')
+    const plainRes = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'world',
+      replace: 'lazy',
+      runId: 'lazy-plain-run',
+    })
+    assert.equal((plainRes as { success: boolean }).success, true)
+    assert.deepEqual(counts, {
+      documentPreview: 0,
+      wordDocumentOps: 0,
+      excelDocumentOps: 0,
+      virtualBatchState: 0,
+      excelDirty: 0,
+    })
+    documentBridge.endRun('lazy-plain-run')
+
+    // 2. Preview load failure clears cache and succeeds on retry; second call hits cache.
+    failOnce.documentPreview = true
+    await assert.rejects(
+      documentBridge.preview({ action: 'replaceText', search: 'lazy', replace: 'cached' }),
+      /SIMULATED_PREVIEW_LOAD_FAILURE/,
+    )
+    assert.equal(counts.documentPreview, 1)
+    const previewOk = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'lazy',
+      replace: 'cached',
+    })
+    assert.equal(previewOk.canApply, true)
+    assert.equal(counts.documentPreview, 2)
+    await documentBridge.preview({
+      action: 'replaceText',
+      search: 'lazy',
+      replace: 'cached-again',
+    })
+    assert.equal(counts.documentPreview, 2, 'document-preview module promise must be cached after load')
+
+    // 3. Word ops load failure clears cache and retries cleanly; Word batch loads virtual-batch-state on demand.
+    const insertedHtml: string[] = []
+    const wordEditor = {
+      state: {
+        doc: {
+          content: { size: 10 },
+          textContent: 'Initial Word content',
+          descendants() {},
+        },
+        tr: {
+          insertText() {
+            return wordEditor.state.tr
+          },
+        },
+      },
+      view: {
+        dispatch() {},
+      },
+      commands: {
+        insertContent(html: string) {
+          insertedHtml.push(html)
+        },
+        insertContentAt(_pos: number, html: string) {
+          insertedHtml.push(html)
+        },
+      },
+    }
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'lazy-word.docx')
+    documentBridge.beginRun('lazy-word-run', 'lazy-word.docx')
+    failOnce.wordDocumentOps = true
+    const wordFail = await documentBridge.execute({
+      action: 'insertText',
+      text: 'First attempt',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordFail as { success: boolean }).success, false)
+    assert.match(String((wordFail as { error?: string }).error), /SIMULATED_WORD_OPS_LOAD_FAILURE/)
+    assert.equal(counts.wordDocumentOps, 1)
+
+    const wordRetry = await documentBridge.execute({
+      action: 'insertText',
+      text: 'Retry attempt',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordRetry as { success: boolean }).success, true)
+    assert.equal(counts.wordDocumentOps, 2)
+    assert.equal(counts.virtualBatchState, 0)
+    assert.deepEqual(insertedHtml, ['<p>Retry attempt</p>'])
+
+    // Cached word-document-ops reused on subsequent Word read.
+    const wordRead = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordRead as { success: boolean }).success, true)
+    assert.equal(counts.wordDocumentOps, 2)
+    documentBridge.endRun('lazy-word-run')
+
+    // 4. Excel locate() A1 parsing + failure/retry + execute() positionForCommand + markUserEdit() echo absorption.
+    const sheetData: Array<Array<{ v?: unknown; m?: string } | null>> = [
+      [{ v: 'Header', m: 'Header' }, { v: 10, m: '10' }],
+      [{ v: 'Row1', m: 'Row1' }, { v: 20, m: '20' }],
+    ]
+    const selections: Array<Array<{ row: [number, number]; column: [number, number] }>> = []
+    const workbook = {
+      getAllSheets() {
+        return [{ id: 'sheet-1', name: 'Summary', status: 1, data: sheetData }]
+      },
+      setCellValue(row: number, col: number, value: unknown) {
+        while (sheetData.length <= row) {
+          sheetData.push([])
+        }
+        sheetData[row][col] = { v: value, m: String(value ?? '') }
+      },
+      setSelection(ranges: Array<{ row: [number, number]; column: [number, number] }>) {
+        selections.push(ranges)
+      },
+      scroll() {},
+    }
+
+    documentBridge.setExcel(workbook as never, 'lazy-excel.xlsx')
+    documentBridge.beginRun('lazy-excel-run', 'lazy-excel.xlsx')
+
+    const excelEvents: DocumentEvent[] = []
+    const unsubscribeExcel = documentBridge.subscribeDocumentEvents((event) => {
+      excelEvents.push(event)
+    })
+
+    // 4a. Excel locate() failure clears cache and succeeds on retry with A1 parsing.
+    failOnce.excelDocumentOps = true
+    await assert.rejects(
+      documentBridge.locate({ position: { ref: 'Summary!B2' } }),
+      /SIMULATED_EXCEL_OPS_LOAD_FAILURE/,
+    )
+    assert.equal(counts.excelDocumentOps, 1)
+
+    const located = await documentBridge.locate({ position: { ref: 'Summary!B2' } })
+    assert.equal(located, true)
+    assert.equal(counts.excelDocumentOps, 2)
+    assert.deepEqual(selections[selections.length - 1], [{ row: [1, 1], column: [1, 1] }])
+    const locateEvent = excelEvents.find((event) => event.type === 'cursor-moved')
+    assert.deepEqual(locateEvent?.position, { sheet: 'Summary', row: 1, col: 1, ref: 'Summary!B2' })
+
+    // 4b. excel-dirty failure clears cache and retries cleanly; write preloads fingerprintExcelSheets for markUserEdit echo absorption.
+    failOnce.excelDirty = true
+    await assert.rejects(
+      documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'Summary!B2',
+        value: 99,
+        runId: 'lazy-excel-run',
+        operationId: 'lazy-excel-dirty-fail',
+      }),
+      /SIMULATED_EXCEL_DIRTY_LOAD_FAILURE/,
+    )
+    assert.equal(counts.excelDirty, 1)
+    assert.equal(sheetData[1][1]?.v, 20, 'workbook must not be mutated when excel-dirty fails to load')
+
+    const writeRes = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'Summary!B2',
+      value: 99,
+      runId: 'lazy-excel-run',
+      operationId: 'lazy-excel-write',
+    })
+    assert.equal((writeRes as { success: boolean }).success, true)
+    assert.equal(counts.excelDirty, 2)
+    assert.equal(counts.excelDocumentOps, 2, 'excel-document-ops must remain cached')
+    assert.equal(sheetData[1][1]?.v, 99)
+
+    const preparedEvent = excelEvents.find(
+      (event) => event.type === 'operation-prepared' && event.operationId === 'lazy-excel-write',
+    )
+    assert.deepEqual(preparedEvent?.position, { sheet: 'Summary', row: 1, col: 1, ref: 'B2' })
+
+    const revisionAfterWrite = documentBridge.getState().revision
+    // FortuneSheet async echo with unchanged content must be absorbed synchronously by markUserEdit().
+    documentBridge.markUserEdit()
+    assert.equal(
+      documentBridge.getState().revision,
+      revisionAfterWrite,
+      'markUserEdit() must absorb FortuneSheet async echo via preloaded fingerprintExcelSheets',
+    )
+
+    // Subsequent real user edit mutates sheet content and bumps revision.
+    sheetData[1][1] = { v: 100, m: '100' }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, revisionAfterWrite + 1)
+
+    // 4c. Batch edits load virtual-batch-state on demand and recover after load failure.
+    documentBridge.endRun('lazy-excel-run')
+    documentBridge.beginRun('lazy-excel-batch-run', 'lazy-excel.xlsx')
+    failOnce.virtualBatchState = true
+    const batchFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ action: 'setCellValue', ref: 'Summary!B1', value: 42 }],
+      runId: 'lazy-excel-batch-run',
+    })
+    assert.equal((batchFail as { success: boolean }).success, false)
+    assert.match(String((batchFail as { error?: string }).error), /SIMULATED_VIRTUAL_BATCH_LOAD_FAILURE/)
+    assert.equal(counts.virtualBatchState, 1)
+
+    const batchRetry = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ action: 'setCellValue', ref: 'Summary!B1', value: 42 }],
+      runId: 'lazy-excel-batch-run',
+    })
+    assert.equal((batchRetry as { success: boolean }).success, true)
+    assert.equal(counts.virtualBatchState, 2)
+    assert.equal(sheetData[0][1]?.v, 42)
+
+    unsubscribeExcel()
+    documentBridge.endRun('lazy-excel-batch-run')
+    documentBridge.clear()
+  } finally {
+    setDocumentBridgeModuleLoadersForTesting(null)
+    documentBridge.clear()
+  }
+}
+
+async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  interface HarnessPageParagraph {
+    text: string
+    rect?: PdfNormalizedRect
+  }
+
+  const createRealPdfBatchHarness = (config: {
+    pageParagraphs: HarnessPageParagraph[][]
+    initialAnnotations?: Array<{ id: string; pageIndex: number; text: string }>
+    currentPage?: number
+    canAnnotate?: boolean
+    bodyDrafts?: Map<string, PdfBodyDraftGuardEntry>
+    onBeforeStepReplace?: (callIndex: number) => void
+  }) => {
+    let annotations: PdfTextAnnotationRecord[] = (config.initialAnnotations ?? []).map((item, idx) => ({
+      id: item.id,
+      type: 'text',
+      pageIndex: item.pageIndex,
+      rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
+      text: item.text,
+      font: {
+        fontId: fallbackFace.fontId,
+        familyName: fallbackFace.familyName,
+        faceIndex: fallbackFace.faceIndex,
+        weight: fallbackFace.weight,
+        style: fallbackFace.style,
+      },
+      fontSize: 12,
+      underline: false,
+      color: '#000000',
+    }))
+    let pagesBody: HarnessPageParagraph[][] = config.pageParagraphs.map((page) =>
+      page.map((p) => ({ text: p.text, rect: p.rect ? { ...p.rect } : undefined })),
+    )
+    const undoStack: Array<{
+      annotations: PdfTextAnnotationRecord[]
+      pagesBody: HarnessPageParagraph[][]
+    }> = []
+    let mutationCalls = 0
+    let replaceCallIndex = 0
+    let undoCalls = 0
+
+    const annotationsRef = { current: annotations as Array<PdfTextAnnotationRecord> }
+    const pagesRef = {
+      current: pagesBody.map((_, index) => ({ index, width: 612, height: 792 })),
+    }
+    const currentPageRef = { current: config.currentPage ?? 1 }
+    const editEpochRef = { current: 1 }
+    const queuedEditsRef = { current: 0 }
+    const mutationQueueRef = { current: Promise.resolve() }
+    const bodyEditedPagesRef = { current: new Set<number>() }
+    const forcedRerenderRef = { current: new Set<number>() }
+    const textLayersRef = { current: new Map<number, PdfTextLayer>() }
+
+    const makeResult = (): PdfMutationResult => ({
+      annotations: annotations.map((a) => ({ ...a })),
+      canUndo: undoStack.length > 0,
+      canRedo: false,
+      dirty: undoStack.length > 0,
+    })
+
+    const client = {
+      async extractText() {
+        return pagesBody
+          .map((page, idx) => `--- Page ${idx + 1} / ${pagesBody.length} ---\n${page.map((p) => p.text).join('\n')}`)
+          .join('\n\n')
+      },
+      async loadTextLayer(pageIndex: number): Promise<PdfTextLayer> {
+        const list = pagesBody[pageIndex] ?? []
+        const paragraphs: PdfTextParagraph[] = list.map((item, idx) => {
+          const rect = item.rect ?? { x: 0.1, y: 0.2 + idx * 0.1, width: 0.6, height: 0.05 }
+          return {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            text: item.text,
+            fontSize: 12,
+            lines: [{ x: rect.x, y: rect.y, width: rect.width, height: rect.height, text: item.text, fontSize: 12 }],
+          }
+        })
+        return {
+          pageIndex,
+          lines: paragraphs.flatMap((p) => p.lines),
+          paragraphs,
+          images: [],
+        }
+      },
+      invalidateTextLayer() {},
+      async replaceBodyText(pageIndex: number, redactionRect: PdfNormalizedRect, record: PdfTextAnnotationRecord) {
+        mutationCalls += 1
+        replaceCallIndex += 1
+        if (config.onBeforeStepReplace) {
+          config.onBeforeStepReplace(replaceCallIndex)
+        }
+        undoStack.push({
+          annotations: annotations.map((a) => ({ ...a })),
+          pagesBody: pagesBody.map((p) => p.map((item) => ({ ...item }))),
+        })
+        pagesBody[pageIndex] = (pagesBody[pageIndex] ?? []).filter((item, idx) => {
+          const rect = item.rect ?? { x: 0.1, y: 0.2 + idx * 0.1, width: 0.6, height: 0.05 }
+          return !(Math.abs(rect.x - redactionRect.x) < 1e-6 && Math.abs(rect.y - redactionRect.y) < 1e-6)
+        })
+        annotations = [...annotations, record]
+        return makeResult()
+      },
+      async undo() {
+        undoCalls += 1
+        const prev = undoStack.pop()
+        if (prev) {
+          annotations = prev.annotations
+          pagesBody = prev.pagesBody
+        }
+        return makeResult()
+      },
+    } as unknown as MuPdfWorkerClient
+
+    const clientRef = { current: client as MuPdfWorkerClient | null }
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: 'virtual-pdf-test.pdf',
+      pages: pagesRef.current,
+      canAnnotate: config.canAnnotate ?? true,
+      clientRef,
+      pagesRef,
+      currentPageRef,
+      annotationsRef: annotationsRef as UsePdfBridgeAdapterOptions['annotationsRef'],
+      bodyDraftsRef: config.bodyDrafts ? { current: config.bodyDrafts } : undefined,
+      editEpochRef,
+      queuedEditsRef,
+      mutationQueueRef,
+      bodyEditedPagesRef,
+      forcedRerenderRef,
+      textLayersRef,
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: (res) => {
+        annotations = res.annotations.filter((a): a is PdfTextAnnotationRecord => a.type === 'text')
+        annotationsRef.current = annotations
+      },
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_c, record) => {
+        mutationCalls += 1
+        undoStack.push({
+          annotations: annotations.map((a) => ({ ...a })),
+          pagesBody: pagesBody.map((p) => p.map((item) => ({ ...item }))),
+        })
+        const existingIdx = annotations.findIndex((a) => a.id === record.id)
+        if (existingIdx >= 0) {
+          annotations[existingIdx] = record
+        } else {
+          annotations = [...annotations, record]
+        }
+        return makeResult()
+      },
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }))
+
+    return {
+      adapter,
+      clientRef,
+      getMutationCalls: () => mutationCalls,
+      getUndoCalls: () => undoCalls,
+      getAnnotations: () => annotations,
+      getPagesBody: () => pagesBody,
+    }
+  }
+
+  // 1. Chained replacement A -> B -> C: preview matches execution, zero "not virtually simulated" warnings.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Header Page 1' }], [{ text: 'Clause A applies' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/chain-abc.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Clause A', replace: 'Clause B' } },
+        { tool: 'replace_text', args: { search: 'Clause B', replace: 'Clause C' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.warnings, undefined)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, 'Clause A applies')
+    assert.equal(preview.hunks[0]?.after, 'Clause B applies')
+    assert.equal(preview.hunks[0]?.target?.position?.page, 2)
+    assert.equal(preview.hunks[1]?.before, 'Clause B applies')
+    assert.equal(preview.hunks[1]?.after, 'Clause C applies')
+    assert.equal(preview.hunks[1]?.target?.position?.page, 2)
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 2)
+    assert.equal(h.getAnnotations()[0]?.text, 'Clause C applies')
+    documentBridge.clear()
+  }
+
+  // 2. Two consecutive replacements in the same paragraph.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Amount: 100 USD, Status: Draft' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/same-para.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: '100 USD', replace: '250 USD' } },
+        { tool: 'replace_text', args: { search: 'Draft', replace: 'Final' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[1]?.before, 'Amount: 250 USD, Status: Draft')
+    assert.equal(preview.hunks[1]?.after, 'Amount: 250 USD, Status: Final')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.text, 'Amount: 250 USD, Status: Final')
+    documentBridge.clear()
+  }
+
+  // 3. Step 1 creates a new anchor for Step 2 before/after disambiguation.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Alpha item' }, { text: 'Beta item' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/new-anchor.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha', replace: 'Primary' } },
+        { tool: 'replace_text', args: { search: 'item', replace: 'entry', before: 'Primary' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[1]?.after, 'Primary entry')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.text, 'Primary entry')
+    documentBridge.clear()
+  }
+
+  // 4. appendParagraph lands on last page (Page 3), then Step 2 replaces text inside it.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'P1' }], [{ text: 'P2' }], [{ text: 'P3' }]],
+      currentPage: 1,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/append-last-page.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'append_paragraph', args: { text: 'Closing note v1' } },
+        { tool: 'replace_text', args: { search: 'v1', replace: 'v2' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[0]?.target?.position?.page, 3)
+    assert.equal(preview.hunks[1]?.target?.position?.page, 3)
+    assert.equal(preview.hunks[1]?.before, 'Closing note v1')
+    assert.equal(preview.hunks[1]?.after, 'Closing note v2')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.pageIndex, 2)
+    assert.equal(h.getAnnotations()[0]?.text, 'Closing note v2')
+    documentBridge.clear()
+  }
+
+  // 5. Fuzzy matching (curly quotes, em-dash, collapsed spaces).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Section \u201CAlpha\u201D \u2014   ready' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/fuzzy.pdf')
+    const cmd = {
+      action: 'replaceText' as const,
+      search: '"Alpha" - ready',
+      replace: '"Beta" - done',
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[0]?.after, 'Section "Beta" - done')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.text, 'Section "Beta" - done')
+    documentBridge.clear()
+  }
+
+  // 6. Non-existent target (MATCH_NOT_FOUND) intercepted pre-write with zero mutations and zero undos.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Valid clause' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/not-found.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Valid', replace: 'Updated' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT', replace: 'X' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.appliedCount, 0)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+    assert.equal(h.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 7. Ambiguous match without disambiguation (AMBIGUOUS_MATCH) intercepted pre-write.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Token one' }, { text: 'Token two' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/ambiguous.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'Header note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Token', replace: 'Item' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'AMBIGUOUS_MATCH')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'AMBIGUOUS_MATCH')
+    assert.equal(h.getMutationCalls(), 0)
+    assert.equal(h.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 8. occurrence out of range after Step 1 consumes one occurrence (OCCURRENCE_OUT_OF_RANGE).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Tag first' }, { text: 'Tag second' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/occ-oor.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Tag', replace: 'Label', occurrence: 1 } },
+        { tool: 'replace_text', args: { search: 'Tag', replace: 'Label2', occurrence: 2 } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'OCCURRENCE_OUT_OF_RANGE')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'OCCURRENCE_OUT_OF_RANGE')
+    assert.equal(h.getMutationCalls(), 0)
+    assert.equal(h.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 9. Double-consumption conflict: Step 1 consumes only occurrence, Step 2 fails MATCH_NOT_FOUND pre-write.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Unique phrase' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/double-consume.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Unique', replace: 'Used' } },
+        { tool: 'replace_text', args: { search: 'Unique', replace: 'Again' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 10. Step 1 insertText shifts annotation-first blockIndex by +1.
+  {
+    const h = createRealPdfBatchHarness({
+      initialAnnotations: [{ id: 'a1', pageIndex: 0, text: 'Existing note' }],
+      pageParagraphs: [[{ text: 'Target body line' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/block-shift.pdf')
+    // Before insertText: a1 = block 1, body = block 2. After insertText: a1 = 1, inserted = 2, body = 3.
+    const staleIndexCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'New note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'Shifted', blockIndex: 2 } },
+      ],
+    }
+    const stalePreview = await documentBridge.preview(staleIndexCmd)
+    assert.equal(stalePreview.canApply, false)
+    assert.equal(stalePreview.error, 'MATCH_NOT_FOUND')
+    const staleExec = await documentBridge.execute(staleIndexCmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(staleExec.success, false)
+    assert.equal(staleExec.failedIndex, 1)
+    assert.equal(staleExec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+
+    const shiftedIndexCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'New note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'Shifted', blockIndex: 3 } },
+      ],
+    }
+    const okPreview = await documentBridge.preview(shiftedIndexCmd)
+    assert.equal(okPreview.canApply, true)
+    assert.equal(okPreview.hunks[1]?.after, 'Shifted body line')
+    const okExec = await documentBridge.execute(shiftedIndexCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(okExec.success, true)
+    assert.equal(okExec.appliedCount, 2)
+    documentBridge.clear()
+  }
+
+  // 11. Step 1 destroys before/after anchor needed by Step 2 (MATCH_NOT_FOUND pre-write).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Prefix: Target value' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/anchor-broken.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Prefix:', replace: 'Header:' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'Result', before: 'Prefix:' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 12. Active bodyDrafts overlap intercepted pre-write as ACTIVE_DRAFT_CONFLICT.
+  {
+    const drafts = new Map<string, PdfBodyDraftGuardEntry>([
+      [
+        'draft-1',
+        {
+          pageIndex: 0,
+          redactionRect: { x: 0.08, y: 0.18, width: 0.65, height: 0.08 },
+        },
+      ],
+    ])
+    const h = createRealPdfBatchHarness({
+      initialAnnotations: [{ id: 'draft-1', pageIndex: 0, text: 'Draft overlay text' }],
+      pageParagraphs: [[{ text: 'Protected draft body', rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.05 } }]],
+      bodyDrafts: drafts,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/draft-conflict.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Protected draft body', replace: 'Overwrite' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'ACTIVE_DRAFT_CONFLICT')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.failedIndex, 0)
+    assert.equal(exec.error, 'ACTIVE_DRAFT_CONFLICT')
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 13. Read-only PDF intercepted pre-write in both preview and execute.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Immutable clause' }]],
+      canAnnotate: false,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/readonly.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [{ tool: 'replace_text', args: { search: 'Immutable', replace: 'Mutable' } }],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.match(preview.error ?? '', /read-only/)
+    const exec = await documentBridge.execute(cmd) as { success: boolean; error?: string }
+    assert.equal(exec.success, false)
+    assert.match(exec.error ?? '', /read-only/)
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 14. Fallback text path (no captureVirtualSnapshot): strips MuPDF search header and parses "--- Page N / M ---".
+  {
+    documentBridge.setPdfAdapter({
+      readDocument: async (opts) => {
+        if (opts?.search === 'ABSENT_NEEDLE') {
+          return '[PDF Search "ABSENT_NEEDLE": 0 matching page(s) in pages 1-3 of 3]'
+        }
+        return [
+          '[PDF Search "Section Two": 1 matching page(s) in pages 1-3 of 3]',
+          '',
+          '--- Page 2 / 3 ---',
+          'Section Two details here',
+        ].join('\n')
+      },
+      canEdit: () => true,
+      isReady: () => true,
+    }, '/mock/mupdf-fallback.pdf')
+
+    const missPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'ABSENT_NEEDLE',
+      replace: 'REPLACED',
+    })
+    assert.equal(missPreview.canApply, false, 'MuPDF search header must never self-match')
+    assert.equal(missPreview.error, 'MATCH_NOT_FOUND')
+
+    const hitPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Section Two',
+      replace: 'Section II',
+    })
+    assert.equal(hitPreview.canApply, true)
+    assert.equal(hitPreview.target?.position?.page, 2)
+    assert.equal(hitPreview.locationLabel, 'Page 2')
+    assert.equal(hitPreview.hunks[0]?.before, 'Section Two details here')
+    assert.equal(hitPreview.hunks[0]?.after, 'Section II details here')
+    documentBridge.clear()
+  }
+
+  // 15. Stale baseRevision on documentBridge.preview() returns Document revision conflict.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Rev target' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/preview-rev.pdf')
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    const staleSingle = await documentBridge.preview({
+      action: 'replaceText',
+      baseRevision: 0,
+      search: 'Rev target',
+      replace: 'Updated',
+    })
+    assert.equal(staleSingle.canApply, false)
+    assert.equal(staleSingle.baseRevision, 1)
+    assert.equal(staleSingle.error, 'Document revision conflict: expected 0, current 1')
+
+    const staleBatch = await documentBridge.preview({
+      action: 'batchEdits',
+      baseRevision: 0,
+      edits: [{ tool: 'replace_text', args: { search: 'Rev target', replace: 'Updated' } }],
+    })
+    assert.equal(staleBatch.canApply, false)
+    assert.equal(staleBatch.error, 'Document revision conflict: expected 0, current 1')
+    documentBridge.clear()
+  }
+
+  // 16. Concurrent markUserEdit() between Step 1 and Step 2 aborts Step 2 and rolls back Step 1 via undoSteps.
+  {
+    let step1Done = false
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'First item' }, { text: 'Second item' }]],
+    })
+    const baseReplace = h.adapter.replaceText!
+    let replaceCount = 0
+    const wrappedAdapter: PdfDocumentBridgeAdapter = {
+      ...h.adapter,
+      replaceText: async (search, replace, all, options) => {
+        replaceCount += 1
+        const res = await baseReplace(search, replace, all, options)
+        if (replaceCount === 1) {
+          step1Done = true
+          // Simulate user editing the PDF right after Step 1 finishes, before Step 2 starts.
+          documentBridge.markUserEdit()
+        }
+        return res
+      },
+    }
+    documentBridge.setPdfAdapter(wrappedAdapter, '/virtual/concurrent-rev.pdf')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'First item', replace: 'First updated' } },
+        { tool: 'replace_text', args: { search: 'Second item', replace: 'Second updated' } },
+      ],
+    }) as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(step1Done, true)
+    assert.equal(replaceCount, 1, 'Step 2 must not execute after concurrent user edit')
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.changed, false)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(res.failedIndex, 1)
+    assert.match(res.error ?? '', /Document revision conflict: expected 0, current 1/)
+    assert.equal(h.getUndoCalls(), 1)
+    assert.equal(h.getAnnotations().length, 0)
+    documentBridge.clear()
+  }
+
+  // 17. captureVirtualSnapshot throws if PDF client changes during snapshot capture (no error swallowing).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Page 1' }], [{ text: 'Page 2' }]],
+    })
+    const origClient = h.clientRef.current!
+    const origLoad = origClient.loadTextLayer.bind(origClient)
+    let loadCount = 0
+    origClient.loadTextLayer = async (pageIndex: number) => {
+      loadCount += 1
+      const layer = await origLoad(pageIndex)
+      if (loadCount === 1) {
+        h.clientRef.current = null
+      }
+      return layer
+    }
+    await assert.rejects(
+      () => Promise.resolve(h.adapter.captureVirtualSnapshot!()),
+      /PDF changed during snapshot capture/,
+    )
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -5630,6 +8257,13 @@ async function main(): Promise<void> {
   await verifyExcelCellEditGuardAndFormulaPrefixAlignment()
   await verifyPreviewLocateAndConfirmGate()
   await verifyCase01RevisionAndRollbackGuards()
+  await verifyCase02SharedVirtualBatchState()
+  await verifyPreviewCancelBarrierAndEndRunCleanup()
+  await verifyCase03Case04AndPdfAsyncRevisionGuards()
+  await verifyCase05And06RollbackHistoryIsolation()
+  await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
+  await verifyLazyModuleLoadingAndRetryContracts()
+  await verifyPdfVirtualBatchStateAndRevisionGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

@@ -38,7 +38,6 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
-import { notifyFileMutated, setBackendIdleCacheEvictor } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -270,6 +269,30 @@ function detectPlatform(): DesktopPlatform {
 
 const platform = detectPlatform()
 
+export type DesktopFileMutationListener = (filePath: string) => void
+
+const desktopFileMutationListeners = new Set<DesktopFileMutationListener>()
+
+export function subscribeDesktopFileMutation(listener: DesktopFileMutationListener): () => void {
+  desktopFileMutationListeners.add(listener)
+  return () => {
+    desktopFileMutationListeners.delete(listener)
+  }
+}
+
+function emitDesktopFileMutation(filePath: string): void {
+  if (!filePath) {
+    return
+  }
+  for (const listener of [...desktopFileMutationListeners]) {
+    try {
+      listener(filePath)
+    } catch (error: unknown) {
+      console.error('[desktop] file mutation listener failed:', error)
+    }
+  }
+}
+
 const files: FilesApi = {
   async list(dirPath) {
     const value = await invokeDesktop<unknown>(DESKTOP_COMMANDS.files.list, accessArgs(dirPath))
@@ -380,11 +403,11 @@ const files: FilesApi = {
     )
     if (result.success) {
       forgetFileGrant(filePath)
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     const normalized = fileMutationResult(result, 'files.rename')
     if (normalized.success && normalized.path && normalized.path !== filePath) {
-      notifyFileMutated(normalized.path)
+      emitDesktopFileMutation(normalized.path)
     }
     return normalized
   },
@@ -395,7 +418,7 @@ const files: FilesApi = {
     )
     if (result.success) {
       forgetFileGrant(filePath)
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     return fileMutationResult(result, 'files.delete')
   },
@@ -454,7 +477,7 @@ const files: FilesApi = {
       throw new AppError({ code: 'invalid-response', message: 'files.historyRestore returned invalid data', details: value })
     }
     if (value.success) {
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     const historyWarning = extractHistoryWarning(value)
     const result: FileHistoryRestoreResult = {
@@ -587,6 +610,19 @@ function pngDataUrlBytes(dataUrl: string): Uint8Array {
   return base64ToBytes(match[1], MAX_PNG_DATA_URL_BYTES)
 }
 
+let openFilesSyncSeq = 0
+
+function nextOpenFilesSyncSeq(seq?: number): number {
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+    if (seq > openFilesSyncSeq) {
+      openFilesSyncSeq = seq
+    }
+    return seq
+  }
+  openFilesSyncSeq += 1
+  return openFilesSyncSeq
+}
+
 const documents: DocumentsApi = {
   async readFile(filePath) {
     return (await readBinaryEnvelope(DESKTOP_COMMANDS.documents.readFile, filePath)).bytes
@@ -686,21 +722,23 @@ const documents: DocumentsApi = {
       pngDataUrlBytes(dataUrl),
     )
   },
-  async setCurrentFile(filePath) {
+  async setCurrentFile(filePath, seq) {
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setCurrentFile,
-      filePath ? accessArgs(filePath) : { path: null },
+      filePath ? { ...accessArgs(filePath), seq: nextSeq } : { path: null, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
     }
     return { success: value.success }
   },
-  async setOpenFiles(filePaths) {
+  async setOpenFiles(filePaths, seq) {
     const files = filePaths.map(accessArgs)
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setOpenFiles,
-      { files },
+      { files, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setOpenFiles returned invalid data', details: value })
@@ -719,10 +757,12 @@ const documents: DocumentsApi = {
   },
 }
 
-setBackendIdleCacheEvictor(() => {
-  if (!isTauriAvailable()) return
+export function evictDesktopBackendIdleCaches(): Promise<{ success: boolean }> | undefined {
+  if (!isTauriAvailable()) {
+    return undefined
+  }
   return documents.evictIdleCaches()
-})
+}
 
 const agents: AgentsApi = {
   list: async () => {
@@ -1163,6 +1203,13 @@ const app: AppApi = {
     await invokeDesktop(
       DESKTOP_COMMANDS.app.performMenuAction,
       { action },
+    )
+    return { success: true }
+  },
+  async syncNativeMenuAccelerators(accelerators) {
+    await invokeDesktop(
+      DESKTOP_COMMANDS.app.syncNativeMenuAccelerators,
+      { accelerators },
     )
     return { success: true }
   },
