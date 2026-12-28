@@ -55,7 +55,7 @@ interface TextEditorProps {
   onReady: () => void
 
   onDirty: () => void
-  onSaveSuccess: (savedPath?: string) => void
+  onSaveSuccess: (savedPath?: string, options?: { dirty?: boolean }) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
   /** When embedded under the shell tab strip, tab shortcuts operate on outer document tabs. */
@@ -125,7 +125,6 @@ export function TextEditor({
   const zoomStatusRef = useRef<HTMLSpanElement>(null)
   const displayNameRef = useRef(baseName(filePath))
   const dirtyRef = useRef(false)
-  const pendingDirtyPathRef = useRef<string | null>(null)
   // Serializes overlapping saves so a second save always waits for the first
   // disk write to settle before snapshotting and writing again.
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
@@ -557,18 +556,15 @@ export function TextEditor({
         documentBridge.setPlainText(textRef.current, target, 'system')
         if (!isSamePath(target, filePath)) {
           if (dirty) {
-            pendingDirtyPathRef.current = target
+            onSaveSuccess(target, { dirty: true })
             commitDocumentNavigation(target, name)
           } else {
-            pendingDirtyPathRef.current = null
             onSaveSuccess(target)
             setCurrentFile(target, name)
           }
         } else if (dirty) {
-          pendingDirtyPathRef.current = null
           onDirty()
         } else {
-          pendingDirtyPathRef.current = null
           onSaveSuccess()
         }
         // Recent-file bookkeeping is independent of the durable write.
@@ -592,25 +588,6 @@ export function TextEditor({
       if (!saved && !tab.path) break
     }
   }, [commitCurrentTab, saveDocument])
-
-  useEffect(() => {
-    if (
-      !pendingDirtyPathRef.current
-      || !isSamePath(pendingDirtyPathRef.current, filePath)
-    ) {
-      return
-    }
-    pendingDirtyPathRef.current = null
-    let cancelled = false
-    // Defer past the shell's parent tab-creation effect so LightweightDocumentEditor
-    // has already added the Save As target tab before marking it dirty.
-    queueMicrotask(() => {
-      if (!cancelled && dirtyRef.current) onDirty()
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [filePath, onDirty])
 
   useEffect(() => {
     setSaveIssue(null)

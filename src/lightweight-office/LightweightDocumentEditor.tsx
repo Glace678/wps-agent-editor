@@ -584,7 +584,8 @@ export function LightweightDocumentEditor() {
   }, [currentFile, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
-  const handleSaveSuccess = useCallback((savedPath?: string) => {
+  const handleSaveSuccess = useCallback((savedPath?: string, options?: { dirty?: boolean }) => {
+    const nextDirty = Boolean(options?.dirty)
     if (currentFile) invalidatePreparedFileCache(currentFile)
     if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
       invalidatePreparedFileCache(savedPath)
@@ -595,18 +596,27 @@ export function LightweightDocumentEditor() {
 
       if (existingTargetTab && existingTargetTab.id !== sourceTab?.id) {
         if (sourceTab) draftRevisions.current.delete(sourceTab.id)
+        if (nextDirty) {
+          draftRevisions.current.set(
+            existingTargetTab.id,
+            (draftRevisions.current.get(existingTargetTab.id) ?? 0) + 1,
+          )
+        }
         const nextTabs = tabsRef.current
           .filter((tab) => tab.id !== sourceTab?.id)
-          .map((tab) => tab.id === existingTargetTab.id ? { ...tab, dirty: false } : tab)
+          .map((tab) => tab.id === existingTargetTab.id ? { ...tab, dirty: nextDirty } : tab)
         tabsRef.current = nextTabs
         setTabs(nextTabs)
         activateTab(existingTargetTab.id)
       } else if (sourceTab) {
+        if (nextDirty) {
+          draftRevisions.current.set(sourceTab.id, (draftRevisions.current.get(sourceTab.id) ?? 0) + 1)
+        }
         const nextName = savedPath.split(/[/\\]/).pop() || savedPath
         const nextKind = getDocKind(savedPath)
         const nextTabs = tabsRef.current.map((tab) => (
           tab.id === sourceTab.id
-            ? { ...tab, path: savedPath, name: nextName, kind: nextKind, dirty: false }
+            ? { ...tab, path: savedPath, name: nextName, kind: nextKind, dirty: nextDirty }
             : tab
         ))
         tabsRef.current = nextTabs
@@ -622,11 +632,11 @@ export function LightweightDocumentEditor() {
         activePath
         && ((currentFile && sameDocumentPath(activePath, currentFile)) || sameDocumentPath(activePath, savedPath))
       ) {
-        setIsDirty(false)
+        setIsDirty(nextDirty)
       }
       return
     }
-    updateDirty(false)
+    updateDirty(nextDirty)
   }, [activateTab, currentFile, setIsDirty, updateDirty])
 
   useEffect(() => {
