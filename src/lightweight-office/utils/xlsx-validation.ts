@@ -5,11 +5,17 @@ import type { Sheet } from '@fortune-sheet/core'
 import {
   EXCEL_MAX_COLUMN,
   EXCEL_MAX_ROW,
+  columnLettersToIndex,
+  extractWorkbookWorksheetPaths,
   indexToColumnLetters,
   parseCellAddress,
   validCellCoord,
   type CellAddressRange,
 } from './xlsx-coordinates'
+import {
+  parseXmlAttributes,
+  unescapeXmlText,
+} from './xlsx-xml'
 
 /* ---- Data validation ------------------------------------------------ */
 const DV_OPERATOR_TO_FORTUNE: Record<string, string> = {
@@ -46,19 +52,6 @@ export const MAX_DATA_VERIFICATION_CELLS = 50_000
 const COLUMN_ONLY_RANGE_RE = /^([A-Za-z]+):([A-Za-z]+)$/
 const ROW_ONLY_RANGE_RE = /^(\d+):(\d+)$/
 const UNBOUNDED_SQREF_TOKEN_RE = /^\$?(?:[A-Za-z]+:\$?[A-Za-z]+|\d+:\$?\d+)$/
-
-/** Column letters (`A`, `Z`, `AA`) → 0-based index. */
-function columnLettersToIndex(text: string): number {
-  let index = 0
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i)
-    const upper = code >= 97 && code <= 122 ? code - 32 : code
-    const digit = upper - 64
-    if (digit < 1 || digit > 26) return -1
-    index = index * 26 + digit
-  }
-  return index - 1
-}
 
 /**
  * Fast-path parser for plain single-cell keys (`A2`, `BC1048576`) that ExcelJS
@@ -151,37 +144,6 @@ function parseValidationRange(
   return parseCellAddress(cleaned)
 }
 
-function unescapeXmlText(text: string): string {
-  return text.replace(
-    /&(quot|apos|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);/g,
-    (entity, token: string) => {
-      switch (token) {
-        case 'quot': return '"'
-        case 'apos': return '\''
-        case 'lt': return '<'
-        case 'gt': return '>'
-        case 'amp': return '&'
-        default: {
-          const codePoint = token.startsWith('#x')
-            ? Number.parseInt(token.slice(2), 16)
-            : Number.parseInt(token.slice(1), 10)
-          return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : entity
-        }
-      }
-    },
-  )
-}
-
-function parseXmlAttributes(attrText: string): Record<string, string> {
-  const attrs: Record<string, string> = {}
-  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
-  let match: RegExpExecArray | null
-  while ((match = re.exec(attrText)) !== null) {
-    attrs[match[1]] = unescapeXmlText(match[2] ?? match[3] ?? '')
-  }
-  return attrs
-}
-
 function parseXmlBool(value: string | undefined): boolean | undefined {
   if (value === undefined) return undefined
   if (value === '1' || value === 'true') return true
@@ -196,8 +158,20 @@ function sqrefHasUnboundedToken(sqref: string): boolean {
   return false
 }
 
-/** Parse raw `<dataValidations>` XML for a worksheet only when it contains
- *  unbounded column-only or row-only `sqref` targets that ExcelJS collapses. */
+const STRICT_INTEGER_RE = /^[+-]?\d+$/
+const STRICT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+
+function isNonNumericFormulaBound(type: string, formula: string): boolean {
+  const trimmed = formula.trim()
+  if (!trimmed) return false
+  if (type === 'whole' || type === 'textLength') return !STRICT_INTEGER_RE.test(trimmed)
+  if (type === 'decimal' || type === 'date') return !STRICT_NUMBER_RE.test(trimmed)
+  return false
+}
+
+/** Parse raw `<dataValidations>` XML for a worksheet when it contains
+ *  unbounded column-only/row-only `sqref` targets or non-numeric formula bounds
+ *  that ExcelJS coerces into `NaN` or `Invalid Date`. */
 function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknown> | null {
   const blockMatch = /<dataValidations\b[^>]*>([\s\S]*?)<\/dataValidations>/.exec(xml)
   if (!blockMatch) return null
@@ -205,21 +179,29 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
 
   const dvTagRe = /<dataValidation\b([^>]*?)(?:\/>|>([\s\S]*?)<\/dataValidation>)/g
   const parsed: Array<{ sqref: string; dv: Record<string, unknown> }> = []
-  let hasUnbounded = false
+  let needsRawOverride = false
   let match: RegExpExecArray | null
   while ((match = dvTagRe.exec(block)) !== null) {
     const attrs = parseXmlAttributes(match[1])
     const sqref = attrs.sqref?.trim()
     if (!sqref) continue
-    if (sqrefHasUnboundedToken(sqref)) hasUnbounded = true
+    if (sqrefHasUnboundedToken(sqref)) needsRawOverride = true
 
     const body = match[2] ?? ''
     const type = attrs.type || 'any'
     const formulae: unknown[] = []
     const f1Match = /<formula1\b[^>]*>([\s\S]*?)<\/formula1>/.exec(body)
-    if (f1Match) formulae.push(unescapeXmlText(f1Match[1]))
+    if (f1Match) {
+      const f1 = unescapeXmlText(f1Match[1])
+      formulae.push(f1)
+      if (isNonNumericFormulaBound(type, f1)) needsRawOverride = true
+    }
     const f2Match = /<formula2\b[^>]*>([\s\S]*?)<\/formula2>/.exec(body)
-    if (f2Match) formulae.push(unescapeXmlText(f2Match[1]))
+    if (f2Match) {
+      const f2 = unescapeXmlText(f2Match[1])
+      formulae.push(f2)
+      if (isNonNumericFormulaBound(type, f2)) needsRawOverride = true
+    }
 
     const dv: Record<string, unknown> = { type, formulae }
     const allowBlank = parseXmlBool(attrs.allowBlank)
@@ -240,7 +222,7 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
     parsed.push({ sqref, dv })
   }
 
-  if (!hasUnbounded || parsed.length === 0) return null
+  if (!needsRawOverride || parsed.length === 0) return null
   const model: Record<string, unknown> = {}
   for (const item of parsed) {
     model[item.sqref] = item.dv
@@ -248,46 +230,29 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
   return model
 }
 
-function normalizeWorkbookRelTarget(target: string): string {
-  const cleaned = target.replace(/^\/+/, '').replace(/^\.\//, '')
-  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
-}
-
 /** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
  *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
  *  collapses to `A1` during `workbook.xlsx.load`. */
 export async function extractRawWorksheetDataValidations(
   buffer: ArrayBuffer,
+  existingZip?: JSZip,
 ): Promise<Map<number, Record<string, unknown>> | undefined> {
   let zip: JSZip
-  try {
-    zip = await JSZip.loadAsync(buffer)
-  } catch {
-    return undefined
+  if (existingZip) {
+    zip = existingZip
+  } else {
+    try {
+      zip = await JSZip.loadAsync(buffer)
+    } catch {
+      return undefined
+    }
   }
 
-  const sheetPaths: string[] = []
   const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
   const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  if (workbookXml && relsXml) {
-    const relTargets = new Map<string, string>()
-    const relRe = /<Relationship\b([^>]*?)\/?>/g
-    let relMatch: RegExpExecArray | null
-    while ((relMatch = relRe.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(relMatch[1])
-      if (attrs.Id && attrs.Target) {
-        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
-      }
-    }
-    const sheetRe = /<sheet\b([^>]*?)\/?>/g
-    let sheetMatch: RegExpExecArray | null
-    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
-      const attrs = parseXmlAttributes(sheetMatch[1])
-      const relId = attrs['r:id'] ?? attrs.id
-      const target = relId ? relTargets.get(relId) : undefined
-      if (target) sheetPaths.push(target)
-    }
-  }
+  const sheetPaths = workbookXml && relsXml
+    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+    : []
 
   const overrides = new Map<number, Record<string, unknown>>()
   for (let index = 0; index < sheetPaths.length; index += 1) {
@@ -309,6 +274,14 @@ function dvFormulaText(value: unknown): string {
     text = text.slice(1, -1).replace(/""/g, '"')
   }
   return text
+}
+
+/** Return true when a raw OOXML list formula is a quoted literal string (e.g. `"a,b,c"` or `="Q1"`). */
+function isQuotedListLiteral(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
+  return /^"(?:[^"]|"")*"$/.test(stripped)
 }
 
 /** Format a Date using UTC calendar fields so Excel dates never shift across time zones. */
@@ -371,6 +344,7 @@ function toFortuneDataVerificationEntry(
     type?: string
     operator?: string
     formulae?: unknown[]
+    allowBlank?: boolean
     showErrorMessage?: boolean
     showInputMessage?: boolean
     promptTitle?: string
@@ -381,12 +355,15 @@ function toFortuneDataVerificationEntry(
   }
   if (!validation || !validation.type || !Array.isArray(validation.formulae)) return null
   const isDate = validation.type === 'date'
+  const isCustom = validation.type === 'custom'
   const operator = isDate
     ? DATE_DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
     : DV_OPERATOR_TO_FORTUNE[validation.operator ?? '']
   const formatBound = isDate ? dvDateFormulaText : dvFormulaText
-  const value1 = formatBound(validation.formulae[0])
-  const value2 = validation.formulae[1] !== undefined
+  const value1 = isCustom
+    ? String(validation.formulae[0] ?? '').replace(/^=/, '')
+    : formatBound(validation.formulae[0])
+  const value2 = !isCustom && validation.formulae[1] !== undefined
     ? formatBound(validation.formulae[1])
     : ''
 
@@ -413,21 +390,39 @@ function toFortuneDataVerificationEntry(
       type = 'date'
       type2 = operator ?? 'between'
       break
-    // custom expressions have no Fortune equivalent.
+    case 'time':
+      type = 'time'
+      type2 = operator ?? 'between'
+      break
+    case 'custom':
+      type = 'custom'
+      type2 = ''
+      break
     default:
       return null
   }
+
+  const hasPrompt = typeof validation.prompt === 'string' && validation.prompt.length > 0
+  const hasPromptTitle = typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0
+  const isStopErrorStyle = !validation.errorStyle || validation.errorStyle === 'stop'
 
   const entry: Record<string, unknown> = {
     type,
     type2,
     value1,
     value2,
-    prohibitInput: validation.showErrorMessage !== false,
-    hintShow: Boolean(validation.showInputMessage && validation.prompt),
+    allowBlank: validation.allowBlank === true,
+    prohibitInput: validation.showErrorMessage !== false && isStopErrorStyle,
+    hintShow: Boolean(validation.showInputMessage && (hasPrompt || hasPromptTitle)),
   }
-  if (entry.hintShow) entry.hintText = validation.prompt
-  if (typeof validation.promptTitle === 'string' && validation.promptTitle.length > 0) {
+  if (validation.type === 'list' && value1.length > 0) {
+    entry.listFormula = !isQuotedListLiteral(validation.formulae[0])
+  }
+  if (typeof validation.showErrorMessage === 'boolean') {
+    entry.showErrorMessage = validation.showErrorMessage
+  }
+  if (entry.hintShow && hasPrompt) entry.hintText = validation.prompt
+  if (hasPromptTitle) {
     entry.promptTitle = validation.promptTitle
   }
   if (typeof validation.errorTitle === 'string' && validation.errorTitle.length > 0) {
@@ -562,19 +557,79 @@ const FORTUNE_DV_OPERATOR_TO_EXCEL: Record<string, DataValidation['operator']> =
   noEarlierThan: 'greaterThanOrEqual',
 }
 
-const DROPDOWN_RANGE_REF_RE = /^(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\u0080-\uFFFF]+)!)?\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6})?$/
+const SHEET_QUALIFIER_PREFIX = `(?:(?:'(?:(?!').|'')+'|[A-Za-z0-9_.\\u0080-\\uFFFF]+)!)?`
+const DROPDOWN_RANGE_REF_RE = new RegExp(
+  `^${SHEET_QUALIFIER_PREFIX}\\$?[A-Za-z]{1,3}\\$?[1-9]\\d{0,6}(?::\\$?[A-Za-z]{1,3}\\$?[1-9]\\d{0,6})?$`,
+)
+const DROPDOWN_COL_REF_RE = new RegExp(
+  `^${SHEET_QUALIFIER_PREFIX}\\$?[A-Za-z]{1,3}:\\$?[A-Za-z]{1,3}$`,
+)
+const DROPDOWN_ROW_REF_RE = new RegExp(
+  `^${SHEET_QUALIFIER_PREFIX}\\$?[1-9]\\d{0,6}:\\$?[1-9]\\d{0,6}$`,
+)
+const EXCEL_FUNC_CALL_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_.]*\(/
 
-function dropdownListFormula(value1: string): string {
+/** Return true when `text` is a single balanced Excel function call like `INDIRECT(A1)`. */
+function isExcelFunctionCall(text: string): boolean {
+  if (!text.endsWith(')') || !EXCEL_FUNC_CALL_PREFIX_RE.test(text)) return false
+  const openIdx = text.indexOf('(')
+  let depth = 0
+  let inQuotes = false
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          i += 1
+        } else {
+          inQuotes = false
+        }
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = true
+    } else if (ch === '(') {
+      depth += 1
+    } else if (ch === ')') {
+      depth -= 1
+      if (depth === 0) return i === text.length - 1
+      if (depth < 0) return false
+    }
+  }
+  return false
+}
+
+function dropdownListFormula(value1: string, listFormula?: boolean): string {
   const trimmed = value1.trim()
-  // Pass through explicit Excel cell/range references (ranges with `:`,
-  // cross-sheet references with `!`, or `$`-anchored cell refs) while quoting
-  // literal list items like `"Item1"` or `"Q1"` instead of mistaking them for refs.
   const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
-  if ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
-    && DROPDOWN_RANGE_REF_RE.test(stripped)) {
+  if (listFormula === true) {
+    return stripped
+  }
+  if (listFormula === false) {
+    return `"${value1.replace(/"/g, '""')}"`
+  }
+  // Pass through explicit leading `=`, Excel cell/range/column/row references,
+  // or balanced Excel function calls while quoting literal list items like
+  // `"Item1"` or `"Q1"` instead of mistaking them for references.
+  if (trimmed.startsWith('=')) {
+    return stripped
+  }
+  if (
+    ((stripped.includes(':') || stripped.includes('!') || stripped.includes('$'))
+      && DROPDOWN_RANGE_REF_RE.test(stripped))
+    || DROPDOWN_COL_REF_RE.test(stripped)
+    || DROPDOWN_ROW_REF_RE.test(stripped)
+    || isExcelFunctionCall(stripped)
+  ) {
     return stripped
   }
   return `"${value1.replace(/"/g, '""')}"`
+}
+
+function normalizeBoundFormula(value: string): string {
+  const trimmed = value.trim()
+  return trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
 }
 
 function buildNumericDvFormulae(
@@ -582,10 +637,72 @@ function buildNumericDvFormulae(
   value1: string,
   value2: string,
 ): string[] {
+  const f1 = normalizeBoundFormula(value1)
+  const f2 = normalizeBoundFormula(value2)
   if (operator === 'between' || operator === 'notBetween') {
-    return [value1, value2]
+    return [f1, f2]
   }
-  return value2 ? [value1, value2] : [value1]
+  return f2 ? [f1, f2] : [f1]
+}
+
+function isLiteralDateBound(bound: string): boolean {
+  const trimmed = bound.trim()
+  if (!trimmed || trimmed.startsWith('=')) return false
+  if (!ISO_DATE_PREFIX_RE.test(trimmed)) return false
+  const date = new Date(trimmed)
+  return Number.isFinite(date.getTime())
+}
+
+function formatDateFormulaOperand(bound: string): string {
+  const trimmed = bound.trim()
+  const stripped = trimmed.startsWith('=') ? trimmed.slice(1).trim() : trimmed
+  const isoMatch = ISO_DATE_PREFIX_RE.exec(stripped)
+  if (isoMatch) {
+    const [year, month, day] = isoMatch[1].split('-').map((part) => Number.parseInt(part, 10))
+    if (Number.isFinite(year) && Number.isFinite(month) && Number.isFinite(day)) {
+      return `DATE(${year},${month},${day})`
+    }
+  }
+  return stripped
+}
+
+function buildCustomDateFormula(
+  cellRef: string,
+  operator: DataValidation['operator'] | undefined,
+  value1: string,
+  value2: string,
+): string | null {
+  const f1 = formatDateFormulaOperand(value1)
+  const f2 = formatDateFormulaOperand(value2)
+  if (!f1) return null
+  switch (operator ?? 'between') {
+    case 'greaterThan': return `${cellRef}>${f1}`
+    case 'greaterThanOrEqual': return `${cellRef}>=${f1}`
+    case 'lessThan': return `${cellRef}<${f1}`
+    case 'lessThanOrEqual': return `${cellRef}<=${f1}`
+    case 'equal': return `${cellRef}=${f1}`
+    case 'notEqual': return `${cellRef}<>${f1}`
+    case 'between': return f2 ? `AND(${cellRef}>=${f1},${cellRef}<=${f2})` : null
+    case 'notBetween': return f2 ? `OR(${cellRef}<${f1},${cellRef}>${f2})` : null
+    default: return `${cellRef}=${f1}`
+  }
+}
+
+function materializeExcelDataValidation(
+  validation: DataValidation,
+  startAddr: string,
+): DataValidation | null {
+  if (validation.type === 'date') {
+    const formulae = validation.formulae ?? []
+    const hasFormulaBound = formulae.some((item) => typeof item !== 'string' || !isLiteralDateBound(item))
+    if (hasFormulaBound) {
+      const customFormula = buildCustomDateFormula(startAddr, validation.operator, String(formulae[0] ?? ''), String(formulae[1] ?? ''))
+      if (!customFormula) return null
+      const { operator: _omittedOperator, ...rest } = validation
+      return { ...rest, type: 'custom', formulae: [customFormula] }
+    }
+  }
+  return { ...validation, formulae: [...validation.formulae] }
 }
 
 /** One Fortune dataVerification entry → an ExcelJS DataValidation. */
@@ -596,8 +713,10 @@ function toExcelDataValidation(
   const value1 = String(entry.value1 ?? '')
   const value2 = String(entry.value2 ?? '')
   const base = {
-    allowBlank: true,
-    showErrorMessage: entry.prohibitInput !== false,
+    allowBlank: entry.allowBlank !== false,
+    showErrorMessage: typeof entry.showErrorMessage === 'boolean'
+      ? entry.showErrorMessage
+      : entry.prohibitInput !== false,
     showInputMessage: entry.hintShow === true,
     promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
       ? entry.promptTitle
@@ -615,9 +734,11 @@ function toExcelDataValidation(
   }
   const operator = FORTUNE_DV_OPERATOR_TO_EXCEL[String(entry.type2)] ?? 'between'
   switch (entry.type) {
-    case 'dropdown':
+    case 'dropdown': {
       if (!value1) return null
-      return { ...base, type: 'list', formulae: [dropdownListFormula(value1)] }
+      const listFormula = typeof entry.listFormula === 'boolean' ? entry.listFormula : undefined
+      return { ...base, type: 'list', formulae: [dropdownListFormula(value1, listFormula)] }
+    }
     case 'number_integer':
       return {
         ...base,
@@ -647,6 +768,18 @@ function toExcelDataValidation(
         operator,
         formulae: buildNumericDvFormulae(operator, value1, value2),
       }
+    case 'time':
+      return {
+        ...base,
+        type: 'time' as DataValidation['type'],
+        operator,
+        formulae: buildNumericDvFormulae(operator, value1, value2),
+      }
+    case 'custom': {
+      const formula = value1.replace(/^=/, '').trim()
+      if (!formula) return null
+      return { ...base, type: 'custom', formulae: [formula] }
+    }
     default:
       return null
   }
@@ -780,10 +913,10 @@ export function applyFortuneDataValidations(
       const address = rect.r1 === rect.r2 && rect.c1 === rect.c2
         ? startAddr
         : `${startAddr}:${indexToColumnLetters(rect.c2)}${rect.r2 + 1}`
-      validations.add(address, {
-        ...validation,
-        formulae: [...validation.formulae],
-      })
+      const materialized = materializeExcelDataValidation(validation, startAddr)
+      if (materialized) {
+        validations.add(address, materialized)
+      }
     }
   }
 }

@@ -10,7 +10,13 @@ const VIRTUAL_ASSERT_STRICT = 'structural-virtual:assert/strict'
 // the virtual module so it doesn't depend on the caller's cwd.
 const rootUrl = new URL('../../', import.meta.url)
 
-export async function resolve(specifier, context, nextResolve) {
+export function resolve(specifier, context, nextResolve) {
+  if (
+    context.parentURL?.startsWith('structural-virtual:')
+    || context.conditions?.includes('require')
+  ) {
+    return nextResolve(specifier, context)
+  }
   if (specifier === 'node:assert' || specifier === 'assert') {
     return { url: VIRTUAL_ASSERT, shortCircuit: true }
   }
@@ -20,7 +26,7 @@ export async function resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context)
 }
 
-export async function load(url, context, nextLoad) {
+export function load(url, context, nextLoad) {
   if (url === VIRTUAL_ASSERT || url === VIRTUAL_ASSERT_STRICT) {
     return { format: 'module', shortCircuit: true, source: buildSource(url) }
   }
@@ -39,46 +45,36 @@ const realDefault = require(${strict ? "'node:assert/strict'" : "'node:assert'"}
 const realStrict = require('node:assert/strict')
 
 let assertionCount = 0
-function count(value, message) {
-  assertionCount += 1
-  return realDefault(value, message)
-}
 function wrapMethod(fn) {
   return function wrappedMethod(...args) {
     assertionCount += 1
     return Reflect.apply(fn, this, args)
   }
 }
-for (const key of Reflect.ownKeys(realDefault)) {
-  if (key === 'length' || key === 'name' || key === 'prototype') continue
-  const descriptor = Reflect.getOwnPropertyDescriptor(realDefault, key)
-  if (descriptor && typeof descriptor.value === 'function') {
-    Reflect.defineProperty(count, key, { ...descriptor, value: wrapMethod(descriptor.value) })
-  } else if (descriptor) {
-    Reflect.defineProperty(count, key, descriptor)
+function wrapAssert(real) {
+  function wrapped(value, message) {
+    assertionCount += 1
+    return real(value, message)
   }
+  for (const key of Reflect.ownKeys(real)) {
+    if (key === 'length' || key === 'name' || key === 'prototype') continue
+    const descriptor = Reflect.getOwnPropertyDescriptor(real, key)
+    if (descriptor && typeof descriptor.value === 'function') {
+      Reflect.defineProperty(wrapped, key, { ...descriptor, value: wrapMethod(descriptor.value) })
+    } else if (descriptor) {
+      Reflect.defineProperty(wrapped, key, descriptor)
+    }
+  }
+  return wrapped
 }
+
+const count = wrapAssert(realDefault)
+const countStrict = wrapAssert(realStrict)
 // node:assert exposes the strict API at assert.strict.
 count.strict = countStrict
 count.ok = count
-
-let strictCount
-function countStrict(value, message) {
-  assertionCount += 1
-  return realStrict(value, message)
-}
-for (const key of Reflect.ownKeys(realStrict)) {
-  if (key === 'length' || key === 'name' || key === 'prototype') continue
-  const descriptor = Reflect.getOwnPropertyDescriptor(realStrict, key)
-  if (descriptor && typeof descriptor.value === 'function') {
-    Reflect.defineProperty(countStrict, key, { ...descriptor, value: wrapMethod(descriptor.value) })
-  } else if (descriptor) {
-    Reflect.defineProperty(countStrict, key, descriptor)
-  }
-}
 countStrict.strict = countStrict
 countStrict.ok = countStrict
-strictCount = countStrict
 
 process.on('exit', () => {
   if (assertionCount > 0) {
@@ -86,6 +82,6 @@ process.on('exit', () => {
   }
 })
 
-${strict ? 'export default strictCount' : 'export default count'}
+${strict ? 'export default countStrict' : 'export default count'}
 `
 }
