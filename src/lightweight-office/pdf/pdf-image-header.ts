@@ -1,4 +1,4 @@
-import type { PdfImageAnnotationRecord } from './mupdf-protocol'
+import { PNG_SIGNATURE, type PdfImageAnnotationRecord } from './mupdf-protocol'
 
 // 图片字节/像素上限的唯一出处在 worker/wae-limits（worker 侧 WAE 校验与 UI 预检必须一致），
 // 这里仅 re-export 以兼容既有从本模块引入的调用方。
@@ -6,15 +6,8 @@ export { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 
 export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mimeType'] | null {
   if (
-    bytes.length >= 8
-    && bytes[0] === 0x89
-    && bytes[1] === 0x50
-    && bytes[2] === 0x4e
-    && bytes[3] === 0x47
-    && bytes[4] === 0x0d
-    && bytes[5] === 0x0a
-    && bytes[6] === 0x1a
-    && bytes[7] === 0x0a
+    bytes.length >= PNG_SIGNATURE.length
+    && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)
   ) return 'image/png'
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg'

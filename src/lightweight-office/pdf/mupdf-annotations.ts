@@ -1,4 +1,4 @@
-import type { PdfAnnotationRecord, PdfImageAnnotationRecord, PdfMutationResult, PdfOpenResult, PdfPageInfo, PdfStampPreviewResult, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import { isPdfImageMimeType, type PdfAnnotationRecord, type PdfImageAnnotationRecord, type PdfMutationResult, type PdfOpenResult, type PdfPageInfo, type PdfStampPreviewResult, type PdfTextAnnotationRecord, type PdfTextSpan } from './mupdf-protocol'
 import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
@@ -85,9 +85,7 @@ export function readWaeRecord(
       }
 
       if (kind === 'Image' && annotation.getType() === 'Stamp') {
-        const mimeType = payload.mimeType === 'image/jpeg' || payload.mimeType === 'image/webp'
-          ? payload.mimeType
-          : 'image/png'
+        const mimeType = isPdfImageMimeType(payload.mimeType) ? payload.mimeType : 'image/png'
         const result: PdfImageAnnotationRecord = {
           id: match[1],
           type: 'image',

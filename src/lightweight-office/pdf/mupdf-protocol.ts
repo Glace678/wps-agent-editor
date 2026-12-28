@@ -65,13 +65,23 @@ export interface PdfTextAnnotationRecord {
   color: string
 }
 
+export const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const
+
+export const PDF_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const
+
+export type PdfImageMimeType = (typeof PDF_IMAGE_MIME_TYPES)[number]
+
 export interface PdfImageAnnotationRecord {
   id: string
   type: 'image'
   pageIndex: number
   rect: PdfNormalizedRect
-  mimeType: 'image/png' | 'image/jpeg' | 'image/webp'
+  mimeType: PdfImageMimeType
   previewPng?: ArrayBuffer
+}
+
+export function isPdfImageMimeType(value: unknown): value is PdfImageAnnotationRecord['mimeType'] {
+  return typeof value === 'string' && (PDF_IMAGE_MIME_TYPES as readonly string[]).includes(value)
 }
 
 export type PdfAnnotationRecord = PdfTextAnnotationRecord | PdfImageAnnotationRecord
@@ -468,7 +478,7 @@ function validLineSpans(value: unknown): boolean {
 function annotation(value: unknown): boolean {
   if (!record(value) || typeof value.id !== 'string' || !Number.isInteger(value.pageIndex)
       || !record(value.rect) || ![value.rect.x, value.rect.y, value.rect.width, value.rect.height].every(Number.isFinite)) return false
-  if (value.type === 'image') return ['image/jpeg', 'image/png', 'image/webp'].includes(String(value.mimeType))
+  if (value.type === 'image') return isPdfImageMimeType(value.mimeType)
     && (value.previewPng === undefined || value.previewPng instanceof ArrayBuffer)
   return value.type === 'text' && typeof value.text === 'string' && typeof value.underline === 'boolean'
     && typeof value.color === 'string' && HEX_COLOR_RE.test(value.color) && Number.isFinite(value.fontSize)
@@ -525,7 +535,7 @@ function validRenderResult(value: unknown): boolean {
     && value.bitmap.height === height
   const hasRgba = value.rgba instanceof ArrayBuffer
     && value.rgba.byteLength === width * height * 4
-  const hasPng = hasHeader(value.png, [137, 80, 78, 71, 13, 10, 26, 10])
+  const hasPng = hasHeader(value.png, PNG_SIGNATURE)
   return hasBitmap || hasRgba || hasPng
 }
 
@@ -560,7 +570,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
         ))
       ))
     case 'renderStampPreview': return record(value) && typeof value.annotationId === 'string'
-      && hasHeader(value.previewPng, [137, 80, 78, 71, 13, 10, 26, 10])
+      && hasHeader(value.previewPng, PNG_SIGNATURE)
     case 'loadTextLayer': return record(value) && Number.isInteger(value.pageIndex) && Array.isArray(value.lines)
       && Array.isArray(value.images) && value.images.every((image) =>
         record(image) && [image.x, image.y, image.width, image.height].every(Number.isFinite))
