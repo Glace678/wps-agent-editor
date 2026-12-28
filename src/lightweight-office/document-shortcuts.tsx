@@ -29,7 +29,7 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
+      className="absolute inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
@@ -58,7 +58,7 @@ export function ShortcutSettingsModal({ onClose }: { onClose: () => void }) {
           </button>
         </header>
         <div className="min-h-0 overflow-y-auto px-5 pb-5">
-          <Suspense fallback={<div className="h-48 animate-pulse rounded-lg bg-muted/40" />}>
+          <Suspense fallback={<div className="h-48 animate-pulse motion-reduce:animate-none rounded-lg bg-muted/40" />}>
             <ShortcutSettingsPanel onClose={onClose} />
           </Suspense>
         </div>

@@ -79,6 +79,7 @@ export const STRUCTURAL_TESTS = [
   'test-idle-wakeup-elimination.ts',
   'test-ime-composition-guard.ts',
   'test-memory-tier-caches-and-observers.ts',
+  'test-modal-backdrop-skeleton-motion.mjs',
   'test-modal-dialog-focus.mjs',
   'test-monaco-action-disposal.ts',
   'test-monaco-workers-and-text-history.ts',

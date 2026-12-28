@@ -16,6 +16,7 @@ import { tabIndexByOffset } from './document-tabs'
 import { DocumentTabBar } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } from './document-shortcuts'
 
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
@@ -159,70 +160,95 @@ function DocumentLoadingSkeleton({
   kind: 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
   label: string
 }) {
+  const [windowHidden, setWindowHidden] = useState<boolean>(() => isWindowEffectivelyHidden())
+
+  useEffect(() => {
+    const syncVisibility = () => {
+      setWindowHidden(isWindowEffectivelyHidden())
+    }
+    syncVisibility()
+    const unsubscribeOccluded = subscribeWindowOccluded(syncVisibility)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', syncVisibility)
+    }
+    return () => {
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', syncVisibility)
+      }
+    }
+  }, [])
+
+  const pulseClass = windowHidden ? '' : ' animate-pulse motion-reduce:animate-none'
+
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-background text-sm text-muted-foreground">
       <div className="flex h-9 shrink-0 items-center gap-2 border-b bg-card/60 px-3">
-        <div className="h-4 w-16 animate-pulse rounded bg-muted" />
-        <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
-        <div className="h-4 w-12 animate-pulse rounded bg-muted/60" />
+        <div className={`flex items-center gap-2${pulseClass}`}>
+          <div className="h-4 w-16 rounded bg-muted" />
+          <div className="h-4 w-24 rounded bg-muted/70" />
+          <div className="h-4 w-12 rounded bg-muted/60" />
+        </div>
         <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
           <WaitingText text={label} />
         </div>
       </div>
 
       {kind === 'excel' ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2">
+        <div className={`flex min-h-0 flex-1 flex-col overflow-hidden p-2${pulseClass}`}>
           <div className="mb-1.5 grid grid-cols-6 gap-1">
             {Array.from({ length: 6 }, (_, idx) => (
-              <div key={idx} className="h-6 animate-pulse rounded-sm bg-muted/70" />
+              <div key={idx} className="h-6 rounded-sm bg-muted/70" />
             ))}
           </div>
           <div className="grid flex-1 grid-cols-6 gap-1">
             {Array.from({ length: 30 }, (_, idx) => (
-              <div key={idx} className="h-7 animate-pulse rounded-sm bg-muted/35" />
+              <div key={idx} className="h-7 rounded-sm bg-muted/35" />
             ))}
           </div>
         </div>
       ) : kind === 'slide' ? (
-        <div className="flex min-h-0 flex-1 gap-4 overflow-hidden p-4">
+        <div className={`flex min-h-0 flex-1 gap-4 overflow-hidden p-4${pulseClass}`}>
           <div className="hidden w-36 shrink-0 flex-col gap-2.5 sm:flex">
-            <div className="aspect-video w-full animate-pulse rounded-md border border-border/60 bg-muted/60" />
-            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/40" />
-            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/30" />
+            <div className="aspect-video w-full rounded-md border border-border/60 bg-muted/60" />
+            <div className="aspect-video w-full rounded-md bg-muted/40" />
+            <div className="aspect-video w-full rounded-md bg-muted/30" />
           </div>
           <div className="flex min-w-0 flex-1 items-center justify-center">
-            <div className="aspect-video w-full max-w-3xl animate-pulse rounded-lg border border-border/50 bg-card shadow-sm" />
+            <div className="aspect-video w-full max-w-3xl rounded-lg border border-border/50 bg-card shadow-sm" />
           </div>
         </div>
       ) : kind === 'code' ? (
-        <div className="flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono">
+        <div className={`flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono${pulseClass}`}>
           <div className="flex w-8 shrink-0 flex-col gap-2.5">
             {Array.from({ length: 12 }, (_, idx) => (
-              <div key={idx} className="h-3.5 w-6 animate-pulse rounded bg-muted/50" />
+              <div key={idx} className="h-3.5 w-6 rounded bg-muted/50" />
             ))}
           </div>
           <div className="flex min-w-0 flex-1 flex-col gap-2.5">
             {['w-2/5', 'w-3/5', 'w-1/2', 'w-4/5', 'w-2/3', 'w-1/3', 'w-3/4', 'w-2/5', 'w-3/5', 'w-1/2', 'w-2/3', 'w-1/4'].map((width, idx) => (
-              <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/45`} />
+              <div key={idx} className={`h-3.5 ${width} rounded bg-muted/45`} />
             ))}
           </div>
         </div>
       ) : kind === 'text' ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5">
+        <div className={`flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5${pulseClass}`}>
           {['w-1/3', 'w-5/6', 'w-4/5', 'w-11/12', 'w-2/3', 'w-3/4', 'w-5/6', 'w-1/2'].map((width, idx) => (
-            <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/50`} />
+            <div key={idx} className={`h-3.5 ${width} rounded bg-muted/50`} />
           ))}
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-muted/20 p-6">
-          <div className="flex h-full w-full max-w-[740px] flex-col gap-3.5 rounded-md border border-border/50 bg-card p-8 shadow-sm">
-            <div className="h-6 w-2/5 animate-pulse rounded bg-muted/70" />
-            <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-muted/45" />
-            <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted/45" />
-            <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted/45" />
-            <div className="mt-3 h-3.5 w-full animate-pulse rounded bg-muted/40" />
-            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted/40" />
-            <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/35" />
+          <div className="flex h-full w-full max-w-[740px] flex-col rounded-md border border-border/50 bg-card p-8 shadow-sm">
+            <div className={`flex flex-1 flex-col gap-3.5${pulseClass}`}>
+              <div className="h-6 w-2/5 rounded bg-muted/70" />
+              <div className="mt-2 h-3.5 w-full rounded bg-muted/45" />
+              <div className="h-3.5 w-11/12 rounded bg-muted/45" />
+              <div className="h-3.5 w-5/6 rounded bg-muted/45" />
+              <div className="mt-3 h-3.5 w-full rounded bg-muted/40" />
+              <div className="h-3.5 w-3/4 rounded bg-muted/40" />
+              <div className="h-3.5 w-4/5 rounded bg-muted/35" />
+            </div>
           </div>
         </div>
       )}

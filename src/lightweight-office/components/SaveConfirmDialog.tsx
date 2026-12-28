@@ -179,7 +179,7 @@ export function SaveConfirmDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px] select-none"
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/55 p-4 select-none"
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !savingRef.current) onCancel()
