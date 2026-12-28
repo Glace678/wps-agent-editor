@@ -15,7 +15,7 @@ function check(condition, message) {
 }
 
 function readText(target) {
-  return readFileSync(target, 'utf8')
+  return readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
 }
 function installedVersion(packageDir) {
   const manifest = JSON.parse(readText(path.join(root, 'node_modules', packageDir, 'package.json')))
@@ -25,6 +25,7 @@ function installedVersion(packageDir) {
 // 1. Committed patch artifacts exist.
 const committedPatches = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
+  'patches/@formulajs+formulajs+2.9.3.patch',
   'patches/@fortune-sheet+core+1.0.4.patch',
   'patches/@fortune-sheet+formula-parser+0.2.13.patch',
   'patches/@fortune-sheet+react+1.0.4.patch',
@@ -55,6 +56,10 @@ check(
   installedVersion(path.join('@fortune-sheet', 'formula-parser')) === '0.2.13',
   '@fortune-sheet/formula-parser version drifted from 0.2.13; regenerate its patch with patch-package',
 )
+check(
+  installedVersion(path.join('@formulajs', 'formulajs')) === '2.9.3',
+  '@formulajs/formulajs version drifted from 2.9.3; regenerate its patch with patch-package',
+)
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
 //    pristine here, postinstall was skipped or patch application failed.
@@ -65,9 +70,18 @@ for (const file of [
   'aiden0z-pptx-renderer.cjs',
 ]) {
   const target = path.join(pptxDist, file)
+  const source = existsSync(target) ? readText(target) : ''
   check(
-    existsSync(target) && readText(target).includes('masterPhLevel'),
-    `pptx-renderer patch marker 'masterPhLevel' missing from dist/${file}`
+    source.includes('masterPhLevel')
+      && source.includes('class PptxMediaLruManager')
+      && source.includes('function isRenderContextAborted(')
+      && source.includes('maxMediaCacheBytes')
+      && source.includes('evictIfNeeded()')
+      && source.includes('snapshotMediaCache')
+      && source.includes('evictMediaCache')
+      && /if\s*\(ownDefTabSz\s*!==\s*void 0\s*&&\s*ownDefTabSz\s*>\s*0\)\s*tabSizeEmu\s*=\s*ownDefTabSz;/.test(source)
+      && /Math\.min\([CA]\.marginLeft,\s*Math\.abs\([CA]\.textIndent\)\)/.test(source),
+    `pptx-renderer patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
@@ -107,18 +121,50 @@ for (const chunk of layoutChunks) {
       && source.includes('KINSOKU_NO_END')
       && source.includes('const tokenHasCjk = hasCjkChar(word$1);')
       && source.includes('resolveFootnoteWidthForPage')
+      && source.includes('buildFootnoteRefPageById')
       && source.includes('remapFootnoteRangesToWidth')
       && source.includes('MAX_FOOTNOTE_CONTINUATION_PAGES')
       && source.includes('isFootnoteContinuationPage: true')
+      && source.includes('function updateFootnoteMarkerRunsInBlocks(')
+      && source.includes('function updateFootnoteBodyMarkers(')
+      && source.includes('function createEndnoteSeparatorBlock(')
+      && source.includes('function assembleBlocksWithEndnotes(')
+      && !source.includes('this.#warnUnsupportedNumberingRestart("footnote")')
       && source.includes('suppressPendingSectionForBlankParityPage')
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
+      && source.includes('#virtualizationSuspendedByLayoutMode = false;')
+      && source.includes('#syncVirtualizationForMode(mode, options)')
+      && source.includes('this.#syncVirtualizationForMode(mode, arguments[1]);')
       && source.includes('tocInstruction: { default: null }')
-      && source.includes('widowControlEnabled')
-      && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
-      && source.includes('a.widowControl !== b$1.widowControl')
+      && source.includes('var countJustifyCodePoints = (text) => {')
+      && source.includes('var splitRunLastCodePoint = (run) => {')
+      && source.includes('var stripTrailingLetterSpacing = (elem, baseLetterSpacing, doc$1) => {')
+      && source.includes('tailSpan.dataset.superdocJustifyTail = "true";')
+      && source.includes('if (spacingPerChar !== 0) el.style.letterSpacing = `${spacingPerChar}px`;')
+      && source.includes('const skipJustify = block.attrs?.alignment !== "distribute" && index === lines.length - 1 && !fragment.continuesOnNext && !paragraphEndsWithLineBreak;')
+      && source.includes('const shouldSkipJustify = block.attrs?.alignment !== "distribute" && isLastLine && !paragraphEndsWithLineBreak;')
+      && source.includes('const isJustifyExpanded = (alignment$1 === "justify" || alignment$1 === "distribute") && (justify.extraPerSpace !== 0 || justify.extraPerChar !== 0);')
+      && source.includes('function resolveVerticalCssStyles(')
+      && source.includes('function applyVerticalWritingModeStyles(')
+      && source.includes('function getCellVerticalDirectionInfo(')
+      && source.includes('function getParagraphVerticalDirectionInfo(')
+      && source.includes('const verticalInlineBudget = isExactSingleRow')
+      && source.includes('function applyVerticalPageLayout(')
+      && source.includes('dataset.verticalRotated180')
       && !source.includes('&& !isTocEntry')
-      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
+      && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;')
+      && source.includes('const fullPageForLines = fullPageHeight != null ? Math.max(0, fullPageHeight - (cellPadding.top + cellPadding.bottom)) : null;')
+      && source.includes('fullPageForLines != null && cursor.minSegmentCost(i) > fullPageForLines')
+      && source.includes('const MAX_ZERO_PROGRESS_ADVANCES = 2;')
+      && source.includes('if (listNumberingType === "none") markerText = "";')
+      && source.includes('if (nodeBefore?.type.name === "image") return null;')
+      && source.includes('var isDeletableInlineNodeBefore =')
+      && source.includes('var deletableInlineDeleteRangeInRun =')
+      && source.includes('widowControlEnabled')
+      && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
+      && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
+      && source.includes('a.widowControl !== b$1.widowControl'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -136,7 +182,11 @@ for (const chunk of docxZipperChunks) {
   check(
     source.includes('static revokeMediaUrls(media)')
       && source.includes('this._objectUrls = new Set();')
-      && source.includes('u8 = null;'),
+      && source.includes('u8 = null;')
+      && source.includes('DOCX_UNZIP_CONCURRENCY = 4')
+      && source.includes('runWithConcurrency(')
+      && source.includes('readZipEntryBytesSync(')
+      && source.includes('this.zip = new import_jszip_min.default();'),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }
@@ -154,7 +204,6 @@ for (const chunk of converterChunks) {
     source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
       && source.includes('case "left":\n\t\tcase "right": return value;')
       && source.includes('kinsoku: resolvedParagraphProperties.kinsoku,')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
       && source.includes('type: nextSection.type')
       && source.includes('typeIsExplicit: nextSection.typeIsExplicit')
       && !source.includes('type: currentSection.type')
@@ -165,7 +214,21 @@ for (const chunk of converterChunks) {
       && source.includes('function resolveDocxFontFamilyStack(')
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
-      && source.includes('function injectTocFieldInstructionIntoContent('),
+      && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('const isDistribute = alignment === "distribute" || alignment === "thaiDistribute";')
+      && source.includes('case "thaiDistribute": return "distribute";')
+      && source.includes('const totalSlots = charGaps + spaceCount;')
+      && source.includes('converterContext.sectionDirectionContext = sectionDirectionContext;')
+      && source.includes('const cellDirectionContext = cellWritingMode ? {')
+      && source.includes('resolveParagraphDirection(resolvedParagraphProperties, sectionContext, converterContext?.cellDirectionContext)')
+      && source.includes('var EAST_ASIAN_AND_CIRCLED_PAGE_NUMBER_FORMATS = [')
+      && source.includes('function formatEastAsianOrCircledNumber(')
+      && source.includes('function formatChineseCounting(')
+      && source.includes('function formatDecimalEnclosedCircle(')
+      && source.includes('function formatChicagoFootnote(')
+      && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
+      && source.includes('["CHINESENUM1", "chineseCounting"]')
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
@@ -210,7 +273,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined)')
       && content.includes('hasSheetData, dataRowCount, dataColCount, sheet.id')
       && content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;')
-      && content.includes('runToolbarCommand: function runToolbarCommand'),
+      && content.includes('runToolbarCommand: function runToolbarCommand')
+      && content.includes('sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange)')
+      && content.includes('function resolveFilterFrozenAxes(frozenState)')
+      && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
+      && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -231,7 +298,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var step = Math.max(3, Math.round(Math.max(3, rawRows) / zoomRatio));')
       && !content.includes('cache.visibleRowsUnique')
       && content.includes('function parseTsvData(text)')
+      && content.includes('function shiftFormulaRows(formula, rowOffset)')
       && content.includes('function shiftFormulaColumns(formula, colOffset)')
+      && content.includes('value = value === undefined ? $input === null || $input === void 0 ? void 0 : $input.innerText : value;')
+      && content.includes('function formatDropCellFormulaValue(cell)')
+      && content.includes('j - (copy_str_r + (j - apply_str_r) % csLen)')
       && content.includes('var br = td.style.borderRight;')
       && content.includes('function handlePaste(ctx, e, preParsedEle)')
       && content.includes('getArrayMatchBoundingBoxIndex')
@@ -242,10 +313,52 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var sheettxtLower = sheettxt.toLowerCase();')
       && content.includes('function excelDateToSerial(v)')
       && content.includes('function evalExcelEDate(params)')
+      && content.includes('var subtotalRangeMeta =')
+      && content.includes('function isSubtotalFormula(formula)')
+      && content.includes('function evalExcelSubtotal(')
+      && content.includes('function recalcSubtotalFormulas(ctx)')
+      && content.includes('var priorFilterHiddenRows =')
+      && content.includes('function evalExcelAggregate(upperName, params)')
+      && content.includes('setExecFunctionGlobalDataCell')
+      && content.includes('getOverlaySheetMap')
       && content.includes('_dateResultSerials')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
-      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
+      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content)
+      && content.includes('function hasActiveWorkbookFormulas(ctx)')
+      && content.includes('if (!hasActiveWorkbookFormulas(ctx))')
+      && content.includes('function getZhCollator()')
+      && content.includes('new Intl.Collator("zh")')
+      && content.includes('zhCollator ? zhCollator.compare(ex.key, ey.key) : ex.key.localeCompare(ey.key, "zh")')
+      && content.includes('function rewriteFormulaForCutPaste(')
+      && content.includes('if (row[0] < 1 || row[1] < 1 || col[0] < 0 || col[1] < 0)')
+      && content.includes('var hasHeader = arguments.length > 3 ? arguments[3] : undefined;')
+      && content.includes('function unquoteSheetNameForFormula(rawName)')
+      && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet)')
+      && content.includes('function recalcAffectedFormulasAfterRowCol(ctx, affectedFormulas)')
+      && content.includes('var MAX_INSERT_ROWS = 1048576;')
+      && content.includes('var MAX_INSERT_COLS = 16384;')
+      && content.includes('ctx.luckysheet_filter_save = newFilterObj.filter_select;')
+      && content.includes('ctx.filter = newFilterObj.filter || {};')
+      && content.includes('function isVolatileFormula(formulaStr)')
+      && content.includes('isVolatile: isVolatileFormula(calc_funcStr)')
+      && content.includes('if (formulaCell.isCircular) {')
+      && content.includes('var circularErrorKeySet = Object.create(null);')
+      && content.includes('var stateMap = Object.create(null);')
+      && content.includes('function hasErrorHandlingFormula(formulaStr)')
+      && content.includes('if ((isForce || formulaObject.isVolatile) && !(key in enqueuedKeys)) {')
+      && content.includes('function formatSheetNameForFormula(name)')
+      && content.includes('function rewriteFormulaSheetName(formula, oldName, newName)')
+      && content.includes('function renameSheetReferences(ctx, oldName, newName)')
+      && content.includes('var ARRAY_MATCH_EMPTY = [];')
+      && content.includes('bySheet.forEach(function (list)')
+      && content.includes('var syncSortCalcChain = function syncSortCalcChain')
+      && content.includes('if (originCell && originCell.ct && originCell.ct.t === "inlineStr")')
+      && content.includes('if (v > DEC_31_9999 || v < 0) return null;')
+      && content.includes('var frozenRowFocus = frozen.range && frozen.range.row_focus != null ? frozen.range.row_focus : 0;')
+      && content.includes('var nextRowFocus = frozenRowFocus - (Math.min(end, frozenRowFocus) - start + 1);')
+      && content.includes('var nextColFocus = frozenColFocus - (Math.min(end, frozenColFocus) - start + 1);')
+      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -296,8 +409,17 @@ for (const dir of ['es', 'lib']) {
   const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
   check(
     gpSrc.includes('yy.toFormulaError')
-      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+      && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
+      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
+  )
+  const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
+  const parserSrc = existsSync(parserFile) ? readText(parserFile) : ''
+  check(
+    parserSrc.includes('upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL"')
+      && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
   const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
@@ -306,6 +428,49 @@ for (const dir of ['es', 'lib']) {
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
 }
+
+const formulajsLib = path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib')
+const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.js'))
+  ? readText(path.join(formulajsLib, 'utils', 'common.js'))
+  : ''
+check(
+  formulajsCommonSrc.includes('exports.roundHalfAwayFromZero = function(')
+    && formulajsCommonSrc.includes('exports.excelWildcardToRegExp = function(')
+    && formulajsCommonSrc.includes('exports.compileExcelCriteria = function('),
+  '@formulajs/formulajs patch markers missing from lib/utils/common.js',
+)
+const formulajsTextSrc = existsSync(path.join(formulajsLib, 'text.js'))
+  ? readText(path.join(formulajsLib, 'text.js'))
+  : ''
+check(
+  formulajsTextSrc.includes('function formatExcelDateSection(')
+    && formulajsTextSrc.includes('function formatExcelNumberSection(')
+    && !formulajsTextSrc.includes("throw new Error('TEXT is not implemented')"),
+  '@formulajs/formulajs patch markers missing from lib/text.js',
+)
+const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
+  ? readText(path.join(formulajsLib, 'math-trig.js'))
+  : ''
+check(
+  formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  '@formulajs/formulajs patch markers missing from lib/math-trig.js',
+)
+const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
+  ? readText(path.join(formulajsLib, 'lookup-reference.js'))
+  : ''
+check(
+  formulajsLookupSrc.includes('utils.excelWildcardToRegExp(lookupValue)')
+    && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)'),
+  '@formulajs/formulajs patch markers missing from lib/lookup-reference.js',
+)
+const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
+  ? readText(path.join(formulajsLib, 'statistical.js'))
+  : ''
+check(
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  '@formulajs/formulajs patch markers missing from lib/statistical.js',
+)
 
 if (failures.length > 0) {
   console.error('Engine patch verification failed:')

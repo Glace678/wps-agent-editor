@@ -282,10 +282,24 @@ const englishKeys = [...english.keys()].sort()
 // 910 -> 911: #317 added appShell.saveHistoryWarning for local history snapshot failures.
 // 911 -> 914: #319 added excelEditor unsupported-chart warning banner, save confirmation, and dismiss label.
 // 914 -> 930: #322 added pdfViewer page organizer, image replacement, Save As, and Export controls.
-assert(englishKeys.length === 930, `Expected 930 translation keys, received ${englishKeys.length}.`)
+// 930 -> 932: #387 added agentUi session prompt-cache telemetry & badge keys (+2).
+// 932 -> 933: #397 added excelEditor multi-sheet CSV export warning key (+1).
+// 933 -> 952: #425 added AI document edit confirm-gate & diff-preview keys (+19).
+// 952 -> 976: #426 added pdfViewer review markup annotation & sidebar keys (+24).
+// 976 -> 985: #444 added pdfViewer outline & link overlay keys (+9).
+// 985 -> 986: #456 added legacy Office interop / converter retry feedback key (+1).
+// 986 -> 988: #672 added taskStatus.retry and taskStatus.restoreDraft (+2).
+// 988 -> 989: #679 added appShell.saveAsDirtyTabBlocked (+1).
+// 989 -> 995: #683 added presentationViewer speaker notes & printWithNotes keys (+6).
+assert(englishKeys.length === 995, `Expected 995 translation keys, received ${englishKeys.length}.`)
+
+const flattenedByLocale = new Map<LanguageCode, Map<string, string>>()
+const localeBodies = {} as Record<LanguageCode, string>
+const identicalCounts = new Map<LanguageCode, number>()
 
 for (const [code, translation] of localeEntries) {
-  const current = flatten(translation)
+  const current = code === 'en' ? english : flatten(translation)
+  flattenedByLocale.set(code, current)
   const currentKeys = [...current.keys()].sort()
 
   assert(
@@ -305,6 +319,7 @@ for (const [code, translation] of localeEntries) {
   }
 
   const body = [...current.values()].join('\n')
+  localeBodies[code] = body
   assert(!body.includes('\uFFFD'), `${code}: contains the Unicode replacement character.`)
   assert(!body.includes('�?'), `${code}: contains a damaged UTF-8 sequence.`)
   assert(!body.includes('…'), `${code}: use three periods for ellipses.`)
@@ -317,6 +332,7 @@ for (const [code, translation] of localeEntries) {
   assert(body.includes('```tool'), `${code}: the tool code-block identifier is missing.`)
   if (code !== 'en') {
     const identical = englishKeys.filter((key) => current.get(key) === english.get(key))
+    identicalCounts.set(code, identical.length)
     assert(
       identical.length < englishKeys.length * 0.3,
       `${code}: ${identical.length}/${englishKeys.length} values are copied from English.`,
@@ -325,6 +341,8 @@ for (const [code, translation] of localeEntries) {
       translation.agents.customAssistantPrompt !== translations.en.agents.customAssistantPrompt,
       `${code}: an Agent system prompt was copied from English.`,
     )
+  } else {
+    identicalCounts.set(code, 0)
   }
 }
 
@@ -336,8 +354,8 @@ const sharedReviewedTerms = [
   ['codeEditor.closePanel', 'bottomPanel.closePanel'],
   ['codeEditor.noOutput', 'bottomPanel.noOutput'],
 ] as const
-for (const [code, translation] of localeEntries) {
-  const current = flatten(translation)
+for (const [code] of localeEntries) {
+  const current = flattenedByLocale.get(code)!
   for (const [editorKey, panelKey] of sharedReviewedTerms) {
     assert(
       current.get(editorKey) === current.get(panelKey),
@@ -347,7 +365,7 @@ for (const [code, translation] of localeEntries) {
 }
 
 for (const code of reviewedLocaleCodes) {
-  const current = flatten(translations[code])
+  const current = flattenedByLocale.get(code)!
   const copiedInReviewedSections = englishKeys
     .filter((key) => reviewedSections.some((section) => key.startsWith(section)))
     .filter((key) => current.get(key) === english.get(key))
@@ -367,12 +385,12 @@ for (const code of reviewedLocaleCodes) {
   }
 }
 
-for (const [key, value] of flatten(translations.fr)) {
+for (const [key, value] of flattenedByLocale.get('fr')!) {
   assert(!/\p{L}'\p{L}/u.test(value), `fr:${key} contains a straight apostrophe between letters.`)
 }
 
 for (const code of expectedCodes) {
-  const current = flatten(translations[code])
+  const current = flattenedByLocale.get(code)!
   for (const [key, expected] of Object.entries(countTextExpectations[code])) {
     assert(current.get(key) === expected, `${code}:${key} must use the reviewed count-safe wording.`)
   }
@@ -404,10 +422,6 @@ for (const filePath of i18nSourceFiles) {
     `${filePath}: UTF-8 BOM is not expected.`,
   )
 }
-
-const localeBodies = Object.fromEntries(
-  localeEntries.map(([code, translation]) => [code, [...flatten(translation).values()].join('\n')]),
-) as Record<LanguageCode, string>
 
 assert(countMatches(localeBodies['zh-CN'], /\p{Script=Han}/gu) > 100, 'zh-CN: insufficient Simplified Chinese text.')
 assert(countMatches(localeBodies.ja, /[\p{Script=Hiragana}\p{Script=Katakana}]/gu) > 100, 'ja: insufficient Japanese text.')
@@ -455,10 +469,8 @@ assert(t('menu.file') === 'Файл', 'The active-language lookup failed.')
 setLanguage('zh-CN')
 
 console.log(`i18n check passed: ${localeEntries.length} locales, ${englishKeys.length} keys per locale.`)
-for (const [code, translation] of localeEntries) {
-  const current = flatten(translation)
-  const identical = code === 'en'
-    ? 0
-    : englishKeys.filter((key) => current.get(key) === english.get(key)).length
-  console.log(`${code}: keys=${current.size}, identicalToEn=${identical}`)
+for (const [code] of localeEntries) {
+  const size = flattenedByLocale.get(code)!.size
+  const identical = identicalCounts.get(code)!
+  console.log(`${code}: keys=${size}, identicalToEn=${identical}`)
 }
