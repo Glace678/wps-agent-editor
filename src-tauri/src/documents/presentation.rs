@@ -303,6 +303,7 @@ struct ContentTypes {
 
 #[derive(Debug, Clone)]
 struct ShapeInfo {
+    shape_index: usize,
     id: String,
     placeholder_type: Option<String>,
     text: String,
@@ -392,20 +393,22 @@ pub fn edit_bytes(
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
             let shapes = parse_shapes(&xml)?;
-            let target = shapes.iter().find(|shape| shape.id == node_id);
-            if target.is_none() {
+            let Some(target) = shapes.iter().find(|shape| shape.id == node_id) else {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
                     format!("PRESENTATION_NODE_NOT_FOUND: shape {node_id} does not exist"),
                 ));
-            }
-            if !target.is_some_and(|shape| shape.has_text_body) {
+            };
+            if !target.has_text_body {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_TEXT,
                     format!("PRESENTATION_NODE_NOT_TEXT: shape {node_id} has no text body"),
                 ));
             }
-            package.set_part(path, rewrite_shape_text(&xml, &[(node_id, text)])?);
+            package.set_part(
+                path,
+                rewrite_shape_text_by_index(&xml, &[(target.shape_index, text)])?,
+            );
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::UpdateNotes { slide_index, notes } => {
