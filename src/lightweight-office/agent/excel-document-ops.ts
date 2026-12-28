@@ -10,6 +10,26 @@ export const EXCEL_CELL_EDIT_IN_PROGRESS_ERROR =
 
 type EditableWorkbookHandle = WorkbookInstance & {
   isEditingCell?: () => boolean
+  handleUndo?: () => void
+  handleRedo?: () => void
+  getHistoryDepth?: () => { undo: number; redo: number }
+  clearRedoHistory?: () => void
+  trimUndoHistory?: (targetLength: number) => void
+}
+
+export function getExcelUndoDepth(workbook: WorkbookInstance | null | undefined): number | null {
+  if (!workbook) return null
+  const fn = (workbook as EditableWorkbookHandle).getHistoryDepth
+  if (typeof fn !== 'function') return null
+  try {
+    const depth = fn.call(workbook)
+    if (depth && typeof depth.undo === 'number' && Number.isFinite(depth.undo) && depth.undo >= 0) {
+      return depth.undo
+    }
+  } catch {
+    return null
+  }
+  return null
 }
 
 export function isExcelWorkbookEditingCell(workbook: WorkbookInstance | null | undefined): boolean {
@@ -898,6 +918,75 @@ export function captureExcelCommandRollbackEntries(
     return entries
   }
   return []
+}
+
+export interface ExcelBatchRollbackOptions {
+  undoDepthBefore?: number | null
+  appliedSteps?: number
+}
+
+export function rollbackExcelBatch(
+  workbook: WorkbookInstance,
+  entries: ExcelCellRollbackEntry[],
+  options: ExcelBatchRollbackOptions = {},
+): boolean {
+  const handle = workbook as EditableWorkbookHandle
+  const undoDepthBefore = typeof options.undoDepthBefore === 'number' && Number.isFinite(options.undoDepthBefore)
+    ? options.undoDepthBefore
+    : null
+  const appliedSteps = typeof options.appliedSteps === 'number' && Number.isInteger(options.appliedSteps) && options.appliedSteps > 0
+    ? options.appliedSteps
+    : 0
+
+  if (typeof handle.handleUndo === 'function') {
+    const currentDepth = getExcelUndoDepth(workbook)
+    const stepsToUndo = undoDepthBefore !== null && currentDepth !== null
+      ? Math.max(0, currentDepth - undoDepthBefore)
+      : appliedSteps
+    if (stepsToUndo > 0) {
+      let undoProgressed = true
+      let undoneCount = 0
+      try {
+        for (let i = 0; i < stepsToUndo; i++) {
+          const depthBeforeStep = getExcelUndoDepth(workbook)
+          handle.handleUndo()
+          undoneCount += 1
+          const depthAfterStep = getExcelUndoDepth(workbook)
+          if (depthBeforeStep !== null && depthAfterStep !== null && depthAfterStep >= depthBeforeStep) {
+            undoProgressed = false
+            break
+          }
+        }
+        if (typeof handle.clearRedoHistory === 'function') {
+          handle.clearRedoHistory()
+        }
+        const finalDepth = getExcelUndoDepth(workbook)
+        const depthRestored = undoDepthBefore === null || finalDepth === null || finalDepth === undoDepthBefore
+        if (undoProgressed && undoneCount === stepsToUndo && depthRestored) {
+          return true
+        }
+        console.warn('[ExcelOps] Native handleUndo rollback was incomplete; falling back to inverse cell writes')
+      } catch (error) {
+        console.warn('[ExcelOps] Native handleUndo rollback threw; falling back to inverse cell writes:', error)
+      }
+    } else if (entries.length === 0) {
+      if (typeof handle.clearRedoHistory === 'function') {
+        handle.clearRedoHistory()
+      }
+      return true
+    }
+  }
+
+  const restored = rollbackExcelCellWrites(workbook, entries)
+  if (restored) {
+    if (undoDepthBefore !== null && typeof handle.trimUndoHistory === 'function') {
+      handle.trimUndoHistory(undoDepthBefore)
+    }
+    if (typeof handle.clearRedoHistory === 'function') {
+      handle.clearRedoHistory()
+    }
+  }
+  return restored
 }
 
 export function rollbackExcelCellWrites(

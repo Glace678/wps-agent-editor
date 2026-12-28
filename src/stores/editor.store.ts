@@ -28,13 +28,19 @@ export function registerDocumentDirtyProbe(path: string, probe: () => boolean): 
   }
 }
 
-export function hasUnreportedDraft(path: string): boolean {
+export function probeDocumentDirty(path: string): boolean | null {
+  const probe = dirtyProbes.get(pathKey(path))
+  if (!probe) return null
   try {
-    return dirtyProbes.get(pathKey(path))?.() ?? false
+    return probe()
   } catch (error) {
     console.warn('[document-navigation] Could not verify whether the document is clean', error)
     return true
   }
+}
+
+export function hasUnreportedDraft(path: string): boolean {
+  return probeDocumentDirty(path) ?? false
 }
 
 export function registerDocumentNavigationGuard(guard: NavigationGuard): () => void {

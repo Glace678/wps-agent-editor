@@ -12,6 +12,14 @@ export interface WordRunSpan {
   marks: readonly unknown[]
 }
 
+export interface WordInlineObstacle {
+  kind: string
+  from: number
+  to: number
+  charOffset: number
+  isAtom: boolean
+}
+
 export interface WordTableCellInfo {
   row: number // 1-based
   col: number // 1-based
@@ -21,6 +29,7 @@ export interface WordTableCellInfo {
   contentTo: number
   text: string
   runs: WordRunSpan[]
+  obstacles?: WordInlineObstacle[]
 }
 
 export interface WordBlockInfo {
@@ -35,6 +44,7 @@ export interface WordBlockInfo {
   contentTo: number
   text: string
   runs: WordRunSpan[]
+  obstacles?: WordInlineObstacle[]
   cells?: WordTableCellInfo[]
   rowCount?: number
   colCount?: number
@@ -50,6 +60,7 @@ interface TextMatchCandidate {
   snippet: string
   matchMode: 'exact' | 'normalized'
   runs: WordRunSpan[]
+  obstacles: WordInlineObstacle[]
   matchedText: string
 }
 
@@ -146,6 +157,28 @@ function nodeTypeName(node: any): string {
   return String(node?.type?.name ?? '')
 }
 
+const INLINE_OBSTACLE_NODE_NAMES = new Set([
+  'crossreference',
+  'cross_reference',
+  'image',
+  'drawing',
+  'bookmarkstart',
+  'bookmark_start',
+  'bookmarkend',
+  'bookmark_end',
+  'fieldannotation',
+  'field_annotation',
+  'sequencefield',
+  'sequence_field',
+  'documentstatfield',
+  'document_stat_field',
+  'footnote',
+  'endnote',
+  'math',
+  'shape',
+  'textbox',
+])
+
 function detectHeadingLevel(node: any): number | undefined {
   const name = nodeTypeName(node).toLowerCase()
   if (name === 'heading') {
@@ -153,39 +186,73 @@ function detectHeadingLevel(node: any): number | undefined {
     return Number.isFinite(level) && level >= 1 && level <= 6 ? Math.floor(level) : 1
   }
   const styleId = String(
-    node?.attrs?.paragraphProperties?.pStyle
+    node?.attrs?.paragraphProperties?.styleId
+    ?? node?.attrs?.paragraphProperties?.pStyle
     ?? node?.attrs?.pStyle
     ?? node?.attrs?.styleId
     ?? node?.attrs?.style
     ?? '',
-  )
-  const headingMatch = styleId.match(/^heading\s*([1-6])$/i) || styleId.match(/^Heading([1-6])$/i)
-  if (headingMatch) return Number(headingMatch[1])
-  if (/^title$/i.test(styleId)) return 1
-  return undefined
-}
-
-function detectListMarker(node: any, listContext?: { ordered: boolean; index: number }): string | undefined {
-  if (listContext) return listContext.ordered ? `${listContext.index}.` : '-'
-  const numPr = node?.attrs?.paragraphProperties?.numPr ?? node?.attrs?.numPr
-  if (numPr && (numPr.numId !== undefined || numPr.ilvl !== undefined)) {
-    return '-'
+  ).trim()
+  const headingMatch = styleId.match(/^heading\s*([1-6])$/i)
+  if (headingMatch) {
+    return Number(headingMatch[1])
+  }
+  if (/^title$/i.test(styleId)) {
+    return 1
   }
   return undefined
 }
 
-function collectRunsFromNode(node: any, basePos: number): { text: string; runs: WordRunSpan[] } {
+function detectListMarker(node: any, listContext?: { ordered: boolean; index: number }): string | undefined {
+  if (listContext) {
+    return listContext.ordered ? `${listContext.index}.` : '-'
+  }
+  const markerText = typeof node?.attrs?.listRendering?.markerText === 'string'
+    ? node.attrs.listRendering.markerText.trim()
+    : ''
+  if (markerText.length > 0) {
+    return markerText
+  }
+  const numPr = node?.attrs?.paragraphProperties?.numberingProperties
+    ?? node?.attrs?.paragraphProperties?.numPr
+    ?? node?.attrs?.numPr
+  if (numPr && typeof numPr === 'object') {
+    const hasActiveNumId = numPr.numId !== undefined
+      && numPr.numId !== null
+      && String(numPr.numId) !== '0'
+      && String(numPr.numId) !== ''
+    if (hasActiveNumId || (numPr.numId === undefined && numPr.ilvl !== undefined && numPr.ilvl !== null)) {
+      return '-'
+    }
+  }
+  return undefined
+}
+
+function collectRunsFromNode(
+  node: any,
+  basePos: number,
+): { text: string; runs: WordRunSpan[]; obstacles: WordInlineObstacle[] } {
   const runs: WordRunSpan[] = []
+  const obstacles: WordInlineObstacle[] = []
   let text = ''
-  const visit = (child: any, pos: number) => {
-    if (!child) return
+  const hasNodeSize = typeof node?.nodeSize === 'number' && Number.isFinite(node.nodeSize) && node.nodeSize >= 2
+  const blockMaxContentPos = hasNodeSize ? basePos + node.nodeSize - 1 : Number.POSITIVE_INFINITY
+
+  const visit = (child: any, pos: number, maxPos: number) => {
+    if (!child || pos >= maxPos) {
+      return
+    }
     if (child.isText && typeof child.text === 'string') {
+      const endPos = pos + child.text.length
+      if (endPos > maxPos) {
+        return
+      }
       const charStart = text.length
       text += child.text
       runs.push({
         text: child.text,
         from: pos,
-        to: pos + child.text.length,
+        to: endPos,
         charStart,
         charEnd: text.length,
         marks: Array.isArray(child.marks) ? child.marks : [],
@@ -193,13 +260,17 @@ function collectRunsFromNode(node: any, basePos: number): { text: string; runs: 
       return
     }
     const name = nodeTypeName(child).toLowerCase()
+    const childSize = typeof child.nodeSize === 'number' && Number.isFinite(child.nodeSize) && child.nodeSize > 0
+      ? child.nodeSize
+      : 1
+    const childEnd = Math.min(pos + childSize, maxPos)
     if (name === 'hardbreak' || name === 'hard_break' || name === 'br') {
       const charStart = text.length
       text += '\n'
       runs.push({
         text: '\n',
         from: pos,
-        to: pos + (typeof child.nodeSize === 'number' ? child.nodeSize : 1),
+        to: childEnd,
         charStart,
         charEnd: text.length,
         marks: [],
@@ -212,25 +283,40 @@ function collectRunsFromNode(node: any, basePos: number): { text: string; runs: 
       runs.push({
         text: '\t',
         from: pos,
-        to: pos + (typeof child.nodeSize === 'number' ? child.nodeSize : 1),
+        to: childEnd,
         charStart,
         charEnd: text.length,
         marks: [],
       })
       return
     }
+
+    const isAtom = child.isAtom === true || child.type?.spec?.atom === true
+    const isLeafNode = child.isLeaf === true || child.childCount === 0
+    if (isAtom || INLINE_OBSTACLE_NODE_NAMES.has(name) || isLeafNode) {
+      obstacles.push({
+        kind: nodeTypeName(child) || 'inlineNode',
+        from: pos,
+        to: childEnd,
+        charOffset: text.length,
+        isAtom,
+      })
+      return
+    }
+
     if (typeof child.forEach === 'function') {
+      const innerMaxPos = Math.min(pos + Math.max(1, childSize - 1), maxPos)
       child.forEach((grand: any, offset: number) => {
-        visit(grand, pos + 1 + offset)
+        visit(grand, pos + 1 + offset, innerMaxPos)
       })
     }
   }
-  if (typeof node.forEach === 'function') {
+  if (typeof node?.forEach === 'function') {
     node.forEach((child: any, offset: number) => {
-      visit(child, basePos + 1 + offset)
+      visit(child, basePos + 1 + offset, blockMaxContentPos)
     })
   }
-  return { text, runs }
+  return { text, runs, obstacles }
 }
 
 function collectTableCells(tableNode: any, tablePos: number): {
@@ -265,9 +351,10 @@ function collectTableCells(tableNode: any, tablePos: number): {
               const cellSize = typeof cellNode.nodeSize === 'number' ? cellNode.nodeSize : 2
               const paragraphs: string[] = []
               const cellRuns: WordRunSpan[] = []
+              const cellObstacles: WordInlineObstacle[] = []
               let cellText = ''
               const appendNodeText = (child: any, childPos: number) => {
-                const { text, runs } = collectRunsFromNode(child, childPos)
+                const { text, runs, obstacles } = collectRunsFromNode(child, childPos)
                 if (paragraphs.length > 0 && (text.length > 0 || runs.length > 0)) {
                   cellText += '\n'
                 }
@@ -277,6 +364,12 @@ function collectTableCells(tableNode: any, tablePos: number): {
                     ...run,
                     charStart: run.charStart + shift,
                     charEnd: run.charEnd + shift,
+                  })
+                }
+                for (const obstacle of obstacles) {
+                  cellObstacles.push({
+                    ...obstacle,
+                    charOffset: obstacle.charOffset + shift,
                   })
                 }
                 cellText += text
@@ -296,6 +389,7 @@ function collectTableCells(tableNode: any, tablePos: number): {
                 contentTo: cellPos + Math.max(1, cellSize - 1),
                 text: cellText,
                 runs: cellRuns,
+                obstacles: cellObstacles,
               })
             }
           })
@@ -323,7 +417,7 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
       outerBounds?: { nodePos: number; nodeSize: number },
     ) => {
       const nodeSize = typeof node.nodeSize === 'number' ? node.nodeSize : 2
-      const { text, runs } = collectRunsFromNode(node, pos)
+      const { text, runs, obstacles } = collectRunsFromNode(node, pos)
       const headingLevel = detectHeadingLevel(node)
       const listMarker = headingLevel ? undefined : detectListMarker(node, listContext)
       const kind: WordBlockInfo['kind'] = headingLevel
@@ -342,6 +436,7 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
         contentTo: pos + Math.max(1, nodeSize - 1),
         text,
         runs,
+        obstacles,
       })
     }
 
@@ -409,6 +504,7 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
             contentTo: pos + Math.max(1, nodeSize - 1),
             text: tableText,
             runs: cells.flatMap((c) => c.runs),
+            obstacles: cells.flatMap((c) => c.obstacles ?? []),
             cells,
             rowCount,
             colCount,
@@ -618,6 +714,7 @@ export function readWordDocument(
       blockIndex: b.blockIndex,
       kind: b.kind,
       headingLevel: b.headingLevel,
+      listMarker: b.listMarker,
       tableIndex: b.tableIndex,
       text: b.text.slice(0, 400),
     })),
@@ -654,6 +751,7 @@ function findMatchesInSegment(
   blockIndex: number,
   text: string,
   runs: WordRunSpan[],
+  obstacles: WordInlineObstacle[],
   search: string,
   mode: 'exact' | 'normalized',
 ): TextMatchCandidate[] {
@@ -679,6 +777,7 @@ function findMatchesInSegment(
           snippet: makeSnippet(text, found, charEnd),
           matchMode: 'exact',
           runs,
+          obstacles,
           matchedText: text.slice(found, charEnd),
         })
       }
@@ -709,6 +808,7 @@ function findMatchesInSegment(
         snippet: makeSnippet(text, rawStart, rawEnd),
         matchMode: 'normalized',
         runs,
+        obstacles,
         matchedText: text.slice(rawStart, rawEnd),
       })
     }
@@ -746,6 +846,7 @@ function findCrossBlockMatches(
   const allMatches: TextMatchCandidate[] = []
   for (const segment of segments) {
     const combinedRuns: WordRunSpan[] = []
+    const combinedObstacles: WordInlineObstacle[] = []
     let combinedText = ''
     const blockBoundaries: Array<{ blockIndex: number; start: number; end: number }> = []
     for (let i = 0; i < segment.length; i++) {
@@ -759,11 +860,24 @@ function findCrossBlockMatches(
           charEnd: run.charEnd + shift,
         })
       }
+      for (const obstacle of b.obstacles ?? []) {
+        combinedObstacles.push({
+          ...obstacle,
+          charOffset: obstacle.charOffset + shift,
+        })
+      }
       combinedText += b.text
       blockBoundaries.push({ blockIndex: b.blockIndex, start: shift, end: combinedText.length })
     }
 
-    const rawMatches = findMatchesInSegment(segment[0].blockIndex, combinedText, combinedRuns, search, mode)
+    const rawMatches = findMatchesInSegment(
+      segment[0].blockIndex,
+      combinedText,
+      combinedRuns,
+      combinedObstacles,
+      search,
+      mode,
+    )
     for (const m of rawMatches) {
       const owner = blockBoundaries.find((bb) => m.charStart >= bb.start && m.charStart <= bb.end)
       allMatches.push({
@@ -789,10 +903,14 @@ function collectCandidates(
     for (const block of targetBlocks) {
       if (block.kind === 'table' && block.cells) {
         for (const cell of block.cells) {
-          out.push(...findMatchesInSegment(block.blockIndex, cell.text, cell.runs, search, mode))
+          out.push(
+            ...findMatchesInSegment(block.blockIndex, cell.text, cell.runs, cell.obstacles ?? [], search, mode),
+          )
         }
       } else {
-        out.push(...findMatchesInSegment(block.blockIndex, block.text, block.runs, search, mode))
+        out.push(
+          ...findMatchesInSegment(block.blockIndex, block.text, block.runs, block.obstacles ?? [], search, mode),
+        )
       }
     }
     if (search.includes('\n') && targetBlocks.length >= 2) {
@@ -876,38 +994,59 @@ function filterByAnchors(
   })
 }
 
-function applyMarkPreservingReplacement(
-  editor: any,
-  tr: any,
+function findOverlappingInlineObstacles(
+  obstacles: readonly WordInlineObstacle[],
+  from: number,
+  to: number,
+): WordInlineObstacle[] {
+  if (obstacles.length === 0) {
+    return []
+  }
+  if (from < to) {
+    return obstacles.filter((obs) => obs.from < to && obs.to > from)
+  }
+  return obstacles.filter((obs) => obs.from < from && from < obs.to)
+}
+
+function buildInlineObstacleRejection(
+  operation: 'replaceText' | 'formatText',
+  blockIndex: number | undefined,
+  obstacles: WordInlineObstacle[],
+): DocumentOperationResult {
+  const kinds = [...new Set(obstacles.map((o) => o.kind))].join(', ')
+  const base: DocumentOperationResult = {
+    success: false,
+    changed: false,
+    error: `INLINE_NODE_OBSTACLE: Cannot ${operation} across non-text inline node(s) (${kinds}). Split the edit into separate text-only edits on each side of the node.`,
+    blockIndex,
+    obstacles: obstacles.map((o) => ({
+      kind: o.kind,
+      from: o.from,
+      to: o.to,
+      isAtom: o.isAtom,
+    })),
+  }
+  if (operation === 'replaceText') {
+    base.replaced = 0
+  }
+  return base
+}
+
+interface PlannedReplacement {
+  match: TextMatchCandidate
+  targetFrom: number
+  targetTo: number
+  replacementChunk: string
+  anchorChar: number
+}
+
+function planMarkPreservingReplacement(
   match: TextMatchCandidate,
   replaceText: string,
-): void {
-  const schema = editor?.state?.schema
-
-  // Multi-paragraph replacement: insert text with proper paragraph splits when schema supports it.
-  if (replaceText.includes('\n') && typeof tr.split === 'function' && schema?.text) {
-    const lines = replaceText.split(/\r?\n/)
-    const anchorRun = match.runs.find((r) => match.charStart >= r.charStart && match.charStart < r.charEnd)
-    const marks = anchorRun?.marks ?? []
-    tr.delete(match.from, match.to)
-    let cursor = match.from
-    for (let i = 0; i < lines.length; i++) {
-      if (i > 0) {
-        tr.split(cursor)
-        cursor += 2
-      }
-      if (lines[i].length > 0) {
-        const textNode = schema.text(lines[i], marks)
-        tr.insert(cursor, textNode)
-        cursor += lines[i].length
-      }
-    }
-    return
-  }
-
+): { plan?: PlannedReplacement; blockedObstacles?: WordInlineObstacle[] } {
   // When the matched span crosses multiple runs, trim whole unchanged prefix
   // and suffix runs so untouched styled runs keep their exact marks intact
-  // without splitting words mid-run.
+  // and single-side edits next to an inline obstacle stay on one side.
   const touchedRuns = match.runs.filter(
     (r) => r.charEnd > match.charStart && r.charStart < match.charEnd,
   )
@@ -921,7 +1060,9 @@ function applyMarkPreservingReplacement(
     let prefixLen = 0
     for (let i = 0; i < touchedRuns.length - 1; i++) {
       const runEndInMatch = Math.min(touchedRuns[i].charEnd, match.charEnd) - match.charStart
-      if (runEndInMatch > replaceText.length) break
+      if (runEndInMatch > replaceText.length) {
+        break
+      }
       if (oldText.slice(prefixLen, runEndInMatch) === replaceText.slice(prefixLen, runEndInMatch)) {
         prefixLen = runEndInMatch
       } else {
@@ -931,9 +1072,13 @@ function applyMarkPreservingReplacement(
     let suffixLen = 0
     for (let i = touchedRuns.length - 1; i > 0; i--) {
       const runStartInMatch = Math.max(touchedRuns[i].charStart, match.charStart) - match.charStart
-      if (runStartInMatch < prefixLen) break
+      if (runStartInMatch < prefixLen) {
+        break
+      }
       const candidateSuffix = oldText.length - runStartInMatch
-      if (prefixLen + candidateSuffix > replaceText.length) break
+      if (prefixLen + candidateSuffix > replaceText.length) {
+        break
+      }
       if (
         oldText.slice(oldText.length - candidateSuffix, oldText.length - suffixLen)
         === replaceText.slice(replaceText.length - candidateSuffix, replaceText.length - suffixLen)
@@ -958,14 +1103,62 @@ function applyMarkPreservingReplacement(
     }
   }
 
+  const overlapping = findOverlappingInlineObstacles(match.obstacles, targetFrom, targetTo)
+  if (overlapping.length > 0) {
+    return { blockedObstacles: overlapping }
+  }
+
+  return {
+    plan: {
+      match,
+      targetFrom,
+      targetTo,
+      replacementChunk,
+      anchorChar,
+    },
+  }
+}
+
+function applyMarkPreservingReplacement(
+  editor: any,
+  tr: any,
+  plan: PlannedReplacement,
+): void {
+  const schema = editor?.state?.schema
+  const { match, targetFrom, targetTo, replacementChunk, anchorChar } = plan
+
+  // Multi-paragraph replacement: insert text with proper paragraph splits when schema supports it.
+  if (replacementChunk.includes('\n') && typeof tr.split === 'function' && schema?.text) {
+    const lines = replacementChunk.split(/\r?\n/)
+    const anchorRun = match.runs.find((r) => anchorChar >= r.charStart && anchorChar < r.charEnd)
+    const marks = anchorRun?.marks ?? []
+    tr.delete(targetFrom, targetTo)
+    let cursor = targetFrom
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        tr.split(cursor)
+        cursor += 2
+      }
+      if (lines[i].length > 0) {
+        const textNode = schema.text(lines[i], marks)
+        tr.insert(cursor, textNode)
+        cursor += lines[i].length
+      }
+    }
+    return
+  }
+
   // Preserve marks of the anchor run when ProseMirror schema + replaceWith are available.
   const anchorRun = match.runs.find((r) => anchorChar >= r.charStart && anchorChar < r.charEnd)
     ?? match.runs.find((r) => anchorChar >= r.charStart && anchorChar <= r.charEnd)
 
   if (schema?.text && typeof tr.replaceWith === 'function' && anchorRun && anchorRun.marks.length > 0) {
     if (replacementChunk.length === 0) {
-      if (typeof tr.delete === 'function') tr.delete(targetFrom, targetTo)
-      else tr.insertText('', targetFrom, targetTo)
+      if (typeof tr.delete === 'function') {
+        tr.delete(targetFrom, targetTo)
+      } else {
+        tr.insertText('', targetFrom, targetTo)
+      }
     } else {
       tr.replaceWith(targetFrom, targetTo, schema.text(replacementChunk, anchorRun.marks))
     }
@@ -1038,6 +1231,18 @@ export function replaceWordTextEnhanced(
     selected = [anchored[0]]
   }
 
+  // Validate all selected matches against inline obstacles before mutating the transaction.
+  const plannedReplacements: PlannedReplacement[] = []
+  for (const match of [...selected].sort((a, b) => b.from - a.from)) {
+    const planned = planMarkPreservingReplacement(match, replace)
+    if (planned.blockedObstacles) {
+      return buildInlineObstacleRejection('replaceText', match.blockIndex, planned.blockedObstacles)
+    }
+    if (planned.plan) {
+      plannedReplacements.push(planned.plan)
+    }
+  }
+
   // Record before-snippets per touched block.
   const touchedBlockIndexes = new Set(selected.map((m) => m.blockIndex))
   const beforeByBlock = new Map<number, string>()
@@ -1049,8 +1254,8 @@ export function replaceWordTextEnhanced(
 
   const transaction = editor.state.tr
   transaction.setMeta?.(AGENT_EDIT_META_KEY, true)
-  for (const match of [...selected].sort((a, b) => b.from - a.from)) {
-    applyMarkPreservingReplacement(editor, transaction, match, replace)
+  for (const plan of plannedReplacements) {
+    applyMarkPreservingReplacement(editor, transaction, plan)
   }
   const inverseSteps = extractInverseSteps(transaction)
   editor.view.dispatch(transaction)
@@ -1343,23 +1548,73 @@ function closeWordHistoryGroup(editor: any): boolean {
   }
 }
 
-function getWordUndoDepth(editor: any): number | null {
+function getWordHistoryPluginState(editor: any): any {
   const state = editor?.state
   if (!state || typeof state !== 'object') return null
-  const directCount = state[HISTORY_PLUGIN_KEY]?.done?.eventCount
-  if (typeof directCount === 'number' && Number.isFinite(directCount) && directCount >= 0) {
-    return directCount
+  if (state[HISTORY_PLUGIN_KEY]?.done) {
+    return state[HISTORY_PLUGIN_KEY]
   }
   if (Array.isArray(state.plugins)) {
     for (const plugin of state.plugins) {
       const key = typeof plugin?.key === 'string' ? plugin.key : ''
       if (key !== HISTORY_PLUGIN_KEY && !key.startsWith(HISTORY_PLUGIN_KEY)) continue
       const pluginState = typeof plugin.getState === 'function' ? plugin.getState(state) : state[key]
-      const count = pluginState?.done?.eventCount
-      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) return count
+      if (pluginState?.done) return pluginState
     }
   }
   return null
+}
+
+function getWordUndoDepth(editor: any): number | null {
+  const pluginState = getWordHistoryPluginState(editor)
+  const count = pluginState?.done?.eventCount
+  if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+    return count
+  }
+  return null
+}
+
+function clearWordRedoBranch(editor: any, emptyUndoneHint: any): void {
+  const postUndoHistory = getWordHistoryPluginState(editor)
+  if (!postUndoHistory?.undone) return
+  const undoneCount = typeof postUndoHistory.undone.eventCount === 'number'
+    ? postUndoHistory.undone.eventCount
+    : 0
+  if (undoneCount <= 0) return
+
+  const emptyBranch = (emptyUndoneHint && emptyUndoneHint.eventCount === 0)
+    ? emptyUndoneHint
+    : postUndoHistory.undone?.constructor?.empty
+  const HistoryStateCtor = postUndoHistory.constructor
+  const tr = editor?.state?.tr
+  if (
+    !emptyBranch
+    || typeof HistoryStateCtor !== 'function'
+    || !tr
+    || typeof tr.setMeta !== 'function'
+    || typeof editor?.view?.dispatch !== 'function'
+  ) {
+    console.warn('[WordOps] Unable to clear ProseMirror redo branch after rollback: history$ state or view.dispatch unavailable')
+    return
+  }
+
+  try {
+    const trimmedHistoryState = new HistoryStateCtor(
+      postUndoHistory.done,
+      emptyBranch,
+      null,
+      0,
+      -1,
+    )
+    tr.setMeta(HISTORY_PLUGIN_KEY, {
+      redo: false,
+      historyState: trimmedHistoryState,
+    })
+    tr.setMeta(AGENT_EDIT_META_KEY, true)
+    editor.view.dispatch(tr)
+  } catch (error) {
+    console.warn('[WordOps] Failed to clear ProseMirror redo branch after rollback:', error)
+  }
 }
 
 export interface WordBatchRollbackTracker {
@@ -1450,6 +1705,7 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   const tryUndo = (): boolean | null => {
     if (typeof editor.commands?.undo !== 'function') return null
     try {
+      const preUndoUndone = getWordHistoryPluginState(editor)?.undone ?? null
       const currentUndoDepth = tracker.initialUndoDepth !== null
         ? getWordUndoDepth(editor)
         : null
@@ -1469,6 +1725,7 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
         }
         if (editor.commands.undo() === false) return false
       }
+      clearWordRedoBranch(editor, preUndoUndone)
       restoreWordSelection(editor, tracker.initialSelection)
       return true
     } catch {
@@ -1807,6 +2064,7 @@ export function formatWordTextEnhanced(
   let from: number | null = null
   let to: number | null = null
   let targetBlockIndex: number | undefined
+  let targetObstacles: WordInlineObstacle[] = []
 
   if (command.search) {
     const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
@@ -1829,6 +2087,7 @@ export function formatWordTextEnhanced(
       from = candidates[occ - 1].from
       to = candidates[occ - 1].to
       targetBlockIndex = candidates[occ - 1].blockIndex
+      targetObstacles = candidates[occ - 1].obstacles
     } else if (candidates.length > 1) {
       return {
         success: false,
@@ -1845,6 +2104,7 @@ export function formatWordTextEnhanced(
       from = candidates[0].from
       to = candidates[0].to
       targetBlockIndex = candidates[0].blockIndex
+      targetObstacles = candidates[0].obstacles
     }
   } else if (typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)) {
     const idx = Math.floor(command.blockIndex)
@@ -1855,13 +2115,20 @@ export function formatWordTextEnhanced(
     from = block.contentFrom
     to = block.contentTo
     targetBlockIndex = block.blockIndex
+    targetObstacles = block.obstacles ?? []
   } else if (typeof editor.state?.selection?.from === 'number' && typeof editor.state?.selection?.to === 'number') {
     from = editor.state.selection.from
     to = editor.state.selection.to
+    targetObstacles = blocks.flatMap((b) => b.obstacles ?? [])
   }
 
   if (from === null || to === null) {
     return { success: false, changed: false, error: 'No target range specified for format_text' }
+  }
+
+  const overlappingObstacles = findOverlappingInlineObstacles(targetObstacles, from, to)
+  if (overlappingObstacles.length > 0) {
+    return buildInlineObstacleRejection('formatText', targetBlockIndex, overlappingObstacles)
   }
 
   const prevSelection = snapshotWordSelection(editor)
