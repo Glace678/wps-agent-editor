@@ -71,6 +71,7 @@ export interface AgentEditCommand {
   runId?: string
   agentId?: string
   agentName?: string
+  targetPath?: string
   baseRevision?: number
 }
 
@@ -218,7 +219,32 @@ export interface DocumentOperationResult {
   changed?: boolean
   content?: string
   error?: string
+  errorCode?: string
+  rollbackToken?: string
   [key: string]: unknown
+}
+
+export type FileRole = 'read_only_source' | 'write_target'
+
+export type FileExecutionStatus = 'planned' | 'applied' | 'failed' | 'skipped' | 'rolled_back'
+
+export interface FileExecutionEntry {
+  pathKey: string
+  path: string
+  role: FileRole
+  status: FileExecutionStatus
+  baseRevision?: string
+  newRevision?: string
+  rollbackToken?: string
+  errorCode?: string
+  errorMessage?: string
+  postCommitWarnings?: string[]
+}
+
+export interface ExecutionLedger {
+  runId: string
+  partialSuccess: boolean
+  entries: FileExecutionEntry[]
 }
 
 export type DocumentEditResult = DocumentOperationResult

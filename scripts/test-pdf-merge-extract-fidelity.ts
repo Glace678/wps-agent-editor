@@ -741,13 +741,622 @@ function testEphemeralExtractPagesFidelity(): void {
   }
 }
 
+function buildRichFormMetadataOutlinePdf(saveOptions = ''): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const labels = ['Alpha 100', 'Beta 200', 'Gamma 300']
+    const pageRefs: Array<InstanceType<typeof mupdf.PDFObject>> = []
+
+    for (const label of labels) {
+      const page = own(
+        doc.addPage(
+          [0, 0, 300, 400],
+          0,
+          { Font: { F1: font } },
+          `BT /F1 14 Tf 36 340 Td (${label}) Tj ET`,
+        ),
+      )
+      doc.insertPage(-1, page)
+    }
+    for (let i = 0; i < labels.length; i += 1) {
+      pageRefs.push(own(doc.findPage(i)))
+    }
+
+    // 1. Cross-page parent field SharedCustomerName with 3 widgets across pages 0, 1, 2.
+    const sharedParent = own(doc.addObject(own(doc.newDictionary())))
+    sharedParent.put('FT', own(doc.newName('Tx')))
+    sharedParent.put('T', own(doc.newString('SharedCustomerName')))
+    sharedParent.put('V', own(doc.newString('Acme Corp')))
+    sharedParent.put('DA', own(doc.newString('/Helv 12 Tf 0 g')))
+
+    const sharedKids = own(doc.newArray())
+    const pageAnnots: Array<InstanceType<typeof mupdf.PDFObject>> = pageRefs.map(() => own(doc.newArray()))
+    for (let i = 0; i < 3; i += 1) {
+      const widget = own(doc.addObject(own(doc.newDictionary())))
+      widget.put('Type', own(doc.newName('Annot')))
+      widget.put('Subtype', own(doc.newName('Widget')))
+      const rect = own(doc.newArray())
+      rect.push(own(doc.newInteger(36)))
+      rect.push(own(doc.newInteger(260)))
+      rect.push(own(doc.newInteger(220)))
+      rect.push(own(doc.newInteger(284)))
+      widget.put('Rect', rect)
+      widget.put('P', pageRefs[i]!)
+      widget.put('Parent', sharedParent)
+      sharedKids.push(widget)
+      pageAnnots[i]!.push(widget)
+    }
+    sharedParent.put('Kids', sharedKids)
+
+    // 2. Same-page multi-widget group on page 0.
+    const groupParent = own(doc.addObject(own(doc.newDictionary())))
+    groupParent.put('FT', own(doc.newName('Btn')))
+    groupParent.put('Ff', own(doc.newInteger(49152)))
+    groupParent.put('T', own(doc.newString('Page0ChoiceGroup')))
+    groupParent.put('V', own(doc.newName('OptA')))
+    const groupKids = own(doc.newArray())
+    for (let k = 0; k < 2; k += 1) {
+      const child = own(doc.addObject(own(doc.newDictionary())))
+      child.put('Type', own(doc.newName('Annot')))
+      child.put('Subtype', own(doc.newName('Widget')))
+      const rect = own(doc.newArray())
+      rect.push(own(doc.newInteger(36 + k * 40)))
+      rect.push(own(doc.newInteger(210)))
+      rect.push(own(doc.newInteger(56 + k * 40)))
+      rect.push(own(doc.newInteger(230)))
+      child.put('Rect', rect)
+      child.put('P', pageRefs[0]!)
+      child.put('Parent', groupParent)
+      groupKids.push(child)
+      pageAnnots[0]!.push(child)
+    }
+    groupParent.put('Kids', groupKids)
+
+    // 3. Standalone terminal widget on page 0 (no /Parent).
+    const standalone = own(doc.addObject(own(doc.newDictionary())))
+    standalone.put('Type', own(doc.newName('Annot')))
+    standalone.put('Subtype', own(doc.newName('Widget')))
+    standalone.put('FT', own(doc.newName('Tx')))
+    standalone.put('T', own(doc.newString('Page0Standalone')))
+    standalone.put('V', own(doc.newString('Solo Value')))
+    const soloRect = own(doc.newArray())
+    soloRect.push(own(doc.newInteger(36)))
+    soloRect.push(own(doc.newInteger(160)))
+    soloRect.push(own(doc.newInteger(220)))
+    soloRect.push(own(doc.newInteger(184)))
+    standalone.put('Rect', soloRect)
+    standalone.put('P', pageRefs[0]!)
+    pageAnnots[0]!.push(standalone)
+
+    for (let i = 0; i < 3; i += 1) {
+      pageRefs[i]!.put('Annots', pageAnnots[i]!)
+    }
+
+    const root = own(doc.getTrailer().get('Root'))
+
+    // /AcroForm
+    const acroForm = own(doc.addObject(own(doc.newDictionary())))
+    const fields = own(doc.newArray())
+    fields.push(sharedParent)
+    fields.push(groupParent)
+    fields.push(standalone)
+    acroForm.put('Fields', fields)
+    acroForm.put('DA', own(doc.newString('/Helv 10 Tf 0 g')))
+    acroForm.put('NeedAppearances', own(doc.newBoolean(true)))
+    const dr = own(doc.newDictionary())
+    const drFonts = own(doc.newDictionary())
+    drFonts.put('Helv', font)
+    dr.put('Font', drFonts)
+    acroForm.put('DR', dr)
+    root.put('AcroForm', acroForm)
+
+    // /Info
+    const info = own(doc.addObject(own(doc.newDictionary())))
+    info.put('Title', own(doc.newString('Quarterly Financial Report')))
+    info.put('Author', own(doc.newString('WAE Test Suite')))
+    own(doc.getTrailer()).put('Info', info)
+
+    // XMP /Metadata stream
+    const xmpXml = [
+      '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+      '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+      '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+      '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">',
+      '<dc:title>Quarterly Financial Report XMP</dc:title>',
+      '</rdf:Description>',
+      '</rdf:RDF>',
+      '</x:xmpmeta>',
+      '<?xpacket end="w"?>',
+    ].join('\n')
+    const metaDict = own(doc.newDictionary())
+    metaDict.put('Type', own(doc.newName('Metadata')))
+    metaDict.put('Subtype', own(doc.newName('XML')))
+    const metaStream = own(doc.addStream(xmpXml, metaDict))
+    root.put('Metadata', metaStream)
+
+    // /Outlines (3 top-level bookmarks pointing to pages 0, 1, 2)
+    const outlinesRoot = own(doc.addObject(own(doc.newDictionary())))
+    outlinesRoot.put('Type', own(doc.newName('Outlines')))
+    const bookmarkTitles = ['Page 1 Alpha', 'Page 2 Beta', 'Page 3 Gamma']
+    const bookmarkRefs = bookmarkTitles.map(() => own(doc.addObject(own(doc.newDictionary()))))
+    for (let i = 0; i < bookmarkRefs.length; i += 1) {
+      const bm = bookmarkRefs[i]!
+      bm.put('Title', own(doc.newString(bookmarkTitles[i]!)))
+      bm.put('Parent', outlinesRoot)
+      if (i > 0) {
+        bm.put('Prev', bookmarkRefs[i - 1]!)
+      }
+      if (i + 1 < bookmarkRefs.length) {
+        bm.put('Next', bookmarkRefs[i + 1]!)
+      }
+      const dest = own(doc.newArray())
+      dest.push(pageRefs[i]!)
+      dest.push(own(doc.newName('Fit')))
+      bm.put('Dest', dest)
+    }
+    outlinesRoot.put('First', bookmarkRefs[0]!)
+    outlinesRoot.put('Last', bookmarkRefs[bookmarkRefs.length - 1]!)
+    outlinesRoot.put('Count', own(doc.newInteger(bookmarkRefs.length)))
+    root.put('Outlines', outlinesRoot)
+
+    const buf = own(doc.saveToBuffer(saveOptions))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function inspectXrefPagesAndLeaks(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  rawBytes: ArrayBuffer,
+  forbiddenTexts: readonly string[],
+): { pageObjectCount: number; leakedTexts: string[] } {
+  let pageObjectCount = 0
+  const leaked = new Set<string>()
+  const decoder = new TextDecoder('latin1')
+
+  const rawText = decoder.decode(new Uint8Array(rawBytes))
+  for (const needle of forbiddenTexts) {
+    if (rawText.includes(needle)) {
+      leaked.add(`raw:${needle}`)
+    }
+  }
+
+  const objCount = doc.countObjects()
+  for (let objNum = 1; objNum < objCount; objNum += 1) {
+    withPdfHandles((own) => {
+      const obj = own(doc.newIndirect(objNum))
+      if (obj.isNull()) {
+        return
+      }
+      if (obj.isDictionary()) {
+        const typeObj = own(obj.get('Type'))
+        if (typeObj.isName() && typeObj.asName() === 'Page') {
+          pageObjectCount += 1
+        }
+      }
+      const repr = obj.toString()
+      for (const needle of forbiddenTexts) {
+        if (repr.includes(needle)) {
+          leaked.add(`obj(${objNum}):${needle}`)
+        }
+      }
+      if (obj.isStream()) {
+        const streamBuf = own(obj.readStream())
+        const streamText = decoder.decode(streamBuf.asUint8Array())
+        for (const needle of forbiddenTexts) {
+          if (streamText.includes(needle)) {
+            leaked.add(`stream(${objNum}):${needle}`)
+          }
+        }
+      }
+    })
+  }
+
+  return { pageObjectCount, leakedTexts: Array.from(leaked) }
+}
+
+function assertSinglePageRichExtractFidelity(
+  exportedBytes: ArrayBuffer,
+  label: string,
+  userPwd?: string,
+): void {
+  withPdfHandles((own) => {
+    const reopened = own(new mupdf.PDFDocument(new Uint8Array(exportedBytes)))
+    if (userPwd) {
+      assert.equal(reopened.needsPassword(), true, `${label}: expected encrypted export`)
+      assert.ok(reopened.authenticatePassword(userPwd) > 0, `${label}: password authentication failed`)
+    } else {
+      assert.equal(reopened.needsPassword(), false, `${label}: expected unencrypted export`)
+    }
+
+    assert.equal(reopened.countPages(), 1, `${label}: logical page count must be 1`)
+    const xrefCheck = inspectXrefPagesAndLeaks(reopened, exportedBytes, ['Beta 200', 'Gamma 300'])
+    assert.equal(xrefCheck.pageObjectCount, 1, `${label}: total /Type /Page xref objects must be 1`)
+    assert.deepEqual(xrefCheck.leakedTexts, [], `${label}: exported PDF must not leak unexported page text`)
+
+    const page0Text = own(own(reopened.loadPage(0)).toStructuredText('')).asText()
+    assert.ok(page0Text.includes('Alpha 100'), `${label}: exported page 0 text must be preserved`)
+
+    // Verify /Info Title
+    const info = own(own(reopened.getTrailer()).get('Info'))
+    assert.equal(info.isDictionary(), true, `${label}: trailer /Info must exist`)
+    const titleObj = own(info.get('Title'))
+    assert.equal(titleObj.isString(), true, `${label}: /Info /Title must be a string`)
+    assert.equal(titleObj.asString(), 'Quarterly Financial Report', `${label}: /Info /Title must match`)
+
+    // Verify XMP /Metadata
+    const root = own(own(reopened.getTrailer()).get('Root'))
+    assert.equal(root.isDictionary(), true, `${label}: /Root must exist`)
+    const metaObj = own(root.get('Metadata'))
+    assert.equal(metaObj.isStream(), true, `${label}: /Root /Metadata stream must exist`)
+    const metaText = new TextDecoder('utf-8').decode(own(metaObj.readStream()).asUint8Array())
+    assert.ok(
+      metaText.includes('Quarterly Financial Report XMP'),
+      `${label}: XMP /Metadata content must match`,
+    )
+
+    // Verify /Outlines retains page 0 bookmark and no invalid destinations
+    const outline = reopened.loadOutline() as Array<{ title?: string; page?: number }> | null
+    assert.ok(Array.isArray(outline) && outline.length === 1, `${label}: expected 1 surviving outline item`)
+    assert.equal(outline[0]!.title, 'Page 1 Alpha', `${label}: outline title must match page 0 bookmark`)
+    assert.equal(outline[0]!.page, 0, `${label}: outline must point to exported page 0`)
+
+    // Collect page 0 widget indirect numbers
+    const page0Obj = own(reopened.findPage(0))
+    const page0Annots = own(page0Obj.get('Annots'))
+    assert.equal(page0Annots.isArray(), true, `${label}: page 0 /Annots must be an array`)
+    const page0AnnotIndirects = new Set<number>()
+    for (let i = 0; i < page0Annots.length; i += 1) {
+      const a = own(page0Annots.get(i))
+      assert.equal(a.isIndirect(), true, `${label}: page 0 annot ${i} must be indirect`)
+      page0AnnotIndirects.add(a.asIndirect())
+    }
+    assert.equal(page0AnnotIndirects.size, 4, `${label}: page 0 must have 4 widgets (1 shared + 2 group + 1 standalone)`)
+
+    // Verify /Root /AcroForm and filtered /Fields
+    const acroForm = own(root.get('AcroForm'))
+    assert.equal(acroForm.isDictionary(), true, `${label}: /Root /AcroForm must exist`)
+    const fields = own(acroForm.get('Fields'))
+    assert.equal(fields.isArray(), true, `${label}: /AcroForm /Fields must be an array`)
+    assert.equal(fields.length, 3, `${label}: expected 3 top-level fields (SharedCustomerName, Page0ChoiceGroup, Page0Standalone)`)
+
+    const fieldsByName = new Map<string, InstanceType<typeof mupdf.PDFObject>>()
+    for (let i = 0; i < fields.length; i += 1) {
+      const f = own(fields.get(i))
+      assert.equal(f.isDictionary(), true, `${label}: field ${i} must be a dict`)
+      const nameObj = own(f.get('T'))
+      assert.equal(nameObj.isString(), true, `${label}: field ${i} must have /T name`)
+      fieldsByName.set(nameObj.asString(), f)
+    }
+
+    const sharedField = fieldsByName.get('SharedCustomerName')
+    assert.ok(sharedField, `${label}: SharedCustomerName field must exist`)
+    assert.equal(own(sharedField.get('V')).asString(), 'Acme Corp', `${label}: SharedCustomerName /V must be preserved`)
+    const sharedKids = own(sharedField.get('Kids'))
+    assert.equal(sharedKids.isArray(), true, `${label}: SharedCustomerName /Kids must be an array`)
+    assert.equal(sharedKids.length, 1, `${label}: SharedCustomerName /Kids must contain only page 0 widget`)
+    const sharedKid0 = own(sharedKids.get(0))
+    assert.equal(sharedKid0.isIndirect(), true)
+    assert.equal(page0AnnotIndirects.has(sharedKid0.asIndirect()), true, `${label}: SharedCustomerName kid must be on page 0`)
+    assert.equal(
+      own(sharedKid0.get('Parent')).asIndirect(),
+      sharedField.asIndirect(),
+      `${label}: SharedCustomerName kid /Parent must point to rebuilt parent`,
+    )
+
+    const groupField = fieldsByName.get('Page0ChoiceGroup')
+    assert.ok(groupField, `${label}: Page0ChoiceGroup field must exist`)
+    assert.equal(own(groupField.get('V')).asName(), 'OptA', `${label}: Page0ChoiceGroup /V must be preserved`)
+    const groupKids = own(groupField.get('Kids'))
+    assert.equal(groupKids.isArray(), true)
+    assert.equal(groupKids.length, 2, `${label}: Page0ChoiceGroup must keep both same-page kids`)
+    for (let k = 0; k < 2; k += 1) {
+      const kid = own(groupKids.get(k))
+      assert.equal(page0AnnotIndirects.has(kid.asIndirect()), true, `${label}: group kid ${k} must be on page 0`)
+      assert.equal(own(kid.get('Parent')).asIndirect(), groupField.asIndirect(), `${label}: group kid ${k} /Parent must point to groupField`)
+    }
+
+    const soloField = fieldsByName.get('Page0Standalone')
+    assert.ok(soloField, `${label}: Page0Standalone field must exist`)
+    assert.equal(own(soloField.get('V')).asString(), 'Solo Value', `${label}: Page0Standalone /V must be preserved`)
+    assert.equal(page0AnnotIndirects.has(soloField.asIndirect()), true, `${label}: Page0Standalone must be on page 0`)
+  })
+}
+
+function testCrossPageWidgetLeakAndStructurePreservation(): void {
+  const userPwd = 'acro-user-pwd'
+  const ownerPwd = 'acro-owner-pwd'
+
+  // 1. Unencrypted single-page extract via both extractPages and extractPagesFromBuffer.
+  {
+    const rawPdf = buildRichFormMetadataOutlinePdf()
+    const state = openState(rawPdf, 'rich-acroform-unencrypted')
+    try {
+      const viaState = extractPages(state, [0])
+      assertSinglePageRichExtractFidelity(viaState.data, 'unencrypted extractPages([0])')
+
+      const viaBuffer = extractPagesFromBuffer(rawPdf, [0])
+      assertSinglePageRichExtractFidelity(viaBuffer.data, 'unencrypted extractPagesFromBuffer([0])')
+
+      // 2. Two-page extract [0, 1]: both widgets under SharedCustomerName must share the same rebuilt parent.
+      const twoPage = extractPages(state, [0, 1])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(twoPage.data)))
+        assert.equal(reopened.countPages(), 2, 'two-page extract must have 2 logical pages')
+        const xrefCheck = inspectXrefPagesAndLeaks(reopened, twoPage.data, ['Gamma 300'])
+        assert.equal(xrefCheck.pageObjectCount, 2, 'two-page extract must have exactly 2 /Type /Page objects')
+        assert.deepEqual(xrefCheck.leakedTexts, [], 'two-page extract must not leak page 3 text')
+
+        const root = own(own(reopened.getTrailer()).get('Root'))
+        const acroForm = own(root.get('AcroForm'))
+        const fields = own(acroForm.get('Fields'))
+        let sharedField: InstanceType<typeof mupdf.PDFObject> | null = null
+        for (let i = 0; i < fields.length; i += 1) {
+          const f = own(fields.get(i))
+          const t = own(f.get('T'))
+          if (t.isString() && t.asString() === 'SharedCustomerName') {
+            sharedField = f
+            break
+          }
+        }
+        assert.ok(sharedField, 'two-page extract must retain SharedCustomerName')
+        const kids = own(sharedField.get('Kids'))
+        assert.equal(kids.isArray(), true)
+        assert.equal(kids.length, 2, 'SharedCustomerName must have 2 kids for pages [0, 1]')
+        const kid0Parent = own(own(kids.get(0)).get('Parent')).asIndirect()
+        const kid1Parent = own(own(kids.get(1)).get('Parent')).asIndirect()
+        assert.equal(kid0Parent, sharedField.asIndirect(), 'kid 0 must point to rebuilt shared parent')
+        assert.equal(kid1Parent, sharedField.asIndirect(), 'kid 1 must point to the exact same rebuilt shared parent')
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // 3. AES-256 encrypted (copy=true) single-page extract via both extractPages and extractPagesFromBuffer.
+  {
+    const encPdf = buildRichFormMetadataOutlinePdf(
+      `encrypt=aes-256,user-password=${userPwd},owner-password=${ownerPwd},permissions=52`,
+    )
+    const state = openState(encPdf, 'rich-acroform-encrypted', { userPwd })
+    try {
+      const viaState = extractPages(state, [0])
+      assertSinglePageRichExtractFidelity(viaState.data, 'encrypted extractPages([0])', userPwd)
+
+      const viaBuffer = extractPagesFromBuffer(encPdf, [0], { encrypted: true, password: userPwd })
+      assertSinglePageRichExtractFidelity(viaBuffer.data, 'encrypted extractPagesFromBuffer([0])', userPwd)
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // 4. Malformed self-loop /Parent on a Widget must not infinite-loop or crash in either path.
+  {
+    const buildSelfLoopPdf = (saveOptions = ''): ArrayBuffer => withPdfHandles((own) => {
+      const doc = own(new mupdf.PDFDocument())
+      const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+      for (const label of ['Loop Page 0', 'Loop Page 1']) {
+        const page = own(
+          doc.addPage(
+            [0, 0, 300, 400],
+            0,
+            { Font: { F1: font } },
+            `BT /F1 14 Tf 36 340 Td (${label}) Tj ET`,
+          ),
+        )
+        doc.insertPage(-1, page)
+      }
+      const page0 = own(doc.findPage(0))
+      const selfLoopWidget = own(doc.addObject(own(doc.newDictionary())))
+      selfLoopWidget.put('Type', own(doc.newName('Annot')))
+      selfLoopWidget.put('Subtype', own(doc.newName('Widget')))
+      selfLoopWidget.put('FT', own(doc.newName('Tx')))
+      selfLoopWidget.put('T', own(doc.newString('SelfLoopField')))
+      const rect = own(doc.newArray())
+      rect.push(own(doc.newInteger(20)))
+      rect.push(own(doc.newInteger(20)))
+      rect.push(own(doc.newInteger(120)))
+      rect.push(own(doc.newInteger(40)))
+      selfLoopWidget.put('Rect', rect)
+      selfLoopWidget.put('P', page0)
+      selfLoopWidget.put('Parent', selfLoopWidget)
+
+      const annots = own(doc.newArray())
+      annots.push(selfLoopWidget)
+      page0.put('Annots', annots)
+
+      const root = own(doc.getTrailer().get('Root'))
+      const acroForm = own(doc.addObject(own(doc.newDictionary())))
+      const fields = own(doc.newArray())
+      fields.push(selfLoopWidget)
+      acroForm.put('Fields', fields)
+      root.put('AcroForm', acroForm)
+
+      const buf = own(doc.saveToBuffer(saveOptions))
+      return Uint8Array.from(buf.asUint8Array()).buffer
+    })
+
+    const openRawState = (pdfBytes: ArrayBuffer, label: string, pwd?: string): OpenDocumentState => {
+      const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+      if (pwd) {
+        assert.ok(doc.authenticatePassword(pwd) > 0, `${label}: authentication failed`)
+      }
+      return {
+        documentId: `test-${label}`,
+        document: doc,
+        encrypted: Boolean(pwd),
+        authenticated: true,
+        ...(pwd ? { password: pwd } : {}),
+        journalEnabled: false,
+        savedJournalPosition: 0,
+        fonts: new PdfFontLruCache(),
+        fontDescriptors: new Map(),
+      }
+    }
+
+    const unencLoop = buildSelfLoopPdf()
+    const unencBufOut = extractPagesFromBuffer(unencLoop, [0])
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(unencBufOut.data)))
+      assert.equal(reopened.countPages(), 1, 'self-loop unencrypted buffer extract must produce 1 page')
+    })
+    const unencState = openRawState(unencLoop, 'self-loop-unencrypted')
+    try {
+      const out = extractPages(unencState, [0])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(out.data)))
+        assert.equal(reopened.countPages(), 1, 'self-loop unencrypted extract must produce 1 page')
+      })
+    } finally {
+      destroyState(unencState)
+    }
+
+    const encLoop = buildSelfLoopPdf(
+      `encrypt=aes-256,user-password=${userPwd},owner-password=${ownerPwd},permissions=52`,
+    )
+    const encBufOut = extractPagesFromBuffer(encLoop, [0], { encrypted: true, password: userPwd })
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(encBufOut.data)))
+      assert.ok(reopened.authenticatePassword(userPwd) > 0)
+      assert.equal(reopened.countPages(), 1, 'self-loop encrypted buffer extract must produce 1 page')
+    })
+    const encState = openRawState(encLoop, 'self-loop-encrypted', userPwd)
+    try {
+      const out = extractPages(encState, [0])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(out.data)))
+        assert.ok(reopened.authenticatePassword(userPwd) > 0)
+        assert.equal(reopened.countPages(), 1, 'self-loop encrypted extract must produce 1 page')
+      })
+    } finally {
+      destroyState(encState)
+    }
+  }
+}
+
+function testMergeEncryptionAndPermissionGates(): void {
+  const destBase = createMultiPagePdf(['Destination Page 1'])
+  const destState = openState(destBase, 'merge-security-dest')
+  try {
+    const initialPages = destState.document.countPages()
+    const initialEnc = destState.document.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase() ?? ''
+    const initialJournal = destState.document.getJournal()
+
+    // 1. [1A Owner-Only Deny-All]: AES-256 owner-password-only with permissions=0
+    //    needsPassword() returns false, so mergePdf must reject via META_ENCRYPTION.
+    const denyAllOwner = `o-${crypto.randomUUID().slice(0, 8)}`
+    const ownerDenyAllBytes = createMultiPagePdf(
+      ['Page 1 Secret Content: Alpha 100'],
+      `encrypt=aes-256,owner-password=${denyAllOwner},permissions=0`,
+    )
+    withPdfHandles((own) => {
+      const probe = own(new mupdf.PDFDocument(new Uint8Array(ownerDenyAllBytes)))
+      assert.equal(probe.needsPassword(), false, 'owner-only deny-all PDF opens without user password')
+      assert.equal(probe.hasPermission('copy'), false, 'owner-only deny-all PDF denies copy')
+      assert.equal(probe.hasPermission('assemble'), false, 'owner-only deny-all PDF denies assemble')
+    })
+    assert.throws(
+      () => {
+        withOperation(destState, 'Merge owner-only deny-all PDF', () => {
+          mergePdf(destState, ownerDenyAllBytes)
+        })
+      },
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'password-required',
+      'owner-only deny-all encrypted PDF must be rejected with password-required',
+    )
+    assert.equal(destState.document.countPages(), initialPages, 'rejected deny-all merge must not add pages')
+    assert.equal(
+      destState.document.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase() ?? '',
+      initialEnc,
+      'rejected deny-all merge must not alter destination encryption metadata',
+    )
+    assert.deepEqual(
+      destState.document.getJournal(),
+      initialJournal,
+      'rejected deny-all merge must leave undo journal unchanged',
+    )
+
+    // 2. Owner-password-only with permissions=-1 (all permissions granted):
+    //    must still be rejected to prevent silent plaintext downgrade.
+    const allowAllOwner = `o-${crypto.randomUUID().slice(0, 8)}`
+    const ownerAllowAllBytes = createMultiPagePdf(
+      ['Owner Allow-All Secret Page'],
+      `encrypt=aes-256,owner-password=${allowAllOwner},permissions=-1`,
+    )
+    withPdfHandles((own) => {
+      const probe = own(new mupdf.PDFDocument(new Uint8Array(ownerAllowAllBytes)))
+      assert.equal(probe.needsPassword(), false, 'owner-only allow-all PDF opens without user password')
+      assert.equal(probe.hasPermission('copy'), true, 'owner-only allow-all PDF grants copy')
+      assert.equal(probe.hasPermission('assemble'), true, 'owner-only allow-all PDF grants assemble')
+    })
+    assert.throws(
+      () => {
+        withOperation(destState, 'Merge owner-only allow-all PDF', () => {
+          mergePdf(destState, ownerAllowAllBytes)
+        })
+      },
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'password-required',
+      'owner-only allow-all encrypted PDF must be rejected to prevent silent plaintext downgrade',
+    )
+    assert.equal(destState.document.countPages(), initialPages, 'rejected allow-all merge must not add pages')
+    assert.deepEqual(
+      destState.document.getJournal(),
+      initialJournal,
+      'rejected allow-all merge must leave undo journal unchanged',
+    )
+  } finally {
+    destroyState(destState)
+  }
+
+  // 3. Target document with annotate=true but assemble=false (permissions=32):
+  //    mergePdf must fail closed with annotation-denied and leave target untouched.
+  const targetOwner = `o-${crypto.randomUUID().slice(0, 8)}`
+  const assembleDeniedTargetBytes = createMultiPagePdf(
+    ['Target Annotate-Only Page'],
+    `encrypt=aes-256,owner-password=${targetOwner},permissions=32`,
+  )
+  const plainSourceBytes = createMultiPagePdf(['Plain Source Page'])
+  const targetState = openState(assembleDeniedTargetBytes, 'merge-target-assemble-denied', {
+    ownerPasswordOnly: true,
+  })
+  try {
+    assert.equal(targetState.document.hasPermission('annotate'), true, 'permissions=32 must allow annotate')
+    assert.equal(targetState.document.hasPermission('assemble'), false, 'permissions=32 must deny assemble')
+    const targetPagesBefore = targetState.document.countPages()
+    const targetJournalBefore = targetState.document.getJournal()
+    assert.throws(
+      () => {
+        withOperation(targetState, 'Merge into assemble-denied target', () => {
+          mergePdf(targetState, plainSourceBytes)
+        })
+      },
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'assemble-denied',
+      'mergePdf must reject when destination document lacks assemble permission',
+    )
+    assert.equal(
+      targetState.document.countPages(),
+      targetPagesBefore,
+      'rejected target assemble-denied merge must not add pages',
+    )
+    assert.deepEqual(
+      targetState.document.getJournal(),
+      targetJournalBefore,
+      'rejected target assemble-denied merge must leave undo journal unchanged',
+    )
+  } finally {
+    destroyState(targetState)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
+  testMergeEncryptionAndPermissionGates()
   testSelfMergeUuidDeduplication()
   testUnencryptedExtractPagesFidelity()
   testEncryptedExtractPagesFidelity()
   testEphemeralExtractPagesFidelity()
+  testCrossPageWidgetLeakAndStructurePreservation()
   console.log('PDF merge/extract annotation & encryption fidelity tests passed.')
 }
 

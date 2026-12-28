@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
   documentBridge,
+  setDocumentBridgeModuleLoadersForTesting,
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
@@ -16,7 +17,12 @@ import {
 import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
-import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createAgentCommandHandler,
+  createExecutionLedger,
+  recordLedgerEntry,
+  rollbackLedgerFile,
+} from '../src/lightweight-office/agent/useAgentBridge'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
@@ -7106,6 +7112,424 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyMultiTargetRunBindingsExecutionLedgerAndRollback(): Promise<void> {
+  const runId = 'multi-target-ledger-run'
+  const fileA = '/tmp/wae-multi/doc-a.md'
+  const fileB = '/tmp/wae-multi/doc-b.md'
+  const fileC = '/tmp/wae-multi/doc-c.md'
+  const deckPath = '/tmp/wae-multi/slides.pptx'
+
+  // 1. Mount Tab A, begin run on A, and bind additional target B for the same run.
+  documentBridge.setPlainText('Initial A content', fileA)
+  documentBridge.beginRun(runId, fileA)
+  documentBridge.bindRunTarget(runId, fileB)
+
+  const editA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Updated A',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated A content')
+  assert.ok(
+    typeof editA.rollbackToken === 'string' && editA.rollbackToken.startsWith('bridge-rb-'),
+    'applied active-tab text write must return a rollbackToken',
+  )
+
+  // 2. Active-tab per-file rollback restores exact pre-edit content.
+  const ledger = createExecutionLedger(runId)
+  recordLedgerEntry(ledger, {
+    path: fileA,
+    role: 'write_target',
+    status: 'applied',
+    baseRevision: '0',
+    newRevision: String(editA.revision ?? 1),
+    rollbackToken: editA.rollbackToken,
+  })
+  recordLedgerEntry(ledger, {
+    path: fileB,
+    role: 'write_target',
+    status: 'failed',
+    errorCode: 'REVISION_CONFLICT',
+    errorMessage: 'Document revision conflict',
+  })
+  recordLedgerEntry(ledger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'skipped',
+  })
+  assert.equal(ledger.partialSuccess, true, 'applied + failed/skipped must set partialSuccess=true')
+
+  const rolledBackA = await rollbackLedgerFile(ledger, fileA)
+  assert.equal(rolledBackA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Initial A content')
+  assert.equal(ledger.entries[0].status, 'rolled_back')
+
+  // 3. Switch active tab to B: targeting A returns STALE_DOCUMENT_TARGET while
+  // targeting B succeeds with its own independent generation and revision!
+  documentBridge.setPlainText('Initial B content', fileB)
+  const staleA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Should Fail',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a-stale',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleA.success, false)
+  assert.equal(staleA.stale, true)
+  assert.equal(staleA.error, 'STALE_DOCUMENT_TARGET')
+
+  const editB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial B',
+    replace: 'Updated B',
+    runId,
+    targetPath: fileB,
+    operationId: 'multi-op-b1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editB.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated B content')
+
+  // 4. Revision drift on B returns structured errorCode: 'REVISION_CONFLICT'.
+  documentBridge.markUserEdit()
+  const conflictB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Updated B',
+    replace: 'Drift Overwrite',
+    runId,
+    targetPath: fileB,
+    baseRevision: editB.revision,
+    operationId: 'multi-op-b-conflict',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(conflictB.success, false)
+  assert.equal(conflictB.errorCode, 'REVISION_CONFLICT')
+  assert.match(conflictB.error ?? '', /revision conflict/i)
+
+  // 5. Inactive file rollback routes through restoreInactiveFile callback.
+  const inactiveLedger = createExecutionLedger('inactive-rb-run')
+  recordLedgerEntry(inactiveLedger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'applied',
+    rollbackToken: 'hist-snap-v1',
+  })
+  const restoredCalls: Array<{ filePath: string; versionId: string }> = []
+  const rbInactive = await rollbackLedgerFile(inactiveLedger, fileC, {
+    restoreInactiveFile: async (filePath, versionId) => {
+      restoredCalls.push({ filePath, versionId })
+      return { success: true }
+    },
+  })
+  assert.equal(rbInactive.success, true)
+  assert.deepEqual(restoredCalls, [{ filePath: fileC, versionId: 'hist-snap-v1' }])
+  assert.equal(inactiveLedger.entries[0].status, 'rolled_back')
+
+  // 6. Presentation (.pptx) write explicitly returns READ_ONLY_PRESENTATION + errorCode.
+  documentBridge.setPresentation('Slide 1', deckPath)
+  documentBridge.bindRunTarget(runId, deckPath)
+  const pptWrite = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Slide 1',
+    replace: 'Hacked',
+    runId,
+    targetPath: deckPath,
+    operationId: 'multi-op-ppt',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(pptWrite.success, false)
+  assert.equal(pptWrite.errorCode, 'READ_ONLY_PRESENTATION')
+  assert.equal(pptWrite.error, 'READ_ONLY_PRESENTATION')
+
+  documentBridge.endRun(runId)
+  documentBridge.clear()
+}
+
+async function verifyLazyModuleLoadingAndRetryContracts(): Promise<void> {
+  const counts = {
+    documentPreview: 0,
+    wordDocumentOps: 0,
+    excelDocumentOps: 0,
+    virtualBatchState: 0,
+    excelDirty: 0,
+  }
+  const failOnce = {
+    documentPreview: false,
+    wordDocumentOps: false,
+    excelDocumentOps: false,
+    virtualBatchState: false,
+    excelDirty: false,
+  }
+
+  const installInstrumentedLoaders = (): void => {
+    setDocumentBridgeModuleLoadersForTesting({
+      documentPreview: async () => {
+        counts.documentPreview += 1
+        if (failOnce.documentPreview) {
+          failOnce.documentPreview = false
+          throw new Error('SIMULATED_PREVIEW_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/document-preview')
+      },
+      wordDocumentOps: async () => {
+        counts.wordDocumentOps += 1
+        if (failOnce.wordDocumentOps) {
+          failOnce.wordDocumentOps = false
+          throw new Error('SIMULATED_WORD_OPS_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/word-document-ops')
+      },
+      excelDocumentOps: async () => {
+        counts.excelDocumentOps += 1
+        if (failOnce.excelDocumentOps) {
+          failOnce.excelDocumentOps = false
+          throw new Error('SIMULATED_EXCEL_OPS_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/excel-document-ops')
+      },
+      virtualBatchState: async () => {
+        counts.virtualBatchState += 1
+        if (failOnce.virtualBatchState) {
+          failOnce.virtualBatchState = false
+          throw new Error('SIMULATED_VIRTUAL_BATCH_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/virtual-batch-state')
+      },
+      excelDirty: async () => {
+        counts.excelDirty += 1
+        if (failOnce.excelDirty) {
+          failOnce.excelDirty = false
+          throw new Error('SIMULATED_EXCEL_DIRTY_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/utils/excel-dirty')
+      },
+    })
+  }
+
+  try {
+    // 1. Plain-text operations must not load any Word/Excel/preview/batch/dirty modules.
+    installInstrumentedLoaders()
+    documentBridge.setPlainText('hello world', 'lazy-plain.txt', 'system')
+    documentBridge.beginRun('lazy-plain-run', 'lazy-plain.txt')
+    const plainRes = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'world',
+      replace: 'lazy',
+      runId: 'lazy-plain-run',
+    })
+    assert.equal((plainRes as { success: boolean }).success, true)
+    assert.deepEqual(counts, {
+      documentPreview: 0,
+      wordDocumentOps: 0,
+      excelDocumentOps: 0,
+      virtualBatchState: 0,
+      excelDirty: 0,
+    })
+    documentBridge.endRun('lazy-plain-run')
+
+    // 2. Preview load failure clears cache and succeeds on retry; second call hits cache.
+    failOnce.documentPreview = true
+    await assert.rejects(
+      documentBridge.preview({ action: 'replaceText', search: 'lazy', replace: 'cached' }),
+      /SIMULATED_PREVIEW_LOAD_FAILURE/,
+    )
+    assert.equal(counts.documentPreview, 1)
+    const previewOk = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'lazy',
+      replace: 'cached',
+    })
+    assert.equal(previewOk.canApply, true)
+    assert.equal(counts.documentPreview, 2)
+    await documentBridge.preview({
+      action: 'replaceText',
+      search: 'lazy',
+      replace: 'cached-again',
+    })
+    assert.equal(counts.documentPreview, 2, 'document-preview module promise must be cached after load')
+
+    // 3. Word ops load failure clears cache and retries cleanly; Word batch loads virtual-batch-state on demand.
+    const insertedHtml: string[] = []
+    const wordEditor = {
+      state: {
+        doc: {
+          content: { size: 10 },
+          textContent: 'Initial Word content',
+          descendants() {},
+        },
+        tr: {
+          insertText() {
+            return wordEditor.state.tr
+          },
+        },
+      },
+      view: {
+        dispatch() {},
+      },
+      commands: {
+        insertContent(html: string) {
+          insertedHtml.push(html)
+        },
+        insertContentAt(_pos: number, html: string) {
+          insertedHtml.push(html)
+        },
+      },
+    }
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'lazy-word.docx')
+    documentBridge.beginRun('lazy-word-run', 'lazy-word.docx')
+    failOnce.wordDocumentOps = true
+    const wordFail = await documentBridge.execute({
+      action: 'insertText',
+      text: 'First attempt',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordFail as { success: boolean }).success, false)
+    assert.match(String((wordFail as { error?: string }).error), /SIMULATED_WORD_OPS_LOAD_FAILURE/)
+    assert.equal(counts.wordDocumentOps, 1)
+
+    const wordRetry = await documentBridge.execute({
+      action: 'insertText',
+      text: 'Retry attempt',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordRetry as { success: boolean }).success, true)
+    assert.equal(counts.wordDocumentOps, 2)
+    assert.equal(counts.virtualBatchState, 0)
+    assert.deepEqual(insertedHtml, ['<p>Retry attempt</p>'])
+
+    // Cached word-document-ops reused on subsequent Word read.
+    const wordRead = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordRead as { success: boolean }).success, true)
+    assert.equal(counts.wordDocumentOps, 2)
+    documentBridge.endRun('lazy-word-run')
+
+    // 4. Excel locate() A1 parsing + failure/retry + execute() positionForCommand + markUserEdit() echo absorption.
+    const sheetData: Array<Array<{ v?: unknown; m?: string } | null>> = [
+      [{ v: 'Header', m: 'Header' }, { v: 10, m: '10' }],
+      [{ v: 'Row1', m: 'Row1' }, { v: 20, m: '20' }],
+    ]
+    const selections: Array<Array<{ row: [number, number]; column: [number, number] }>> = []
+    const workbook = {
+      getAllSheets() {
+        return [{ id: 'sheet-1', name: 'Summary', status: 1, data: sheetData }]
+      },
+      setCellValue(row: number, col: number, value: unknown) {
+        while (sheetData.length <= row) {
+          sheetData.push([])
+        }
+        sheetData[row][col] = { v: value, m: String(value ?? '') }
+      },
+      setSelection(ranges: Array<{ row: [number, number]; column: [number, number] }>) {
+        selections.push(ranges)
+      },
+      scroll() {},
+    }
+
+    documentBridge.setExcel(workbook as never, 'lazy-excel.xlsx')
+    documentBridge.beginRun('lazy-excel-run', 'lazy-excel.xlsx')
+
+    const excelEvents: DocumentEvent[] = []
+    const unsubscribeExcel = documentBridge.subscribeDocumentEvents((event) => {
+      excelEvents.push(event)
+    })
+
+    // 4a. Excel locate() failure clears cache and succeeds on retry with A1 parsing.
+    failOnce.excelDocumentOps = true
+    await assert.rejects(
+      documentBridge.locate({ position: { ref: 'Summary!B2' } }),
+      /SIMULATED_EXCEL_OPS_LOAD_FAILURE/,
+    )
+    assert.equal(counts.excelDocumentOps, 1)
+
+    const located = await documentBridge.locate({ position: { ref: 'Summary!B2' } })
+    assert.equal(located, true)
+    assert.equal(counts.excelDocumentOps, 2)
+    assert.deepEqual(selections[selections.length - 1], [{ row: [1, 1], column: [1, 1] }])
+    const locateEvent = excelEvents.find((event) => event.type === 'cursor-moved')
+    assert.deepEqual(locateEvent?.position, { sheet: 'Summary', row: 1, col: 1, ref: 'Summary!B2' })
+
+    // 4b. excel-dirty failure clears cache and retries cleanly; write preloads fingerprintExcelSheets for markUserEdit echo absorption.
+    failOnce.excelDirty = true
+    await assert.rejects(
+      documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'Summary!B2',
+        value: 99,
+        runId: 'lazy-excel-run',
+        operationId: 'lazy-excel-dirty-fail',
+      }),
+      /SIMULATED_EXCEL_DIRTY_LOAD_FAILURE/,
+    )
+    assert.equal(counts.excelDirty, 1)
+    assert.equal(sheetData[1][1]?.v, 20, 'workbook must not be mutated when excel-dirty fails to load')
+
+    const writeRes = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'Summary!B2',
+      value: 99,
+      runId: 'lazy-excel-run',
+      operationId: 'lazy-excel-write',
+    })
+    assert.equal((writeRes as { success: boolean }).success, true)
+    assert.equal(counts.excelDirty, 2)
+    assert.equal(counts.excelDocumentOps, 2, 'excel-document-ops must remain cached')
+    assert.equal(sheetData[1][1]?.v, 99)
+
+    const preparedEvent = excelEvents.find(
+      (event) => event.type === 'operation-prepared' && event.operationId === 'lazy-excel-write',
+    )
+    assert.deepEqual(preparedEvent?.position, { sheet: 'Summary', row: 1, col: 1, ref: 'B2' })
+
+    const revisionAfterWrite = documentBridge.getState().revision
+    // FortuneSheet async echo with unchanged content must be absorbed synchronously by markUserEdit().
+    documentBridge.markUserEdit()
+    assert.equal(
+      documentBridge.getState().revision,
+      revisionAfterWrite,
+      'markUserEdit() must absorb FortuneSheet async echo via preloaded fingerprintExcelSheets',
+    )
+
+    // Subsequent real user edit mutates sheet content and bumps revision.
+    sheetData[1][1] = { v: 100, m: '100' }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, revisionAfterWrite + 1)
+
+    // 4c. Batch edits load virtual-batch-state on demand and recover after load failure.
+    documentBridge.endRun('lazy-excel-run')
+    documentBridge.beginRun('lazy-excel-batch-run', 'lazy-excel.xlsx')
+    failOnce.virtualBatchState = true
+    const batchFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ action: 'setCellValue', ref: 'Summary!B1', value: 42 }],
+      runId: 'lazy-excel-batch-run',
+    })
+    assert.equal((batchFail as { success: boolean }).success, false)
+    assert.match(String((batchFail as { error?: string }).error), /SIMULATED_VIRTUAL_BATCH_LOAD_FAILURE/)
+    assert.equal(counts.virtualBatchState, 1)
+
+    const batchRetry = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ action: 'setCellValue', ref: 'Summary!B1', value: 42 }],
+      runId: 'lazy-excel-batch-run',
+    })
+    assert.equal((batchRetry as { success: boolean }).success, true)
+    assert.equal(counts.virtualBatchState, 2)
+    assert.equal(sheetData[0][1]?.v, 42)
+
+    unsubscribeExcel()
+    documentBridge.endRun('lazy-excel-batch-run')
+    documentBridge.clear()
+  } finally {
+    setDocumentBridgeModuleLoadersForTesting(null)
+    documentBridge.clear()
+  }
+}
+
 async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   const fallbackFace: SystemFontFace = {
     fontId: 'builtin:Helvetica',
@@ -7837,6 +8261,8 @@ async function main(): Promise<void> {
   await verifyPreviewCancelBarrierAndEndRunCleanup()
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
+  await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
+  await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
