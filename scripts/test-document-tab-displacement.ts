@@ -45,7 +45,27 @@ for (let i = 0; i < tabs.length; i++) {
   assert.equal(getTabTransformX(tabs[i].id, i, null, null, tabs, widths, 4), 0)
 }
 
-// 5. Reorder result matches visual placement
+// 5. Precomputed fromIndex / targetIndex parity with default scan
+for (let i = 0; i < tabs.length; i++) {
+  assert.equal(
+    getTabTransformX(tabs[i].id, i, 'tab-0', 'tab-2', tabs, widths, 4, 0, 2),
+    getTabTransformX(tabs[i].id, i, 'tab-0', 'tab-2', tabs, widths, 4),
+  )
+  assert.equal(
+    getTabTransformX(tabs[i].id, i, 'tab-3', 'tab-1', tabs, widths, 4, 3, 1),
+    getTabTransformX(tabs[i].id, i, 'tab-3', 'tab-1', tabs, widths, 4),
+  )
+  assert.equal(
+    getTabTransformX(tabs[i].id, i, 'tab-0', 'tab-2', tabs, widths, 4, -1, 2),
+    0,
+  )
+  assert.equal(
+    getTabTransformX(tabs[i].id, i, 'tab-0', 'tab-2', tabs, widths, 4, 0, -1),
+    0,
+  )
+}
+
+// 6. Reorder result matches visual placement
 const reorderedForward = reorderTabsById(tabs, 'tab-0', 'tab-2').map((t) => t.id)
 assert.deepEqual(reorderedForward, ['tab-1', 'tab-2', 'tab-0', 'tab-3'])
 
