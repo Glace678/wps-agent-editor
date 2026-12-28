@@ -174,7 +174,13 @@ for (const chunk of layoutChunks) {
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
       && source.includes('a.widowControl !== b$1.widowControl')
-      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers =')
+      && source.includes('this.detachedPageCache = /* @__PURE__ */ new Map();')
+      && source.includes('this.maxDetachedPageCacheSize = 16;')
+      && source.includes('this.detachedPageCache.clear();')
+      && source.includes('img.decoding = "async";')
+      && source.includes('const isAllowedBlobImageUrl = (src) => {')
+      && source.includes('.revokeMediaUrls(this.options?.mediaFiles);'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -196,7 +202,8 @@ for (const chunk of docxZipperChunks) {
       && source.includes('DOCX_UNZIP_CONCURRENCY = 4')
       && source.includes('runWithConcurrency(')
       && source.includes('readZipEntryBytesSync(')
-      && source.includes('this.zip = new import_jszip_min.default();'),
+      && source.includes('this.zip = new import_jszip_min.default();')
+      && source.includes('__superdoc_hydrated_blob_registry__'),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }
@@ -246,7 +253,9 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && source.includes('function resolveHydratedImageBlobUrl(')
+      && source.includes('__superdoc_hydrated_blob_registry__'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
