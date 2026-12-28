@@ -69,6 +69,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-cut-paste-and-formula-shift.mjs',
   'test-excel-dark-color-preservation.mjs',
   'test-excel-defined-names-cse-errors.ts',
+  'test-excel-defined-names-runtime.ts',
   'test-excel-dirty-fingerprint.mjs',
   'test-excel-features-roundtrip.ts',
   'test-excel-fill-regressions.mjs',

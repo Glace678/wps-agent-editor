@@ -302,8 +302,8 @@ export function resolveWorkbookMetadata(
   explicitDefinedNames?: XlsxDefinedName[],
 ): XlsxWorkbookMetadata | undefined {
   const carrier = extractWorkbookMetadataFromSheets(sheets)
-  const definedNames = explicitDefinedNames ?? explicitMetadata?.definedNames ?? carrier?.definedNames
-  const importedSheetNames = explicitMetadata?.importedSheetNames ?? carrier?.importedSheetNames
+  const definedNames = explicitDefinedNames ?? carrier?.definedNames ?? explicitMetadata?.definedNames
+  const importedSheetNames = carrier?.importedSheetNames ?? explicitMetadata?.importedSheetNames
   if (!definedNames?.length) return undefined
   return {
     definedNames,
