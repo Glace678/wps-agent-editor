@@ -77,6 +77,8 @@ interface PdfToolbarProps {
   layout: PdfPageLayout
   editMode: boolean
   editEnabled: boolean
+  canAnnotate?: boolean
+  canEdit?: boolean
   currentTool: PdfEditTool
   fontSize: number
   fontWeight: number
@@ -94,6 +96,7 @@ interface PdfToolbarProps {
   annotationsOpen?: boolean
   annotationCount?: number
   markupColor?: string
+  canSaveAs?: boolean
   canExport?: boolean
   onPrevPage: () => void
   onNextPage: () => void
@@ -360,6 +363,8 @@ export const PdfToolbar = memo(function PdfToolbar({
   layout,
   editMode,
   editEnabled,
+  canAnnotate = true,
+  canEdit = true,
   currentTool,
   fontSize,
   fontWeight,
@@ -377,6 +382,7 @@ export const PdfToolbar = memo(function PdfToolbar({
   annotationsOpen,
   annotationCount = 0,
   markupColor = PDF_MARKUP_COLORS[0],
+  canSaveAs,
   canExport = true,
   onPrevPage,
   onNextPage,
@@ -636,6 +642,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarTextTool')}
                 description={t('pdfViewer.toolbarTextToolDesc')}
                 pressed={currentTool === 'text'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-text"
                 onClick={() => onSetTool(currentTool === 'text' ? null : 'text')}
               >
@@ -647,6 +654,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarImageTool')}
                 description={t('pdfViewer.toolbarImageToolDesc')}
                 pressed={currentTool === 'image'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-image"
                 onClick={() => {
                   if (currentTool === 'image') {
@@ -667,6 +675,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarHighlightTool')}
                 description={t('pdfViewer.toolbarHighlightToolDesc')}
                 pressed={currentTool === 'highlight'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-highlight"
                 onClick={() => onSetTool(currentTool === 'highlight' ? null : 'highlight')}
               >
@@ -676,6 +685,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarUnderlineTool')}
                 description={t('pdfViewer.toolbarUnderlineToolDesc')}
                 pressed={currentTool === 'underline'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-underline"
                 onClick={() => onSetTool(currentTool === 'underline' ? null : 'underline')}
               >
@@ -685,6 +695,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarStrikeoutTool')}
                 description={t('pdfViewer.toolbarStrikeoutToolDesc')}
                 pressed={currentTool === 'strikeout'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-strikeout"
                 onClick={() => onSetTool(currentTool === 'strikeout' ? null : 'strikeout')}
               >
@@ -694,13 +705,14 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarNoteTool')}
                 description={t('pdfViewer.toolbarNoteToolDesc')}
                 pressed={currentTool === 'note'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-note"
                 onClick={() => onSetTool(currentTool === 'note' ? null : 'note')}
               >
                 <StickyNote className={ICON} />
               </ToolButton>
 
-              {onSetMarkupColor && (
+              {onSetMarkupColor && canAnnotate && (
                 <div className="relative">
                   <RichTooltip
                     name={t('pdfViewer.toolbarMarkupColor')}
@@ -897,6 +909,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 shortcut="Ctrl+B"
                 description={t('pdfViewer.toolbarBoldDesc')}
                 pressed={fontWeight >= 700}
+                disabled={!canAnnotate && !canEdit}
                 testId="pdf-edit-bold"
                 onClick={onToggleBold}
               >
@@ -907,6 +920,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 shortcut="Ctrl+I"
                 description={t('pdfViewer.toolbarItalicDesc')}
                 pressed={fontItalic}
+                disabled={!canAnnotate && !canEdit}
                 testId="pdf-edit-italic"
                 onClick={onToggleItalic}
               >
@@ -917,6 +931,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 shortcut="Ctrl+U"
                 description={t('pdfViewer.toolbarUnderlineDesc')}
                 pressed={fontUnderline}
+                disabled={!canAnnotate && !canEdit}
                 testId="pdf-edit-underline"
                 onClick={onToggleUnderline}
               >
@@ -1248,7 +1263,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 <ToolButton
                   name={t('pdfViewer.toolbarSaveAs')}
                   description={t('pdfViewer.toolbarSaveAsDesc')}
-                  disabled={!canExport || totalPages <= 0}
+                  disabled={!(canSaveAs ?? canExport) || totalPages <= 0}
                   testId="pdf-save-as"
                   onClick={onSaveAs}
                 >

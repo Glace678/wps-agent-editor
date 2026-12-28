@@ -35,6 +35,10 @@ use tauri::{Emitter, Manager};
 /// only owns the guardian and PDF worker failure paths below.
 const EXIT_UPDATER_GUARDIAN_FAILED: i32 = 71;
 const EXIT_PDF_WORKER_FAILED: i32 = 73;
+/// Maximum number of OS-dropped paths accepted in a single drag-and-drop event.
+/// Batches exceeding this limit are rejected upfront before filesystem I/O so
+/// an accidental mass drop cannot stall the window or mint excessive grants.
+pub(crate) const MAX_DRAG_DROP_FILES_PER_DROP: usize = 20;
 
 pub fn run() {
     match update_health::run_guardian_from_process() {
@@ -124,6 +128,12 @@ pub fn run() {
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state
+                            .window_guard
+                            .lock()
+                            .note_window_focused(window.label());
+                    }
                     emit_window_occluded_if_generation(window, None, false);
                 } else {
                     // Querying `is_visible`/`is_minimized` dispatches onto the
@@ -145,6 +155,16 @@ pub fn run() {
                         emit_window_occluded_if_generation(&window_handle, generation, occluded);
                     });
                 }
+            }
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                if paths.is_empty() {
+                    return;
+                }
+                let window_handle = window.clone();
+                let dropped_paths = paths.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    handle_window_drag_drop_event(&window_handle, &dropped_paths);
+                });
             }
             _ => {}
         })
@@ -195,6 +215,9 @@ pub fn run() {
                 app.manage(state);
                 runtime_smoke::start(app.handle().clone(), spec);
                 return Ok(());
+            }
+            if let Some(main_window) = app.get_webview_window("main") {
+                commands::app::apply_main_window_geometry(&main_window);
             }
             register_initial_file(&state, "main");
             app.manage(state);
@@ -442,6 +465,80 @@ fn is_openable_document_path(path: &Path) -> bool {
     path.is_file() && !is_executable_file(path)
 }
 
+/// Validates OS-dropped paths, mints a single-file least-privilege
+/// `GrantSource::DragDrop` grant per regular openable file for `window_label`,
+/// and enqueues them in that window's one-shot incoming file queue.
+pub(crate) fn enqueue_drag_drop_files(
+    state: &AppState,
+    window_label: &str,
+    paths: &[PathBuf],
+) -> usize {
+    if paths.is_empty() {
+        return 0;
+    }
+    if paths.len() > MAX_DRAG_DROP_FILES_PER_DROP {
+        log::warn!(
+            "Ignoring drag-and-drop batch of {} paths for window '{}' (limit {})",
+            paths.len(),
+            window_label,
+            MAX_DRAG_DROP_FILES_PER_DROP
+        );
+        return 0;
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    let mut granted = 0;
+    for path in paths {
+        if !is_openable_document_path(path) {
+            log::debug!(
+                "Skipping non-openable dropped path {} for window '{}'",
+                path.display(),
+                window_label
+            );
+            continue;
+        }
+        match state
+            .files
+            .access
+            .grant_existing(window_label, path, false, GrantSource::DragDrop)
+        {
+            Ok(grant) => {
+                if !seen.insert(grant.path.clone()) {
+                    continue;
+                }
+                state.enqueue_startup_file(window_label, grant);
+                granted += 1;
+            }
+            Err(error) => {
+                log::warn!(
+                    "Rejected dropped path {} for window '{}': {error}",
+                    path.display(),
+                    window_label
+                );
+            }
+        }
+    }
+    granted
+}
+
+fn handle_window_drag_drop_event(window: &tauri::Window, paths: &[PathBuf]) {
+    let Some(state) = window.app_handle().try_state::<AppState>() else {
+        return;
+    };
+    let label = window.label();
+    if state.current_window_epoch(label).is_err() {
+        return;
+    }
+    if enqueue_drag_drop_files(&state, label, paths) > 0 {
+        if let Err(error) = window.emit_to(label, commands::app::FILES_DROPPED_EVENT, ()) {
+            log::warn!(
+                "Failed to emit {} to window '{label}': {error}",
+                commands::app::FILES_DROPPED_EVENT
+            );
+        }
+    }
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn extract_openable_file_paths(urls: &[url::Url]) -> Vec<PathBuf> {
     urls.iter()
@@ -556,8 +653,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_reopen_action, enqueue_opened_files, extract_openable_file_paths,
-        find_second_instance_file_argument, should_prevent_native_close, ReopenAction,
+        decide_reopen_action, enqueue_drag_drop_files, enqueue_opened_files,
+        extract_openable_file_paths, find_second_instance_file_argument,
+        should_prevent_native_close, ReopenAction, MAX_DRAG_DROP_FILES_PER_DROP,
     };
     use crate::{state::AppState, window_guard::WindowGuard};
     use std::fs;
@@ -815,5 +913,112 @@ mod tests {
             decide_reopen_action(false, false),
             ReopenAction::CreateWindow
         );
+    }
+
+    #[test]
+    fn drag_drop_enqueues_only_valid_regular_files_and_isolates_windows() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        let dropped = directory.path().join("report.md");
+        let sibling = directory.path().join("sibling.md");
+        let subdir = directory.path().join("folder");
+        let ssh_dir = directory.path().join(".ssh");
+        let ssh_config = ssh_dir.join("config");
+        fs::write(&dropped, b"# Report").expect("write dropped file");
+        fs::write(&sibling, b"do not grant").expect("write sibling file");
+        fs::create_dir(&subdir).expect("create folder");
+        fs::create_dir_all(&ssh_dir).expect("create .ssh fixture");
+        fs::write(&ssh_config, b"Host secret\n").expect("write .ssh config");
+
+        let granted = enqueue_drag_drop_files(
+            &state,
+            "document-2",
+            &[
+                subdir,
+                directory.path().join("missing.txt"),
+                ssh_config,
+                dropped.clone(),
+                dropped.clone(),
+            ],
+        );
+        assert_eq!(
+            granted, 1,
+            "only one unique valid regular file should be granted"
+        );
+
+        // Targeted to document-2; main window queue must remain empty.
+        assert!(state.take_startup_files("main").is_empty());
+        let queued = state.take_startup_files("document-2");
+        assert_eq!(queued.len(), 1);
+        let grant = &queued[0];
+        assert!(grant.path.ends_with("report.md"));
+
+        // DragDrop grant resolves for document-2 as read-only DragDrop source.
+        let (_, writable, source) = state
+            .files
+            .access
+            .resolve_with_source(
+                "document-2",
+                &grant.path,
+                &grant.grant_id,
+                false,
+                Some(false),
+            )
+            .expect("document-2 must resolve its DragDrop grant");
+        assert!(!writable);
+        assert_eq!(source, super::GrantSource::DragDrop);
+
+        // Main window cannot use document-2's grant, and sibling file is denied.
+        assert_eq!(
+            state
+                .files
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            state
+                .files
+                .access
+                .resolve(
+                    "document-2",
+                    sibling.to_str().unwrap(),
+                    &grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+    }
+
+    #[test]
+    fn drag_drop_rejects_batches_exceeding_per_drop_limit() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        let mut paths = Vec::new();
+        for index in 0..=MAX_DRAG_DROP_FILES_PER_DROP {
+            let file = directory.path().join(format!("item-{index:02}.txt"));
+            fs::write(&file, format!("content {index}")).expect("write file");
+            paths.push(file);
+        }
+
+        let granted = enqueue_drag_drop_files(&state, "main", &paths);
+        assert_eq!(
+            granted, 0,
+            "batch exceeding per-drop limit must be rejected"
+        );
+        assert!(state.take_startup_files("main").is_empty());
     }
 }
