@@ -60,6 +60,7 @@ import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { useExcelFontPickers } from './use-excel-font-pickers'
 import { createExcelPrintController } from '../excel-print'
 import { isEditable, showPasteHint } from '@/lib/clipboard-paste'
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 
@@ -261,6 +262,151 @@ function isNonCanvasExcelEditableFocused(
   return true
 }
 
+type ExcelWorkbookHandle = WorkbookInstance & {
+  setToolbarWidth?: (width: number | null) => void
+  syncViewportSize?: (forceRedraw?: boolean) => void
+  isEditingCell?: () => boolean
+  runToolbarCommand?: (command: ExcelShortcutCommand) => boolean
+}
+
+const EXCEL_CELL_EDIT_COMMIT_MAX_FRAMES = 6
+const EXCEL_IME_COMMIT_WAIT_TIMEOUT_MS = 5000
+
+function normalizeCellInputText(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n')
+  return normalized === '\n' ? '' : normalized
+}
+
+function getActiveExcelEditInputs(shell: HTMLElement | null): {
+  cellInput: HTMLElement | null
+  fxInput: HTMLElement | null
+  isCellInputFocused: boolean
+  isFxInputFocused: boolean
+} {
+  const cellInput = shell?.querySelector<HTMLElement>('.luckysheet-cell-input') ?? null
+  const fxInput = shell?.querySelector<HTMLElement>('#luckysheet-functionbox-cell') ?? null
+  const active = document.activeElement
+  const inShell = Boolean(active instanceof Element && shell?.contains(active))
+  const isCellInputFocused = Boolean(inShell && active instanceof Element && active.closest('.luckysheet-cell-input'))
+  const isFxInputFocused = Boolean(inShell && active instanceof Element && active.closest('#luckysheet-functionbox-cell'))
+  return { cellInput, fxInput, isCellInputFocused, isFxInputFocused }
+}
+
+function getActiveCellOriginalTexts(api: ExcelWorkbookHandle | null): string[] | null {
+  if (!api) return null
+  try {
+    const selection = api.getSelection?.()
+    const first = Array.isArray(selection)
+      ? selection[0] as { row?: number[]; column?: number[]; row_focus?: number; column_focus?: number } | undefined
+      : undefined
+    if (!first) return null
+    const row = first.row_focus ?? first.row?.[0]
+    const col = first.column_focus ?? first.column?.[0]
+    if (typeof row !== 'number' || typeof col !== 'number') return null
+    const sheet = api.getSheet?.()
+    const flowdata = sheet?.data
+    if (!Array.isArray(flowdata)) return null
+    const cell = flowdata[row]?.[col] as {
+      v?: unknown
+      m?: unknown
+      f?: unknown
+      ct?: { t?: string; s?: Array<{ v?: unknown }> }
+    } | null | undefined
+    if (cell == null) return ['']
+    if (typeof cell.f === 'string' && cell.f.length > 0) {
+      return [cell.f]
+    }
+    if (cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)) {
+      const joined = cell.ct.s.map((segment) => (segment?.v == null ? '' : String(segment.v))).join('')
+      return [normalizeCellInputText(joined)]
+    }
+    const candidates: string[] = []
+    const raw = cell.v == null ? '' : String(cell.v)
+    candidates.push(normalizeCellInputText(raw))
+    if (cell.m != null) {
+      const display = normalizeCellInputText(String(cell.m))
+      if (!candidates.includes(display)) candidates.push(display)
+    }
+    return candidates
+  } catch {
+    return null
+  }
+}
+
+function hasUncommittedExcelCellEdit(
+  shell: HTMLElement | null,
+  api: ExcelWorkbookHandle | null,
+): boolean {
+  const isEditingApi = Boolean(api?.isEditingCell?.())
+  const { cellInput, fxInput, isFxInputFocused } = getActiveExcelEditInputs(shell)
+  // FortuneSheet keeps .luckysheet-cell-input in the DOM with zIndex:-1 and empty
+  // innerHTML when a cell is merely selected (not editing). Only treat cellInput
+  // as an active edit when FortuneSheet's isEditingCell() is true.
+  if (!isEditingApi && !isFxInputFocused) return false
+
+  const activeInput = isFxInputFocused ? fxInput : (cellInput ?? fxInput)
+  if (!activeInput) return isEditingApi
+
+  const originalTexts = getActiveCellOriginalTexts(api)
+  if (!originalTexts) return true
+
+  const currentText = normalizeCellInputText(activeInput.innerText ?? activeInput.textContent ?? '')
+  return !originalTexts.includes(currentText)
+}
+
+function isExcelImeComposingNow(target: HTMLElement | null): boolean {
+  const tracker = ensureImeCompositionTracking(document)
+  if (tracker?.composing) return true
+  if (target && isImeComposing({ target })) return true
+  return false
+}
+
+function waitForAnimationFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => resolve())
+      return
+    }
+    setTimeout(resolve, 16)
+  })
+}
+
+async function waitForExcelImeCompositionEnd(
+  target: HTMLElement | null,
+  isCurrent: () => boolean,
+  timeoutMs = EXCEL_IME_COMMIT_WAIT_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!isExcelImeComposingNow(target)) return true
+
+  const completed = await new Promise<boolean>((resolve) => {
+    let settled = false
+    const finish = (value: boolean) => {
+      if (settled) return
+      settled = true
+      document.removeEventListener('compositionend', onCompositionEnd, true)
+      window.clearTimeout(timer)
+      window.clearInterval(pollTimer)
+      resolve(value)
+    }
+    const onCompositionEnd = () => finish(true)
+    const timer = window.setTimeout(() => finish(!isExcelImeComposingNow(target)), timeoutMs)
+    const pollTimer = window.setInterval(() => {
+      if (!isCurrent()) {
+        finish(false)
+      } else if (!isExcelImeComposingNow(target)) {
+        finish(true)
+      }
+    }, 50)
+    document.addEventListener('compositionend', onCompositionEnd, true)
+  })
+
+  if (!completed || !isCurrent()) return false
+  // Allow the browser to flush the committed composition text into contenteditable.
+  await Promise.resolve()
+  await waitForAnimationFrame()
+  return isCurrent() && !isExcelImeComposingNow(target)
+}
+
 function dispatchExcelOverlayKeyChord(
   shell: HTMLElement | null,
   key: string,
@@ -340,12 +486,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const shellRef = useRef<HTMLDivElement>(null)
-  const workbookRef = useRef<(WorkbookInstance & {
-    setToolbarWidth?: (width: number | null) => void
-    syncViewportSize?: (forceRedraw?: boolean) => void
-    isEditingCell?: () => boolean
-    runToolbarCommand?: (command: ExcelShortcutCommand) => boolean
-  }) | null>(null)
+  const workbookRef = useRef<ExcelWorkbookHandle | null>(null)
   const savePathRef = useRef(filePath)
   const savedToTargetRef = useRef(false)
   // File stat captured at open/save; compared before overwriting to detect
@@ -661,6 +802,117 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     }
   }, [applyGuardState, cancelBaselineSettle, cancelPendingAgentEcho, cancelPendingDirtyCheck, filePath, readGuardState, reloadToken])
 
+  const commitActiveCellEdit = useCallback(async (isCurrent: () => boolean): Promise<void> => {
+    const api = workbookRef.current
+    const shell = shellRef.current
+    const { cellInput, fxInput, isFxInputFocused } = getActiveExcelEditInputs(shell)
+    const isEditing = Boolean(api?.isEditingCell?.()) || isFxInputFocused
+    if (!api || !isEditing) return
+
+    const activeInput = isFxInputFocused ? fxInput : (cellInput ?? fxInput)
+    if (isExcelImeComposingNow(activeInput)) {
+      // Never forcibly interrupt an active Chinese/CJK IME composition session.
+      const readyToCommit = await waitForExcelImeCompositionEnd(activeInput, isCurrent)
+      if (!readyToCommit || !isCurrent()) {
+        throw new Error(t('errors.cancelled'))
+      }
+    }
+
+    const liveApi = workbookRef.current
+    const liveShell = shellRef.current
+    const liveInputs = getActiveExcelEditInputs(liveShell)
+    const stillEditing = Boolean(liveApi?.isEditingCell?.()) || liveInputs.isFxInputFocused
+    if (!liveApi || !stillEditing) return
+
+    const hasChange = hasUncommittedExcelCellEdit(liveShell, liveApi)
+    const rawSelection = liveApi.getSelection?.()
+    const activeInputForCommit = liveInputs.isFxInputFocused
+      ? (liveInputs.fxInput ?? liveInputs.cellInput)
+      : (liveInputs.cellInput ?? liveInputs.fxInput)
+    const pendingTextForFallback = activeInputForCommit
+      ? normalizeCellInputText(activeInputForCommit.innerText ?? activeInputForCommit.textContent ?? '')
+      : null
+
+    try {
+      if (!hasChange) {
+        // Cancel no-op cell edits cleanly so undo history is not polluted.
+        const escapeTarget = liveInputs.isFxInputFocused
+          ? (liveInputs.fxInput ?? liveInputs.cellInput)
+          : (liveInputs.cellInput ?? liveInputs.fxInput)
+        if (escapeTarget) {
+          runWithoutGlobalOfficeShortcuts(() => {
+            escapeTarget.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'Escape',
+              code: 'Escape',
+              keyCode: 27,
+              which: 27,
+              bubbles: true,
+              cancelable: true,
+            }))
+          })
+        }
+      } else {
+        // Dispatch Enter on fxInput when editing in the formula bar, or on
+        // .fortune-container to invoke Workbook's handleGlobalEnter directly
+        // without being intercepted by an open formula autocomplete dropdown.
+        const commitTarget = liveInputs.isFxInputFocused && liveInputs.fxInput
+          ? liveInputs.fxInput
+          : (liveShell?.querySelector<HTMLElement>('.fortune-container')
+            ?? liveInputs.cellInput
+            ?? liveInputs.fxInput)
+        if (commitTarget) {
+          runWithoutGlobalOfficeShortcuts(() => {
+            commitTarget.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'Enter',
+              code: 'Enter',
+              keyCode: 13,
+              which: 13,
+              bubbles: true,
+              cancelable: true,
+            }))
+          })
+        }
+      }
+    } catch {
+      // Never let a transient FortuneSheet commit error abort saving.
+    }
+
+    // Wait for React to commit FortuneSheet's updated context so isEditingCell()
+    // flips to false and getAllSheets() reflects the committed cell value.
+    await Promise.resolve()
+    for (let frame = 0; frame < EXCEL_CELL_EDIT_COMMIT_MAX_FRAMES; frame += 1) {
+      if (!isCurrent()) return
+      if (!workbookRef.current?.isEditingCell?.()) break
+      await waitForAnimationFrame()
+    }
+
+    // If a capture-phase modal listener (e.g. SaveConfirmDialog) swallowed the
+    // synthetic Enter keydown while still editing, commit directly via FortuneSheet's
+    // setCellValue API so the uncommitted text is guaranteed to be serialized.
+    if (
+      hasChange
+      && isCurrent()
+      && workbookRef.current?.isEditingCell?.()
+      && pendingTextForFallback !== null
+      && typeof workbookRef.current?.setCellValue === 'function'
+    ) {
+      const firstRaw = Array.isArray(rawSelection)
+        ? rawSelection[0] as { row?: number[]; column?: number[]; row_focus?: number; column_focus?: number } | undefined
+        : undefined
+      const row = firstRaw?.row_focus ?? firstRaw?.row?.[0]
+      const col = firstRaw?.column_focus ?? firstRaw?.column?.[0]
+      if (typeof row === 'number' && typeof col === 'number') {
+        try {
+          workbookRef.current.setCellValue(row, col, pendingTextForFallback)
+          await Promise.resolve()
+          await waitForAnimationFrame()
+        } catch {
+          // Best-effort fallback commit.
+        }
+      }
+    }
+  }, [t])
+
   const saveWorkbook = useCallback((mode: 'save' | 'save-as') => {
     const generation = loadGenerationRef.current
     const isCurrent = () => loadGenerationRef.current === generation
@@ -690,6 +942,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         return
       }
 
+      // Commit any active cell edit before Save As / confirmation dialogs so
+      // cancelling Save As still preserves the committed cell value and dirty state.
+      await commitActiveCellEdit(isCurrent)
+      if (!isCurrent()) throw new Error(t('errors.cancelled'))
+
       let target = savePathRef.current
       const isLegacySource = !savedToTargetRef.current && isLegacySpreadsheetFile(filePath)
       // Legacy .xls/.ods sources route through Save As on first promotion so a
@@ -709,6 +966,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         const confirmed = await confirmDialog(t('excelEditor.unsupportedChartsSaveConfirm'))
         if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
       }
+      // Re-verify active cell edit commit right before snapshotting in case an
+      // edit became active while confirmation dialogs were open.
+      await commitActiveCellEdit(isCurrent)
+      if (!isCurrent()) throw new Error(t('errors.cancelled'))
       // Snapshot after confirmation. Edits to the same tab while serializing
       // or writing must remain dirty instead of being mistaken for saved.
       const snapshot = workbookRef.current?.getAllSheets()
@@ -781,7 +1042,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
     return save
-  }, [cancelPendingDirtyCheck, filePath, onSaveSuccess, setCurrentFile, t])
+  }, [cancelPendingDirtyCheck, commitActiveCellEdit, filePath, onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(() => saveWorkbook('save'))
@@ -888,6 +1149,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
 
   useEffect(() => registerDocumentDirtyProbe(filePath, () => {
     if (dirtyReportedRef.current) return true
+    if (hasUncommittedExcelCellEdit(shellRef.current, workbookRef.current)) return true
     if (suppressDirtyRef.current) return false
     const current = workbookRef.current?.getAllSheets()
     return Boolean(current?.length && fingerprintExcelSheets(current) !== baselineFingerprintRef.current)
