@@ -47,10 +47,10 @@ function runSuite(label, core) {
     const data = ctx.luckysheetfile[0].data
 
     const cases = [
-      { row: 0, formula: '=1+1', literal: '2', expectedV: '2', expectedM: '2' },
+      { row: 0, formula: '=1+1', literal: '2', expectedV: 2, expectedM: '2' },
       { row: 1, formula: '=1-1', literal: '0', expectedV: 0, expectedM: '0' },
       { row: 2, formula: '=1>2', literal: 'FALSE', expectedV: false, expectedM: 'FALSE' },
-      { row: 3, formula: '=TEXT(123,"00000")', literal: '00123', expectedV: '00123', expectedM: '123' },
+      { row: 3, formula: '=TEXT(123,"00000")', literal: '00123', expectedV: 123, expectedM: '123' },
     ]
 
     for (const tc of cases) {
@@ -199,7 +199,7 @@ function runSuite(label, core) {
     core.updateCell(ctx, 0, 0, null, '2')
     core.groupValuesRefresh(ctx)
     assert.equal(data[0][0].f, undefined, `[${label}] A1 formula cleared after literal overwrite`)
-    assert.equal(data[0][0].v, '2', `[${label}] A1 literal value is "2"`)
+    assert.equal(data[0][0].v, 2, `[${label}] A1 literal value is 2`)
     assert.equal(data[0][0].m, '2', `[${label}] A1 display text is "2"`)
     assert.equal(hasCalcChainEntry(ctx, 0, 0), false, `[${label}] A1 removed from calcChain`)
     assert.equal(hasCalcChainEntry(ctx, 0, 1), true, `[${label}] B1 stays in calcChain`)

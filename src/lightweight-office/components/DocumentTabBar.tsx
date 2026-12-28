@@ -13,7 +13,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { CodeOfficialIcon } from '@/lib/code-official-icons'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import { getTabTransformX, reorderTabsById } from '../document-tabs'
+import { computeTabDisambiguations, getTabTransformX, reorderTabsById } from '../document-tabs'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 
 export interface DocumentTabBarItem {
@@ -411,6 +411,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
   const hasActiveDrag = Boolean(draggingId && dropTargetId && draggingId !== dropTargetId)
   const draggingFromIndex = hasActiveDrag ? tabs.findIndex((tab) => tab.id === draggingId) : -1
   const dropTargetIndex = hasActiveDrag ? tabs.findIndex((tab) => tab.id === dropTargetId) : -1
+  const disambiguations = computeTabDisambiguations(tabs)
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -442,6 +443,9 @@ export const DocumentTabBar = memo(function DocumentTabBar({
               draggingFromIndex,
               dropTargetIndex,
             )
+
+            const disambiguation = disambiguations[tab.id]
+            const accessibleTabName = disambiguation ? `${tab.name} (${disambiguation})` : tab.name
 
             return (
               <Tooltip key={tab.id} open={draggingId ? false : undefined}>
@@ -499,8 +503,16 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                     <div className="flex shrink-0 items-center justify-center">
                       {showKindIcons ? <KindIcon tab={tab} /> : null}
                     </div>
-                    <span className="min-w-0 flex-1 truncate text-xs">
-                      {tab.name}
+                    <span className="flex min-w-0 flex-1 items-baseline gap-1 overflow-hidden text-xs">
+                      <span className="min-w-0 shrink truncate">{tab.name}</span>
+                      {disambiguation ? (
+                        <span
+                          className="min-w-0 max-w-[45%] shrink-0 truncate text-[11px] font-normal text-muted-foreground/80"
+                          data-testid={`document-tab-disambiguation-${tab.id}`}
+                        >
+                          {disambiguation}
+                        </span>
+                      ) : null}
                     </span>
                     <div className="relative flex h-full w-[18px] shrink-0 items-center justify-center -mr-0.5">
                       <button
@@ -513,7 +525,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                               ? 'opacity-70 hover:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
                               : 'opacity-0 group-hover:opacity-60 focus-visible:opacity-100 hover:!opacity-100 hover:bg-red-500/20 text-muted-foreground hover:text-red-600 dark:hover:text-red-400',
                         )}
-                        aria-label={t('notepad.closeFile', { name: tab.name })}
+                        aria-label={t('notepad.closeFile', { name: accessibleTabName })}
                         title={tab.dirty ? `${t('notepad.unsaved')} - ${t('notepad.closeTabShortcut')}` : t('notepad.closeTabShortcut')}
                         draggable={false}
                         onClick={(event) => {
