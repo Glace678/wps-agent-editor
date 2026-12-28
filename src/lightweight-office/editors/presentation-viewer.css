@@ -573,6 +573,46 @@
   color: #a9abad;
 }
 
+.presentation-slide-item--draggable {
+  cursor: grab;
+}
+
+.presentation-slide-item--draggable:active {
+  cursor: grabbing;
+}
+
+.presentation-slide-item--dragging {
+  opacity: 0.45;
+}
+
+.presentation-slide-item--drop-before::before,
+.presentation-slide-item--drop-after::after {
+  position: absolute;
+  z-index: 12;
+  right: 8px;
+  left: 8px;
+  height: 2px;
+  border-radius: 1px;
+  background: #d24726;
+  content: '';
+  pointer-events: none;
+  box-shadow: 0 0 0 1px rgb(210 71 38 / 25%);
+}
+
+.presentation-slide-item--drop-before::before {
+  top: -1px;
+}
+
+.presentation-slide-item--drop-after::after {
+  bottom: -1px;
+}
+
+.dark .presentation-slide-item--drop-before::before,
+.dark .presentation-slide-item--drop-after::after {
+  background: #f08a6f;
+  box-shadow: 0 0 0 1px rgb(240 138 111 / 30%);
+}
+
 .presentation-thumbnail-frame {
   contain: layout paint;
 }

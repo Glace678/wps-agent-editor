@@ -175,6 +175,8 @@ pub async fn agents_chat(
             .agent_runtime
             .emit_fallback_error(&window, run.run_id(), run.instance_id(), error)
             .await;
+    } else {
+        run.mark_completing();
     }
     run.finish().await;
     result
@@ -209,6 +211,8 @@ pub async fn agents_run_task(
             .agent_runtime
             .emit_fallback_error(&window, run.run_id(), run.instance_id(), error)
             .await;
+    } else {
+        run.mark_completing();
     }
     run.finish().await;
     result
@@ -296,6 +300,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -361,6 +366,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -376,6 +382,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "world".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -413,6 +420,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,

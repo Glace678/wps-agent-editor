@@ -142,6 +142,7 @@ fn damaged_index_is_rebuilt_from_valid_records() {
                     attachments: None,
                     role: ChatRole::User,
                     content: "hello".into(),
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -217,6 +218,7 @@ fn delete_removes_record_and_backup_file() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -233,6 +235,7 @@ fn delete_removes_record_and_backup_file() {
                 role: ChatRole::User,
                 content: "v2".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -265,6 +268,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -287,6 +291,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                     role: ChatRole::User,
                     content: "v1".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -296,6 +301,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                     role: ChatRole::Assistant,
                     content: "v2".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -315,6 +321,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "hello".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -358,6 +365,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "recovered".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -400,6 +408,7 @@ fn save_returns_err_and_leaves_summaries_unchanged_when_primary_record_write_fai
                 role: ChatRole::User,
                 content: "cannot write".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -445,6 +454,7 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
                         attachments: None,
                         role: ChatRole::User,
                         content: "x".repeat(4096),
+                        tool_calls: None,
                         timestamp: None,
                         cache_usage: None,
                         provider_id: None,
@@ -507,6 +517,7 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 role: ChatRole::User,
                 content: "v1 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -523,6 +534,7 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 role: ChatRole::User,
                 content: "v2 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -544,11 +556,23 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
     assert_eq!(recovered.messages.len(), 1);
     assert_eq!(recovered.messages[0].content, "v1 message");
 
-    // Primary record should be atomically restored from the validated backup.
+    // Primary record should be atomically restored from the validated backup,
+    // while the damaged original is preserved in a `.corrupt.*` quarantine file.
     assert_eq!(
         fs::read(&record_path).unwrap(),
         fs::read(&backup_path).unwrap()
     );
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(fs::read(&quarantined_files[0]).unwrap(), b"{corrupt-json");
     assert!(notices.lock().iter().any(
         |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
     ));
@@ -575,6 +599,82 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
     assert_eq!(reloaded.messages[0].content, "v1 message");
 }
 
+#[cfg(unix)]
+#[test]
+fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-quarantine-fail-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-readonly").unwrap();
+
+    // Prevent rename/quarantine in `root` while keeping read access to `.json` and `.json.bak`.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let recovered = store.get(id);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.summary.id, id);
+    assert_eq!(recovered.summary.title, "First Version");
+    assert_eq!(recovered.messages[0].content, "v1 message");
+
+    // Damaged primary must not be overwritten when quarantine fails.
+    assert_eq!(fs::read(&record_path).unwrap(), b"{corrupt-readonly");
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert!(quarantined_files.is_empty());
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+}
+
 #[test]
 fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
     let temp = tempfile::tempdir().unwrap();
@@ -589,6 +689,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -604,6 +705,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 role: ChatRole::User,
                 content: "v2".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -641,6 +743,7 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -656,6 +759,7 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 role: ChatRole::User,
                 content: "v2".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -716,6 +820,7 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
                     role: ChatRole::User,
                     content: format!("hello {index}"),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: Some(1_700_000_000_000 + index as u64),
                     cache_usage: None,
                     provider_id: None,
@@ -896,6 +1001,7 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: Some(1_700_000_000_000),
                 cache_usage: None,
                 provider_id: None,
@@ -980,6 +1086,7 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "bye".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1059,6 +1166,7 @@ fn import_codex_commits_and_syncs_memory_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "after import".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1144,6 +1252,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
             role: ChatRole::User,
             content: format!("m-{index}"),
             attachments: None,
+            tool_calls: None,
             timestamp: None,
             cache_usage: None,
             provider_id: None,
@@ -1171,6 +1280,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "a".repeat(MAX_MESSAGE_CONTENT_BYTES + 1),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1195,6 +1305,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "with attachments".into(),
                 attachments: Some(too_many_attachments),
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1213,6 +1324,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                     role: ChatRole::User,
                     content: "normal message".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -1231,6 +1343,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "updated content".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1247,6 +1360,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "should fail".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1272,6 +1386,7 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                     role: ChatRole::User,
                     content: format!("hello {id}"),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -1300,6 +1415,7 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                 role: ChatRole::User,
                 content: "hello gamma".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1339,6 +1455,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
                 role: ChatRole::User,
                 content: "v1 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1354,6 +1471,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
                 role: ChatRole::User,
                 content: "v2 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1419,6 +1537,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcil
                 role: ChatRole::User,
                 content: "v1 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1434,6 +1553,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcil
                 role: ChatRole::User,
                 content: "v2 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1518,6 +1638,7 @@ fn directory_ids_match_index_rejects_duplicate_ids_and_reopen_preserves_all_conv
                     role: ChatRole::User,
                     content: format!("hello {id}"),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -1580,6 +1701,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
                 cache_usage: None,
                 provider_id: None,
@@ -1596,6 +1718,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                     role: ChatRole::User,
                     content: "v1".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -1605,6 +1728,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                     role: ChatRole::Assistant,
                     content: "v2".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -1746,6 +1870,7 @@ fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
                     role: ChatRole::User,
                     content: "Hello Gemini".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: Some(1_700_000_000_001),
                     cache_usage: None,
                     provider_id: None,
@@ -1755,6 +1880,7 @@ fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
                     role: ChatRole::Assistant,
                     content: "Cached reply".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: Some(1_700_000_000_002),
                     cache_usage: Some(usage),
                     provider_id: Some("google".into()),
@@ -1809,4 +1935,153 @@ fn legacy_conversation_message_without_cache_fields_deserializes_cleanly() {
     assert!(message.cache_usage.is_none());
     assert!(message.provider_id.is_none());
     assert!(message.model.is_none());
+}
+
+#[test]
+fn save_and_load_preserves_structured_tool_calls_and_legacy_messages_deserialize() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let saved = store
+        .save(ConversationSaveRequest {
+            id: "conv-tool-calls".into(),
+            title: Some("Tool Calls".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Update the first paragraph".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_001),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Updated paragraph 1.".into(),
+                    attachments: None,
+                    tool_calls: Some(vec![
+                        ConversationToolCall {
+                            tool: "read_document".into(),
+                            action: None,
+                        },
+                        ConversationToolCall {
+                            tool: "replace_paragraph".into(),
+                            action: Some("replace_paragraph".into()),
+                        },
+                    ]),
+                    timestamp: Some(1_700_000_000_002),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+            ],
+        })
+        .unwrap();
+
+    assert_eq!(saved.messages[0].tool_calls, None);
+    assert_eq!(
+        saved.messages[1].tool_calls,
+        Some(vec![
+            ConversationToolCall {
+                tool: "read_document".into(),
+                action: None,
+            },
+            ConversationToolCall {
+                tool: "replace_paragraph".into(),
+                action: Some("replace_paragraph".into()),
+            },
+        ])
+    );
+
+    let reloaded = store.get("conv-tool-calls").unwrap();
+    assert_eq!(reloaded.messages[0].tool_calls, None);
+    assert_eq!(
+        reloaded.messages[1].tool_calls,
+        saved.messages[1].tool_calls
+    );
+
+    // Ensure None tool_calls is omitted from JSON and legacy JSON without toolCalls deserializes.
+    let serialized_user = serde_json::to_string(&reloaded.messages[0]).unwrap();
+    assert!(!serialized_user.contains("toolCalls"));
+    let legacy_json = r#"{"role":"assistant","content":"Legacy reply","timestamp":1700000000003}"#;
+    let legacy_msg: ConversationMessage = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_msg.content, "Legacy reply");
+    assert_eq!(legacy_msg.tool_calls, None);
+}
+
+#[test]
+fn save_enforces_tool_call_count_and_name_caps() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let too_many_tools: Vec<ConversationToolCall> = (0..=MAX_TOOL_CALLS_PER_MESSAGE)
+        .map(|index| ConversationToolCall {
+            tool: format!("tool_{index}"),
+            action: None,
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "too-many-tools".into(),
+            title: Some("Too many tools".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::Assistant,
+                content: "Done".into(),
+                attachments: None,
+                tool_calls: Some(too_many_tools),
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-calls");
+
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "oversized-tool-name".into(),
+            title: Some("Long tool name".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::Assistant,
+                content: "Done".into(),
+                attachments: None,
+                tool_calls: Some(vec![ConversationToolCall {
+                    tool: "t".repeat(MAX_TOOL_NAME_BYTES + 1),
+                    action: None,
+                }]),
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-name");
+
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "oversized-tool-action".into(),
+            title: Some("Long tool action".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::Assistant,
+                content: "Done".into(),
+                attachments: None,
+                tool_calls: Some(vec![ConversationToolCall {
+                    tool: "write_document".into(),
+                    action: Some("a".repeat(MAX_TOOL_NAME_BYTES + 1)),
+                }]),
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
 }
