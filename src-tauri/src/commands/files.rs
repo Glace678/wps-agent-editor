@@ -751,6 +751,8 @@ where
     crate::documents::converter::evict_prepare_cache_path(&new_path);
     agent_runtime.evict_attachment_cache_for_path(&old_path);
     agent_runtime.evict_attachment_cache_for_path(&new_path);
+    crate::documents::index::evict_document_index_for_path(&old_path);
+    crate::documents::index::evict_document_index_for_path(&new_path);
 
     if let Some(granted) = granted {
         result.path = Some(granted.path);
@@ -964,6 +966,7 @@ where
         files.access.revoke_path_all_owners(file);
         crate::documents::converter::evict_prepare_cache_path(file);
         agent_runtime.evict_attachment_cache_for_path(file);
+        crate::documents::index::evict_document_index_for_path(file);
         let recent = match files.recent.remove(file).await {
             Ok(entries) => Some(entries),
             Err(error) => {
@@ -1298,6 +1301,7 @@ async fn restore_file_history_for_owner(
     if outcome.restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
         agent_runtime.evict_attachment_cache_for_path(&file);
+        crate::documents::index::evict_document_index_for_path(&file);
     }
     Ok(if outcome.restored {
         FileOperationResult {

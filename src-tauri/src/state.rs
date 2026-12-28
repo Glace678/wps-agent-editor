@@ -121,6 +121,7 @@ pub struct AppState {
     pub agents: AgentStore,
     pub conversations: ConversationStore,
     pub agent_runtime: AgentRuntime,
+    pub document_index: crate::documents::index::DocumentIndexService,
     pub providers: ProviderStore,
     pub language: RwLock<String>,
     pub theme: RwLock<String>,
@@ -180,6 +181,9 @@ impl AppState {
                 recovery_notices.clone(),
             )?,
             agent_runtime: AgentRuntime::default(),
+            document_index: crate::documents::index::DocumentIndexService::for_current_tier(
+                app_data_dir.join(crate::documents::index::store::DISK_CACHE_SUBDIR),
+            ),
             providers: ProviderStore::new_with_recovery(app_data_dir, recovery_notices.clone())?,
             language: RwLock::new("zh-CN".to_owned()),
             theme: RwLock::new("system".to_owned()),
@@ -244,29 +248,45 @@ impl AppState {
             Some((map, sole_key))
         };
 
-        let mut current = self.current_files.lock();
-        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
-            return false;
-        }
-        let mut active = self.active_files.lock();
-        match prepared {
-            Some((map, sole_key)) => {
-                if map.len() == 1 {
-                    if let Some(key) = sole_key {
-                        active.insert(window_label.to_owned(), key);
+        let mut removed_keys = Vec::new();
+        {
+            let mut current = self.current_files.lock();
+            if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+                return false;
+            }
+            let mut active = self.active_files.lock();
+            match prepared {
+                Some((map, sole_key)) => {
+                    if let Some(previous) = current.get(window_label) {
+                        for old_key in previous.keys() {
+                            if !map.contains_key(old_key) {
+                                removed_keys.push(old_key.clone());
+                            }
+                        }
                     }
-                } else if active
-                    .get(window_label)
-                    .is_some_and(|key| !map.contains_key(key))
-                {
+                    if map.len() == 1 {
+                        if let Some(key) = sole_key {
+                            active.insert(window_label.to_owned(), key);
+                        }
+                    } else if active
+                        .get(window_label)
+                        .is_some_and(|key| !map.contains_key(key))
+                    {
+                        active.remove(window_label);
+                    }
+                    current.insert(window_label.to_owned(), map);
+                }
+                None => {
+                    if let Some(previous) = current.remove(window_label) {
+                        removed_keys.extend(previous.into_keys());
+                    }
                     active.remove(window_label);
                 }
-                current.insert(window_label.to_owned(), map);
             }
-            None => {
-                active.remove(window_label);
-                current.remove(window_label);
-            }
+        }
+        if !removed_keys.is_empty() {
+            self.document_index
+                .release_window_paths(window_label, &removed_keys);
         }
         true
     }
@@ -631,6 +651,7 @@ impl AppState {
             (removed, remaining_keys, has_remaining)
         };
         self.window_guard.lock().take_close_allowed(window_label);
+        self.document_index.revoke_window(window_label);
 
         let has_remaining_windows =
             has_remaining_grants || has_remaining_startup_files || has_remaining_current_files;
@@ -638,6 +659,7 @@ impl AppState {
             crate::documents::converter::clear_prepare_cache();
             crate::documents::fonts::clear_font_bytes_cache();
             self.agent_runtime.clear_attachment_cache();
+            self.document_index.clear_memory();
             return;
         }
 
@@ -645,6 +667,7 @@ impl AppState {
             let key = simplified_canonical_key(&path);
             if !remaining_current_file_keys.contains(&key) {
                 crate::documents::converter::evict_prepare_cache_path(&path);
+                self.document_index.evict_memory_for_path(&path);
             }
         }
         if let Some(removed_files) = removed_current_files {
@@ -655,6 +678,7 @@ impl AppState {
                     && !self.files.access.has_any_grant_for_path(&current_path)
                 {
                     crate::documents::converter::evict_prepare_cache_path(&current_path);
+                    self.document_index.evict_memory_for_path(&current_path);
                 }
             }
         }
@@ -706,6 +730,7 @@ impl AppState {
         if !has_active_other_windows {
             crate::documents::converter::clear_prepare_cache();
             crate::documents::fonts::clear_font_bytes_cache();
+            self.document_index.clear_memory();
             return;
         }
 
@@ -713,6 +738,7 @@ impl AppState {
             let key = simplified_canonical_key(&path);
             if !active_other_current_keys.contains(&key) {
                 crate::documents::converter::evict_prepare_cache_path(&path);
+                self.document_index.evict_memory_for_path(&path);
             }
         }
         for current_path in caller_current_paths {
@@ -725,6 +751,7 @@ impl AppState {
                 )
             {
                 crate::documents::converter::evict_prepare_cache_path(&current_path);
+                self.document_index.evict_memory_for_path(&current_path);
             }
         }
     }
