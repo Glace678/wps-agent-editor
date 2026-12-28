@@ -1,10 +1,6 @@
 import { desktopApi, toUint8Array } from '@/platform'
 import { extensionOf, pathKey } from '@/lib/path'
-import {
-  CODE_FILE_EXTENSIONS,
-  CODE_SPECIAL_FILE_NAMES,
-  isCodeFile,
-} from '@/lib/code-languages'
+import { isCodeFile } from '@/lib/code-languages'
 import {
   PREPARED_FILE_CACHE_BUDGETS,
   resolveCacheBudget,
@@ -20,22 +16,10 @@ export const IMAGE_FILE_EXTENSIONS = Object.freeze([
   'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'heic', 'ico', 'tif', 'tiff',
 ])
 
-/** Every extension and special filename routed to an editor by getDocKind. */
-export const SUPPORTED_FILE_EXTENSIONS = Object.freeze([
-  ...WORD_FILE_EXTENSIONS,
-  ...SPREADSHEET_FILE_EXTENSIONS,
-  ...PRESENTATION_FILE_EXTENSIONS,
-  ...PDF_FILE_EXTENSIONS,
-  ...TEXT_FILE_EXTENSIONS,
-  ...CODE_FILE_EXTENSIONS,
-].filter((extension, index, extensions) => extensions.indexOf(extension) === index))
-
 export function isImageFile(filePath: string): boolean {
   const ext = getExtension(filePath)
   return IMAGE_FILE_EXTENSIONS.includes(ext)
 }
-
-export const SUPPORTED_SPECIAL_FILE_NAMES = CODE_SPECIAL_FILE_NAMES
 
 export function toArrayBuffer(data: Uint8Array): ArrayBuffer {
   const bytes = toUint8Array(data)
