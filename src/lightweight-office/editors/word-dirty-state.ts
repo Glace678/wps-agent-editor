@@ -121,6 +121,11 @@ function hashUnknown(state: DualHash, value: unknown): void {
   }
 }
 
+interface CachedNodeHash {
+  readonly h1: number
+  readonly h2: number
+}
+
 interface ProseMirrorMarkLike {
   type?: { name?: string }
   attrs?: Record<string, unknown>
@@ -136,7 +141,48 @@ interface ProseMirrorNodeLike {
   toJSON?: () => unknown
 }
 
-function hashProseMirrorNode(state: DualHash, node: ProseMirrorNodeLike): void {
+const nodeHashCache = new WeakMap<ProseMirrorNodeLike, CachedNodeHash>()
+const attrsHashCache = new WeakMap<object, CachedNodeHash>()
+
+function isProseMirrorNodeLike(value: unknown): value is ProseMirrorNodeLike {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const candidate = value as ProseMirrorNodeLike
+  if (typeof candidate.type?.name !== 'string') {
+    return false
+  }
+  const hasChildAccessor =
+    typeof candidate.childCount === 'number' && typeof candidate.child === 'function'
+  const hasText = typeof candidate.text === 'string'
+  return hasChildAccessor || hasText
+}
+
+function hasToJsonMethod(value: unknown): value is { toJSON: () => unknown } {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  return typeof (value as { toJSON?: unknown }).toJSON === 'function'
+}
+
+function computeAttrsHash(attrs: object): CachedNodeHash {
+  const cached = attrsHashCache.get(attrs)
+  if (cached !== undefined) {
+    return cached
+  }
+  const state: DualHash = { h1: 0x811c9dc5 | 0, h2: 0x9e3779b1 | 0 }
+  hashUnknown(state, attrs)
+  const result: CachedNodeHash = { h1: state.h1, h2: state.h2 }
+  attrsHashCache.set(attrs, result)
+  return result
+}
+
+function computeNodeHash(node: ProseMirrorNodeLike): CachedNodeHash {
+  const cached = nodeHashCache.get(node)
+  if (cached !== undefined) {
+    return cached
+  }
+  const state: DualHash = { h1: 0x811c9dc5 | 0, h2: 0x9e3779b1 | 0 }
   hashStep(state, 0x11)
   hashString(state, node.type?.name ?? '')
   if (typeof node.text === 'string') {
@@ -144,8 +190,10 @@ function hashProseMirrorNode(state: DualHash, node: ProseMirrorNodeLike): void {
     hashString(state, node.text)
   }
   if (node.attrs && typeof node.attrs === 'object') {
+    const attrsHash = computeAttrsHash(node.attrs)
     hashStep(state, 0x13)
-    hashUnknown(state, node.attrs)
+    hashStep(state, attrsHash.h1)
+    hashStep(state, attrsHash.h2)
   }
   if (Array.isArray(node.marks) && node.marks.length > 0) {
     hashStep(state, 0x14)
@@ -154,7 +202,9 @@ function hashProseMirrorNode(state: DualHash, node: ProseMirrorNodeLike): void {
       const mark = node.marks[i]
       hashString(state, mark?.type?.name ?? '')
       if (mark?.attrs && typeof mark.attrs === 'object') {
-        hashUnknown(state, mark.attrs)
+        const markAttrsHash = computeAttrsHash(mark.attrs)
+        hashStep(state, markAttrsHash.h1)
+        hashStep(state, markAttrsHash.h2)
       }
     }
   }
@@ -162,10 +212,20 @@ function hashProseMirrorNode(state: DualHash, node: ProseMirrorNodeLike): void {
     hashStep(state, 0x15)
     hashStep(state, node.childCount)
     for (let i = 0; i < node.childCount; i += 1) {
-      hashProseMirrorNode(state, node.child(i))
+      const child = node.child(i)
+      if (isProseMirrorNodeLike(child)) {
+        const childHash = computeNodeHash(child)
+        hashStep(state, childHash.h1)
+        hashStep(state, childHash.h2)
+      } else {
+        hashUnknown(state, child)
+      }
     }
   }
   hashStep(state, 0x16)
+  const result: CachedNodeHash = { h1: state.h1, h2: state.h2 }
+  nodeHashCache.set(node, result)
+  return result
 }
 
 /**
@@ -173,23 +233,23 @@ function hashProseMirrorNode(state: DualHash, node: ProseMirrorNodeLike): void {
  * (or JSON-serializable doc snapshot). Returns `null` when no doc is available.
  */
 export function fingerprintWordDoc(doc: unknown): string | null {
-  if (doc === null || doc === undefined) return null
-  const state: DualHash = { h1: 0x811c9dc5 | 0, h2: 0x9e3779b1 | 0 }
-  const candidate = doc as ProseMirrorNodeLike
-  if (
-    typeof doc === 'object'
-    && candidate.type
-    && typeof candidate.type.name === 'string'
-    && (typeof candidate.childCount === 'number' || typeof candidate.text === 'string')
-  ) {
-    hashProseMirrorNode(state, candidate)
-  } else if (typeof doc === 'object' && typeof candidate.toJSON === 'function') {
-    hashUnknown(state, candidate.toJSON())
-  } else {
-    hashUnknown(state, doc)
+  if (doc === null || doc === undefined) {
+    return null
   }
-  const hi = (state.h1 >>> 0).toString(16).padStart(8, '0')
-  const lo = (state.h2 >>> 0).toString(16).padStart(8, '0')
+  let hash: CachedNodeHash
+  if (isProseMirrorNodeLike(doc)) {
+    hash = computeNodeHash(doc)
+  } else {
+    const state: DualHash = { h1: 0x811c9dc5 | 0, h2: 0x9e3779b1 | 0 }
+    if (hasToJsonMethod(doc)) {
+      hashUnknown(state, doc.toJSON())
+    } else {
+      hashUnknown(state, doc)
+    }
+    hash = { h1: state.h1, h2: state.h2 }
+  }
+  const hi = (hash.h1 >>> 0).toString(16).padStart(8, '0')
+  const lo = (hash.h2 >>> 0).toString(16).padStart(8, '0')
   return `w64:${hi}:${lo}`
 }
 

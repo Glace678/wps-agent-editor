@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
-index 48724ae..0f739f4 100644
+index ff2ba34..71ef111 100644
 --- a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 +++ b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 @@ -6,6 +6,7 @@ export type WorkbookInstance = ReturnType<typeof generateAPIs>;
@@ -11,7 +11,7 @@ index 48724ae..0f739f4 100644
  declare const Workbook: React.ForwardRefExoticComponent<Settings & AdditionalProps & React.RefAttributes<{
      applyOp: (ops: Op[]) => void;
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..42ab9d1 100644
+index c4486a2..066d4a9 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -259,7 +259,7 @@ index c4486a2..42ab9d1 100644
    var data = sheet.data;
    var containerRef = useRef(null);
    var placeholderRef = useRef(null);
-@@ -3964,28 +4095,69 @@ var Sheet = function Sheet(_ref) {
+@@ -3964,28 +4095,74 @@ var Sheet = function Sheet(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs,
      settings = _useContext.settings;
@@ -276,7 +276,7 @@ index c4486a2..42ab9d1 100644
 +    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
 +    var nextDpr = Math.min(rawDpr || 1, 2);
 +    var cur = contextRef.current;
-+    if (!forceRedraw && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
++    if (!forceRedraw && canvas.width > 0 && canvas.height > 0 && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
 +      return;
 +    }
 +    setContext(function (draftCtx) {
@@ -292,6 +292,11 @@ index c4486a2..42ab9d1 100644
    useEffect(function () {
 +    if (syncViewportRef) {
 +      syncViewportRef.current = syncViewport;
++    }
++    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
++    var nextDpr = Math.min(rawDpr || 1, 2);
++    if (Math.abs((contextRef.current.devicePixelRatio || 0) - nextDpr) > 0.001) {
++      syncViewport(false);
 +    }
      function resize() {
 -      if (!data) return;
@@ -312,7 +317,7 @@ index c4486a2..42ab9d1 100644
        window.removeEventListener("resize", resize);
      };
 -  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
-+  }, [syncViewport, syncViewportRef]);
++  }, [syncViewport, syncViewportRef, settings.devicePixelRatio]);
    useEffect(function () {
 -    if (!data) return;
 +    var canvas = refs.canvas.current;
@@ -341,7 +346,7 @@ index c4486a2..42ab9d1 100644
    useEffect(function () {
      setContext(function (draftCtx) {
        return updateContextWithCanvas(draftCtx, refs.canvas.current, placeholderRef.current);
-@@ -3994,7 +4166,7 @@ var Sheet = function Sheet(_ref) {
+@@ -3994,7 +4171,7 @@ var Sheet = function Sheet(_ref) {
    useEffect(function () {
      initFreeze(context, refs.globalCache, context.currentSheetId);
    }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
@@ -350,7 +355,7 @@ index c4486a2..42ab9d1 100644
      var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
      if (context.groupValuesRefreshData.length > 0) {
        return;
-@@ -4132,7 +4304,7 @@ var Button = function Button(_ref) {
+@@ -4132,7 +4309,7 @@ var Button = function Button(_ref) {
      selected = _ref.selected,
      children = _ref.children;
    return /*#__PURE__*/React.createElement("div", {
@@ -359,7 +364,7 @@ index c4486a2..42ab9d1 100644
      onClick: onClick,
      tabIndex: 0,
      "data-tips": tooltip,
-@@ -5527,7 +5699,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -5527,7 +5704,8 @@ var FormatSearch = function FormatSearch(_ref) {
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -369,7 +374,7 @@ index c4486a2..42ab9d1 100644
    var _useContext = useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5537,14 +5710,13 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5537,14 +5715,13 @@ var Toolbar = function Toolbar(_ref) {
      handleRedo = _useContext.handleRedo;
    var contextRef = useRef(context);
    var containerRef = useRef(null);
@@ -387,7 +392,7 @@ index c4486a2..42ab9d1 100644
    var _useDialog = useDialog(),
      showDialog = _useDialog.showDialog,
      hideDialog = _useDialog.hideDialog;
-@@ -5572,7 +5744,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5572,7 +5749,7 @@ var Toolbar = function Toolbar(_ref) {
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = locale(context).format;
@@ -396,7 +401,7 @@ index c4486a2..42ab9d1 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = useState("#000000"),
-@@ -5610,41 +5782,101 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5610,41 +5787,101 @@ var Toolbar = function Toolbar(_ref) {
      if (_.isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
@@ -506,12 +511,13 @@ index c4486a2..42ab9d1 100644
 +          break;
          }
 -        break;
-       }
++      }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-+      }
-+    }
+       }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -519,13 +525,12 @@ index c4486a2..42ab9d1 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++    }
 +  });
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6661,9 +6893,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6661,9 +6898,7 @@ var Toolbar = function Toolbar(_ref) {
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
@@ -536,7 +541,7 @@ index c4486a2..42ab9d1 100644
        }
      }
    })) : null));
-@@ -6895,24 +7125,32 @@ var SheetItem = function SheetItem(_ref) {
+@@ -6895,24 +7130,32 @@ var SheetItem = function SheetItem(_ref) {
      showAlert = _useAlert.showAlert;
    var _locale = locale(context),
      info = _locale.info;
@@ -573,7 +578,7 @@ index c4486a2..42ab9d1 100644
    useEffect(function () {
      if (!editable.current) return;
      if (editing) {
-@@ -7492,7 +7730,7 @@ var CustomSort = function CustomSort() {
+@@ -7492,7 +7735,7 @@ var CustomSort = function CustomSort() {
      className: "button-basic button-primary",
      onClick: function onClick() {
        setContext(function (draftCtx) {
@@ -582,7 +587,7 @@ index c4486a2..42ab9d1 100644
          draftCtx.contextMenu = {};
        });
        hideDialog();
-@@ -10680,24 +10918,32 @@ var SheetListItem = function SheetListItem(_ref) {
+@@ -10680,24 +10923,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
    var containerRef = useRef(null);
@@ -619,7 +624,7 @@ index c4486a2..42ab9d1 100644
    return /*#__PURE__*/React.createElement("div", {
      className: "fortune-sheet-list-item",
      key: sheet.id,
-@@ -10766,7 +11012,31 @@ var SheetList = function SheetList() {
+@@ -10766,7 +11017,31 @@ var SheetList = function SheetList() {
    }));
  };
  
@@ -652,7 +657,155 @@ index c4486a2..42ab9d1 100644
  enablePatches();
  var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
    if (ctx.groupValuesRefreshData.length > 0) {
-@@ -10787,6 +11057,7 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10783,10 +11058,155 @@ var concatProducer = function concatProducer() {
+     });
+   };
+ };
++var UNDO_HISTORY_BUDGETS = {
++  low: {
++    maxEntries: 50,
++    maxBytes: 8 * 1024 * 1024
++  },
++  medium: {
++    maxEntries: 100,
++    maxBytes: 16 * 1024 * 1024
++  },
++  high: {
++    maxEntries: 150,
++    maxBytes: 32 * 1024 * 1024
++  }
++};
++function resolveUndoHistoryBudget() {
++  var nav = typeof navigator !== "undefined" ? navigator : null;
++  var reported = nav && typeof nav.deviceMemory === "number" ? nav.deviceMemory : null;
++  if (reported === null || !Number.isFinite(reported) || reported <= 0) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  if (reported <= 4) {
++    return UNDO_HISTORY_BUDGETS.low;
++  }
++  if (reported <= 8) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  return UNDO_HISTORY_BUDGETS.high;
++}
++function estimateHistoryValueBytes(value, depth) {
++  if (value == null) {
++    return 8;
++  }
++  var valueType = typeof value;
++  if (valueType === "string") {
++    return 32 + value.length * 2;
++  }
++  if (valueType === "number" || valueType === "boolean") {
++    return 16;
++  }
++  if (depth >= 3) {
++    return 64;
++  }
++  if (Array.isArray(value)) {
++    var len = value.length;
++    if (len === 0) {
++      return 32;
++    }
++    var sampleCount = Math.min(len, 16);
++    var sampleSum = 0;
++    for (var i = 0; i < sampleCount; i += 1) {
++      sampleSum += estimateHistoryValueBytes(value[i], depth + 1);
++    }
++    return 48 + Math.round(sampleSum / sampleCount * len);
++  }
++  if (valueType === "object") {
++    var keys = Object.keys(value);
++    var keyLimit = Math.min(keys.length, 24);
++    var objSum = 48;
++    for (var k = 0; k < keyLimit; k += 1) {
++      var key = keys[k];
++      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1);
++    }
++    if (keys.length > keyLimit) {
++      objSum += (keys.length - keyLimit) * 64;
++    }
++    return objSum;
++  }
++  return 32;
++}
++function estimateHistoryPatchListBytes(patchList) {
++  if (!Array.isArray(patchList) || patchList.length === 0) {
++    return 0;
++  }
++  var bytes = 48;
++  for (var i = 0; i < patchList.length; i += 1) {
++    var patch = patchList[i];
++    if (!patch) {
++      continue;
++    }
++    bytes += 96;
++    if (Array.isArray(patch.path)) {
++      bytes += patch.path.length * 24;
++    }
++    if ("value" in patch) {
++      bytes += estimateHistoryValueBytes(patch.value, 0);
++    }
++  }
++  return bytes;
++}
++function estimateHistoryEntryBytes(entry) {
++  if (!entry || typeof entry !== "object") {
++    return 256;
++  }
++  if (typeof entry._estimatedBytes === "number" && Number.isFinite(entry._estimatedBytes) && entry._estimatedBytes > 0) {
++    return entry._estimatedBytes;
++  }
++  var bytes = 256;
++  var deletedSheetValue = entry.options && entry.options.deletedSheet && entry.options.deletedSheet.value;
++  if (deletedSheetValue) {
++    bytes += 2048;
++    if (Array.isArray(deletedSheetValue.celldata)) {
++      bytes += deletedSheetValue.celldata.length * 160;
++    } else if (Array.isArray(deletedSheetValue.data)) {
++      var rows = deletedSheetValue.data.length;
++      var cols = rows > 0 && Array.isArray(deletedSheetValue.data[0]) ? deletedSheetValue.data[0].length : 0;
++      bytes += rows * cols * 48;
++    }
++    if (deletedSheetValue.images) {
++      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0);
++    }
++    if (Array.isArray(deletedSheetValue.calcChain)) {
++      bytes += deletedSheetValue.calcChain.length * 96;
++    }
++  }
++  bytes += estimateHistoryPatchListBytes(entry.patches);
++  if (!deletedSheetValue) {
++    bytes += estimateHistoryPatchListBytes(entry.inversePatches);
++  }
++  entry._estimatedBytes = bytes;
++  return bytes;
++}
++function pushUndoHistoryEntry(undoList, entry) {
++  if (!Array.isArray(undoList)) {
++    return;
++  }
++  var budget = resolveUndoHistoryBudget();
++  estimateHistoryEntryBytes(entry);
++  undoList.push(entry);
++  if (undoList.length > budget.maxEntries) {
++    undoList.splice(0, undoList.length - budget.maxEntries);
++  }
++  var totalBytes = 0;
++  for (var i = 0; i < undoList.length; i += 1) {
++    totalBytes += estimateHistoryEntryBytes(undoList[i]);
++  }
++  var dropCount = 0;
++  while (undoList.length - dropCount > 1 && totalBytes > budget.maxBytes) {
++    totalBytes -= estimateHistoryEntryBytes(undoList[dropCount]);
++    dropCount += 1;
++  }
++  if (dropCount > 0) {
++    undoList.splice(0, dropCount);
++  }
++}
+ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
    var _context$luckysheetfi;
    var onChange = _ref.onChange,
      onOp = _ref.onOp,
@@ -660,7 +813,7 @@ index c4486a2..42ab9d1 100644
      originalData = _ref.data,
      props = _objectWithoutProperties(_ref, _excluded);
    var globalCache = useRef({
-@@ -10834,6 +11105,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10834,6 +11254,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -672,7 +825,7 @@ index c4486a2..42ab9d1 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -10881,10 +11157,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10881,10 +11306,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
    }, []);
    var emitOp = useCallback(function (ctx, patches, options) {
      var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
@@ -685,7 +838,13 @@ index c4486a2..42ab9d1 100644
    function reduceUndoList(ctx, ctxBefore) {
      var sheetsId = ctx.luckysheetfile.map(function (sheet) {
        return sheet.id;
-@@ -10988,6 +11264,7 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10983,11 +11408,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+             options.addSheet = {};
+             options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+           }
+-          globalCache.current.undoList.push({
++          pushUndoHistoryEntry(globalCache.current.undoList, {
+             patches: filteredPatches,
              inversePatches: filteredInversePatches,
              options: options
            });
@@ -693,7 +852,7 @@ index c4486a2..42ab9d1 100644
            globalCache.current.redoList = [];
            emitOp(result, filteredPatches, options);
          }
-@@ -11039,7 +11316,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11039,7 +11465,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            delete inversedOptions.addSheet.value.data;
          }
          emitOp(newContext, history.inversePatches, inversedOptions, true);
@@ -711,10 +870,12 @@ index c4486a2..42ab9d1 100644
          return newContext;
        });
      }
-@@ -11051,8 +11337,18 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11050,9 +11485,19 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+       setContext(function (ctx_) {
          var _history$options7, _history$options8, _history$options9;
          var newContext = applyPatches(ctx_, history.patches);
-         globalCache.current.undoList.push(history);
+-        globalCache.current.undoList.push(history);
++        pushUndoHistoryEntry(globalCache.current.undoList, history);
 +        trimBoundedUndoList(globalCache.current.undoList);
          emitOp(newContext, history.patches, history.options);
 -        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
@@ -731,7 +892,7 @@ index c4486a2..42ab9d1 100644
          return newContext;
        });
      }
-@@ -11089,12 +11385,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11089,12 +11534,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -756,7 +917,7 @@ index c4486a2..42ab9d1 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11127,17 +11434,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11127,17 +11583,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (_.isEmpty(draftCtx.luckysheet_select_save) && !_.isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -781,7 +942,7 @@ index c4486a2..42ab9d1 100644
            }];
          }
        }
-@@ -11208,31 +11519,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11208,31 +11668,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -942,7 +1103,7 @@ index c4486a2..42ab9d1 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11249,7 +11668,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11817,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -1010,7 +1171,7 @@ index c4486a2..42ab9d1 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11757,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11906,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -1025,7 +1186,7 @@ index c4486a2..42ab9d1 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..e8aff6a 100644
+index e404551..8cb8487 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -1273,7 +1434,7 @@ index e404551..e8aff6a 100644
    var data = sheet.data;
    var containerRef = React.useRef(null);
    var placeholderRef = React.useRef(null);
-@@ -3975,28 +4106,69 @@ var Sheet = function Sheet(_ref) {
+@@ -3975,28 +4106,74 @@ var Sheet = function Sheet(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs,
      settings = _useContext.settings;
@@ -1290,7 +1451,7 @@ index e404551..e8aff6a 100644
 +    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
 +    var nextDpr = Math.min(rawDpr || 1, 2);
 +    var cur = contextRef.current;
-+    if (!forceRedraw && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
++    if (!forceRedraw && canvas.width > 0 && canvas.height > 0 && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
 +      return;
 +    }
 +    setContext(function (draftCtx) {
@@ -1306,6 +1467,11 @@ index e404551..e8aff6a 100644
    React.useEffect(function () {
 +    if (syncViewportRef) {
 +      syncViewportRef.current = syncViewport;
++    }
++    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
++    var nextDpr = Math.min(rawDpr || 1, 2);
++    if (Math.abs((contextRef.current.devicePixelRatio || 0) - nextDpr) > 0.001) {
++      syncViewport(false);
 +    }
      function resize() {
 -      if (!data) return;
@@ -1326,7 +1492,7 @@ index e404551..e8aff6a 100644
        window.removeEventListener("resize", resize);
      };
 -  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
-+  }, [syncViewport, syncViewportRef]);
++  }, [syncViewport, syncViewportRef, settings.devicePixelRatio]);
    React.useEffect(function () {
 -    if (!data) return;
 +    var canvas = refs.canvas.current;
@@ -1355,7 +1521,7 @@ index e404551..e8aff6a 100644
    React.useEffect(function () {
      setContext(function (draftCtx) {
        return core.updateContextWithCanvas(draftCtx, refs.canvas.current, placeholderRef.current);
-@@ -4005,7 +4177,7 @@ var Sheet = function Sheet(_ref) {
+@@ -4005,7 +4182,7 @@ var Sheet = function Sheet(_ref) {
    React.useEffect(function () {
      core.initFreeze(context, refs.globalCache, context.currentSheetId);
    }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
@@ -1364,7 +1530,7 @@ index e404551..e8aff6a 100644
      var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
      if (context.groupValuesRefreshData.length > 0) {
        return;
-@@ -4143,7 +4315,7 @@ var Button = function Button(_ref) {
+@@ -4143,7 +4320,7 @@ var Button = function Button(_ref) {
      selected = _ref.selected,
      children = _ref.children;
    return /*#__PURE__*/React__default['default'].createElement("div", {
@@ -1373,7 +1539,7 @@ index e404551..e8aff6a 100644
      onClick: onClick,
      tabIndex: 0,
      "data-tips": tooltip,
-@@ -5538,7 +5710,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -5538,7 +5715,8 @@ var FormatSearch = function FormatSearch(_ref) {
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -1383,7 +1549,7 @@ index e404551..e8aff6a 100644
    var _useContext = React.useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5548,14 +5721,13 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5548,14 +5726,13 @@ var Toolbar = function Toolbar(_ref) {
      handleRedo = _useContext.handleRedo;
    var contextRef = React.useRef(context);
    var containerRef = React.useRef(null);
@@ -1401,7 +1567,7 @@ index e404551..e8aff6a 100644
    var _useDialog = useDialog(),
      showDialog = _useDialog.showDialog,
      hideDialog = _useDialog.hideDialog;
-@@ -5583,7 +5755,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5583,7 +5760,7 @@ var Toolbar = function Toolbar(_ref) {
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = core.locale(context).format;
@@ -1410,7 +1576,7 @@ index e404551..e8aff6a 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = React.useState("#000000"),
-@@ -5621,41 +5793,101 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5621,41 +5798,101 @@ var Toolbar = function Toolbar(_ref) {
      if (___default['default'].isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
@@ -1520,12 +1686,13 @@ index e404551..e8aff6a 100644
 +          break;
          }
 -        break;
-       }
++      }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-+      }
-+    }
+       }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -1533,13 +1700,12 @@ index e404551..e8aff6a 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++    }
 +  });
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6672,9 +6904,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6672,9 +6909,7 @@ var Toolbar = function Toolbar(_ref) {
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
@@ -1550,7 +1716,7 @@ index e404551..e8aff6a 100644
        }
      }
    })) : null));
-@@ -6906,24 +7136,32 @@ var SheetItem = function SheetItem(_ref) {
+@@ -6906,24 +7141,32 @@ var SheetItem = function SheetItem(_ref) {
      showAlert = _useAlert.showAlert;
    var _locale = core.locale(context),
      info = _locale.info;
@@ -1587,7 +1753,7 @@ index e404551..e8aff6a 100644
    React.useEffect(function () {
      if (!editable.current) return;
      if (editing) {
-@@ -7503,7 +7741,7 @@ var CustomSort = function CustomSort() {
+@@ -7503,7 +7746,7 @@ var CustomSort = function CustomSort() {
      className: "button-basic button-primary",
      onClick: function onClick() {
        setContext(function (draftCtx) {
@@ -1596,7 +1762,7 @@ index e404551..e8aff6a 100644
          draftCtx.contextMenu = {};
        });
        hideDialog();
-@@ -10691,24 +10929,32 @@ var SheetListItem = function SheetListItem(_ref) {
+@@ -10691,24 +10934,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
    var containerRef = React.useRef(null);
@@ -1633,7 +1799,7 @@ index e404551..e8aff6a 100644
    return /*#__PURE__*/React__default['default'].createElement("div", {
      className: "fortune-sheet-list-item",
      key: sheet.id,
-@@ -10777,7 +11023,31 @@ var SheetList = function SheetList() {
+@@ -10777,7 +11028,31 @@ var SheetList = function SheetList() {
    }));
  };
  
@@ -1666,7 +1832,155 @@ index e404551..e8aff6a 100644
  produce.enablePatches();
  var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
    if (ctx.groupValuesRefreshData.length > 0) {
-@@ -10798,6 +11068,7 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10794,10 +11069,155 @@ var concatProducer = function concatProducer() {
+     });
+   };
+ };
++var UNDO_HISTORY_BUDGETS = {
++  low: {
++    maxEntries: 50,
++    maxBytes: 8 * 1024 * 1024
++  },
++  medium: {
++    maxEntries: 100,
++    maxBytes: 16 * 1024 * 1024
++  },
++  high: {
++    maxEntries: 150,
++    maxBytes: 32 * 1024 * 1024
++  }
++};
++function resolveUndoHistoryBudget() {
++  var nav = typeof navigator !== "undefined" ? navigator : null;
++  var reported = nav && typeof nav.deviceMemory === "number" ? nav.deviceMemory : null;
++  if (reported === null || !Number.isFinite(reported) || reported <= 0) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  if (reported <= 4) {
++    return UNDO_HISTORY_BUDGETS.low;
++  }
++  if (reported <= 8) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  return UNDO_HISTORY_BUDGETS.high;
++}
++function estimateHistoryValueBytes(value, depth) {
++  if (value == null) {
++    return 8;
++  }
++  var valueType = typeof value;
++  if (valueType === "string") {
++    return 32 + value.length * 2;
++  }
++  if (valueType === "number" || valueType === "boolean") {
++    return 16;
++  }
++  if (depth >= 3) {
++    return 64;
++  }
++  if (Array.isArray(value)) {
++    var len = value.length;
++    if (len === 0) {
++      return 32;
++    }
++    var sampleCount = Math.min(len, 16);
++    var sampleSum = 0;
++    for (var i = 0; i < sampleCount; i += 1) {
++      sampleSum += estimateHistoryValueBytes(value[i], depth + 1);
++    }
++    return 48 + Math.round(sampleSum / sampleCount * len);
++  }
++  if (valueType === "object") {
++    var keys = Object.keys(value);
++    var keyLimit = Math.min(keys.length, 24);
++    var objSum = 48;
++    for (var k = 0; k < keyLimit; k += 1) {
++      var key = keys[k];
++      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1);
++    }
++    if (keys.length > keyLimit) {
++      objSum += (keys.length - keyLimit) * 64;
++    }
++    return objSum;
++  }
++  return 32;
++}
++function estimateHistoryPatchListBytes(patchList) {
++  if (!Array.isArray(patchList) || patchList.length === 0) {
++    return 0;
++  }
++  var bytes = 48;
++  for (var i = 0; i < patchList.length; i += 1) {
++    var patch = patchList[i];
++    if (!patch) {
++      continue;
++    }
++    bytes += 96;
++    if (Array.isArray(patch.path)) {
++      bytes += patch.path.length * 24;
++    }
++    if ("value" in patch) {
++      bytes += estimateHistoryValueBytes(patch.value, 0);
++    }
++  }
++  return bytes;
++}
++function estimateHistoryEntryBytes(entry) {
++  if (!entry || typeof entry !== "object") {
++    return 256;
++  }
++  if (typeof entry._estimatedBytes === "number" && Number.isFinite(entry._estimatedBytes) && entry._estimatedBytes > 0) {
++    return entry._estimatedBytes;
++  }
++  var bytes = 256;
++  var deletedSheetValue = entry.options && entry.options.deletedSheet && entry.options.deletedSheet.value;
++  if (deletedSheetValue) {
++    bytes += 2048;
++    if (Array.isArray(deletedSheetValue.celldata)) {
++      bytes += deletedSheetValue.celldata.length * 160;
++    } else if (Array.isArray(deletedSheetValue.data)) {
++      var rows = deletedSheetValue.data.length;
++      var cols = rows > 0 && Array.isArray(deletedSheetValue.data[0]) ? deletedSheetValue.data[0].length : 0;
++      bytes += rows * cols * 48;
++    }
++    if (deletedSheetValue.images) {
++      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0);
++    }
++    if (Array.isArray(deletedSheetValue.calcChain)) {
++      bytes += deletedSheetValue.calcChain.length * 96;
++    }
++  }
++  bytes += estimateHistoryPatchListBytes(entry.patches);
++  if (!deletedSheetValue) {
++    bytes += estimateHistoryPatchListBytes(entry.inversePatches);
++  }
++  entry._estimatedBytes = bytes;
++  return bytes;
++}
++function pushUndoHistoryEntry(undoList, entry) {
++  if (!Array.isArray(undoList)) {
++    return;
++  }
++  var budget = resolveUndoHistoryBudget();
++  estimateHistoryEntryBytes(entry);
++  undoList.push(entry);
++  if (undoList.length > budget.maxEntries) {
++    undoList.splice(0, undoList.length - budget.maxEntries);
++  }
++  var totalBytes = 0;
++  for (var i = 0; i < undoList.length; i += 1) {
++    totalBytes += estimateHistoryEntryBytes(undoList[i]);
++  }
++  var dropCount = 0;
++  while (undoList.length - dropCount > 1 && totalBytes > budget.maxBytes) {
++    totalBytes -= estimateHistoryEntryBytes(undoList[dropCount]);
++    dropCount += 1;
++  }
++  if (dropCount > 0) {
++    undoList.splice(0, dropCount);
++  }
++}
+ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref, ref) {
    var _context$luckysheetfi;
    var onChange = _ref.onChange,
      onOp = _ref.onOp,
@@ -1674,7 +1988,7 @@ index e404551..e8aff6a 100644
      originalData = _ref.data,
      props = _objectWithoutProperties(_ref, _excluded);
    var globalCache = React.useRef({
-@@ -10845,6 +11116,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10845,6 +11265,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -1686,7 +2000,7 @@ index e404551..e8aff6a 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -10892,10 +11168,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10892,10 +11317,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
    }, []);
    var emitOp = React.useCallback(function (ctx, patches, options) {
      var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
@@ -1699,7 +2013,13 @@ index e404551..e8aff6a 100644
    function reduceUndoList(ctx, ctxBefore) {
      var sheetsId = ctx.luckysheetfile.map(function (sheet) {
        return sheet.id;
-@@ -10999,6 +11275,7 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10994,11 +11419,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+             options.addSheet = {};
+             options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+           }
+-          globalCache.current.undoList.push({
++          pushUndoHistoryEntry(globalCache.current.undoList, {
+             patches: filteredPatches,
              inversePatches: filteredInversePatches,
              options: options
            });
@@ -1707,7 +2027,7 @@ index e404551..e8aff6a 100644
            globalCache.current.redoList = [];
            emitOp(result, filteredPatches, options);
          }
-@@ -11050,7 +11327,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11050,7 +11476,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            delete inversedOptions.addSheet.value.data;
          }
          emitOp(newContext, history.inversePatches, inversedOptions, true);
@@ -1725,10 +2045,12 @@ index e404551..e8aff6a 100644
          return newContext;
        });
      }
-@@ -11062,8 +11348,18 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11061,9 +11496,19 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+       setContext(function (ctx_) {
          var _history$options7, _history$options8, _history$options9;
          var newContext = produce.applyPatches(ctx_, history.patches);
-         globalCache.current.undoList.push(history);
+-        globalCache.current.undoList.push(history);
++        pushUndoHistoryEntry(globalCache.current.undoList, history);
 +        trimBoundedUndoList(globalCache.current.undoList);
          emitOp(newContext, history.patches, history.options);
 -        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
@@ -1745,7 +2067,7 @@ index e404551..e8aff6a 100644
          return newContext;
        });
      }
-@@ -11100,12 +11396,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11100,12 +11545,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            core.ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -1770,7 +2092,7 @@ index e404551..e8aff6a 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11138,17 +11445,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11138,17 +11594,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (___default['default'].isEmpty(draftCtx.luckysheet_select_save) && !___default['default'].isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -1795,7 +2117,7 @@ index e404551..e8aff6a 100644
            }];
          }
        }
-@@ -11219,31 +11530,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11219,31 +11679,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -1956,7 +2278,7 @@ index e404551..e8aff6a 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11260,7 +11679,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11828,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -2024,7 +2346,7 @@ index e404551..e8aff6a 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11768,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11917,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
