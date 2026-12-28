@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import path from 'node:path'
 import { SuperConverter } from 'superdoc'
 
@@ -224,7 +224,7 @@ assert.ok(exportedXml.includes('<w:sym w:font="Wingdings" w:char="F0A8"'), 'expo
 assert.ok(exportedXml.includes('<w:sym w:font="Symbol" w:char="F061"'), 'exported XML must preserve Symbol F061 w:sym')
 
 // FlowBlock conversion check via ESM SuperConverter chunk export
-const esmConverterMod = await import(path.join(chunksDir, 'SuperConverter-SsIUcBUk.es.js'))
+const esmConverterMod = await import(pathToFileURL(path.join(chunksDir, 'SuperConverter-SsIUcBUk.es.js')).href)
 const toFlowBlocks = esmConverterMod.toFlowBlocks || esmConverterMod.qr
 assert.equal(typeof toFlowBlocks, 'function', 'SuperConverter chunk must export toFlowBlocks')
 const flowResult = toFlowBlocks(schema)

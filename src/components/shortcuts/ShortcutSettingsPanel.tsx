@@ -9,6 +9,7 @@ import {
   getLocalizedShortcutCommandLabel,
   getOfficeShortcutCatalog,
   getShortcutSettingsRows,
+  isMacPlatform,
   parseChord,
   saveChordOverrides,
   type ShortcutBinding,
@@ -194,8 +195,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     binding: ShortcutBinding,
   ) => {
     const hasCommandModifier =
-      event.ctrlKey
-      || event.metaKey
+      (isMacPlatform() ? event.metaKey : event.ctrlKey)
       || event.altKey
       || latchedModifiers.current.includes('Ctrl')
       || latchedModifiers.current.includes('Alt')
