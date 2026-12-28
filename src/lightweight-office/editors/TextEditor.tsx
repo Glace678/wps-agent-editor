@@ -770,7 +770,7 @@ export function TextEditor({
     [applyText, currentSelection, focusSelection],
   )
 
-  const { findOpen, replaceMode, openFind, closeFind, navigateFind, replaceCurrentMatch, setFindOpen, findBarProps } = useNotepadFind({
+  const { findOpen, openFind, closeFind, navigateFind, setFindOpen, findBarProps } = useNotepadFind({
     text, selection, textRef, textareaRef, currentSelection, focusSelection, replaceSelection, applyText,
   })
 
@@ -1834,13 +1834,6 @@ export function TextEditor({
       else if (saveAsOpen) setSaveAsOpen(false)
       else if (linkDialogOpen) setLinkDialogOpen(false)
       else if (settingsOpen) closeSettings()
-      return
-    }
-
-    if (findOpen && event.key === 'Enter') {
-      event.preventDefault()
-      if (replaceMode && event.altKey) replaceCurrentMatch()
-      else navigateFind(event.shiftKey ? -1 : 1)
     }
   }
 

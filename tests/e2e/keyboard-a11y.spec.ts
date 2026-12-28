@@ -668,3 +668,129 @@ test('PdfToolbar listbox arrow navigation, Escape focus restoration, and font-co
   await expect(colorMenu).toBeHidden()
   await expect(colorTrigger).toBeFocused()
 })
+
+test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea newline & button activation, and renders checkbox indicators', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const initialContent = 'alpha one alpha two alpha three alpha'
+  await installA11yDesktopMock(page, {
+    openFiles: [{ path: '/mock/workspace/find-regression.txt', grantId: 'txt-grant' }],
+    activeFile: '/mock/workspace/find-regression.txt',
+    fileContents: {
+      '/mock/workspace/find-regression.txt': initialContent,
+    },
+    binaryBytes: Array.from(Buffer.from(initialContent, 'utf8')),
+  })
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  const textarea = page.getByTestId('text-editor-input')
+  await expect(textarea).toBeVisible()
+  await expect(textarea).toHaveValue(initialContent)
+
+  // Open non-modal FindBar in replace mode via Ctrl+H.
+  await textarea.click()
+  await page.keyboard.press('Control+h')
+  const findInput = page.getByTestId('text-find-input')
+  const replaceInput = page.getByTestId('text-replace-input')
+  await expect(findInput).toBeVisible()
+  await expect(replaceInput).toBeVisible()
+
+  // 1. Pressing Enter in body textarea while FindBar is open must insert a newline.
+  await textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    input.focus()
+    input.setSelectionRange(input.value.length, input.value.length)
+  })
+  await page.keyboard.press('Enter')
+  await expect(textarea).toHaveValue('alpha one alpha two alpha three alpha\n')
+
+  // Reset caret to start for deterministic find/replace assertions.
+  await textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    input.setSelectionRange(0, 0)
+  })
+
+  // 2. Find input Enter navigates matches; Alt+Enter replaces current match in replace mode.
+  await findInput.fill('alpha')
+  await replaceInput.fill('omega')
+  const matchStatus = findInput.locator('..').locator('[role="status"][aria-live="polite"]')
+  await expect(matchStatus).toHaveText('1/4')
+
+  await findInput.focus()
+  await page.keyboard.press('Enter')
+  await expect.poll(() => textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    return [input.selectionStart, input.selectionEnd]
+  })).toEqual([0, 5])
+
+  await findInput.focus()
+  await page.keyboard.press('Enter')
+  await expect(matchStatus).toHaveText('2/4')
+  await expect.poll(() => textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    return [input.selectionStart, input.selectionEnd]
+  })).toEqual([10, 15])
+
+  await findInput.focus()
+  await page.keyboard.press('Alt+Enter')
+  await expect(textarea).toHaveValue('alpha one omega two alpha three alpha\n')
+  await expect(matchStatus).toHaveText('2/3')
+
+  // 3. Replace input Shift+Enter navigates backwards without replacing; Enter replaces current match.
+  await replaceInput.focus()
+  await page.keyboard.press('Shift+Enter')
+  await expect(textarea).toHaveValue('alpha one omega two alpha three alpha\n')
+  await expect(matchStatus).toHaveText('1/3')
+
+  await replaceInput.focus()
+  await page.keyboard.press('Enter')
+  await expect(textarea).toHaveValue('omega one omega two alpha three alpha\n')
+  await expect(matchStatus).toHaveText('1/2')
+
+  // 4. Focusing FindBar replace button and pressing Enter activates replacement.
+  const replaceButton = replaceInput.locator('xpath=following-sibling::button[1]')
+  await replaceButton.focus()
+  await page.keyboard.press('Enter')
+  await expect(textarea).toHaveValue('omega one omega two omega three alpha\n')
+  await expect(matchStatus).toHaveText('1/1')
+
+  // 5. FindBar more-options CheckboxItems render visual Check indicators matching checked state.
+  const findRow = findInput.locator('xpath=../..')
+  const moreOptionsButton = findRow.locator('button[aria-haspopup="menu"]')
+  await moreOptionsButton.click()
+  const checkboxItems = page.locator('[role="menuitemcheckbox"]')
+  await expect(checkboxItems).toHaveCount(2)
+  const matchCaseItem = checkboxItems.nth(0)
+  const wrapAroundItem = checkboxItems.nth(1)
+
+  await expect(matchCaseItem).toHaveAttribute('aria-checked', 'false')
+  await expect(matchCaseItem.locator('svg')).toHaveCount(0)
+  await expect(wrapAroundItem).toHaveAttribute('aria-checked', 'true')
+  await expect(wrapAroundItem.locator('svg')).toHaveCount(1)
+  await expect(wrapAroundItem.locator('svg')).toBeVisible()
+
+  await matchCaseItem.click()
+  await moreOptionsButton.click()
+  await expect(matchCaseItem).toHaveAttribute('aria-checked', 'true')
+  await expect(matchCaseItem.locator('svg')).toHaveCount(1)
+  await expect(matchCaseItem.locator('svg')).toBeVisible()
+  await expect(wrapAroundItem).toHaveAttribute('aria-checked', 'true')
+  await expect(wrapAroundItem.locator('svg')).toHaveCount(1)
+
+  if (process.env.WAE_FINDBAR_E2E_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_FINDBAR_E2E_SCREENSHOT })
+  }
+
+  await wrapAroundItem.click()
+  await moreOptionsButton.click()
+  await expect(wrapAroundItem).toHaveAttribute('aria-checked', 'false')
+  await expect(wrapAroundItem.locator('svg')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+
+  // 6. Focusing FindBar close button and pressing Enter closes FindBar.
+  const closeFindButton = findRow.locator('button').last()
+  await closeFindButton.focus()
+  await page.keyboard.press('Enter')
+  await expect(findInput).toBeHidden()
+})
+
