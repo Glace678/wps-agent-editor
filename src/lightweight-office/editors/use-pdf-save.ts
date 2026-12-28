@@ -69,6 +69,7 @@ export interface BuildPdfExportBytesInputs {
   pageIndices: number[]
   language: LanguageCode
   isCurrent: () => boolean
+  canCopy?: boolean
   signal?: AbortSignal
   maxTotalBytes?: number
 }
@@ -77,6 +78,7 @@ interface PdfSaveInputs {
   filePath: string
   language: LanguageCode
   hasSignatures: boolean
+  canCopy?: boolean
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   dirtyRef: MutableRefObject<boolean>
   baselineRef: MutableRefObject<FileStatInfo | null>
@@ -104,10 +106,14 @@ export async function buildPdfExportBytes({
   pageIndices,
   language,
   isCurrent,
+  canCopy,
   signal,
   maxTotalBytes,
 }: BuildPdfExportBytesInputs): Promise<Uint8Array> {
   throwIfExportAborted(signal, language)
+  if (canCopy === false) {
+    throw new MuPdfClientError('copy-not-permitted', pdfMessage(language, 'copyNotPermitted'))
+  }
   const maxPngBytes = typeof maxTotalBytes === 'number' && Number.isFinite(maxTotalBytes) && maxTotalBytes > 0
     ? maxTotalBytes
     : EXPORT_PNG_MAX_TOTAL_BYTES
@@ -123,6 +129,7 @@ export async function buildPdfExportBytes({
         priority: 'high',
         includeWaeAnnotations: true,
         format: 'png',
+        scope: 'export',
       }),
       signal,
       language,
@@ -146,6 +153,7 @@ export async function buildPdfExportBytes({
         priority: 'high',
         includeWaeAnnotations: true,
         format: 'png',
+        scope: 'export',
       }),
       signal,
       language,
@@ -198,7 +206,7 @@ export function enqueuePdfSaveStep<T>(
 }
 
 export function usePdfSave({
-  filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
+  filePath, language, hasSignatures, canCopy, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
   editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, hasPendingCommentDraft,
   discardFreshAnnotations, blurActiveTextEditor, flushCommentDraft, flushBodyDrafts,
   preserveViewForReload, requestReload, getPageCount,
@@ -555,6 +563,11 @@ export function usePdfSave({
     if (!client || savingOwner.current === client) {
       throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to export or a save is already in progress')
     }
+    if (canCopy === false) {
+      const err = new MuPdfClientError('copy-not-permitted', pdfMessage(language, 'copyNotPermitted'))
+      void alertDialog(err.message)
+      throw err
+    }
     throwIfExportAborted(signal, language)
     const uniquePages = [...new Set(pageIndices)].filter((index) => Number.isInteger(index) && index >= 0)
     if (uniquePages.length === 0) {
@@ -614,6 +627,7 @@ export function usePdfSave({
           pageIndices: uniquePages,
           language,
           isCurrent: current,
+          canCopy,
           signal,
           maxTotalBytes,
         })
@@ -633,7 +647,7 @@ export function usePdfSave({
         setSavingClient(null)
       }
     }
-  }, [blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, flushCommentDraft,
+  }, [blurActiveTextEditor, canCopy, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, flushCommentDraft,
     getPageCount, language, mutationQueueRef, releaseUnusedTargetGrant])
 
   return {

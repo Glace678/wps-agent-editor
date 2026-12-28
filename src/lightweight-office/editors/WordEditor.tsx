@@ -1,11 +1,21 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react'
+import { Suspense, lazy, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useCallback, type CSSProperties, type MutableRefObject } from 'react'
 import '../../../node_modules/superdoc/dist/style.css'
 import '../word-editor.css'
 import '../word-color-picker.css'
-import { SuperDocEditor } from '@superdoc-dev/react'
 import { MousePointer2 } from 'lucide-react'
-import type { DocumentMode, Editor, SuperDocInstance } from '@superdoc-dev/react'
+import type {
+  DocumentMode,
+  Editor,
+  SuperDocConfig,
+  SuperDocEditorCreateEvent,
+  SuperDocExceptionEvent,
+  SuperDocInstance,
+  SuperDocReadyEvent,
+  SuperDocTransactionEvent,
+  SuperDocZoomChangeEvent,
+} from '@superdoc-dev/react'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
+import { registerWordEditorCacheEviction } from './word-cache-lifecycle'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
   WHEEL_ZOOM_GESTURE_IDLE_MS,
@@ -27,10 +37,14 @@ import { documentBridge, type WordEditMenuAction } from '../agent/document-bridg
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
 import {
+  WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
   executeWordMenuCutFallback,
   executeWordMenuPasteFallback,
+  formatWordClipboardImageRejectionHint,
+  getNativeClipboardBlockedHtmlImageHint,
   pastePlainTextIntoWordEditor,
   type WordClipboardEditorLike,
+  type WordClipboardImageRejectedDetail,
 } from './word-clipboard'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
@@ -605,6 +619,229 @@ function focusFindReplaceInputs(surface: Element, expandReplace: boolean): void 
   }
 }
 
+export {
+  registerWordEditorCacheEviction,
+  type WordEditorCacheEvictionOptions,
+} from './word-cache-lifecycle'
+
+interface WordSuperDocHostProps {
+  className?: string
+  style?: CSSProperties
+  contained?: boolean
+  initialDocumentRef: MutableRefObject<File | null>
+  documentMode: DocumentMode
+  role: NonNullable<SuperDocConfig['role']>
+  telemetry: SuperDocConfig['telemetry']
+  zoom: SuperDocConfig['zoom']
+  user: SuperDocConfig['user']
+  modules: SuperDocConfig['modules']
+  onReady?: (event: SuperDocReadyEvent) => void
+  onEditorCreate?: (event: SuperDocEditorCreateEvent) => void
+  onPaginationUpdate?: (event: { totalPages?: number }) => void
+  onZoomChange?: (event: SuperDocZoomChangeEvent) => void
+  onTransaction?: (event: SuperDocTransactionEvent) => void
+  onEditorUpdate?: SuperDocConfig['onEditorUpdate']
+  onException?: (event: SuperDocExceptionEvent) => void
+}
+
+type WordSuperDocInitConfig = SuperDocConfig & {
+  onPaginationUpdate?: (event: { totalPages?: number }) => void
+}
+
+function WordSuperDocHost({
+  className,
+  style,
+  contained = false,
+  initialDocumentRef,
+  documentMode,
+  role,
+  telemetry,
+  zoom,
+  user,
+  modules,
+  onReady,
+  onEditorCreate,
+  onPaginationUpdate,
+  onZoomChange,
+  onTransaction,
+  onEditorUpdate,
+  onException,
+}: WordSuperDocHostProps) {
+  const reactId = useId()
+  const editorId = `superdoc${reactId}`
+  const toolbarId = `${editorId}-toolbar`
+  const toolbarRef = useRef<HTMLDivElement | null>(null)
+  const superdocRef = useRef<SuperDocInstance | null>(null)
+  const initializingRef = useRef(false)
+  const pendingModeRef = useRef<DocumentMode | null>(null)
+  const prevModeRef = useRef<DocumentMode>(documentMode)
+  const [isLoading, setIsLoading] = useState(true)
+  const [hasError, setHasError] = useState(false)
+
+  const callbacksRef = useRef({
+    onReady,
+    onEditorCreate,
+    onPaginationUpdate,
+    onZoomChange,
+    onTransaction,
+    onEditorUpdate,
+    onException,
+  })
+  callbacksRef.current = {
+    onReady,
+    onEditorCreate,
+    onPaginationUpdate,
+    onZoomChange,
+    onTransaction,
+    onEditorUpdate,
+    onException,
+  }
+
+  useEffect(() => {
+    if (prevModeRef.current !== documentMode) {
+      if (superdocRef.current) {
+        superdocRef.current.setDocumentMode(documentMode)
+      } else if (initializingRef.current) {
+        pendingModeRef.current = documentMode
+      }
+    }
+    prevModeRef.current = documentMode
+  }, [documentMode])
+
+  useEffect(() => {
+    setIsLoading(true)
+    setHasError(false)
+    initializingRef.current = true
+    let cancelled = false
+    let instance: SuperDocInstance | null = null
+    const initialDocument = initialDocumentRef.current
+    const initialMode = prevModeRef.current
+
+    void (async () => {
+      try {
+        const superdocMod = await import('superdoc')
+        if (cancelled) {
+          return
+        }
+        const config: WordSuperDocInitConfig = {
+          selector: `#${CSS.escape(editorId)}`,
+          documentMode: initialMode,
+          role,
+          contained,
+          telemetry,
+          zoom,
+          onReady: (event: SuperDocReadyEvent) => {
+            if (cancelled) {
+              return
+            }
+            setIsLoading(false)
+            initializingRef.current = false
+            if (pendingModeRef.current && pendingModeRef.current !== initialMode) {
+              event.superdoc.setDocumentMode(pendingModeRef.current)
+              pendingModeRef.current = null
+            }
+            callbacksRef.current.onReady?.(event)
+          },
+          onEditorCreate: (event: SuperDocEditorCreateEvent) => {
+            if (!cancelled) {
+              callbacksRef.current.onEditorCreate?.(event)
+            }
+          },
+          onPaginationUpdate: (event: { totalPages?: number }) => {
+            if (!cancelled) {
+              callbacksRef.current.onPaginationUpdate?.(event)
+            }
+          },
+          onZoomChange: (event: SuperDocZoomChangeEvent) => {
+            if (!cancelled) {
+              callbacksRef.current.onZoomChange?.(event)
+            }
+          },
+          onTransaction: (event: SuperDocTransactionEvent) => {
+            if (!cancelled) {
+              callbacksRef.current.onTransaction?.(event)
+            }
+          },
+          onEditorUpdate: (event) => {
+            if (!cancelled) {
+              callbacksRef.current.onEditorUpdate?.(event)
+            }
+          },
+          onException: (event: SuperDocExceptionEvent) => {
+            if (!cancelled) {
+              callbacksRef.current.onException?.(event)
+            }
+          },
+        }
+        if (toolbarRef.current) {
+          config.toolbar = `#${CSS.escape(toolbarId)}`
+        }
+        if (initialDocument !== null) {
+          config.document = initialDocument
+        }
+        if (user) {
+          config.user = user
+        }
+        if (modules) {
+          config.modules = modules
+        }
+        instance = new superdocMod.SuperDoc(config)
+        superdocRef.current = instance
+      } catch (initError: unknown) {
+        if (!cancelled) {
+          initializingRef.current = false
+          setIsLoading(false)
+          setHasError(true)
+          console.error('[WordEditor] Failed to initialize SuperDoc:', initError)
+          callbacksRef.current.onException?.({
+            error: initError instanceof Error ? initError : new Error(String(initError)),
+          })
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      initializingRef.current = false
+      pendingModeRef.current = null
+      if (instance) {
+        instance.destroy()
+        superdocRef.current = null
+      }
+    }
+  }, [contained, editorId, initialDocumentRef, modules, role, telemetry, toolbarId, user, zoom])
+
+  const wrapperClassName = ['superdoc-wrapper', className].filter(Boolean).join(' ')
+  const hiddenStyle: CSSProperties | undefined = isLoading ? { display: 'none' } : undefined
+  const wrapperStyle: CSSProperties = contained
+    ? { ...style, display: 'flex', flexDirection: 'column' }
+    : { ...style }
+  const editorContainerStyle: CSSProperties = contained
+    ? { ...hiddenStyle, flex: 1, minHeight: 0 }
+    : { ...hiddenStyle }
+
+  return (
+    <div className={wrapperClassName} style={wrapperStyle}>
+      <div
+        ref={toolbarRef}
+        id={toolbarId}
+        className="superdoc-toolbar-container"
+        style={hiddenStyle}
+      />
+      <div
+        id={editorId}
+        className="superdoc-editor-container"
+        style={editorContainerStyle}
+      />
+      {hasError && (
+        <div className="superdoc-error-container">
+          Failed to load editor. Check console for details.
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSuccess, onRegisterSave, onRegisterPrint, onRegisterShortcuts }: WordEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
@@ -622,15 +859,20 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const [loadedDocument, setLoadedDocument] = useState<{
     path: string
     reloadToken: number
-    file: File
+    file: File | null
+    displayName: string
+    fileSize: number
   } | null>(null)
-  const document = loadedDocument
+  const currentLoadedDocument = loadedDocument
     && loadedDocument.path === filePath
     && loadedDocument.reloadToken === reloadToken
-    ? loadedDocument.file
+    ? loadedDocument
     : null
+  const document = currentLoadedDocument?.file ?? null
   const documentRef = useRef<File | null>(null)
   documentRef.current = document
+  const sourceDocumentWeakRef = useRef<WeakRef<File> | null>(null)
+  const saveInFlightCountRef = useRef(0)
   const activeExportRef = useRef<ActiveWordExport | null>(null)
   const [error, setError] = useState<WordLoadError>(null)
   const [errorDetail, setErrorDetail] = useState('')
@@ -650,6 +892,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   })
   const modulesLanguageRef = useRef<LanguageCode>(language)
   const dirtyStateRef = useRef(createWordDirtyState())
+  const lastDocFingerprintRef = useRef<{ doc: unknown; fingerprint: string | null }>({
+    doc: null,
+    fingerprint: null,
+  })
   const onDirtyRef = useRef(onDirty)
   onDirtyRef.current = onDirty
   const onDirtyChangeRef = useRef(onDirtyChange)
@@ -1071,8 +1317,28 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     const onToolbarAction = (event: Event) => {
       if (isWordToolbarControlTarget(event.target)) armDirtyTracking()
     }
+    const onClipboardImageRejected = (event: Event) => {
+      if (!isEditorDomTarget(event.target)) {
+        return
+      }
+      const detail = (event as CustomEvent<WordClipboardImageRejectedDetail | undefined>).detail
+      const reason = detail?.reason === 'too-large' ? 'too-large' : 'unsupported-type'
+      showPasteHint(formatWordClipboardImageRejectionHint(reason))
+    }
+    const onPasteFeedback = (event: Event) => {
+      if (!isEditorDomTarget(event.target)) {
+        return
+      }
+      const clipboardEvent = event as ClipboardEvent
+      const hint = getNativeClipboardBlockedHtmlImageHint(clipboardEvent.clipboardData)
+      if (hint) {
+        showPasteHint(hint)
+      }
+    }
     globalThis.document.addEventListener('beforeinput', onDirectEdit, true)
     globalThis.document.addEventListener('paste', onDirectEdit, true)
+    globalThis.document.addEventListener('paste', onPasteFeedback, false)
+    globalThis.document.addEventListener(WORD_CLIPBOARD_IMAGE_REJECTED_EVENT, onClipboardImageRejected, true)
     globalThis.document.addEventListener('cut', onDirectEdit, true)
     globalThis.document.addEventListener('drop', onDirectEdit, true)
     globalThis.document.addEventListener('keydown', onKeyDown, true)
@@ -1080,6 +1346,8 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     return () => {
       globalThis.document.removeEventListener('beforeinput', onDirectEdit, true)
       globalThis.document.removeEventListener('paste', onDirectEdit, true)
+      globalThis.document.removeEventListener('paste', onPasteFeedback, false)
+      globalThis.document.removeEventListener(WORD_CLIPBOARD_IMAGE_REJECTED_EVENT, onClipboardImageRejected, true)
       globalThis.document.removeEventListener('cut', onDirectEdit, true)
       globalThis.document.removeEventListener('drop', onDirectEdit, true)
       globalThis.document.removeEventListener('keydown', onKeyDown, true)
@@ -1128,6 +1396,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     const loadKey = `${filePath}:${reloadToken}`
     activeLoadKeyRef.current = loadKey
     setLoadedDocument(null)
+    sourceDocumentWeakRef.current = null
     setError(null)
     setErrorDetail('')
     cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
@@ -1150,6 +1419,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         reason: 'Conflict reload cancelled due to file switch',
       })
       dirtyStateRef.current.reset()
+      lastDocFingerprintRef.current = { doc: null, fingerprint: null }
     }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
@@ -1184,12 +1454,20 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           prepared.bytes.byteOffset === 0 && prepared.bytes.byteLength === prepared.bytes.buffer.byteLength
             ? (prepared.bytes.buffer as ArrayBuffer)
             : prepared.bytes.slice().buffer
+        const nextFile = new File([filePart], prepared.displayName, {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        })
+        if (typeof WeakRef === 'function') {
+          sourceDocumentWeakRef.current = new WeakRef(nextFile)
+        } else {
+          sourceDocumentWeakRef.current = null
+        }
         setLoadedDocument({
           path: filePath,
           reloadToken,
-          file: new File([filePart], prepared.displayName, {
-            type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          }),
+          file: nextFile,
+          displayName: prepared.displayName,
+          fileSize: prepared.bytes.byteLength,
         })
       } catch (err) {
         console.error('[WordEditor] 加载错误:', err)
@@ -1209,6 +1487,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       isInitializedRef.current = false
       if (pendingConflictReloadRef.current?.filePath !== filePath) {
         dirtyStateRef.current.reset()
+        lastDocFingerprintRef.current = { doc: null, fingerprint: null }
       }
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
@@ -1216,6 +1495,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       }
       clearViewSnapshotTimer()
       cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
+      sourceDocumentWeakRef.current = null
       activeExportRef.current = null
       instanceRef.current = null
       editorRef.current = null
@@ -1685,17 +1965,23 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const readWordDocFingerprint = useCallback((): string | null => {
     const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
     const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
-    return fingerprintWordDoc(doc)
+    if (doc !== null && doc !== undefined && lastDocFingerprintRef.current.doc === doc) {
+      return lastDocFingerprintRef.current.fingerprint
+    }
+    const fingerprint = fingerprintWordDoc(doc)
+    lastDocFingerprintRef.current = { doc: doc ?? null, fingerprint }
+    return fingerprint
   }, [])
 
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
     const instance = instanceRef.current
     if (!instance) return Promise.resolve()
+    saveInFlightCountRef.current += 1
     const save = saveChainRef.current.then(async () => {
       if (instanceRef.current !== instance) return
       dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
-      const sourceDocument = documentRef.current
+      const sourceDocument = documentRef.current ?? sourceDocumentWeakRef.current?.deref() ?? null
       const blob = await exportWordDocumentForSave({
         exportDocx: () => instance.export({ triggerDownload: false }),
         tracker: activeExportRef,
@@ -1780,6 +2066,8 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       } else {
         onDirtyRef.current()
       }
+    }).finally(() => {
+      saveInFlightCountRef.current = Math.max(0, saveInFlightCountRef.current - 1)
     })
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
@@ -1798,6 +2086,30 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     }),
     [filePath, readWordDocFingerprint],
   )
+
+  useEffect(() => {
+    return registerWordEditorCacheEviction({
+      filePath,
+      isReady: () => isReadyRef.current,
+      isDirty: () => {
+        dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
+        return dirtyStateRef.current.isDirty()
+      },
+      isSaving: () => saveInFlightCountRef.current > 0 || activeExportRef.current !== null,
+      hasPendingConflictReload: () => pendingConflictReloadRef.current !== null,
+      isAgentMutating: () => documentBridge.isAgentMutating(),
+      hasCachedOriginalFile: () => documentRef.current !== null,
+      releaseOriginalFile: () => {
+        documentRef.current = null
+        setLoadedDocument((current) => {
+          if (!current || current.path !== filePath || current.file === null) {
+            return current
+          }
+          return { ...current, file: null }
+        })
+      },
+    })
+  }, [filePath, readWordDocFingerprint])
 
   // Print lifecycle: lazily load the print controller only when the user
   // initiates printing (Ctrl+P / File -> Print) or browser print media activates.
@@ -2309,7 +2621,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     )
   }
 
-  if (!document) {
+  if (!currentLoadedDocument) {
     return (
       <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
         <WaitingText
@@ -2331,12 +2643,12 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       data-manages-document-zoom
     >
       <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
-        <SuperDocEditor
-          key={`${filePath}:${reloadToken}:${document.name}:${document.size}`}
+        <WordSuperDocHost
+          key={`${filePath}:${reloadToken}:${currentLoadedDocument.displayName}:${currentLoadedDocument.fileSize}`}
           className="min-h-0 flex-1"
           style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}
           contained
-          document={document}
+          initialDocumentRef={documentRef}
           documentMode={documentMode}
           role="editor"
           telemetry={SUPERDOC_TELEMETRY_DISABLED}
@@ -2381,6 +2693,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             isReadyRef.current = true
             resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
               dirtyStateRef.current.reset()
+              lastDocFingerprintRef.current = { doc: null, fingerprint: null }
               onSaveSuccess()
             })
             dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
@@ -2494,11 +2807,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           onEditorUpdate={() => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
+            const isAgentMutating = documentBridge.isAgentMutating()
+            const shouldComputeFingerprint =
+              isInitializedRef.current || (isReadyRef.current && isAgentMutating)
             const result = dirtyStateRef.current.consumeEditorUpdate({
               isReady: isReadyRef.current,
               isArmed: isInitializedRef.current,
-              isAgentMutating: documentBridge.isAgentMutating(),
-              docFingerprint: readWordDocFingerprint(),
+              isAgentMutating,
+              docFingerprint: shouldComputeFingerprint ? readWordDocFingerprint() : undefined,
             })
             if (result.armed && !isInitializedRef.current) {
               armDirtyTracking()

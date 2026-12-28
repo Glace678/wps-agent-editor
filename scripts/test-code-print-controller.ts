@@ -230,6 +230,126 @@ async function main() {
     }
   }
 
+  // 5b. Async WebView window.print() keeps .code-print-document alive past 2000ms, ignores early focus jitter,
+  //     cleans up immediately on afterprint, and restores on post-grace focus/visibility return.
+  {
+    const dom = new JSDOM('<!doctype html><html><body><div id="root">app</div></body></html>')
+    const prior = ['window', 'document', 'HTMLElement', 'Event'].map((k) => [
+      k,
+      Object.getOwnPropertyDescriptor(globalThis, k),
+    ] as const)
+    let printCalls = 0
+    const rafCallbacks: Array<() => void> = []
+    let nextRafId = 1
+    let printMediaMatches = false
+    let visibilityState: DocumentVisibilityState = 'hidden'
+
+    Object.defineProperty(dom.window.document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    })
+
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Event: dom.window.Event,
+    })
+    Object.assign(dom.window, {
+      print: () => {
+        printCalls += 1
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        rafCallbacks.push(cb)
+        return nextRafId++
+      },
+      cancelAnimationFrame: () => {},
+      matchMedia: (query: string) => ({
+        matches: query === 'print' ? printMediaMatches : false,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    })
+
+    const defaultController = createCodePrintController({
+      getContent: () => 'export const answer = 42\n',
+      getTitle: () => 'async-print.ts',
+    })
+    const focusController = createCodePrintController({
+      getContent: () => 'export const answer = 42\n',
+      getTitle: () => 'async-print.ts',
+      focusGraceMs: 40,
+    })
+
+    try {
+      defaultController.triggerPrint()
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 1)
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('.code-print-document'),
+        'early focus event within grace window must not remove .code-print-document',
+      )
+
+      await new Promise((resolve) => setTimeout(resolve, 1950))
+      assert.ok(
+        dom.window.document.querySelector('.code-print-document'),
+        'async window.print() must preserve .code-print-document after 2000ms',
+      )
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('.code-print-document'),
+        null,
+        'afterprint must immediately remove .code-print-document',
+      )
+      defaultController.dispose()
+
+      focusController.triggerPrint()
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 2)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(dom.window.document.querySelector('.code-print-document'))
+
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      visibilityState = 'hidden'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.ok(
+        dom.window.document.querySelector('.code-print-document'),
+        'hidden visibilitychange must not remove .code-print-document',
+      )
+
+      printMediaMatches = true
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('.code-print-document'),
+        'focus while matchMedia("print") is active must not remove .code-print-document',
+      )
+
+      printMediaMatches = false
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(
+        dom.window.document.querySelector('.code-print-document'),
+        null,
+        'focus after grace period must clean up .code-print-document when print media is inactive',
+      )
+    } finally {
+      defaultController.dispose()
+      focusController.dispose()
+      for (const [k, desc] of prior) {
+        if (desc) {
+          Object.defineProperty(globalThis, k, desc)
+        } else {
+          delete (globalThis as Record<string, unknown>)[k]
+        }
+      }
+      dom.window.close()
+    }
+  }
+
   // 6. Source wiring guards in CodeEditor, LightweightDocumentEditor, use-monaco-document, and src/index.css.
   {
     const docEditorSrc = fs.readFileSync(
