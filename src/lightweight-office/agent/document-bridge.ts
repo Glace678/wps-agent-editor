@@ -35,6 +35,7 @@ import {
 import {
   captureExcelCommandRollbackEntries,
   EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
+  excelWorkbookIndexCache,
   formatA1Ref,
   getExcelUndoDepth,
   isExcelWorkbookEditingCell,
@@ -457,7 +458,11 @@ export const documentBridge = {
   },
 
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
+    const previousWorkbook = state.workbook
     changeIdentity('excel', filePath)
+    if (previousWorkbook !== workbook) {
+      excelWorkbookIndexCache.invalidateFile(filePath)
+    }
     state.kind = 'excel'
     state.filePath = filePath
     state.wordDocumentMode = 'editing'
@@ -2041,8 +2046,18 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
   if (state.kind === 'excel' && state.workbook) {
     return readExcelDocument(state.workbook, {
       sheet: command.sheet,
+      startRow: command.startRow,
+      endRow: command.endRow,
+      range: command.range,
+      startCol: command.startCol,
+      maxCols: command.maxCols,
       maxRows: command.maxRows,
       search: command.search,
+      cacheContext: {
+        filePath: state.filePath,
+        documentGeneration,
+        revision: state.revision,
+      },
     })
   }
   if (snapshot.kind === 'pdf') {

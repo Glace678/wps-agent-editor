@@ -9,7 +9,11 @@ import {
 } from '../src/lightweight-office/agent/document-bridge'
 import {
   classifyExcelWriteValue,
+  clearExcelWorkbookIndexCache,
+  EXCEL_SLICE_SAFE_BYTES,
+  excelWorkbookIndexCache,
   isExcelWorkbookEditingCell,
+  parseRangeRef,
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
@@ -7095,10 +7099,315 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void> {
+  clearExcelWorkbookIndexCache()
+  assert.ok(
+    getRegisteredCacheParticipantIds().includes('excelWorkbookIndexCache'),
+    'excelWorkbookIndexCache must register with cache-lifecycle eviction',
+  )
+
+  // Unit-check parseRangeRef
+  const parsedStandard = parseRangeRef('A1845:T1860')
+  assert.deepEqual(parsedStandard, {
+    sheet: undefined,
+    startRow: 1844,
+    endRow: 1859,
+    startCol: 0,
+    endCol: 19,
+    ref: 'A1845:T1860',
+  })
+  const parsedQualified = parseRangeRef("'Q3_Ledger'!$T$1860:$A$1845")
+  assert.deepEqual(parsedQualified, {
+    sheet: 'Q3_Ledger',
+    startRow: 1844,
+    endRow: 1859,
+    startCol: 0,
+    endCol: 19,
+    ref: 'A1845:T1860',
+  })
+  assert.equal(parseRangeRef('not-a-range'), null)
+
+  // 1 & 2. 5-sheet x 2500-row workbook: second read hits ExcelWorkbookIndexCache
+  // without scanning the other 4 sheets; range A1845:T1860 reaches row 1850.
+  const sheetNames = ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q3_Ledger', 'Q4_Ledger']
+  const rowCounts = 2500
+  const colCounts = 20
+  const dataReadCounts = new Map<string, number>()
+
+  const backingMatrices = new Map<string, Array<Array<{ v: string | number; m: string }>>>()
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+    const rows: Array<Array<{ v: string | number; m: string }>> = []
+    const headerRow: Array<{ v: string | number; m: string }> = []
+    for (let c = 0; c < colCounts; c += 1) {
+      headerRow.push({ v: `Col_${c + 1}`, m: `Col_${c + 1}` })
+    }
+    rows.push(headerRow)
+    for (let r = 1; r < rowCounts; r += 1) {
+      const row: Array<{ v: string | number; m: string }> = []
+      for (let c = 0; c < colCounts; c += 1) {
+        if (name === 'Q3_Ledger' && r === 1849 && c === 0) {
+          row.push({ v: 'TARGET-ROW-1850-Q3', m: 'TARGET-ROW-1850-Q3' })
+        } else {
+          const val = `${name}_R${r + 1}_C${c + 1}`
+          row.push({ v: val, m: val })
+        }
+      }
+      rows.push(row)
+    }
+    backingMatrices.set(name, rows)
+  }
+
+  const instrumentedSheets = sheetNames.map((name, idx) => {
+    const sheetObj: Record<string, unknown> = {
+      id: `s_${idx}`,
+      name,
+      status: idx === 0 ? 1 : 0,
+    }
+    Object.defineProperty(sheetObj, 'data', {
+      enumerable: true,
+      get() {
+        dataReadCounts.set(name, (dataReadCounts.get(name) ?? 0) + 1)
+        return backingMatrices.get(name)
+      },
+    })
+    return sheetObj
+  })
+
+  const fiveSheetWorkbook = {
+    getAllSheets: () => instrumentedSheets,
+    getSheet: () => instrumentedSheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const idx = opts?.id ? Number.parseInt(opts.id.replace('s_', ''), 10) : 0
+      const matrix = backingMatrices.get(sheetNames[idx] ?? 'Overview')
+      const cell = matrix?.[r]?.[c]
+      if (!cell) {
+        return null
+      }
+      if (opts?.type === 'm') {
+        return cell.m
+      }
+      return cell.v
+    },
+    setCellValue: (r: number, c: number, value: unknown, opts?: { id?: string }) => {
+      const idx = opts?.id ? Number.parseInt(opts.id.replace('s_', ''), 10) : 0
+      const matrix = backingMatrices.get(sheetNames[idx] ?? 'Overview')
+      if (!matrix) {
+        return
+      }
+      while (matrix.length <= r) {
+        matrix.push([])
+      }
+      matrix[r][c] = { v: String(value), m: String(value) }
+    },
+  }
+
+  documentBridge.setExcel(fiveSheetWorkbook as never, 'multi-sheet-ledger.xlsx')
+  documentBridge.beginRun('excel-cache-run', 'multi-sheet-ledger.xlsx')
+
+  // First read builds workbook metadata cache across all 5 sheets.
+  const firstRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Overview',
+    startRow: 1,
+    endRow: 5,
+  }) as {
+    success: boolean
+    activeSheet: string
+    returnedRange: string
+    totalUsedRange: string
+    docVersion: string
+    sheets: Array<{ name: string; index: number; rowCount: number; colCount: number; headerRowPreview: string[] }>
+  }
+  assert.equal(firstRead.success, true)
+  assert.equal(firstRead.activeSheet, 'Overview')
+  assert.equal(firstRead.returnedRange, 'A1:T5')
+  assert.equal(firstRead.totalUsedRange, 'A1:T2500')
+  assert.equal(firstRead.sheets.length, 5)
+  assert.equal(firstRead.sheets[3].name, 'Q3_Ledger')
+  assert.equal(firstRead.sheets[3].index, 3)
+  assert.equal(firstRead.sheets[3].rowCount, 2500)
+  assert.equal(firstRead.sheets[3].colCount, 20)
+  assert.equal(firstRead.sheets[3].headerRowPreview[0], 'Col_1')
+  assert.ok(excelWorkbookIndexCache.size >= 1)
+
+  // Reset scan counters and read Q3_Ledger A1845:T1860 — must hit cache and NEVER scan the other 4 sheets.
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const secondRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1845:T1860',
+  }) as {
+    success: boolean
+    activeSheet: string
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    docVersion: string
+    truncated: boolean
+  }
+  assert.equal(secondRead.success, true)
+  assert.equal(secondRead.activeSheet, 'Q3_Ledger')
+  assert.equal(secondRead.returnedRange, 'A1845:T1860')
+  assert.equal(secondRead.totalUsedRange, 'A1:T2500')
+  assert.equal(secondRead.truncated, false)
+  assert.match(secondRead.content, /TARGET-ROW-1850-Q3/)
+  assert.equal(dataReadCounts.get('Overview'), 0, 'cached read must not scan Overview')
+  assert.equal(dataReadCounts.get('Q1_Ledger'), 0, 'cached read must not scan Q1_Ledger')
+  assert.equal(dataReadCounts.get('Q2_Ledger'), 0, 'cached read must not scan Q2_Ledger')
+  assert.equal(dataReadCounts.get('Q4_Ledger'), 0, 'cached read must not scan Q4_Ledger')
+  assert.ok((dataReadCounts.get('Q3_Ledger') ?? 0) > 0, 'target sheet Q3_Ledger should be read')
+
+  // Nonexistent sheet and out-of-bounds range must return structured NOT_FOUND (never silent fallback).
+  const missingSheet = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'NonExistentSheet',
+  }) as { success: boolean; code?: string; error?: string }
+  assert.equal(missingSheet.success, false)
+  assert.equal(missingSheet.code, 'NOT_FOUND')
+  assert.match(missingSheet.error ?? '', /NOT_FOUND/)
+  assert.match(missingSheet.error ?? '', /SHEET_NOT_FOUND/)
+
+  const outOfBoundsRange = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A3000:T3010',
+  }) as { success: boolean; code?: string; error?: string; totalUsedRange?: string }
+  assert.equal(outOfBoundsRange.success, false)
+  assert.equal(outOfBoundsRange.code, 'NOT_FOUND')
+  assert.match(outOfBoundsRange.error ?? '', /NOT_FOUND/)
+  assert.equal(outOfBoundsRange.totalUsedRange, 'A1:T2500')
+
+  // 4. Mutating a cell increments revision and immediately invalidates old cache version.
+  const revBeforeMutation = documentBridge.getState().revision
+  const cellWrite = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    ref: 'A2501',
+    value: 'NEW-ROW-2501',
+  }) as { success: boolean; revision: number }
+  assert.equal(cellWrite.success, true)
+  assert.equal(cellWrite.revision, revBeforeMutation + 1)
+
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const postEditRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A2500:B2501',
+  }) as {
+    success: boolean
+    content: string
+    totalUsedRange: string
+    docVersion: string
+  }
+  assert.equal(postEditRead.success, true)
+  assert.equal(postEditRead.totalUsedRange, 'A1:T2501')
+  assert.notEqual(postEditRead.docVersion, secondRead.docVersion)
+  assert.match(postEditRead.content, /NEW-ROW-2501/)
+  // Rebuild occurred after revision bump, so Overview was scanned once to refresh index.
+  assert.ok((dataReadCounts.get('Overview') ?? 0) > 0, 'revision increment must invalidate old cached metadata')
+
+  documentBridge.endRun('excel-cache-run')
+
+  // 3. 40-column x 1000-row wide sheet: protected by 160 KiB byte budget and column window (< 256 KiB JSON).
+  const wideRows = 1000
+  const wideCols = 40
+  const wideData: Array<Array<{ v: string; m: string }>> = []
+  for (let r = 0; r < wideRows; r += 1) {
+    const row: Array<{ v: string; m: string }> = []
+    for (let c = 0; c < wideCols; c += 1) {
+      const payload = `W_R${r + 1}_C${c + 1}_PAYLOAD_SEGMENT_1234567890_ABCDEFGH`
+      row.push({ v: payload, m: payload })
+    }
+    wideData.push(row)
+  }
+  const wideSheet = { id: 'w1', name: 'WideLedger', status: 1, data: wideData }
+  const wideWorkbook = {
+    getAllSheets: () => [wideSheet],
+    getSheet: () => wideSheet,
+  }
+
+  documentBridge.setExcel(wideWorkbook as never, 'wide-40x1000.xlsx')
+  documentBridge.beginRun('excel-wide-run', 'wide-40x1000.xlsx')
+
+  const wideRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-run',
+    sheet: 'WideLedger',
+    maxRows: 1000,
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    truncated: boolean
+    nextRowRange?: string
+    nextColRange?: string
+    docVersion: string
+  }
+  assert.equal(wideRead.success, true)
+  assert.equal(wideRead.totalUsedRange, 'A1:AN1000')
+  assert.equal(wideRead.truncated, true)
+  assert.ok(wideRead.nextRowRange, 'wide sheet read must provide nextRowRange')
+  assert.ok(wideRead.nextColRange, 'wide sheet read must provide nextColRange for columns beyond Z')
+  assert.match(wideRead.returnedRange, /^A1:Z\d+$/)
+  assert.match(wideRead.nextColRange ?? '', /^AA1:AN\d+$/)
+
+  const serializedWideJson = JSON.stringify(wideRead)
+  const serializedWideBytes = Buffer.byteLength(serializedWideJson, 'utf8')
+  assert.ok(
+    serializedWideBytes <= EXCEL_SLICE_SAFE_BYTES + 2048,
+    `wide sheet JSON (${serializedWideBytes} bytes) must stay near EXCEL_SLICE_SAFE_BYTES (${EXCEL_SLICE_SAFE_BYTES})`,
+  )
+  assert.ok(
+    serializedWideBytes < 256 * 1024,
+    `wide sheet JSON (${serializedWideBytes} bytes) must be strictly below 256 KiB IPC limit`,
+  )
+  // Verify complete row boundary: every table data row starts with "| <rowNum> |" and ends with " |".
+  const tableDataLines = wideRead.content
+    .split('\n')
+    .filter((line) => /^\|\s*\d+\s*\|/.test(line))
+  assert.ok(tableDataLines.length > 0 && tableDataLines.length < 1000)
+  for (const line of tableDataLines) {
+    assert.ok(line.endsWith(' |'), 'truncated output must end at complete row boundaries')
+    assert.equal(line.split(' | ').length, 27, 'each row must contain Row + 26 complete columns (A..Z)')
+  }
+
+  // Follow nextColRange to read columns AA..AN cleanly.
+  const nextColsRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-run',
+    sheet: 'WideLedger',
+    range: wideRead.nextColRange,
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+  }
+  assert.equal(nextColsRead.success, true)
+  assert.match(nextColsRead.returnedRange, /^AA1:AN\d+$/)
+  assert.match(nextColsRead.content, /W_R1_C40_PAYLOAD/)
+
+  documentBridge.endRun('excel-wide-run')
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()

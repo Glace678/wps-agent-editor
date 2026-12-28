@@ -640,10 +640,20 @@ fn build_document_command_body(
     let mut command = Map::new();
     let action = match tool {
         "read_document" => {
-            for field in ["startBlock", "endBlock", "startPage", "endPage", "maxRows"] {
+            for field in [
+                "startBlock",
+                "endBlock",
+                "startPage",
+                "endPage",
+                "startRow",
+                "endRow",
+                "startCol",
+                "maxCols",
+                "maxRows",
+            ] {
                 copy_optional_u64(args, &mut command, field)?;
             }
-            for field in ["search", "sheet"] {
+            for field in ["search", "sheet", "range"] {
                 copy_optional_string(args, &mut command, field)?;
             }
             "readDocument"
@@ -1216,6 +1226,11 @@ mod tests {
                     "startBlock": 1,
                     "endBlock": 20,
                     "sheet": "Summary",
+                    "startRow": 1845,
+                    "endRow": 1860,
+                    "range": "A1845:T1860",
+                    "startCol": 1,
+                    "maxCols": 26,
                     "maxRows": 50
                 }))
                 .unwrap(),
@@ -1228,6 +1243,32 @@ mod tests {
         assert_eq!(read_cmd["action"], "readDocument");
         assert_eq!(read_cmd["startBlock"], 1);
         assert_eq!(read_cmd["sheet"], "Summary");
+        assert_eq!(read_cmd["startRow"], 1845);
+        assert_eq!(read_cmd["endRow"], 1860);
+        assert_eq!(read_cmd["range"], "A1845:T1860");
+        assert_eq!(read_cmd["startCol"], 1);
+        assert_eq!(read_cmd["maxCols"], 26);
+        assert_eq!(read_cmd["maxRows"], 50);
+
+        // Invalid types for new Excel slicing arguments must be rejected.
+        for bad_args in [
+            json!({ "startRow": -1 }),
+            json!({ "endRow": "1860" }),
+            json!({ "startCol": -5 }),
+            json!({ "maxCols": true }),
+            json!({ "range": 123 }),
+        ] {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "read_document".into(),
+                    args: serde_json::from_value(bad_args).unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            );
+            assert!(err.is_err(), "expected invalid read_document args to fail");
+        }
 
         let cell_cmd = build_document_command(
             &ParsedToolCall {

@@ -49,6 +49,11 @@ export interface AgentEditCommand {
   edits?: Array<Record<string, unknown>>
   ref?: string
   sheet?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  startCol?: number
+  maxCols?: number
   maxRows?: number
   allowOverwriteFormula?: boolean
   cells?: Array<{
@@ -209,6 +214,21 @@ export interface DocumentOperationPreview {
   target?: DocumentLocateTarget
   warnings?: string[]
   error?: string
+}
+
+export interface ReadDocumentOptions {
+  startBlock?: number
+  endBlock?: number
+  startPage?: number
+  endPage?: number
+  sheet?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  startCol?: number
+  maxCols?: number
+  maxRows?: number
+  search?: string
 }
 
 export interface DocumentOperationResult {

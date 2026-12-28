@@ -321,6 +321,12 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "endBlock",
     "startPage",
     "endPage",
+    "startRow",
+    "endRow",
+    "range",
+    "startCol",
+    "maxCols",
+    "maxRows",
     "blockIndex",
     "tableIndex",
     "row",
@@ -336,6 +342,7 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
 const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "success",
     "error",
+    "code",
     "agentId",
     "agentName",
     "providerId",
@@ -345,6 +352,13 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "totalBlocks",
     "totalPages",
     "sheet",
+    "activeSheet",
+    "returnedRange",
+    "totalUsedRange",
+    "nextRowRange",
+    "nextColRange",
+    "docVersion",
+    "truncated",
 ];
 
 const PREFERRED_RESULT_PAYLOAD_KEYS: &[&str] = &["content", "text", "blocks", "rows", "response"];
