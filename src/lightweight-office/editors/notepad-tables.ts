@@ -3,6 +3,10 @@
  * Used by TextEditor formatted-view cell editing and unit tests.
  */
 
+import { escapeHtmlText } from '../utils/html-escape'
+
+export { escapeHtmlText }
+
 export interface TableRegion {
   start: number
   end: number
@@ -12,14 +16,6 @@ export interface TableInsertionResult {
   source: string
   tableStart: number
   caret: number
-}
-
-export function escapeHtmlText(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
 }
 
 export function cellPlainText(cell: Pick<HTMLTableCellElement, 'innerText' | 'textContent'>): string {
