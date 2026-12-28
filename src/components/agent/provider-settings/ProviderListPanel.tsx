@@ -1,5 +1,5 @@
 import { Plus } from 'lucide-react'
-import { memo, type LegacyRef } from 'react'
+import { memo, useDeferredValue, type LegacyRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -7,6 +7,60 @@ import type { AuthStatus } from '@/types/provider'
 import type { ProviderSearchResult } from '@/lib/provider-search'
 import { ProviderLogo } from '../ProviderLogo'
 import { ProviderEnableSwitch } from './ProviderEnableSwitch'
+
+const ProviderListRow = memo(function ProviderListRow({
+  providerId,
+  providerName,
+  isSelected,
+  isEnabled,
+  hasConfiguredApiKey,
+  onSelect,
+  onToggleProvider,
+}: {
+  providerId: string
+  providerName: string
+  isSelected: boolean
+  isEnabled: boolean
+  hasConfiguredApiKey: boolean
+  onSelect: (id: string) => void
+  onToggleProvider: (id: string) => void
+}) {
+  return (
+    <div
+      data-testid={`provider-option-${providerId}`}
+      className={`flex w-full max-w-full items-center overflow-hidden rounded-lg text-xs transition-colors hover:bg-accent ${
+        isSelected ? 'bg-accent' : ''
+      }`}
+      onClick={() => onSelect(providerId)}
+    >
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 py-2 text-left"
+        aria-pressed={isSelected}
+      >
+        <ProviderLogo
+          providerId={providerId}
+          providerName={providerName}
+          className="h-6 w-6 rounded-[4px]"
+          decorative
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{providerName}</span>
+        </span>
+      </button>
+      {hasConfiguredApiKey && (
+        <div className="ml-auto shrink-0 pr-3">
+          <ProviderEnableSwitch
+            checked={isEnabled}
+            label={providerName}
+            onChange={onToggleProvider}
+            providerId={providerId}
+          />
+        </div>
+      )}
+    </div>
+  )
+})
 
 export const ProviderListPanel = memo(function ProviderListPanel({
   listRef,
@@ -46,6 +100,8 @@ export const ProviderListPanel = memo(function ProviderListPanel({
   onToggleProvider: (id: string) => void
   onAddCustom: () => void
 }) {
+  const deferredFiltered = useDeferredValue(filtered)
+
   return (
     <div
       ref={listRef}
@@ -78,7 +134,7 @@ export const ProviderListPanel = memo(function ProviderListPanel({
           className="min-w-0 overflow-hidden"
           style={{ width, maxWidth: width }}
         >
-          {hasSearchQuery && filtered.length === 0 && (
+          {hasSearchQuery && deferredFiltered.length === 0 && (
             <p
               aria-live="polite"
               data-testid="provider-search-empty"
@@ -87,44 +143,21 @@ export const ProviderListPanel = memo(function ProviderListPanel({
               {labels.noSearchResults}
             </p>
           )}
-          {filtered.map(({ provider: p }) => {
-            const hasConfiguredApiKey = authStatus[p.id]?.configured
-              && authStatus[p.id]?.type === 'api'
+          {deferredFiltered.map(({ provider: p }) => {
+            const hasConfiguredApiKey = Boolean(
+              authStatus[p.id]?.configured && authStatus[p.id]?.type === 'api',
+            )
             return (
-              <div
+              <ProviderListRow
                 key={p.id}
-                data-testid={`provider-option-${p.id}`}
-                className={`flex w-full max-w-full items-center overflow-hidden rounded-lg text-xs transition-colors hover:bg-accent ${
-                  selectedId === p.id ? 'bg-accent' : ''
-                }`}
-                onClick={() => onSelect(p.id)}
-              >
-                <button
-                  type="button"
-                  className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 py-2 text-left"
-                  aria-pressed={selectedId === p.id}
-                >
-                  <ProviderLogo
-                    providerId={p.id}
-                    providerName={p.name}
-                    className="h-6 w-6 rounded-[4px]"
-                    decorative
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{p.name}</span>
-                  </span>
-                </button>
-                {hasConfiguredApiKey && (
-                  <div className="ml-auto shrink-0 pr-3">
-                    <ProviderEnableSwitch
-                      checked={enabledProviderId === p.id}
-                      label={p.name}
-                      onChange={() => onToggleProvider(p.id)}
-                      providerId={p.id}
-                    />
-                  </div>
-                )}
-              </div>
+                providerId={p.id}
+                providerName={p.name}
+                isSelected={selectedId === p.id}
+                isEnabled={enabledProviderId === p.id}
+                hasConfiguredApiKey={hasConfiguredApiKey}
+                onSelect={onSelect}
+                onToggleProvider={onToggleProvider}
+              />
             )
           })}
         </div>

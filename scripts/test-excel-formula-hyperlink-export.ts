@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   sheetsToXlsxBuffer,
@@ -66,25 +67,37 @@ async function run(): Promise<void> {
 
   const xlsxBuffer = await sheetsToXlsxBuffer([sheet])
 
-  // Inspect exported XLSX directly with ExcelJS
+  // Inspect exported worksheet XML directly for formula cells with deferred hyperlinks,
+  // since ExcelJS's reader collapses cell.value to { text, hyperlink } when both <f> and <hyperlink> exist.
+  const zip = await JSZip.loadAsync(xlsxBuffer)
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml, 'Expected xl/worksheets/sheet1.xml to exist in exported XLSX')
+  assert.match(
+    sheetXml,
+    /<c r="A1"[^>]*><f>20\+22<\/f><v>42<\/v><\/c>/,
+    'A1 formula cell must not be overwritten by the orphan hyperlink loop',
+  )
+  assert.match(
+    sheetXml,
+    /<hyperlink ref="A1" r:id="rId\d+"\/>/,
+    'A1 formula cell should preserve its deferred external hyperlink in sheet XML',
+  )
+  assert.match(
+    sheetXml,
+    /<c r="B1"[^>]*><f>HYPERLINK\(&quot;https:\/\/example\.com\/docs&quot;, &quot;Docs&quot;\)<\/f><v>Docs<\/v><\/c>/,
+    'B1 =HYPERLINK(...) formula cell must preserve its formula and cached result',
+  )
+  assert.match(
+    sheetXml,
+    /<hyperlink ref="B1" r:id="rId\d+"\/>/,
+    'B1 =HYPERLINK(...) formula cell should preserve its deferred external hyperlink in sheet XML',
+  )
+
+  // Inspect non-formula hyperlink cells with ExcelJS
   const workbook = new ExcelJS.Workbook()
   await workbook.xlsx.load(xlsxBuffer)
   const worksheet = workbook.getWorksheet('LinksAndFormulas')
   assert.ok(worksheet, 'Expected exported worksheet LinksAndFormulas to exist')
-
-  const a1 = worksheet.getCell('A1').value
-  assert.deepEqual(
-    a1,
-    { formula: '20+22', result: 42 },
-    'A1 formula cell must not be overwritten by the orphan hyperlink loop',
-  )
-
-  const b1 = worksheet.getCell('B1').value
-  assert.deepEqual(
-    b1,
-    { formula: 'HYPERLINK("https://example.com/docs", "Docs")', result: 'Docs' },
-    'B1 =HYPERLINK(...) formula cell must preserve its formula and cached result',
-  )
 
   const c1 = worksheet.getCell('C1').value
   assert.deepEqual(
@@ -107,7 +120,7 @@ async function run(): Promise<void> {
     'A2 orphan hyperlink (no celldata entry) must export intact',
   )
 
-  // Verify roundtrip back to FortuneSheet preserves formulas and non-formula hyperlinks
+  // Verify roundtrip back to FortuneSheet preserves both formulas and hyperlinks
   const reopenedSheets = await xlsxBufferToSheets(xlsxBuffer)
   const reopened = reopenedSheets.find((s) => s.name === 'LinksAndFormulas')
   assert.ok(reopened, 'Expected LinksAndFormulas sheet after roundtrip')
@@ -118,11 +131,17 @@ async function run(): Promise<void> {
 
   assert.equal(cellMap.get('0_0')?.f, '=20+22')
   assert.equal(cellMap.get('0_0')?.v, 42)
-  assert.equal(reopened.hyperlink?.['0_0'], undefined)
+  assert.deepEqual(reopened.hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.com/formula-cell',
+  })
 
   assert.equal(cellMap.get('0_1')?.f, '=HYPERLINK("https://example.com/docs", "Docs")')
   assert.equal(cellMap.get('0_1')?.v, 'Docs')
-  assert.equal(reopened.hyperlink?.['0_1'], undefined)
+  assert.deepEqual(reopened.hyperlink?.['0_1'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.com/docs',
+  })
 
   assert.equal(cellMap.get('0_2')?.v, 'Visit Example')
   assert.deepEqual(reopened.hyperlink?.['0_2'], {

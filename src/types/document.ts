@@ -71,6 +71,7 @@ export interface AgentEditCommand {
   runId?: string
   agentId?: string
   agentName?: string
+  targetPath?: string
   baseRevision?: number
 }
 
@@ -133,8 +134,15 @@ export type DocumentEventType =
   | 'operation-undone'
   | 'revision-changed'
   | 'conflict'
+  | 'approval-required'
+  | 'run-paused'
   | 'run-cancelled'
 
+/**
+ * Renderer-local document event emitted on in-memory editor event buses.
+ * May omit `runId` for local-only events and carries UI-local `eventId`/`text`.
+ * IPC calls to Rust (`agents_document_event`) use {@link WireDocumentEvent}.
+ */
 export interface DocumentEvent {
   eventId: string
   type: DocumentEventType
@@ -150,7 +158,58 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  phase?: string
   message?: string
+}
+
+/**
+ * Wire payload sent over IPC to Rust `AgentDocumentEvent`
+ * (`src/types/generated/AgentDocumentEvent.ts`), where `runId` is required.
+ */
+export interface WireDocumentEvent {
+  type: DocumentEventType
+  runId: string
+  timestamp?: number
+  operationId?: string
+  agentId?: string
+  agentName?: string
+  documentId?: string
+  engine?: DocumentEngine
+  revision?: number
+  baseRevision?: number
+  position?: DocumentPosition
+  range?: DocumentRange
+  message?: string
+}
+
+export interface DocumentLocateTarget {
+  filePath?: string
+  engine?: DocumentEngine
+  position?: DocumentPosition
+  range?: DocumentRange
+  searchText?: string
+  blockIndex?: number
+}
+
+export interface DocumentDiffHunk {
+  label?: string
+  before: string
+  after: string
+  target?: DocumentLocateTarget
+}
+
+export interface DocumentOperationPreview {
+  canApply: boolean
+  action: AgentEditCommand['action']
+  filePath: string | null
+  engine?: DocumentEngine
+  baseRevision: number
+  locationLabel: string
+  summary: string
+  hunks: DocumentDiffHunk[]
+  target?: DocumentLocateTarget
+  warnings?: string[]
+  error?: string
 }
 
 export interface DocumentOperationResult {
@@ -160,7 +219,32 @@ export interface DocumentOperationResult {
   changed?: boolean
   content?: string
   error?: string
+  errorCode?: string
+  rollbackToken?: string
   [key: string]: unknown
+}
+
+export type FileRole = 'read_only_source' | 'write_target'
+
+export type FileExecutionStatus = 'planned' | 'applied' | 'failed' | 'skipped' | 'rolled_back'
+
+export interface FileExecutionEntry {
+  pathKey: string
+  path: string
+  role: FileRole
+  status: FileExecutionStatus
+  baseRevision?: string
+  newRevision?: string
+  rollbackToken?: string
+  errorCode?: string
+  errorMessage?: string
+  postCommitWarnings?: string[]
+}
+
+export interface ExecutionLedger {
+  runId: string
+  partialSuccess: boolean
+  entries: FileExecutionEntry[]
 }
 
 export type DocumentEditResult = DocumentOperationResult
@@ -170,6 +254,25 @@ export interface PdfReplaceTextOptions {
   before?: string
   after?: string
   blockIndex?: number
+}
+
+export interface PdfVirtualAnnotationBlock {
+  readonly id: string
+  readonly pageIndex: number
+  readonly text: string
+}
+
+export interface PdfVirtualBodyParagraphBlock {
+  readonly pageIndex: number
+  readonly text: string
+  readonly overlapsActiveDraft: boolean
+}
+
+export interface PdfVirtualSnapshot {
+  readonly pageCount: number
+  readonly currentPage: number
+  readonly annotations: readonly PdfVirtualAnnotationBlock[]
+  readonly bodyParagraphs: readonly PdfVirtualBodyParagraphBlock[]
 }
 
 export interface PdfDocumentBridgeAdapter {
@@ -188,10 +291,14 @@ export interface PdfDocumentBridgeAdapter {
     text: string,
     position?: 'cursor' | 'start' | 'end',
   ) => Promise<DocumentEditResult> | DocumentEditResult
+  captureVirtualSnapshot?: () => Promise<PdfVirtualSnapshot> | PdfVirtualSnapshot
   isReady?: () => boolean
   canEdit?: () => boolean
   undoSteps?: (
     count: number,
     mutatedBodyPages?: number[],
   ) => Promise<boolean> | boolean
+  beginBatch?: () => Promise<void> | void
+  endBatch?: () => Promise<void> | void
+  goToPage?: (page: number) => void
 }
