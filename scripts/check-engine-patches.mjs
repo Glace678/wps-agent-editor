@@ -266,15 +266,34 @@ for (const name of wordAppChunks) {
     'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) missing from ' + name,
   )
 }
-const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))
+const superdocPatchPath = path.join(root, 'patches', 'superdoc+1.44.0.patch')
+if (existsSync(superdocPatchPath)) {
+  const superdocPatchSource = readText(superdocPatchPath)
+  check(
+    !superdocPatchSource.includes('superdoc/dist/superdoc.min.js'),
+    'patches/superdoc+1.44.0.patch must not contain superdoc/dist/superdoc.min.js diff section',
+  )
+}
+function findFilesReferencing(dir, needle, results = []) {
+  if (!existsSync(dir)) {
+    return results
+  }
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      findFilesReferencing(fullPath, needle, results)
+    } else if (entry.isFile()) {
+      if (readText(fullPath).includes(needle)) {
+        results.push(path.relative(root, fullPath))
+      }
+    }
+  }
+  return results
+}
+const srcSuperdocMinRefs = findFilesReferencing(path.join(root, 'src'), 'superdoc.min.js')
 check(
-  standaloneWord.includes('getWpsPiniaDescriptor') && standaloneWord.includes('reset(){this.#e?.dispose(),')
-    && standaloneWord.includes('rDn(UQ)') && standaloneWord.includes('disposeWpsOwnedPinia(n)'),
-  'SuperDoc standalone distribution lacks closed-app or painter cleanup',
-)
-check(
-  standaloneWord.includes('!Me.metaKey&&!Me.ctrlKey&&Me.altKey&&Me.shiftKey&&(Me.code==="Digit8"||Me.key==="8"||Me.key==="*")'),
-  'SuperDoc standalone distribution lacks formatting marks shortcut rebind (Alt+Shift+8)',
+  srcSuperdocMinRefs.length === 0,
+  `src/ must not reference superdoc.min.js (found in: ${srcSuperdocMinRefs.join(', ')})`,
 )
 
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
