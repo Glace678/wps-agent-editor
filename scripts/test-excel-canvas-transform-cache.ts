@@ -709,6 +709,106 @@ try {
     )
   }
 
+  // -------------------------------------------------------------------------
+  // 8. WeakMap shell cache calls canvas.closest() once across non-drag frames
+  //    and accurately syncs resize guide line when col/row resize is active
+  // -------------------------------------------------------------------------
+  {
+    darkModeEnabled = false
+    const { ctx } = createMockContext({
+      initialMatrix: { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 },
+    })
+    let closestCalls = 0
+    const guideLine = { style: { left: '', top: '' } }
+    const colHandle = { style: { left: '' } }
+    const rowHandle = { style: { top: '' } }
+    const connectedShell = {
+      isConnected: true,
+      dataset: {} as Record<string, string>,
+      querySelector(selector: string) {
+        if (selector === '.fortune-change-size-line') {
+          return guideLine
+        }
+        if (selector === '.fortune-cols-change-size') {
+          return colHandle
+        }
+        if (selector === '.fortune-rows-change-size') {
+          return rowHandle
+        }
+        return null
+      },
+    }
+    const instance = Object.create(Canvas.prototype) as MockCanvasInstance
+    instance.canvasElement = {
+      isConnected: true,
+      width: 0,
+      height: 0,
+      style: { width: '', height: '', left: '', top: '', imageRendering: '' },
+      parentElement: null,
+      offsetParent: null,
+      classList: {
+        contains(cls: string) {
+          return cls === 'fortune-sheet-canvas'
+        },
+      },
+      closest(selector: string) {
+        closestCalls += 1
+        return selector === '.excel-editor-shell' ? connectedShell : null
+      },
+      getContext(kind: string) {
+        return kind === '2d' ? ctx : null
+      },
+    }
+    const sheetCtx: Record<string, unknown> = {
+      currentSheetId: 'sheet-1',
+      devicePixelRatio: 2,
+      scrollLeft: 0,
+      scrollTop: 0,
+      visibledatacolumn: [80, 180, 260],
+      visibledatarow: [20, 40, 75],
+      luckysheet_cols_change_size: false,
+      luckysheet_rows_change_size: false,
+      luckysheetfile: [
+        {
+          id: 'sheet-1',
+          name: 'Sheet1',
+          data: [],
+        },
+      ],
+    }
+    instance.sheetCtx = sheetCtx
+    drawMainHook = () => undefined
+
+    // 10 consecutive non-drag draw frames must invoke canvas.closest() only once
+    for (let frame = 0; frame < 10; frame += 1) {
+      instance.drawMain()
+    }
+    assert.equal(
+      closestCalls,
+      1,
+      'connected worksheet canvas must cache .excel-editor-shell and call canvas.closest() only once across frames',
+    )
+    assert.equal(guideLine.style.left, '')
+    assert.equal(guideLine.style.top, '')
+
+    // Entering column resize mode updates guide line & handle without extra closest() calls
+    sheetCtx.luckysheet_cols_change_size = true
+    sheetCtx.luckysheet_cols_change_size_start = [100, 1]
+    instance.drawMain()
+    assert.equal(closestCalls, 1)
+    assert.equal(guideLine.style.left, '177px')
+    assert.equal(colHandle.style.left, '176px')
+
+    // Entering row resize mode updates vertical guide line & handle without extra closest() calls
+    sheetCtx.luckysheet_cols_change_size = false
+    sheetCtx.luckysheet_rows_change_size = true
+    sheetCtx.luckysheet_rows_change_size_start = [40, 2]
+    instance.drawMain()
+    assert.equal(closestCalls, 1)
+    assert.equal(guideLine.style.top, '72px')
+    assert.equal(rowHandle.style.top, '71px')
+  }
+
   console.log('PASS  Excel canvas transform cache and zero-delete context wrappers verified')
 } finally {
   proto.drawMain = savedDrawMain

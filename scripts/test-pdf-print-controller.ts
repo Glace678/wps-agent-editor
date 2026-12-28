@@ -15,6 +15,7 @@ import {
   type PdfPrintProgress,
 } from '../src/lightweight-office/pdf-print'
 import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -520,6 +521,54 @@ async function main() {
       assert.equal(printCalls, 0, 'print must not be called when maxPages is exceeded')
       assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
       assert.equal(controller.isPrinting(), false)
+    } finally {
+      controller.dispose()
+    }
+  }
+
+  // 6c. canPrint() returning false blocks print before rendering and reports print-not-permitted
+  {
+    const pages: PdfPageInfo[] = [{ index: 0, width: 612, height: 792 }]
+    let renderCalls = 0
+    let printCalls = 0
+    const receivedErrors: unknown[] = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => {
+          renderCalls += 1
+          return {
+            pageIndex,
+            width: targetWidth,
+            height: Math.round(targetWidth * 1.29),
+            png: new Uint8Array([pageIndex]).buffer,
+          }
+        },
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      canPrint: () => false,
+      onError: (err) => receivedErrors.push(err),
+      createObjectURL: () => 'blob:no-print',
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => {
+        printCalls += 1
+      },
+    })
+
+    try {
+      const ok = await controller.prepareAndPrint()
+      assert.equal(ok, false, 'prepareAndPrint must return false when canPrint() is false')
+      assert.equal(renderCalls, 0, 'client.render must not be called when printing is forbidden')
+      assert.equal(printCalls, 0, 'window.print must not be called when printing is forbidden')
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(receivedErrors.length, 1, 'onError must be invoked once when printing is forbidden')
+      assert.ok(
+        receivedErrors[0] instanceof MuPdfClientError && receivedErrors[0].code === 'print-not-permitted',
+        'onError must receive MuPdfClientError with code print-not-permitted',
+      )
     } finally {
       controller.dispose()
     }
