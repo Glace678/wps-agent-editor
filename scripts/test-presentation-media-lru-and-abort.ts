@@ -639,8 +639,8 @@ function testHostConfigAndPatchContracts() {
     'utf8',
   )
   assert.ok(
-    hookSrc.includes('maxMediaCacheBytes: PRESENTATION_MEDIA_CACHE_BUDGET_BYTES'),
-    'use-presentation-slides.ts must pass maxMediaCacheBytes: PRESENTATION_MEDIA_CACHE_BUDGET_BYTES',
+    hookSrc.includes('maxMediaCacheBytes: resolvePresentationMediaCacheBudgetBytes()'),
+    'use-presentation-slides.ts must pass maxMediaCacheBytes: resolvePresentationMediaCacheBudgetBytes()',
   )
   assert.ok(hookSrc.includes('lazyMedia: true'), 'use-presentation-slides.ts must preserve lazyMedia: true')
   assert.ok(hookSrc.includes('lazySlides: true'), 'use-presentation-slides.ts must preserve lazySlides: true')
