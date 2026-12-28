@@ -3,10 +3,31 @@ import { createMinimalPagedDocx } from './support/minimal-docx'
 import { e2eTestTimeout } from './support/timeouts'
 
 const docxBytesPromise = createMinimalPagedDocx(1)
+const MINIMAL_PDF_BASE64 = 'JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguMQoKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFIvSW5mbzw8L1Byb2R1Y2VyKE11UERGIDEuMjguMSk+Pj4+CmVuZG9iagoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1s0IDAgUl0+PgplbmRvYmoKCjMgMCBvYmoKPDw+PgplbmRvYmoKCjQgMCBvYmoKPDwvVHlwZS9QYWdlL01lZGlhQm94WzAgMCAzMDAgNDAwXS9Sb3RhdGUgMC9SZXNvdXJjZXMgMyAwIFIvUGFyZW50IDIgMCBSPj4KZW5kb2JqCgp4cmVmCjAgNQowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwNDIgMDAwMDAgbiAKMDAwMDAwMDEyMCAwMDAwMCBuIAowMDAwMDAwMTcyIDAwMDAwIG4gCjAwMDAwMDAxOTMgMDAwMDAgbiAKCnRyYWlsZXIKPDwvU2l6ZSA1L1Jvb3QgMSAwIFI+PgpzdGFydHhyZWYKMjg0CiUlRU9GCg=='
 
-async function installDesktopMock(page: Page, options: { openWordDoc?: boolean } = {}): Promise<void> {
-  const bytes = options.openWordDoc ? Array.from(await docxBytesPromise) : []
-  await page.addInitScript(({ rawBytes, openWordDoc }: { rawBytes: number[]; openWordDoc: boolean }) => {
+async function installDesktopMock(
+  page: Page,
+  options: { openWordDoc?: boolean; openPdfDoc?: boolean; openTextDoc?: { path: string; content: string } } = {},
+): Promise<void> {
+  const bytes = options.openWordDoc
+    ? Array.from(await docxBytesPromise)
+    : options.openPdfDoc
+      ? Array.from(Buffer.from(MINIMAL_PDF_BASE64, 'base64'))
+      : []
+  const textDoc = options.openTextDoc ?? null
+  await page.addInitScript(({ rawBytes, openWordDoc, openPdfDoc, openTextDoc }: {
+    rawBytes: number[]
+    openWordDoc: boolean
+    openPdfDoc: boolean
+    openTextDoc: { path: string; content: string } | null
+  }) => {
+    const saveCalls: string[] = []
+    const printCalls: number[] = []
+    const textBytes = openTextDoc ? Array.from(new TextEncoder().encode(openTextDoc.content)) : []
+    Object.assign(window, {
+      __WAE_MODAL_SHORTCUT_LOG__: { saveCalls, printCalls },
+      print: () => { printCalls.push(Date.now()) },
+    })
     const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
       const meta = new TextEncoder().encode(JSON.stringify(metadata))
       const out = new Uint8Array(8 + meta.length + payload.length)
@@ -55,17 +76,42 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
             mainDirectory: null,
             currentDirectory: null,
             recentDirectories: [],
-            openFiles: openWordDoc ? [{ path: '/mock/modal-test.docx', grantId: 'word-grant' }] : [],
-            activeFile: openWordDoc ? '/mock/modal-test.docx' : null,
+            openFiles: openWordDoc
+              ? [{ path: '/mock/modal-test.docx', grantId: 'word-grant' }]
+              : openPdfDoc
+                ? [{ path: '/mock/modal-test.pdf', grantId: 'pdf-grant' }]
+                : openTextDoc
+                  ? [{ path: openTextDoc.path, grantId: 'text-grant' }]
+                  : [],
+            activeFile: openWordDoc
+              ? '/mock/modal-test.docx'
+              : openPdfDoc
+                ? '/mock/modal-test.pdf'
+                : openTextDoc
+                  ? openTextDoc.path
+                  : null,
           }
         case 'files_stat':
+          if (openTextDoc) {
+            return {
+              exists: true,
+              size: textBytes.length,
+              modifiedAt: 1_788_825_600_000,
+              createdAt: 1_788_825_600_000,
+              extension: 'txt',
+            }
+          }
           return {
             exists: true,
             size: rawBytes.length,
             modifiedAt: 1_788_825_600_000,
             createdAt: 1_788_825_600_000,
-            extension: 'docx',
+            extension: openPdfDoc ? 'pdf' : 'docx',
           }
+        case 'documents_save_binary':
+        case 'files_save_text':
+          saveCalls.push(command)
+          return { success: true, modifiedAt: 1_788_825_601_000 }
         case 'documents_prepare_word':
           return encodeWae1(
             {
@@ -79,7 +125,9 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
             Uint8Array.from(rawBytes),
           )
         case 'documents_read_file':
-          return Uint8Array.from(rawBytes)
+          return Uint8Array.from(openTextDoc ? textBytes : rawBytes)
+        case 'files_read_text':
+          return openTextDoc?.content ?? ''
         case 'agents_list':
           return agents
         case 'providers_list':
@@ -127,7 +175,7 @@ async function installDesktopMock(page: Page, options: { openWordDoc?: boolean }
       __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
     })
-  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc) })
+  }, { rawBytes: bytes, openWordDoc: Boolean(options.openWordDoc), openPdfDoc: Boolean(options.openPdfDoc), openTextDoc: textDoc })
 }
 
 test('AgentConfigDialog, CollaborationConfigDialog, and ProviderSettings trap focus, guard IME, and dismiss on Escape', async ({ page }) => {
@@ -260,4 +308,302 @@ test('WordInsertTableDialog traps focus and Enter on Cancel closes without inser
   await expect(tableDialog).toHaveCount(0)
   const tablesAfter = await page.locator('.superdoc-page table').count()
   expect(tablesAfter).toBe(tablesBefore)
+})
+
+test('ShortcutSettingsModal releases Tab and Shift+Tab navigation across recorder inputs without mutating overrides', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page)
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const openShortcutsBtn = page.getByTestId('open-shortcut-settings-empty')
+  await openShortcutsBtn.waitFor({ timeout: 20_000 })
+  await openShortcutsBtn.click()
+
+  const panel = page.getByTestId('shortcut-settings-panel')
+  await expect(panel).toBeVisible({ timeout: 10_000 })
+  const dialog = page.locator('section[role="dialog"][aria-modal="true"]')
+  await expect(dialog).toHaveCount(1)
+
+  const recorders = panel.locator('input[data-shortcut-recorder]')
+  await expect(recorders.first()).toBeVisible()
+  const firstRecorder = recorders.nth(0)
+  const secondRecorder = recorders.nth(1)
+  const firstDefaultValue = await firstRecorder.inputValue()
+  const secondDefaultValue = await secondRecorder.inputValue()
+
+  // 1. Focus first recorder input -> enters recording mode; Tab moves focus to second recorder without writing overrides.
+  await firstRecorder.focus()
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'true')
+  await page.keyboard.press('Tab')
+  await expect(secondRecorder).toBeFocused()
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'false')
+  await expect(firstRecorder).toHaveValue(firstDefaultValue)
+  const overridesAfterTab = await page.evaluate(() => localStorage.getItem('office-shortcut-overrides'))
+  expect(overridesAfterTab).toBeNull()
+
+  // 2. Hold Shift first (latching Shift) then press Tab -> moves focus back to first recorder without mutating overrides.
+  await page.keyboard.down('Shift')
+  await page.keyboard.press('Tab')
+  await page.keyboard.up('Shift')
+  await expect(firstRecorder).toBeFocused()
+  await expect(secondRecorder).toHaveAttribute('data-recording', 'false')
+  await expect(secondRecorder).toHaveValue(secondDefaultValue)
+  const overridesAfterShiftTab = await page.evaluate(() => localStorage.getItem('office-shortcut-overrides'))
+  expect(overridesAfterShiftTab).toBeNull()
+
+  // 3. Modal focus trap wraps Tab from the last control back inside the dialog.
+  const doneButton = panel.locator('button').last()
+  await doneButton.focus()
+  await page.keyboard.press('Tab')
+  const wrappedInsideDialog = await dialog.evaluate((el) => el.contains(document.activeElement))
+  expect(wrappedInsideDialog).toBe(true)
+
+  // 4. Escape cancels recording on a focused recorder input without closing ShortcutSettingsModal.
+  await firstRecorder.focus()
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'true')
+  await page.keyboard.press('Escape')
+  await expect(firstRecorder).toHaveAttribute('data-recording', 'false')
+  await expect(panel).toBeVisible()
+
+  // 5. Valid chord (Ctrl+Shift+K) still records and persists cleanly.
+  await firstRecorder.focus()
+  await page.keyboard.press('Control+Shift+K')
+  await expect(firstRecorder).toHaveValue('Ctrl+Shift+K')
+  const overridesAfterValidChord = await page.evaluate(() => localStorage.getItem('office-shortcut-overrides'))
+  expect(overridesAfterValidChord).toContain('Ctrl+Shift+K')
+
+  if (process.env.WAE_SHORTCUT_TAB_SCREENSHOT_PATH) {
+    await page.screenshot({ path: process.env.WAE_SHORTCUT_TAB_SCREENSHOT_PATH })
+  }
+})
+
+test('open modal over active Word document blocks global Office shortcuts and resumes after closing', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, { openWordDoc: true })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(300)
+
+  // Open ProviderSettings modal over the active Word document
+  const providerTrigger = page.locator('aside button:has(svg.lucide-key)').first()
+  await providerTrigger.click()
+
+  const modal = page.locator('[role="dialog"][aria-modal="true"]')
+  await expect(modal).toHaveCount(1)
+
+  // Press global Office shortcuts while focus is inside the modal
+  await page.keyboard.press('Control+w')
+  await page.keyboard.press('Control+s')
+  await page.keyboard.press('Control+p')
+  await page.keyboard.press('Control+n')
+
+  // Also test with focus moved outside the modal (e.g. document.body)
+  await page.evaluate(() => {
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    document.body.focus()
+  })
+  await page.keyboard.press('Control+w')
+  await page.keyboard.press('Control+s')
+  await page.keyboard.press('Control+p')
+  await page.keyboard.press('Control+n')
+
+  await page.waitForTimeout(200)
+
+  // Modal and Word document must remain intact; no save or print fired
+  await expect(modal).toHaveCount(1)
+  await expect(page.locator('.superdoc-page').first()).toBeVisible()
+  const log = await page.evaluate(
+    () => (window as unknown as { __WAE_MODAL_SHORTCUT_LOG__: { saveCalls: string[]; printCalls: number[] } }).__WAE_MODAL_SHORTCUT_LOG__,
+  )
+  expect(log.saveCalls).toEqual([])
+  expect(log.printCalls).toEqual([])
+
+  // Close the modal with Escape and confirm global Office shortcuts resume immediately
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+
+  await page.keyboard.press('Control+w')
+  await expect(page.locator('.superdoc-page')).toHaveCount(0)
+})
+
+test('open modal over active PDF document blocks PDF shortcuts even when focus is outside, and resumes after closing', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, { openPdfDoc: true })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const pdfToolbar = page.getByTestId('pdf-toolbar')
+  await pdfToolbar.waitFor({ timeout: 30_000 })
+  const zoomResetBtn = page.getByTestId('pdf-zoom-reset')
+  await expect(zoomResetBtn).toBeVisible()
+  const initialZoomText = (await zoomResetBtn.textContent())?.trim() ?? ''
+
+  // Open ProviderSettings modal over the active PDF document
+  const providerTrigger = page.locator('aside button:has(svg.lucide-key)').first()
+  await providerTrigger.click()
+
+  const modal = page.locator('[role="dialog"][aria-modal="true"]')
+  await expect(modal).toHaveCount(1)
+
+  // Move focus outside the modal to simulate a non-focus-stealing modal overlay
+  await page.evaluate(() => {
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    document.body.focus()
+  })
+
+  // Press PDF shortcuts (Ctrl+F, Ctrl+Shift+R, Ctrl+=) and global Ctrl+W while modal is open
+  await page.keyboard.press('Control+f')
+  await page.keyboard.press('Control+Shift+R')
+  await page.keyboard.press('Control+=')
+  await page.keyboard.press('Control+w')
+  await page.waitForTimeout(200)
+
+  await expect(modal).toHaveCount(1)
+  await expect(pdfToolbar).toBeVisible()
+  await expect(page.getByTestId('pdf-find-bar')).toHaveCount(0)
+  await expect(zoomResetBtn).toHaveText(initialZoomText)
+
+  // Close modal via Escape and verify PDF shortcuts resume immediately
+  await page.keyboard.press('Escape')
+  await expect(modal).toHaveCount(0)
+
+  await page.keyboard.press('Control+f')
+  await expect(page.getByTestId('pdf-find-bar')).toBeVisible()
+
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('pdf-find-bar')).toHaveCount(0)
+
+  await page.keyboard.press('Control+=')
+  await expect(zoomResetBtn).not.toHaveText(initialZoomText)
+})
+
+test('NotepadSettingsPage traps Tab/Shift+Tab, dismisses on Escape with exit animation, and restores focus', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    openTextDoc: { path: '/mock/notepad-settings.txt', content: 'hello notepad settings\n' },
+  })
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  const settingsTrigger = page.getByTestId('notepad-settings-button')
+  await settingsTrigger.waitFor({ state: 'visible', timeout: 30_000 })
+  await settingsTrigger.focus()
+  await settingsTrigger.click()
+
+  const settingsDialog = page.getByTestId('notepad-settings-page')
+  await expect(settingsDialog).toHaveCount(1)
+  await expect(settingsDialog).toHaveAttribute('role', 'dialog')
+  await expect(settingsDialog).toHaveAttribute('aria-modal', 'true')
+  await expect(settingsDialog).toHaveAttribute('tabindex', '-1')
+
+  // Initial focus lands on the dialog container via useModalDialog({ initialFocus: 'container' })
+  const containerFocused = await settingsDialog.evaluate((el) => document.activeElement === el)
+  expect(containerFocused).toBe(true)
+
+  // Verify Tab wraps from last visible control back to first, and stays inside the dialog
+  const visibleCount = await settingsDialog.evaluate((container) => {
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',')
+    return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((el) =>
+      typeof el.checkVisibility === 'function' ? el.checkVisibility({ checkVisibilityCSS: true }) : true,
+    ).length
+  })
+  expect(visibleCount).toBeGreaterThan(2)
+
+  // Tab from container into first control, then Shift+Tab wraps to last control
+  await page.keyboard.press('Tab')
+  const firstActive = await settingsDialog.evaluate((el) => {
+    const firstBtn = el.querySelector<HTMLElement>('button.notepad-settings-back')
+    return document.activeElement === firstBtn
+  })
+  expect(firstActive).toBe(true)
+
+  await page.keyboard.press('Shift+Tab')
+  const wrappedToLast = await settingsDialog.evaluate((container) => {
+    const selector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',')
+    const visible = Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((el) =>
+      typeof el.checkVisibility === 'function' ? el.checkVisibility({ checkVisibilityCSS: true }) : true,
+    )
+    return document.activeElement === visible[visible.length - 1]
+  })
+  expect(wrappedToLast).toBe(true)
+
+  // Tab from last control wraps back to first control
+  await page.keyboard.press('Tab')
+  const wrappedBackToFirst = await settingsDialog.evaluate((el) => {
+    const firstBtn = el.querySelector<HTMLElement>('button.notepad-settings-back')
+    return document.activeElement === firstBtn
+  })
+  expect(wrappedBackToFirst).toBe(true)
+
+  // Cycle more Tabs than visible controls to confirm focus never escapes
+  for (let i = 0; i < visibleCount + 2; i += 1) {
+    await page.keyboard.press('Tab')
+    const activeInside = await settingsDialog.evaluate((el) => el.contains(document.activeElement))
+    expect(activeInside).toBe(true)
+  }
+
+  // Verify Escape during IME composition does NOT close NotepadSettingsPage
+  await page.evaluate(() => {
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }),
+    )
+  })
+  await expect(settingsDialog).toHaveCount(1)
+
+  // Track exit animation on the dialog section, then dismiss with Escape even if focus is outside TextEditor
+  await page.evaluate(() => {
+    const el = document.querySelector('[data-testid="notepad-settings-page"]') as HTMLElement | null
+    if (!el) return
+    const origAnimate = el.animate.bind(el)
+    ;(window as unknown as { __NOTEPAD_EXIT_ANIM_COUNT__?: number }).__NOTEPAD_EXIT_ANIM_COUNT__ = 0
+    el.animate = (...args: Parameters<HTMLElement['animate']>) => {
+      ;(window as unknown as { __NOTEPAD_EXIT_ANIM_COUNT__?: number }).__NOTEPAD_EXIT_ANIM_COUNT__! += 1
+      return origAnimate(...args)
+    }
+  })
+
+  // Move focus outside TextEditor (to left sidebar search input, without opening a tooltip)
+  // and press Escape: document-level useModalDialog handler still closes NotepadSettingsPage.
+  const outsideFocusTarget = page.getByRole('textbox', { name: /Search files|搜索文件/i })
+  await expect(outsideFocusTarget).toBeVisible()
+  await outsideFocusTarget.focus()
+
+  await page.keyboard.press('Escape')
+  await expect(settingsDialog).toHaveCount(0)
+
+  const exitAnimCount = await page.evaluate(
+    () => (window as unknown as { __NOTEPAD_EXIT_ANIM_COUNT__?: number }).__NOTEPAD_EXIT_ANIM_COUNT__ ?? 0,
+  )
+  expect(exitAnimCount).toBe(1)
+
+  // Focus is restored to the settings trigger button after unmount
+  const restoredToTrigger = await settingsTrigger.evaluate((el) => document.activeElement === el)
+  expect(restoredToTrigger).toBe(true)
+
+  // Also verify prefers-reduced-motion: reduce closes immediately and restores focus
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await settingsTrigger.focus()
+  await settingsTrigger.click()
+  await expect(settingsDialog).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(settingsDialog).toHaveCount(0)
+  const restoredWithReducedMotion = await settingsTrigger.evaluate((el) => document.activeElement === el)
+  expect(restoredWithReducedMotion).toBe(true)
 })

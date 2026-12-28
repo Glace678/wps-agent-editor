@@ -55,8 +55,6 @@ export const useFileSessionStore = create<FileSessionStore>((set) => ({
   hydrated: false,
 
   hydrate: (session) => set((state) => {
-    // Preserve state recorded before initial hydration completes (e.g. an early
-    // visitDirectory or document open while loadSession is still in flight).
     const mergePreHydration = !state.hydrated
     const mainDirectory = mergePreHydration
       ? (state.mainDirectory ?? session.mainDirectory)
