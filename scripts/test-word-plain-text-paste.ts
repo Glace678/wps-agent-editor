@@ -16,7 +16,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   insertWordPlainText,
   normalizePlainTextLineEndings,
@@ -24,7 +24,14 @@ import {
   type WordPlainTextTransactionLike,
 } from '../src/lightweight-office/editors/word-plain-text-paste'
 import {
+  MAX_WORD_CLIPBOARD_IMAGE_BYTES,
+  WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT,
+  WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
+  WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT,
+  WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT,
   executeWordMenuPasteFallback,
+  getNativeClipboardBlockedHtmlImageHint,
+  hasBlockedFileProtocolImageInHtml,
   type WordClipboardEditorLike,
   type WordClipboardItemLike,
 } from '../src/lightweight-office/editors/word-clipboard'
@@ -286,7 +293,7 @@ test('WordEditor.tsx wires menu paste fallback through executeWordMenuPasteFallb
   )
   assert.match(wordClipboardSrc, /if \(outcome === 'async-unconfirmed' \|\| !text\)/)
   assert.match(wordEditorSrc, /executeWordMenuPasteFallback\(/)
-  const pasteActionMatch = wordEditorSrc.match(/if \(action === 'paste'\) \{[\s\S]*?return true\n      \}/)
+  const pasteActionMatch = wordEditorSrc.match(/if \(action === 'paste'\) \{[\s\S]*?return true\r?\n      \}/)
   assert.ok(pasteActionMatch, 'Expected action === "paste" branch in WordEditor.tsx')
   const pasteActionBody = pasteActionMatch[0]
   assert.match(pasteActionBody, /executeWordMenuPasteFallback\(/)
@@ -378,14 +385,18 @@ async function runAsyncTests() {
         const mock = createMockEditor()
         const docEntries: string[] = []
         let richDoc = { id: 1, entries: docEntries }
+        let triggerAsyncRichPaste!: () => void
+        const richPasteGate = new Promise<void>((resolve) => {
+          triggerAsyncRichPaste = resolve
+        })
 
         const dom = {
           dispatchEvent(event: { preventDefault(): void }) {
             event.preventDefault()
-            setTimeout(() => {
+            void richPasteGate.then(() => {
               docEntries.push('RICH_HTML_PASTE')
               richDoc = { id: 2, entries: [...docEntries] }
-            }, 40)
+            })
             return false
           },
         }
@@ -442,8 +453,10 @@ async function runAsyncTests() {
         assert.equal(mock.dispatched.length, 0, 'must not dispatch plain-text transaction')
         assert.deepEqual(hints, ['Press Ctrl+V to paste'])
 
-        // Wait for the 40ms async rich paste to land and verify single insertion only.
-        await new Promise<void>((resolve) => setTimeout(resolve, 60))
+        // Release the async rich paste after the settle window and verify single insertion only.
+        triggerAsyncRichPaste()
+        await richPasteGate
+        await Promise.resolve()
         assert.deepEqual(docEntries, ['RICH_HTML_PASTE'])
         assert.equal(richDoc.id, 2)
       })
@@ -554,6 +567,396 @@ async function runAsyncTests() {
         assert.equal(mock.dispatched.length, 1)
         assert.equal(mock.dispatched[0].kind, 'replaceSelection')
         assert.deepEqual(mock.schemaTextCalls, ['Line 1', 'Line 2'])
+      })
+    },
+  )
+
+  await testAsync(
+    'SuperConverter handleDocxPaste handles MsoNormal HTML without <style> and inserts paragraph text without throwing',
+    async () => {
+      const jsdomSpec = 'jsdom'
+      const jsdomModule = await import(jsdomSpec) as {
+        JSDOM: new (html: string) => { window: { document: Document; Node: unknown } }
+      }
+      const dom = new jsdomModule.JSDOM('<!doctype html><html><body></body></html>')
+      const g = globalThis as Record<string, unknown>
+      const prevDocument = g.document
+      const prevNode = g.Node
+      g.document = dom.window.document
+      g.Node = dom.window.Node
+      try {
+        const superConverterUrl = pathToFileURL(
+          path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-SsIUcBUk.es.js'),
+        ).href
+        const mod = await import(superConverterUrl) as {
+          aa: (
+            ctx: { editor: unknown; view: unknown },
+            html: string,
+            plainText: string,
+          ) => boolean
+          Tl: new (spec: Record<string, unknown>) => unknown
+        }
+        const handleClipboardPaste = mod.aa
+        const dispatched: Array<{ doc: { textContent: string }; inheritMarks: boolean }> = []
+        const testSchema = new mod.Tl({
+          nodes: {
+            doc: { content: 'block+' },
+            paragraph: {
+              group: 'block',
+              content: 'inline*',
+              parseDOM: [{ tag: 'p' }],
+              toDOM: () => ['p', 0],
+            },
+            text: { group: 'inline' },
+          },
+          marks: {},
+        })
+
+        const view = {
+          state: {
+            tr: {
+              doc: { descendants: () => {} },
+              replaceSelectionWith(docNode: { textContent: string }, inheritMarks: boolean) {
+                return {
+                  doc: {
+                    descendants: () => {},
+                    textContent: docNode.textContent,
+                  },
+                  __insertedDoc: docNode,
+                  __inheritMarks: inheritMarks,
+                }
+              },
+            },
+          },
+          dispatch(tr: { __insertedDoc: { textContent: string }; __inheritMarks: boolean }) {
+            dispatched.push({ doc: tr.__insertedDoc, inheritMarks: tr.__inheritMarks })
+          },
+        }
+        const editor = {
+          options: { mode: 'docx' },
+          converter: { convertedXml: true },
+          schema: testSchema,
+          view,
+        }
+
+        const htmlWithoutStyle = '<p class="MsoNormal">Outlook paste without style tag</p>'
+        const handled = handleClipboardPaste({ editor, view }, htmlWithoutStyle, '')
+        assert.equal(handled, true)
+        assert.equal(dispatched.length, 1)
+        assert.match(dispatched[0].doc.textContent, /Outlook paste without style tag/)
+      } finally {
+        if (prevDocument === undefined) {
+          delete g.document
+        } else {
+          g.document = prevDocument
+        }
+        if (prevNode === undefined) {
+          delete g.Node
+        } else {
+          g.Node = prevNode
+        }
+      }
+    },
+  )
+
+  await testAsync(
+    'SuperConverter handlePaste consumes image/png via FileReader.readAsDataURL in 1 transaction and rejects image/svg+xml and >25 MiB images with feedback',
+    async () => {
+      const superConverterUrl = pathToFileURL(
+        path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-SsIUcBUk.es.js'),
+      ).href
+      const mod = await import(superConverterUrl) as {
+        sa: (opts: { editor: unknown; rules: unknown[] }) => {
+          props: {
+            handlePaste: (view: unknown, event: unknown, slice: unknown) => boolean
+          }
+        }
+      }
+      const inputRulesPlugin = mod.sa
+
+      // Minimal valid 1x1 PNG (67 bytes).
+      const pngBase64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII='
+      const pngBytes = Uint8Array.from(Buffer.from(pngBase64, 'base64'))
+
+      const g = globalThis as Record<string, unknown>
+      const prevFileReader = g.FileReader
+      class FakeFileReader {
+        result: string | null = null
+        error: Error | null = null
+        onload: (() => void) | null = null
+        onerror: (() => void) | null = null
+        readAsDataURL(file: { type: string; arrayBuffer?: () => Promise<ArrayBuffer> }) {
+          queueMicrotask(() => {
+            this.result = `data:${file.type};base64,${pngBase64}`
+            if (this.onload) {
+              this.onload()
+            }
+          })
+        }
+      }
+      g.FileReader = FakeFileReader
+
+      try {
+        const dispatchedImages: Array<{ attrs: Record<string, unknown>; scrolled: boolean }> = []
+        const rejectedEvents: Array<{ reason?: string; mimeType?: string; size?: number }> = []
+        const dom = {
+          dispatchEvent(event: Event) {
+            if (event.type === WORD_CLIPBOARD_IMAGE_REJECTED_EVENT) {
+              const detail = (event as CustomEvent<{ reason?: string; mimeType?: string; size?: number }>).detail
+              rejectedEvents.push(detail)
+            }
+            return true
+          },
+        }
+        const view = {
+          dom,
+          isDestroyed: false,
+          state: {
+            schema: {
+              nodes: {
+                image: {
+                  create(attrs: Record<string, unknown>) {
+                    return { type: { name: 'image' }, attrs }
+                  },
+                },
+              },
+            },
+            get tr() {
+              return {
+                replaceSelectionWith(node: { attrs: Record<string, unknown> }) {
+                  const record = { attrs: node.attrs, scrolled: false }
+                  return {
+                    scrollIntoView() {
+                      record.scrolled = true
+                      return record
+                    },
+                  }
+                },
+              }
+            },
+          },
+          dispatch(tr: { attrs: Record<string, unknown>; scrolled: boolean }) {
+            dispatchedImages.push(tr)
+          },
+        }
+        const editor = {
+          isDestroyed: false,
+          options: { mode: 'docx' },
+          view,
+        }
+        const plugin = inputRulesPlugin({ editor, rules: [] })
+        const emptySlice = { content: { content: [] } }
+
+        // 1. Valid image/png file -> returns true and inserts 1 image node with data: URI and 1x1 dimensions.
+        const pngFile = { name: 'screenshot.png', type: 'image/png', size: pngBytes.byteLength }
+        const pngHandled = plugin.props.handlePaste(
+          view,
+          {
+            clipboardData: {
+              getData: () => '',
+              files: [pngFile],
+            },
+          },
+          emptySlice,
+        )
+        assert.equal(pngHandled, true)
+        await new Promise<void>((resolve) => setTimeout(resolve, 10))
+        assert.equal(dispatchedImages.length, 1)
+        assert.equal(dispatchedImages[0].scrolled, true)
+        assert.equal(dispatchedImages[0].attrs.src, `data:image/png;base64,${pngBase64}`)
+        assert.deepEqual(dispatchedImages[0].attrs.size, { width: 1, height: 1 })
+        assert.equal(rejectedEvents.length, 0)
+
+        // 2. image/svg+xml -> rejected with unsupported-type feedback and 0 new image nodes.
+        const svgFile = { name: 'xss.svg', type: 'image/svg+xml', size: 128 }
+        plugin.props.handlePaste(
+          view,
+          {
+            clipboardData: {
+              getData: () => '',
+              files: [svgFile],
+            },
+          },
+          emptySlice,
+        )
+        await new Promise<void>((resolve) => setTimeout(resolve, 10))
+        assert.equal(dispatchedImages.length, 1, 'SVG must not insert an image node')
+        assert.equal(rejectedEvents.length, 1)
+        assert.equal(rejectedEvents[0].reason, 'unsupported-type')
+        assert.equal(rejectedEvents[0].mimeType, 'image/svg+xml')
+
+        // 3. > 25 MiB image/png -> rejected with too-large feedback and 0 new image nodes.
+        const oversizedPng = {
+          name: 'huge.png',
+          type: 'image/png',
+          size: MAX_WORD_CLIPBOARD_IMAGE_BYTES + 1,
+        }
+        plugin.props.handlePaste(
+          view,
+          {
+            clipboardData: {
+              getData: () => '',
+              files: [oversizedPng],
+            },
+          },
+          emptySlice,
+        )
+        await new Promise<void>((resolve) => setTimeout(resolve, 10))
+        assert.equal(dispatchedImages.length, 1, 'Oversized image must not insert an image node')
+        assert.equal(rejectedEvents.length, 2)
+        assert.equal(rejectedEvents[1].reason, 'too-large')
+      } finally {
+        if (prevFileReader === undefined) {
+          delete g.FileReader
+        } else {
+          g.FileReader = prevFileReader
+        }
+      }
+    },
+  )
+
+  await testAsync(
+    'word-clipboard menu paste rejects image/svg+xml and >25 MiB images and reports CSP-blocked file:/// CF_HTML images in Simplified Chinese',
+    async () => {
+      await withFakeClipboardGlobals(async () => {
+        const makeBinaryClipboardItem = (mime: string, size: number): WordClipboardItemLike => ({
+          types: [mime],
+          async getType(): Promise<Blob> {
+            return {
+              size,
+              type: mime,
+              text: async () => '',
+            } as unknown as Blob
+          },
+        })
+
+        // Fake File preserving explicit size when Blob is mocked in Node.
+        const g = globalThis as Record<string, unknown>
+        const prevFile = g.File
+        g.File = class SizedFakeFile {
+          readonly name: string
+          readonly type: string
+          readonly size: number
+          constructor(parts: Array<{ size?: number }>, name: string, opts?: { type?: string }) {
+            this.name = name
+            this.type = opts?.type ?? ''
+            this.size = parts.reduce((sum, part) => sum + (part?.size ?? 0), 0)
+          }
+        }
+
+        try {
+          const mock = createMockEditor()
+          let dispatchCalls = 0
+          let docState = { id: 1 }
+          const dom = {
+            dispatchEvent(event: { preventDefault(): void }) {
+              dispatchCalls += 1
+              event.preventDefault()
+              docState = { id: docState.id + 1 }
+              return false
+            },
+          }
+          const editor: WordClipboardEditorLike = {
+            ...(mock.editor as unknown as WordClipboardEditorLike),
+            state: {
+              ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+              get doc() {
+                return docState
+              },
+            },
+            view: {
+              ...(mock.editor.view as unknown as NonNullable<WordClipboardEditorLike['view']>),
+              dom: dom as unknown as HTMLElement,
+              state: {
+                ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+                get doc() {
+                  return docState
+                },
+              },
+            },
+          }
+
+          // 1. SVG rejected with Simplified Chinese hint and no paste dispatched.
+          const svgHints: string[] = []
+          const svgRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => svgHints.push(msg),
+            readClipboardItems: async () => [makeBinaryClipboardItem('image/svg+xml', 256)],
+            readPlainText: async () => ({ ok: true, text: '' }),
+          })
+          assert.equal(svgRes, false)
+          assert.equal(dispatchCalls, 0)
+          assert.deepEqual(svgHints, [WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT])
+
+          // 2. > 25 MiB PNG rejected with Simplified Chinese hint and no paste dispatched.
+          const bigHints: string[] = []
+          const bigRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => bigHints.push(msg),
+            readClipboardItems: async () => [
+              makeBinaryClipboardItem('image/png', MAX_WORD_CLIPBOARD_IMAGE_BYTES + 1024),
+            ],
+            readPlainText: async () => ({ ok: true, text: '' }),
+          })
+          assert.equal(bigRes, false)
+          assert.equal(dispatchCalls, 0)
+          assert.deepEqual(bigHints, [WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT])
+
+          // 3. Valid PNG dispatches synthetic paste event and returns true.
+          const pngHints: string[] = []
+          const pngRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => pngHints.push(msg),
+            readClipboardItems: async () => [makeBinaryClipboardItem('image/png', 1024)],
+            readPlainText: async () => ({ ok: true, text: '' }),
+          })
+          assert.equal(pngRes, true)
+          assert.equal(dispatchCalls, 1)
+          assert.deepEqual(pngHints, [])
+
+          // 4. External CF_HTML with file:/// image emits CSP notice in Simplified Chinese.
+          const cfHtml = '<p class="MsoNormal"><img src="file:///C:/Temp/msohtmlclip1/clip_image001.png"></p>'
+          assert.equal(hasBlockedFileProtocolImageInHtml(cfHtml), true)
+          assert.equal(
+            getNativeClipboardBlockedHtmlImageHint({
+              getData: (type: string) => (type === 'text/html' ? cfHtml : ''),
+              files: [] as unknown as FileList,
+            } as unknown as DataTransfer),
+            WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT,
+          )
+          const cfHints: string[] = []
+          const cfRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => cfHints.push(msg),
+            readClipboardItems: async () => [makeClipboardItem({ 'text/html': cfHtml })],
+            readPlainText: async () => ({ ok: true, text: '' }),
+          })
+          assert.equal(cfRes, true)
+          assert.deepEqual(cfHints, [WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT])
+
+          // 5. Production CSP in src-tauri/tauri.conf.json remains strict.
+          const tauriConf = readFileSync(path.join(root, 'src-tauri', 'tauri.conf.json'), 'utf8')
+          assert.match(tauriConf, /img-src 'self' data: blob:;/)
+        } finally {
+          g.File = prevFile
+        }
       })
     },
   )
