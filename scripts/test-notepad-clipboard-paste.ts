@@ -16,8 +16,11 @@ async function main() {
   const {
     convertClipboardHtmlToMarkdown,
     convertClipboardPayloadToMarkdown,
+    extractPlainTextFromClipboardPayload,
     sanitizeClipboardHtml,
+    serializeRangeToClipboardHtml,
     spliceMarkdownPaste,
+    writeFormattedClipboardPayload,
   } = await import('../src/lightweight-office/editors/text-editor/clipboard-paste')
 
   let passed = 0
@@ -196,6 +199,154 @@ async function main() {
     assert.equal(result.containsTable, false)
     assert.equal(result.source, 'Hello **Markdown**!')
     assert.equal(result.caret, 6 + '**Markdown**'.length)
+  })
+
+  test('preserves sanitized inline marks and safe links inside HTML table cells while stripping unsafe schemes', () => {
+    const html = `
+      <table>
+        <thead>
+          <tr><th colspan="2"><strong>Header</strong> <em>Info</em></th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td rowspan="2">
+              <strong>Bold</strong>, <em>Italic</em>, <u>Under</u>, <s>Old</s>, <del>Del</del>,
+              <span style="font-weight: 700; font-style: italic">Styled</span>
+            </td>
+            <td>
+              <a href="https://example.com/guide" onclick="alert(1)">Guide</a>
+              <a href="javascript:alert(1)">BadJS</a>
+              <a href="data:text/html,<script>alert(1)</script>">BadData</a>
+              <a href="vbscript:msgbox(1)">BadVBS</a>
+            </td>
+          </tr>
+          <tr>
+            <td>Outer <table><tr><td><strong>NestedBold</strong></td></tr></table></td>
+          </tr>
+        </tbody>
+      </table>
+    `
+    const md = convertClipboardPayloadToMarkdown({ html, plain: '' })
+    assert.ok(md.includes('<th colspan="2"><strong>Header</strong> <em>Info</em></th>'), `expected formatted header in: ${md}`)
+    assert.ok(md.includes('<strong>Bold</strong>'), `expected strong in cell: ${md}`)
+    assert.ok(md.includes('<em>Italic</em>'), `expected em in cell: ${md}`)
+    assert.ok(md.includes('<u>Under</u>'), `expected u in cell: ${md}`)
+    assert.ok(md.includes('<s>Old</s>'), `expected s in cell: ${md}`)
+    assert.ok(md.includes('<del>Del</del>'), `expected del in cell: ${md}`)
+    assert.ok(md.includes('<strong><em>Styled</em></strong>'), `expected styled span marks in cell: ${md}`)
+    assert.ok(md.includes('<a href="https://example.com/guide">Guide</a>'), `expected safe link in cell: ${md}`)
+    assert.ok(md.includes('BadJS') && !md.includes('javascript:'), `must strip javascript: scheme in cell: ${md}`)
+    assert.ok(md.includes('BadData') && !md.includes('data:text/html'), `must strip data: scheme in cell: ${md}`)
+    assert.ok(md.includes('BadVBS') && !md.includes('vbscript:'), `must strip vbscript: scheme in cell: ${md}`)
+    assert.ok(!md.includes('onclick'), `must strip onclick in cell: ${md}`)
+    assert.ok(md.includes('<strong>NestedBold</strong>'), `expected flattened nested table inline mark in: ${md}`)
+    assert.equal((md.match(/<table\b/gi) ?? []).length, 1, 'must not emit nested <table> tags')
+  })
+
+  test('extractPlainTextFromClipboardPayload falls back to sanitized HTML text when plain is empty', () => {
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<p><strong>Cell</strong> text<br>Line 2<script>alert(1)</script></p>',
+        plain: '',
+      }),
+      'Cell text\nLine 2',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<p>Ignored HTML</p>',
+        plain: 'Preferred\r\nPlain',
+      }),
+      'Preferred\nPlain',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<script>alert(1)</script>',
+        plain: '',
+      }),
+      '',
+    )
+  })
+
+  test('serializeRangeToClipboardHtml captures inline marks for formatted-view selection', () => {
+    const container = jsdomWindow.document.createElement('div')
+    container.innerHTML = '<p><strong>Hello</strong> and <em>World</em> <a href="https://example.com">Docs</a></p>'
+    jsdomWindow.document.body.appendChild(container)
+    try {
+      const fullRange = jsdomWindow.document.createRange()
+      fullRange.selectNodeContents(container.firstElementChild!)
+      const fullHtml = serializeRangeToClipboardHtml(fullRange, container)
+      assert.ok(fullHtml.includes('<strong>Hello</strong>'), `expected strong in range HTML: ${fullHtml}`)
+      assert.ok(fullHtml.includes('<em>World</em>'), `expected em in range HTML: ${fullHtml}`)
+      assert.ok(fullHtml.includes('<a href="https://example.com">Docs</a>'), `expected link in range HTML: ${fullHtml}`)
+
+      const strongText = container.querySelector('strong')!.firstChild!
+      const subRange = jsdomWindow.document.createRange()
+      subRange.setStart(strongText, 0)
+      subRange.setEnd(strongText, 3)
+      const subHtml = serializeRangeToClipboardHtml(subRange, container)
+      assert.equal(subHtml, '<strong>Hel</strong>', 'substring selection inside strong should retain strong mark')
+    } finally {
+      container.remove()
+    }
+  })
+
+  async function testAsync(name: string, fn: () => Promise<void>) {
+    try {
+      await fn()
+      console.log(`PASS  ${name}`)
+      passed += 1
+    } catch (err) {
+      console.error(`FAIL  ${name}`)
+      console.error(err)
+      process.exitCode = 1
+    }
+  }
+
+  await testAsync('writeFormattedClipboardPayload writes text/html and text/plain via ClipboardItem with writeText fallback', async () => {
+    const prevClipboardItem = (globalThis as Record<string, unknown>).ClipboardItem
+    class FakeClipboardItem {
+      data: Record<string, Blob>
+      constructor(data: Record<string, Blob>) {
+        this.data = data
+      }
+    }
+    ;(globalThis as Record<string, unknown>).ClipboardItem = FakeClipboardItem
+
+    try {
+      const writtenItems: unknown[] = []
+      const fallbackTexts: string[] = []
+      await writeFormattedClipboardPayload('Bold', '<strong>Bold</strong>', {
+        write: async (items: unknown[]) => {
+          writtenItems.push(...items)
+        },
+        writeText: async (text: string) => {
+          fallbackTexts.push(text)
+        },
+      } as unknown as Pick<Clipboard, 'write' | 'writeText'>)
+      assert.equal(writtenItems.length, 1, 'should write one ClipboardItem')
+      assert.equal(fallbackTexts.length, 0, 'should not fall back to writeText when write succeeds')
+      const item = writtenItems[0] as FakeClipboardItem
+      assert.equal(await item.data['text/html'].text(), '<strong>Bold</strong>')
+      assert.equal(await item.data['text/plain'].text(), 'Bold')
+
+      // Fallback when ClipboardItem is absent
+      delete (globalThis as Record<string, unknown>).ClipboardItem
+      await writeFormattedClipboardPayload('PlainFallback', '<em>PlainFallback</em>', {
+        write: async () => {
+          throw new Error('should not call write without ClipboardItem')
+        },
+        writeText: async (text: string) => {
+          fallbackTexts.push(text)
+        },
+      } as unknown as Pick<Clipboard, 'write' | 'writeText'>)
+      assert.deepEqual(fallbackTexts, ['PlainFallback'])
+    } finally {
+      if (prevClipboardItem === undefined) {
+        delete (globalThis as Record<string, unknown>).ClipboardItem
+      } else {
+        ;(globalThis as Record<string, unknown>).ClipboardItem = prevClipboardItem
+      }
+    }
   })
 
   if (process.exitCode) {
