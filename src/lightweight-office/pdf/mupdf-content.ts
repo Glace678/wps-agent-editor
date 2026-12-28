@@ -167,6 +167,9 @@ export function textLayerForPage(
   state: OpenDocumentState,
   pageIndex: number,
 ): PdfTextLayer {
+  if (!state.document.hasPermission('copy') && !state.document.hasPermission('edit')) {
+    return { pageIndex, lines: [], paragraphs: [], images: [] }
+  }
   const page = state.document.loadPage(pageIndex)
   try {
     const lines: PdfTextLine[] = []
@@ -500,15 +503,41 @@ export function extractText(
   state: OpenDocumentState,
   options?: PdfExtractTextOptions,
 ): string {
+  if (!state.document.hasPermission('copy')) {
+    throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting text')
+  }
   const plain = options?.plain === true
   const totalPages = state.document.countPages()
-  if (totalPages <= 0) return plain ? '' : '[PDF Document: 0 pages]'
+  if (totalPages <= 0) {
+    return plain ? '' : '[PDF Document: 0 pages]'
+  }
   const rawStartPage = Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1
   const searchQuery = options?.search?.trim() ?? ''
   const flags: string[] = []
   if (!plain) {
-    if (state.encrypted) flags.push('encrypted')
-    if (!state.journalEnabled || !state.document.hasPermission('annotate')) flags.push('read-only')
+    if (state.encrypted) {
+      flags.push('encrypted')
+    }
+    const canAnnotate = state.journalEnabled && state.document.hasPermission('annotate')
+    const canEdit = state.journalEnabled && state.document.hasPermission('edit')
+    const canAssemble = state.journalEnabled && state.document.hasPermission('assemble')
+    const canPrint = state.document.hasPermission('print') || state.document.hasPermission('print-hq')
+    if (!canAnnotate && !canEdit) {
+      flags.push('read-only')
+    } else {
+      if (!canAnnotate) {
+        flags.push('no-annotate')
+      }
+      if (!canEdit) {
+        flags.push('no-edit')
+      }
+    }
+    if (!canAssemble) {
+      flags.push('no-assemble')
+    }
+    if (!canPrint) {
+      flags.push('no-print')
+    }
   }
   const flagSuffix = flags.length > 0 ? ` | ${flags.join(', ')}` : ''
   if (rawStartPage > totalPages) {

@@ -6,7 +6,7 @@ import {
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
 } from '../agent/document-bridge'
-import type { MuPdfWorkerClient } from '../pdf/mupdf-client'
+import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import type {
   PdfAuxFontPayload,
@@ -44,6 +44,8 @@ export interface UsePdfBridgeAdapterOptions {
   filePath: string
   pages: PdfPageInfo[]
   canAnnotate: boolean
+  canEdit?: boolean
+  canCopy?: boolean
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   pagesRef: MutableRefObject<PdfPageInfo[]>
   currentPageRef: MutableRefObject<number>
@@ -657,7 +659,8 @@ export function createPdfBridgeAdapter(
 
     canEdit(): boolean {
       const ctx = getOptions()
-      return Boolean(ctx.clientRef.current && ctx.canAnnotate)
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
+      return Boolean(ctx.clientRef.current && (ctx.canAnnotate || allowEdit))
     },
 
     async beginBatch(): Promise<void> {
@@ -722,9 +725,14 @@ export function createPdfBridgeAdapter(
     },
 
     async readDocument(readOptions?: PdfExtractTextOptions): Promise<string> {
-      const { clientRef, editEpochRef } = getOptions()
+      const { clientRef, editEpochRef, canCopy } = getOptions()
       const client = clientRef.current
-      if (!client) return ''
+      if (!client) {
+        return ''
+      }
+      if (canCopy === false) {
+        throw new MuPdfClientError('copy-not-permitted', 'This PDF does not allow copying or extracting text')
+      }
       const isDefaultFullRead = !readOptions?.startPage && !readOptions?.endPage && !readOptions?.search
       const startEpoch = editEpochRef.current
       const cached = cachedExtractRef.current
@@ -756,9 +764,17 @@ export function createPdfBridgeAdapter(
     ): Promise<DocumentEditResult> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client) return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
-      if (!ctx.canAnnotate) return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
-      if (!search) return Promise.resolve({ success: false, changed: false, error: 'Empty search string' })
+      if (!client) {
+        return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
+      }
+      const allowAnnotate = ctx.canAnnotate
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
+      if (!allowAnnotate && !allowEdit) {
+        return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
+      }
+      if (!search) {
+        return Promise.resolve({ success: false, changed: false, error: 'Empty search string' })
+      }
 
       return enqueueAgentMutation(ctx, client, async (applyResult) => {
         // Phase 1: Pre-scan all non-draft text annotations and target page paragraphs with zero mutations.
@@ -909,6 +925,23 @@ export function createPdfBridgeAdapter(
               next,
               count: ranges.length,
             })
+          }
+        }
+
+        if (planned.some((step) => step.kind === 'body') && !allowEdit) {
+          return {
+            success: false,
+            changed: false,
+            replaced: 0,
+            error: 'This PDF does not permit content modifications.',
+          }
+        }
+        if (planned.some((step) => step.kind === 'annotation') && !allowAnnotate) {
+          return {
+            success: false,
+            changed: false,
+            replaced: 0,
+            error: 'This PDF does not permit annotation changes.',
           }
         }
 
@@ -1290,8 +1323,12 @@ export function createPdfBridgeAdapter(
     insertText(text: string, position: 'cursor' | 'start' | 'end' = 'cursor'): Promise<DocumentEditResult> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client) return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
-      if (!ctx.canAnnotate) return Promise.resolve({ success: false, changed: false, error: 'This PDF is read-only and does not permit edits.' })
+      if (!client) {
+        return Promise.resolve({ success: false, changed: false, error: 'PDF editor not ready' })
+      }
+      if (!ctx.canAnnotate) {
+        return Promise.resolve({ success: false, changed: false, error: 'This PDF does not permit annotation changes.' })
+      }
       const trimmed = text.trim()
       if (!trimmed) return Promise.resolve({ success: false, changed: false, error: 'Empty text' })
 
