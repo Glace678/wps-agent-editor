@@ -80,7 +80,11 @@ for (const file of [
       && source.includes('snapshotMediaCache')
       && source.includes('evictMediaCache')
       && /if\s*\(ownDefTabSz\s*!==\s*void 0\s*&&\s*ownDefTabSz\s*>\s*0\)\s*tabSizeEmu\s*=\s*ownDefTabSz;/.test(source)
-      && /Math\.min\([CA]\.marginLeft,\s*Math\.abs\([CA]\.textIndent\)\)/.test(source),
+      && /Math\.min\([CA]\.marginLeft,\s*Math\.abs\([CA]\.textIndent\)\)/.test(source)
+      && source.includes('namedFamilies')
+      && source.includes('genericFamilies')
+      && source.includes('fontSlots')
+      && /\["\+mn-lt",\s*"\+mn-ea",\s*"\+mn-cs"\]/.test(source),
     `pptx-renderer patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
