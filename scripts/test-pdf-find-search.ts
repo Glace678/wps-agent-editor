@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
@@ -253,7 +256,7 @@ async function flushUi(act: (fn: () => Promise<void> | void) => Promise<void>, t
 }
 
 async function testPdfViewerFindFlow(): Promise<void> {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div data-testid="terminal-view"><input id="term-input" /></div><div role="dialog" aria-modal="true"><input id="modal-input" /></div><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></body></html>', {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div data-testid="terminal-view"><input id="term-input" /></div><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   })
@@ -310,7 +313,7 @@ async function testPdfViewerFindFlow(): Promise<void> {
     postMessage(request: PdfWorkerRequest): void {
       const req = structuredClone(request)
       this.requests.push(req)
-      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelSearch') {
+      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelPageLinks' || req.type === 'cancelSearch') {
         return
       }
       queueMicrotask(() => {
@@ -353,8 +356,38 @@ async function testPdfViewerFindFlow(): Promise<void> {
           case 'loadTextLayer':
             result = { pageIndex: req.pageIndex, lines: [], paragraphs: [], images: [] }
             break
+          case 'loadOutline':
+          case 'loadPageLinks':
+            result = []
+            break
           case 'searchText':
             result = { ...mockSearchResponse, query: req.query }
+            break
+          case 'rotatePages':
+            result = {
+              annotations: [],
+              canUndo: true,
+              canRedo: false,
+              dirty: true,
+              pages: [
+                { index: 0, width: 400, height: 300 },
+                { index: 1, width: 300, height: 400 },
+                { index: 2, width: 300, height: 400 },
+              ],
+            }
+            break
+          case 'reorderPages':
+            result = {
+              annotations: [],
+              canUndo: true,
+              canRedo: false,
+              dirty: true,
+              pages: [
+                { index: 0, width: 300, height: 400 },
+                { index: 1, width: 300, height: 400 },
+                { index: 2, width: 300, height: 400 },
+              ],
+            }
             break
           case 'close':
             result = { closed: true }
@@ -430,13 +463,32 @@ async function testPdfViewerFindFlow(): Promise<void> {
     await flushUi(act, 8)
     assert.equal(ready, true, 'PdfViewer should open')
 
-    // 1. Blocked targets (terminal, modal dialog, Monaco) must NOT open PDF find bar on Ctrl+F.
-    for (const id of ['term-input', 'modal-input', 'monaco-input']) {
+    // 1. Blocked targets (terminal, Monaco, modal dialog) must NOT open PDF find bar on Ctrl+F.
+    for (const id of ['term-input', 'monaco-input']) {
       const target = dom.window.document.getElementById(id)!
       await act(async () => {
         target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
       })
       assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, `Ctrl+F must be blocked in #${id}`)
+    }
+    const modalDialog = dom.window.document.createElement('div')
+    modalDialog.setAttribute('role', 'dialog')
+    modalDialog.setAttribute('aria-modal', 'true')
+    const modalInput = dom.window.document.createElement('input')
+    modalInput.id = 'modal-input'
+    modalDialog.appendChild(modalInput)
+    dom.window.document.body.appendChild(modalDialog)
+    try {
+      await act(async () => {
+        modalInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      })
+      assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'Ctrl+F must be blocked in #modal-input')
+      await act(async () => {
+        dom.window.document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      })
+      assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'Ctrl+F on body must be blocked while modal dialog is open')
+    } finally {
+      modalDialog.remove()
     }
 
     // 2. Ctrl+F on body opens and focuses the PDF find bar and calls preventDefault.
@@ -528,6 +580,74 @@ async function testPdfViewerFindFlow(): Promise<void> {
     })
     await flushUi(act, 2)
     assert.ok(host.querySelector('[data-testid="pdf-find-bar"]'), 'toolbar find button should open find bar')
+
+    // 9. Equal-page-count structural mutations (persistent rotate & reorder) must reload visible
+    //    text layers and re-run active search without scrolling or looping on textLayerVersion (#487).
+    const worker = MockPdfWorker.latest
+    assert.ok(worker, 'MockPdfWorker instance should be captured')
+
+    const activeFindInput = host.querySelector('[data-testid="pdf-find-input"]') as HTMLInputElement | null
+    assert.ok(activeFindInput, 'find input should be mounted when find bar is open')
+    mockSearchResponse = {
+      query: 'needle',
+      matches: [{ pageIndex: 0, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }] }],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    await act(async () => {
+      nativeSetter.call(activeFindInput, 'needle')
+      activeFindInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    await flushUi(act, 8)
+    assert.equal(host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(), '1 / 1')
+
+    const organizerBtn = host.querySelector('[data-testid="pdf-toggle-organizer"]') as HTMLButtonElement | null
+    assert.ok(organizerBtn, 'organizer toggle button should exist')
+    await act(async () => {
+      organizerBtn.click()
+    })
+    await flushUi(act, 4)
+
+    const baselineLoadTextLayerCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
+    const baselineSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
+    await flushUi(act, 6)
+    assert.equal(worker.requests.filter((r) => r.type === 'loadTextLayer').length, baselineLoadTextLayerCount)
+    assert.equal(worker.requests.filter((r) => r.type === 'searchText').length, baselineSearchCount)
+
+    mockSearchResponse = {
+      query: 'needle',
+      matches: [
+        { pageIndex: 1, rects: [{ x: 0.3, y: 0.4, width: 0.2, height: 0.05 }] },
+        { pageIndex: 2, rects: [{ x: 0.2, y: 0.3, width: 0.25, height: 0.05 }] },
+      ],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    const organizerRotate1 = host.querySelector('[data-testid="pdf-organizer-rotate-1"]') as HTMLButtonElement | null
+    assert.ok(organizerRotate1, 'organizer page 1 rotate button should exist')
+    await act(async () => {
+      organizerRotate1.click()
+    })
+    await flushUi(act, 10)
+    assert.ok(worker.requests.filter((r) => r.type === 'loadTextLayer').length > baselineLoadTextLayerCount)
+    assert.ok(worker.requests.filter((r) => r.type === 'searchText').length > baselineSearchCount)
+    assert.equal(host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(), '1 / 2')
+
+    await act(async () => {
+      activeFindInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    await flushUi(act, 4)
+    assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null)
+    const closedLoadCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
+    const closedSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
+    const moveDown1 = host.querySelector('[data-testid="pdf-organizer-move-down-1"]') as HTMLButtonElement | null
+    assert.ok(moveDown1, 'organizer page 1 move-down button should exist')
+    await act(async () => {
+      moveDown1.click()
+    })
+    await flushUi(act, 10)
+    assert.ok(worker.requests.filter((r) => r.type === 'loadTextLayer').length > closedLoadCount)
+    assert.equal(worker.requests.filter((r) => r.type === 'searchText').length, closedSearchCount)
   } finally {
     await act(async () => {
       root.unmount()
@@ -544,8 +664,28 @@ async function testPdfViewerFindFlow(): Promise<void> {
   }
 }
 
+function testPdfViewerRevisionDepsContract(): void {
+  const viewerPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../src/lightweight-office/editors/PdfViewer.tsx',
+  )
+  const source = fs.readFileSync(viewerPath, 'utf8')
+  assert.match(source, /const \[structureVersion, setStructureVersion\] = useState\(0\)/)
+  assert.match(source, /const \[searchRevision, setSearchRevision\] = useState\(0\)/)
+  const textLayerEffectMatch = source.match(/\/\/ 可见页的结构化文字层懒加载[\s\S]*?client\.loadTextLayer\(pageIndex, priority\)[\s\S]*?\}, \[([^\]]+)\]\)/)
+  assert.ok(textLayerEffectMatch)
+  assert.ok(textLayerEffectMatch[1].includes('structureVersion'))
+  assert.ok(!textLayerEffectMatch[1].includes('textLayerVersion'))
+  const searchEffectMatch = source.match(/client\.searchText\(trimmed,[\s\S]*?\}, \[([^\]]+)\]\)/)
+  assert.ok(searchEffectMatch)
+  assert.ok(searchEffectMatch[1].includes('searchRevision'))
+  const searchRevisionBumps = source.match(/setSearchRevision\(\(value\) => value \+ 1\)/g) ?? []
+  assert.ok(searchRevisionBumps.length >= 6, `expected >= 6 setSearchRevision increments, got ${searchRevisionBumps.length}`)
+}
+
 async function main(): Promise<void> {
   testPureHelpers()
+  testPdfViewerRevisionDepsContract()
   await testMuPdfSearchIntegration()
   await testClientCancellation()
   await testPdfViewerFindFlow()
