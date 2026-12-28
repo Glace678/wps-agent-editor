@@ -1,4 +1,4 @@
-import * as monaco from 'monaco-editor'
+import * as monaco from './code-monaco'
 import { registerMonacoIdleTeardownHook } from './code-monaco-environment'
 
 let themesRegistered = false
@@ -41,12 +41,6 @@ export function resetMonacoLanguageWorkers(): void {
   })
   safeRun(() => {
     monaco.html.htmlDefaults.setOptions(monaco.html.htmlDefaults.options)
-  })
-  safeRun(() => {
-    monaco.html.handlebarDefaults.setOptions(monaco.html.handlebarDefaults.options)
-  })
-  safeRun(() => {
-    monaco.html.razorDefaults.setOptions(monaco.html.razorDefaults.options)
   })
 }
 

@@ -71,6 +71,7 @@ export interface AgentEditCommand {
   runId?: string
   agentId?: string
   agentName?: string
+  targetPath?: string
   baseRevision?: number
 }
 
@@ -280,7 +281,32 @@ export interface DocumentOperationResult {
   changed?: boolean
   content?: string
   error?: string
+  errorCode?: string
+  rollbackToken?: string
   [key: string]: unknown
+}
+
+export type FileRole = 'read_only_source' | 'write_target'
+
+export type FileExecutionStatus = 'planned' | 'applied' | 'failed' | 'skipped' | 'rolled_back'
+
+export interface FileExecutionEntry {
+  pathKey: string
+  path: string
+  role: FileRole
+  status: FileExecutionStatus
+  baseRevision?: string
+  newRevision?: string
+  rollbackToken?: string
+  errorCode?: string
+  errorMessage?: string
+  postCommitWarnings?: string[]
+}
+
+export interface ExecutionLedger {
+  runId: string
+  partialSuccess: boolean
+  entries: FileExecutionEntry[]
 }
 
 export type DocumentEditResult = DocumentOperationResult
@@ -290,6 +316,25 @@ export interface PdfReplaceTextOptions {
   before?: string
   after?: string
   blockIndex?: number
+}
+
+export interface PdfVirtualAnnotationBlock {
+  readonly id: string
+  readonly pageIndex: number
+  readonly text: string
+}
+
+export interface PdfVirtualBodyParagraphBlock {
+  readonly pageIndex: number
+  readonly text: string
+  readonly overlapsActiveDraft: boolean
+}
+
+export interface PdfVirtualSnapshot {
+  readonly pageCount: number
+  readonly currentPage: number
+  readonly annotations: readonly PdfVirtualAnnotationBlock[]
+  readonly bodyParagraphs: readonly PdfVirtualBodyParagraphBlock[]
 }
 
 export interface PdfDocumentBridgeAdapter {
@@ -325,6 +370,7 @@ export interface PdfDocumentBridgeAdapter {
     text: string,
     position?: 'cursor' | 'start' | 'end',
   ) => Promise<DocumentEditResult> | DocumentEditResult
+  captureVirtualSnapshot?: () => Promise<PdfVirtualSnapshot> | PdfVirtualSnapshot
   isReady?: () => boolean
   canEdit?: () => boolean
   undoSteps?: (
