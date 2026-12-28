@@ -62,6 +62,7 @@ interface TextEditorProps {
   onReady: () => void
 
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
@@ -109,6 +110,7 @@ export function TextEditor({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   showTabBar = true,
@@ -347,9 +349,10 @@ export function TextEditor({
         : tab)
       tabsRef.current = nextTabs
       setTabs(nextTabs)
-      if (nextDirty) onDirty()
+      if (onDirtyChange) onDirtyChange(nextDirty)
+      else if (nextDirty) onDirty()
     },
-    [onDirty, setIsDirty],
+    [onDirty, onDirtyChange, setIsDirty],
   )
 
   const focusSelection = useCallback((start: number, end = start) => {

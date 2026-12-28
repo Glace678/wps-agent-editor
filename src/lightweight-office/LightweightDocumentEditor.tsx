@@ -2,7 +2,7 @@ import { desktopApi, isTauriAvailable } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { FileText, Keyboard } from 'lucide-react'
-import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
+import { commitDocumentNavigation, probeDocumentDirty, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
 import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
@@ -473,11 +473,13 @@ export function LightweightDocumentEditor() {
     const path = useEditorStore.getState().currentFile
     if (!path) return
     const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
-    if (!active || active.dirty || !hasUnreportedDraft(path)) return
-    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: true } : tab)
+    if (!active) return
+    const probedDirty = probeDocumentDirty(path)
+    if (probedDirty === null || active.dirty === probedDirty) return
+    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: probedDirty } : tab)
     tabsRef.current = next
     setTabs(next)
-    setIsDirty(true)
+    setIsDirty(probedDirty)
   }, [setIsDirty])
 
   const closeTab = useCallback(
@@ -1134,6 +1136,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1155,6 +1158,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1177,6 +1181,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1199,6 +1204,7 @@ export function LightweightDocumentEditor() {
             filePath={currentFile}
             onReady={handleReady}
             onDirty={handleDirty}
+            onDirtyChange={updateDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
             onRegisterPrint={handleRegisterPrint}
@@ -1218,6 +1224,7 @@ export function LightweightDocumentEditor() {
             filePath={currentFile}
             onReady={handleReady}
             onDirty={handleDirty}
+            onDirtyChange={updateDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
             onRegisterPrint={handleRegisterPrint}
@@ -1237,6 +1244,7 @@ export function LightweightDocumentEditor() {
           filePath={currentFile}
           onReady={handleReady}
           onDirty={handleDirty}
+          onDirtyChange={updateDirty}
           onSaveSuccess={handleSaveSuccess}
           onRegisterSave={handleRegisterSave}
           showTabBar={false}

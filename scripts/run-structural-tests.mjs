@@ -34,6 +34,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-stream-flush-and-restore.ts',
   'test-agent-turn-settlement.ts',
   'test-app-error-contract.ts',
+  'test-bidirectional-dirty-state.mjs',
   'test-bottom-panel-drag-and-subscriptions.ts',
   'test-bottom-panel-output-and-height.ts',
   'test-centralized-zoom-shortcuts.mjs',
@@ -255,6 +256,7 @@ export const STRUCTURAL_TESTS = [
 
 const NEEDS_TSX = new Set([
   'test-a11y-live-region-and-popup-primitives.mjs',
+  'test-bidirectional-dirty-state.mjs',
   'test-centralized-zoom-shortcuts.mjs',
   'test-code-official-icons.mjs',
   'test-document-tab-reorder.mjs',

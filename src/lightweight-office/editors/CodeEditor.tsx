@@ -31,7 +31,7 @@ import { registerDocumentZoomOverride } from '@/components/layout/modules/Docume
 import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { invokeOfficeAction } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
-import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
+import { evictCachedCodeModel, isValidUtf8Bytes, readMonacoAlternativeVersionId, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
 import { createCodePrintController } from '../code-print'
 
@@ -65,6 +65,7 @@ interface CodeEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
   onRegisterPrint?: (print: (() => void) | null) => void
@@ -77,6 +78,7 @@ export function CodeEditor({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   onRegisterPrint,
@@ -91,6 +93,7 @@ export function CodeEditor({
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelRef = useRef<monaco.editor.ITextModel | null>(null)
   const onDirtyRef = useRef(onDirty)
+  const onDirtyChangeRef = useRef(onDirtyChange)
   const onReadyRef = useRef(onReady)
   const onShellNextTabRef = useRef(onShellNextTab)
   const onShellPreviousTabRef = useRef(onShellPreviousTab)
@@ -105,6 +108,7 @@ export function CodeEditor({
   const nonUtf8Ref = useRef(false)
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const suppressDirtyRef = useRef(false)
+  const savedAlternativeVersionIdRef = useRef<number | null>(null)
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -130,6 +134,7 @@ export function CodeEditor({
   const pendingNavigation = usePanelStore((s) => s.pendingNavigation)
 
   onDirtyRef.current = onDirty
+  onDirtyChangeRef.current = onDirtyChange
   onReadyRef.current = onReady
   onShellNextTabRef.current = onShellNextTab
   onShellPreviousTabRef.current = onShellPreviousTab
@@ -239,6 +244,7 @@ export function CodeEditor({
             } finally {
               suppressDirtyRef.current = false
             }
+            savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
             documentBridge.setPlainText(nextText, targetPath, 'system')
             onSaveSuccess()
             return
@@ -255,6 +261,7 @@ export function CodeEditor({
         }
 
         const savedValue = model.getValue()
+        const savedVersionId = readMonacoAlternativeVersionId(model)
         await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
         invalidatePreparedFileCache(writePath)
         const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
@@ -266,11 +273,13 @@ export function CodeEditor({
         if (modelRef.current !== model || model.getValue() !== savedValue) {
           if (!isSaveAs) {
             baselineStatRef.current = nextBaseline
+            savedAlternativeVersionIdRef.current = savedVersionId
           }
           onDirtyRef.current()
           return
         }
         baselineStatRef.current = nextBaseline
+        savedAlternativeVersionIdRef.current = savedVersionId
         if (isSaveAs) {
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
@@ -312,12 +321,14 @@ export function CodeEditor({
         }
         const writePath = selected
         const savedValue = model.getValue()
+        const savedVersionId = readMonacoAlternativeVersionId(model)
         await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
         invalidatePreparedFileCache(writePath)
         const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
         if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
         baselineStatRef.current = nextBaseline
+        savedAlternativeVersionIdRef.current = savedVersionId
         if (!isSamePath(writePath, requestedPath)) {
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
@@ -819,8 +830,8 @@ export function CodeEditor({
 
   useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
-    baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
+    baselineStatRef, suppressDirtyRef, savedAlternativeVersionIdRef, editorRef,
+    decorationsRef, onDirtyRef, onDirtyChangeRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
   })

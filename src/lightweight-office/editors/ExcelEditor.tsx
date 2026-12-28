@@ -69,6 +69,7 @@ interface ExcelEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
@@ -336,7 +337,7 @@ async function readExcelClipboardForPaste(): Promise<{ html: string; text: strin
 }
 
 // --- color logic moved to utils/excel-color.ts ---
-export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint }: ExcelEditorProps) {
+export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSuccess, onRegisterSave, onRegisterPrint }: ExcelEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const shellRef = useRef<HTMLDivElement>(null)
@@ -373,6 +374,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   const activeCellColorSyncRef = useRef<() => void>(() => {})
   const sheetsRef = useRef<Sheet[]>([])
   const onDirtyRef = useRef(onDirty)
+  const onDirtyChangeRef = useRef(onDirtyChange)
   const onReadyRef = useRef(onReady)
   const onSaveSuccessRef = useRef(onSaveSuccess)
   const translationRef = useRef(t)
@@ -396,6 +398,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   })
 
   onDirtyRef.current = onDirty
+  onDirtyChangeRef.current = onDirtyChange
   onReadyRef.current = onReady
   onSaveSuccessRef.current = onSaveSuccess
   translationRef.current = t
@@ -416,12 +419,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
         dirtyCheckTimerRef.current = window.setTimeout(run, DIRTY_CHECK_SETTLE_MS)
         return
       }
-      if (suppressDirtyRef.current || dirtyReportedRef.current) return
+      if (suppressDirtyRef.current) return
 
       const nextFingerprint = fingerprintExcelSheets(sheetsRef.current)
-      if (nextFingerprint === baselineFingerprintRef.current) return
-      dirtyReportedRef.current = true
-      onDirtyRef.current()
+      const nextDirty = !(nextFingerprint === baselineFingerprintRef.current)
+      if (nextDirty === dirtyReportedRef.current) return
+      dirtyReportedRef.current = nextDirty
+      if (onDirtyChangeRef.current) onDirtyChangeRef.current(nextDirty)
+      else if (nextDirty) onDirtyRef.current()
     }
 
     dirtyCheckTimerRef.current = window.setTimeout(run, DIRTY_CHECK_SETTLE_MS)
@@ -887,10 +892,19 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
   }, [onRegisterPrint, sheets])
 
   useEffect(() => registerDocumentDirtyProbe(filePath, () => {
-    if (dirtyReportedRef.current) return true
-    if (suppressDirtyRef.current) return false
-    const current = workbookRef.current?.getAllSheets()
-    return Boolean(current?.length && fingerprintExcelSheets(current) !== baselineFingerprintRef.current)
+    const current = workbookRef.current?.getAllSheets() ?? sheetsRef.current
+    if (suppressDirtyRef.current) {
+      if (!dirtyReportedRef.current) return false
+      if (!current?.length) return true
+      return fingerprintExcelSheets(current) !== baselineFingerprintRef.current
+    }
+    const nextDirty = Boolean(current?.length && fingerprintExcelSheets(current) !== baselineFingerprintRef.current)
+    if (nextDirty !== dirtyReportedRef.current) {
+      dirtyReportedRef.current = nextDirty
+      if (onDirtyChangeRef.current) onDirtyChangeRef.current(nextDirty)
+      else if (nextDirty) onDirtyRef.current()
+    }
+    return nextDirty
   }), [filePath])
 
   useEffect(() => {
@@ -992,7 +1006,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       // concurrent agent writes detect revision conflicts on spreadsheets.
       documentBridge.markUserEdit()
     }
-    if (dirtyReportedRef.current) return
     if (contentReferencesUnchanged && dirtyCheckTimerRef.current === null) return
     scheduleDirtyCheck()
   }, [applyGuardState, cancelPendingAgentEcho, readGuardState, scheduleDirtyCheck])
@@ -1055,14 +1068,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
       const snapshot = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
       sheetsRef.current = snapshot
       lastContentSnapshotRef.current = snapshot
-      // Preserve the imported baseline if a real edit already arrived. The
-      // dirty flag stays set until a successful save of the current snapshot.
+      // Preserve the imported baseline if a real edit already arrived. If that
+      // early edit was undone during settle, re-check against the baseline now.
       if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
       const settledGuard = readGuardState()
       completeWorkbookSettle(settledGuard)
       applyGuardState(settledGuard)
       watchInitialEditsRef.current = false
       cancelPendingAgentEcho()
+      if (dirtyReportedRef.current) scheduleDirtyCheck()
     }, EXCEL_SETTLE_WINDOW_MS)
     onReadyRef.current()
   }, [

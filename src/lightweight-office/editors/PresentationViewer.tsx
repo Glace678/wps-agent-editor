@@ -37,6 +37,7 @@ interface PresentationViewerProps {
   filePath: string
   onReady?: () => void
   onDirty?: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess?: (savedPath?: string) => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void

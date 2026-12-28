@@ -79,6 +79,7 @@ interface PdfViewerProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
@@ -518,6 +519,7 @@ export function PdfViewer({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   onRegisterPrint,
@@ -905,9 +907,10 @@ export function PdfViewer({
   const setDirty = useCallback((dirty: boolean) => {
     if (dirtyRef.current === dirty) return
     dirtyRef.current = dirty
-    if (dirty) onDirty()
+    if (onDirtyChange) onDirtyChange(dirty)
+    else if (dirty) onDirty()
     else onSaveSuccess()
-  }, [onDirty, onSaveSuccess])
+  }, [onDirty, onDirtyChange, onSaveSuccess])
 
   const applyMutationResult = useCallback((result: PdfMutationResult) => {
     if (result.pages) {

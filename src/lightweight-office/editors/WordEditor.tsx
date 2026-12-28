@@ -25,7 +25,7 @@ import { LiveFeedback } from '@/components/ui/live-feedback'
 import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
-import { createWordDirtyState } from './word-dirty-state'
+import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
 import {
   dispatchWordRichPasteEvent,
   executeWordMenuCutFallback,
@@ -187,6 +187,7 @@ interface WordEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
@@ -600,7 +601,7 @@ function focusFindReplaceInputs(surface: Element, expandReplace: boolean): void 
   }
 }
 
-export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegisterSave, onRegisterPrint, onRegisterShortcuts }: WordEditorProps) {
+export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSuccess, onRegisterSave, onRegisterPrint, onRegisterShortcuts }: WordEditorProps) {
   const { language, t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const { zoom, setZoomPercent } = useDocumentZoom()
@@ -648,6 +649,8 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const dirtyStateRef = useRef(createWordDirtyState())
   const onDirtyRef = useRef(onDirty)
   onDirtyRef.current = onDirty
+  const onDirtyChangeRef = useRef(onDirtyChange)
+  onDirtyChangeRef.current = onDirtyChange
   const languageRef = useRef<LanguageCode>(language)
   languageRef.current = language
   const userRef = useRef({ name: t('wordEditor.user'), email: 'user@local' })
@@ -1802,11 +1805,18 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
   }, [armDirtyTracking, canMutateDocument, editorInstance, isViewingMode, superdocInstance, t])
 
+  const readWordDocFingerprint = useCallback((): string | null => {
+    const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+    const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
+    return fingerprintWordDoc(doc)
+  }, [])
+
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
     const instance = instanceRef.current
     if (!instance) return Promise.resolve()
     const save = saveChainRef.current.then(async () => {
       if (instanceRef.current !== instance) return
+      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const sourceDocument = documentRef.current
       const blob = await exportWordDocumentForSave({
@@ -1873,6 +1883,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
         if (instanceRef.current !== instance) return
         nextBaselineStat = null
       }
+      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       if (!isSamePath(target, filePath)) {
         if (dirtyStateRef.current.hasEditsSince(saveEpoch)) {
           baselineStatRef.current = previousBaselineStat
@@ -1896,7 +1907,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
     return save
-  }, [filePath, onSaveSuccess, setCurrentFile, t])
+  }, [filePath, onSaveSuccess, readWordDocFingerprint, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(() => enqueueWordSave('save'))
@@ -1904,8 +1915,11 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   }, [enqueueWordSave, onRegisterSave])
 
   useEffect(
-    () => registerDocumentDirtyProbe(filePath, () => dirtyStateRef.current.isDirty()),
-    [filePath],
+    () => registerDocumentDirtyProbe(filePath, () => {
+      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
+      return dirtyStateRef.current.isDirty()
+    }),
+    [filePath, readWordDocFingerprint],
   )
 
   // Print lifecycle: un-virtualize all SuperDoc pages before print and restore on afterprint.
@@ -2397,12 +2411,16 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               dirtyStateRef.current.reset()
               onSaveSuccess()
             })
+            dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
             onReady()
             // 延迟启用 dirty 检测，避免初始化时的更新触发；真实用户编辑手势会立即解锁。
             if (initGateTimerRef.current != null) clearTimeout(initGateTimerRef.current)
             initGateTimerRef.current = window.setTimeout(() => {
               initGateTimerRef.current = null
               isInitializedRef.current = true
+              if (!dirtyStateRef.current.isDirty()) {
+                dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
+              }
             }, 500)
 
             // 溢出策略：窄容器时保留左侧 UI（撤销/重做、搜索、缩放、字体字号、格式），
@@ -2508,6 +2526,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               isReady: isReadyRef.current,
               isArmed: isInitializedRef.current,
               isAgentMutating: documentBridge.isAgentMutating(),
+              docFingerprint: readWordDocFingerprint(),
             })
             if (result.armed && !isInitializedRef.current) {
               armDirtyTracking()
@@ -2516,7 +2535,10 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
               documentBridge.markUserEdit()
             }
             if (result.shouldMarkDirty) {
-              onDirtyRef.current()
+              if (onDirtyChangeRef.current) onDirtyChangeRef.current(true)
+              else onDirtyRef.current()
+            } else if (result.hasDocChange && !result.isDirty) {
+              onDirtyChangeRef.current?.(false)
             }
           }}
           onException={(event) => {
