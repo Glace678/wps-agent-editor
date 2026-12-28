@@ -80,7 +80,12 @@ for (const file of [
       && source.includes('snapshotMediaCache')
       && source.includes('evictMediaCache')
       && /if\s*\(ownDefTabSz\s*!==\s*void 0\s*&&\s*ownDefTabSz\s*>\s*0\)\s*tabSizeEmu\s*=\s*ownDefTabSz;/.test(source)
-      && /Math\.min\([CA]\.marginLeft,\s*Math\.abs\([CA]\.textIndent\)\)/.test(source),
+      && /Math\.min\([CA]\.marginLeft,\s*Math\.abs\([CA]\.textIndent\)\)/.test(source)
+      && source.includes('function mergeThemeOverride(')
+      && source.includes('localColorMapOverride')
+      && /\.slide\.colorMapOverride\.has\(/.test(source)
+      && source.includes('layoutThemes')
+      && source.includes('slideThemes'),
     `pptx-renderer patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
