@@ -78,7 +78,7 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
   package:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     needs: verify
     strategy:
       fail-fast: false
