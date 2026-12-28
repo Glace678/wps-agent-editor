@@ -859,3 +859,27 @@ fn guardian_startup_loads_secret_from_key_file_and_rejects_missing_or_invalid_ke
     write_guardian_secret(&paths, TEST_SECRET).unwrap();
     assert!(load_guardian_secret_from_state_path(&wrong_name).is_err());
 }
+
+#[test]
+fn abort_logged_transitions_to_aborted_and_handles_missing_state_without_panic() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state) = test_state(root.path(), PayloadKind::File);
+    persist(&paths, &state);
+    let transaction = UpdateHealthTransaction {
+        state_path: paths.state.clone(),
+        transaction_id: state.transaction_id.clone(),
+    };
+
+    transaction.abort_logged("install failed");
+
+    let stored = read_state(&paths.state).unwrap();
+    assert_eq!(stored.stage, HealthStage::Aborted);
+    assert_eq!(stored.error.as_deref(), Some("install failed"));
+
+    fs::remove_file(&paths.state).unwrap();
+    transaction.abort_logged("install failed after state removed");
+    assert_eq!(
+        transaction.abort("still missing").unwrap_err().code,
+        codes::NOT_FOUND
+    );
+}

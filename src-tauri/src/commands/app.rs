@@ -887,7 +887,7 @@ pub async fn app_update_install(
     let health = UpdateHealthTransaction::prepare(&app, &version)?;
     if let Err(error) = update.install(&payload) {
         let error: AppError = error.into();
-        let _ = health.abort(error.to_string());
+        health.abort_logged(error.to_string());
         return Err(error);
     }
 

@@ -206,6 +206,15 @@ impl UpdateHealthTransaction {
         commit_state(&self.state_path, &mut state, &guardian_secret)
     }
 
+    pub(crate) fn abort_logged(&self, message: impl Into<String>) {
+        if let Err(abort_error) = self.abort(message) {
+            log::error!(
+                "failed to abort update-health transaction {}: {abort_error}",
+                self.transaction_id
+            );
+        }
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.transaction_id
     }
