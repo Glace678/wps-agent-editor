@@ -1,7 +1,7 @@
 import { parentDirectory } from '@/lib/path'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { useFileStore } from '@/stores/file.store'
@@ -127,6 +127,8 @@ export default function App() {
   const setSaveWarning = useEditorStore((state) => state.setSaveWarning)
   const { t, language } = useTranslation()
   const [recoveryNotices, setRecoveryNotices] = useState<RecoveryNotice[]>([])
+  const fileOpenSeqRef = useRef(0)
+  const folderOpenSeqRef = useRef(0)
   useAgentBridge()
   useNativeCloseGuard()
 
@@ -141,9 +143,15 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriAvailable()) return
+    let disposed = false
     void desktopApi.app.takeRecoveryNotices()
-      .then(setRecoveryNotices)
+      .then((notices) => {
+        if (!disposed) setRecoveryNotices(notices)
+      })
       .catch((error) => console.error('[state-recovery] Failed to read recovery notices', error))
+    return () => {
+      disposed = true
+    }
   }, [])
 
   // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
@@ -179,34 +187,54 @@ export default function App() {
     }
     let disposed = false
     let unlisten: (() => void) | undefined
+    let drainingStartupFiles = false
+    let pendingStartupDrain = false
 
     const openGrantedFile = async (filePath: string) => {
       if (disposed) return
+      const fileSeq = ++fileOpenSeqRef.current
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
         return
       }
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (disposed) return
+      if (disposed || fileOpenSeqRef.current !== fileSeq) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
     }
 
     const drainStartupFiles = async (): Promise<number> => {
-      const startupFiles = await desktopApi.app.takeStartupFiles()
-      for (const startupFile of startupFiles) {
-        // Isolate each file: one open()/openExternal() failure must not abort
-        // the rest of the batch. The native one-shot queue is already drained
-        // here, so a failed path is logged (and retried on the next explicit
-        // open) rather than silently dropping the remaining files.
-        try {
-          await openGrantedFile(startupFile.path)
-        } catch (error) {
-          console.error('[startup-files] Failed to open startup file', startupFile.path, error)
-        }
+      if (disposed) return 0
+      if (drainingStartupFiles) {
+        pendingStartupDrain = true
+        return 0
       }
-      return startupFiles.length
+      drainingStartupFiles = true
+      let totalOpened = 0
+      try {
+        do {
+          pendingStartupDrain = false
+          const startupFiles = await desktopApi.app.takeStartupFiles()
+          if (disposed) return totalOpened
+          totalOpened += startupFiles.length
+          for (const startupFile of startupFiles) {
+            if (disposed) return totalOpened
+            // Isolate each file: one open()/openExternal() failure must not abort
+            // the rest of the batch. The native one-shot queue is already drained
+            // here, so a failed path is logged (and retried on the next explicit
+            // open) rather than silently dropping the remaining files.
+            try {
+              await openGrantedFile(startupFile.path)
+            } catch (error) {
+              console.error('[startup-files] Failed to open startup file', startupFile.path, error)
+            }
+          }
+        } while (pendingStartupDrain && !disposed)
+      } finally {
+        drainingStartupFiles = false
+      }
+      return totalOpened
     }
 
     let startupHydrated = false
@@ -256,7 +284,7 @@ export default function App() {
       startupHydrated = true
 
       if (await drainStartupFiles()) return
-      if (!restoreDocuments || useEditorStore.getState().currentFile) return
+      if (disposed || !restoreDocuments || useEditorStore.getState().currentFile) return
       if (restoredSession.activeFile) {
         useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
         return
@@ -267,13 +295,14 @@ export default function App() {
       // A persisted absolute path is never trusted directly. Reopening is only
       // allowed when the native recent-files service issues a fresh grant.
       const recent = await desktopApi.files.getRecent()
+      if (disposed) return
       const grantedLastFile = recent.find((entry) => entry.path === lastFile)
       if (!grantedLastFile) {
         localStorage.removeItem('notepad-last-file')
         return
       }
       await openGrantedFile(grantedLastFile.path).catch(() => {
-        localStorage.removeItem('notepad-last-file')
+        if (!disposed) localStorage.removeItem('notepad-last-file')
       })
     })().catch((error: unknown) => {
       console.error('[startup-files] Failed to consume startup files', error)
@@ -286,20 +315,26 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    let disposed = false
+
     const disposeOpenFile = subscribeDesktopEvent('menu:open-file', async () => {
       const selectedFile = await desktopApi.files.selectFile()
-      if (!selectedFile) return
+      if (disposed || !selectedFile) return
+      const fileSeq = ++fileOpenSeqRef.current
       const filePath = selectedFile.path
       // 图片等文件交给系统默认应用打开
       if (isImageFile(filePath)) {
-        void desktopApi.files.openExternal(filePath)
+        await desktopApi.files.openExternal(filePath)
+        if (disposed || fileOpenSeqRef.current !== fileSeq) return
         const recent = await desktopApi.files.getRecent()
+        if (disposed || fileOpenSeqRef.current !== fileSeq) return
         setRecentFiles(recent)
         return
       }
       // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
+      if (disposed || fileOpenSeqRef.current !== fileSeq) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
       // 同步文件树到该文件所在目录，便于继续浏览
@@ -307,7 +342,9 @@ export default function App() {
       // A file-dialog grant authorizes the selected file, not its parent.
       // Keep the existing tree unless that directory already has its own grant.
       if (dir && desktopApi.files.getGrantId(dir)) {
+        const folderSeq = ++folderOpenSeqRef.current
         const entries = await desktopApi.files.list(dir)
+        if (disposed || fileOpenSeqRef.current !== fileSeq || folderOpenSeqRef.current !== folderSeq) return
         useFileStore.getState().setCurrentDir(dir)
         useFileStore.getState().setEntries(entries)
         useFileSessionStore.getState().visitDirectory(dir)
@@ -316,13 +353,14 @@ export default function App() {
 
     const disposeOpenFolder = subscribeDesktopEvent('menu:open-folder', async () => {
       const selectedFolder = await desktopApi.files.selectFolder()
-      if (selectedFolder) {
-        const folder = selectedFolder.path
-        const entries = await desktopApi.files.list(folder)
-        useFileStore.getState().setCurrentDir(folder)
-        useFileStore.getState().setEntries(entries)
-        useFileSessionStore.getState().visitDirectory(folder)
-      }
+      if (disposed || !selectedFolder) return
+      const folderSeq = ++folderOpenSeqRef.current
+      const folder = selectedFolder.path
+      const entries = await desktopApi.files.list(folder)
+      if (disposed || folderOpenSeqRef.current !== folderSeq) return
+      useFileStore.getState().setCurrentDir(folder)
+      useFileStore.getState().setEntries(entries)
+      useFileSessionStore.getState().visitDirectory(folder)
     })
 
     // File menu Save / Save As / Print → same Office action handlers as Ctrl+S / Ctrl+Shift+S / Ctrl+P
@@ -384,6 +422,7 @@ export default function App() {
       : () => {}
 
     return () => {
+      disposed = true
       disposeOpenFile()
       disposeOpenFolder()
       disposeSave()

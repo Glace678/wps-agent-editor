@@ -33,6 +33,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-store-state.ts',
   'test-agent-stream-flush-and-restore.ts',
   'test-agent-turn-settlement.ts',
+  'test-app-async-ipc-guards.mjs',
   'test-app-error-contract.ts',
   'test-bottom-panel-drag-and-subscriptions.ts',
   'test-bottom-panel-output-and-height.ts',
@@ -255,6 +256,7 @@ export const STRUCTURAL_TESTS = [
 
 const NEEDS_TSX = new Set([
   'test-a11y-live-region-and-popup-primitives.mjs',
+  'test-app-async-ipc-guards.mjs',
   'test-centralized-zoom-shortcuts.mjs',
   'test-code-official-icons.mjs',
   'test-document-tab-reorder.mjs',
