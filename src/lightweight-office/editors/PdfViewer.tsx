@@ -41,10 +41,19 @@ import {
 } from './pdf-view-layout'
 import {
   MAX_STAMP_PREVIEW_URLS,
+  canCommitStampPreview,
   evictStampPreviewLru,
+  reconcileInstalledStampPreviews,
   setStampPreviewLru,
+  stampRectDimsKey,
   touchStampPreviewLru,
+  type StampPreviewInFlightToken,
 } from './pdf-stamp-preview-cache'
+import {
+  canCommitTextLayerResponse,
+  invalidateAndRefreshPdfTextLayer,
+  invalidateTextLayersForStructureChange,
+} from './pdf-text-layer-refresh'
 import {
   computeRestoredPdfPageTargets,
   pdfViewStateCache,
@@ -190,10 +199,6 @@ export function clampPinnedSelectionSpan(
     }
   }
   return { minPage, maxPage }
-}
-
-function stampRectDimsKey(rect: PdfNormalizedRect): string {
-  return `${Math.round(rect.width * 10000)}x${Math.round(rect.height * 10000)}`
 }
 
 function PdfPageCanvas({
@@ -660,7 +665,8 @@ export function PdfViewer({
   const forcedRerenderRef = useRef(new Set<number>())
   const previewUrlsRef = useRef(new Map<string, string>())
   const previewRectDimsRef = useRef(new Map<string, string>())
-  const inFlightStampPreviewsRef = useRef(new Set<string>())
+  const inFlightStampPreviewsRef = useRef(new Map<string, StampPreviewInFlightToken>())
+  const stampPreviewVersionRef = useRef(new Map<string, number>())
   const previewEpochRef = useRef(0)
   const mountedPagesRef = useRef<Set<number>>(new Set([0, 1, 2]))
   const pagesRef = useRef<PdfPageInfo[]>([])
@@ -723,6 +729,8 @@ export function PdfViewer({
   const freshTextAnnotationsRef = useRef<Set<string>>(new Set())
   // 页面对应的 MuPDF 结构化文字层（懒加载，按可见页缓存）
   const textLayersRef = useRef(new Map<number, PdfTextLayer>())
+  const textLayerRequestSeqRef = useRef(new Map<number, number>())
+  const structureVersionRef = useRef(0)
   const pageLinksRef = useRef(new Map<number, PdfPageLink[]>())
   const outlineLoadedRef = useRef(false)
   const [textLayerVersion, setTextLayerVersion] = useState(0)
@@ -824,37 +832,23 @@ export function PdfViewer({
     previewEpochRef.current += 1
     inFlightStampPreviewsRef.current.clear()
     previewRectDimsRef.current.clear()
+    stampPreviewVersionRef.current.clear()
     for (const url of previewUrlsRef.current.values()) scheduleBlobUrlRevoke(url)
     previewUrlsRef.current.clear()
   }, [])
 
   const installAnnotations = useCallback((records: PdfAnnotationRecord[]) => {
-    const previousUrls = previewUrlsRef.current
-    const previousDims = previewRectDimsRef.current
-    const nextUrls = new Map<string, string>()
-    const nextDims = new Map<string, string>()
-    const protectedIds = new Set<string>()
-    const mounted = mountedPagesRef.current
+    const { nextUrls, nextDims } = reconcileInstalledStampPreviews({
+      records,
+      mountedPages: mountedPagesRef.current,
+      previousUrls: previewUrlsRef.current,
+      previousDims: previewRectDimsRef.current,
+      versions: stampPreviewVersionRef.current,
+      inFlight: inFlightStampPreviewsRef.current,
+      maxEntries: MAX_STAMP_PREVIEW_URLS,
+    })
     const nextRecords: PdfUiAnnotation[] = records.map((record) => {
       if (record.type !== 'image') return record
-      if (mounted.size === 0 ? record.pageIndex < 3 : mounted.has(record.pageIndex)) {
-        protectedIds.add(record.id)
-      }
-      const dimsKey = stampRectDimsKey(record.rect)
-      let previewUrl: string | undefined
-      if (record.previewPng) {
-        previewUrl = URL.createObjectURL(new Blob([record.previewPng], { type: 'image/png' }))
-      } else {
-        const cachedUrl = previousUrls.get(record.id)
-        const cachedDims = previousDims.get(record.id)
-        if (cachedUrl && (!cachedDims || cachedDims === dimsKey)) {
-          previewUrl = cachedUrl
-        }
-      }
-      if (previewUrl) {
-        nextUrls.set(record.id, previewUrl)
-        nextDims.set(record.id, dimsKey)
-      }
       return {
         id: record.id,
         type: record.type,
@@ -863,13 +857,6 @@ export function PdfViewer({
         mimeType: record.mimeType,
       }
     })
-    for (const [id, url] of previousUrls) {
-      if (nextUrls.get(id) !== url) scheduleBlobUrlRevoke(url)
-    }
-    evictStampPreviewLru(nextUrls, protectedIds, MAX_STAMP_PREVIEW_URLS)
-    for (const id of [...nextDims.keys()]) {
-      if (!nextUrls.has(id)) nextDims.delete(id)
-    }
     previewUrlsRef.current = nextUrls
     previewRectDimsRef.current = nextDims
     // 未提交的“原文就地编辑”草稿仍在本地：mutation 回包里没有它，需保留以免闪烁丢失
@@ -1000,38 +987,51 @@ export function PdfViewer({
     pageIndex: number,
     priority?: 'high' | 'low',
   ) => {
-    const removed = textLayersRef.current.delete(pageIndex)
-    client.invalidateTextLayer(pageIndex)
-    if (!renderTargetsRef.current.has(pageIndex)) {
-      if (removed) setTextLayerVersion((value) => value + 1)
-      return
-    }
-    void client.loadTextLayer(pageIndex, priority)
-      .then((layer) => {
-        if (clientRef.current !== client) return
-        upsertTextLayerWithLru(pageIndex, layer)
-        setTextLayerVersion((value) => value + 1)
-      })
-      .catch((cause) => {
-        if (cause instanceof MuPdfClientError && cause.code === 'text-layer-cancelled') return
-        if (clientRef.current === client) {
-          console.error('[PdfViewer] text layer reload failed:', pageIndex + 1, cause)
-        }
-      })
+    void invalidateAndRefreshPdfTextLayer(
+      {
+        getActiveClient: () => clientRef.current,
+        getPageCount: () => pagesRef.current.length,
+        getRenderTargets: () => renderTargetsRef.current,
+        textLayers: textLayersRef.current,
+        requestSeqByPage: textLayerRequestSeqRef.current,
+        getStructureVersion: () => structureVersionRef.current,
+        bumpStructureVersion: () => {
+          structureVersionRef.current += 1
+          return structureVersionRef.current
+        },
+        upsertTextLayer: upsertTextLayerWithLru,
+        onTextLayerUpdated: () => setTextLayerVersion((value) => value + 1),
+        onError: (failedPageIndex, cause) => {
+          console.error('[PdfViewer] text layer reload failed:', failedPageIndex + 1, cause)
+        },
+      },
+      client,
+      pageIndex,
+      priority,
+    )
   }, [upsertTextLayerWithLru])
 
   const invalidatePagesAfterStructureChange = useCallback((client: MuPdfWorkerClient) => {
     clearRenderedPages()
     selectPageImage(null)
-    textLayersRef.current.clear()
+    const nextStructureVersion = invalidateTextLayersForStructureChange(
+      {
+        textLayers: textLayersRef.current,
+        requestSeqByPage: textLayerRequestSeqRef.current,
+        bumpStructureVersion: () => {
+          structureVersionRef.current += 1
+          return structureVersionRef.current
+        },
+      },
+      client,
+    )
     pageLinksRef.current.clear()
     outlineLoadedRef.current = false
     setOutlineItems([])
     setOutlineVersion((value) => value + 1)
-    client.invalidateAllTextLayers()
     setTextLayerVersion((value) => value + 1)
     setPageLinksVersion((value) => value + 1)
-    setStructureVersion((value) => value + 1)
+    setStructureVersion(nextStructureVersion)
     setThumbnailVersion((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
     setSearchRevision((value) => value + 1)
@@ -1239,6 +1239,8 @@ export function PdfViewer({
       forcedRerenderRef.current.clear()
       bodyEditedPagesRef.current.clear()
       textLayersRef.current.clear()
+      textLayerRequestSeqRef.current.clear()
+      structureVersionRef.current += 1
       pageLinksRef.current.clear()
       outlineLoadedRef.current = false
       setOutlineItems([])
@@ -1443,30 +1445,69 @@ export function PdfViewer({
     if (!client || pages.length === 0) return
     const cache = previewUrlsRef.current
     const protectedIds = new Set<string>()
-    const missingVisibleStamps: PdfUiImageAnnotation[] = []
+    const missingVisibleStamps: Array<{
+      stamp: PdfUiImageAnnotation
+      requestVersion: number
+      requestDimsKey: string
+    }> = []
     for (const record of annotations) {
       if (record.type !== 'image' || !mountedPages.has(record.pageIndex)) continue
       protectedIds.add(record.id)
       if (cache.has(record.id)) {
         touchStampPreviewLru(cache, record.id)
-      } else if (!inFlightStampPreviewsRef.current.has(record.id)) {
-        missingVisibleStamps.push(record)
+      } else {
+        const requestDimsKey = stampRectDimsKey(record.rect)
+        const requestVersion = stampPreviewVersionRef.current.get(record.id) ?? 0
+        const inFlightToken = inFlightStampPreviewsRef.current.get(record.id)
+        if (
+          !inFlightToken
+          || inFlightToken.version !== requestVersion
+          || inFlightToken.dimsKey !== requestDimsKey
+        ) {
+          missingVisibleStamps.push({ stamp: record, requestVersion, requestDimsKey })
+        }
       }
     }
     evictStampPreviewLru(cache, protectedIds, MAX_STAMP_PREVIEW_URLS)
     for (const id of [...previewRectDimsRef.current.keys()]) {
       if (!cache.has(id)) previewRectDimsRef.current.delete(id)
     }
-    for (const stamp of missingVisibleStamps) {
+    for (const { stamp, requestVersion, requestDimsKey } of missingVisibleStamps) {
       const requestEpoch = previewEpochRef.current
-      inFlightStampPreviewsRef.current.add(stamp.id)
+      const requestToken: StampPreviewInFlightToken = {
+        epoch: requestEpoch,
+        version: requestVersion,
+        dimsKey: requestDimsKey,
+      }
+      inFlightStampPreviewsRef.current.set(stamp.id, requestToken)
+      let retryForUpdatedDims = false
       void client.renderStampPreview(stamp.id, stamp.pageIndex)
         .then((result) => {
-          if (clientRef.current !== client || previewEpochRef.current !== requestEpoch) return
           const liveStamp = annotationsRef.current.find(
             (item): item is PdfUiImageAnnotation => item.type === 'image' && item.id === stamp.id,
           )
-          if (!liveStamp) return
+          if (!canCommitStampPreview({
+            activeClient: clientRef.current,
+            requestClient: client,
+            currentEpoch: previewEpochRef.current,
+            requestEpoch,
+            versions: stampPreviewVersionRef.current,
+            stampId: stamp.id,
+            requestVersion,
+            requestDimsKey,
+            liveStamp,
+          })) {
+            if (
+              clientRef.current === client
+              && previewEpochRef.current === requestEpoch
+              && liveStamp
+              && stampRectDimsKey(liveStamp.rect) !== requestDimsKey
+              && !previewUrlsRef.current.has(stamp.id)
+            ) {
+              retryForUpdatedDims = true
+            }
+            return
+          }
           const url = URL.createObjectURL(new Blob([result.previewPng], { type: 'image/png' }))
           const liveProtected = new Set<string>()
           const liveMounted = mountedPagesRef.current
@@ -1476,7 +1517,7 @@ export function PdfViewer({
             }
           }
           setStampPreviewLru(previewUrlsRef.current, stamp.id, url, liveProtected, MAX_STAMP_PREVIEW_URLS)
-          previewRectDimsRef.current.set(stamp.id, stampRectDimsKey(liveStamp.rect))
+          previewRectDimsRef.current.set(stamp.id, requestDimsKey)
           for (const id of [...previewRectDimsRef.current.keys()]) {
             if (!previewUrlsRef.current.has(id)) previewRectDimsRef.current.delete(id)
           }
@@ -1496,8 +1537,11 @@ export function PdfViewer({
           }
         })
         .finally(() => {
-          if (previewEpochRef.current === requestEpoch) {
+          if (inFlightStampPreviewsRef.current.get(stamp.id) === requestToken) {
             inFlightStampPreviewsRef.current.delete(stamp.id)
+            if (retryForUpdatedDims) {
+              setPreviewRevision((value) => value + 1)
+            }
           }
         })
     }
@@ -1529,12 +1573,33 @@ export function PdfViewer({
         changed = true
       }
     }
+    const effectStructureVersion = structureVersionRef.current
     const requestLayer = (pageIndex: number, priority: 'high' | 'low') => {
       if (cached.has(pageIndex)) return
       requestedPages.add(pageIndex)
+      const requestSeq = textLayerRequestSeqRef.current.get(pageIndex) ?? 0
       void client.loadTextLayer(pageIndex, priority)
         .then((layer) => {
-          if (cancelled || clientRef.current !== client) return
+          if (
+            cancelled
+            || !canCommitTextLayerResponse(
+              {
+                getActiveClient: () => clientRef.current,
+                getPageCount: () => pagesRef.current.length,
+                getRenderTargets: () => renderTargetsRef.current,
+                requestSeqByPage: textLayerRequestSeqRef.current,
+                getStructureVersion: () => structureVersionRef.current,
+              },
+              {
+                client,
+                pageIndex,
+                requestSeq,
+                requestStructureVersion: effectStructureVersion,
+              },
+            )
+          ) {
+            return
+          }
           upsertTextLayerWithLru(pageIndex, layer)
           setTextLayerVersion((value) => value + 1)
         })

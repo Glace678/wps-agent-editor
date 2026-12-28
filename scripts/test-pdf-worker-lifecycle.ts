@@ -7,7 +7,9 @@ import { mock } from 'node:test'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import type {
+  PdfAnnotationRecord,
   PdfBatchReplaceStep,
+  PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfOpenResult,
   PdfTextAnnotationRecord,
@@ -35,6 +37,20 @@ import {
   replacePdfBridgeText,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import {
+  canCommitTextLayerResponse,
+  invalidateAndRefreshPdfTextLayer,
+  invalidateTextLayersForStructureChange,
+  type TextLayerRefreshClient,
+  type TextLayerRefreshState,
+} from '../src/lightweight-office/editors/pdf-text-layer-refresh'
+import {
+  canCommitStampPreview,
+  reconcileInstalledStampPreviews,
+  setStampPreviewLru,
+  stampRectDimsKey,
+  type StampPreviewInFlightToken,
+} from '../src/lightweight-office/editors/pdf-stamp-preview-cache'
 import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
 
 class WorkerPort extends EventTarget {
@@ -2125,6 +2141,373 @@ async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promi
   }
 }
 
+async function textLayerRefreshAndStampPreviewGuardsDropStaleReceipts(): Promise<void> {
+  // 1a. Real MuPdfWorkerClient: consecutive refreshes cancel the in-flight page request
+  //     and commit only the latest text layer.
+  {
+    const client = new MuPdfWorkerClient('text-layer-refresh-cancel')
+    const worker = workerFor(client)
+    try {
+      let pageCount = 3
+      const renderTargets = new Set<number>([0, 1, 2])
+      const textLayers = new Map<number, PdfTextLayer>()
+      const requestSeqByPage = new Map<number, number>()
+      let structureVersion = 0
+      let updatedCount = 0
+      const errors: unknown[] = []
+      const state: TextLayerRefreshState<MuPdfWorkerClient> = {
+        getActiveClient: () => client,
+        getPageCount: () => pageCount,
+        getRenderTargets: () => renderTargets,
+        textLayers,
+        requestSeqByPage,
+        getStructureVersion: () => structureVersion,
+        bumpStructureVersion: () => {
+          structureVersion += 1
+          return structureVersion
+        },
+        upsertTextLayer: (pageIndex, layer) => {
+          textLayers.set(pageIndex, layer)
+        },
+        onTextLayerUpdated: () => {
+          updatedCount += 1
+        },
+        onError: (_pageIndex, cause) => {
+          errors.push(cause)
+        },
+      }
+
+      const firstRefresh = invalidateAndRefreshPdfTextLayer(state, client, 0, 'high')
+      const firstCancelReq = worker.requestAt(0)
+      assert.equal(firstCancelReq.type, 'cancelTextLayers')
+      assert.deepEqual(firstCancelReq.pages, [0])
+      const firstReq = worker.requestAt(1)
+      assert.equal(firstReq.type, 'loadTextLayer')
+
+      const secondRefresh = invalidateAndRefreshPdfTextLayer(state, client, 0, 'high')
+      const secondCancelReq = worker.requestAt(2)
+      assert.equal(secondCancelReq.type, 'cancelTextLayers', 'second refresh must cancel in-flight text layer')
+      assert.deepEqual(secondCancelReq.pages, [0])
+
+      const secondReq = worker.requestAt(3)
+      assert.ok(secondReq.type === 'loadTextLayer' && secondReq.requestId !== firstReq.requestId)
+
+      // Reply to second request, then late-reply to first; only the second layer may commit.
+      worker.reply(secondReq, textLayer(0, 'second fresh layer'))
+      worker.reply(firstReq, textLayer(0, 'first stale layer'))
+      const [firstCommitted, secondCommitted] = await Promise.all([firstRefresh, secondRefresh])
+      assert.equal(firstCommitted, false, 'cancelled first refresh must not commit')
+      assert.equal(secondCommitted, true, 'latest refresh must commit')
+      assert.equal(textLayers.get(0)?.lines[0]?.text, 'second fresh layer')
+      assert.equal(updatedCount, 1)
+      assert.deepEqual(errors, [], 'cancelled refresh must not log an error')
+
+      // Trigger deletePages structure change while page 2 refresh is in flight.
+      const deletingRefresh = invalidateAndRefreshPdfTextLayer(state, client, 2, 'high')
+      const page2Req = worker.requests[worker.requests.length - 1]
+      assert.ok(page2Req && page2Req.type === 'loadTextLayer' && page2Req.pageIndex === 2)
+      pageCount = 2
+      renderTargets.delete(2)
+      invalidateTextLayersForStructureChange(state, client)
+      worker.reply(page2Req, textLayer(2, 'deleted page 2 layer'))
+      assert.equal(await deletingRefresh, false, 'refresh invalidated by structure change must not commit')
+      assert.equal(textLayers.has(2), false, 'out-of-bounds page index must never be written')
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // 1b. Out-of-order resolution even when an earlier promise resolves after a newer one
+  //     (or after deletePages shrinks pagesRef without rejecting the promise).
+  {
+    const deferred: Array<{ pageIndex: number; resolve: (layer: PdfTextLayer) => void }> = []
+    const cancelledCalls: Array<{ pages?: number[]; keepPages?: number[] } | undefined> = []
+    const mockClient: TextLayerRefreshClient = {
+      cancelTextLayers: (options) => {
+        cancelledCalls.push(options)
+      },
+      invalidateTextLayer: () => {},
+      invalidateAllTextLayers: () => {},
+      loadTextLayer: (pageIndex) => new Promise<PdfTextLayer>((resolve) => {
+        deferred.push({ pageIndex, resolve })
+      }),
+    }
+    let pageCount = 3
+    let renderTargets = new Set<number>([0, 1, 2])
+    const textLayers = new Map<number, PdfTextLayer>()
+    const requestSeqByPage = new Map<number, number>()
+    let structureVersion = 0
+    let updatedCount = 0
+    const state: TextLayerRefreshState<TextLayerRefreshClient> = {
+      getActiveClient: () => mockClient,
+      getPageCount: () => pageCount,
+      getRenderTargets: () => renderTargets,
+      textLayers,
+      requestSeqByPage,
+      getStructureVersion: () => structureVersion,
+      bumpStructureVersion: () => {
+        structureVersion += 1
+        return structureVersion
+      },
+      upsertTextLayer: (pageIndex, layer) => {
+        textLayers.set(pageIndex, layer)
+      },
+      onTextLayerUpdated: () => {
+        updatedCount += 1
+      },
+    }
+
+    const r1 = invalidateAndRefreshPdfTextLayer(state, mockClient, 1)
+    const r2 = invalidateAndRefreshPdfTextLayer(state, mockClient, 1)
+    assert.equal(deferred.length, 2)
+    assert.deepEqual(cancelledCalls[1], { pages: [1] })
+
+    // Resolve r2 first, then stale r1 out-of-order.
+    deferred[1]!.resolve(textLayer(1, 'v2'))
+    assert.equal(await r2, true)
+    assert.equal(textLayers.get(1)?.lines[0]?.text, 'v2')
+    assert.equal(updatedCount, 1)
+
+    deferred[0]!.resolve(textLayer(1, 'v1-stale'))
+    assert.equal(await r1, false, 'out-of-order earlier refresh must be dropped by per-page sequence')
+    assert.equal(textLayers.get(1)?.lines[0]?.text, 'v2', 'newer layer must not be overwritten')
+    assert.equal(updatedCount, 1)
+
+    // Delete page 2 while refresh for page 2 is in flight and resolves later.
+    const rPage2 = invalidateAndRefreshPdfTextLayer(state, mockClient, 2)
+    assert.equal(deferred.length, 3)
+    pageCount = 2
+    renderTargets = new Set<number>([0, 1])
+    invalidateTextLayersForStructureChange(state, mockClient)
+    deferred[2]!.resolve(textLayer(2, 'deleted-page-2'))
+    assert.equal(await rPage2, false, 'late response after deletePages must be dropped')
+    assert.equal(textLayers.has(2), false, 'deleted out-of-bounds page must not be cached')
+
+    // Page scrolled out of renderTargets before response arrives must also be dropped.
+    const rPage1 = invalidateAndRefreshPdfTextLayer(state, mockClient, 1)
+    assert.equal(deferred.length, 4)
+    renderTargets = new Set<number>([0])
+    deferred[3]!.resolve(textLayer(1, 'offscreen-page-1'))
+    assert.equal(await rPage1, false, 'response for page no longer in renderTargets must be dropped')
+    assert.equal(textLayers.has(1), false)
+
+    // Direct check for canCommitTextLayerResponse on out-of-bounds index even with matching seq/version.
+    requestSeqByPage.set(5, 1)
+    assert.equal(
+      canCommitTextLayerResponse(state, {
+        client: mockClient,
+        pageIndex: 5,
+        requestSeq: 1,
+        requestStructureVersion: structureVersion,
+      }),
+      false,
+      'out-of-bounds pageIndex must never pass commit guard',
+    )
+  }
+
+  // 2. Stamp preview guards: installAnnotations replacement & resize during flight
+  //    must drop stale receipts without revoking the new Blob URL or locking stale dims.
+  {
+    const client = { id: 'client-1' }
+    let nextBlobId = 0
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    const createObjectUrl = (_png: ArrayBuffer) => {
+      nextBlobId += 1
+      const url = `blob:stamp-${nextBlobId}`
+      createdUrls.push(url)
+      return url
+    }
+    const revokeBlobUrl = (url: string) => {
+      revokedUrls.push(url)
+    }
+
+    const rectSmall = { x: 0.1, y: 0.1, width: 0.2, height: 0.2 }
+    const rectLarge = { x: 0.1, y: 0.1, width: 0.45, height: 0.35 }
+    const pngBytes = new Uint8Array([137, 80, 78, 71]).buffer
+
+    let previewUrls = new Map<string, string>()
+    let previewRectDims = new Map<string, string>()
+    const versions = new Map<string, number>()
+    const inFlight = new Map<string, StampPreviewInFlightToken>()
+    const mountedPages = new Set<number>([0])
+    const previewEpoch = 0
+
+    // Case A: Lazy renderStampPreview is in flight for stamp-1 while installAnnotations
+    //         installs a brand-new previewPng for stamp-1.
+    const requestVersionA = versions.get('stamp-1') ?? 0
+    const requestDimsKeyA = stampRectDimsKey(rectSmall)
+    const tokenA: StampPreviewInFlightToken = {
+      epoch: previewEpoch,
+      version: requestVersionA,
+      dimsKey: requestDimsKeyA,
+    }
+    inFlight.set('stamp-1', tokenA)
+
+    const replacedStamp: PdfImageAnnotationRecord = {
+      id: 'stamp-1',
+      type: 'image',
+      pageIndex: 0,
+      rect: rectSmall,
+      mimeType: 'image/png',
+      previewPng: pngBytes,
+    }
+    const installed = reconcileInstalledStampPreviews({
+      records: [replacedStamp],
+      mountedPages,
+      previousUrls: previewUrls,
+      previousDims: previewRectDims,
+      versions,
+      inFlight,
+      createObjectUrl,
+      revokeBlobUrl,
+    })
+    previewUrls = installed.nextUrls
+    previewRectDims = installed.nextDims
+
+    const freshUrl = previewUrls.get('stamp-1')
+    assert.equal(freshUrl, 'blob:stamp-1', 'installAnnotations must install the new preview URL')
+    assert.equal(versions.get('stamp-1'), 1, 'installAnnotations must increment per-stamp version')
+    assert.equal(inFlight.has('stamp-1'), false, 'installAnnotations must clear stale in-flight token')
+
+    // Old renderStampPreview receipt arrives after installAnnotations replaced the image.
+    const canCommitOld = canCommitStampPreview({
+      activeClient: client,
+      requestClient: client,
+      currentEpoch: previewEpoch,
+      requestEpoch: previewEpoch,
+      versions,
+      stampId: 'stamp-1',
+      requestVersion: requestVersionA,
+      requestDimsKey: requestDimsKeyA,
+      liveStamp: replacedStamp,
+    })
+    assert.equal(canCommitOld, false, 'stale stamp preview receipt must be dropped after installAnnotations replacement')
+    assert.equal(previewUrls.get('stamp-1'), freshUrl, 'new preview URL must remain intact')
+    assert.deepEqual(revokedUrls, [], 'new preview Blob URL must NOT be revoked')
+
+    // Case B: Stamp is resized while a lazy renderStampPreview is in flight.
+    //         First: installAnnotations updates rect without previewPng -> cached small URL is dropped
+    //         and version bumps so lazy effect requests the new dimensions.
+    const resizedRecords: PdfAnnotationRecord[] = [{
+      id: 'stamp-1',
+      type: 'image',
+      pageIndex: 0,
+      rect: rectLarge,
+      mimeType: 'image/png',
+    }]
+    const afterResizeInstall = reconcileInstalledStampPreviews({
+      records: resizedRecords,
+      mountedPages,
+      previousUrls: previewUrls,
+      previousDims: previewRectDims,
+      versions,
+      inFlight,
+      createObjectUrl,
+      revokeBlobUrl,
+    })
+    previewUrls = afterResizeInstall.nextUrls
+    previewRectDims = afterResizeInstall.nextDims
+    assert.equal(previewUrls.has('stamp-1'), false, 'old-dimension preview must be evicted on resize')
+    assert.equal(versions.get('stamp-1'), 2, 'dimension change invalidating cached preview must bump version')
+    assert.deepEqual(revokedUrls, ['blob:stamp-1'], 'superseded small URL should be scheduled for revoke')
+
+    // Suppose a lazy request starts for rectLarge, then stamp is resized again in-memory to rectSmall
+    // before the receipt arrives (without installAnnotations running yet).
+    const requestVersionB = versions.get('stamp-1') ?? 0
+    const requestDimsKeyB = stampRectDimsKey(rectLarge)
+    inFlight.set('stamp-1', { epoch: previewEpoch, version: requestVersionB, dimsKey: requestDimsKeyB })
+
+    const liveResizedStamp = { id: 'stamp-1', rect: rectSmall }
+    assert.equal(
+      canCommitStampPreview({
+        activeClient: client,
+        requestClient: client,
+        currentEpoch: previewEpoch,
+        requestEpoch: previewEpoch,
+        versions,
+        stampId: 'stamp-1',
+        requestVersion: requestVersionB,
+        requestDimsKey: requestDimsKeyB,
+        liveStamp: liveResizedStamp,
+      }),
+      false,
+      'receipt whose requestDimsKey does not match liveStamp.rect must be dropped',
+    )
+    assert.equal(previewRectDims.has('stamp-1'), false, 'dropped receipt must not lock liveStamp dims key')
+
+    // When a matching-dimension request returns, it commits cleanly under requestDimsKey.
+    const matchingDimsKey = stampRectDimsKey(rectSmall)
+    assert.equal(
+      canCommitStampPreview({
+        activeClient: client,
+        requestClient: client,
+        currentEpoch: previewEpoch,
+        requestEpoch: previewEpoch,
+        versions,
+        stampId: 'stamp-1',
+        requestVersion: requestVersionB,
+        requestDimsKey: matchingDimsKey,
+        liveStamp: liveResizedStamp,
+      }),
+      true,
+    )
+    const committedUrl = createObjectUrl(pngBytes)
+    setStampPreviewLru(previewUrls, 'stamp-1', committedUrl, new Set(['stamp-1']), 24, revokeBlobUrl)
+    previewRectDims.set('stamp-1', matchingDimsKey)
+    assert.equal(previewUrls.get('stamp-1'), committedUrl)
+    assert.equal(previewRectDims.get('stamp-1'), matchingDimsKey)
+
+    // Case C: Deleting the stamp via installAnnotations bumps version and rejects in-flight receipt.
+    const versionBeforeDelete = versions.get('stamp-1') ?? 0
+    const afterDelete = reconcileInstalledStampPreviews({
+      records: [],
+      mountedPages,
+      previousUrls: previewUrls,
+      previousDims: previewRectDims,
+      versions,
+      inFlight,
+      createObjectUrl,
+      revokeBlobUrl,
+    })
+    previewUrls = afterDelete.nextUrls
+    previewRectDims = afterDelete.nextDims
+    assert.equal(versions.get('stamp-1'), versionBeforeDelete + 1, 'deleting stamp must bump its preview version')
+    assert.equal(inFlight.has('stamp-1'), false, 'deleting stamp must clear in-flight token')
+    assert.equal(
+      canCommitStampPreview({
+        activeClient: client,
+        requestClient: client,
+        currentEpoch: previewEpoch,
+        requestEpoch: previewEpoch,
+        versions,
+        stampId: 'stamp-1',
+        requestVersion: versionBeforeDelete,
+        requestDimsKey: matchingDimsKey,
+        liveStamp: undefined,
+      }),
+      false,
+    )
+  }
+
+  // 3. Source guard: PdfViewer.tsx wires the text-layer and stamp-preview guards.
+  {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const viewerSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/lightweight-office/editors/PdfViewer.tsx'),
+      'utf8',
+    )
+    assert.match(viewerSrc, /textLayerRequestSeqRef\s*=\s*useRef/, 'PdfViewer.tsx must track per-page text layer request sequence')
+    assert.match(viewerSrc, /structureVersionRef\s*=\s*useRef/, 'PdfViewer.tsx must track structureVersionRef for async callbacks')
+    assert.match(viewerSrc, /stampPreviewVersionRef\s*=\s*useRef/, 'PdfViewer.tsx must track per-stamp preview version')
+    assert.match(viewerSrc, /invalidateAndRefreshPdfTextLayer\(/, 'PdfViewer.tsx must delegate refresh to guarded invalidateAndRefreshPdfTextLayer')
+    assert.match(viewerSrc, /invalidateTextLayersForStructureChange\(/, 'PdfViewer.tsx must invalidate text layer seq/structureVersion on structure change')
+    assert.match(viewerSrc, /reconcileInstalledStampPreviews\(/, 'PdfViewer.tsx installAnnotations must reconcile stamp preview versions')
+    assert.match(viewerSrc, /canCommitStampPreview\(/, 'PdfViewer.tsx stamp lazy loader must validate version and requestDimsKey')
+    assert.match(viewerSrc, /previewRectDimsRef\.current\.set\(stamp\.id,\s*requestDimsKey\)/, 'PdfViewer.tsx must store requestDimsKey rather than liveStamp.rect')
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -2141,6 +2524,7 @@ async function main(): Promise<void> {
     await verifyPdfBatchFontRetryAndEmptyDelete()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
+    await textLayerRefreshAndStampPreviewGuardsDropStaleReceipts()
     ownedHandlesReleaseInReverseOnAllPaths()
     await productionWorkerRoundTrip()
   } finally {
