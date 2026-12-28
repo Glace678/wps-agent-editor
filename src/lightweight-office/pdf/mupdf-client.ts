@@ -1152,6 +1152,37 @@ export class MuPdfWorkerClient {
     }
   }
 
+  cancelPageLinks(options?: { pages?: number[]; keepPages?: number[] }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const cancelSet = options?.pages !== undefined ? new Set(options.pages) : null
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'loadPageLinks' || pending.pageIndex === undefined) continue
+      const shouldCancel = (cancelSet !== null && cancelSet.has(pending.pageIndex))
+        || (keepSet !== null && !keepSet.has(pending.pageIndex))
+        || (cancelSet === null && keepSet === null)
+      if (shouldCancel) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        if (pending.promise && this.pageLinksCache.get(pending.pageIndex) === pending.promise) {
+          this.pageLinksCache.delete(pending.pageIndex)
+        }
+        pending.reject(new MuPdfClientError('page-links-cancelled', 'Cancelled by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelPageLinks',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        pages: options?.pages,
+        keepPages: options?.keepPages,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
+  }
+
   /** 正文行被替换后，该页文字层已失效，必须丢弃缓存以便重新提取。 */
   invalidateTextLayer(pageIndex: number): void {
     this.textLayerCache.delete(pageIndex)

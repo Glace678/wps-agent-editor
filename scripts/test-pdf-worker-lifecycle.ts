@@ -962,6 +962,60 @@ async function productionWorkerRoundTrip(): Promise<void> {
       client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
     ]), 'same-epoch FIFO render order')
     assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
+
+    // 5. cancelPageLinks evicts queued loadPageLinks outside keepPages, worker deduplicates
+    // same-page loadPageLinks, and loadTextLayer('high') runs ahead of backlogged loadPageLinks('high').
+    client.invalidateAllTextLayers()
+    const staleLinks0 = client.loadPageLinks(0, 'high')
+    const staleLinks1 = client.loadPageLinks(1, 'high')
+    const keptLinks2 = client.loadPageLinks(2, 'high')
+    client.cancelPageLinks({ keepPages: [2] })
+    await assert.rejects(staleLinks0, matchesCode('page-links-cancelled'))
+    await assert.rejects(staleLinks1, matchesCode('page-links-cancelled'))
+    assert.ok(Array.isArray(await deadline(keptLinks2, 'kept page 2 links')))
+    // Retrying a cancelled page must succeed without cache poisoning or worker degradation.
+    assert.ok(Array.isArray(await deadline(client.loadPageLinks(1, 'high'), 'retry cancelled page 1 links')))
+    assert.equal(client.isDegraded, false, 'cancelPageLinks must never degrade the worker')
+
+    // 5b. Worker-side deduplication for same (documentId, pageIndex) loadPageLinks in onmessage.
+    const dedupReq1Id = crypto.randomUUID()
+    const dedupReq2Id = crypto.randomUUID()
+    const dedupReplies = new Map<string, PdfWorkerResponse>()
+    let resolveDedupDone: (() => void) | undefined
+    const dedupDone = new Promise<void>((resolve) => { resolveDedupDone = resolve })
+    const dedupPort = {
+      respond(data: unknown) {
+        const msg = data as PdfWorkerResponse
+        if (msg.requestId === dedupReq1Id || msg.requestId === dedupReq2Id) {
+          dedupReplies.set(msg.requestId, msg)
+          if (dedupReplies.size === 2) resolveDedupDone?.()
+        }
+      },
+    } as unknown as WorkerPort
+    WorkerPort.receive?.({ type: 'loadPageLinks', requestId: dedupReq1Id, documentId: client.documentId, pageIndex: 0, priority: 'low' }, dedupPort)
+    WorkerPort.receive?.({ type: 'loadPageLinks', requestId: dedupReq2Id, documentId: client.documentId, pageIndex: 0, priority: 'high' }, dedupPort)
+    await deadline(dedupDone, 'worker loadPageLinks dedup')
+    const firstDedupReply = dedupReplies.get(dedupReq1Id)
+    const secondDedupReply = dedupReplies.get(dedupReq2Id)
+    assert.ok(firstDedupReply && !firstDedupReply.ok && firstDedupReply.error.code === 'page-links-cancelled',
+      `expected first duplicate loadPageLinks to be cancelled, got ${JSON.stringify(firstDedupReply)}`)
+    assert.ok(secondDedupReply && secondDedupReply.ok && Array.isArray(secondDedupReply.result),
+      `expected latest duplicate loadPageLinks to succeed, got ${JSON.stringify(secondDedupReply)}`)
+
+    // 5c. loadTextLayer('high') executes ahead of backlogged loadPageLinks('high').
+    client.invalidateAllTextLayers()
+    const linkVsTextOrder: string[] = []
+    await deadline(Promise.all([
+      client.loadPageLinks(0, 'high').then(() => { linkVsTextOrder.push('links-0') }),
+      client.loadPageLinks(1, 'high').then(() => { linkVsTextOrder.push('links-1') }),
+      client.loadPageLinks(2, 'high').then(() => { linkVsTextOrder.push('links-2') }),
+      client.loadTextLayer(2, 'high').then(() => { linkVsTextOrder.push('textLayer-2') }),
+    ]), 'loadTextLayer high ahead of loadPageLinks high')
+    assert.equal(
+      linkVsTextOrder[0],
+      'textLayer-2',
+      `expected loadTextLayer('high') ahead of backlogged loadPageLinks('high'), got ${linkVsTextOrder.join(' -> ')}`,
+    )
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
@@ -1088,13 +1142,21 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
     worker.reply(resolvedReq, { pageIndex: 0, lines: [{ text: 'page 0', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
     await resolvedPromise
 
+    const resolvedLinksPromise = client.loadPageLinks(0, 'high')
+    const resolvedLinksReq = worker.requests.at(-1)!
+    worker.reply(resolvedLinksReq, [{ kind: 'internal', rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 }, pageIndex: 1 }])
+    await resolvedLinksPromise
+
     const canceledRender = client.render(5, 300, 0, { priority: 'high', epoch: 1 })
     const canceledLayer = client.loadTextLayer(5, 'high')
+    const canceledLinks = client.loadPageLinks(5, 'high')
     client.cancelRenders({ keepPages: [20], minEpoch: 1 })
     client.cancelTextLayers({ pages: [0, 5] })
+    client.cancelPageLinks({ pages: [0, 5] })
 
     await assert.rejects(canceledRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
     await assert.rejects(canceledLayer, (err: unknown) => (err as { code?: string })?.code === 'text-layer-cancelled')
+    await assert.rejects(canceledLinks, (err: unknown) => (err as { code?: string })?.code === 'page-links-cancelled')
 
     mock.timers.tick(150_000)
     assert.equal(degradedEvents, 0, 'canceled requests must never degrade the worker')
@@ -1102,7 +1164,8 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
 
     const requestCountBefore = worker.requests.length
     assert.equal((await client.loadTextLayer(0)).lines[0]?.text, 'page 0')
-    assert.equal(worker.requests.length, requestCountBefore, 'already-resolved text layer should remain cached')
+    assert.equal((await client.loadPageLinks(0)).length, 1)
+    assert.equal(worker.requests.length, requestCountBefore, 'already-resolved text layer and page links should remain cached')
 
     const retryLayer = client.loadTextLayer(5, 'high')
     assert.equal(worker.requests.length, requestCountBefore + 1)
@@ -1110,6 +1173,13 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
     assert.equal(retryReq.type, 'loadTextLayer')
     worker.reply(retryReq, { pageIndex: 5, lines: [{ text: 'page 5 retry', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
     assert.equal((await retryLayer).lines[0]?.text, 'page 5 retry')
+
+    const retryLinks = client.loadPageLinks(5, 'high')
+    assert.equal(worker.requests.length, requestCountBefore + 2)
+    const retryLinksReq = worker.requests.at(-1)!
+    assert.equal(retryLinksReq.type, 'loadPageLinks')
+    worker.reply(retryLinksReq, [])
+    assert.deepEqual(await retryLinks, [])
   } finally {
     client.dispose()
     mock.timers.reset()
@@ -2051,8 +2121,11 @@ async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promi
     const canceledRender = assert.rejects(firstClient.render(0, 120, 0), matchesCode('render-superseded'))
     const canceledReq = sharedWorker.requestAt(0)
     assert.equal(canceledReq.type, 'render')
+    const canceledLinks = assert.rejects(firstClient.loadPageLinks(0, 'high'), matchesCode('page-links-cancelled'))
     firstClient.cancelRenders({ keepPages: [5] })
+    firstClient.cancelPageLinks()
     await canceledRender
+    await canceledLinks
     firstClient.dispose()
     assert.equal(sharedWorker.terminated, false, 'pooled healthy worker should enter warm pool')
     assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'warm pool should hold the recycled worker')

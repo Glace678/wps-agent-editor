@@ -1602,7 +1602,7 @@ export function PdfViewer({
     }
   }, [error, loading, organizerOpen, outlineVersion, pages.length, sidebarTab])
 
-  // 浏览模式下按挂载页懒加载页面链接热区（保留 24 页 LRU 缓存）
+  // 浏览模式下按挂载页懒加载页面链接热区（保留 24 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
     if (editMode || loading || error || pages.length === 0) return
     const client = clientRef.current
@@ -1611,6 +1611,7 @@ export function PdfViewer({
     const MAX_LINK_PAGES = 24
     const cached = pageLinksRef.current
     const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : [...mountedPages].slice(0, 2))
+    const requestedPages = new Set<number>()
     let changed = false
     for (const pageIndex of mountedPages) {
       const hit = cached.get(pageIndex)
@@ -1627,9 +1628,9 @@ export function PdfViewer({
         changed = true
       }
     }
-    for (const pageIndex of mountedPages) {
-      if (cached.has(pageIndex)) continue
-      const priority: 'high' | 'low' = visibleSet.has(pageIndex) ? 'high' : 'low'
+    const requestLinks = (pageIndex: number, priority: 'high' | 'low') => {
+      if (cached.has(pageIndex)) return
+      requestedPages.add(pageIndex)
       void client.loadPageLinks(pageIndex, priority)
         .then((links) => {
           if (cancelled || clientRef.current !== client) return
@@ -1644,14 +1645,36 @@ export function PdfViewer({
           setPageLinksVersion((value) => value + 1)
         })
         .catch((cause) => {
-          if (cancelled || clientRef.current !== client) return
-          if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) return
-          console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
+          if (cause instanceof MuPdfClientError && ['page-links-cancelled', 'pdf-worker-closed', 'stale-document'].includes(cause.code)) return
+          if (!cancelled && clientRef.current === client) {
+            console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
+          }
         })
+    }
+    const prefetchPages: number[] = []
+    for (const pageIndex of mountedPages) {
+      if (cached.has(pageIndex)) continue
+      if (visibleSet.has(pageIndex)) requestLinks(pageIndex, 'high')
+      else prefetchPages.push(pageIndex)
+    }
+    let prefetchTimer: number | undefined
+    if (prefetchPages.length > 0) {
+      prefetchTimer = window.setTimeout(() => {
+        if (cancelled || clientRef.current !== client) return
+        for (const pageIndex of prefetchPages) requestLinks(pageIndex, 'low')
+      }, 80)
     }
     if (changed) setPageLinksVersion((value) => value + 1)
     return () => {
       cancelled = true
+      if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
+      if (requestedPages.size > 0 && clientRef.current === client) {
+        const nextMounted = mountedPagesRef.current
+        const stalePages = [...requestedPages].filter((pageIndex) => !nextMounted.has(pageIndex))
+        if (stalePages.length > 0) {
+          client.cancelPageLinks?.({ pages: stalePages })
+        }
+      }
     }
   }, [editMode, error, loading, mountedPages, pages.length, structureVersion, visiblePages])
 

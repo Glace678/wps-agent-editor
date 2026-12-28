@@ -380,6 +380,13 @@ export type PdfWorkerRequest =
       keepPages?: number[]
     }
   | {
+      type: 'cancelPageLinks'
+      requestId: string
+      documentId: string
+      pages?: number[]
+      keepPages?: number[]
+    }
+  | {
       type: 'upsertText'
       requestId: string
       documentId: string
@@ -834,6 +841,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':
+    case 'cancelPageLinks':
     case 'cancelSearch':
     case 'cancelExtractText':
       return false

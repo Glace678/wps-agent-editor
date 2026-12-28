@@ -28,6 +28,7 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
     && request.type !== 'warmup'
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
+    && request.type !== 'cancelPageLinks'
     && request.type !== 'cancelSearch'
     && request.type !== 'cancelExtractText'
 }
@@ -35,12 +36,12 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
 function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'render') return request.priority === 'low' ? 2 : 0
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
-  if (request.type === 'loadPageLinks') return request.priority === 'low' ? 3 : 1
+  if (request.type === 'loadPageLinks') return request.priority === 'low' ? 4 : 2
   if (request.type === 'loadOutline') return 2
   if (request.type === 'renderStampPreview') return 2
-  if (request.type === 'searchText') return 4
-  if (request.type === 'extractText') return 5
-  return 6
+  if (request.type === 'searchText') return 5
+  if (request.type === 'extractText') return 6
+  return 7
 }
 
 function scheduleMacrotask(callback: () => void): void {
@@ -641,6 +642,26 @@ function cancelQueuedTextLayers(
   }
 }
 
+function cancelQueuedPageLinks(
+  documentId: string,
+  pages?: readonly number[],
+  keepPages?: readonly number[],
+): void {
+  const cancelSet = pages !== undefined ? new Set(pages) : null
+  const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'loadPageLinks' || existing.documentId !== documentId) continue
+    const shouldCancel = (cancelSet !== null && cancelSet.has(existing.pageIndex))
+      || (keepSet !== null && !keepSet.has(existing.pageIndex))
+      || (cancelSet === null && keepSet === null)
+    if (shouldCancel) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'page-links-cancelled', 'Cancelled by a newer viewport')
+    }
+  }
+}
+
 function isBetterReadCandidate(candidate: PdfWorkerRequest, best: PdfWorkerRequest): boolean {
   const candidatePriority = readRequestPriority(candidate)
   const bestPriority = readRequestPriority(best)
@@ -760,6 +781,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     cancelQueuedTextLayers(request.documentId, request.pages, request.keepPages)
     return
   }
+  if (request.type === 'cancelPageLinks') {
+    cancelQueuedPageLinks(request.documentId, request.pages, request.keepPages)
+    return
+  }
   if (request.type === 'cancelSearch') {
     recordLatestSearchEpoch(request.documentId, request.minEpoch)
     cancelQueuedSearches(request.documentId, request.minEpoch)
@@ -800,6 +825,18 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       ) {
         pendingQueue.splice(i, 1)
         postError(existing, 'text-layer-cancelled', 'Superseded by a newer text layer request')
+      }
+    }
+  } else if (request.type === 'loadPageLinks') {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      const existing = pendingQueue[i]
+      if (
+        existing.type === 'loadPageLinks'
+        && existing.documentId === request.documentId
+        && existing.pageIndex === request.pageIndex
+      ) {
+        pendingQueue.splice(i, 1)
+        postError(existing, 'page-links-cancelled', 'Superseded by a newer page links request')
       }
     }
   } else if (request.type === 'open') {
