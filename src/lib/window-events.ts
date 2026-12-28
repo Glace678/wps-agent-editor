@@ -1,4 +1,4 @@
-import { isTauriAvailable } from '@/platform'
+import { isTauriAvailable } from '@/platform/transport'
 import { subscribeDesktopEvent } from './desktop-events'
 
 // Native shell event names; must match the constants in
