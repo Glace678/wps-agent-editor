@@ -46,8 +46,11 @@ export interface AgentCommandHandlerDeps {
     extra?: Partial<DocumentEvent>,
   ) => void
   getDocumentRevision?: () => number
+  getDocumentGeneration?: () => number
   isTargetSelected?: (filePath: string) => boolean
   getCurrentFilePath?: () => string | null
+  isRunCancelled?: (runId?: string) => boolean
+  isOperationCancelled?: (operationId?: string) => boolean
   maxCachedRequests?: number
   maxCachedBytes?: number
   maxEntryBytes?: number
@@ -175,6 +178,10 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     }
   }
 
+  const getDocumentGeneration = deps.getDocumentGeneration ?? (() => documentBridge.getDocumentGeneration())
+  const isRunCancelled = deps.isRunCancelled ?? ((runId?: string) => documentBridge.isRunCancelled(runId))
+  const isOperationCancelled = deps.isOperationCancelled ?? ((operationId?: string) => documentBridge.isOperationCancelled(operationId))
+
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
   ): Promise<unknown> => {
@@ -185,6 +192,8 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const operationId = command.operationId ?? crypto.randomUUID()
     const normalizedCommand = { ...command, operationId }
     const policy = deps.getEditPolicy?.() ?? 'auto-apply'
+    const initialFilePath = deps.getCurrentFilePath?.() ?? null
+    const initialGeneration = getDocumentGeneration()
 
     let preview: DocumentOperationPreview | null = null
     if (deps.preview) {
@@ -218,14 +227,54 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       return result
     }
 
+    if (isRunCancelled(normalizedCommand.runId)) {
+      return {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId,
+        error: 'AGENT_RUN_CANCELLED',
+      }
+    }
+    if (isOperationCancelled(operationId)) {
+      return {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId,
+        error: 'AGENT_OPERATION_CANCELLED',
+      }
+    }
+
+    const currentGeneration = getDocumentGeneration()
+    const currentFilePath = deps.getCurrentFilePath?.() ?? null
+    const pathChanged = (initialFilePath === null) !== (currentFilePath === null)
+      || (initialFilePath !== null && currentFilePath !== null && !isSamePath(initialFilePath, currentFilePath))
+    const targetFilePath = preview?.filePath ?? initialFilePath
+    const targetUnselected = Boolean(
+      targetFilePath
+      && (
+        (deps.isTargetSelected && !deps.isTargetSelected(targetFilePath))
+        || (currentFilePath !== null && !isSamePath(targetFilePath, currentFilePath))
+      ),
+    )
+    if (currentGeneration !== initialGeneration || pathChanged || targetUnselected) {
+      return {
+        success: false,
+        changed: false,
+        stale: true,
+        operationId,
+        error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+
     const effectivePreview = preview
       ?? buildFallbackPreview(
         normalizedCommand,
-        deps.getCurrentFilePath?.() ?? null,
+        currentFilePath,
         deps.getDocumentRevision?.(),
       )
     const baseRevision = effectivePreview.baseRevision ?? deps.getDocumentRevision?.()
-    const targetFilePath = effectivePreview.filePath ?? deps.getCurrentFilePath?.() ?? null
 
     const decisionPromise = deps.waitForProposalDecision(operationId)
     const createdAt = Date.now()
@@ -491,8 +540,11 @@ export function useAgentBridge() {
       waitForProposalDecision: (proposalId) => registerDocumentProposalWaiter(proposalId),
       emitDocumentEvent: (type, command, extra) => documentBridge.emitEvent(type, command, extra),
       getDocumentRevision: () => documentBridge.getState().revision,
+      getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
       isTargetSelected,
       getCurrentFilePath: () => documentBridge.getState().filePath,
+      isRunCancelled: (runId) => documentBridge.isRunCancelled(runId),
+      isOperationCancelled: (operationId) => documentBridge.isOperationCancelled(operationId),
     })
     const unregisterCache = registerCacheEvictionParticipant({
       id: 'agentBridgeCommandHandler',
@@ -502,6 +554,9 @@ export function useAgentBridge() {
     const unsubscribeIdentityReset = documentBridge.subscribeIdentityReset(() => {
       handleCommand.clear()
       useAgentStore.getState().invalidatePendingDocumentProposals('stale')
+    })
+    const unsubscribeRunEnd = documentBridge.subscribeRunEnd((runId) => {
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
     })
     const unsubscribeEditorFile = useEditorStore.subscribe((state, prevState) => {
       if (state.currentFile === prevState.currentFile) return
@@ -534,6 +589,7 @@ export function useAgentBridge() {
       handleCommand.clear()
       useAgentStore.getState().invalidatePendingDocumentProposals('cancelled')
       unsubscribeIdentityReset()
+      unsubscribeRunEnd()
       unsubscribeEditorFile()
       unsubscribeCommand?.()
       unsubscribeCancel?.()

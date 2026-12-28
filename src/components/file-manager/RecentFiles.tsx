@@ -473,7 +473,7 @@ export const RecentFiles = memo(function RecentFiles({
         <ShareDialog files={dialog.files} warning={dialog.warning} onClose={() => setDialog(null)} />
       )}
       {dialog?.kind === 'history' && (
-        <HistoryDialog file={dialog.file} onClose={() => setDialog(null)} />
+        <HistoryDialog key={dialog.file.path} file={dialog.file} onClose={() => setDialog(null)} />
       )}
       {dialog?.kind === 'delete' && (
         <ConfirmDialog

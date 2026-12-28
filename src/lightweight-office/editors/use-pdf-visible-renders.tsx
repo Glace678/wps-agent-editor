@@ -144,6 +144,21 @@ export function evictRenderedLru(
   return changed
 }
 
+export function evictNonVisibleRenderedPages(
+  renderedPages: Map<number, RenderedPage>,
+  visiblePages: ReadonlySet<number>,
+  onEvict: (rendered: RenderedPage) => void = releaseRenderedPage,
+): number {
+  let evicted = 0
+  for (const [index, rendered] of [...renderedPages.entries()]) {
+    if (visiblePages.has(index)) continue
+    onEvict(rendered)
+    renderedPages.delete(index)
+    evicted += 1
+  }
+  return evicted
+}
+
 export interface ConsumeForcedRerendersResult {
   staleWidths: Map<number, number>
   evictedCachedBitmap: boolean

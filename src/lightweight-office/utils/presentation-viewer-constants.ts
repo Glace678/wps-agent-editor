@@ -25,6 +25,7 @@ export const presentationMenuItemClass =
 
 export const NON_EDITABLE_PLACEHOLDER_TYPES = new Set(['dt', 'ftr', 'sldNum'])
 
+import { safeStorage } from '@/lib/safe-storage'
 import { getExtension } from './file-io'
 
 export function clamp(value: number, min: number, max: number): number {
@@ -39,7 +40,7 @@ export function resolvePresentationSavePath(filePath: string): string {
 
 export function readStoredThumbnailPaneWidth(): number {
   if (typeof window === 'undefined') return DEFAULT_THUMBNAIL_PANE_WIDTH
-  const stored = Number.parseFloat(window.localStorage.getItem(THUMBNAIL_PANE_STORAGE_KEY) ?? '')
+  const stored = Number.parseFloat(safeStorage.get(THUMBNAIL_PANE_STORAGE_KEY) ?? '')
   return Number.isFinite(stored)
     ? clamp(stored, MIN_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH)
     : DEFAULT_THUMBNAIL_PANE_WIDTH
