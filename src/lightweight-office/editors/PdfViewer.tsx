@@ -590,6 +590,20 @@ export function PdfViewer({
   const [markupColor, setMarkupColor] = useState<string>(PDF_MARKUP_COLORS[0])
   const [selectedOrganizerPages, setSelectedOrganizerPages] = useState<number[]>([])
   const [thumbnailVersion, setThumbnailVersion] = useState(0)
+  const [thumbnailPageVersions, setThumbnailPageVersions] = useState<ReadonlyMap<number, number>>(() => new Map())
+  const invalidateThumbnailPages = useCallback((pageIndices?: readonly number[]) => {
+    if (!pageIndices || pageIndices.length === 0) {
+      setThumbnailVersion((value) => value + 1)
+      return
+    }
+    setThumbnailPageVersions((prev) => {
+      const next = new Map(prev)
+      for (const pageIndex of pageIndices) {
+        next.set(pageIndex, (prev.get(pageIndex) ?? 0) + 1)
+      }
+      return next
+    })
+  }, [])
   const [, setPageLinksVersion] = useState(0)
   const [printProgress, setPrintProgress] = useState<PdfPrintProgress | null>(null)
 
@@ -1235,6 +1249,7 @@ export function PdfViewer({
       setSidebarTab('thumbnails')
       setAnnotationsOpen(false)
       setSelectedOrganizerPages([])
+      setThumbnailPageVersions(new Map())
       setThumbnailVersion((value) => value + 1)
       forcedRerenderRef.current.clear()
       bodyEditedPagesRef.current.clear()
@@ -1733,9 +1748,10 @@ export function PdfViewer({
         throw cause
       }
     }, 'edit text', false, () => {
+      invalidateThumbnailPages([record.pageIndex])
       setSearchRevision((value) => value + 1)
     })
-  }, [queueMutation, upsertText])
+  }, [invalidateThumbnailPages, queueMutation, upsertText])
 
   /** 就地编辑草稿失焦：有改动（文字、行内样式或字体/字号/颜色/下划线）则「涂白原文 + 原位写新字」；无改动/Esc 则丢弃草稿。 */
   const commitBodyDraft = useCallback((
@@ -1847,11 +1863,14 @@ export function PdfViewer({
     for (const id of freshIds) {
       if (id === activeId) continue
       freshTextAnnotationsRef.current.delete(id)
-      if (annotationsRef.current.some((record) => record.id === id)) {
-        queueMutation(client, () => client.deleteAnnotation(id), 'discard empty annotation')
+      const existing = annotationsRef.current.find((record) => record.id === id)
+      if (existing) {
+        queueMutation(client, () => client.deleteAnnotation(id), 'discard empty annotation', false, () => {
+          invalidateThumbnailPages([existing.pageIndex])
+        })
       }
     }
-  }, [queueMutation])
+  }, [invalidateThumbnailPages, queueMutation])
 
   /**
    * 文本框结束编辑：有改动则提交；空内容、或新建后一字未输（仍是占位文字）则删除，
@@ -1933,7 +1952,9 @@ export function PdfViewer({
     if (cancel && !unchangedPlaceholder && annotation.text.trim()) return false
     if (isEmpty || unchangedPlaceholder) {
       if (client) {
-        queueMutation(client, () => client.deleteAnnotation(annotation.id), 'discard empty annotation')
+        queueMutation(client, () => client.deleteAnnotation(annotation.id), 'discard empty annotation', false, () => {
+          invalidateThumbnailPages([annotation.pageIndex])
+        })
       }
       return true
     }
@@ -1945,7 +1966,7 @@ export function PdfViewer({
       return true
     }
     return false
-  }, [commitBodyDraft, commitText, queueMutation])
+  }, [commitBodyDraft, commitText, invalidateThumbnailPages, queueMutation])
 
   const blurActiveTextEditor = useCallback(() => {
     const active = document.activeElement
@@ -2242,6 +2263,7 @@ export function PdfViewer({
           return extractEditedLineSpans(liveEl, cur.color, cur.font.weight >= 700, cur.font.style !== 'normal')
         })()
       : null
+    let affectedPageIndex: number | null = null
     queueMutation(client, () => {
       const record = annotationsRef.current.find(
         (annotation): annotation is PdfTextAnnotationRecord => (
@@ -2267,10 +2289,13 @@ export function PdfViewer({
         ...rawNext,
         lineSpans: hasHeterogeneousSpans({ ...rawNext, lineSpans: syncedSpans }) ? syncedSpans : undefined,
       }
+      affectedPageIndex = next.pageIndex
       applyLiveDomStyleUpdate(liveEl, baseRecord, next)
       return upsertText(client, next)
-    }, 'edit text', true)
-  }, [queueMutation, syncTextEditState, upsertText])
+    }, 'edit text', true, () => {
+      invalidateThumbnailPages(affectedPageIndex !== null ? [affectedPageIndex] : undefined)
+    })
+  }, [invalidateThumbnailPages, queueMutation, syncTextEditState, upsertText])
 
   const toggleBold = useCallback(() => {
     const bold = !editStyleRef.current.bold
@@ -2409,8 +2434,10 @@ export function PdfViewer({
     }
     setSelectedAnnotationId(record.id)
     setAnnotationsOpen(true)
-    queueMutation(client, () => client.createMarkup(record), `create ${tool}`)
-  }, [canAnnotate, markupColor, queueMutation, setSelectedAnnotationId])
+    queueMutation(client, () => client.createMarkup(record), `create ${tool}`, false, () => {
+      invalidateThumbnailPages([record.pageIndex])
+    })
+  }, [canAnnotate, invalidateThumbnailPages, markupColor, queueMutation, setSelectedAnnotationId])
 
   const addNoteAnnotation = useCallback((
     pageIndex: number,
@@ -2444,8 +2471,10 @@ export function PdfViewer({
     }
     setSelectedAnnotationId(record.id)
     setAnnotationsOpen(true)
-    queueMutation(client, () => client.createMarkup(record), 'create note')
-  }, [canAnnotate, discardFreshAnnotations, flushBodyDrafts, markupColor, queueMutation, setSelectedAnnotationId])
+    queueMutation(client, () => client.createMarkup(record), 'create note', false, () => {
+      invalidateThumbnailPages([record.pageIndex])
+    })
+  }, [canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidateThumbnailPages, markupColor, queueMutation, setSelectedAnnotationId])
 
   const handleUpdateReviewAnnotation = useCallback((
     annotationId: string,
@@ -2454,17 +2483,22 @@ export function PdfViewer({
   ) => {
     const client = clientRef.current
     if (!client || !canAnnotate) return
-    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation')
-  }, [canAnnotate, queueMutation])
+    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation', false, () => {
+      invalidateThumbnailPages([pageIndex])
+    })
+  }, [canAnnotate, invalidateThumbnailPages, queueMutation])
 
   const handleDeleteReviewAnnotation = useCallback((annotationId: string) => {
     const client = clientRef.current
     if (!client || !canAnnotate) return
+    const targetPageIndex = annotationsRef.current.find((record) => record.id === annotationId)?.pageIndex
     if (selectedAnnotIdRef.current === annotationId) {
       setSelectedAnnotationId(null)
     }
-    queueMutation(client, () => client.deleteAnnotation(annotationId), 'delete annotation')
-  }, [canAnnotate, queueMutation, setSelectedAnnotationId])
+    queueMutation(client, () => client.deleteAnnotation(annotationId), 'delete annotation', false, () => {
+      invalidateThumbnailPages(targetPageIndex !== undefined ? [targetPageIndex] : undefined)
+    })
+  }, [canAnnotate, invalidateThumbnailPages, queueMutation, setSelectedAnnotationId])
 
   useEffect(() => {
     if (!editMode || !isMarkupTool(currentTool)) return
@@ -2496,11 +2530,13 @@ export function PdfViewer({
       if (!image || !current()) return
       setSelectedAnnotationId(image.record.id)
       setCurrentTool(null)
-      queueMutation(client, () => client.createImage(image.record, image.data), 'insert image')
+      queueMutation(client, () => client.createImage(image.record, image.data), 'insert image', false, () => {
+        invalidateThumbnailPages([image.record.pageIndex])
+      })
     } catch (cause) {
       if (current()) showOperationError('insert image', cause)
     }
-  }, [language, queueMutation, setSelectedAnnotationId, showOperationError])
+  }, [invalidateThumbnailPages, language, queueMutation, setSelectedAnnotationId, showOperationError])
 
   const removeSelectedAnnotation = useCallback(() => {
     const pageImgTarget = selectedPageImageRef.current
@@ -2543,11 +2579,13 @@ export function PdfViewer({
     }
     const client = clientRef.current
     if (!client) return
+    const targetPageIndex = annotationsRef.current.find((record) => record.id === id)?.pageIndex
     setSelectedAnnotationId(null)
     queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation', false, () => {
+      invalidateThumbnailPages(targetPageIndex !== undefined ? [targetPageIndex] : undefined)
       setSearchRevision((value) => value + 1)
     })
-  }, [invalidateAndRefreshTextLayer, queueMutation, selectPageImage, setSelectedAnnotationId])
+  }, [invalidateAndRefreshTextLayer, invalidateThumbnailPages, queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const undoEdit = useCallback(() => {
     discardFreshAnnotations()
@@ -2735,10 +2773,15 @@ export function PdfViewer({
     return () => onRegisterCopy(null)
   }, [onRegisterCopy])
 
+  const handleDragAnnotationCommitted = useCallback((pageIndex: number) => {
+    invalidateThumbnailPages([pageIndex])
+  }, [invalidateThumbnailPages])
+
   const startAnnotationDrag = usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
-    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText
+    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText,
+    onAnnotationCommitted: handleDragAnnotationCommitted,
   })
 
   const findMatchesByPage = useMemo(
@@ -3605,6 +3648,7 @@ export function PdfViewer({
                 busy={saving}
                 clientRef={clientRef}
                 thumbnailVersion={thumbnailVersion}
+                thumbnailPageVersions={thumbnailPageVersions}
                 rotation={rotation}
                 onSelectPages={setSelectedOrganizerPages}
                 onGoToPage={goToPage}
