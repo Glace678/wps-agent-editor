@@ -100,6 +100,7 @@ export function CodeEditor({
   // switch/unmount cannot mark the wrong document clean.
   const filePathRef = useRef(filePath)
   const unmountedRef = useRef(false)
+  const runRequestSeqRef = useRef(0)
   // True when the loaded bytes are not valid UTF-8; we then refuse to overwrite
   // (re-encoding as UTF-8 would irreversibly corrupt the file).
   const nonUtf8Ref = useRef(false)
@@ -183,6 +184,11 @@ export function CodeEditor({
 
   useEffect(() => {
     setFontSize(CODE_FONT_SIZE_DEFAULT)
+    runRequestSeqRef.current += 1
+    setIsRunning(false)
+    return () => {
+      runRequestSeqRef.current += 1
+    }
   }, [filePath])
 
   useEffect(() => {
@@ -564,10 +570,22 @@ export function CodeEditor({
 
   const runCode = useCallback(async () => {
     if (isRunning || useDebugStore.getState().status !== 'idle') return
+    const reqSeq = ++runRequestSeqRef.current
+    const isStaleRun = () => (
+      unmountedRef.current
+      || runRequestSeqRef.current !== reqSeq
+      || !isSamePath(filePathRef.current, filePath)
+    )
     setIsRunning(true)
     try {
       await saveCurrent()
+      if (isStaleRun()) {
+        return
+      }
       const result = await desktopApi.process.runCode(filePath)
+      if (isStaleRun()) {
+        return
+      }
       const lines = [
         result.command ? `> ${result.command}` : '',
         result.stdout,
@@ -598,6 +616,9 @@ export function CodeEditor({
         duration: result.durationMs,
       }))
     } catch (error) {
+      if (isStaleRun()) {
+        return
+      }
       const text = errorMessage(error)
       // wps_10 D2: the raw backend message (paths, executable names, stderr
       // fragments) goes only into the output panel, which is the diagnostic
@@ -611,7 +632,9 @@ export function CodeEditor({
       })
       setStatus(t('codeEditor.runFailed'))
     } finally {
-      setIsRunning(false)
+      if (!isStaleRun()) {
+        setIsRunning(false)
+      }
     }
   }, [filePath, isRunning, saveCurrent, t])
 

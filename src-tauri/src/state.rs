@@ -227,14 +227,15 @@ impl AppState {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
 
-    /// Tears down runtime processes (PTY and debugger sessions), in-flight
-    /// agent runs, and active directory searches bound to a window's current
-    /// WebView document (used on reload and page-load start), while preserving
-    /// file access grants, startup/current file state, and document locks
-    /// needed after the page finishes reloading.
+    /// Tears down runtime processes (PTY, debugger, and code runner),
+    /// in-flight agent runs, and active directory searches bound to a window's
+    /// current WebView document (used on reload and page-load start), while
+    /// preserving file access grants, startup/current file state, and document
+    /// locks needed after the page finishes reloading.
     pub fn cleanup_window_runtime(&self, window_label: &str) {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
+        crate::process::runner::cancel_window(window_label);
         self.agent_runtime.cancel_window_runs(window_label);
         self.files.cancel_window_search(window_label);
     }
@@ -242,6 +243,7 @@ impl AppState {
     pub fn revoke_window(&self, window_label: &str) {
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
+        crate::process::runner::cancel_window(window_label);
         self.agent_runtime.cancel_window(window_label);
         self.files.cancel_window_search(window_label);
         let (unshared_paths, has_remaining_grants) = self
