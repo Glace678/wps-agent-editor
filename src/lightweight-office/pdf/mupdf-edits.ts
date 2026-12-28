@@ -494,6 +494,12 @@ export function insertBlankPage(
   withPdfHandles((own) => {
     const resources = own(state.document.newDictionary())
     const pageObj = own(state.document.addPage([0, 0, pageWidth, pageHeight], 0, resources, ''))
+    const cropBox = own(state.document.newArray())
+    cropBox.push(own(state.document.newReal(0)))
+    cropBox.push(own(state.document.newReal(0)))
+    cropBox.push(own(state.document.newReal(pageWidth)))
+    cropBox.push(own(state.document.newReal(pageHeight)))
+    pageObj.put('CropBox', cropBox)
     state.document.insertPage(index, pageObj)
   })
   invalidateAnnotationIndex(state)
@@ -528,6 +534,59 @@ export function deletePages(
   invalidateAnnotationIndex(state)
 }
 
+function materializeInheritedPageAttributes(
+  document: InstanceType<typeof mupdf.PDFDocument>,
+  pageObj: InstanceType<typeof mupdf.PDFObject>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): void {
+  const directMediaBox = own(pageObj.get('MediaBox'))
+  if (directMediaBox.isNull()) {
+    const inheritedMediaBox = own(pageObj.getInheritable('MediaBox'))
+    if (!inheritedMediaBox.isNull()) {
+      pageObj.put('MediaBox', inheritedMediaBox)
+    }
+  }
+
+  const directCropBox = own(pageObj.get('CropBox'))
+  if (directCropBox.isNull()) {
+    const inheritedCropBox = own(pageObj.getInheritable('CropBox'))
+    if (!inheritedCropBox.isNull()) {
+      pageObj.put('CropBox', inheritedCropBox)
+    } else {
+      const effectiveMediaBox = own(pageObj.get('MediaBox'))
+      if (!effectiveMediaBox.isNull()) {
+        pageObj.put('CropBox', effectiveMediaBox)
+      }
+    }
+  }
+
+  const directRotate = own(pageObj.get('Rotate'))
+  if (directRotate.isNull()) {
+    const inheritedRotate = own(pageObj.getInheritable('Rotate'))
+    const rotation = inheritedRotate.isNumber() ? inheritedRotate.asNumber() : 0
+    pageObj.put('Rotate', own(document.newInteger(rotation)))
+  }
+
+  const directResources = own(pageObj.get('Resources'))
+  if (directResources.isNull()) {
+    const inheritedResources = own(pageObj.getInheritable('Resources'))
+    if (!inheritedResources.isNull()) {
+      if (!inheritedResources.isIndirect() && inheritedResources.isDictionary()) {
+        const copiedResources = own(document.newDictionary())
+        inheritedResources.forEach((value, key) => {
+          const ownedValue = own(value)
+          if (typeof key === 'string') {
+            copiedResources.put(key, ownedValue)
+          }
+        })
+        pageObj.put('Resources', copiedResources)
+      } else {
+        pageObj.put('Resources', inheritedResources)
+      }
+    }
+  }
+}
+
 export function reorderPages(
   state: OpenDocumentState,
   order: number[],
@@ -550,6 +609,7 @@ export function reorderPages(
     if (currentPos === targetPos) continue
     withPdfHandles((own) => {
       const pageObj = own(state.document.findPage(currentPos))
+      materializeInheritedPageAttributes(state.document, pageObj, own)
       state.document.insertPage(targetPos, pageObj)
       state.document.deletePage(currentPos + 1)
     })

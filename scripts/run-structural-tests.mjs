@@ -109,6 +109,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-memory-budgets.mjs',
   'test-pdf-normalize-rect.ts',
   'test-pdf-offscreen-rerender.ts',
+  'test-pdf-page-organization.ts',
   'test-pdf-page-visibility-perf.ts',
   'test-pdf-print-controller.ts',
   'test-pdf-rotated-appearance.ts',
