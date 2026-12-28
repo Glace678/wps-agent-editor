@@ -213,6 +213,9 @@ pub async fn run_agent_chat(
                 runtime
                     .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
                     .await?
+            } else if is_reference_tool(&call.tool) {
+                reference_tools::execute_reference_tool(runtime, files, window, &call, cancellation)
+                    .await?
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
                     Some(capability) => {
@@ -316,11 +319,18 @@ struct ToolContextEntry {
 
 const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "agentId",
+    "grantId",
+    "parentGrantId",
+    "relativePath",
     "sheet",
+    "startRow",
+    "maxRows",
     "startBlock",
     "endBlock",
     "startPage",
     "endPage",
+    "startSlide",
+    "endSlide",
     "blockIndex",
     "tableIndex",
     "row",
@@ -336,14 +346,22 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
 const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "success",
     "error",
+    "code",
     "agentId",
     "agentName",
     "providerId",
     "model",
     "revision",
+    "source",
+    "dirty",
+    "dirtyWarning",
+    "truncated",
+    "cacheHit",
     "blockCount",
     "totalBlocks",
     "totalPages",
+    "totalSheets",
+    "totalSlides",
     "sheet",
 ];
 
