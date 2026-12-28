@@ -8,7 +8,18 @@ import {
 } from '@/lib/memory-tier'
 import { useEffect } from 'react'
 import { useEditorStore } from '@/stores/editor.store'
+import {
+  registerDocumentProposalWaiter,
+  useAgentStore,
+  type DocumentProposalDecision,
+} from '@/stores/agent.store'
 import { isSamePath } from '@/lib/path'
+import type {
+  AgentEditPolicy,
+  DocumentEditProposal,
+  DocumentProposalStatus,
+} from '@/types/agent'
+import type { DocumentEvent, DocumentOperationPreview } from '@/types/document'
 import { documentBridge } from './document-bridge'
 import { estimatePayloadBytes, type SettledCacheStats } from './live-operation-queue'
 
@@ -20,6 +31,23 @@ export interface AgentCommandPayload {
 export interface AgentCommandHandlerDeps {
   execute: (command: Parameters<typeof documentBridge.execute>[0]) => Promise<unknown>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<unknown>
+  getEditPolicy?: () => AgentEditPolicy
+  preview?: (command: Parameters<typeof documentBridge.execute>[0]) => Promise<DocumentOperationPreview>
+  onProposalUpsert?: (proposal: DocumentEditProposal) => void
+  onProposalStatusChange?: (
+    operationId: string,
+    status: DocumentProposalStatus,
+    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt'>>,
+  ) => void
+  waitForProposalDecision?: (proposalId: string) => Promise<DocumentProposalDecision>
+  emitDocumentEvent?: (
+    type: DocumentEvent['type'],
+    command: Parameters<typeof documentBridge.execute>[0],
+    extra?: Partial<DocumentEvent>,
+  ) => void
+  getDocumentRevision?: () => number
+  isTargetSelected?: (filePath: string) => boolean
+  getCurrentFilePath?: () => string | null
   maxCachedRequests?: number
   maxCachedBytes?: number
   maxEntryBytes?: number
@@ -36,6 +64,47 @@ interface SettledCommandEntry {
   result: unknown
   estimatedBytes: number
   lastAccessedAt: number
+}
+
+function classifyExecutionOutcome(result: unknown): { status: DocumentProposalStatus; error?: string } {
+  if (!result || typeof result !== 'object') {
+    return { status: 'applied' }
+  }
+  const record = result as Record<string, unknown>
+  if (record.stale === true) {
+    return { status: 'stale', error: typeof record.error === 'string' ? record.error : 'STALE_DOCUMENT_TARGET' }
+  }
+  if (record.cancelled === true) {
+    return { status: 'cancelled', error: typeof record.error === 'string' ? record.error : 'AGENT_RUN_CANCELLED' }
+  }
+  if (record.rejectedByUser === true) {
+    return { status: 'rejected' }
+  }
+  if (record.success === false) {
+    const err = typeof record.error === 'string' ? record.error : undefined
+    if (err && /revision conflict/i.test(err)) {
+      return { status: 'conflict', error: err }
+    }
+    return { status: 'failed', error: err }
+  }
+  return { status: 'applied' }
+}
+
+function buildFallbackPreview(
+  command: Parameters<typeof documentBridge.execute>[0],
+  filePath: string | null,
+  baseRevision?: number,
+): DocumentOperationPreview {
+  return {
+    action: command.action,
+    engine: 'text',
+    filePath,
+    locationLabel: '',
+    summary: command.action,
+    hunks: [],
+    baseRevision: baseRevision ?? 0,
+    canApply: true,
+  }
 }
 
 export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentCommandHandler {
@@ -106,6 +175,218 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     }
   }
 
+  const executeWithPolicy = async (
+    command: Parameters<typeof documentBridge.execute>[0],
+  ): Promise<unknown> => {
+    if (command.action === 'readDocument') {
+      return deps.execute(command)
+    }
+
+    const operationId = command.operationId ?? crypto.randomUUID()
+    const normalizedCommand = { ...command, operationId }
+    const policy = deps.getEditPolicy?.() ?? 'auto-apply'
+
+    let preview: DocumentOperationPreview | null = null
+    if (deps.preview) {
+      try {
+        preview = await deps.preview(normalizedCommand)
+      } catch (error) {
+        console.warn('[AgentBridge] Preview generation failed:', error)
+      }
+    }
+
+    if (policy !== 'confirm' || !deps.waitForProposalDecision) {
+      const result = await deps.execute(normalizedCommand)
+      if (preview && deps.onProposalUpsert) {
+        const outcome = classifyExecutionOutcome(result)
+        const now = Date.now()
+        deps.onProposalUpsert({
+          operationId,
+          runId: normalizedCommand.runId,
+          agentId: normalizedCommand.agentId,
+          agentName: normalizedCommand.agentName,
+          action: normalizedCommand.action,
+          policy: 'auto-apply',
+          status: outcome.status,
+          preview,
+          target: preview.target,
+          createdAt: now,
+          updatedAt: now,
+          ...(outcome.error ? { error: outcome.error } : {}),
+        })
+      }
+      return result
+    }
+
+    const effectivePreview = preview
+      ?? buildFallbackPreview(
+        normalizedCommand,
+        deps.getCurrentFilePath?.() ?? null,
+        deps.getDocumentRevision?.(),
+      )
+    const baseRevision = effectivePreview.baseRevision ?? deps.getDocumentRevision?.()
+    const targetFilePath = effectivePreview.filePath ?? deps.getCurrentFilePath?.() ?? null
+
+    const decisionPromise = deps.waitForProposalDecision(operationId)
+    const createdAt = Date.now()
+
+    deps.onProposalUpsert?.({
+      operationId,
+      runId: normalizedCommand.runId,
+      agentId: normalizedCommand.agentId,
+      agentName: normalizedCommand.agentName,
+      action: normalizedCommand.action,
+      policy: 'confirm',
+      status: 'pending',
+      preview: effectivePreview,
+      target: effectivePreview.target,
+      ...(effectivePreview.canApply === false && effectivePreview.error
+        ? { error: effectivePreview.error }
+        : {}),
+      createdAt,
+      updatedAt: createdAt,
+    })
+
+    return await finishConfirmGate(normalizedCommand, operationId, effectivePreview, baseRevision, targetFilePath, decisionPromise)
+  }
+
+  const executeApprovedProposal = async (
+    normalizedCommand: Parameters<typeof documentBridge.execute>[0],
+    operationId: string,
+    baseRevision: number | undefined,
+  ): Promise<unknown> => {
+    if (baseRevision !== undefined && deps.getDocumentRevision) {
+      const currentRevision = deps.getDocumentRevision()
+      if (currentRevision !== baseRevision) {
+        const message = `Document revision conflict: expected ${baseRevision}, current ${currentRevision}`
+        deps.emitDocumentEvent?.('conflict', normalizedCommand, {
+          baseRevision,
+          revision: currentRevision,
+          message,
+        })
+        deps.onProposalStatusChange?.(operationId, 'conflict', {
+          updatedAt: Date.now(),
+          error: message,
+        })
+        return {
+          success: false,
+          changed: false,
+          operationId,
+          revision: currentRevision,
+          error: message,
+        }
+      }
+    }
+
+    deps.onProposalStatusChange?.(operationId, 'applying', { updatedAt: Date.now() })
+    const result = await deps.execute({
+      ...normalizedCommand,
+      ...(baseRevision !== undefined ? { baseRevision } : {}),
+    })
+    const outcome = classifyExecutionOutcome(result)
+    deps.onProposalStatusChange?.(operationId, outcome.status, {
+      updatedAt: Date.now(),
+      ...(outcome.error ? { error: outcome.error } : {}),
+    })
+    return result
+  }
+
+  const finishConfirmGate = async (
+    normalizedCommand: Parameters<typeof documentBridge.execute>[0],
+    operationId: string,
+    effectivePreview: DocumentOperationPreview,
+    baseRevision: number | undefined,
+    targetFilePath: string | null,
+    decisionPromise: Promise<DocumentProposalDecision>,
+  ): Promise<unknown> => {
+    deps.emitDocumentEvent?.('approval-required', normalizedCommand, {
+      baseRevision,
+      message: effectivePreview.summary,
+    })
+    deps.emitDocumentEvent?.('run-paused', normalizedCommand, {
+      baseRevision,
+      phase: 'paused',
+      message: effectivePreview.summary,
+    })
+
+    const decision = await decisionPromise
+
+    deps.emitDocumentEvent?.('run-paused', normalizedCommand, {
+      baseRevision,
+      phase: 'resumed',
+      message: decision,
+    })
+
+    if (decision === 'rejected') {
+      deps.onProposalStatusChange?.(operationId, 'rejected', { updatedAt: Date.now() })
+      return {
+        success: false,
+        changed: false,
+        rejectedByUser: true,
+        operationId,
+      }
+    }
+
+    if (decision === 'cancelled') {
+      deps.onProposalStatusChange?.(operationId, 'cancelled', {
+        updatedAt: Date.now(),
+        error: 'AGENT_RUN_CANCELLED',
+      })
+      return {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId,
+        error: 'AGENT_RUN_CANCELLED',
+      }
+    }
+
+    if (decision === 'stale') {
+      deps.onProposalStatusChange?.(operationId, 'stale', {
+        updatedAt: Date.now(),
+        error: 'STALE_DOCUMENT_TARGET',
+      })
+      return {
+        success: false,
+        changed: false,
+        stale: true,
+        operationId,
+        error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+
+    return await applyApprovedProposal(normalizedCommand, operationId, targetFilePath, baseRevision)
+  }
+
+  const applyApprovedProposal = async (
+    normalizedCommand: Parameters<typeof documentBridge.execute>[0],
+    operationId: string,
+    targetFilePath: string | null,
+    baseRevision: number | undefined,
+  ): Promise<unknown> => {
+    const currentFile = deps.getCurrentFilePath?.() ?? null
+    if (
+      targetFilePath
+      && (
+        (deps.isTargetSelected && !deps.isTargetSelected(targetFilePath))
+        || (currentFile !== null && !isSamePath(targetFilePath, currentFile))
+      )
+    ) {
+      deps.onProposalStatusChange?.(operationId, 'stale', {
+        updatedAt: Date.now(),
+        error: 'STALE_DOCUMENT_TARGET',
+      })
+      return {
+        success: false,
+        changed: false,
+        stale: true,
+        operationId,
+        error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+    return await executeApprovedProposal(normalizedCommand, operationId, baseRevision)
+  }
+
   const handler = async (payload: AgentCommandPayload): Promise<void> => {
     const { requestId, command } = payload
     const requestKey = typeof requestId === 'string' ? requestId.trim() : ''
@@ -134,7 +415,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const run = (async () => {
       let result: unknown
       try {
-        result = await deps.execute(command)
+        result = await executeWithPolicy(command)
       } catch (error) {
         result = { success: false, error: errorMessage(error) }
       }
@@ -193,14 +474,25 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
 
 export function useAgentBridge() {
   useEffect(() => {
+    const isTargetSelected = (target: string) => {
+      const selected = useEditorStore.getState().currentFile
+      return Boolean(selected && isSamePath(selected, target))
+    }
+
     const handleCommand = createAgentCommandHandler({
-      execute: (command) =>
-        documentBridge.execute(command, (target) => {
-          const selected = useEditorStore.getState().currentFile
-          return Boolean(selected && isSamePath(selected, target))
-        }),
+      execute: (command) => documentBridge.execute(command, isTargetSelected),
       sendDocumentResult: (requestId, result) =>
         desktopApi.agents.sendDocumentResult(requestId, result),
+      getEditPolicy: () => useAgentStore.getState().editPolicy,
+      preview: (command) => documentBridge.preview(command),
+      onProposalUpsert: (proposal) => useAgentStore.getState().upsertDocumentProposal(proposal),
+      onProposalStatusChange: (id, status, extra) =>
+        useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+      waitForProposalDecision: (proposalId) => registerDocumentProposalWaiter(proposalId),
+      emitDocumentEvent: (type, command, extra) => documentBridge.emitEvent(type, command, extra),
+      getDocumentRevision: () => documentBridge.getState().revision,
+      isTargetSelected,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
     })
     const unregisterCache = registerCacheEvictionParticipant({
       id: 'agentBridgeCommandHandler',
@@ -209,6 +501,11 @@ export function useAgentBridge() {
     })
     const unsubscribeIdentityReset = documentBridge.subscribeIdentityReset(() => {
       handleCommand.clear()
+      useAgentStore.getState().invalidatePendingDocumentProposals('stale')
+    })
+    const unsubscribeEditorFile = useEditorStore.subscribe((state, prevState) => {
+      if (state.currentFile === prevState.currentFile) return
+      useAgentStore.getState().invalidatePendingDocumentProposals('stale', state.currentFile)
     })
     const unsubscribeCommand = subscribeDesktopEvent<AgentCommandPayload>('lw:agent-command', handleCommand)
     const unsubscribeCancel = subscribeDesktopEvent<{
@@ -217,21 +514,27 @@ export function useAgentBridge() {
     }>('lw:agent-cancel', (payload) => {
       const { runId, operationId } = payload
       if (operationId) {
+        useAgentStore.getState().cancelDocumentProposalByOperationId(operationId)
         documentBridge.cancelOperation(operationId)
         return
       }
-      if (runId) documentBridge.cancelRun(runId)
+      if (runId) {
+        useAgentStore.getState().cancelDocumentProposalsForRun(runId)
+        documentBridge.cancelRun(runId)
+      }
     })
     const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => {
       if (!event.runId) return
-      void desktopApi.agents.sendDocumentEvent(event).catch((error: unknown) => {
+      void desktopApi.agents.sendDocumentEvent({ ...event, runId: event.runId }).catch((error: unknown) => {
         console.warn('[AgentBridge] Failed to forward document event:', error)
       })
     })
     return () => {
       unregisterCache()
       handleCommand.clear()
+      useAgentStore.getState().invalidatePendingDocumentProposals('cancelled')
       unsubscribeIdentityReset()
+      unsubscribeEditorFile()
       unsubscribeCommand?.()
       unsubscribeCancel?.()
       unsubscribeEvents()

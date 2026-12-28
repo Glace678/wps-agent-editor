@@ -145,8 +145,47 @@ async function main() {
     'utf8',
   )
   assert.match(source, /save:\s*\(\)\s*=>\s*\{\s*void handleBinaryDocSave\(saveRef\.current,\s*\{\s*kind,\s*t\s*\}\)/)
+  assert.match(source, /undo:\s*\(invocation\)\s*=>\s*\{[\s\S]*?return undoRef\?\.current\?\.\(\)\s*\?\?\s*false/)
+  assert.match(source, /redo:\s*\(invocation\)\s*=>\s*\{[\s\S]*?return redoRef\?\.current\?\.\(\)\s*\?\?\s*false/)
 
-  console.log('binary doc shortcuts save error handling: ok')
+  // 8. Structural check: LightweightDocumentEditor wires undo/redo callbacks to PresentationViewer
+  const editorSource = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
+    'utf8',
+  )
+  assert.match(
+    editorSource,
+    /<PresentationViewer[\s\S]*?onRegisterUndo=\{handleRegisterUndo\}[\s\S]*?onRegisterRedo=\{handleRegisterRedo\}/,
+    'LightweightDocumentEditor must pass onRegisterUndo and onRegisterRedo to PresentationViewer',
+  )
+
+  // 9. Structural check: PresentationViewer registers undo/redo callbacks and yields to editable targets
+  const viewerSource = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/editors/PresentationViewer.tsx'),
+    'utf8',
+  )
+  assert.match(
+    viewerSource,
+    /onRegisterUndo\(handleUndo\)/,
+    'PresentationViewer must register undo callback',
+  )
+  assert.match(
+    viewerSource,
+    /onRegisterRedo\(handleRedo\)/,
+    'PresentationViewer must register redo callback',
+  )
+  assert.match(
+    viewerSource,
+    /!file\.canUndo[\s\S]*?isEditableTarget\(active\)/,
+    'PresentationViewer undo handler must check file.canUndo and yield on isEditableTarget',
+  )
+  assert.match(
+    viewerSource,
+    /!file\.canRedo[\s\S]*?isEditableTarget\(active\)/,
+    'PresentationViewer redo handler must check file.canRedo and yield on isEditableTarget',
+  )
+
+  console.log('binary doc shortcuts save error handling and slide undo/redo wiring: ok')
 }
 
 main().catch((error) => {
