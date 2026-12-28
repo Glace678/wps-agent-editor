@@ -42,6 +42,18 @@ async function createExcelFixtureBytes(): Promise<number[]> {
   const workbook = new ExcelJS.Workbook()
   const worksheet = workbook.addWorksheet('Prod Smoke')
   worksheet.getCell('A1').value = 'Prod CSP Excel'
+  // Populate enough unique cells so the fixture exceeds the 64 KiB worker threshold
+  // and exercises the ES Module XLSX import worker under Tauri production CSP.
+  for (let row = 2; row <= 1200; row += 1) {
+    worksheet.addRow([
+      `Row-${row}-CSP-Worker-Smoke`,
+      row,
+      { formula: `B${row}*2`, result: row * 2 },
+      `Payload-${row}-${(row * 7919) % 100_000}`,
+      (row * 13) / 10,
+      `Notes-${row}-verified`,
+    ])
+  }
   return Array.from(new Uint8Array(await workbook.xlsx.writeBuffer()))
 }
 

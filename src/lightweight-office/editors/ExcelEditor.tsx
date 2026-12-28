@@ -38,10 +38,12 @@ import {
   csvBufferToSheets,
   sheetsToCsvBuffer,
   sheetsToXlsxBuffer,
-  xlsxBufferToSheetsWithMetadata,
   type XlsxWorkbookMetadata,
 } from '../utils/xlsx-convert'
+import { importXlsxWorkbook } from '../utils/xlsx-import-client'
+import { decodeXlsxImportPayload } from '../utils/xlsx-import-protocol'
 import {
+  canWorkbookCellCountFitInCache,
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
   invalidateCachedWorkbookSheets,
@@ -79,6 +81,47 @@ interface ExcelEditorProps {
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
+}
+
+interface IdleCallbackWindow {
+  requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number
+  cancelIdleCallback?: (id: number) => void
+}
+
+function scheduleDeferredWorkbookCacheWrite(
+  task: () => void,
+  onCancel?: () => void,
+): () => void {
+  const idleWin = window as Window & IdleCallbackWindow
+  let active = true
+  if (typeof idleWin.requestIdleCallback === 'function') {
+    const idleId = idleWin.requestIdleCallback(() => {
+      if (active) {
+        active = false
+        task()
+      }
+    }, { timeout: 1500 })
+    return () => {
+      if (active) {
+        active = false
+        idleWin.cancelIdleCallback?.(idleId)
+        onCancel?.()
+      }
+    }
+  }
+  const timerId = window.setTimeout(() => {
+    if (active) {
+      active = false
+      task()
+    }
+  }, 50)
+  return () => {
+    if (active) {
+      active = false
+      window.clearTimeout(timerId)
+      onCancel?.()
+    }
+  }
 }
 
 const LEGACY_SPREADSHEET_EXTENSIONS = new Set(['xls', 'ods'])
@@ -579,6 +622,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const [chartWarningDismissed, setChartWarningDismissed] = useState(false)
   const hasUnsupportedChartsRef = useRef(false)
   const workbookMetadataRef = useRef<XlsxWorkbookMetadata | undefined>(undefined)
+  const pendingCacheWriteCancelRef = useRef<(() => void) | null>(null)
   const hasUnsupportedCharts = unsupportedChartCount > 0
   // Unblock initial <Workbook> mount: initialize synchronously from cached system
   // fonts (or immediate fallback) and hot-update Fortune's font catalog in-place
@@ -601,6 +645,17 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     window.clearTimeout(dirtyCheckTimerRef.current)
     dirtyCheckTimerRef.current = null
   }, [])
+
+  const cancelPendingCacheWrite = useCallback(() => {
+    const cancel = pendingCacheWriteCancelRef.current
+    if (cancel === null) {
+      return
+    }
+    pendingCacheWriteCancelRef.current = null
+    cancel()
+  }, [])
+
+  useEffect(() => () => cancelPendingCacheWrite(), [cancelPendingCacheWrite])
 
   const scheduleDirtyCheck = useCallback(() => {
     cancelPendingDirtyCheck()
@@ -757,6 +812,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       dirtyReportedRef.current = false
     }
     cancelPendingDirtyCheck()
+    cancelPendingCacheWrite()
     cancelBaselineSettle()
     cancelPendingAgentEcho()
     baselineStatRef.current = null
@@ -764,6 +820,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // F4: CSV files save back to their own .csv path (CSV serializer below);
     // only formats this app cannot write (xls/ods/…) are promoted to .xlsx.
     const sourceExtension = getExtension(filePath)
+    const readOptions = sourceExtension === 'csv' ? undefined : { clone: true }
+    const abortController = new AbortController()
     savePathRef.current = resolveSavePathForSpreadsheet(filePath)
 
     async function load() {
@@ -779,14 +837,16 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         } else {
           ;[openStat, prefetchedBuffer] = await Promise.all([
             desktopApi.files.stat(filePath),
-            readSpreadsheetBuffer(filePath),
+            readSpreadsheetBuffer(filePath, readOptions),
           ])
         }
         if (cancelled) {
           prefetchedBuffer = null
           return
         }
-        if (openStat.exists) baselineStatRef.current = openStat
+        if (openStat.exists) {
+          baselineStatRef.current = openStat
+        }
 
         const cachedHit = mayHitCache && openStat.exists
           ? getCachedWorkbookEntry(filePath, openStat)
@@ -795,6 +855,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         let provisionalFingerprint: string
         let chartCount = 0
         let loadedWorkbookMetadata: XlsxWorkbookMetadata | undefined
+        let deferredCachePayload: ArrayBuffer | null = null
+        let importedCellCount = 0
+        let shouldWriteCacheSynchronously = false
         if (cachedHit) {
           prefetchedBuffer = null
           loaded = cachedHit.sheets
@@ -802,7 +865,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           chartCount = cachedHit.unsupportedChartCount ?? (cachedHit.hasUnsupportedCharts ? 1 : 0)
           loadedWorkbookMetadata = cachedHit.workbookMetadata
         } else {
-          let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
+          let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath, readOptions)
           prefetchedBuffer = null
           if (cancelled) {
             buffer = null
@@ -811,20 +874,34 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           try {
             if (sourceExtension === 'csv') {
               loaded = csvBufferToSheets(buffer)
+              provisionalFingerprint = fingerprintExcelSheets(loaded)
+              shouldWriteCacheSynchronously = true
             } else {
-              const imported = await xlsxBufferToSheetsWithMetadata(buffer)
+              const imported = await importXlsxWorkbook(buffer, {
+                transfer: true,
+                signal: abortController.signal,
+              })
               loaded = imported.sheets
+              provisionalFingerprint = imported.provisionalFingerprint
               chartCount = imported.unsupportedChartCount
               loadedWorkbookMetadata = imported.workbookMetadata
+              importedCellCount = imported.cellCount
+              if (imported.serializedPayloadBuffer) {
+                deferredCachePayload = imported.serializedPayloadBuffer
+              } else {
+                shouldWriteCacheSynchronously = true
+              }
             }
           } finally {
             buffer = null
           }
           // The parse await can span a file switch; discard a stale result so it
           // cannot overwrite the newly requested workbook / baseline / state.
-          if (cancelled) return
-          provisionalFingerprint = fingerprintExcelSheets(loaded)
-          if (openStat.exists) {
+          if (cancelled) {
+            deferredCachePayload = null
+            return
+          }
+          if (openStat.exists && shouldWriteCacheSynchronously) {
             setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint, {
               hasUnsupportedCharts: chartCount > 0,
               unsupportedChartCount: chartCount,
@@ -846,9 +923,52 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         }
         loadedWorkbookRef.current = nextWorkbook
         setLoadedWorkbook(nextWorkbook)
+
+        if (openStat.exists && deferredCachePayload !== null) {
+          if (!canWorkbookCellCountFitInCache(importedCellCount)) {
+            deferredCachePayload = null
+            invalidateCachedWorkbookSheets(filePath)
+          } else {
+            let payloadForCache: ArrayBuffer | null = deferredCachePayload
+            deferredCachePayload = null
+            const cacheStat = openStat
+            const cacheFingerprint = provisionalFingerprint
+            const cacheChartCount = chartCount
+            pendingCacheWriteCancelRef.current = scheduleDeferredWorkbookCacheWrite(
+              () => {
+                pendingCacheWriteCancelRef.current = null
+                const snapshotBuffer = payloadForCache
+                payloadForCache = null
+                if (cancelled || snapshotBuffer === null) {
+                  return
+                }
+                try {
+                  const decoded = decodeXlsxImportPayload(snapshotBuffer)
+                  setCachedWorkbookSheets(
+                    filePath,
+                    cacheStat,
+                    decoded.sheets,
+                    cacheFingerprint,
+                    {
+                      hasUnsupportedCharts: cacheChartCount > 0,
+                      unsupportedChartCount: cacheChartCount,
+                      workbookMetadata: decoded.workbookMetadata,
+                    },
+                    { skipClone: true },
+                  )
+                } catch (cacheError) {
+                  console.warn('[ExcelEditor] Deferred workbook cache write failed:', cacheError)
+                }
+              },
+              () => {
+                payloadForCache = null
+              },
+            )
+          }
+        }
       } catch (err) {
-        console.error('[ExcelEditor] 加载错误:', err)
         if (!cancelled) {
+          console.error('[ExcelEditor] 加载错误:', err)
           rejectPendingConflictReload(pendingConflictReloadRef, filePath, err)
           setLoadError(AppError.from(err))
         }
@@ -858,6 +978,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     load()
     return () => {
       cancelled = true
+      abortController.abort()
+      cancelPendingCacheWrite()
       loadGenerationRef.current += 1
       loadedWorkbookRef.current = null
       sheetsRef.current = []
@@ -865,7 +987,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       workbookMetadataRef.current = undefined
       documentBridge.clear()
     }
-  }, [applyGuardState, cancelBaselineSettle, cancelPendingAgentEcho, cancelPendingDirtyCheck, filePath, readGuardState, reloadToken])
+  }, [applyGuardState, cancelBaselineSettle, cancelPendingAgentEcho, cancelPendingCacheWrite, cancelPendingDirtyCheck, filePath, readGuardState, reloadToken])
 
   const commitActiveCellEdit = useCallback(async (isCurrent: () => boolean): Promise<void> => {
     const api = workbookRef.current
@@ -1062,6 +1184,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       } finally {
         buffer = null
       }
+      cancelPendingCacheWrite()
       invalidateCachedWorkbookSheets(filePath)
       if (target !== filePath) invalidateCachedWorkbookSheets(target)
       if (!isCurrent()) throw new Error(t('errors.cancelled'))
@@ -1107,7 +1230,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
     return save
-  }, [cancelPendingDirtyCheck, commitActiveCellEdit, filePath, onSaveSuccess, setCurrentFile, t])
+  }, [cancelPendingCacheWrite, cancelPendingDirtyCheck, commitActiveCellEdit, filePath, onSaveSuccess, setCurrentFile, t])
 
   useEffect(() => {
     onRegisterSave(() => saveWorkbook('save'))

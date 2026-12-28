@@ -9,7 +9,12 @@ import {
   sheetsToCsvBuffer,
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
+  xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import {
+  decodeXlsxImportPayload,
+  encodeXlsxImportPayload,
+} from '../src/lightweight-office/utils/xlsx-import-protocol'
 import {
   excelSheetsShareContentReferences,
   fingerprintExcelSheets,
@@ -17,6 +22,7 @@ import {
 import { utcDateToExcelSerial } from '../src/lightweight-office/utils/xlsx-values'
 import { parseThemeColors } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import {
+  canWorkbookCellCountFitInCache,
   clearWorkbookSheetsCache,
   estimateWorkbookSheetsBytes,
   evictIdleWorkbookSheetsCache,
@@ -3933,6 +3939,54 @@ async function assertPageSetupAndHeaderFooterRoundtrip(): Promise<void> {
   assert.equal(reopenedWs.headerFooter.firstFooter, '&LFirst Page Footer')
 }
 
+async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
+  sourceBuffer: ArrayBuffer,
+): Promise<void> {
+  const imported = await xlsxBufferToSheetsWithMetadata(sourceBuffer)
+  const baselineFingerprint = fingerprintExcelSheets(imported.sheets)
+  const payloadBuffer = encodeXlsxImportPayload({
+    sheets: imported.sheets,
+    definedNames: imported.definedNames,
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const decoded = decodeXlsxImportPayload(payloadBuffer)
+  assert.equal(fingerprintExcelSheets(decoded.sheets), baselineFingerprint)
+
+  const reexported = await sheetsToXlsxBuffer(decoded.sheets, {
+    workbookMetadata: decoded.workbookMetadata,
+  })
+  const reopened = await xlsxBufferToSheetsWithMetadata(reexported)
+  assert.equal(reopened.sheets.length, imported.sheets.length)
+
+  assert.equal(canWorkbookCellCountFitInCache(10), true)
+  assert.equal(canWorkbookCellCountFitInCache(240_100), false)
+
+  clearWorkbookSheetsCache()
+  const stat = { size: sourceBuffer.byteLength, modifiedAt: 1_788_825_600_000 }
+  setCachedWorkbookSheets(
+    '/work/deferred-skip-clone.xlsx',
+    stat,
+    decoded.sheets,
+    baselineFingerprint,
+    {
+      hasUnsupportedCharts: imported.hasUnsupportedCharts,
+      unsupportedChartCount: imported.unsupportedChartCount,
+      workbookMetadata: decoded.workbookMetadata,
+    },
+    { skipClone: true },
+  )
+  const hit = getCachedWorkbookEntry('/work/deferred-skip-clone.xlsx', stat)
+  assert.ok(hit !== null)
+  assert.equal(hit.fingerprint, baselineFingerprint)
+  assert.equal(fingerprintExcelSheets(hit.sheets), baselineFingerprint)
+  // Returned hit must still be a fresh clone so caller mutation never corrupts cache.
+  hit.sheets[0].name = 'MutatedByCaller'
+  const secondHit = getCachedWorkbookEntry('/work/deferred-skip-clone.xlsx', stat)
+  assert.ok(secondHit !== null)
+  assert.equal(secondHit.sheets[0].name, imported.sheets[0].name)
+  clearWorkbookSheetsCache()
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -3961,6 +4015,7 @@ async function main() {
   await assertImageAnchorGeometryHiddenTracksAndSheetDefaults()
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
   await assertPageSetupAndHeaderFooterRoundtrip()
+  await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
   console.log('Excel features round-trip passed')
 }
 
