@@ -90,7 +90,7 @@ async function testPdfPageOrganizerA11y() {
         pages,
         currentPage,
         selectedPages,
-        canEdit: true,
+        canAssemble: true,
         busy: false,
         clientRef: { current: null },
         thumbnailVersion: 0,

@@ -42,12 +42,6 @@ export function resetMonacoLanguageWorkers(): void {
   safeRun(() => {
     monaco.html.htmlDefaults.setOptions(monaco.html.htmlDefaults.options)
   })
-  safeRun(() => {
-    monaco.html.handlebarDefaults.setOptions(monaco.html.handlebarDefaults.options)
-  })
-  safeRun(() => {
-    monaco.html.razorDefaults.setOptions(monaco.html.razorDefaults.options)
-  })
 }
 
 export function configureMonaco(): void {
