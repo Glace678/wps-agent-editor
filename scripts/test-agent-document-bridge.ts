@@ -17,6 +17,7 @@ import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-docume
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
   evictIdleCaches,
@@ -5605,6 +5606,372 @@ async function verifyCase01RevisionAndRollbackGuards(): Promise<void> {
   }
 }
 
+async function verifyPreviewCancelBarrierAndEndRunCleanup(): Promise<void> {
+  const makeDeferredPreview = (filePath: string) => {
+    let resolvePreview!: (value: {
+      action: 'replaceText'
+      engine: 'text'
+      filePath: string
+      locationLabel: string
+      summary: string
+      hunks: []
+      baseRevision: number
+      canApply: boolean
+    }) => void
+    const promise = new Promise<{
+      action: 'replaceText'
+      engine: 'text'
+      filePath: string
+      locationLabel: string
+      summary: string
+      hunks: []
+      baseRevision: number
+      canApply: boolean
+    }>((resolve) => {
+      resolvePreview = resolve
+    })
+    return {
+      promise,
+      resolve: () => resolvePreview({
+        action: 'replaceText',
+        engine: 'text',
+        filePath,
+        locationLabel: 'Line 1',
+        summary: 'Replace text',
+        hunks: [],
+        baseRevision: documentBridge.getState().revision,
+        canApply: true,
+      }),
+    }
+  }
+
+  // CASE-01a: cancelRun arrives while confirm-mode preview is in flight.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Hello Preview Cancel', '/mock/cancel-run.txt', 'system')
+    documentBridge.beginRun('run-preview-cancel', '/mock/cancel-run.txt')
+
+    const deferred = makeDeferredPreview('/mock/cancel-run.txt')
+    const upsertedStatuses: string[] = []
+    const emittedEvents: string[] = []
+    let waiterCalls = 0
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: () => deferred.promise,
+      onProposalUpsert: (proposal) => { upsertedStatuses.push(proposal.status) },
+      waitForProposalDecision: () => {
+        waiterCalls += 1
+        return new Promise(() => {})
+      },
+      emitDocumentEvent: (type) => { emittedEvents.push(type) },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const handlePromise = handler({
+      requestId: 'req-preview-cancel-run',
+      command: {
+        action: 'replaceText',
+        search: 'Hello',
+        replace: 'Hi',
+        runId: 'run-preview-cancel',
+        operationId: 'op-preview-cancel-run',
+      },
+    })
+
+    // Cancel the run while preview is still pending.
+    documentBridge.cancelRun('run-preview-cancel')
+    deferred.resolve()
+
+    await handlePromise
+    assert.equal(upsertedStatuses.includes('pending'), false, 'cancelled preview must not upsert a pending proposal')
+    assert.equal(waiterCalls, 0, 'cancelled preview must not register a proposal decision waiter')
+    assert.equal(emittedEvents.includes('approval-required'), false)
+    assert.equal(emittedEvents.includes('run-paused'), false)
+    assert.deepEqual(sentResults.get('req-preview-cancel-run'), {
+      success: false,
+      changed: false,
+      cancelled: true,
+      operationId: 'op-preview-cancel-run',
+      error: 'AGENT_RUN_CANCELLED',
+    })
+    documentBridge.endRun('run-preview-cancel')
+    documentBridge.clear()
+  }
+
+  // CASE-01b: cancelOperation arrives while Batch 1 preview is in flight; Batch 2 still succeeds.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Batch One And Two', '/mock/cancel-op.txt', 'system')
+    documentBridge.beginRun('run-preview-cancel-op', '/mock/cancel-op.txt')
+
+    const deferredBatch1 = makeDeferredPreview('/mock/cancel-op.txt')
+    const upserted: Array<{ operationId: string; status: string }> = []
+    const emittedEvents: Array<{ type: string; operationId?: string }> = []
+    const pendingWaiters = new Map<string, (decision: 'approved' | 'rejected' | 'cancelled' | 'stale') => void>()
+    const sentResults = new Map<string, unknown>()
+
+    let resolveBatch2WaiterRegistered!: () => void
+    const batch2WaiterRegistered = new Promise<void>((resolve) => {
+      resolveBatch2WaiterRegistered = resolve
+    })
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => (cmd.operationId === 'op-batch-1' ? deferredBatch1.promise : documentBridge.preview(cmd)),
+      onProposalUpsert: (proposal) => { upserted.push({ operationId: proposal.operationId, status: proposal.status }) },
+      waitForProposalDecision: (id) => new Promise((resolve) => {
+        pendingWaiters.set(id, resolve)
+        if (id === 'op-batch-2') resolveBatch2WaiterRegistered()
+      }),
+      emitDocumentEvent: (type, cmd) => { emittedEvents.push({ type, operationId: cmd.operationId }) },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const batch1Promise = handler({
+      requestId: 'req-batch-1',
+      command: {
+        action: 'replaceText',
+        search: 'One',
+        replace: '1',
+        runId: 'run-preview-cancel-op',
+        operationId: 'op-batch-1',
+      },
+    })
+
+    documentBridge.cancelOperation('op-batch-1')
+    deferredBatch1.resolve()
+    await batch1Promise
+
+    assert.equal(
+      upserted.some((p) => p.operationId === 'op-batch-1' && p.status === 'pending'),
+      false,
+      'cancelled operation must not upsert a pending proposal',
+    )
+    assert.equal(pendingWaiters.has('op-batch-1'), false)
+    assert.equal(emittedEvents.some((e) => e.operationId === 'op-batch-1'), false)
+    assert.deepEqual(sentResults.get('req-batch-1'), {
+      success: false,
+      changed: false,
+      cancelled: true,
+      operationId: 'op-batch-1',
+      error: 'AGENT_OPERATION_CANCELLED',
+    })
+
+    // Subsequent Batch 2 on the same run must still work normally.
+    const batch2Promise = handler({
+      requestId: 'req-batch-2',
+      command: {
+        action: 'replaceText',
+        search: 'Two',
+        replace: '2',
+        runId: 'run-preview-cancel-op',
+        operationId: 'op-batch-2',
+      },
+    })
+    await batch2WaiterRegistered
+    assert.ok(pendingWaiters.has('op-batch-2'), 'Batch 2 should enter confirmation gate normally')
+    pendingWaiters.get('op-batch-2')!('approved')
+    await batch2Promise
+    assert.equal(documentBridge.getState().plainText, 'Batch One And 2')
+    documentBridge.endRun('run-preview-cancel-op')
+    documentBridge.clear()
+  }
+
+  // CASE-01c: Tab switch, tab bounce (generation change), and isTargetSelected=false during preview.
+  for (const mode of ['switch-tab', 'tab-bounce', 'deselect-target'] as const) {
+    documentBridge.clear()
+    documentBridge.setPlainText('Tab A content', '/mock/tab-a.txt', 'system')
+    documentBridge.beginRun(`run-stale-${mode}`, '/mock/tab-a.txt')
+
+    const deferred = makeDeferredPreview('/mock/tab-a.txt')
+    let selectedPath = '/mock/tab-a.txt'
+    const upsertedStatuses: string[] = []
+    const emittedEvents: string[] = []
+    let waiterCalls = 0
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: () => deferred.promise,
+      onProposalUpsert: (proposal) => { upsertedStatuses.push(proposal.status) },
+      waitForProposalDecision: () => {
+        waiterCalls += 1
+        return new Promise(() => {})
+      },
+      emitDocumentEvent: (type) => { emittedEvents.push(type) },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: (target) => selectedPath === target,
+    })
+
+    const handlePromise = handler({
+      requestId: `req-stale-${mode}`,
+      command: {
+        action: 'replaceText',
+        search: 'Tab A',
+        replace: 'Tab X',
+        runId: `run-stale-${mode}`,
+        operationId: `op-stale-${mode}`,
+      },
+    })
+
+    if (mode === 'switch-tab') {
+      selectedPath = '/mock/tab-b.txt'
+      documentBridge.setPlainText('Tab B content', '/mock/tab-b.txt', 'system')
+    } else if (mode === 'tab-bounce') {
+      documentBridge.setPlainText('Tab B content', '/mock/tab-b.txt', 'system')
+      documentBridge.setPlainText('Tab A reloaded', '/mock/tab-a.txt', 'system')
+    } else {
+      selectedPath = '/mock/tab-b.txt'
+    }
+    deferred.resolve()
+    await handlePromise
+
+    assert.equal(upsertedStatuses.includes('pending'), false, `stale preview (${mode}) must not upsert pending`)
+    assert.equal(waiterCalls, 0, `stale preview (${mode}) must not register decision waiter`)
+    assert.equal(emittedEvents.includes('approval-required'), false)
+    assert.equal(emittedEvents.includes('run-paused'), false)
+    assert.deepEqual(sentResults.get(`req-stale-${mode}`), {
+      success: false,
+      changed: false,
+      stale: true,
+      operationId: `op-stale-${mode}`,
+      error: 'STALE_DOCUMENT_TARGET',
+    })
+    documentBridge.endRun(`run-stale-${mode}`)
+    documentBridge.clear()
+  }
+
+  // endRun + AgentSidebar finally cleanup: no pending proposals remain for the ended runId.
+  {
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    documentBridge.setPlainText('EndRun target', '/mock/end-run.txt', 'system')
+    documentBridge.beginRun('run-end-cleanup', '/mock/end-run.txt')
+
+    const unsubscribeRunEnd = documentBridge.subscribeRunEnd((runId) => {
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
+    })
+
+    try {
+      const sentResults = new Map<string, unknown>()
+      let resolveProposalInserted!: () => void
+      const proposalInserted = new Promise<void>((resolve) => {
+        resolveProposalInserted = resolve
+      })
+      const handler = createAgentCommandHandler({
+        execute: (cmd) => documentBridge.execute(cmd),
+        sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+        getEditPolicy: () => 'confirm',
+        preview: (cmd) => documentBridge.preview(cmd),
+        onProposalUpsert: (proposal) => {
+          useAgentStore.getState().upsertDocumentProposal(proposal)
+          if (proposal.operationId === 'op-end-cleanup') resolveProposalInserted()
+        },
+        onProposalStatusChange: (id, status, extra) =>
+          useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+        waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+        getDocumentRevision: () => documentBridge.getState().revision,
+        getCurrentFilePath: () => documentBridge.getState().filePath,
+        isTargetSelected: () => true,
+      })
+
+      // Seed an unrelated run's pending proposal to ensure run-scoped cleanup only touches target runId.
+      useAgentStore.getState().upsertDocumentProposal({
+        operationId: 'op-other-run',
+        runId: 'run-other',
+        action: 'replaceText',
+        policy: 'confirm',
+        status: 'pending',
+        preview: {
+          action: 'replaceText',
+          engine: 'text',
+          filePath: '/mock/end-run.txt',
+          locationLabel: '',
+          summary: 'other',
+          hunks: [],
+          baseRevision: 0,
+          canApply: true,
+        },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      })
+
+      const confirmPromise = handler({
+        requestId: 'req-end-cleanup',
+        command: {
+          action: 'replaceText',
+          search: 'EndRun',
+          replace: 'Mutated',
+          runId: 'run-end-cleanup',
+          operationId: 'op-end-cleanup',
+        },
+      })
+      await proposalInserted
+      assert.equal(
+        useAgentStore.getState().documentProposals.some(
+          (p) => p.runId === 'run-end-cleanup' && p.status === 'pending',
+        ),
+        true,
+      )
+
+      // Simulate AgentSidebar finally calling documentBridge.endRun(runId).
+      documentBridge.endRun('run-end-cleanup')
+      await confirmPromise
+
+      const remainingForRun = useAgentStore.getState().documentProposals.filter(
+        (p) => p.runId === 'run-end-cleanup' && p.status === 'pending',
+      )
+      assert.equal(remainingForRun.length, 0, 'endRun must leave zero pending proposals for the ended runId')
+      assert.equal(
+        useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-end-cleanup')?.status,
+        'cancelled',
+      )
+      assert.equal(
+        useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-other-run')?.status,
+        'pending',
+        'unrelated run proposals must remain untouched',
+      )
+      assert.deepEqual(sentResults.get('req-end-cleanup'), {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId: 'op-end-cleanup',
+        error: 'AGENT_RUN_CANCELLED',
+      })
+    } finally {
+      unsubscribeRunEnd()
+      useAgentStore.getState().clearDocumentProposals()
+      documentBridge.clear()
+    }
+
+    // Structural check: AgentSidebar.tsx finally blocks must invoke cancelDocumentProposalsForRun alongside endRun.
+    const sidebarSource = readFileSync(
+      resolve(import.meta.dirname, '../src/components/agent/AgentSidebar.tsx'),
+      'utf8',
+    )
+    const endRunCleanupMatches = sidebarSource.match(
+      /documentBridge\.endRun\([^)]+\)\s*\n\s*useAgentStore\.getState\(\)\.cancelDocumentProposalsForRun\([^)]+\)/g,
+    )
+    assert.ok(
+      endRunCleanupMatches && endRunCleanupMatches.length >= 3,
+      'AgentSidebar.tsx must call cancelDocumentProposalsForRun alongside documentBridge.endRun in finally/unmount cleanup',
+    )
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -5630,6 +5997,7 @@ async function main(): Promise<void> {
   await verifyExcelCellEditGuardAndFormulaPrefixAlignment()
   await verifyPreviewLocateAndConfirmGate()
   await verifyCase01RevisionAndRollbackGuards()
+  await verifyPreviewCancelBarrierAndEndRunCleanup()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

@@ -177,6 +177,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     if (currentRunId) {
       stopLatchRef.current.latch(currentRunId)
       documentBridge.endRun(currentRunId)
+      useAgentStore.getState().cancelDocumentProposalsForRun(currentRunId)
       useAgentStore.getState().settleStreamingMessages(currentRunId, 'cancelled')
       useAgentStore.getState().setActiveRunId(null)
       if (isTauriAvailable()) {
@@ -312,7 +313,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId,
       latchStop: (runId) => stopLatchRef.current.latch(runId),
       setIsStopping,
-      endRun: (runId) => documentBridge.endRun(runId),
+      endRun: (runId) => {
+        documentBridge.endRun(runId)
+        useAgentStore.getState().cancelDocumentProposalsForRun(runId)
+      },
       cancelRun: async (runId) => {
         if (pendingCancelRef.current?.runId === runId) {
           await pendingCancelRef.current.promise
@@ -680,6 +684,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     } finally {
       flushPendingStreamDeltas()
       documentBridge.endRun(runId)
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
       // wps_06 A4: settle any streaming placeholder the result paths did
       // not — user stop and the outer catch used to leave it spinning.
       const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
@@ -933,6 +938,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     } finally {
       flushPendingCollaborationEvents()
       documentBridge.endRun(runId)
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
       stopLatchRef.current.clear(runId)
       if (activeRunMetaRef.current?.runId === runId) {
         activeRunMetaRef.current = null

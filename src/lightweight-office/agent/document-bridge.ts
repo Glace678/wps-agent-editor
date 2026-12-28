@@ -103,6 +103,7 @@ interface ExecutionGuard {
 type PlainTextListener = (text: string) => void
 type DocumentEventListener = (event: DocumentEvent) => void
 type IdentityResetListener = () => void
+type RunEndListener = (runId: string) => void
 type WordDocumentModeListener = () => void
 
 const state: BridgeState = {
@@ -122,6 +123,7 @@ const state: BridgeState = {
 const plainTextListeners = new Set<PlainTextListener>()
 const documentEventListeners = new Set<DocumentEventListener>()
 const identityResetListeners = new Set<IdentityResetListener>()
+const runEndListeners = new Set<RunEndListener>()
 const wordDocumentModeListeners = new Set<WordDocumentModeListener>()
 const operationQueue = new LiveOperationQueue()
 let wordEditHandler: WordEditActionHandler | null = null
@@ -154,6 +156,16 @@ function notifyIdentityResetListeners(): void {
       listener()
     } catch (error) {
       console.error('[DocumentBridge] Identity-reset listener failed:', error)
+    }
+  }
+}
+
+function notifyRunEndListeners(runId: string): void {
+  for (const listener of runEndListeners) {
+    try {
+      listener(runId)
+    } catch (error) {
+      console.error('[DocumentBridge] Run-end listener failed:', error)
     }
   }
 }
@@ -571,6 +583,11 @@ export const documentBridge = {
     return () => identityResetListeners.delete(listener)
   },
 
+  subscribeRunEnd(listener: RunEndListener): () => void {
+    runEndListeners.add(listener)
+    return () => runEndListeners.delete(listener)
+  },
+
   getOperationQueueStats() {
     return operationQueue.getSettledStats()
   },
@@ -815,6 +832,19 @@ export const documentBridge = {
     operationQueue.cancelRun(runId)
     runTargets.delete(runId)
     runRevisions.delete(runId)
+    notifyRunEndListeners(runId)
+  },
+
+  getDocumentGeneration(): number {
+    return documentGeneration
+  },
+
+  isRunCancelled(runId?: string): boolean {
+    return operationQueue.isCancelled(runId)
+  },
+
+  isOperationCancelled(operationId?: string): boolean {
+    return operationQueue.isOperationCancelled(operationId)
   },
 
   getState() {
