@@ -47,6 +47,7 @@ import {
   isTriggerVisibleInViewport,
   type PopoverPosition,
 } from '@/hooks/use-popover'
+import { isImeComposing } from '@/lib/ime'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { SystemFontFace } from '../utils/system-fonts'
@@ -130,6 +131,10 @@ interface PdfToolbarProps {
   onExportPng?: () => void
   /** 注册「聚焦页码输入框」回调（Ctrl+G） */
   onRegisterFocusPageInput?: (focus: (() => void) | null) => void
+  /** 页码输入框获焦前记录先前焦点 */
+  onPageInputFocus?: (previousFocus: HTMLElement | null) => void
+  /** 页码输入框按 Escape 取消后恢复焦点 */
+  onCancelPageInput?: () => void
 }
 
 /**
@@ -306,8 +311,10 @@ export function useFixedToolbarPopup(width: number) {
       if (!isInside(event.target)) close()
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key !== 'Escape') return
       event.preventDefault()
+      event.stopPropagation()
       close(true)
     }
 
@@ -406,6 +413,8 @@ export const PdfToolbar = memo(function PdfToolbar({
   onExportPdf,
   onExportPng,
   onRegisterFocusPageInput,
+  onPageInputFocus,
+  onCancelPageInput,
 }: PdfToolbarProps) {
   const { t } = useTranslation()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -729,6 +738,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                       role="listbox"
                       aria-label={t('pdfViewer.toolbarMarkupColor')}
                       data-testid="pdf-markup-color-menu"
+                      data-pdf-toolbar-popup="true"
                       onKeyDown={(event) => handleListboxKeyDown(markupColorListRef.current, event, 6)}
                     >
                       {PDF_MARKUP_COLORS.map((color) => (
@@ -791,6 +801,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                     role="listbox"
                     aria-label={t('pdfViewer.toolbarFontFamily')}
                     data-testid="pdf-font-family-menu"
+                    data-pdf-toolbar-popup="true"
                     onKeyDown={(event) => handleListboxKeyDown(fontListRef.current, event)}
                   >
                     {fontFamilies.map((family) => (
@@ -851,6 +862,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                     role="listbox"
                     aria-label={t('pdfViewer.toolbarFontSize')}
                     data-testid="pdf-font-size-menu"
+                    data-pdf-toolbar-popup="true"
                     onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
                   >
                     {FONT_SIZE_OPTIONS.map((size) => (
@@ -953,6 +965,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                     role="listbox"
                     aria-label={t('pdfViewer.toolbarFontColor')}
                     data-testid="pdf-font-color-menu"
+                    data-pdf-toolbar-popup="true"
                     onKeyDown={(event) => handleListboxKeyDown(colorListRef.current, event, 9)}
                   >
                     {PDF_COLORS.map((color) => (
@@ -1031,16 +1044,26 @@ export const PdfToolbar = memo(function PdfToolbar({
                 aria-label={t('pdfViewer.toolbarPageInput')}
                 data-testid="pdf-page-input"
                 onChange={(e) => setPageInput(e.target.value.replace(/[^0-9]/g, ''))}
-                onFocus={(e) => e.currentTarget.select()}
+                onFocus={(e) => {
+                  onPageInputFocus?.(e.relatedTarget instanceof HTMLElement ? e.relatedTarget : null)
+                  e.currentTarget.select()
+                }}
                 onBlur={() => setPageInput(String(currentPage))}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return
                   if (e.key === 'Enter') {
                     e.preventDefault()
                     commitPageInput()
                   } else if (e.key === 'Escape') {
                     e.preventDefault()
+                    e.stopPropagation()
                     setPageInput(String(currentPage))
-                    inputRef.current?.blur()
+                    if (onCancelPageInput) {
+                      onCancelPageInput()
+                    }
+                    if (document.activeElement === inputRef.current) {
+                      inputRef.current?.blur()
+                    }
                   }
                 }}
               />
@@ -1275,6 +1298,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                       role="listbox"
                       aria-label={t('pdfViewer.toolbarExport')}
                       data-testid="pdf-export-menu"
+                      data-pdf-toolbar-popup="true"
                       onKeyDown={(event) => handleListboxKeyDown(exportListRef.current, event)}
                     >
                       {onExportPdf && (
