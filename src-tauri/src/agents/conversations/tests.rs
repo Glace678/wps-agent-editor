@@ -462,11 +462,23 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
     assert_eq!(recovered.messages.len(), 1);
     assert_eq!(recovered.messages[0].content, "v1 message");
 
-    // Primary record should be atomically restored from the validated backup.
+    // Primary record should be atomically restored from the validated backup,
+    // while the damaged original is preserved in a `.corrupt.*` quarantine file.
     assert_eq!(
         fs::read(&record_path).unwrap(),
         fs::read(&backup_path).unwrap()
     );
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(fs::read(&quarantined_files[0]).unwrap(), b"{corrupt-json");
     assert!(notices.lock().iter().any(
         |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
     ));
@@ -491,6 +503,80 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
     let reloaded = store.get(id).unwrap();
     assert_eq!(reloaded.summary.title, "First Version");
     assert_eq!(reloaded.messages[0].content, "v1 message");
+}
+
+#[cfg(unix)]
+#[test]
+fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-quarantine-fail-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-readonly").unwrap();
+
+    // Prevent rename/quarantine in `root` while keeping read access to `.json` and `.json.bak`.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let recovered = store.get(id);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.summary.id, id);
+    assert_eq!(recovered.summary.title, "First Version");
+    assert_eq!(recovered.messages[0].content, "v1 message");
+
+    // Damaged primary must not be overwritten when quarantine fails.
+    assert_eq!(fs::read(&record_path).unwrap(), b"{corrupt-readonly");
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert!(quarantined_files.is_empty());
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
 }
 
 #[test]

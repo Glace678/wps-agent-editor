@@ -441,6 +441,26 @@ impl ConversationStore {
         if let Ok(backup_bytes) = read_capped_file(&backup, max_bytes) {
             match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
                 Ok(file) if file.conversation.summary.id == id => {
+                    let quarantined = match crate::state::quarantine(&path) {
+                        Ok(quarantined) => Some(quarantined),
+                        Err(error) if error.code == crate::error::codes::NOT_FOUND => None,
+                        Err(quarantine_error) => {
+                            log::warn!(
+                                "Could not quarantine damaged conversation {id} at {} before backup restore: {quarantine_error}",
+                                path.display()
+                            );
+                            push_recovery_notice(
+                                &self.notices,
+                                "conversation record",
+                                "restored-backup",
+                                &path,
+                                format!(
+                                    "Loaded conversation {id} from a validated backup without overwriting the damaged file"
+                                ),
+                            );
+                            return Ok(file.conversation);
+                        }
+                    };
                     if let Err(restore_error) =
                         crate::files::atomic::write_atomic(&path, &backup_bytes)
                     {
@@ -448,6 +468,17 @@ impl ConversationStore {
                             "Could not restore conversation {id} from {}: {restore_error}",
                             backup.display()
                         );
+                        if let Some(quarantined) = quarantined {
+                            push_recovery_notice(
+                                &self.notices,
+                                "conversation record",
+                                "quarantined",
+                                &quarantined,
+                                format!(
+                                    "Isolated damaged conversation record; backup restore failed: {restore_error}"
+                                ),
+                            );
+                        }
                     } else {
                         self.write_epoch.fetch_add(1, Ordering::AcqRel);
                         self.sync_restored_summary_locked(file.conversation.summary.clone());
