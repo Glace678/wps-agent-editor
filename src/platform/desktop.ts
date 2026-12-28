@@ -587,6 +587,19 @@ function pngDataUrlBytes(dataUrl: string): Uint8Array {
   return base64ToBytes(match[1], MAX_PNG_DATA_URL_BYTES)
 }
 
+let openFilesSyncSeq = 0
+
+function nextOpenFilesSyncSeq(seq?: number): number {
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+    if (seq > openFilesSyncSeq) {
+      openFilesSyncSeq = seq
+    }
+    return seq
+  }
+  openFilesSyncSeq += 1
+  return openFilesSyncSeq
+}
+
 const documents: DocumentsApi = {
   async readFile(filePath) {
     return (await readBinaryEnvelope(DESKTOP_COMMANDS.documents.readFile, filePath)).bytes
@@ -686,21 +699,23 @@ const documents: DocumentsApi = {
       pngDataUrlBytes(dataUrl),
     )
   },
-  async setCurrentFile(filePath) {
+  async setCurrentFile(filePath, seq) {
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setCurrentFile,
-      filePath ? accessArgs(filePath) : { path: null },
+      filePath ? { ...accessArgs(filePath), seq: nextSeq } : { path: null, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
     }
     return { success: value.success }
   },
-  async setOpenFiles(filePaths) {
+  async setOpenFiles(filePaths, seq) {
     const files = filePaths.map(accessArgs)
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setOpenFiles,
-      { files },
+      { files, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setOpenFiles returned invalid data', details: value })
@@ -1163,6 +1178,13 @@ const app: AppApi = {
     await invokeDesktop(
       DESKTOP_COMMANDS.app.performMenuAction,
       { action },
+    )
+    return { success: true }
+  },
+  async syncNativeMenuAccelerators(accelerators) {
+    await invokeDesktop(
+      DESKTOP_COMMANDS.app.syncNativeMenuAccelerators,
+      { accelerators },
     )
     return { success: true }
   },

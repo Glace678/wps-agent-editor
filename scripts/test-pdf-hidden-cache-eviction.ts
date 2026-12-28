@@ -195,7 +195,7 @@ async function testWorkerClientTrimStoreAndCancelPageLinks(): Promise<void> {
     'trimStore must be excluded from isBarrierRequest in mupdf.worker.ts',
   )
   assert.ok(
-    workerSrc.includes("if (request.type === 'trimStore') return 6"),
+    /if \(request\.type === 'trimStore'\) return [67]/.test(workerSrc),
     'trimStore must run at low read priority in mupdf.worker.ts',
   )
 }

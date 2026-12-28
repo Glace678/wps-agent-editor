@@ -91,14 +91,56 @@ export function parseChord(chord: string): ParsedChord {
 }
 
 /**
+ * Detect whether the current runtime is macOS (Darwin).
+ * Matches `desktopApi.app.platform === 'darwin'` without pulling desktop/Tauri
+ * modules into this pure shortcut-matching utility.
+ */
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } }
+  const hint = `${nav.userAgentData?.platform ?? ''} ${nav.platform ?? ''} ${nav.userAgent ?? ''}`.toLowerCase()
+  if (hint.includes('win')) return false
+  return hint.includes('mac') || hint.includes('iphone') || hint.includes('ipad')
+}
+
+export interface MatchKeyEventOptions {
+  /** Override platform detection (true = macOS Command primary, false = Ctrl primary). */
+  isMac?: boolean
+}
+
+export interface CaptureShortcutChordOptions {
+  /** Override platform detection (true = macOS Command primary, false = Ctrl primary). */
+  isMac?: boolean
+}
+
+function primaryModifierMatches(
+  event: KeyEventLike,
+  requiresPrimary: boolean,
+  isMac: boolean,
+): boolean {
+  if (requiresPrimary) {
+    return isMac
+      ? event.metaKey && !event.ctrlKey
+      : event.ctrlKey && !event.metaKey
+  }
+  return !event.ctrlKey && !event.metaKey
+}
+
+/**
  * Match a keyboard event against a chord string.
- * Ctrl and Meta (Cmd) are treated equivalently (Office-like cross-platform).
+ * Platform-aware primary modifier:
+ * - macOS: logical Ctrl/Mod binds to Meta (Command) and rejects physical Control.
+ * - Windows/Linux: logical Ctrl/Mod binds to Ctrl and rejects Meta (Win/Super).
  * Letter keys are case-insensitive.
  */
-export function matchKeyEvent(event: KeyEventLike, chord: string): boolean {
+export function matchKeyEvent(
+  event: KeyEventLike,
+  chord: string,
+  options?: MatchKeyEventOptions,
+): boolean {
+  const isMac = options?.isMac ?? isMacPlatform()
   const parsed = parseChord(chord)
-  const ctrlOrMeta = event.ctrlKey || event.metaKey
-  if (parsed.ctrl !== ctrlOrMeta) return false
+  if (!primaryModifierMatches(event, parsed.ctrl, isMac)) return false
   if (parsed.alt !== event.altKey) return false
 
   const eventKey = normalizeEventKey(event)
@@ -131,11 +173,47 @@ export function matchKeyEvent(event: KeyEventLike, chord: string): boolean {
   return eventKey === parsed.key
 }
 
-export function formatChordDisplay(chord: string): string {
-  return chord
-    .replace(/CmdOrCtrl/gi, 'Ctrl')
-    .replace(/Control/gi, 'Ctrl')
-    .replace(/Meta/gi, 'Ctrl')
+/**
+ * Format a chord string for display on the active platform, aligned with
+ * `src/lib/menu-shortcut-label.ts`:
+ * - macOS: ⌘ / ⌥ / ⇧ joined without '+' (e.g. "⌘S", "⌘⇧Z", "⌘+")
+ * - Windows/Linux: Ctrl / Alt / Shift joined with '+' (e.g. "Ctrl+S", "Ctrl++")
+ */
+export function formatChordDisplay(chord: string, isMac = isMacPlatform()): string {
+  const trimmed = chord.trim()
+  if (!trimmed) return ''
+
+  const parts: string[] = []
+  let rest = trimmed
+  const modRe = /^(CmdOrCtrl|Control|Command|Ctrl|Cmd|Meta|Mod|Option|Alt|Shift)(?:\+|$)/i
+  while (modRe.test(rest)) {
+    const match = rest.match(modRe)!
+    const token = match[1].toLowerCase()
+    if (
+      token === 'cmdorctrl'
+      || token === 'control'
+      || token === 'command'
+      || token === 'ctrl'
+      || token === 'cmd'
+      || token === 'meta'
+      || token === 'mod'
+    ) {
+      parts.push(isMac ? '⌘' : 'Ctrl')
+    } else if (token === 'option' || token === 'alt') {
+      parts.push(isMac ? '⌥' : 'Alt')
+    } else if (token === 'shift') {
+      parts.push(isMac ? '⇧' : 'Shift')
+    }
+    rest = rest.slice(match[0].length)
+  }
+
+  if (rest.length > 0) {
+    parts.push(rest)
+  } else if (trimmed.endsWith('+')) {
+    parts.push('+')
+  }
+
+  return parts.join(isMac ? '' : '+')
 }
 
 const SHORTCUT_MODIFIER_ORDER: readonly ShortcutModifier[] = ['Ctrl', 'Alt', 'Shift']
@@ -175,13 +253,25 @@ function capturedKeyLabel(event: KeyEventLike): string | null {
   return normalized
 }
 
-/** Convert successive keydown events into the chord format consumed at runtime. */
+/**
+ * Convert successive keydown events into the canonical chord format consumed at runtime.
+ * On macOS, Meta (Command) is stored as canonical logical "Ctrl" and physical Control
+ * is ignored so Emacs/system navigation keys cannot be accidentally bound as primary shortcuts.
+ * On Windows/Linux, Ctrl is stored as "Ctrl" and Meta (Win/Super) is ignored.
+ */
 export function captureShortcutChord(
   event: KeyEventLike,
   latchedModifiers: readonly ShortcutModifier[] = [],
+  options?: CaptureShortcutChordOptions,
 ): CapturedShortcutChord | null {
+  const isMac = options?.isMac ?? isMacPlatform()
+  // Ignore the platform's non-primary OS modifier (physical Control on macOS, Meta on Win/Linux).
+  if (isMac ? (event.ctrlKey || event.key === 'Control') : (event.metaKey || event.key === 'Meta')) {
+    return null
+  }
+
   const modifiers = new Set<ShortcutModifier>(latchedModifiers)
-  if (event.ctrlKey || event.metaKey || event.key === 'Control' || event.key === 'Meta') {
+  if (isMac ? (event.metaKey || event.key === 'Meta') : (event.ctrlKey || event.key === 'Control')) {
     modifiers.add('Ctrl')
   }
   if (event.altKey || event.key === 'Alt' || event.key === 'AltGraph') {
@@ -256,7 +346,7 @@ function representativeEventsForChord(chord: string): KeyEventLike[] {
     candidates = [makeEvent(key, parsed.shift)]
   }
 
-  return candidates.filter((event) => matchKeyEvent(event, chord))
+  return candidates.filter((event) => matchKeyEvent(event, chord, { isMac: false }))
 }
 
 /** True when at least one real key event can trigger both chord strings. */
@@ -266,7 +356,9 @@ export function shortcutChordsConflict(left: string, right: string): boolean {
     ...representativeEventsForChord(right),
   ]
   return candidates.some(
-    (event) => matchKeyEvent(event, left) && matchKeyEvent(event, right),
+    (event) =>
+      matchKeyEvent(event, left, { isMac: false })
+      && matchKeyEvent(event, right, { isMac: false }),
   )
 }
 
@@ -305,6 +397,8 @@ export interface ResolveOptions {
    * (or `all`) can match. Resolution still uses one shared catalog/map.
    */
   filterByContext?: boolean
+  /** Override platform detection (true = macOS Command primary, false = Ctrl primary). */
+  isMac?: boolean
 }
 
 const MOD_CTRL = 1
@@ -445,8 +539,13 @@ export function resolveActionFromIndex(
   index: CompiledShortcutIndex,
   context: ShortcutContext | null,
   filterByContext = true,
+  isMac = isMacPlatform(),
 ): { actionId: OfficeActionId; binding: ShortcutBinding } | null {
-  const mask = modifierBitmask(event.ctrlKey || event.metaKey, event.altKey, event.shiftKey)
+  // Reject the platform's foreign modifier (physical Control on macOS, Meta on Win/Linux)
+  // so it never matches logical Ctrl chords or bare-key bindings.
+  if (isMac ? event.ctrlKey : event.metaKey) return null
+  const primaryModifier = isMac ? event.metaKey : event.ctrlKey
+  const mask = modifierBitmask(primaryModifier, event.altKey, event.shiftKey)
   if (mask === 0 && !index.hasBareKeyBindings) return null
 
   const bucket = index.buckets[mask]
@@ -501,9 +600,9 @@ export function resolveActionFromEvent(
   event: KeyEventLike,
   options: ResolveOptions,
 ): { actionId: OfficeActionId; binding: ShortcutBinding } | null {
-  const { context, chordOverrides, filterByContext = true } = options
+  const { context, chordOverrides, filterByContext = true, isMac = isMacPlatform() } = options
   const index = getOrCompileShortcutIndex(chordOverrides)
-  return resolveActionFromIndex(event, index, context, filterByContext)
+  return resolveActionFromIndex(event, index, context, filterByContext, isMac)
 }
 
 /** Build actionId → defaultChord map (first binding wins) for tests/settings. */

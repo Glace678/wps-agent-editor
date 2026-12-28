@@ -4,6 +4,7 @@ import type {
   PdfBatchReplaceStep,
   PdfExtractTextOptions,
   PdfImageAnnotationRecord,
+  PdfJournalState,
   PdfMarkupAnnotationRecord,
   PdfMutationResult,
   PdfNoteAnnotationRecord,
@@ -111,6 +112,15 @@ function stitchExtractTextChunks(
     if (i === 0) flagSuffix = parsed.flagSuffix
     totalMatches += parsed.matchCount
     if (parsed.body.length > 0) bodies.push(parsed.body)
+  }
+  if (totalPages <= 0) {
+    return '[PDF Document: 0 pages]'
+  }
+  if (startPage > endPage) {
+    if (searchQuery) {
+      return `[PDF Search "${searchQuery}": 0 matching page(s) in 0 pages of ${totalPages}${flagSuffix}]`
+    }
+    return `[PDF Document: 0 pages of ${totalPages}${flagSuffix}]`
   }
   if (searchQuery) {
     const header = `[PDF Search "${searchQuery}": ${totalMatches} matching page(s) in pages ${startPage}-${endPage} of ${totalPages}${flagSuffix}]`
@@ -299,7 +309,7 @@ export class MuPdfWorkerClient {
   private static readonly MAX_PAGE_LINKS_PAGES = 32
   private readonly lateMutationListeners = new Set<(event: LateMutation) => void>()
   private readonly degradedListeners = new Set<(fatal: boolean) => void>()
-  private readonly activeEphemeralSaves = new Set<() => void>()
+  private readonly activeEphemeralJobs = new Set<() => void>()
 
   constructor(readonly documentId: string, options?: { worker?: Worker; pooled?: boolean }) {
     this.pooled = options?.pooled === true
@@ -804,7 +814,8 @@ export class MuPdfWorkerClient {
     }
     const searchQuery = options?.search?.trim() ?? ''
     const chunks: string[] = []
-    for (let chunkStart = startPage; chunkStart <= endPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
+    let effectiveEndPage = endPage
+    for (let chunkStart = startPage; chunkStart <= effectiveEndPage; chunkStart += EXTRACT_TEXT_CHUNK_PAGES) {
       if (signal?.aborted) {
         throw new MuPdfClientError('extract-text-aborted', 'Text extraction was aborted')
       }
@@ -814,7 +825,14 @@ export class MuPdfWorkerClient {
       if (this.documentEpoch !== startEpoch) {
         throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
       }
-      const chunkEnd = Math.min(endPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
+      const currentTotalPages = this.documentPageCount
+      if (currentTotalPages !== null) {
+        effectiveEndPage = Math.min(effectiveEndPage, currentTotalPages)
+      }
+      if (chunkStart > effectiveEndPage) {
+        break
+      }
+      const chunkEnd = Math.min(effectiveEndPage, chunkStart + EXTRACT_TEXT_CHUNK_PAGES - 1)
       const chunk = await this.request<string>(
         {
           type: 'extractText',
@@ -841,7 +859,9 @@ export class MuPdfWorkerClient {
     if (plain) {
       return chunks.filter((chunk) => chunk.length > 0).join('\n\n')
     }
-    return stitchExtractTextChunks(chunks, startPage, endPage, totalPages, searchQuery)
+    const finalTotalPages = this.documentPageCount !== null ? this.documentPageCount : totalPages
+    const finalEndPage = Math.min(effectiveEndPage, finalTotalPages)
+    return stitchExtractTextChunks(chunks, startPage, finalEndPage, finalTotalPages, searchQuery)
   }
 
   private isSearchCancelled(epoch: number | undefined, startCancelGen: number, mySeq: number): boolean {
@@ -1380,12 +1400,55 @@ export class MuPdfWorkerClient {
     return result
   }
 
-  extractPages(pageIndices: number[]): Promise<PdfSaveResult> {
-    return this.request({ type: 'extractPages', pageIndices })
+  async extractPages(pageIndices: number[]): Promise<PdfSaveResult> {
+    const threshold = ephemeralSaveThresholdBytes
+    const first = await this.request<PdfSaveResult>(
+      Number.isFinite(threshold)
+        ? { type: 'extractPages', pageIndices, ephemeralThresholdBytes: threshold }
+        : { type: 'extractPages', pageIndices },
+    )
+    if (!first.needsEphemeralExtract) {
+      return { data: first.data }
+    }
+    const encrypted = first.encrypted ?? this.documentEncrypted
+    try {
+      return await this.runEphemeralExtractPages(first.data, pageIndices, {
+        encrypted,
+        password: encrypted ? this.documentSecret : undefined,
+      })
+    } catch (error) {
+      if (this.disposed) {
+        throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
+      }
+      if (
+        error instanceof MuPdfClientError
+        && (
+          error.code === 'pdf-too-large'
+          || error.code === 'save-failed'
+          || error.code === 'copy-not-permitted'
+          || error.code === 'invalid-page'
+          || error.code === 'password-required'
+        )
+      ) {
+        throw error
+      }
+      // Fall back to in-worker page extraction if the ephemeral worker failed to spawn,
+      // crashed, or timed out.
+      const fallback = await this.request<PdfSaveResult>({ type: 'extractPages', pageIndices })
+      return { data: fallback.data }
+    }
   }
 
-  async undo(): Promise<PdfMutationResult> {
-    const result = await this.request<PdfMutationResult>({ type: 'undo' }, [], true)
+  async undo(options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }): Promise<PdfMutationResult> {
+    const result = await this.request<PdfMutationResult>(
+      {
+        type: 'undo',
+        ...(options?.discardRedo ? { discardRedo: true } : {}),
+        ...(options?.rollbackActiveBatch ? { rollbackActiveBatch: true } : {}),
+      },
+      [],
+      true,
+    )
     this.invalidateAllTextLayers()
     return result
   }
@@ -1396,22 +1459,27 @@ export class MuPdfWorkerClient {
     return result
   }
 
-  private runEphemeralSaveOptimization(
-    rawData: ArrayBuffer,
-    options?: { encrypted?: boolean; password?: string },
+  private runEphemeralPdfJob(
+    workerName: string,
+    requestType: 'optimizeSavedPdf' | 'extractPagesFromBuffer',
+    buildPayload: (requestId: string) => PdfWorkerRequest,
+    transfer: Transferable[],
+    options: {
+      errorLabel: string
+      onCleanup?: () => void
+    },
   ): Promise<PdfSaveResult> {
     if (this.disposed) {
+      options.onCleanup?.()
       return Promise.reject(new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed'))
     }
-    const encrypted = options?.encrypted === true
-    let secret = encrypted ? options?.password : undefined
-    const ephemeralWorker = createMuPdfWorker(`wae-pdf-save-${this.documentId}`)
+    const ephemeralWorker = createMuPdfWorker(workerName)
     const requestId = crypto.randomUUID()
     return new Promise<PdfSaveResult>((resolve, reject) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
       const cleanup = () => {
-        secret = undefined
+        options.onCleanup?.()
         if (timer !== undefined) {
           clearTimeout(timer)
           timer = undefined
@@ -1419,7 +1487,7 @@ export class MuPdfWorkerClient {
         ephemeralWorker.removeEventListener('message', onMessage)
         ephemeralWorker.removeEventListener('error', onError)
         ephemeralWorker.removeEventListener('messageerror', onMessageError)
-        this.activeEphemeralSaves.delete(abort)
+        this.activeEphemeralJobs.delete(abort)
         try {
           ephemeralWorker.terminate()
         } catch {
@@ -1456,7 +1524,7 @@ export class MuPdfWorkerClient {
           })
           return
         }
-        if (!validPdfResult('optimizeSavedPdf', response.result)) {
+        if (!validPdfResult(requestType, response.result)) {
           finish({
             ok: false,
             error: new MuPdfClientError('message-error', 'A PDF worker message could not be deserialized'),
@@ -1471,7 +1539,7 @@ export class MuPdfWorkerClient {
           ok: false,
           error: new MuPdfClientError(
             'pdf-worker-crashed',
-            event.message || 'The ephemeral PDF save worker stopped unexpectedly',
+            event.message || `The ephemeral PDF ${options.errorLabel} worker stopped unexpectedly`,
           ),
         })
       }
@@ -1482,7 +1550,7 @@ export class MuPdfWorkerClient {
         })
       }
 
-      this.activeEphemeralSaves.add(abort)
+      this.activeEphemeralJobs.add(abort)
       ephemeralWorker.addEventListener('message', onMessage)
       ephemeralWorker.addEventListener('error', onError)
       ephemeralWorker.addEventListener('messageerror', onMessageError)
@@ -1491,26 +1559,75 @@ export class MuPdfWorkerClient {
           ok: false,
           error: new MuPdfClientError(
             'request-timeout',
-            `The ephemeral PDF save timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s.`,
+            `The ephemeral PDF ${options.errorLabel} timed out after ${DEFAULT_REQUEST_TIMEOUT_MS / 1000}s.`,
           ),
         })
       }, DEFAULT_REQUEST_TIMEOUT_MS)
 
       try {
-        const payload: PdfWorkerRequest = {
-          type: 'optimizeSavedPdf',
-          requestId,
-          documentId: this.documentId,
-          data: rawData,
-          ...(encrypted ? { encrypted: true } : {}),
-          ...(encrypted && secret !== undefined ? { password: secret } : {}),
-        }
-        ephemeralWorker.postMessage(payload, [rawData])
-        secret = undefined
+        const payload = buildPayload(requestId)
+        ephemeralWorker.postMessage(payload, transfer)
+        options.onCleanup?.()
       } catch (error) {
         finish({ ok: false, error })
       }
     })
+  }
+
+  private runEphemeralSaveOptimization(
+    rawData: ArrayBuffer,
+    options?: { encrypted?: boolean; password?: string },
+  ): Promise<PdfSaveResult> {
+    const encrypted = options?.encrypted === true
+    let secret = encrypted ? options?.password : undefined
+    return this.runEphemeralPdfJob(
+      `wae-pdf-save-${this.documentId}`,
+      'optimizeSavedPdf',
+      (requestId) => ({
+        type: 'optimizeSavedPdf',
+        requestId,
+        documentId: this.documentId,
+        data: rawData,
+        ...(encrypted ? { encrypted: true } : {}),
+        ...(encrypted && secret !== undefined ? { password: secret } : {}),
+      }),
+      [rawData],
+      {
+        errorLabel: 'save',
+        onCleanup: () => {
+          secret = undefined
+        },
+      },
+    )
+  }
+
+  private runEphemeralExtractPages(
+    rawData: ArrayBuffer,
+    pageIndices: number[],
+    options?: { encrypted?: boolean; password?: string },
+  ): Promise<PdfSaveResult> {
+    const encrypted = options?.encrypted === true
+    let secret = encrypted ? options?.password : undefined
+    return this.runEphemeralPdfJob(
+      `wae-pdf-extract-${this.documentId}`,
+      'extractPagesFromBuffer',
+      (requestId) => ({
+        type: 'extractPagesFromBuffer',
+        requestId,
+        documentId: this.documentId,
+        data: rawData,
+        pageIndices,
+        ...(encrypted ? { encrypted: true } : {}),
+        ...(encrypted && secret !== undefined ? { password: secret } : {}),
+      }),
+      [rawData],
+      {
+        errorLabel: 'extract',
+        onCleanup: () => {
+          secret = undefined
+        },
+      },
+    )
   }
 
   async save(): Promise<PdfSaveResult> {
@@ -1577,6 +1694,10 @@ export class MuPdfWorkerClient {
     return this.request({ type: 'endBatch' }, [], true)
   }
 
+  getJournalState(): Promise<PdfJournalState> {
+    return this.request({ type: 'getJournalState' })
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
@@ -1598,8 +1719,8 @@ export class MuPdfWorkerClient {
     this.worker.removeEventListener('messageerror', this.handleMessageError)
     const error = new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
     this.rejectAllPending(error)
-    for (const abortEphemeral of [...this.activeEphemeralSaves]) abortEphemeral()
-    this.activeEphemeralSaves.clear()
+    for (const abortEphemeral of [...this.activeEphemeralJobs]) abortEphemeral()
+    this.activeEphemeralJobs.clear()
     this.textLayerCache.clear()
     this.outlineCache = null
     this.pageLinksCache.clear()

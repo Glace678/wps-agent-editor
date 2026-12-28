@@ -23,6 +23,8 @@ export interface PdfPageInfo {
   index: number
   width: number
   height: number
+  /** Effective page `/Rotate` angle (0 | 90 | 180 | 270), including inherited `/Pages /Rotate`. */
+  rotation?: PdfRotation
 }
 
 export interface PdfNormalizedRect {
@@ -188,12 +190,19 @@ export interface PdfOpenResult {
   dirty: boolean
 }
 
+export interface PdfJournalState {
+  canUndo: boolean
+  canRedo: boolean
+  dirty: boolean
+}
+
 export interface PdfMutationResult {
   annotations: PdfAnnotationRecord[]
   pages?: PdfPageInfo[]
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
+  batchRolledBack?: boolean
 }
 
 export interface PdfAuxFontPayload {
@@ -514,6 +523,16 @@ export type PdfWorkerRequest =
       requestId: string
       documentId: string
       pageIndices: number[]
+      ephemeralThresholdBytes?: number
+    }
+  | {
+      type: 'extractPagesFromBuffer'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
+      pageIndices: number[]
+      encrypted?: boolean
+      password?: string
     }
   | {
       type: 'save'
@@ -538,7 +557,14 @@ export type PdfWorkerRequest =
       journalEpoch?: number
     }
   | {
-      type: 'undo' | 'redo' | 'beginBatch' | 'endBatch' | 'close'
+      type: 'undo'
+      requestId: string
+      documentId: string
+      discardRedo?: boolean
+      rollbackActiveBatch?: boolean
+    }
+  | {
+      type: 'redo' | 'beginBatch' | 'endBatch' | 'getJournalState' | 'close'
       requestId: string
       documentId: string
     }
@@ -560,6 +586,7 @@ export interface PdfStampPreviewResult {
 export interface PdfSaveResult {
   data: ArrayBuffer
   needsOptimization?: boolean
+  needsEphemeralExtract?: boolean
   encrypted?: boolean
   canUndo?: boolean
   canRedo?: boolean
@@ -725,12 +752,14 @@ function validPageInfo(page: unknown): boolean {
     && Number.isInteger(page.index)
     && Number.isFinite(page.width)
     && Number.isFinite(page.height)
+    && (page.rotation === undefined || page.rotation === 0 || page.rotation === 90 || page.rotation === 180 || page.rotation === 270)
 }
 
 export function isPdfMutationResult(value: unknown): value is PdfMutationResult {
   return record(value) && typeof value.canUndo === 'boolean' && typeof value.canRedo === 'boolean'
     && typeof value.dirty === 'boolean' && Array.isArray(value.annotations) && value.annotations.every(annotation)
     && (value.pages === undefined || (Array.isArray(value.pages) && value.pages.every(validPageInfo)))
+    && (value.batchRolledBack === undefined || typeof value.batchRolledBack === 'boolean')
 }
 
 function openResult(value: unknown): boolean {
@@ -813,8 +842,12 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
       && (value.checkpointed === undefined || typeof value.checkpointed === 'boolean')
       && (value.journalPosition === undefined || Number.isInteger(value.journalPosition))
       && (value.journalEpoch === undefined || Number.isInteger(value.journalEpoch))
-    case 'optimizeSavedPdf':
     case 'extractPages':
+      return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+        && (value.needsEphemeralExtract === undefined || typeof value.needsEphemeralExtract === 'boolean')
+        && (value.encrypted === undefined || typeof value.encrypted === 'boolean')
+    case 'optimizeSavedPdf':
+    case 'extractPagesFromBuffer':
       return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'searchText': return record(value)
@@ -845,6 +878,10 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'warmup': return record(value) && value.ready === true
     case 'trimStore': return record(value) && typeof value.trimmed === 'boolean'
     case 'beginBatch': return record(value) && value.active === true
+    case 'getJournalState': return record(value)
+      && typeof value.canUndo === 'boolean'
+      && typeof value.canRedo === 'boolean'
+      && typeof value.dirty === 'boolean'
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':
