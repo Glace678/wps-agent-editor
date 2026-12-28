@@ -19,12 +19,20 @@ export interface OpenDocumentState {
    * edits exist prior to a mid-session checkpoint or diverged undo branch so `dirty` remains `true`.
    */
   savedJournalPosition?: number | null
+  /** Monotonic epoch incremented on journal checkpoints and undo-branch divergence. */
+  journalEpoch?: number
   maxJournalSteps?: number
   saveCheckpointJournalSteps?: number
+  /** Active batch nesting depth; while > 0 automatic journal checkpoints are deferred until endBatch. */
+  journalCheckpointDeferDepth?: number
   fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>
   annotationPageById?: Map<string, number>
+  /** Cached document-wide selectable text probe state; invalidated on document mutations. */
+  hasSelectableText?: 'unknown' | boolean
+  /** Count of contiguous pages from index 0 already probed with no selectable text. */
+  selectableTextProbedThroughPage?: number
 }
 
 export interface WorkerResult {
