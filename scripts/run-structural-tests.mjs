@@ -121,6 +121,7 @@ export const STRUCTURAL_TESTS = [
   'test-modal-dialog-focus.mjs',
   'test-modal-shortcut-isolation.ts',
   'test-monaco-action-disposal.ts',
+  'test-monaco-slim-entry.mjs',
   'test-monaco-workers-and-text-history.ts',
   'test-multi-tables.ts',
   'test-native-dialogs.ts',
