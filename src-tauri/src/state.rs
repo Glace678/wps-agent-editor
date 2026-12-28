@@ -13,7 +13,19 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+
+pub const DOCUMENT_EXTERNAL_CHANGE_EVENT: &str = "document:external-change";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentExternalChangePayload {
+    pub path: String,
+    pub source_window: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
 
 pub(crate) const DATA_SCHEMA_VERSION: u32 = 1;
 const MAX_VERSIONED_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -95,6 +107,7 @@ pub struct AppState {
     startup_files: parking_lot::Mutex<StartupFileQueue>,
     pub current_files:
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
+    active_files: parking_lot::Mutex<HashMap<String, String>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
 }
 
@@ -139,6 +152,7 @@ impl AppState {
             recovery_notices,
             startup_files: parking_lot::Mutex::new(StartupFileQueue::default()),
             current_files: parking_lot::Mutex::new(HashMap::new()),
+            active_files: parking_lot::Mutex::new(HashMap::new()),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
         })
     }
@@ -157,17 +171,33 @@ impl AppState {
         window_label: &str,
         files: Vec<crate::files::models::GrantedPath>,
     ) {
-        let mut current = self.current_files.lock();
         if files.is_empty() {
-            current.remove(window_label);
+            self.current_files.lock().remove(window_label);
+            self.active_files.lock().remove(window_label);
             return;
         }
         let mut open_map = HashMap::with_capacity(files.len());
+        let mut sole_key = None;
         for granted in files {
             let key = simplified_canonical_key(Path::new(&granted.path));
+            sole_key = Some(key.clone());
             open_map.insert(key, granted);
         }
-        current.insert(window_label.to_owned(), open_map);
+        let mut active = self.active_files.lock();
+        if open_map.len() == 1 {
+            if let Some(key) = sole_key {
+                active.insert(window_label.to_owned(), key);
+            }
+        } else if active
+            .get(window_label)
+            .is_some_and(|key| !open_map.contains_key(key))
+        {
+            active.remove(window_label);
+        }
+        drop(active);
+        self.current_files
+            .lock()
+            .insert(window_label.to_owned(), open_map);
     }
 
     /// Compatibility helper for `documents_set_current_file`: merges `Some(file)`
@@ -178,16 +208,154 @@ impl AppState {
         window_label: &str,
         file: Option<crate::files::models::GrantedPath>,
     ) {
-        let mut current = self.current_files.lock();
         if let Some(granted) = file {
             let key = simplified_canonical_key(Path::new(&granted.path));
-            current
+            self.current_files
+                .lock()
                 .entry(window_label.to_owned())
                 .or_default()
-                .insert(key, granted);
+                .insert(key.clone(), granted);
+            self.active_files
+                .lock()
+                .insert(window_label.to_owned(), key);
         } else {
-            current.remove(window_label);
+            self.current_files.lock().remove(window_label);
+            self.active_files.lock().remove(window_label);
         }
+    }
+
+    /// Returns the normalized canonical path key of `window_label`'s active
+    /// document, if one is registered. Drops all internal synchronous locks
+    /// before returning so callers can safely `.await` afterwards.
+    pub fn active_document_path_key(&self, window_label: &str) -> Option<String> {
+        if let Some(key) = self.active_files.lock().get(window_label).cloned() {
+            if !key.is_empty() {
+                return Some(key);
+            }
+        }
+        let current = self.current_files.lock();
+        current.get(window_label).and_then(|open_files| {
+            if open_files.len() == 1 {
+                open_files
+                    .keys()
+                    .next()
+                    .filter(|key| !key.is_empty())
+                    .cloned()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Returns sorted labels of all other windows that currently have
+    /// `path_key` open in any tab.
+    pub fn peer_windows_with_path_key(&self, owner: &str, path_key: &str) -> Vec<String> {
+        if path_key.is_empty() {
+            return Vec::new();
+        }
+        let current = self.current_files.lock();
+        let mut peers = current
+            .iter()
+            .filter_map(|(other_owner, open_files)| {
+                if other_owner == owner {
+                    return None;
+                }
+                let matches = open_files.contains_key(path_key)
+                    || open_files.values().any(|granted| {
+                        let open_path = Path::new(&granted.path);
+                        let open_key = simplified_canonical_key(open_path);
+                        let open_raw = crate::files::path_key(dunce::simplified(open_path));
+                        open_key == path_key || open_raw == path_key
+                    });
+                matches.then(|| other_owner.clone())
+            })
+            .collect::<Vec<_>>();
+        drop(current);
+        peers.sort();
+        peers
+    }
+
+    /// Computes the normalized canonical path key for `path` and returns it
+    /// alongside sorted labels of all other windows that currently have `path`
+    /// open in any tab.
+    pub fn peer_windows_with_path(&self, owner: &str, path: &Path) -> (String, Vec<String>) {
+        let target_key = simplified_canonical_key(path);
+        let raw_key = crate::files::path_key(dunce::simplified(path));
+        let current = self.current_files.lock();
+        let mut peers = current
+            .iter()
+            .filter_map(|(other_owner, open_files)| {
+                if other_owner == owner {
+                    return None;
+                }
+                let matches = open_files.contains_key(&target_key)
+                    || open_files.contains_key(&raw_key)
+                    || open_files.values().any(|granted| {
+                        let open_path = Path::new(&granted.path);
+                        let open_key = simplified_canonical_key(open_path);
+                        let open_raw = crate::files::path_key(dunce::simplified(open_path));
+                        open_key == target_key || open_raw == target_key || open_key == raw_key
+                    });
+                matches.then(|| other_owner.clone())
+            })
+            .collect::<Vec<_>>();
+        drop(current);
+        peers.sort();
+        (target_key, peers)
+    }
+
+    /// Notifies every peer window that has `path_key` open via targeted
+    /// `emit_to` so peer windows can prompt for external change reload/diff
+    /// instead of silently overwriting.
+    pub fn notify_peer_windows_by_path_key(
+        &self,
+        window: &WebviewWindow,
+        path_key: &str,
+        source: &str,
+        action: Option<&str>,
+    ) -> usize {
+        let peers = self.peer_windows_with_path_key(window.label(), path_key);
+        emit_external_change_to_peers(
+            &peers,
+            DocumentExternalChangePayload {
+                path: path_key.to_owned(),
+                source_window: window.label().to_owned(),
+                source: source.to_owned(),
+                action: action.map(str::to_owned),
+            },
+            |peer, payload| {
+                window
+                    .app_handle()
+                    .emit_to(peer, DOCUMENT_EXTERNAL_CHANGE_EVENT, payload)
+                    .map_err(|error| error.to_string())
+            },
+        )
+    }
+
+    /// Notifies every peer window that has `path` open via targeted `emit_to`.
+    pub fn notify_peer_windows_by_path(
+        &self,
+        window: &WebviewWindow,
+        path: &Path,
+        source: &str,
+        action: Option<&str>,
+    ) -> usize {
+        let (path_key, peers) = self.peer_windows_with_path(window.label(), path);
+        emit_external_change_to_peers(
+            &peers,
+            DocumentExternalChangePayload {
+                path: path_key,
+                source_window: window.label().to_owned(),
+                source: source.to_owned(),
+                action: action.map(str::to_owned),
+            },
+            |peer, payload| {
+                window
+                    .app_handle()
+                    .emit_to(peer, DOCUMENT_EXTERNAL_CHANGE_EVENT, payload)
+                    .map_err(|error| error.to_string())
+            },
+        )
     }
 
     /// Returns `true` when another window currently has `path` open in any tab
@@ -264,6 +432,7 @@ impl AppState {
             let has_remaining = current.values().any(|files| !files.is_empty());
             (removed, remaining_keys, has_remaining)
         };
+        self.active_files.lock().remove(window_label);
         self.window_guard.lock().take_close_allowed(window_label);
 
         let has_remaining_windows =
@@ -362,6 +531,28 @@ impl AppState {
             }
         }
     }
+}
+
+pub(crate) fn emit_external_change_to_peers<F>(
+    peers: &[String],
+    payload: DocumentExternalChangePayload,
+    mut emit: F,
+) -> usize
+where
+    F: FnMut(&str, &DocumentExternalChangePayload) -> Result<(), String>,
+{
+    let mut notified = 0usize;
+    for peer in peers {
+        match emit(peer, &payload) {
+            Ok(()) => notified += 1,
+            Err(error) => {
+                log::debug!(
+                    "ignoring {DOCUMENT_EXTERNAL_CHANGE_EVENT} emit failure for peer {peer}: {error}"
+                );
+            }
+        }
+    }
+    notified
 }
 
 fn simplified_canonical_key(path: &Path) -> String {
@@ -1720,5 +1911,113 @@ mod tests {
         state.revoke_window("win-c");
         assert!(!state.is_file_open_in_other_window("win-a", &shared_bg));
         assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn active_document_path_key_and_peer_window_discovery_track_shared_documents() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let shared = temp.path().join("shared.docx");
+        let other = temp.path().join("other.docx");
+        std::fs::write(&shared, b"shared").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let shared_canonical = std::fs::canonicalize(&shared).unwrap();
+        let other_canonical = std::fs::canonicalize(&other).unwrap();
+        let expected_shared_key = simplified_canonical_key(&shared_canonical);
+
+        // No open files -> None.
+        assert_eq!(state.active_document_path_key("win-1"), None);
+
+        // Single file registered via set_window_open_files resolves as active.
+        state.set_window_open_files(
+            "win-1",
+            vec![GrantedPath {
+                path: shared_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-1".to_owned(),
+            }],
+        );
+        assert_eq!(
+            state.active_document_path_key("win-1").as_deref(),
+            Some(expected_shared_key.as_str())
+        );
+
+        // Multi-tab window with explicit current file tracks the active tab, while
+        // still being discovered as a peer for its background tab.
+        state.set_window_open_files(
+            "win-2",
+            vec![
+                GrantedPath {
+                    path: shared.to_string_lossy().into_owned(),
+                    grant_id: "g-2-shared".to_owned(),
+                },
+                GrantedPath {
+                    path: other_canonical.to_string_lossy().into_owned(),
+                    grant_id: "g-2-other".to_owned(),
+                },
+            ],
+        );
+        state.set_window_current_file(
+            "win-2",
+            Some(GrantedPath {
+                path: other_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-2-other".to_owned(),
+            }),
+        );
+        assert_eq!(
+            state.active_document_path_key("win-2"),
+            Some(simplified_canonical_key(&other_canonical))
+        );
+
+        // win-3 has only other.docx open -> must NOT be returned as a peer for shared.docx.
+        state.set_window_current_file(
+            "win-3",
+            Some(GrantedPath {
+                path: other_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-3-other".to_owned(),
+            }),
+        );
+
+        let peers_by_key = state.peer_windows_with_path_key("win-1", &expected_shared_key);
+        assert_eq!(peers_by_key, vec!["win-2".to_owned()]);
+
+        let (resolved_key, peers_by_path) = state.peer_windows_with_path("win-1", &shared);
+        assert_eq!(resolved_key, expected_shared_key);
+        assert_eq!(peers_by_path, vec!["win-2".to_owned()]);
+
+        // Closing win-2 removes it from peers and clears active_files.
+        state.revoke_window("win-2");
+        assert!(state
+            .peer_windows_with_path_key("win-1", &expected_shared_key)
+            .is_empty());
+        assert_eq!(state.active_document_path_key("win-2"), None);
+    }
+
+    #[test]
+    fn emit_external_change_to_peers_notifies_all_peers_and_tolerates_closed_peer_error() {
+        let peers = vec!["win-2".to_owned(), "win-3".to_owned(), "win-4".to_owned()];
+        let payload = DocumentExternalChangePayload {
+            path: "/ws/shared.docx".to_owned(),
+            source_window: "win-1".to_owned(),
+            source: "agent-write".to_owned(),
+            action: Some("replace_text".to_owned()),
+        };
+        let mut delivered = Vec::new();
+        let notified = emit_external_change_to_peers(&peers, payload.clone(), |peer, body| {
+            if peer == "win-3" {
+                return Err("window closed".to_owned());
+            }
+            delivered.push((peer.to_owned(), body.clone()));
+            Ok(())
+        });
+
+        assert_eq!(notified, 2);
+        assert_eq!(
+            delivered,
+            vec![
+                ("win-2".to_owned(), payload.clone()),
+                ("win-4".to_owned(), payload),
+            ]
+        );
     }
 }

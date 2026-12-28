@@ -334,6 +334,7 @@ pub async fn documents_save_binary(
             error
         );
     }
+    state.notify_peer_windows_by_path(&window, &path, "save-binary", None);
     Ok(save_document_response(history_warning))
 }
 
@@ -359,7 +360,7 @@ async fn encode_text_bounded_async(
         .map_err(|error| AppError::internal(format!("Text encoding task failed: {error}")))?
 }
 
-async fn save_text_with_grant(
+async fn save_text_with_grant_resolved(
     files: &crate::files::FileServices,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
     owner: &str,
@@ -367,7 +368,7 @@ async fn save_text_with_grant(
     grant_id: &str,
     text: String,
     encoding: String,
-) -> AppResult<Option<String>> {
+) -> AppResult<(Option<String>, PathBuf)> {
     let resolved = files
         .access
         .resolve(owner, path, grant_id, true, Some(false))?;
@@ -396,6 +397,22 @@ async fn save_text_with_grant(
             error
         );
     }
+    Ok((history_warning, resolved))
+}
+
+#[cfg(test)]
+async fn save_text_with_grant(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    text: String,
+    encoding: String,
+) -> AppResult<Option<String>> {
+    let (history_warning, _) =
+        save_text_with_grant_resolved(files, agent_runtime, owner, path, grant_id, text, encoding)
+            .await?;
     Ok(history_warning)
 }
 
@@ -408,7 +425,7 @@ pub async fn documents_save_text(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let history_warning = save_text_with_grant(
+    let (history_warning, resolved) = save_text_with_grant_resolved(
         &state.files,
         &state.agent_runtime,
         window.label(),
@@ -418,6 +435,7 @@ pub async fn documents_save_text(
         encoding,
     )
     .await?;
+    state.notify_peer_windows_by_path(&window, &resolved, "save-text", None);
     Ok(save_document_response(history_warning))
 }
 
