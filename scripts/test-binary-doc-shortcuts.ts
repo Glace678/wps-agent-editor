@@ -202,6 +202,7 @@ async function testUseBinaryDocShortcutsSaveAs(): Promise<void> {
     window: dom.window,
     document: dom.window.document,
     navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
     HTMLElement: dom.window.HTMLElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
