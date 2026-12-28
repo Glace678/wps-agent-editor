@@ -229,10 +229,10 @@ export function collectFortuneFrozen(worksheet: ExcelJS.Worksheet): Sheet['froze
   if (xSplit <= 0 && ySplit <= 0) return undefined
 
   const type = xSplit > 0 && ySplit > 0
-    ? 'both'
+    ? 'rangeBoth'
     : xSplit > 0
-      ? 'column'
-      : 'row'
+      ? 'rangeColumn'
+      : 'rangeRow'
   return {
     type,
     // Fortune wants the 0-based index of the LAST frozen row/column; Excel's

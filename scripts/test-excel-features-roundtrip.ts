@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import vm from 'node:vm'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import { defaultContext, execfunction, setCellValue, validateCellData } from '@fortune-sheet/core'
+import {
+  defaultContext,
+  deleteRowCol,
+  execfunction,
+  handleFreeze,
+  insertRowCol,
+  setCellValue,
+  validateCellData,
+} from '@fortune-sheet/core'
 import type { Cell, Context, Sheet } from '@fortune-sheet/core'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import {
@@ -2391,7 +2402,7 @@ async function assertWorksheetMetadataRoundtrip(): Promise<void> {
   assert.equal(reopened[0].showGridLines, undefined)
   assert.equal(reopened[1].showGridLines, 0)
   assert.equal(reopened[2].showGridLines, 0)
-  assert.deepEqual(reopened[2].frozen, { type: 'both', range: { row_focus: 1, column_focus: 0 } })
+  assert.deepEqual(reopened[2].frozen, { type: 'rangeBoth', range: { row_focus: 1, column_focus: 0 } })
 
   const hiddenFirstWb = new ExcelJS.Workbook()
   const hiddenWs = hiddenFirstWb.addWorksheet('HiddenFirst')
@@ -2657,6 +2668,213 @@ async function assertDateFormulaSerialsEdateAndXlsxRoundtrip(): Promise<void> {
   }
 }
 
+async function assertFrozenPaneRowColSyncAndFilterAxes() {
+  const buildFortuneContextForSheet = (sheet: Sheet): Context => {
+    const data = Array.from({ length: 12 }, (_, r) =>
+      Array.from({ length: 8 }, (_, c) => ({ v: `R${r}C${c}`, m: `R${r}C${c}` })),
+    )
+    const sheetWithData: Sheet = {
+      ...sheet,
+      id: sheet.id ?? 'sheet-frozen',
+      row: 12,
+      column: 8,
+      data,
+      config: { ...(sheet.config ?? {}) },
+    }
+    const ctx = defaultContext(null as never)
+    ctx.currentSheetId = sheetWithData.id!
+    ctx.luckysheetfile = [sheetWithData]
+    ctx.config = sheetWithData.config!
+    ctx.visibledatarow = Array.from({ length: 12 }, (_, i) => (i + 1) * 20)
+    ctx.visibledatacolumn = Array.from({ length: 8 }, (_, i) => (i + 1) * 80)
+    return ctx
+  }
+
+  // 1. XLSX import (xSplit=2, ySplit=3) -> rangeBoth(2, 1), insert/delete sync & re-export xSplit/ySplit
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('FrozenSync', {
+    views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }],
+  })
+  ws.getCell('A1').value = 'Header'
+  const importedBuf = asArrayBuffer(await wb.xlsx.writeBuffer() as ArrayBuffer | Uint8Array)
+  const importedSheets = await xlsxBufferToSheets(importedBuf)
+  assert.deepEqual(importedSheets[0].frozen, {
+    type: 'rangeBoth',
+    range: { row_focus: 2, column_focus: 1 },
+  })
+
+  const syncCtx = buildFortuneContextForSheet(importedSheets[0])
+  insertRowCol(syncCtx, {
+    type: 'row',
+    index: 1,
+    count: 2,
+    direction: 'lefttop',
+    id: syncCtx.currentSheetId,
+  })
+  assert.deepEqual(syncCtx.luckysheetfile[0].frozen, {
+    type: 'rangeBoth',
+    range: { row_focus: 4, column_focus: 1 },
+  })
+  insertRowCol(syncCtx, {
+    type: 'column',
+    index: 0,
+    count: 1,
+    direction: 'lefttop',
+    id: syncCtx.currentSheetId,
+  })
+  assert.deepEqual(syncCtx.luckysheetfile[0].frozen, {
+    type: 'rangeBoth',
+    range: { row_focus: 4, column_focus: 2 },
+  })
+  deleteRowCol(syncCtx, {
+    type: 'row',
+    start: 1,
+    end: 1,
+    id: syncCtx.currentSheetId,
+  })
+  assert.deepEqual(syncCtx.luckysheetfile[0].frozen, {
+    type: 'rangeBoth',
+    range: { row_focus: 3, column_focus: 2 },
+  })
+
+  const reExportedBuf = await sheetsToXlsxBuffer([syncCtx.luckysheetfile[0]])
+  const reExportedWb = new ExcelJS.Workbook()
+  await reExportedWb.xlsx.load(reExportedBuf as never)
+  const reExportedView = reExportedWb.getWorksheet('FrozenSync')?.views?.[0] as ExcelJS.WorksheetViewFrozen
+  assert.equal(reExportedView?.state, 'frozen')
+  assert.equal(reExportedView?.ySplit, 4)
+  assert.equal(reExportedView?.xSplit, 3)
+
+  // 2. handleFreeze("freeze-row-col") writes rangeBoth and syncs on row/column insertion
+  const toolbarCtx = buildFortuneContextForSheet({
+    name: 'ToolbarFreeze',
+    id: 'sheet-toolbar-freeze',
+    order: 0,
+    status: 1,
+    celldata: [],
+  })
+  toolbarCtx.luckysheet_select_save = [{
+    row: [2, 2],
+    column: [1, 1],
+    row_focus: 2,
+    column_focus: 1,
+  }]
+  handleFreeze(toolbarCtx, 'freeze-row-col')
+  assert.deepEqual(toolbarCtx.luckysheetfile[0].frozen, {
+    type: 'rangeBoth',
+    range: { row_focus: 2, column_focus: 1 },
+  })
+  insertRowCol(toolbarCtx, {
+    type: 'row',
+    index: 0,
+    count: 2,
+    direction: 'lefttop',
+    id: toolbarCtx.currentSheetId,
+  })
+  assert.deepEqual(toolbarCtx.luckysheetfile[0].frozen, {
+    type: 'rangeBoth',
+    range: { row_focus: 4, column_focus: 1 },
+  })
+
+  // 3. Deleting all frozen rows or columns degrades rangeBoth and clears single-axis freeze (no -1)
+  const degradeRowsCtx = buildFortuneContextForSheet({
+    name: 'DegradeRows',
+    id: 'sheet-degrade-rows',
+    order: 0,
+    status: 1,
+    frozen: { type: 'rangeBoth', range: { row_focus: 2, column_focus: 1 } },
+    celldata: [],
+  })
+  deleteRowCol(degradeRowsCtx, { type: 'row', start: 0, end: 2, id: degradeRowsCtx.currentSheetId })
+  assert.deepEqual(degradeRowsCtx.luckysheetfile[0].frozen, {
+    type: 'rangeColumn',
+    range: { row_focus: 0, column_focus: 1 },
+  })
+  deleteRowCol(degradeRowsCtx, { type: 'column', start: 0, end: 1, id: degradeRowsCtx.currentSheetId })
+  assert.equal(degradeRowsCtx.luckysheetfile[0].frozen, undefined)
+
+  const degradeColsCtx = buildFortuneContextForSheet({
+    name: 'DegradeCols',
+    id: 'sheet-degrade-cols',
+    order: 0,
+    status: 1,
+    frozen: { type: 'rangeBoth', range: { row_focus: 2, column_focus: 1 } },
+    celldata: [],
+  })
+  deleteRowCol(degradeColsCtx, { type: 'column', start: 0, end: 1, id: degradeColsCtx.currentSheetId })
+  assert.deepEqual(degradeColsCtx.luckysheetfile[0].frozen, {
+    type: 'rangeRow',
+    range: { row_focus: 2, column_focus: 0 },
+  })
+  deleteRowCol(degradeColsCtx, { type: 'row', start: 0, end: 2, id: degradeColsCtx.currentSheetId })
+  assert.equal(degradeColsCtx.luckysheetfile[0].frozen, undefined)
+
+  // Legacy non-range freeze without range object backfills on insert and clears cleanly on delete
+  const legacyRowCtx = buildFortuneContextForSheet({
+    name: 'LegacyRow',
+    id: 'sheet-legacy-row',
+    order: 0,
+    status: 1,
+    frozen: { type: 'row' },
+    celldata: [],
+  })
+  insertRowCol(legacyRowCtx, {
+    type: 'row',
+    index: 0,
+    count: 1,
+    direction: 'lefttop',
+    id: legacyRowCtx.currentSheetId,
+  })
+  assert.deepEqual(legacyRowCtx.luckysheetfile[0].frozen, {
+    type: 'row',
+    range: { row_focus: 1, column_focus: 0 },
+  })
+  deleteRowCol(legacyRowCtx, { type: 'row', start: 0, end: 1, id: legacyRowCtx.currentSheetId })
+  assert.equal(legacyRowCtx.luckysheetfile[0].frozen, undefined)
+
+  // 4. FilterOptions frozen axes resolution in both CJS and ESM bundles of @fortune-sheet/react
+  for (const relBundle of [
+    'node_modules/@fortune-sheet/react/dist/index.js',
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+  ]) {
+    const bundleText = readFileSync(path.resolve(process.cwd(), relBundle), 'utf8')
+    const fnMatch = bundleText.match(/var resolveFilterFrozenAxes = function resolveFilterFrozenAxes\(frozenState\) \{[\s\S]*?\n  \};/)
+    assert.ok(fnMatch, `resolveFilterFrozenAxes helper missing from ${relBundle}`)
+    const resolveAxes = vm.runInThisContext(`(function(){ ${fnMatch[0]}; return resolveFilterFrozenAxes; })()`) as (
+      frozenState: Sheet['frozen'],
+    ) => { frozenRows: number; frozenColumns: number }
+
+    assert.deepEqual(resolveAxes({ type: 'both', range: { row_focus: 2, column_focus: 1 } }), {
+      frozenRows: 2,
+      frozenColumns: 1,
+    })
+    assert.deepEqual(resolveAxes({ type: 'rangeBoth', range: { row_focus: 0, column_focus: 0 } }), {
+      frozenRows: 0,
+      frozenColumns: 0,
+    })
+    assert.deepEqual(resolveAxes({ type: 'rangeRow', range: { row_focus: 0, column_focus: 0 } }), {
+      frozenRows: 0,
+      frozenColumns: -1,
+    })
+    assert.deepEqual(resolveAxes({ type: 'rangeRow', range: { row_focus: 2, column_focus: 3 } }), {
+      frozenRows: 2,
+      frozenColumns: -1,
+    })
+    assert.deepEqual(resolveAxes({ type: 'rangeColumn', range: { row_focus: 0, column_focus: 0 } }), {
+      frozenRows: -1,
+      frozenColumns: 0,
+    })
+    assert.deepEqual(resolveAxes({ type: 'rangeColumn', range: { row_focus: 4, column_focus: 2 } }), {
+      frozenRows: -1,
+      frozenColumns: 2,
+    })
+    assert.deepEqual(resolveAxes({ type: 'row' }), { frozenRows: 0, frozenColumns: -1 })
+    assert.deepEqual(resolveAxes({ type: 'column' }), { frozenRows: -1, frozenColumns: 0 })
+    assert.deepEqual(resolveAxes({ type: 'both' }), { frozenRows: 0, frozenColumns: 0 })
+    assert.deepEqual(resolveAxes(undefined), { frozenRows: -1, frozenColumns: -1 })
+  }
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -2679,6 +2897,7 @@ async function main() {
   await assertWorksheetMetadataRoundtrip()
   await assertAutoFilterHardeningAndUnsupportedFilters()
   await assertDateFormulaSerialsEdateAndXlsxRoundtrip()
+  await assertFrozenPaneRowColSyncAndFilterAxes()
   console.log('Excel features round-trip passed')
 }
 

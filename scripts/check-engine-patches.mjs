@@ -206,7 +206,10 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined)')
       && content.includes('hasSheetData, dataRowCount, dataColCount, sheet.id')
       && content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;')
-      && content.includes('runToolbarCommand: function runToolbarCommand'),
+      && content.includes('runToolbarCommand: function runToolbarCommand')
+      && content.includes('function resolveFilterFrozenAxes(frozenState)')
+      && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
+      && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -241,7 +244,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('_dateResultSerials')
       && content.includes('cycleFormulaReferenceAnchorInEditor')
       && content.includes('kstr === "F2" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey')
-      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content),
+      && /if \(handled\) \{\r?\n\s*e\.preventDefault\(\);/.test(content)
+      && content.includes('var frozenRowFocus = frozen.range && frozen.range.row_focus != null ? frozen.range.row_focus : 0;')
+      && content.includes('var nextRowFocus = frozenRowFocus - (Math.min(end, frozenRowFocus) - start + 1);')
+      && content.includes('var nextColFocus = frozenColFocus - (Math.min(end, frozenColFocus) - start + 1);')
+      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
