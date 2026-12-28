@@ -4,6 +4,8 @@ use startup::awaiting_health_deadline;
 pub(crate) use startup::{mark_startup_healthy, record_startup, verify_rollback};
 #[cfg(test)]
 use startup::{transition_to_healthy, transition_to_started};
+#[cfg(test)]
+use transaction::PreparedTransactionGuard;
 mod storage_lock;
 use storage_lock::*;
 mod guardian;
@@ -836,8 +838,12 @@ impl Drop for MacosTreeProcess {
     fn drop(&mut self) {
         if self.suspended && !self.terminated && is_same_process(&self.identity) {
             if let Ok(pid) = libc::pid_t::try_from(self.identity.pid) {
-                unsafe {
-                    libc::kill(pid, libc::SIGCONT);
+                if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
+                    log::debug!(
+                        "SIGCONT resume failed for macOS rollback pid {}: {}",
+                        self.identity.pid,
+                        std::io::Error::last_os_error()
+                    );
                 }
             }
         }
@@ -949,8 +955,12 @@ struct WindowsTreeProcess {
 impl Drop for WindowsTreeProcess {
     fn drop(&mut self) {
         if self.suspended && !self.terminated {
-            unsafe {
-                NtResumeProcess(self.handle);
+            let status = unsafe { NtResumeProcess(self.handle) };
+            if status < 0 {
+                log::debug!(
+                    "NtResumeProcess failed for Windows rollback pid {} (NTSTATUS 0x{status:08x})",
+                    self.identity.pid
+                );
             }
         }
         unsafe {
@@ -982,7 +992,7 @@ fn cleanup_terminal_payloads(state_path: &Path, transaction_id: &str) -> AppResu
     {
         return Ok(false);
     }
-    remove_path(&state.backup_path)?;
+    remove_path(backup_cleanup_target(&state.backup_path))?;
     remove_path(&state.guardian_path)?;
     Ok(true)
 }

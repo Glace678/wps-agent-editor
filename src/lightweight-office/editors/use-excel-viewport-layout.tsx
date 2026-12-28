@@ -210,31 +210,6 @@ export function useExcelViewportLayout({
       }
     }
 
-    const handleNativeZoomKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
-
-      const zoomInPressed = event.key === '+'
-        || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
-      const zoomOutPressed = !zoomInPressed
-        && !event.shiftKey
-        && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')
-      const zoomResetPressed = !zoomInPressed
-        && !zoomOutPressed
-        && !event.shiftKey
-        && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')
-      if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
-
-      event.preventDefault()
-      event.stopPropagation()
-      if (zoomInPressed) {
-        triggerFortuneZoom(shell, 'zoomIn')
-      } else if (zoomOutPressed) {
-        triggerFortuneZoom(shell, 'zoomOut')
-      } else {
-        triggerFortuneZoom(shell, 'zoomReset')
-      }
-    }
-
     // 菜单缩放桥：in/out 点原生步进按钮；reset 直接应用 100% 并关闭下拉菜单（无论菜单是否已展开）。
     const disposeZoomBridge = registerDocumentZoomOverride({
       zoomIn: () => triggerFortuneZoom(shell, 'zoomIn'),
@@ -596,7 +571,6 @@ export function useExcelViewportLayout({
       capture: true,
       passive: false,
     })
-    shell.addEventListener('keydown', handleNativeZoomKeyDown, true)
     shell.addEventListener('keydown', handleDialogKeyDown, true)
     shell.addEventListener('click', handleDialogClick, true)
 
@@ -617,7 +591,6 @@ export function useExcelViewportLayout({
       if (toolbarShortcutLateB !== null) window.clearTimeout(toolbarShortcutLateB)
       if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer)
       shell.removeEventListener('wheel', handleNativeZoomWheel, true)
-      shell.removeEventListener('keydown', handleNativeZoomKeyDown, true)
       shell.removeEventListener('keydown', handleDialogKeyDown, true)
       shell.removeEventListener('click', handleDialogClick, true)
       disposeZoomBridge()

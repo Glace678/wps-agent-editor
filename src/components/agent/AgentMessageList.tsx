@@ -1,16 +1,24 @@
-import { memo } from 'react'
+import { memo, type CSSProperties } from 'react'
 import { Bot, Brain, Database, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { FileIcon } from '@/components/file-manager/FileIcon'
+import { useAgentStore } from '@/stores/agent.store'
 import type { ChatMessage } from '@/types/agent'
 import { AgentMarkdown } from './AgentMarkdown'
+import { DocumentProposalCard } from './DocumentProposalCard'
 
-type ListProps = { messages: ChatMessage[]; agentName: string; agentColor: string }
-type BubbleProps = Omit<ListProps, 'messages'> & { msg: ChatMessage; t: TranslationApi['t'] }
+type ListProps = { agentId?: string | null; messages: ChatMessage[]; agentName: string; agentColor: string }
+type BubbleProps = { agentName: string; agentColor: string; msg: ChatMessage; t: TranslationApi['t'] }
 
-export const AgentMessageList = memo(function AgentMessageList({ messages, agentName, agentColor }: ListProps) {
+export const AgentMessageList = memo(function AgentMessageList({ agentId, messages, agentName, agentColor }: ListProps) {
   const { t } = useTranslation()
+  const documentProposals = useAgentStore((state) => state.documentProposals)
+  const collaborationRunIds = useAgentStore((state) => state.collaborationRunIds)
+  const visibleProposals = documentProposals.filter((proposal) => {
+    if (proposal.runId && collaborationRunIds[proposal.runId]) return false
+    return !agentId || !proposal.agentId || proposal.agentId === agentId
+  })
   return (
     <>
       {messages.map((msg, index) => (
@@ -22,9 +30,17 @@ export const AgentMessageList = memo(function AgentMessageList({ messages, agent
           t={t}
         />
       ))}
+      {visibleProposals.map((proposal) => (
+        <DocumentProposalCard key={proposal.operationId} proposal={proposal} />
+      ))}
     </>
   )
 })
+
+const MESSAGE_BUBBLE_STYLE: CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: 'auto 88px',
+}
 
 // Stream updates replace just their target message. Finished rows retain their object identity.
 const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, t }: BubbleProps) {
@@ -37,10 +53,11 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
         'group flex flex-col',
         isUser ? 'items-end' : 'items-start',
       )}
+      style={MESSAGE_BUBBLE_STYLE}
     >
       <div
         className={cn(
-          'relative max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed transition-all shadow-xs',
+          'relative max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed transition-colors shadow-xs',
           isUser
             ? 'rounded-tr-xs bg-primary text-primary-foreground font-normal'
             : 'rounded-tl-xs border border-border/80 bg-card text-card-foreground',

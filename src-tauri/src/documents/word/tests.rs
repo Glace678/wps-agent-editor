@@ -1295,3 +1295,223 @@ fn vml_scan_sink_scans_discovered_custom_main_and_header_parts() {
         "custom header should avoid existing docPr ids 1 and 2: {hdr_xml}"
     );
 }
+
+fn with_utf8_bom(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(3 + bytes.len());
+    output.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    output.extend_from_slice(bytes);
+    output
+}
+
+#[test]
+fn utf8_bom_xml_parts_open_and_normalize_cleanly() {
+    let pkg_rels = with_utf8_bom(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+    );
+    let doc_rels = with_utf8_bom(
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/><Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#,
+    );
+    let document = with_utf8_bom(
+        format!(
+            r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1025" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"##
+        )
+        .as_bytes(),
+    );
+    let empty_settings = with_utf8_bom(
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="{WORD_NS}"/>"#)
+            .as_bytes(),
+    );
+
+    let source = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", &pkg_rels),
+        ("word/document.xml", &document),
+        ("word/_rels/document.xml.rels", &doc_rels),
+        ("word/settings.xml", &empty_settings),
+        ("word/media/image1.png", b"bom-image"),
+    ]);
+    let normalized = normalize_package(source).unwrap();
+    assert_eq!(normalized.normalized_legacy_image_count, 1);
+    assert_eq!(normalized.removed_underline_run_count, 1);
+    let xml = String::from_utf8(read_part(&normalized.data, "word/document.xml")).unwrap();
+    assert!(xml.contains("<w:drawing"));
+    assert!(!xml.contains("<w:pict"));
+    assert!(!xml.contains("<w:u"));
+
+    // BOM-prefixed settings.xml with w:ulTrailSpace and clean BOM-prefixed document.xml
+    let trail_settings = with_utf8_bom(
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace/></w:settings>"#
+        )
+        .as_bytes(),
+    );
+    let underline_only_doc = with_utf8_bom(
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}"><w:body><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:body></w:document>"#
+        )
+        .as_bytes(),
+    );
+    let preserved_source = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", &pkg_rels),
+        ("word/document.xml", &underline_only_doc),
+        ("word/_rels/document.xml.rels", &doc_rels),
+        ("word/settings.xml", &trail_settings),
+    ]);
+    let preserved = normalize_package(preserved_source.clone()).unwrap();
+    assert_eq!(preserved.removed_underline_run_count, 0);
+    assert_eq!(preserved.data, preserved_source);
+
+    // Double UTF-8 BOM must NOT be stripped and must fail with invalid-document
+    let double_bom_doc = with_utf8_bom(&underline_only_doc);
+    let double_bom_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", &double_bom_doc),
+    ]);
+    assert_eq!(
+        normalize_package(double_bom_pkg).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let double_bom_rels = with_utf8_bom(&pkg_rels);
+    let double_bom_rels_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", &double_bom_rels),
+        ("word/document.xml", &underline_only_doc),
+    ]);
+    assert_eq!(
+        normalize_package(double_bom_rels_pkg).unwrap_err().code,
+        "invalid-document"
+    );
+}
+
+#[test]
+fn prefixed_rels_resolve_main_settings_related_content_and_images() {
+    let custom_main = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body><w:p><w:r><w:pict><v:shape id="_x0000_i1060" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict></w:r></w:p><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p></w:body></w:document>"##
+    );
+    let custom_header = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:p><w:r><w:pict><v:shape id="_x0000_i1061" type="#_x0000_t75" style="width:48pt;height:24pt" stroked="f"><v:imagedata r:id="rIdHdrImg"/></v:shape></w:pict></w:r></w:p><w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">  </w:t></w:r></w:p></w:hdr>"##
+    );
+    let custom_settings = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="{WORD_NS}"><w:ulTrailSpace/></w:settings>"#
+    );
+    let pkg_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"><ns0:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="custom/MainBody.xml"/></ns0:Relationships>"#
+    );
+    let main_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"><ns0:Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/><ns0:Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="headers/CustomHdr.xml"/><ns0:Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="customSettings.xml"/></ns0:Relationships>"#
+    );
+    let hdr_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"><ns0:Relationship Id="rIdHdrImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></ns0:Relationships>"#
+    );
+
+    let source = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", pkg_rels.as_bytes()),
+        ("custom/MainBody.xml", custom_main.as_bytes()),
+        ("custom/_rels/MainBody.xml.rels", main_rels.as_bytes()),
+        ("custom/customSettings.xml", custom_settings.as_bytes()),
+        ("custom/headers/CustomHdr.xml", custom_header.as_bytes()),
+        (
+            "custom/headers/_rels/CustomHdr.xml.rels",
+            hdr_rels.as_bytes(),
+        ),
+        ("custom/media/image1.png", b"prefixed-rels-image"),
+    ]);
+
+    let normalized = normalize_package(source).unwrap();
+    // Both main doc and custom header VML images converted via prefixed .rels
+    assert_eq!(normalized.normalized_legacy_image_count, 2);
+    // Custom settings resolved via prefixed .rels preserved trailing underline spaces
+    assert_eq!(normalized.removed_underline_run_count, 0);
+
+    let main_xml = String::from_utf8(read_part(&normalized.data, "custom/MainBody.xml")).unwrap();
+    assert!(main_xml.contains("<w:drawing"));
+    assert!(!main_xml.contains("<w:pict"));
+    assert!(main_xml.contains("<w:u"));
+
+    let hdr_xml =
+        String::from_utf8(read_part(&normalized.data, "custom/headers/CustomHdr.xml")).unwrap();
+    assert!(hdr_xml.contains("<w:drawing"));
+    assert!(!hdr_xml.contains("<w:pict"));
+    assert!(hdr_xml.contains("<w:u"));
+}
+
+#[test]
+fn prefixed_rels_reject_external_targets_and_malformed_namespaces() {
+    let doc = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body/></w:document>"#);
+
+    let external_prefixed = format!(
+        r#"<?xml version="1.0"?><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"><ns0:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="https://example.com/doc.xml" TargetMode="External"/></ns0:Relationships>"#
+    );
+    let external_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", external_prefixed.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(external_pkg).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let wrong_ns_rels = br#"<?xml version="1.0"?><ns0:Relationships xmlns:ns0="http://example.com/wrong"><ns0:Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></ns0:Relationships>"#;
+    let wrong_pkg_rels = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", wrong_ns_rels),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(wrong_pkg_rels).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let wrong_doc_rels = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", doc.as_bytes()),
+        ("word/_rels/document.xml.rels", wrong_ns_rels),
+    ]);
+    assert_eq!(
+        normalize_package(wrong_doc_rels).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let wrong_child_ns = format!(
+        r#"<?xml version="1.0"?><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></ns0:Relationships>"#
+    );
+    let wrong_child_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", wrong_child_ns.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(wrong_child_pkg).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let dtd_rels = format!(
+        r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY x "boom">]><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"/>"#
+    );
+    let dtd_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", dtd_rels.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(dtd_pkg).unwrap_err().code,
+        "invalid-document"
+    );
+
+    let mismatched_tag_rels = format!(
+        r#"<?xml version="1.0"?><ns0:Relationships xmlns:ns0="{PACKAGE_RELATIONSHIPS_NS}"></ns0:Wrong>"#
+    );
+    let mismatched_pkg = package(&[
+        ("[Content_Types].xml", b"<Types/>"),
+        ("_rels/.rels", mismatched_tag_rels.as_bytes()),
+        ("word/document.xml", doc.as_bytes()),
+    ]);
+    assert_eq!(
+        normalize_package(mismatched_pkg).unwrap_err().code,
+        "invalid-document"
+    );
+}
