@@ -615,6 +615,7 @@ export function PdfViewer({
   >(null)
   const structureEditedRef = useRef(false)
   const focusPageInputRef = useRef<(() => void) | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
   const findInputRef = useRef<HTMLInputElement>(null)
   const findOpenRef = useRef(false)
   const findEpochRef = useRef(0)
@@ -2787,7 +2788,33 @@ export function PdfViewer({
     setCurrentPage(pageNumber)
   }, [])
 
+  const capturePreviousFocus = useCallback((candidate?: HTMLElement | null) => {
+    const active = candidate ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    if (
+      active
+      && (active.closest('[data-testid="pdf-find-bar"]') || active.matches('[data-testid="pdf-page-input"]'))
+    ) {
+      return
+    }
+    if (!active || active === document.body || active === document.documentElement) {
+      previousFocusRef.current = null
+      return
+    }
+    previousFocusRef.current = active
+  }, [])
+
+  const restorePreviousFocus = useCallback(() => {
+    const target = previousFocusRef.current
+    previousFocusRef.current = null
+    if (target && target.isConnected && target !== document.body && target !== document.documentElement) {
+      target.focus({ preventScroll: true })
+      if (document.activeElement === target) return
+    }
+    scrollRef.current?.focus({ preventScroll: true })
+  }, [])
+
   const openFind = useCallback(() => {
+    capturePreviousFocus()
     setFindOpen(true)
     findOpenRef.current = true
     const input = findInputRef.current
@@ -2800,9 +2827,10 @@ export function PdfViewer({
         findInputRef.current?.select()
       })
     }
-  }, [])
+  }, [capturePreviousFocus])
 
   const closeFind = useCallback(() => {
+    const wasOpen = findOpenRef.current
     findEpochRef.current += 1
     lastSearchQueryKeyRef.current = null
     clientRef.current?.cancelSearch?.()
@@ -2813,7 +2841,10 @@ export function PdfViewer({
     setFindActiveIndex(-1)
     setFindTruncated(false)
     setFindHasSelectableText(true)
-  }, [])
+    if (wasOpen) {
+      restorePreviousFocus()
+    }
+  }, [restorePreviousFocus])
 
   const toggleFind = useCallback(() => {
     if (findOpenRef.current) closeFind()
@@ -2893,6 +2924,7 @@ export function PdfViewer({
     rootRef,
     enabled: () => editModeRef.current,
     historyEnabled: () => editModeRef.current || canUndoEditRef.current || canRedoEditRef.current,
+    isFindOpen: () => findOpenRef.current,
     hasSelection: () => Boolean(selectedAnnotIdRef.current || selectedPageImageRef.current),
     clearSelection: () => { setSelectedAnnotationId(null); selectPageImage(null); setCurrentTool(null) },
     removeSelectedAnnotation, toggleBold, toggleItalic, toggleUnderline, redoEdit, undoEdit,
@@ -3119,7 +3151,10 @@ export function PdfViewer({
   const rotateBy = useCallback((degrees: 90 | 270) => {
     setRotation(value => ((value + degrees) % 360) as PdfRotation)
   }, [])
-  const focusPageInput = useCallback(() => focusPageInputRef.current?.(), [])
+  const focusPageInput = useCallback(() => {
+    capturePreviousFocus()
+    focusPageInputRef.current?.()
+  }, [capturePreviousFocus])
   const isFindOpen = useCallback(() => findOpenRef.current, [])
   usePdfViewShortcuts({
     rootRef,
@@ -3501,6 +3536,8 @@ export function PdfViewer({
           onExportPdf={() => runExport('pdf')}
           onExportPng={() => runExport('png')}
           onRegisterFocusPageInput={(focus) => { focusPageInputRef.current = focus }}
+          onPageInputFocus={capturePreviousFocus}
+          onCancelPageInput={restorePreviousFocus}
         />
       </div>
 
