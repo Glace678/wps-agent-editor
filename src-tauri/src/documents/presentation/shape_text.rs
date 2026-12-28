@@ -69,20 +69,20 @@ fn record_captured_paragraph_event(count: &mut usize) -> AppResult<()> {
 enum NamespaceBinding {
     Prefixed(String),
     Default,
-    Local(String),
+    Local(String, &'static str),
 }
 
 impl NamespaceBinding {
     fn tag(&self, local: &str) -> String {
         match self {
-            Self::Prefixed(prefix) | Self::Local(prefix) => format!("{prefix}:{local}"),
+            Self::Prefixed(prefix) | Self::Local(prefix, _) => format!("{prefix}:{local}"),
             Self::Default => local.to_owned(),
         }
     }
 
-    fn local_xmlns_attr(&self, namespace_uri: &str) -> String {
+    fn local_xmlns_attr(&self) -> String {
         match self {
-            Self::Local(prefix) => format!(" xmlns:{prefix}=\"{namespace_uri}\""),
+            Self::Local(prefix, namespace_uri) => format!(" xmlns:{prefix}=\"{namespace_uri}\""),
             Self::Prefixed(_) | Self::Default => String::new(),
         }
     }
@@ -92,6 +92,7 @@ impl NamespaceBinding {
 struct SlideNamespaces {
     presentation: NamespaceBinding,
     drawing: NamespaceBinding,
+    conformance: OoxmlConformance,
 }
 
 impl SlideNamespaces {
@@ -99,6 +100,7 @@ impl SlideNamespaces {
         Self {
             presentation: NamespaceBinding::Prefixed("p".to_owned()),
             drawing: NamespaceBinding::Prefixed("a".to_owned()),
+            conformance: OoxmlConformance::Transitional,
         }
     }
 }
@@ -155,6 +157,7 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
     let mut presentation_default = false;
     let mut drawing_prefixed = None::<String>;
     let mut drawing_default = false;
+    let mut conformance = OoxmlConformance::Transitional;
     let mut guard = XmlLoopGuard::new();
 
     loop {
@@ -172,6 +175,14 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
                                 reader.decoder(),
                             )
                             .map_err(xml_error)?;
+                        if matches!(
+                            value.as_ref(),
+                            STRICT_PRESENTATION_NS
+                                | STRICT_DRAWING_NS
+                                | STRICT_OFFICE_RELATIONSHIPS_NS
+                        ) {
+                            conformance = OoxmlConformance::Strict;
+                        }
                         if is_presentation_namespace(value.as_ref()) {
                             presentation_default = true;
                         } else if is_drawing_namespace(value.as_ref()) {
@@ -189,6 +200,14 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
                                 reader.decoder(),
                             )
                             .map_err(xml_error)?;
+                        if matches!(
+                            value.as_ref(),
+                            STRICT_PRESENTATION_NS
+                                | STRICT_DRAWING_NS
+                                | STRICT_OFFICE_RELATIONSHIPS_NS
+                        ) {
+                            conformance = OoxmlConformance::Strict;
+                        }
                         bound_prefixes.insert(prefix.clone());
                         if is_presentation_namespace(value.as_ref())
                             && (presentation_prefixed.is_none() || prefix == "p")
@@ -215,7 +234,7 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
     } else {
         let prefix = choose_unused_prefix("p", "pml", &bound_prefixes);
         bound_prefixes.insert(prefix.clone());
-        NamespaceBinding::Local(prefix)
+        NamespaceBinding::Local(prefix, conformance.presentation_ns())
     };
 
     let drawing = if let Some(prefix) = drawing_prefixed {
@@ -224,13 +243,267 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
         NamespaceBinding::Default
     } else {
         let prefix = choose_unused_prefix("a", "dml", &bound_prefixes);
-        NamespaceBinding::Local(prefix)
+        NamespaceBinding::Local(prefix, conformance.drawing_ns())
     };
 
     Ok(SlideNamespaces {
         presentation,
         drawing,
+        conformance,
     })
+}
+
+fn find_slide_notes_part(package: &Package<'_>, slide_path: &str) -> AppResult<Option<String>> {
+    let rels_path = relationships_part_name(slide_path);
+    let Some(rels_xml) = package.optional_part(&rels_path)? else {
+        return Ok(None);
+    };
+    for relationship in parse_relationships(rels_xml)? {
+        if !is_internal_target_mode(relationship.target_mode.as_deref())? {
+            continue;
+        }
+        if !relationship.relationship_type.ends_with("/notesSlide") {
+            continue;
+        }
+        let target = resolve_relationship_target(slide_path, &relationship.target)?;
+        if package.contains(&target) {
+            return Ok(Some(target));
+        }
+    }
+    Ok(None)
+}
+
+fn is_non_notes_body_placeholder(placeholder_type: Option<&str>) -> bool {
+    matches!(
+        placeholder_type,
+        Some("sldImg" | "sldNum" | "hdr" | "ftr" | "dt")
+    )
+}
+
+fn select_notes_body(shapes: &[ShapeInfo]) -> Option<&ShapeInfo> {
+    shapes
+        .iter()
+        .find(|shape| shape.has_text_body && shape.placeholder_type.as_deref() == Some("body"))
+        .or_else(|| {
+            shapes.iter().find(|shape| {
+                shape.has_text_body
+                    && !is_non_notes_body_placeholder(shape.placeholder_type.as_deref())
+            })
+        })
+}
+
+fn is_strict_ooxml_xml(xml: &[u8]) -> AppResult<bool> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    let mut guard = XmlLoopGuard::new();
+    loop {
+        let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
+        match event {
+            Event::Start(root) | Event::Empty(root) => {
+                for attribute in root.attributes() {
+                    let attribute = attribute.map_err(xml_error)?;
+                    let key = attribute.key.as_ref();
+                    if key == b"xmlns" || key.starts_with(b"xmlns:") {
+                        let value = attribute
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::default(),
+                                reader.decoder(),
+                            )
+                            .map_err(xml_error)?;
+                        if matches!(
+                            value.as_ref(),
+                            STRICT_PRESENTATION_NS
+                                | STRICT_DRAWING_NS
+                                | STRICT_OFFICE_RELATIONSHIPS_NS
+                        ) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
+fn next_notes_slide_path(package: &Package<'_>) -> AppResult<String> {
+    for index in 1..=MAX_ENTRIES {
+        let candidate = format!("ppt/notesSlides/notesSlide{index}.xml");
+        if !package.contains_ignore_ascii_case(&candidate)
+            && !package.contains_ignore_ascii_case(&relationships_part_name(&candidate))
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(invalid_presentation(
+        "Cannot allocate a new notesSlide part name",
+    ))
+}
+
+fn new_notes_slide_xml(notes: &str, strict: bool) -> AppResult<Vec<u8>> {
+    let presentation_ns = if strict {
+        STRICT_PRESENTATION_NS
+    } else {
+        PRESENTATION_NS
+    };
+    let drawing_ns = if strict {
+        STRICT_DRAWING_NS
+    } else {
+        DRAWING_NS
+    };
+    let rels_ns = if strict {
+        STRICT_OFFICE_RELATIONSHIPS_NS
+    } else {
+        OFFICE_RELATIONSHIPS_NS
+    };
+
+    let paragraphs = split_text_lines(notes)
+        .into_iter()
+        .map(|line| {
+            let sanitized = sanitize_xml_text(line);
+            let escaped = quick_xml::escape::escape(sanitized.as_ref());
+            format!("<a:p><a:r><a:t xml:space=\"preserve\">{escaped}</a:t></a:r></a:p>")
+        })
+        .collect::<String>();
+
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:notes xmlns:a=\"{drawing_ns}\" xmlns:r=\"{rels_ns}\" xmlns:p=\"{presentation_ns}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
+    );
+    let bytes = xml.into_bytes();
+    ensure_xml_limit(&bytes)?;
+    Ok(bytes)
+}
+
+fn new_relationships_xml(relationships: &[Relationship]) -> AppResult<Vec<u8>> {
+    let mut writer = Writer::new(Vec::with_capacity(256 + relationships.len() * 160));
+    writer
+        .get_mut()
+        .write_all(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">"
+            )
+            .as_bytes(),
+        )
+        .map_err(AppError::from)?;
+    for relationship in relationships {
+        write_relationship(&mut writer, relationship)?;
+    }
+    writer
+        .get_mut()
+        .write_all(b"</Relationships>")
+        .map_err(AppError::from)?;
+    let bytes = writer.into_inner();
+    ensure_xml_limit(&bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn update_slide_notes(
+    package: &mut Package<'_>,
+    slide_path: &str,
+    notes: &str,
+) -> AppResult<()> {
+    if let Some(notes_path) = find_slide_notes_part(package, slide_path)? {
+        let notes_xml = package.part(&notes_path)?.to_vec();
+        let shapes = parse_shapes(&notes_xml)?;
+        let updated = if let Some(body_shape) = select_notes_body(&shapes) {
+            rewrite_shape_text_by_index(&notes_xml, &[(body_shape.shape_index, notes.to_owned())])?
+        } else {
+            let mut ids = slide_drawing_ids(&notes_xml)?;
+            let id = ids
+                .allocate()
+                .ok_or_else(|| invalid_presentation("Shape ID space is full"))?;
+            append_text_shape(&notes_xml, id, "body", notes, 3_600_000)?
+        };
+        package.try_set_part(notes_path, updated)?;
+        return Ok(());
+    }
+
+    if notes.is_empty() {
+        return Ok(());
+    }
+
+    let strict = is_strict_ooxml_xml(package.part(slide_path)?)?
+        || is_strict_ooxml_xml(package.part(package.presentation_part())?)?;
+    let notes_path = next_notes_slide_path(package)?;
+    let notes_xml = new_notes_slide_xml(notes, strict)?;
+
+    let slide_rel_type = if strict {
+        STRICT_SLIDE_RELATIONSHIP_TYPE
+    } else {
+        SLIDE_RELATIONSHIP_TYPE
+    };
+    let notes_slide_rel_type = if strict {
+        STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE
+    } else {
+        NOTES_SLIDE_RELATIONSHIP_TYPE
+    };
+    let notes_master_rel_type = if strict {
+        STRICT_NOTES_MASTER_RELATIONSHIP_TYPE
+    } else {
+        NOTES_MASTER_RELATIONSHIP_TYPE
+    };
+
+    let mut notes_rels = vec![Relationship {
+        id: "rId1".to_owned(),
+        relationship_type: slide_rel_type.to_owned(),
+        target: relative_target(&notes_path, slide_path)?,
+        target_mode: None,
+    }];
+    if let Some(notes_master_path) = find_presentation_notes_master(package)? {
+        notes_rels.push(Relationship {
+            id: "rId2".to_owned(),
+            relationship_type: notes_master_rel_type.to_owned(),
+            target: relative_target(&notes_path, &notes_master_path)?,
+            target_mode: None,
+        });
+    }
+    let notes_rels_xml = new_relationships_xml(&notes_rels)?;
+
+    let slide_rels_path = relationships_part_name(slide_path);
+    let updated_slide_rels = if let Some(existing_rels_xml) = package
+        .optional_part(&slide_rels_path)?
+        .map(ToOwned::to_owned)
+    {
+        let existing = parse_relationships(&existing_rels_xml)?;
+        let rel_id = next_relationship_id(&existing);
+        let new_rel = Relationship {
+            id: rel_id,
+            relationship_type: notes_slide_rel_type.to_owned(),
+            target: relative_target(slide_path, &notes_path)?,
+            target_mode: None,
+        };
+        let modified = modify_relationships(
+            &existing_rels_xml,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[new_rel],
+        )?;
+        ensure_xml_limit(&modified)?;
+        modified
+    } else {
+        new_relationships_xml(&[Relationship {
+            id: "rId1".to_owned(),
+            relationship_type: notes_slide_rel_type.to_owned(),
+            target: relative_target(slide_path, &notes_path)?,
+            target_mode: None,
+        }])?
+    };
+
+    let updated_content_types = modify_content_types(
+        package.part(CONTENT_TYPES_PART)?,
+        &[],
+        &[(notes_path.clone(), NOTES_SLIDE_CONTENT_TYPE.to_owned())],
+    )?;
+    ensure_xml_limit(&updated_content_types)?;
+
+    package.try_set_part(notes_path.clone(), notes_xml)?;
+    package.try_set_part(relationships_part_name(&notes_path), notes_rels_xml)?;
+    package.try_set_part(slide_rels_path, updated_slide_rels)?;
+    package.try_set_part(CONTENT_TYPES_PART.to_owned(), updated_content_types)?;
+    Ok(())
 }
 
 pub(super) fn inspect_slide(
@@ -239,32 +512,171 @@ pub(super) fn inspect_slide(
 ) -> AppResult<PresentationSlideText> {
     let shapes = parse_shapes(package.part(slide_path)?)?;
     let (title, body) = select_title_and_body(&shapes);
+    let notes = if let Some(notes_path) = find_slide_notes_part(package, slide_path)? {
+        let notes_shapes = parse_shapes(package.part(&notes_path)?)?;
+        select_notes_body(&notes_shapes).map_or_else(String::new, |shape| shape.text.clone())
+    } else {
+        String::new()
+    };
     Ok(PresentationSlideText {
         title: title.map_or_else(String::new, |shape| shape.text.clone()),
         body: body.map_or_else(String::new, |shape| shape.text.clone()),
+        notes,
     })
+}
+
+fn resolve_namespace<'a>(resolved: &'a ResolveResult<'a>) -> Option<&'a str> {
+    match resolved {
+        ResolveResult::Bound(ns) => std::str::from_utf8(ns.as_ref()).ok(),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturedNamespace {
+    Drawing,
+    Presentation,
+    MarkupCompatibility,
+    Other,
+}
+
+impl CapturedNamespace {
+    fn from_resolved(resolved: &ResolveResult<'_>) -> Self {
+        match resolve_namespace(resolved) {
+            Some(ns) if is_drawing_namespace(ns) => Self::Drawing,
+            Some(ns) if is_presentation_namespace(ns) => Self::Presentation,
+            Some(ns) if is_markup_compatibility_namespace(ns) => Self::MarkupCompatibility,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CapturedEvent {
+    namespace: CapturedNamespace,
+    event: Event<'static>,
+}
+
+struct AltContentState {
+    saw_choice: bool,
+    element_depth: usize,
+}
+
+enum AltContentAction {
+    Continue,
+    SkipSubtree,
+}
+
+fn track_alt_content_start(
+    stack: &mut Vec<AltContentState>,
+    namespace: CapturedNamespace,
+    local: &[u8],
+) -> AltContentAction {
+    if namespace == CapturedNamespace::MarkupCompatibility {
+        if local == b"AlternateContent" {
+            stack.push(AltContentState {
+                saw_choice: false,
+                element_depth: 1,
+            });
+            return AltContentAction::Continue;
+        }
+        if let Some(top) = stack.last_mut() {
+            if top.element_depth == 1 {
+                if local == b"Choice" {
+                    if top.saw_choice {
+                        return AltContentAction::SkipSubtree;
+                    }
+                    top.saw_choice = true;
+                    top.element_depth += 1;
+                    return AltContentAction::Continue;
+                }
+                if local == b"Fallback" {
+                    if top.saw_choice {
+                        return AltContentAction::SkipSubtree;
+                    }
+                    top.element_depth += 1;
+                    return AltContentAction::Continue;
+                }
+            }
+        }
+    }
+    if let Some(top) = stack.last_mut() {
+        top.element_depth += 1;
+    }
+    AltContentAction::Continue
+}
+
+fn track_alt_content_empty(
+    stack: &mut [AltContentState],
+    namespace: CapturedNamespace,
+    local: &[u8],
+) {
+    if namespace == CapturedNamespace::MarkupCompatibility && local == b"Choice" {
+        if let Some(top) = stack.last_mut() {
+            if top.element_depth == 1 {
+                top.saw_choice = true;
+            }
+        }
+    }
+}
+
+fn track_alt_content_end(stack: &mut Vec<AltContentState>) {
+    if let Some(top) = stack.last_mut() {
+        top.element_depth = top.element_depth.saturating_sub(1);
+        if top.element_depth == 0 {
+            stack.pop();
+        }
+    }
 }
 
 pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
     ensure_xml_limit(xml)?;
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut shapes = Vec::new();
+    let mut next_shape_index = 0_usize;
     let mut current: Option<ShapeInfo> = None;
     let mut shape_depth = 0_usize;
     let mut in_text_body = false;
+    let mut paragraph_depth = 0_usize;
+    let mut ppr_depth = 0_usize;
     let mut in_text = false;
     let mut paragraphs: Vec<String> = Vec::new();
+    let mut alt_content_stack: Vec<AltContentState> = Vec::new();
+    let mut skip_alt_depth = 0_usize;
     let mut guard = XmlLoopGuard::new();
     loop {
-        let event = reader.read_event().map_err(xml_error)?;
+        let (resolved, event) = reader.read_resolved_event().map_err(xml_error)?;
+        let namespace = CapturedNamespace::from_resolved(&resolved);
         guard.observe(&event)?;
+        if skip_alt_depth > 0 {
+            match event {
+                Event::Start(_) => skip_alt_depth += 1,
+                Event::End(_) => skip_alt_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            continue;
+        }
         match event {
             Event::Start(event) => {
                 let qualified_name = event.name();
                 let name = local_name(qualified_name.as_ref());
-                if name == b"sp" && current.is_none() {
+                if matches!(
+                    track_alt_content_start(&mut alt_content_stack, namespace, name),
+                    AltContentAction::SkipSubtree
+                ) {
+                    skip_alt_depth = 1;
+                    continue;
+                }
+                if namespace == CapturedNamespace::Presentation
+                    && name == b"sp"
+                    && current.is_none()
+                {
+                    let shape_index = next_shape_index;
+                    next_shape_index += 1;
                     current = Some(ShapeInfo {
+                        shape_index,
                         id: String::new(),
                         placeholder_type: None,
                         text: String::new(),
@@ -272,45 +684,72 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     });
                     shape_depth = 1;
                     in_text_body = false;
+                    paragraph_depth = 0;
+                    ppr_depth = 0;
                     in_text = false;
                     paragraphs.clear();
                 } else if let Some(shape) = current.as_mut() {
                     shape_depth += 1;
-                    if name == b"cNvPr" && shape.id.is_empty() {
+                    if ppr_depth > 0 {
+                        ppr_depth += 1;
+                    } else if namespace == CapturedNamespace::Presentation
+                        && name == b"cNvPr"
+                        && shape.id.is_empty()
+                    {
                         shape.id = required_attribute(&event, b"id", reader.decoder())?;
-                    } else if name == b"ph" {
+                    } else if namespace == CapturedNamespace::Presentation && name == b"ph" {
                         shape.placeholder_type =
                             optional_attribute(&event, b"type", reader.decoder())?
                                 .or_else(|| Some("body".to_owned()));
-                    } else if name == b"txBody" {
+                    } else if namespace == CapturedNamespace::Presentation && name == b"txBody" {
                         shape.has_text_body = true;
                         in_text_body = true;
+                        paragraph_depth = 0;
+                        ppr_depth = 0;
                         paragraphs.clear();
-                    } else if name == b"p" && in_text_body {
-                        paragraphs.push(String::new());
-                    } else if name == b"t" && in_text_body {
-                        in_text = true;
-                    } else if name == b"br" && in_text_body {
-                        append_paragraph_text(&mut paragraphs, "\n");
+                    } else if in_text_body && namespace == CapturedNamespace::Drawing {
+                        if name == b"p" {
+                            paragraphs.push(String::new());
+                            paragraph_depth += 1;
+                        } else if name == b"pPr" && paragraph_depth > 0 {
+                            ppr_depth = 1;
+                        } else if name == b"t" {
+                            in_text = true;
+                        } else if name == b"br" {
+                            append_paragraph_text(&mut paragraphs, "\n");
+                        } else if name == b"tab" && paragraph_depth > 0 {
+                            append_paragraph_text(&mut paragraphs, "\t");
+                        }
                     }
                 }
             }
             Event::Empty(event) => {
+                let qualified_name = event.name();
+                let name = local_name(qualified_name.as_ref());
+                track_alt_content_empty(&mut alt_content_stack, namespace, name);
                 if let Some(shape) = current.as_mut() {
-                    let qualified_name = event.name();
-                    let name = local_name(qualified_name.as_ref());
-                    if name == b"cNvPr" && shape.id.is_empty() {
+                    if ppr_depth > 0 {
+                        continue;
+                    }
+                    if namespace == CapturedNamespace::Presentation
+                        && name == b"cNvPr"
+                        && shape.id.is_empty()
+                    {
                         shape.id = required_attribute(&event, b"id", reader.decoder())?;
-                    } else if name == b"ph" {
+                    } else if namespace == CapturedNamespace::Presentation && name == b"ph" {
                         shape.placeholder_type =
                             optional_attribute(&event, b"type", reader.decoder())?
                                 .or_else(|| Some("body".to_owned()));
-                    } else if name == b"txBody" {
+                    } else if namespace == CapturedNamespace::Presentation && name == b"txBody" {
                         shape.has_text_body = true;
-                    } else if name == b"p" && in_text_body {
-                        paragraphs.push(String::new());
-                    } else if name == b"br" && in_text_body {
-                        append_paragraph_text(&mut paragraphs, "\n");
+                    } else if in_text_body && namespace == CapturedNamespace::Drawing {
+                        if name == b"p" {
+                            paragraphs.push(String::new());
+                        } else if name == b"br" {
+                            append_paragraph_text(&mut paragraphs, "\n");
+                        } else if name == b"tab" && paragraph_depth > 0 {
+                            append_paragraph_text(&mut paragraphs, "\t");
+                        }
                     }
                 }
             }
@@ -336,17 +775,26 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                 }
             }
             Event::End(event) => {
+                track_alt_content_end(&mut alt_content_stack);
                 let qualified_name = event.name();
                 let name = local_name(qualified_name.as_ref());
                 if current.is_some() {
-                    if name == b"t" {
+                    if ppr_depth > 0 {
+                        ppr_depth -= 1;
+                    } else if namespace == CapturedNamespace::Drawing && name == b"t" {
                         in_text = false;
-                    } else if name == b"txBody" {
+                    } else if namespace == CapturedNamespace::Drawing
+                        && name == b"p"
+                        && paragraph_depth > 0
+                    {
+                        paragraph_depth -= 1;
+                    } else if namespace == CapturedNamespace::Presentation && name == b"txBody" {
                         if let Some(shape) = current.as_mut() {
                             shape.text = paragraphs.join("\n");
                         }
                         paragraphs.clear();
                         in_text_body = false;
+                        paragraph_depth = 0;
                     }
                     shape_depth = shape_depth.saturating_sub(1);
                     if shape_depth == 0 {
@@ -423,13 +871,13 @@ pub(super) fn select_title_and_body(
                     shape.placeholder_type.as_deref(),
                     Some("body" | "obj" | "subTitle")
                 )
-                && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
+                && title.map(|title| title.shape_index) != Some(shape.shape_index)
         })
         .or_else(|| {
             shapes.iter().find(|shape| {
                 shape.has_text_body
                     && !is_chrome_placeholder(shape.placeholder_type.as_deref())
-                    && title.map(|title| title.id.as_str()) != Some(shape.id.as_str())
+                    && title.map(|title| title.shape_index) != Some(shape.shape_index)
             })
         });
     (title, body)
@@ -462,29 +910,222 @@ fn slide_drawing_ids(xml: &[u8]) -> AppResult<NumericIds> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ShapeRect {
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) cx: u32,
+    pub(super) cy: u32,
+}
+
+fn scale_emu(value: u32, actual_dim: u32, default_dim: u32) -> u32 {
+    let scaled = (u64::from(value) * u64::from(actual_dim)) / u64::from(default_dim);
+    u32::try_from(scaled).unwrap_or(u32::MAX)
+}
+
+pub(super) fn fallback_text_rect(placeholder_type: &str, slide_size: SlideSize) -> ShapeRect {
+    let (default_y, default_cy) = if placeholder_type == "title" {
+        (300_000_u32, 800_000_u32)
+    } else {
+        (1_300_000_u32, 4_000_000_u32)
+    };
+    ShapeRect {
+        x: scale_emu(457_200, slide_size.cx, DEFAULT_SLIDE_CX),
+        y: scale_emu(default_y, slide_size.cy, DEFAULT_SLIDE_CY),
+        cx: scale_emu(8_229_600, slide_size.cx, DEFAULT_SLIDE_CX).max(1),
+        cy: scale_emu(default_cy, slide_size.cy, DEFAULT_SLIDE_CY).max(1),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlaceholderSpec {
+    pub(super) placeholder_type: Option<String>,
+    pub(super) idx: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SlideLayoutInfo {
+    pub(super) layout_type: Option<String>,
+    pub(super) title_placeholder: Option<PlaceholderSpec>,
+    pub(super) body_placeholder: Option<PlaceholderSpec>,
+    has_content_title: bool,
+    has_content_body: bool,
+}
+
+impl SlideLayoutInfo {
+    pub(super) fn is_content_layout(&self) -> bool {
+        if matches!(
+            self.layout_type.as_deref(),
+            Some("title" | "blank" | "secHead" | "titleOnly")
+        ) {
+            return false;
+        }
+        self.layout_type.as_deref() == Some("obj")
+            || (self.has_content_title && self.has_content_body)
+    }
+}
+
+pub(super) fn parse_slide_layout_info(xml: &[u8]) -> AppResult<SlideLayoutInfo> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut info = SlideLayoutInfo::default();
+    let mut fallback_title: Option<PlaceholderSpec> = None;
+    let mut fallback_body: Option<PlaceholderSpec> = None;
+    let mut shape_depth = 0_usize;
+    let mut alt_content_stack: Vec<AltContentState> = Vec::new();
+    let mut skip_alt_depth = 0_usize;
+    let mut guard = XmlLoopGuard::new();
+    loop {
+        let (resolved, event) = reader.read_resolved_event().map_err(xml_error)?;
+        let namespace = CapturedNamespace::from_resolved(&resolved);
+        guard.observe(&event)?;
+        if skip_alt_depth > 0 {
+            match event {
+                Event::Start(_) => skip_alt_depth += 1,
+                Event::End(_) => skip_alt_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::Start(event) => {
+                let qualified_name = event.name();
+                let name = local_name(qualified_name.as_ref());
+                if matches!(
+                    track_alt_content_start(&mut alt_content_stack, namespace, name),
+                    AltContentAction::SkipSubtree
+                ) {
+                    skip_alt_depth = 1;
+                    continue;
+                }
+                if namespace == CapturedNamespace::Presentation && name == b"sldLayout" {
+                    info.layout_type = optional_attribute_exact(&event, b"type", reader.decoder())?;
+                } else if namespace == CapturedNamespace::Presentation
+                    && name == b"sp"
+                    && shape_depth == 0
+                {
+                    shape_depth = 1;
+                } else if shape_depth > 0 {
+                    shape_depth += 1;
+                    if namespace == CapturedNamespace::Presentation && name == b"ph" {
+                        record_layout_placeholder(
+                            &mut info,
+                            &mut fallback_title,
+                            &mut fallback_body,
+                            optional_attribute_exact(&event, b"type", reader.decoder())?,
+                            optional_attribute_exact(&event, b"idx", reader.decoder())?,
+                        );
+                    }
+                }
+            }
+            Event::Empty(event) => {
+                let qualified_name = event.name();
+                let name = local_name(qualified_name.as_ref());
+                track_alt_content_empty(&mut alt_content_stack, namespace, name);
+                if namespace == CapturedNamespace::Presentation && name == b"sldLayout" {
+                    info.layout_type = optional_attribute_exact(&event, b"type", reader.decoder())?;
+                } else if shape_depth > 0
+                    && namespace == CapturedNamespace::Presentation
+                    && name == b"ph"
+                {
+                    record_layout_placeholder(
+                        &mut info,
+                        &mut fallback_title,
+                        &mut fallback_body,
+                        optional_attribute_exact(&event, b"type", reader.decoder())?,
+                        optional_attribute_exact(&event, b"idx", reader.decoder())?,
+                    );
+                }
+            }
+            Event::End(_) => {
+                track_alt_content_end(&mut alt_content_stack);
+                if shape_depth > 0 {
+                    shape_depth = shape_depth.saturating_sub(1);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if info.title_placeholder.is_none() {
+        info.title_placeholder = fallback_title;
+    }
+    if info.body_placeholder.is_none() {
+        info.body_placeholder = fallback_body;
+    }
+    Ok(info)
+}
+
+fn record_layout_placeholder(
+    info: &mut SlideLayoutInfo,
+    fallback_title: &mut Option<PlaceholderSpec>,
+    fallback_body: &mut Option<PlaceholderSpec>,
+    placeholder_type: Option<String>,
+    idx: Option<String>,
+) {
+    let spec = PlaceholderSpec {
+        placeholder_type,
+        idx,
+    };
+    match spec.placeholder_type.as_deref() {
+        Some("title") => {
+            info.has_content_title = true;
+            if info.title_placeholder.is_none() {
+                info.title_placeholder = Some(spec);
+            }
+        }
+        Some("ctrTitle") if fallback_title.is_none() => {
+            *fallback_title = Some(spec);
+        }
+        None | Some("body" | "obj") => {
+            info.has_content_body = true;
+            if info.body_placeholder.is_none() {
+                info.body_placeholder = Some(spec);
+            }
+        }
+        Some("subTitle") if fallback_body.is_none() => {
+            *fallback_body = Some(spec);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
 pub(super) fn update_slide_text(xml: &[u8], title: &str, body: &str) -> AppResult<Vec<u8>> {
+    update_slide_text_with_size(xml, title, body, SlideSize::default())
+}
+
+pub(super) fn update_slide_text_with_size(
+    xml: &[u8],
+    title: &str,
+    body: &str,
+    slide_size: SlideSize,
+) -> AppResult<Vec<u8>> {
     let shapes = parse_shapes(xml)?;
     let (title_shape, body_shape) = select_title_and_body(&shapes);
     let mut replacements = Vec::new();
     if let Some(shape) = title_shape {
-        replacements.push((shape.id.clone(), title.to_owned()));
+        replacements.push((shape.shape_index, title.to_owned()));
     }
     if let Some(shape) = body_shape {
-        replacements.push((shape.id.clone(), body.to_owned()));
+        replacements.push((shape.shape_index, body.to_owned()));
     }
-    let mut output = rewrite_shape_text(xml, &replacements)?;
+    let mut output = rewrite_shape_text_by_index(xml, &replacements)?;
     if title_shape.is_none() || body_shape.is_none() {
         // Pictures, graphic frames, connectors and groups also own cNvPr IDs, not just text shapes.
         let mut ids = slide_drawing_ids(xml)?;
-        for (missing, kind, text, y) in [
-            (title_shape.is_none(), "title", title, 300_000),
-            (body_shape.is_none(), "body", body, 1_300_000),
+        for (missing, kind, text) in [
+            (title_shape.is_none(), "title", title),
+            (body_shape.is_none(), "body", body),
         ] {
             if missing {
                 let id = ids
                     .allocate()
                     .ok_or_else(|| invalid_presentation("Shape ID space is full"))?;
-                output = append_text_shape(&output, id, kind, text, y)?;
+                let rect = fallback_text_rect(kind, slide_size);
+                output = append_text_shape_with_rect(&output, id, kind, text, rect)?;
             }
         }
     }
@@ -492,6 +1133,7 @@ pub(super) fn update_slide_text(xml: &[u8], title: &str, body: &str) -> AppResul
     Ok(output)
 }
 
+#[cfg(test)]
 pub(super) fn rewrite_shape_text(
     xml: &[u8],
     replacements: &[(String, String)],
@@ -499,23 +1141,49 @@ pub(super) fn rewrite_shape_text(
     if replacements.is_empty() {
         return Ok(xml.to_vec());
     }
+    let shapes = parse_shapes(xml)?;
+    let mut used_indices = HashSet::new();
+    let mut indexed = Vec::with_capacity(replacements.len());
+    for (id, text) in replacements {
+        if let Some(shape) = shapes
+            .iter()
+            .find(|shape| shape.id == *id && !used_indices.contains(&shape.shape_index))
+        {
+            used_indices.insert(shape.shape_index);
+            indexed.push((shape.shape_index, text.clone()));
+        }
+    }
+    rewrite_shape_text_by_index(xml, &indexed)
+}
+
+pub(super) fn rewrite_shape_text_by_index(
+    xml: &[u8],
+    replacements: &[(usize, String)],
+) -> AppResult<Vec<u8>> {
+    if replacements.is_empty() {
+        return Ok(xml.to_vec());
+    }
     ensure_xml_limit(xml)?;
     let namespaces = resolve_slide_namespaces(xml)?;
     let replacements = replacements.iter().cloned().collect::<HashMap<_, _>>();
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len()));
-    let mut shape_id = None::<String>;
+    let mut next_shape_index = 0_usize;
+    let mut current_shape_index = None::<usize>;
     let mut shape_depth = 0_usize;
     let mut in_text_body = false;
     let mut txbody_depth = 0_usize;
     let mut capturing_p_depth = 0_usize;
-    let mut current_p: Vec<Event<'static>> = Vec::new();
-    let mut captured_paragraphs: Vec<Vec<Event<'static>>> = Vec::new();
+    let mut current_p: Vec<CapturedEvent> = Vec::new();
+    let mut captured_paragraphs: Vec<Vec<CapturedEvent>> = Vec::new();
     let mut captured_paragraph_events = 0_usize;
+    let mut alt_content_stack: Vec<AltContentState> = Vec::new();
+    let mut passthrough_alt_depth = 0_usize;
     let mut guard = XmlLoopGuard::new();
     loop {
-        let event = reader.read_event().map_err(xml_error)?;
+        let (resolved, event) = reader.read_resolved_event().map_err(xml_error)?;
+        let namespace = CapturedNamespace::from_resolved(&resolved);
         guard.observe(&event)?;
         if capturing_p_depth > 0 {
             match event {
@@ -524,14 +1192,20 @@ pub(super) fn rewrite_shape_text(
                     txbody_depth += 1;
                     capturing_p_depth += 1;
                     record_captured_paragraph_event(&mut captured_paragraph_events)?;
-                    current_p.push(Event::Start(start.into_owned()));
+                    current_p.push(CapturedEvent {
+                        namespace,
+                        event: Event::Start(start.into_owned()),
+                    });
                 }
                 Event::End(end) => {
                     shape_depth = shape_depth.saturating_sub(1);
                     txbody_depth = txbody_depth.saturating_sub(1);
                     capturing_p_depth -= 1;
                     record_captured_paragraph_event(&mut captured_paragraph_events)?;
-                    current_p.push(Event::End(end.into_owned()));
+                    current_p.push(CapturedEvent {
+                        namespace,
+                        event: Event::End(end.into_owned()),
+                    });
                     if capturing_p_depth == 0 {
                         captured_paragraphs.push(std::mem::take(&mut current_p));
                     }
@@ -539,8 +1213,26 @@ pub(super) fn rewrite_shape_text(
                 Event::Eof => return Err(invalid_presentation("Unexpected end of slide XML")),
                 other => {
                     record_captured_paragraph_event(&mut captured_paragraph_events)?;
-                    current_p.push(other.into_owned());
+                    current_p.push(CapturedEvent {
+                        namespace,
+                        event: other.into_owned(),
+                    });
                 }
+            }
+            continue;
+        }
+        if passthrough_alt_depth > 0 {
+            match event {
+                Event::Start(start) => {
+                    passthrough_alt_depth += 1;
+                    writer.write_event(Event::Start(start)).map_err(xml_error)?;
+                }
+                Event::End(end) => {
+                    passthrough_alt_depth -= 1;
+                    writer.write_event(Event::End(end)).map_err(xml_error)?;
+                }
+                Event::Eof => break,
+                other => writer.write_event(other).map_err(xml_error)?,
             }
             continue;
         }
@@ -548,9 +1240,21 @@ pub(super) fn rewrite_shape_text(
             Event::Start(event) => {
                 let qualified_name = event.name();
                 let name = local_name(qualified_name.as_ref());
-                if name == b"sp" && shape_depth == 0 {
+                if shape_depth == 0
+                    && matches!(
+                        track_alt_content_start(&mut alt_content_stack, namespace, name),
+                        AltContentAction::SkipSubtree
+                    )
+                {
+                    passthrough_alt_depth = 1;
+                    writer.write_event(Event::Start(event)).map_err(xml_error)?;
+                    continue;
+                }
+                if namespace == CapturedNamespace::Presentation && name == b"sp" && shape_depth == 0
+                {
                     shape_depth = 1;
-                    shape_id = None;
+                    current_shape_index = Some(next_shape_index);
+                    next_shape_index += 1;
                     in_text_body = false;
                     txbody_depth = 0;
                     captured_paragraphs.clear();
@@ -559,23 +1263,26 @@ pub(super) fn rewrite_shape_text(
                 } else {
                     if shape_depth > 0 {
                         shape_depth += 1;
-                        if name == b"cNvPr" && shape_id.is_none() {
-                            shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
-                        }
                     }
                     if in_text_body {
                         txbody_depth += 1;
-                        if txbody_depth == 2 && name == b"p" {
+                        if txbody_depth == 2
+                            && namespace == CapturedNamespace::Drawing
+                            && name == b"p"
+                        {
                             capturing_p_depth = 1;
                             current_p.clear();
                             record_captured_paragraph_event(&mut captured_paragraph_events)?;
-                            current_p.push(Event::Start(event.into_owned()));
+                            current_p.push(CapturedEvent {
+                                namespace: CapturedNamespace::Drawing,
+                                event: Event::Start(event.into_owned()),
+                            });
                             continue;
                         }
-                    } else if name == b"txBody"
-                        && shape_id
-                            .as_ref()
-                            .is_some_and(|id| replacements.contains_key(id))
+                    } else if namespace == CapturedNamespace::Presentation
+                        && name == b"txBody"
+                        && current_shape_index
+                            .is_some_and(|index| replacements.contains_key(&index))
                     {
                         in_text_body = true;
                         txbody_depth = 1;
@@ -588,18 +1295,24 @@ pub(super) fn rewrite_shape_text(
             Event::Empty(event) => {
                 let qualified_name = event.name();
                 let name = local_name(qualified_name.as_ref());
-                if shape_depth > 0 && name == b"cNvPr" && shape_id.is_none() {
-                    shape_id = Some(required_attribute(&event, b"id", reader.decoder())?);
+                if shape_depth == 0 {
+                    track_alt_content_empty(&mut alt_content_stack, namespace, name);
                 }
-                if in_text_body && txbody_depth == 1 && name == b"p" {
-                    record_captured_paragraph_event(&mut captured_paragraph_events)?;
-                    captured_paragraphs.push(vec![Event::Empty(event.into_owned())]);
-                } else if name == b"txBody"
-                    && shape_id
-                        .as_ref()
-                        .is_some_and(|id| replacements.contains_key(id))
+                if in_text_body
+                    && txbody_depth == 1
+                    && namespace == CapturedNamespace::Drawing
+                    && name == b"p"
                 {
-                    let replacement = &replacements[shape_id.as_ref().expect("shape id")];
+                    record_captured_paragraph_event(&mut captured_paragraph_events)?;
+                    captured_paragraphs.push(vec![CapturedEvent {
+                        namespace: CapturedNamespace::Drawing,
+                        event: Event::Empty(event.into_owned()),
+                    }]);
+                } else if namespace == CapturedNamespace::Presentation
+                    && name == b"txBody"
+                    && current_shape_index.is_some_and(|index| replacements.contains_key(&index))
+                {
+                    let replacement = &replacements[&current_shape_index.expect("shape index")];
                     let element_name = String::from_utf8_lossy(event.name().as_ref()).into_owned();
                     writer
                         .write_event(Event::Start(event.to_owned()))
@@ -623,8 +1336,11 @@ pub(super) fn rewrite_shape_text(
                 let name = local_name(qualified_name.as_ref());
                 if in_text_body {
                     txbody_depth = txbody_depth.saturating_sub(1);
-                    if name == b"txBody" && txbody_depth == 0 {
-                        let replacement = &replacements[shape_id.as_ref().expect("shape id")];
+                    if namespace == CapturedNamespace::Presentation
+                        && name == b"txBody"
+                        && txbody_depth == 0
+                    {
+                        let replacement = &replacements[&current_shape_index.expect("shape index")];
                         write_rewritten_paragraphs(
                             &mut writer,
                             &captured_paragraphs,
@@ -640,8 +1356,11 @@ pub(super) fn rewrite_shape_text(
                 if shape_depth > 0 {
                     shape_depth -= 1;
                     if shape_depth == 0 {
-                        shape_id = None;
+                        current_shape_index = None;
+                        track_alt_content_end(&mut alt_content_stack);
                     }
+                } else {
+                    track_alt_content_end(&mut alt_content_stack);
                 }
                 writer.write_event(Event::End(event)).map_err(xml_error)?;
             }
@@ -663,9 +1382,127 @@ fn split_text_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
+fn sanitize_cloned_paragraph_template(template: &[CapturedEvent]) -> Vec<CapturedEvent> {
+    if matches!(
+        template,
+        [CapturedEvent {
+            event: Event::Empty(_),
+            ..
+        }]
+    ) {
+        return template.to_vec();
+    }
+    let mut sanitized = Vec::with_capacity(template.len());
+    let mut skip_depth = 0_usize;
+    let mut ppr_depth = 0_usize;
+    let mut in_kept_run = false;
+    let mut run_depth = 0_usize;
+    let mut kept_first_run = false;
+    let last_index = template.len().saturating_sub(1);
+
+    for (index, captured) in template.iter().enumerate() {
+        if index == 0 || index == last_index {
+            sanitized.push(captured.clone());
+            continue;
+        }
+        if skip_depth > 0 {
+            match &captured.event {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if ppr_depth > 0 {
+            match &captured.event {
+                Event::Start(_) => ppr_depth += 1,
+                Event::End(_) => ppr_depth -= 1,
+                _ => {}
+            }
+            sanitized.push(captured.clone());
+            continue;
+        }
+
+        match &captured.event {
+            Event::Start(start) => {
+                let qualified_name = start.name();
+                let name = local_name(qualified_name.as_ref());
+                if captured.namespace == CapturedNamespace::MarkupCompatibility
+                    && name == b"AlternateContent"
+                {
+                    skip_depth = 1;
+                } else if captured.namespace == CapturedNamespace::Drawing {
+                    match name {
+                        b"pPr" => {
+                            ppr_depth = 1;
+                            sanitized.push(captured.clone());
+                        }
+                        b"fld" | b"tab" | b"br" => {
+                            skip_depth = 1;
+                        }
+                        b"r" if !in_kept_run => {
+                            if !kept_first_run {
+                                kept_first_run = true;
+                                in_kept_run = true;
+                                run_depth = 1;
+                                sanitized.push(captured.clone());
+                            } else {
+                                skip_depth = 1;
+                            }
+                        }
+                        _ => {
+                            if in_kept_run {
+                                run_depth += 1;
+                            }
+                            sanitized.push(captured.clone());
+                        }
+                    }
+                } else {
+                    if in_kept_run {
+                        run_depth += 1;
+                    }
+                    sanitized.push(captured.clone());
+                }
+            }
+            Event::Empty(empty) => {
+                let qualified_name = empty.name();
+                let name = local_name(qualified_name.as_ref());
+                if captured.namespace == CapturedNamespace::MarkupCompatibility
+                    && name == b"AlternateContent"
+                {
+                    continue;
+                }
+                if captured.namespace == CapturedNamespace::Drawing
+                    && matches!(name, b"fld" | b"tab" | b"br")
+                {
+                    continue;
+                }
+                if captured.namespace == CapturedNamespace::Drawing && name == b"r" && !in_kept_run
+                {
+                    continue;
+                }
+                sanitized.push(captured.clone());
+            }
+            Event::End(_) => {
+                if in_kept_run {
+                    run_depth = run_depth.saturating_sub(1);
+                    if run_depth == 0 {
+                        in_kept_run = false;
+                    }
+                }
+                sanitized.push(captured.clone());
+            }
+            _ => {
+                sanitized.push(captured.clone());
+            }
+        }
+    }
+    sanitized
+}
+
 fn write_rewritten_paragraphs(
     writer: &mut Writer<Vec<u8>>,
-    captured_paragraphs: &[Vec<Event<'static>>],
+    captured_paragraphs: &[Vec<CapturedEvent>],
     replacement: &str,
     decoder: quick_xml::Decoder,
     drawing: &NamespaceBinding,
@@ -680,14 +1517,31 @@ fn write_rewritten_paragraphs(
         }
         return Ok(());
     }
+    let cloned_template = if lines.len() > captured_paragraphs.len() {
+        Some(sanitize_cloned_paragraph_template(
+            captured_paragraphs.last().expect("non-empty paragraphs"),
+        ))
+    } else {
+        None
+    };
     for (index, line) in lines.iter().enumerate() {
         let template = captured_paragraphs
             .get(index)
-            .unwrap_or_else(|| captured_paragraphs.last().expect("non-empty paragraphs"));
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| cloned_template.as_deref().expect("sanitized template"));
         write_paragraph_with_line(writer, template, line, decoder, drawing)?;
         ensure_xml_limit(writer.get_ref())?;
     }
     Ok(())
+}
+
+fn write_tab_element(writer: &mut Writer<Vec<u8>>, drawing: &NamespaceBinding) -> AppResult<()> {
+    let tab = drawing.tag("tab");
+    let xmlns = drawing.local_xmlns_attr();
+    writer
+        .get_mut()
+        .write_all(format!("<{tab}{xmlns}/>").as_bytes())
+        .map_err(AppError::from)
 }
 
 fn write_inline_text_run(
@@ -696,96 +1550,257 @@ fn write_inline_text_run(
     drawing: &NamespaceBinding,
 ) -> AppResult<()> {
     let sanitized = sanitize_xml_text(line);
-    let escaped = quick_xml::escape::escape(sanitized.as_ref());
     let r = drawing.tag("r");
     let t = drawing.tag("t");
-    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
-    writer
-        .get_mut()
-        .write_all(
-            format!("<{r}{xmlns}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>").as_bytes(),
-        )
-        .map_err(AppError::from)
+    let xmlns = drawing.local_xmlns_attr();
+    let segments: Vec<&str> = sanitized.as_ref().split('\t').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            write_tab_element(writer, drawing)?;
+        }
+        if segments.len() == 1 || !segment.is_empty() {
+            let escaped = quick_xml::escape::escape(*segment);
+            writer
+                .get_mut()
+                .write_all(
+                    format!("<{r}{xmlns}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>")
+                        .as_bytes(),
+                )
+                .map_err(AppError::from)?;
+        }
+    }
+    Ok(())
 }
 
-fn extract_preserved_field_affixes(events: &[Event<'static>]) -> AppResult<(String, String)> {
-    let mut leading = String::new();
-    let mut trailing = String::new();
-    let mut saw_editable_text = false;
+struct ParagraphFieldLayout {
+    field_texts: Vec<String>,
+    slot_has_editable: Vec<bool>,
+}
+
+fn extract_paragraph_field_layout(events: &[CapturedEvent]) -> AppResult<ParagraphFieldLayout> {
+    let mut field_texts: Vec<String> = Vec::new();
+    let mut slot_has_editable: Vec<bool> = vec![false];
     let mut fld_depth = 0_usize;
+    let mut alt_content_depth = 0_usize;
+    let mut ppr_depth = 0_usize;
     let mut in_text = false;
-    for event in events {
-        match event {
+
+    for captured in events {
+        if alt_content_depth > 0 {
+            match &captured.event {
+                Event::Start(_) => alt_content_depth += 1,
+                Event::End(_) => alt_content_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if ppr_depth > 0 {
+            match &captured.event {
+                Event::Start(_) => ppr_depth += 1,
+                Event::End(_) => ppr_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        match &captured.event {
             Event::Start(start) => {
                 let qualified_name = start.name();
                 let name = local_name(qualified_name.as_ref());
-                if name == b"fld" {
-                    fld_depth += 1;
-                } else if fld_depth > 0 && name == b"t" {
-                    in_text = true;
-                } else if fld_depth == 0 && name == b"t" {
-                    saw_editable_text = true;
+                if captured.namespace == CapturedNamespace::MarkupCompatibility
+                    && name == b"AlternateContent"
+                {
+                    alt_content_depth = 1;
+                } else if captured.namespace == CapturedNamespace::Drawing {
+                    if name == b"pPr" && fld_depth == 0 {
+                        ppr_depth = 1;
+                    } else if name == b"fld" {
+                        if fld_depth == 0 {
+                            field_texts.push(String::new());
+                            slot_has_editable.push(false);
+                        }
+                        fld_depth += 1;
+                    } else if fld_depth > 0 && name == b"t" {
+                        in_text = true;
+                    } else if fld_depth == 0 && name == b"t" {
+                        if let Some(slot) = slot_has_editable.last_mut() {
+                            *slot = true;
+                        }
+                    }
                 }
             }
             Event::Empty(empty) => {
                 let qualified_name = empty.name();
                 let name = local_name(qualified_name.as_ref());
-                if fld_depth == 0 && name == b"t" {
-                    saw_editable_text = true;
+                if captured.namespace == CapturedNamespace::Drawing {
+                    if fld_depth == 0 && name == b"fld" {
+                        field_texts.push(String::new());
+                        slot_has_editable.push(false);
+                    } else if fld_depth == 0 && name == b"t" {
+                        if let Some(slot) = slot_has_editable.last_mut() {
+                            *slot = true;
+                        }
+                    }
                 }
             }
             Event::End(end) if fld_depth > 0 => {
                 let qualified_name = end.name();
                 let name = local_name(qualified_name.as_ref());
-                if name == b"t" {
-                    in_text = false;
-                } else if name == b"fld" {
-                    fld_depth -= 1;
-                    if fld_depth == 0 {
+                if captured.namespace == CapturedNamespace::Drawing {
+                    if name == b"t" {
                         in_text = false;
+                    } else if name == b"fld" {
+                        fld_depth -= 1;
+                        if fld_depth == 0 {
+                            in_text = false;
+                        }
                     }
                 }
             }
             Event::Text(text) if fld_depth > 0 && in_text => {
                 let decoded = text.decode().map_err(xml_error)?;
                 let unescaped = quick_xml::escape::unescape(&decoded).map_err(xml_error)?;
-                if saw_editable_text {
-                    trailing.push_str(unescaped.as_ref());
-                } else {
-                    leading.push_str(unescaped.as_ref());
+                if let Some(field) = field_texts.last_mut() {
+                    field.push_str(unescaped.as_ref());
                 }
             }
             Event::CData(cdata) if fld_depth > 0 && in_text => {
                 let decoded = cdata.decode().map_err(xml_error)?;
-                if saw_editable_text {
-                    trailing.push_str(decoded.as_ref());
-                } else {
-                    leading.push_str(decoded.as_ref());
+                if let Some(field) = field_texts.last_mut() {
+                    field.push_str(decoded.as_ref());
                 }
             }
             Event::GeneralRef(gref) if fld_depth > 0 && in_text => {
                 let decoded = decode_general_ref(gref)?;
-                if saw_editable_text {
-                    trailing.push_str(&decoded);
-                } else {
-                    leading.push_str(&decoded);
+                if let Some(field) = field_texts.last_mut() {
+                    field.push_str(&decoded);
                 }
             }
             _ => {}
         }
     }
-    Ok((leading, trailing))
+    Ok(ParagraphFieldLayout {
+        field_texts,
+        slot_has_editable,
+    })
+}
+
+fn distribute_line_across_field_slots<'a>(
+    line: &'a str,
+    layout: &ParagraphFieldLayout,
+) -> Vec<&'a str> {
+    let field_count = layout.field_texts.len();
+    if field_count == 0 {
+        return vec![line];
+    }
+
+    let mut slots = vec![""; field_count + 1];
+    let mut rest = line;
+    let mut start_field = 0_usize;
+
+    while start_field < field_count && !layout.slot_has_editable[start_field] {
+        let field_text = layout.field_texts[start_field].as_str();
+        if !field_text.is_empty() {
+            rest = rest.strip_prefix(field_text).unwrap_or(rest);
+        }
+        start_field += 1;
+    }
+
+    let mut end_field = field_count;
+    while end_field > start_field && !layout.slot_has_editable[end_field] {
+        let field_text = layout.field_texts[end_field - 1].as_str();
+        if !field_text.is_empty() {
+            rest = rest.strip_suffix(field_text).unwrap_or(rest);
+        }
+        end_field -= 1;
+    }
+
+    if start_field == end_field {
+        slots[start_field] = rest;
+        return slots;
+    }
+
+    let mut cursor = rest;
+    let mut matched = Vec::with_capacity(end_field - start_field + 1);
+    let mut all_matched = true;
+    for field_text in &layout.field_texts[start_field..end_field] {
+        if field_text.is_empty() {
+            matched.push("");
+        } else if let Some(pos) = cursor.find(field_text.as_str()) {
+            matched.push(&cursor[..pos]);
+            cursor = &cursor[pos + field_text.len()..];
+        } else {
+            all_matched = false;
+            break;
+        }
+    }
+
+    if all_matched {
+        matched.push(cursor);
+        for (offset, segment) in matched.into_iter().enumerate() {
+            slots[start_field + offset] = segment;
+        }
+    } else {
+        slots[start_field] = rest;
+    }
+    slots
+}
+
+fn write_slot_text_in_t_element(
+    writer: &mut Writer<Vec<u8>>,
+    t_start: &BytesStart<'_>,
+    slot_text: &str,
+    current_r_start: Option<&BytesStart<'_>>,
+    current_r_pr: &[Event<'static>],
+    decoder: quick_xml::Decoder,
+    drawing: &NamespaceBinding,
+) -> AppResult<()> {
+    let t_tag_name = String::from_utf8_lossy(t_start.name().as_ref()).into_owned();
+    let preserved_t = replace_attribute(t_start, b"xml:space", "preserve", decoder)?;
+    let segments: Vec<&str> = slot_text.split('\t').collect();
+    for (seg_idx, segment) in segments.iter().enumerate() {
+        if seg_idx > 0 {
+            if let Some(r_start) = current_r_start {
+                let r_tag_name = String::from_utf8_lossy(r_start.name().as_ref()).into_owned();
+                writer
+                    .write_event(Event::End(BytesEnd::new(r_tag_name)))
+                    .map_err(xml_error)?;
+                write_tab_element(writer, drawing)?;
+                writer
+                    .write_event(Event::Start(r_start.clone()))
+                    .map_err(xml_error)?;
+                for rpr_event in current_r_pr {
+                    writer.write_event(rpr_event.clone()).map_err(xml_error)?;
+                }
+            } else {
+                write_tab_element(writer, drawing)?;
+            }
+        }
+        writer
+            .write_event(Event::Start(preserved_t.clone()))
+            .map_err(xml_error)?;
+        writer
+            .write_event(Event::Text(BytesText::new(segment)))
+            .map_err(xml_error)?;
+        writer
+            .write_event(Event::End(BytesEnd::new(t_tag_name.clone())))
+            .map_err(xml_error)?;
+    }
+    Ok(())
 }
 
 fn write_paragraph_with_line(
     writer: &mut Writer<Vec<u8>>,
-    events: &[Event<'static>],
+    events: &[CapturedEvent],
     line: &str,
     decoder: quick_xml::Decoder,
     drawing: &NamespaceBinding,
 ) -> AppResult<()> {
     let sanitized_line = sanitize_xml_text(line);
-    if let [Event::Empty(empty)] = events {
+    if let [CapturedEvent {
+        event: Event::Empty(empty),
+        ..
+    }] = events
+    {
         if sanitized_line.is_empty() {
             return writer
                 .write_event(Event::Empty(empty.clone()))
@@ -801,24 +1816,22 @@ fn write_paragraph_with_line(
             .map_err(xml_error);
     }
 
-    let (field_prefix, field_suffix) = extract_preserved_field_affixes(events)?;
-    let mut effective_line = sanitized_line.as_ref();
-    if !field_prefix.is_empty() {
-        effective_line = effective_line
-            .strip_prefix(field_prefix.as_str())
-            .unwrap_or(effective_line);
-    }
-    if !field_suffix.is_empty() {
-        effective_line = effective_line
-            .strip_suffix(field_suffix.as_str())
-            .unwrap_or(effective_line);
-    }
+    let layout = extract_paragraph_field_layout(events)?;
+    let slots = distribute_line_across_field_slots(sanitized_line.as_ref(), &layout);
+    let mut slot_written = vec![false; slots.len()];
+    let mut slot_index = 0_usize;
 
-    let mut wrote_text = false;
     let mut skip_depth = 0_usize;
     let mut fld_depth = 0_usize;
+    let mut alt_content_depth = 0_usize;
+    let mut ppr_depth = 0_usize;
+    let mut current_r_start: Option<BytesStart<'static>> = None;
+    let mut current_r_pr: Vec<Event<'static>> = Vec::new();
+    let mut rpr_depth = 0_usize;
     let last_index = events.len().saturating_sub(1);
-    for (index, event) in events.iter().enumerate() {
+
+    for (index, captured) in events.iter().enumerate() {
+        let event = &captured.event;
         if skip_depth > 0 {
             match event {
                 Event::Start(_) => skip_depth += 1,
@@ -827,38 +1840,172 @@ fn write_paragraph_with_line(
             }
             continue;
         }
+        if alt_content_depth > 0 {
+            match event {
+                Event::Start(_) => alt_content_depth += 1,
+                Event::End(_) => alt_content_depth -= 1,
+                _ => {}
+            }
+            writer.write_event(event.clone()).map_err(xml_error)?;
+            continue;
+        }
+        if ppr_depth > 0 {
+            match event {
+                Event::Start(_) => ppr_depth += 1,
+                Event::End(_) => ppr_depth -= 1,
+                _ => {}
+            }
+            writer.write_event(event.clone()).map_err(xml_error)?;
+            continue;
+        }
+        if fld_depth > 0 {
+            match event {
+                Event::Start(start)
+                    if captured.namespace == CapturedNamespace::Drawing
+                        && local_name(start.name().as_ref()) == b"fld" =>
+                {
+                    fld_depth += 1;
+                }
+                Event::End(end)
+                    if captured.namespace == CapturedNamespace::Drawing
+                        && local_name(end.name().as_ref()) == b"fld" =>
+                {
+                    fld_depth -= 1;
+                    if fld_depth == 0 {
+                        slot_index += 1;
+                    }
+                }
+                _ => {}
+            }
+            writer.write_event(event.clone()).map_err(xml_error)?;
+            continue;
+        }
+
         match event {
-            Event::Start(start) if local_name(start.name().as_ref()) == b"fld" => {
-                fld_depth += 1;
+            Event::Start(start)
+                if captured.namespace == CapturedNamespace::MarkupCompatibility
+                    && local_name(start.name().as_ref()) == b"AlternateContent" =>
+            {
+                alt_content_depth = 1;
                 writer
                     .write_event(Event::Start(start.clone()))
                     .map_err(xml_error)?;
             }
-            Event::End(end) if fld_depth > 0 => {
-                if local_name(end.name().as_ref()) == b"fld" {
-                    fld_depth -= 1;
+            Event::Empty(empty)
+                if captured.namespace == CapturedNamespace::MarkupCompatibility
+                    && local_name(empty.name().as_ref()) == b"AlternateContent" =>
+            {
+                writer
+                    .write_event(Event::Empty(empty.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::Start(start)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(start.name().as_ref()) == b"pPr" =>
+            {
+                ppr_depth = 1;
+                writer
+                    .write_event(Event::Start(start.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::Start(start)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(start.name().as_ref()) == b"fld" =>
+            {
+                if !slot_written[slot_index] && !slots[slot_index].is_empty() {
+                    write_inline_text_run(writer, slots[slot_index], drawing)?;
+                    slot_written[slot_index] = true;
                 }
+                fld_depth = 1;
+                writer
+                    .write_event(Event::Start(start.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::Empty(empty)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(empty.name().as_ref()) == b"fld" =>
+            {
+                if !slot_written[slot_index] && !slots[slot_index].is_empty() {
+                    write_inline_text_run(writer, slots[slot_index], drawing)?;
+                    slot_written[slot_index] = true;
+                }
+                writer
+                    .write_event(Event::Empty(empty.clone()))
+                    .map_err(xml_error)?;
+                slot_index += 1;
+            }
+            Event::Start(start)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(start.name().as_ref()) == b"r" =>
+            {
+                current_r_start = Some(start.clone());
+                current_r_pr.clear();
+                rpr_depth = 0;
+                writer
+                    .write_event(Event::Start(start.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::End(end)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(end.name().as_ref()) == b"r" =>
+            {
+                current_r_start = None;
+                current_r_pr.clear();
+                rpr_depth = 0;
                 writer
                     .write_event(Event::End(end.clone()))
                     .map_err(xml_error)?;
             }
-            other if fld_depth > 0 => {
+            Event::Start(start)
+                if current_r_start.is_some()
+                    && (rpr_depth > 0
+                        || (captured.namespace == CapturedNamespace::Drawing
+                            && local_name(start.name().as_ref()) == b"rPr")) =>
+            {
+                rpr_depth += 1;
+                current_r_pr.push(Event::Start(start.clone()));
+                writer
+                    .write_event(Event::Start(start.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::Empty(empty)
+                if current_r_start.is_some()
+                    && (rpr_depth > 0
+                        || (captured.namespace == CapturedNamespace::Drawing
+                            && local_name(empty.name().as_ref()) == b"rPr")) =>
+            {
+                current_r_pr.push(Event::Empty(empty.clone()));
+                writer
+                    .write_event(Event::Empty(empty.clone()))
+                    .map_err(xml_error)?;
+            }
+            Event::End(end) if rpr_depth > 0 => {
+                rpr_depth -= 1;
+                current_r_pr.push(Event::End(end.clone()));
+                writer
+                    .write_event(Event::End(end.clone()))
+                    .map_err(xml_error)?;
+            }
+            other if rpr_depth > 0 => {
+                current_r_pr.push(other.clone());
                 writer.write_event(other.clone()).map_err(xml_error)?;
             }
-            Event::Start(start) if local_name(start.name().as_ref()) == b"t" => {
+            Event::Start(start)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(start.name().as_ref()) == b"t" =>
+            {
                 let tag_name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
-                if !wrote_text {
-                    let preserved = replace_attribute(start, b"xml:space", "preserve", decoder)?;
-                    writer
-                        .write_event(Event::Start(preserved))
-                        .map_err(xml_error)?;
-                    writer
-                        .write_event(Event::Text(BytesText::new(effective_line)))
-                        .map_err(xml_error)?;
-                    writer
-                        .write_event(Event::End(BytesEnd::new(tag_name)))
-                        .map_err(xml_error)?;
-                    wrote_text = true;
+                if !slot_written[slot_index] {
+                    write_slot_text_in_t_element(
+                        writer,
+                        start,
+                        slots[slot_index],
+                        current_r_start.as_ref(),
+                        &current_r_pr,
+                        decoder,
+                        drawing,
+                    )?;
+                    slot_written[slot_index] = true;
                 } else {
                     writer
                         .write_event(Event::Start(start.clone()))
@@ -869,24 +2016,30 @@ fn write_paragraph_with_line(
                 }
                 skip_depth = 1;
             }
-            Event::Start(start) if local_name(start.name().as_ref()) == b"br" => {
+            Event::Start(start)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && matches!(local_name(start.name().as_ref()), b"br" | b"tab") =>
+            {
                 skip_depth = 1;
             }
-            Event::Empty(empty) if local_name(empty.name().as_ref()) == b"br" => {}
-            Event::Empty(empty) if local_name(empty.name().as_ref()) == b"t" => {
-                if !wrote_text {
-                    let tag_name = String::from_utf8_lossy(empty.name().as_ref()).into_owned();
-                    let preserved = replace_attribute(empty, b"xml:space", "preserve", decoder)?;
-                    writer
-                        .write_event(Event::Start(preserved))
-                        .map_err(xml_error)?;
-                    writer
-                        .write_event(Event::Text(BytesText::new(effective_line)))
-                        .map_err(xml_error)?;
-                    writer
-                        .write_event(Event::End(BytesEnd::new(tag_name)))
-                        .map_err(xml_error)?;
-                    wrote_text = true;
+            Event::Empty(empty)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && matches!(local_name(empty.name().as_ref()), b"br" | b"tab") => {}
+            Event::Empty(empty)
+                if captured.namespace == CapturedNamespace::Drawing
+                    && local_name(empty.name().as_ref()) == b"t" =>
+            {
+                if !slot_written[slot_index] {
+                    write_slot_text_in_t_element(
+                        writer,
+                        empty,
+                        slots[slot_index],
+                        current_r_start.as_ref(),
+                        &current_r_pr,
+                        decoder,
+                        drawing,
+                    )?;
+                    slot_written[slot_index] = true;
                 } else {
                     writer
                         .write_event(Event::Empty(empty.clone()))
@@ -894,31 +2047,39 @@ fn write_paragraph_with_line(
                 }
             }
             Event::Start(start)
-                if !wrote_text && local_name(start.name().as_ref()) == b"endParaRPr" =>
+                if !slot_written[slot_index]
+                    && captured.namespace == CapturedNamespace::Drawing
+                    && local_name(start.name().as_ref()) == b"endParaRPr" =>
             {
-                if !effective_line.is_empty() {
-                    write_inline_text_run(writer, effective_line, drawing)?;
-                    wrote_text = true;
+                if !slots[slot_index].is_empty() {
+                    write_inline_text_run(writer, slots[slot_index], drawing)?;
+                    slot_written[slot_index] = true;
                 }
                 writer
                     .write_event(Event::Start(start.clone()))
                     .map_err(xml_error)?;
             }
             Event::Empty(empty)
-                if !wrote_text && local_name(empty.name().as_ref()) == b"endParaRPr" =>
+                if !slot_written[slot_index]
+                    && captured.namespace == CapturedNamespace::Drawing
+                    && local_name(empty.name().as_ref()) == b"endParaRPr" =>
             {
-                if !effective_line.is_empty() {
-                    write_inline_text_run(writer, effective_line, drawing)?;
-                    wrote_text = true;
+                if !slots[slot_index].is_empty() {
+                    write_inline_text_run(writer, slots[slot_index], drawing)?;
+                    slot_written[slot_index] = true;
                 }
                 writer
                     .write_event(Event::Empty(empty.clone()))
                     .map_err(xml_error)?;
             }
-            Event::End(end) if index == last_index && local_name(end.name().as_ref()) == b"p" => {
-                if !wrote_text && !effective_line.is_empty() {
-                    write_inline_text_run(writer, effective_line, drawing)?;
-                    wrote_text = true;
+            Event::End(end)
+                if index == last_index
+                    && captured.namespace == CapturedNamespace::Drawing
+                    && local_name(end.name().as_ref()) == b"p" =>
+            {
+                if !slot_written[slot_index] && !slots[slot_index].is_empty() {
+                    write_inline_text_run(writer, slots[slot_index], drawing)?;
+                    slot_written[slot_index] = true;
                 }
                 writer
                     .write_event(Event::End(end.clone()))
@@ -937,7 +2098,7 @@ fn write_generated_text_body_children(
 ) -> AppResult<()> {
     let body_pr = drawing.tag("bodyPr");
     let lst_style = drawing.tag("lstStyle");
-    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
+    let xmlns = drawing.local_xmlns_attr();
     writer
         .get_mut()
         .write_all(format!("<{body_pr}{xmlns}/><{lst_style}{xmlns}/>").as_bytes())
@@ -955,17 +2116,27 @@ fn write_generated_text_paragraph(
     drawing: &NamespaceBinding,
 ) -> AppResult<()> {
     let sanitized = sanitize_xml_text(text);
-    let escaped = quick_xml::escape::escape(sanitized.as_ref());
     let p = drawing.tag("p");
     let r = drawing.tag("r");
     let t = drawing.tag("t");
-    let xmlns = drawing.local_xmlns_attr(DRAWING_NS);
+    let tab = drawing.tag("tab");
+    let xmlns = drawing.local_xmlns_attr();
+    let segments: Vec<&str> = sanitized.as_ref().split('\t').collect();
+    let mut inner = String::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            inner.push_str(&format!("<{tab}/>"));
+        }
+        if segments.len() == 1 || !segment.is_empty() {
+            let escaped = quick_xml::escape::escape(*segment);
+            inner.push_str(&format!(
+                "<{r}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>"
+            ));
+        }
+    }
     writer
         .get_mut()
-        .write_all(
-            format!("<{p}{xmlns}><{r}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}></{p}>")
-                .as_bytes(),
-        )
+        .write_all(format!("<{p}{xmlns}>{inner}</{p}>").as_bytes())
         .map_err(AppError::from)
 }
 
@@ -975,7 +2146,7 @@ fn write_minimal_group_shape_properties(
     presentation: &NamespaceBinding,
 ) -> AppResult<()> {
     let group_id = if shape_id == 1 { 0 } else { 1 };
-    let xmlns = presentation.local_xmlns_attr(PRESENTATION_NS);
+    let xmlns = presentation.local_xmlns_attr();
     let nv_grp_sp_pr = presentation.tag("nvGrpSpPr");
     let c_nv_pr = presentation.tag("cNvPr");
     let c_nv_grp_sp_pr = presentation.tag("cNvGrpSpPr");
@@ -999,16 +2170,37 @@ fn append_text_shape(
     text: &str,
     y: u32,
 ) -> AppResult<Vec<u8>> {
+    let cy = if placeholder_type == "title" {
+        800_000
+    } else {
+        4_000_000
+    };
+    append_text_shape_with_rect(
+        xml,
+        id,
+        placeholder_type,
+        text,
+        ShapeRect {
+            x: 457_200,
+            y,
+            cx: 8_229_600,
+            cy,
+        },
+    )
+}
+
+fn append_text_shape_with_rect(
+    xml: &[u8],
+    id: u32,
+    placeholder_type: &str,
+    text: &str,
+    rect: ShapeRect,
+) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
     let namespaces = resolve_slide_namespaces(xml)?;
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(xml.len() + text.len() + 512));
-    let height = if placeholder_type == "title" {
-        800_000
-    } else {
-        4_000_000
-    };
     let mut inserted = false;
     let mut sp_tree_depth = 0_usize;
     let mut guard = XmlLoopGuard::new();
@@ -1032,8 +2224,7 @@ fn append_text_shape(
                     id,
                     placeholder_type,
                     text,
-                    y,
-                    height,
+                    rect,
                     &namespaces,
                 )?;
                 inserted = true;
@@ -1059,8 +2250,7 @@ fn append_text_shape(
                     id,
                     placeholder_type,
                     text,
-                    y,
-                    height,
+                    rect,
                     &namespaces,
                 )?;
                 writer
@@ -1078,8 +2268,7 @@ fn append_text_shape(
                     id,
                     placeholder_type,
                     text,
-                    y,
-                    height,
+                    rect,
                     &namespaces,
                 )?;
                 inserted = true;
@@ -1094,8 +2283,7 @@ fn append_text_shape(
                         id,
                         placeholder_type,
                         text,
-                        y,
-                        height,
+                        rect,
                         &namespaces,
                     )?;
                     inserted = true;
@@ -1119,21 +2307,108 @@ fn append_text_shape(
     Ok(output)
 }
 
+fn format_text_paragraphs(text: &str, drawing: &NamespaceBinding) -> String {
+    let a_p = drawing.tag("p");
+    let a_r = drawing.tag("r");
+    let a_r_pr = drawing.tag("rPr");
+    let a_t = drawing.tag("t");
+    let a_tab = drawing.tag("tab");
+    let a_end_para_r_pr = drawing.tag("endParaRPr");
+    split_text_lines(text)
+        .into_iter()
+        .map(|line| {
+            let sanitized = sanitize_xml_text(line);
+            let segments: Vec<&str> = sanitized.as_ref().split('\t').collect();
+            let mut runs = String::new();
+            for (index, segment) in segments.iter().enumerate() {
+                if index > 0 {
+                    runs.push_str(&format!("<{a_tab}/>"));
+                }
+                if segments.len() == 1 || !segment.is_empty() {
+                    let escaped = quick_xml::escape::escape(*segment);
+                    runs.push_str(&format!(
+                        "<{a_r}><{a_r_pr} lang=\"zh-CN\"/><{a_t} xml:space=\"preserve\">{escaped}</{a_t}></{a_r}>"
+                    ));
+                }
+            }
+            format!("<{a_p}>{runs}<{a_end_para_r_pr} lang=\"zh-CN\"/></{a_p}>")
+        })
+        .collect::<String>()
+}
+
+pub(super) fn write_inheriting_placeholder_shape(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder: &PlaceholderSpec,
+    text: &str,
+) -> AppResult<()> {
+    write_inheriting_placeholder_shape_with_prefixes(
+        writer,
+        id,
+        placeholder,
+        text,
+        &SlideNamespaces::standard(),
+    )
+}
+
+fn write_inheriting_placeholder_shape_with_prefixes(
+    writer: &mut Writer<Vec<u8>>,
+    id: u32,
+    placeholder: &PlaceholderSpec,
+    text: &str,
+    namespaces: &SlideNamespaces,
+) -> AppResult<()> {
+    let p = &namespaces.presentation;
+    let a = &namespaces.drawing;
+    let sp_xmlns = format!("{}{}", p.local_xmlns_attr(), a.local_xmlns_attr());
+    let paragraphs = format_text_paragraphs(text, a);
+
+    let p_sp = p.tag("sp");
+    let p_nv_sp_pr = p.tag("nvSpPr");
+    let p_c_nv_pr = p.tag("cNvPr");
+    let p_c_nv_sp_pr = p.tag("cNvSpPr");
+    let p_nv_pr = p.tag("nvPr");
+    let p_ph = p.tag("ph");
+    let p_sp_pr = p.tag("spPr");
+    let p_tx_body = p.tag("txBody");
+
+    let a_body_pr = a.tag("bodyPr");
+    let a_lst_style = a.tag("lstStyle");
+
+    let mut ph_attrs = String::new();
+    if let Some(placeholder_type) = placeholder.placeholder_type.as_deref() {
+        let sanitized = sanitize_xml_text(placeholder_type);
+        let escaped = quick_xml::escape::escape(sanitized.as_ref());
+        ph_attrs.push_str(&format!(" type=\"{escaped}\""));
+    }
+    if let Some(idx) = placeholder.idx.as_deref() {
+        let sanitized = sanitize_xml_text(idx);
+        let escaped = quick_xml::escape::escape(sanitized.as_ref());
+        ph_attrs.push_str(&format!(" idx=\"{escaped}\""));
+    }
+
+    let xml = format!(
+        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr}/><{p_nv_pr}><{p_ph}{ph_attrs}/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}/><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>"
+    );
+    writer
+        .get_mut()
+        .write_all(xml.as_bytes())
+        .map_err(AppError::from)
+}
+
 pub(super) fn write_generated_text_shape(
     writer: &mut Writer<Vec<u8>>,
     id: u32,
     placeholder_type: &str,
     text: &str,
-    y: u32,
-    height: u32,
+    rect: ShapeRect,
 ) -> AppResult<()> {
     write_generated_text_shape_with_prefixes(
         writer,
         id,
         placeholder_type,
         text,
-        y,
-        height,
+        rect,
         &SlideNamespaces::standard(),
     )
 }
@@ -1143,35 +2418,15 @@ fn write_generated_text_shape_with_prefixes(
     id: u32,
     placeholder_type: &str,
     text: &str,
-    y: u32,
-    height: u32,
+    rect: ShapeRect,
     namespaces: &SlideNamespaces,
 ) -> AppResult<()> {
     let p = &namespaces.presentation;
     let a = &namespaces.drawing;
-    let sp_xmlns = format!(
-        "{}{}",
-        p.local_xmlns_attr(PRESENTATION_NS),
-        a.local_xmlns_attr(DRAWING_NS)
-    );
+    let sp_xmlns = format!("{}{}", p.local_xmlns_attr(), a.local_xmlns_attr());
     let sanitized_placeholder = sanitize_xml_text(placeholder_type);
     let escaped_placeholder = quick_xml::escape::escape(sanitized_placeholder.as_ref());
-
-    let a_p = a.tag("p");
-    let a_r = a.tag("r");
-    let a_r_pr = a.tag("rPr");
-    let a_t = a.tag("t");
-    let a_end_para_r_pr = a.tag("endParaRPr");
-    let paragraphs = split_text_lines(text)
-        .into_iter()
-        .map(|line| {
-            let sanitized = sanitize_xml_text(line);
-            let escaped = quick_xml::escape::escape(sanitized.as_ref());
-            format!(
-                "<{a_p}><{a_r}><{a_r_pr} lang=\"zh-CN\"/><{a_t} xml:space=\"preserve\">{escaped}</{a_t}></{a_r}><{a_end_para_r_pr} lang=\"zh-CN\"/></{a_p}>"
-            )
-        })
-        .collect::<String>();
+    let paragraphs = format_text_paragraphs(text, a);
 
     let p_sp = p.tag("sp");
     let p_nv_sp_pr = p.tag("nvSpPr");
@@ -1193,7 +2448,8 @@ fn write_generated_text_shape_with_prefixes(
     let a_lst_style = a.tag("lstStyle");
 
     let xml = format!(
-        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr} txBox=\"1\"/><{p_nv_pr}><{p_ph} type=\"{escaped_placeholder}\"/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}><{a_xfrm}><{a_off} x=\"457200\" y=\"{y}\"/><{a_ext} cx=\"8229600\" cy=\"{height}\"/></{a_xfrm}><{a_prst_geom} prst=\"rect\"><{a_av_lst}/></{a_prst_geom}><{a_no_fill}/><{a_ln}><{a_no_fill}/></{a_ln}></{p_sp_pr}><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>"
+        "<{p_sp}{sp_xmlns}><{p_nv_sp_pr}><{p_c_nv_pr} id=\"{id}\" name=\"Office Agentic Text {id}\"/><{p_c_nv_sp_pr} txBox=\"1\"/><{p_nv_pr}><{p_ph} type=\"{escaped_placeholder}\"/></{p_nv_pr}></{p_nv_sp_pr}><{p_sp_pr}><{a_xfrm}><{a_off} x=\"{}\" y=\"{}\"/><{a_ext} cx=\"{}\" cy=\"{}\"/></{a_xfrm}><{a_prst_geom} prst=\"rect\"><{a_av_lst}/></{a_prst_geom}><{a_no_fill}/><{a_ln}><{a_no_fill}/></{a_ln}></{p_sp_pr}><{p_tx_body}><{a_body_pr}/><{a_lst_style}/>{paragraphs}</{p_tx_body}></{p_sp}>",
+        rect.x, rect.y, rect.cx, rect.cy
     );
     writer
         .get_mut()
@@ -1692,5 +2948,310 @@ mod tests {
         assert_eq!(custom_shapes.len(), 2);
         assert_eq!(custom_shapes[0].text, "Custom Title");
         assert_eq!(custom_shapes[1].text, "Custom Body");
+    }
+
+    #[test]
+    fn strict_slide_text_edits_emit_strict_local_xmlns_bindings() {
+        // Strict slide with default presentation namespace and unbound drawing prefix:
+        // update_slide_text appends shapes and group shape properties.
+        let strict_default_empty =
+            format!(r#"<sld xmlns="{STRICT_PRESENTATION_NS}"><cSld><spTree/></cSld></sld>"#);
+        let updated = update_slide_text(
+            strict_default_empty.as_bytes(),
+            "Strict Title",
+            "Strict Body",
+        )
+        .unwrap();
+        assert_valid_ns_xml(&updated);
+        let updated_str = std::str::from_utf8(&updated).unwrap();
+        assert!(updated_str.contains(STRICT_DRAWING_NS));
+        assert!(!updated_str.contains(DRAWING_NS));
+        assert!(!updated_str.contains(PRESENTATION_NS));
+        let shapes = parse_shapes(&updated).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].text, "Strict Title");
+        assert_eq!(shapes[1].text, "Strict Body");
+
+        // Strict slide with unbound drawing prefix: rewrite_shape_text on empty txBody,
+        // empty paragraph, and paragraph with endParaRPr.
+        let strict_unbound_drawing = format!(
+            r#"<sld xmlns="{STRICT_PRESENTATION_NS}"><cSld><spTree><sp><nvSpPr><cNvPr id="2" name="EmptyBody"/><cNvSpPr/><nvPr/></nvSpPr><spPr/><txBody/></sp><sp><nvSpPr><cNvPr id="3" name="EmptyPara"/><cNvSpPr/><nvPr/></nvSpPr><spPr/><txBody><a:bodyPr xmlns:a="{STRICT_DRAWING_NS}"/><a:lstStyle xmlns:a="{STRICT_DRAWING_NS}"/><a:p xmlns:a="{STRICT_DRAWING_NS}"/></txBody></sp><sp><nvSpPr><cNvPr id="4" name="EndPara"/><cNvSpPr/><nvPr/></nvSpPr><spPr/><txBody><a:bodyPr xmlns:a="{STRICT_DRAWING_NS}"/><a:lstStyle xmlns:a="{STRICT_DRAWING_NS}"/><a:p xmlns:a="{STRICT_DRAWING_NS}"><a:endParaRPr lang="en-US"/></a:p></txBody></sp></spTree></cSld></sld>"#
+        );
+        let rewritten = rewrite_shape_text(
+            strict_unbound_drawing.as_bytes(),
+            &[
+                ("2".to_owned(), "Generated Body".to_owned()),
+                ("3".to_owned(), "Inline Empty".to_owned()),
+                ("4".to_owned(), "Inline EndPara".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&rewritten);
+        let rewritten_str = std::str::from_utf8(&rewritten).unwrap();
+        assert!(rewritten_str.contains(STRICT_DRAWING_NS));
+        assert!(!rewritten_str.contains(DRAWING_NS));
+        assert!(!rewritten_str.contains(PRESENTATION_NS));
+        let rewritten_shapes = parse_shapes(&rewritten).unwrap();
+        assert_eq!(rewritten_shapes[0].text, "Generated Body");
+        assert_eq!(rewritten_shapes[1].text, "Inline Empty");
+        assert_eq!(rewritten_shapes[2].text, "Inline EndPara");
+
+        // Strict slide with bound drawing prefix and unbound presentation prefix:
+        // append_text_shape emits STRICT_PRESENTATION_NS on generated group/shape elements.
+        let strict_unbound_pres =
+            format!(r#"<sld xmlns:a="{STRICT_DRAWING_NS}"><cSld><spTree/></cSld></sld>"#);
+        let appended = append_text_shape(
+            strict_unbound_pres.as_bytes(),
+            2,
+            "title",
+            "Strict Append",
+            300_000,
+        )
+        .unwrap();
+        assert_valid_ns_xml(&appended);
+        let appended_str = std::str::from_utf8(&appended).unwrap();
+        assert!(appended_str.contains(STRICT_PRESENTATION_NS));
+        assert!(!appended_str.contains(PRESENTATION_NS));
+        assert!(!appended_str.contains(DRAWING_NS));
+
+        // Transitional regression check: default presentation namespace still emits DRAWING_NS.
+        let trans_default =
+            format!(r#"<sld xmlns="{PRESENTATION_NS}"><cSld><spTree/></cSld></sld>"#);
+        let trans_updated =
+            update_slide_text(trans_default.as_bytes(), "Trans Title", "Trans Body").unwrap();
+        assert_valid_ns_xml(&trans_updated);
+        let trans_str = std::str::from_utf8(&trans_updated).unwrap();
+        assert!(trans_str.contains(DRAWING_NS));
+        assert!(!trans_str.contains(STRICT_DRAWING_NS));
+        assert!(!trans_str.contains(STRICT_PRESENTATION_NS));
+    }
+
+    #[test]
+    fn alternate_content_math_and_wrapped_shapes_are_parsed_and_preserved() {
+        const MATH_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+        const A14_NS: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}" xmlns:mc="{MARKUP_COMPATIBILITY_NS}" xmlns:a14="{A14_NS}" xmlns:m="{MATH_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="EqShape"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Formula: </a:t></a:r><mc:AlternateContent><mc:Choice Requires="a14"><a14:m><m:oMath><m:r><m:t>x+1</m:t></m:r></m:oMath></a14:m></mc:Choice><mc:Fallback><a:r><a:t>x+1</a:t></a:r></mc:Fallback></mc:AlternateContent></a:p></p:txBody></p:sp><mc:AlternateContent><mc:Choice Requires="a14"><p:sp><p:nvSpPr><p:cNvPr id="3" name="WrappedChoice"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Choice Text</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id="3" name="WrappedFallback"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Fallback Text</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent><mc:AlternateContent><mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id="4" name="FallbackOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Only Fallback</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let shapes = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(shapes.len(), 3);
+        assert_eq!(shapes[0].id, "2");
+        assert_eq!(shapes[0].text, "Formula: ");
+        assert_eq!(shapes[1].id, "3");
+        assert_eq!(shapes[1].text, "Choice Text");
+        assert_eq!(shapes[2].id, "4");
+        assert_eq!(shapes[2].text, "Only Fallback");
+
+        let rewritten = rewrite_shape_text(
+            slide.as_bytes(),
+            &[
+                ("2".to_owned(), "Updated Formula: ".to_owned()),
+                ("3".to_owned(), "Updated Choice".to_owned()),
+                ("4".to_owned(), "Updated Fallback".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&rewritten);
+        let rewritten_str = std::str::from_utf8(&rewritten).unwrap();
+        assert!(rewritten_str.contains("<m:t>x+1</m:t>"));
+        assert!(rewritten_str.contains("<mc:Fallback><a:r><a:t>x+1</a:t></a:r></mc:Fallback>"));
+        assert!(rewritten_str.contains("Fallback Text"));
+        assert!(rewritten_str.contains("Updated Choice"));
+        assert!(rewritten_str.contains("Updated Fallback"));
+
+        let reparsed = parse_shapes(&rewritten).unwrap();
+        assert_eq!(reparsed.len(), 3);
+        assert_eq!(reparsed[0].text, "Updated Formula: ");
+        assert_eq!(reparsed[1].text, "Updated Choice");
+        assert_eq!(reparsed[2].text, "Updated Fallback");
+    }
+
+    #[test]
+    fn tab_elements_round_trip_and_preserve_tab_stops() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:tabLst><a:tab pos="914400" algn="l"/></a:tabLst></a:pPr><a:r><a:rPr b="1"/><a:t>Col1</a:t></a:r><a:tab/><a:r><a:t>Col2</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="EmptyTx"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody/></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let initial = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(initial[0].text, "Col1\tCol2");
+
+        let updated =
+            update_slide_text(slide.as_bytes(), "A\tB\tC", "Row1\tVal1\nRow2\tVal2").unwrap();
+        assert_valid_ns_xml(&updated);
+        let xml_str = std::str::from_utf8(&updated).unwrap();
+        assert!(xml_str.contains(r#"<a:tabLst><a:tab pos="914400" algn="l"/></a:tabLst>"#));
+        assert!(xml_str.contains("<a:tab/>"));
+
+        let reparsed = parse_shapes(&updated).unwrap();
+        assert_eq!(reparsed[0].text, "A\tB\tC");
+        assert_eq!(reparsed[1].text, "Row1\tVal1\nRow2\tVal2");
+
+        let no_tabs =
+            rewrite_shape_text(&updated, &[("2".to_owned(), "Plain text".to_owned())]).unwrap();
+        assert_valid_ns_xml(&no_tabs);
+        let reparsed_no_tabs = parse_shapes(&no_tabs).unwrap();
+        assert_eq!(reparsed_no_tabs[0].text, "Plain text");
+    }
+
+    #[test]
+    fn mid_paragraph_fld_edits_round_trip_without_duplication() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="4" name="MidField"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Page </a:t></a:r><a:fld id="{{33333333-3333-3333-3333-333333333333}}" type="slidenum"><a:t>1</a:t></a:fld><a:r><a:t> of 10</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let initial = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(initial[0].text, "Page 1 of 10");
+
+        let round_trip = rewrite_shape_text(
+            slide.as_bytes(),
+            &[("4".to_owned(), "Page 1 of 10".to_owned())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&round_trip);
+        assert_eq!(parse_shapes(&round_trip).unwrap()[0].text, "Page 1 of 10");
+
+        let edited = rewrite_shape_text(
+            slide.as_bytes(),
+            &[("4".to_owned(), "Slide 1 of 20".to_owned())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&edited);
+        let edited_str = std::str::from_utf8(&edited).unwrap();
+        assert!(edited_str.contains(
+            r#"<a:fld id="{33333333-3333-3333-3333-333333333333}" type="slidenum"><a:t>1</a:t></a:fld>"#
+        ));
+        assert_eq!(parse_shapes(&edited).unwrap()[0].text, "Slide 1 of 20");
+
+        let replaced = rewrite_shape_text(
+            slide.as_bytes(),
+            &[("4".to_owned(), "Summary note".to_owned())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&replaced);
+        let replaced_str = std::str::from_utf8(&replaced).unwrap();
+        assert!(replaced_str.contains(
+            r#"<a:fld id="{33333333-3333-3333-3333-333333333333}" type="slidenum"><a:t>1</a:t></a:fld>"#
+        ));
+        assert_eq!(parse_shapes(&replaced).unwrap()[0].text, "Summary note1");
+    }
+
+    #[test]
+    fn multiline_expansion_sanitizes_cloned_templates_and_emits_valid_runs() {
+        const MATH_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+        const A14_NS: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}" xmlns:mc="{MARKUP_COMPATIBILITY_NS}" xmlns:a14="{A14_NS}" xmlns:m="{MATH_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Rich"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr lvl="1"/><a:r><a:rPr b="1"/><a:t>Page </a:t></a:r><a:tab/><a:fld id="{{44444444-4444-4444-4444-444444444444}}" type="slidenum"><a:t>1</a:t></a:fld><mc:AlternateContent><mc:Choice Requires="a14"><a14:m><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></a14:m></mc:Choice><mc:Fallback><a:r><a:t>y</a:t></a:r></mc:Fallback></mc:AlternateContent><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="FldOnly"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{{55555555-5555-5555-5555-555555555555}}" type="slidenum"><a:t>9</a:t></a:fld><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let expanded = rewrite_shape_text(
+            slide.as_bytes(),
+            &[
+                ("2".to_owned(), "Page 1\nLine Two\nLine Three".to_owned()),
+                ("3".to_owned(), "9\nExtra Line".to_owned()),
+            ],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&expanded);
+        let xml_str = std::str::from_utf8(&expanded).unwrap();
+
+        assert_eq!(
+            xml_str
+                .matches("{44444444-4444-4444-4444-444444444444}")
+                .count(),
+            1
+        );
+        assert_eq!(
+            xml_str
+                .matches("{55555555-5555-5555-5555-555555555555}")
+                .count(),
+            1
+        );
+        assert_eq!(xml_str.matches("<mc:AlternateContent>").count(), 1);
+        assert_eq!(xml_str.matches("<a:tab/>").count(), 0);
+        assert_eq!(xml_str.matches(r#"<a:pPr lvl="1"/>"#).count(), 3);
+        assert_eq!(xml_str.matches(r#"<a:rPr b="1"/>"#).count(), 3);
+
+        let reparsed = parse_shapes(&expanded).unwrap();
+        assert_eq!(reparsed[0].text, "Page 1\nLine Two\nLine Three");
+        assert_eq!(reparsed[1].text, "9\nExtra Line");
+    }
+
+    #[test]
+    fn strict_and_custom_prefix_namespaces_handle_alt_content_tabs_and_fields() {
+        const MATH_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+        const A14_NS: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+
+        let strict_slide = format!(
+            r#"<pml:sld xmlns:pml="{STRICT_PRESENTATION_NS}" xmlns:dml="{STRICT_DRAWING_NS}" xmlns:mc2="{MARKUP_COMPATIBILITY_NS}" xmlns:a14="{A14_NS}" xmlns:m="{MATH_NS}"><pml:cSld><pml:spTree><pml:sp><pml:nvSpPr><pml:cNvPr id="2" name="StrictBody"/><pml:cNvSpPr/><pml:nvPr><pml:ph type="body"/></pml:nvPr></pml:nvSpPr><pml:spPr/><pml:txBody><dml:bodyPr/><dml:lstStyle/><dml:p><dml:r><dml:t>A</dml:t></dml:r><dml:tab/><dml:fld id="{{66666666-6666-6666-6666-666666666666}}" type="slidenum"><dml:t>3</dml:t></dml:fld><dml:r><dml:t> B</dml:t></dml:r><mc2:AlternateContent><mc2:Choice Requires="a14"><a14:m><m:oMath><m:r><m:t>z</m:t></m:r></m:oMath></a14:m></mc2:Choice><mc2:Fallback><dml:r><dml:t>z</dml:t></dml:r></mc2:Fallback></mc2:AlternateContent></dml:p></pml:txBody></pml:sp></pml:spTree></pml:cSld></pml:sld>"#
+        );
+
+        let shapes = parse_shapes(strict_slide.as_bytes()).unwrap();
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].text, "A\t3 B");
+
+        let rewritten = rewrite_shape_text(
+            strict_slide.as_bytes(),
+            &[("2".to_owned(), "X\t3 Y\nZ\tW".to_owned())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&rewritten);
+        let xml_str = std::str::from_utf8(&rewritten).unwrap();
+        assert!(xml_str.contains("<m:t>z</m:t>"));
+        assert!(xml_str.contains("<dml:tab/>"));
+        assert!(!xml_str.contains("<a:"));
+        assert_eq!(
+            xml_str
+                .matches("{66666666-6666-6666-6666-666666666666}")
+                .count(),
+            1
+        );
+
+        let reparsed = parse_shapes(&rewritten).unwrap();
+        assert_eq!(reparsed[0].text, "X\t3 Y\nZ\tW");
+    }
+
+    #[test]
+    fn duplicate_shape_ids_target_only_selected_shape_index() {
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Title Old</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Body Old</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        let shapes = parse_shapes(slide.as_bytes()).unwrap();
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes[0].shape_index, 0);
+        assert_eq!(shapes[1].shape_index, 1);
+
+        let (title, body) = select_title_and_body(&shapes);
+        assert_eq!(title.map(|s| s.shape_index), Some(0));
+        assert_eq!(body.map(|s| s.shape_index), Some(1));
+
+        let updated_both = update_slide_text(slide.as_bytes(), "Title New", "Body New").unwrap();
+        assert_valid_ns_xml(&updated_both);
+        let reparsed_both = parse_shapes(&updated_both).unwrap();
+        assert_eq!(reparsed_both.len(), 2);
+        assert_eq!(reparsed_both[0].text, "Title New");
+        assert_eq!(reparsed_both[1].text, "Body New");
+
+        let updated_second_only =
+            rewrite_shape_text_by_index(slide.as_bytes(), &[(1, "Only Body".to_owned())]).unwrap();
+        assert_valid_ns_xml(&updated_second_only);
+        let reparsed_second = parse_shapes(&updated_second_only).unwrap();
+        assert_eq!(reparsed_second.len(), 2);
+        assert_eq!(reparsed_second[0].text, "Title Old");
+        assert_eq!(reparsed_second[1].text, "Only Body");
+
+        let updated_first_compat = rewrite_shape_text(
+            slide.as_bytes(),
+            &[("2".to_owned(), "Only Title".to_owned())],
+        )
+        .unwrap();
+        assert_valid_ns_xml(&updated_first_compat);
+        let reparsed_first = parse_shapes(&updated_first_compat).unwrap();
+        assert_eq!(reparsed_first.len(), 2);
+        assert_eq!(reparsed_first[0].text, "Only Title");
+        assert_eq!(reparsed_first[1].text, "Body Old");
     }
 }
