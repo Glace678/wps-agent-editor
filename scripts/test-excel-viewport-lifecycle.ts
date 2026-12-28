@@ -6,9 +6,14 @@ import {
   MAX_EXCEL_DEVICE_PIXEL_RATIO,
   createExcelLayoutSyncScheduler,
   createExcelZoomWheelCoalescer,
+  createLatestFrameCoalescer,
   getCappedExcelDevicePixelRatio,
   releaseExcelCanvases,
 } from '../src/lightweight-office/utils/excel-viewport-lifecycle'
+import {
+  registerExcelRenderingShell,
+  scheduleCanvasDprResync,
+} from '../src/lightweight-office/utils/fortune-rendering'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -46,8 +51,35 @@ assert.equal(getCappedExcelDevicePixelRatio(1.5), 1.5)
 assert.equal(getCappedExcelDevicePixelRatio(2), 2)
 assert.equal(getCappedExcelDevicePixelRatio(3), 2)
 assert.equal(getCappedExcelDevicePixelRatio(4), 2)
+assert.equal(getCappedExcelDevicePixelRatio(0.5), 1)
 assert.equal(getCappedExcelDevicePixelRatio(0), 1)
 assert.equal(getCappedExcelDevicePixelRatio(Number.NaN), 1)
+
+// Override scaleFactor takes precedence over window.devicePixelRatio, while invalid values fall back to window.devicePixelRatio.
+{
+  const prevWindow = globalThis.window
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: { devicePixelRatio: 1.5 },
+  })
+  try {
+    assert.equal(getCappedExcelDevicePixelRatio(), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(undefined), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(0), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(-2), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(Number.NaN), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(2), 2)
+    assert.equal(getCappedExcelDevicePixelRatio(3), 2)
+    assert.equal(getCappedExcelDevicePixelRatio(0.75), 1)
+  } finally {
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: prevWindow,
+    })
+  }
+}
 
 const backingBytesFor = (cssW: number, cssH: number, rawDpr: number) => {
   const effectiveDpr = getCappedExcelDevicePixelRatio(rawDpr)
@@ -230,7 +262,167 @@ assert.match(fortuneRenderingSrc, /const liveDpr = getCappedExcelDevicePixelRati
 assert.match(fortuneRenderingSrc, /snapCanvasCssSizeToBacking\(canvas, sheetCtx\?\.devicePixelRatio\)/)
 
 assert.match(fortunePatchSrc, /Math\.min\(rawDpr \|\| 1, 2\)/)
+assert.match(fortunePatchSrc, /Math\.abs\(\(contextRef\.current\.devicePixelRatio \|\| 0\) - nextDpr\) > 0\.001/)
 assert.match(fortunePatchSrc, /target\.width = 0;/)
 assert.match(fortunePatchSrc, /target\.height = 0;/)
 
-console.log('PASS  excel viewport lifecycle: capped DPR, rAF resize/zoom coalescing, and canvas release')
+// 5b. Controlled scheduleCanvasDprResync: single-frame debounce, max 2 retries per target DPR, zero window.resize dispatches.
+{
+  const raf = createFakeRafQueue()
+  const prevWindow = globalThis.window
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCaf = globalThis.cancelAnimationFrame
+  let resizeDispatches = 0
+  let currentDpr = 1.5
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: {
+      get devicePixelRatio() {
+        return currentDpr
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent(event: Event) {
+        if (event.type === 'resize') {
+          resizeDispatches += 1
+        }
+        return true
+      },
+    },
+  })
+  globalThis.requestAnimationFrame = raf.requestFrame
+  globalThis.cancelAnimationFrame = raf.cancelFrame
+
+  try {
+    const fakeShell = {
+      isConnected: true,
+      contains() {
+        return true
+      },
+    } as unknown as HTMLElement
+    const fakeCanvas = {
+      isConnected: true,
+      closest(selector: string) {
+        if (selector === '.excel-editor-shell') {
+          return fakeShell
+        }
+        return null
+      },
+    } as unknown as HTMLCanvasElement
+
+    const resyncCalls: number[] = []
+    const disposeShell = registerExcelRenderingShell(fakeShell, (liveDpr) => {
+      resyncCalls.push(liveDpr)
+    })
+
+    // Multiple mismatch draws within the same frame coalesce to 1 rAF (attempt 1).
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    assert.equal(raf.pendingCount(), 1)
+    raf.flushFrame(16)
+    assert.deepEqual(resyncCalls, [1.5])
+
+    // Second mismatch frame triggers attempt 2.
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    assert.equal(raf.pendingCount(), 1)
+    raf.flushFrame(32)
+    assert.deepEqual(resyncCalls, [1.5, 1.5])
+
+    // Third mismatch frame for the same target DPR is suppressed by the retry cap (max 2).
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    assert.equal(raf.pendingCount(), 0)
+    assert.deepEqual(resyncCalls, [1.5, 1.5])
+
+    // Once DPR converges (or switches to a new DPR target), retry budget resets.
+    scheduleCanvasDprResync(fakeCanvas, 1.5)
+    currentDpr = 2
+    scheduleCanvasDprResync(fakeCanvas, 1.5)
+    assert.equal(raf.pendingCount(), 1)
+    raf.flushFrame(48)
+    assert.deepEqual(resyncCalls, [1.5, 1.5, 2])
+    assert.equal(resizeDispatches, 0, 'scheduleCanvasDprResync must never dispatch window.resize')
+
+    disposeShell()
+  } finally {
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: prevWindow,
+    })
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCaf
+  }
+}
+
+// 6. Latest-value frame coalescer batches drag pointermove bursts, flushes on pointerup, and cancels on pointercancel/unmount.
+{
+  const raf = createFakeRafQueue()
+  const committed: Array<{ x: number; y: number }> = []
+  const coalescer = createLatestFrameCoalescer<{ x: number; y: number }>({
+    commit: (point) => { committed.push(point) },
+    requestFrame: raf.requestFrame,
+    cancelFrame: raf.cancelFrame,
+  })
+
+  // Rapid burst of 20 pointermove events within a single animation frame -> 1 rAF, commits only the latest point.
+  for (let i = 1; i <= 20; i += 1) {
+    coalescer.schedule({ x: 100 + i, y: 200 + i })
+  }
+  assert.equal(committed.length, 0, 'drag updates must not flush synchronously during pointermove')
+  assert.equal(raf.pendingCount(), 1, 'all pointermove events in one frame share a single rAF')
+  assert.equal(coalescer.hasPendingFrame(), true)
+
+  raf.flushFrame(16)
+  assert.deepEqual(committed, [{ x: 120, y: 220 }])
+  assert.equal(coalescer.hasPendingFrame(), false)
+
+  // Quick drag followed by pointerup before the next animation frame -> flush() commits latest point and cancels rAF.
+  coalescer.schedule({ x: 140, y: 240 })
+  coalescer.schedule({ x: 145, y: 245 })
+  assert.equal(raf.pendingCount(), 1)
+  assert.equal(coalescer.flush(), true)
+  assert.deepEqual(committed, [{ x: 120, y: 220 }, { x: 145, y: 245 }])
+  assert.equal(raf.pendingCount(), 0, 'flush() must cancel the pending rAF')
+  assert.equal(coalescer.hasPendingFrame(), false)
+  assert.equal(coalescer.flush(), false, 'second flush() with no pending value is a no-op')
+  raf.flushFrame(32)
+  assert.equal(committed.length, 2)
+
+  // pointercancel or unmount mid-drag -> cancel() drops pending value and cancels rAF without committing.
+  coalescer.schedule({ x: 180, y: 280 })
+  assert.equal(raf.pendingCount(), 1)
+  coalescer.cancel()
+  assert.equal(raf.pendingCount(), 0)
+  assert.equal(coalescer.hasPendingFrame(), false)
+  raf.flushFrame(48)
+  assert.equal(committed.length, 2, 'cancel() must prevent pending coordinate from committing')
+}
+
+// 7. Color picker DPR capping (148px wheel capped at 2x = 296px, 342.25 KiB vs 1,369 KiB at 4x) and structural wiring.
+{
+  const wheelSize = 148
+  const cappedBytesAt4x = Math.round(wheelSize * getCappedExcelDevicePixelRatio(4)) ** 2 * 4
+  const uncappedBytesAt4x = Math.round(wheelSize * 4) ** 2 * 4
+  assert.equal(cappedBytesAt4x, 296 * 296 * 4)
+  assert.equal(cappedBytesAt4x * 4, uncappedBytesAt4x, '2x DPR cap cuts 4x backing storage by 75%')
+
+  const pickerSrc = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/components/ExcelCircularColorPicker.tsx'),
+    'utf8',
+  )
+  assert.match(pickerSrc, /getCappedExcelDevicePixelRatio\(\)/)
+  assert.doesNotMatch(pickerSrc, /window\.devicePixelRatio\s*\|\|\s*1/)
+  assert.match(pickerSrc, /return \(\) => \{\s*canvas\.width = 0\s*canvas\.height = 0\s*\}/)
+  assert.match(pickerSrc, /const rect = canvasRef\.current\?\.getBoundingClientRect\(\)/)
+  assert.match(pickerSrc, /const rect = sliderRef\.current\?\.getBoundingClientRect\(\)/)
+  assert.match(pickerSrc, /if \(!rect \|\| rect\.height <= 0\) return/)
+  assert.match(pickerSrc, /createLatestFrameCoalescer<\{ x: number; y: number \}>/)
+  assert.match(pickerSrc, /createLatestFrameCoalescer<number>/)
+  assert.match(pickerSrc, /coalescer\.flush\(\)/)
+  assert.match(pickerSrc, /coalescer\.cancel\(\)/)
+  assert.match(pickerSrc, /window\.addEventListener\('pointercancel', onPointerCancel, true\)/)
+}
+
+console.log('PASS  excel viewport lifecycle: capped DPR, rAF resize/zoom/drag coalescing, and canvas release')

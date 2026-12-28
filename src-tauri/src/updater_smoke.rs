@@ -482,7 +482,7 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
 
     if let Err(error) = valid.install(&payload) {
         let error: AppError = error.into();
-        let _ = health.abort(error.to_string());
+        health.abort_logged(error.to_string());
         return Err(error);
     }
     report.installed = true;
