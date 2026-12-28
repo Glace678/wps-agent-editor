@@ -53,7 +53,7 @@ fn read_binary_limited(path: &Path) -> AppResult<Vec<u8>> {
     Ok(data)
 }
 
-async fn run_blocking_file_task<T, F>(task_name: &'static str, f: F) -> AppResult<T>
+pub(crate) async fn run_blocking_file_task<T, F>(task_name: &'static str, f: F) -> AppResult<T>
 where
     T: Send + 'static,
     F: FnOnce() -> AppResult<T> + Send + 'static,
@@ -91,7 +91,7 @@ pub async fn files_list(
     .await
 }
 
-fn resolve_open_target(
+pub(crate) fn resolve_open_target(
     access: &crate::files::access::AccessRegistry,
     owner: &str,
     path: &str,
@@ -533,7 +533,10 @@ pub(super) fn resolve_session_path(
     // and legacy .doc/.odt -> .docx saves switch the active tab to the newly
     // saved path while still holding its SaveDialog grant (and the check below
     // verifies the file actually exists on disk).
-    if matches!(source, GrantSource::Attachment | GrantSource::Startup) {
+    if matches!(
+        source,
+        GrantSource::Attachment | GrantSource::Startup | GrantSource::DragDrop
+    ) {
         return Err(AppError::new(
             crate::error::codes::ACCESS_DENIED,
             "Attachment and transient startup grants cannot be persisted in the file session",
@@ -631,7 +634,7 @@ const FILE_OPEN_ERROR_CODE: &str = "file-open";
 struct RenamedFileGrant {
     old_path: PathBuf,
     new_path: PathBuf,
-    granted: GrantedPath,
+    granted: Option<GrantedPath>,
 }
 
 fn resolve_rename_source(
@@ -645,6 +648,16 @@ fn resolve_rename_source(
         .resolve(owner, path, grant_id, true, Some(false))
 }
 
+fn compute_rename_lock_target(old_path: &Path, new_name: &str) -> PathBuf {
+    let trimmed = new_name.trim();
+    if operations::is_valid_file_name(trimmed) {
+        if let Some(parent) = old_path.parent() {
+            return parent.join(trimmed);
+        }
+    }
+    old_path.to_path_buf()
+}
+
 async fn drain_history_before_rename(files: &FileServices, old_path: &Path) {
     files
         .history
@@ -652,13 +665,14 @@ async fn drain_history_before_rename(files: &FileServices, old_path: &Path) {
         .await;
 }
 
-fn rename_file_with_grant(
+fn rename_file_with_grant_with_granter(
     owner: &str,
     path: &str,
     grant_id: &str,
     new_name: &str,
     files: &FileServices,
     is_open_elsewhere: impl FnOnce(&Path) -> bool,
+    grant_new_path: impl FnOnce(&Path) -> AppResult<GrantedPath>,
 ) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
     let old_path = resolve_rename_source(owner, path, grant_id, files)?;
     if is_open_elsewhere(&old_path) {
@@ -669,10 +683,17 @@ fn rename_file_with_grant(
         return Ok((result, None));
     };
 
-    let granted =
-        files
-            .access
-            .grant_existing(owner, &new_path, true, GrantSource::CurrentDocument)?;
+    let granted = match grant_new_path(&new_path) {
+        Ok(granted) => Some(granted),
+        Err(error) => {
+            log::warn!(
+                "Failed to grant renamed path {} after renaming from {}: {error}",
+                new_path.display(),
+                old_path.display()
+            );
+            None
+        }
+    };
     if path_key(&old_path) != path_key(&new_path) {
         files.access.revoke_path_all_owners(&old_path);
     }
@@ -684,6 +705,29 @@ fn rename_file_with_grant(
             granted,
         }),
     ))
+}
+
+fn rename_file_with_grant(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    new_name: &str,
+    files: &FileServices,
+    is_open_elsewhere: impl FnOnce(&Path) -> bool,
+) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
+    rename_file_with_grant_with_granter(
+        owner,
+        path,
+        grant_id,
+        new_name,
+        files,
+        is_open_elsewhere,
+        |new_path| {
+            files
+                .access
+                .grant_existing(owner, new_path, true, GrantSource::CurrentDocument)
+        },
+    )
 }
 
 async fn finalize_rename_result<F, Fut>(
@@ -710,9 +754,15 @@ where
     crate::documents::converter::evict_prepare_cache_path(&new_path);
     agent_runtime.evict_attachment_cache_for_path(&old_path);
     agent_runtime.evict_attachment_cache_for_path(&new_path);
+    crate::documents::index::evict_document_index_for_path(&old_path);
+    crate::documents::index::evict_document_index_for_path(&new_path);
 
-    result.path = Some(granted.path);
-    result.grant_id = Some(granted.grant_id);
+    if let Some(granted) = granted {
+        result.path = Some(granted.path);
+        result.grant_id = Some(granted.grant_id);
+    } else {
+        result.grant_id = None;
+    }
 
     let recent = match files.recent.rename(&old_path, &new_path).await {
         Ok(entries) => Some(entries),
@@ -747,6 +797,54 @@ where
     result
 }
 
+async fn rename_granted_file<FOpen, FRename, FRenameFut, FGrant, FGrantFut>(
+    old_path: PathBuf,
+    new_name: &str,
+    files: &FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    is_open_elsewhere: FOpen,
+    rename_task: FRename,
+    grant_recent_entries: FGrant,
+) -> AppResult<FileOperationResult>
+where
+    FOpen: FnOnce(&Path) -> bool,
+    FRename: FnOnce() -> FRenameFut,
+    FRenameFut:
+        std::future::Future<Output = AppResult<(FileOperationResult, Option<RenamedFileGrant>)>>,
+    FGrant: FnOnce(Vec<crate::files::models::StoredRecentFile>) -> FGrantFut,
+    FGrantFut: std::future::Future<Output = AppResult<Vec<RecentFile>>>,
+{
+    if is_open_elsewhere(&old_path) {
+        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
+    }
+
+    let lock_target = compute_rename_lock_target(&old_path, new_name);
+    let _path_guards = path_locks::lock_paths_ordered(&old_path, &lock_target).await;
+
+    drain_history_before_rename(files, &old_path).await;
+
+    let (result, renamed) = rename_task().await?;
+
+    Ok(finalize_rename_result(files, agent_runtime, result, renamed, grant_recent_entries).await)
+}
+
+fn rename_file_for_state(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    new_name: &str,
+    state: &AppState,
+) -> AppResult<(FileOperationResult, Option<RenamedFileGrant>)> {
+    let (result, renamed) =
+        rename_file_with_grant(owner, path, grant_id, new_name, &state.files, |p| {
+            state.is_file_open_in_other_window(owner, p)
+        })?;
+    if let Some(ref info) = renamed {
+        state.migrate_window_renamed_file(owner, &info.old_path, info.granted.as_ref());
+    }
+    Ok((result, renamed))
+}
+
 #[tauri::command]
 pub async fn files_rename(
     path: String,
@@ -771,29 +869,25 @@ pub async fn files_rename(
     })
     .await?;
 
-    if state.is_file_open_in_other_window(&owner, &old_path) {
-        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
-    }
-
-    drain_history_before_rename(&state.files, &old_path).await;
-
-    let app = window.app_handle().clone();
-    let (result, renamed) = run_blocking_file_task("File rename task", move || {
-        let state = app.state::<AppState>();
-        rename_file_with_grant(&owner, &path, &grant_id, &new_name, &state.files, |p| {
-            state.is_file_open_in_other_window(&owner, p)
-        })
-    })
-    .await?;
-
-    Ok(finalize_rename_result(
+    let owner_for_check = owner.clone();
+    let new_name_for_task = new_name.clone();
+    let app_for_rename = window.app_handle().clone();
+    rename_granted_file(
+        old_path,
+        &new_name,
         &state.files,
         &state.agent_runtime,
-        result,
-        renamed,
+        |p| state.is_file_open_in_other_window(&owner_for_check, p),
+        || async move {
+            run_blocking_file_task("File rename task", move || {
+                let state = app_for_rename.state::<AppState>();
+                rename_file_for_state(&owner, &path, &grant_id, &new_name_for_task, &state)
+            })
+            .await
+        },
         |entries| grant_recent_async(&window, entries),
     )
-    .await)
+    .await
 }
 
 fn resolve_delete_target(
@@ -875,6 +969,7 @@ where
         files.access.revoke_path_all_owners(file);
         crate::documents::converter::evict_prepare_cache_path(file);
         agent_runtime.evict_attachment_cache_for_path(file);
+        crate::documents::index::evict_document_index_for_path(file);
         let recent = match files.recent.remove(file).await {
             Ok(entries) => Some(entries),
             Err(error) => {
@@ -1201,11 +1296,15 @@ async fn restore_file_history_for_owner(
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
     let path_lock = path_locks::path_lock(&file);
-    let _path_guard = path_lock.lock().await;
+    let _path_guard = path_lock.lock_owned().await;
+    files
+        .access
+        .ensure_grant_active(owner, grant_id, &file, true, Some(false))?;
     let outcome = files.history.restore(&file, version_id).await?;
     if outcome.restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
         agent_runtime.evict_attachment_cache_for_path(&file);
+        crate::documents::index::evict_document_index_for_path(&file);
     }
     Ok(if outcome.restored {
         FileOperationResult {
@@ -2714,7 +2813,10 @@ mod tests {
             .grant_existing("main", &canonical, true, GrantSource::CurrentDocument)
             .unwrap();
 
-        for _ in 0..10 {
+        // `HistoryStore` retains at most `MAX_VERSIONS = 10` snapshots per file.
+        // Keep the race loop to 9 rounds (1 initial + at most 9 alternating
+        // restore snapshots = 10) so `v1_id` cannot be evicted before `final_restore`.
+        for _ in 0..9 {
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
 
             let save_services = std::sync::Arc::clone(&services);
@@ -4035,5 +4137,754 @@ mod tests {
             crate::documents::converter::cached_bytes_for_path(&canonical),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_save_text_and_delete_prevents_resurrection_and_cleans_up() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services =
+            Arc::new(FileServices::new(temp.path().join("data"), workspace.clone()).unwrap());
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        // 1. Deterministic delete-first: hold path lock, run save_text_with_grant
+        //    so it blocks on the lock, revoke/delete while locked, then release.
+        //    save_text_with_grant must re-check the grant and reject without resurrecting.
+        {
+            let target = workspace.join("delete-first.txt");
+            std::fs::write(&target, "initial").unwrap();
+            let grant = services
+                .access
+                .grant_existing("main", &target, true, GrantSource::CurrentDocument)
+                .unwrap();
+            let canonical =
+                resolve_delete_target("main", &grant.path, &grant.grant_id, &services).unwrap();
+
+            let lock = path_locks::path_lock(&canonical);
+            let guard = lock.lock_owned().await;
+
+            let services_save = Arc::clone(&services);
+            let runtime_save = Arc::clone(&runtime);
+            let grant_path = grant.path.clone();
+            let grant_id = grant.grant_id.clone();
+            let save_handle = tokio::spawn(async move {
+                crate::commands::documents::save_text_with_grant(
+                    &services_save,
+                    &runtime_save,
+                    "main",
+                    &grant_path,
+                    &grant_id,
+                    "resurrected content".to_owned(),
+                    "utf-8".to_owned(),
+                )
+                .await
+            });
+
+            // Yield so save_text_with_grant reaches path_lock.lock_owned().await
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(!save_handle.is_finished());
+
+            // Simulate delete committing while holding the lock: remove file & revoke grant.
+            std::fs::remove_file(&canonical).unwrap();
+            services.access.revoke_path_all_owners(&canonical);
+            drop(guard);
+
+            let save_err = save_handle
+                .await
+                .unwrap()
+                .expect_err("save_text_with_grant must fail after grant revocation");
+            assert_eq!(save_err.code, crate::error::codes::ACCESS_DENIED);
+            assert!(
+                !canonical.exists(),
+                "deleted file must not be resurrected by a queued text save"
+            );
+        }
+
+        // 2. Concurrent race across 16 rounds: delete always succeeds; if save ran
+        //    first, delete removes the new file & its history; if delete ran first,
+        //    save is rejected and file never resurrects.
+        for round in 0..16 {
+            let target = workspace.join(format!("race-save-delete-{round}.txt"));
+            std::fs::write(&target, "v1-initial").unwrap();
+            let grant = services
+                .access
+                .grant_existing("main", &target, true, GrantSource::CurrentDocument)
+                .unwrap();
+            let canonical =
+                resolve_delete_target("main", &grant.path, &grant.grant_id, &services).unwrap();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let b_save = Arc::clone(&barrier);
+            let s_save = Arc::clone(&services);
+            let r_save = Arc::clone(&runtime);
+            let gp_save = grant.path.clone();
+            let gi_save = grant.grant_id.clone();
+            let save_task = tokio::spawn(async move {
+                b_save.wait().await;
+                crate::commands::documents::save_text_with_grant(
+                    &s_save,
+                    &r_save,
+                    "main",
+                    &gp_save,
+                    &gi_save,
+                    format!("v2-updated-{round}"),
+                    "utf-8".to_owned(),
+                )
+                .await
+            });
+
+            let b_del = Arc::clone(&barrier);
+            let s_del = Arc::clone(&services);
+            let r_del = Arc::clone(&runtime);
+            let c_del = canonical.clone();
+            let gp_del = grant.path.clone();
+            let gi_del = grant.grant_id.clone();
+            let delete_task = tokio::spawn(async move {
+                b_del.wait().await;
+                delete_granted_file(
+                    "main",
+                    c_del,
+                    &s_del,
+                    &r_del,
+                    |_| false,
+                    || async {
+                        let s_inner = Arc::clone(&s_del);
+                        let gp = gp_del.clone();
+                        let gi = gi_del.clone();
+                        tokio::task::spawn_blocking(move || {
+                            delete_file_with_resolve("main", &gp, &gi, &s_inner, |_| false)
+                        })
+                        .await
+                        .unwrap()
+                    },
+                    |entries| async { Ok(grant_recent("main", &s_del, entries)) },
+                )
+                .await
+                .unwrap()
+            });
+
+            let _save_res = save_task.await.unwrap();
+            let del_res = delete_task.await.unwrap();
+            assert!(del_res.success);
+            assert!(
+                !canonical.exists(),
+                "round {round}: file must not exist after concurrent save + delete"
+            );
+            assert!(
+                services.history.list(&canonical).await.unwrap().is_empty(),
+                "round {round}: history must be cleaned up after concurrent save + delete"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_rename_and_binary_save_prevents_split_brain() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services =
+            Arc::new(FileServices::new(temp.path().join("data"), workspace.clone()).unwrap());
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        for round in 0..16 {
+            let path_a = workspace.join(format!("split-a-{round}.bin"));
+            let name_b = format!("split-b-{round}.bin");
+            let path_b = workspace.join(&name_b);
+            std::fs::write(&path_a, b"v1-binary-bytes").unwrap();
+
+            let grant = services
+                .access
+                .grant_existing("main", &path_a, true, GrantSource::CurrentDocument)
+                .unwrap();
+            let canonical_a =
+                resolve_rename_source("main", &grant.path, &grant.grant_id, &services).unwrap();
+
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let b_save = Arc::clone(&barrier);
+            let s_save = Arc::clone(&services);
+            let r_save = Arc::clone(&runtime);
+            let gi_save = grant.grant_id.clone();
+            let save_task = tokio::spawn(async move {
+                b_save.wait().await;
+                crate::commands::documents::save_binary_with_grant(
+                    &s_save,
+                    &r_save,
+                    "main",
+                    &gi_save,
+                    b"v2-binary-bytes",
+                )
+                .await
+            });
+
+            let b_ren = Arc::clone(&barrier);
+            let s_ren = Arc::clone(&services);
+            let r_ren = Arc::clone(&runtime);
+            let gp_ren = grant.path.clone();
+            let gi_ren = grant.grant_id.clone();
+            let name_b_task = name_b.clone();
+            let rename_task = tokio::spawn(async move {
+                b_ren.wait().await;
+                rename_granted_file(
+                    canonical_a,
+                    &name_b_task,
+                    &s_ren,
+                    &r_ren,
+                    |_| false,
+                    || async {
+                        let s_inner = Arc::clone(&s_ren);
+                        let gp = gp_ren.clone();
+                        let gi = gi_ren.clone();
+                        let nb = name_b_task.clone();
+                        tokio::task::spawn_blocking(move || {
+                            rename_file_with_grant("main", &gp, &gi, &nb, &s_inner, |_| false)
+                        })
+                        .await
+                        .unwrap()
+                    },
+                    |entries| async { Ok(grant_recent("main", &s_ren, entries)) },
+                )
+                .await
+                .unwrap()
+            });
+
+            let (save_res, rename_res) =
+                tokio::time::timeout(Duration::from_secs(10), async move {
+                    (save_task.await.unwrap(), rename_task.await.unwrap())
+                })
+                .await
+                .expect("concurrent rename + binary save must not deadlock");
+
+            assert!(rename_res.success);
+            assert!(
+                !(path_a.exists() && path_b.exists()),
+                "round {round}: split-brain detected — both A and B exist on disk"
+            );
+            assert!(
+                !path_a.exists(),
+                "round {round}: old path A must not remain"
+            );
+            assert!(path_b.exists(), "round {round}: renamed path B must exist");
+
+            let bytes_b = std::fs::read(&path_b).unwrap();
+            match save_res {
+                Ok(_) => assert_eq!(
+                    bytes_b, b"v2-binary-bytes",
+                    "if binary save succeeded before rename, B must contain v2 bytes"
+                ),
+                Err(error) => {
+                    assert_eq!(error.code, crate::error::codes::ACCESS_DENIED);
+                    assert_eq!(
+                        bytes_b, b"v1-binary-bytes",
+                        "if rename succeeded first, B must contain v1 bytes and save must be denied"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_bidirectional_rename_and_case_only_rename_do_not_deadlock() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let services =
+            Arc::new(FileServices::new(temp.path().join("data"), workspace.clone()).unwrap());
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        // 1. Bidirectional concurrent rename: A -> B vs B -> A across 16 rounds.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for round in 0..16 {
+                let name_a = format!("bidir-a-{round}.txt");
+                let name_b = format!("bidir-b-{round}.txt");
+                let path_a = workspace.join(&name_a);
+                let path_b = workspace.join(&name_b);
+                std::fs::write(&path_a, "content-a").unwrap();
+                std::fs::write(&path_b, "content-b").unwrap();
+
+                let grant_a = services
+                    .access
+                    .grant_existing("main", &path_a, true, GrantSource::CurrentDocument)
+                    .unwrap();
+                let grant_b = services
+                    .access
+                    .grant_existing("main", &path_b, true, GrantSource::CurrentDocument)
+                    .unwrap();
+                let canonical_a =
+                    resolve_rename_source("main", &grant_a.path, &grant_a.grant_id, &services)
+                        .unwrap();
+                let canonical_b =
+                    resolve_rename_source("main", &grant_b.path, &grant_b.grant_id, &services)
+                        .unwrap();
+
+                let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+                let b1 = Arc::clone(&barrier);
+                let s1 = Arc::clone(&services);
+                let r1 = Arc::clone(&runtime);
+                let ga_path = grant_a.path.clone();
+                let ga_id = grant_a.grant_id.clone();
+                let nb1 = name_b.clone();
+                let t1 = tokio::spawn(async move {
+                    b1.wait().await;
+                    rename_granted_file(
+                        canonical_a,
+                        &nb1,
+                        &s1,
+                        &r1,
+                        |_| false,
+                        || async {
+                            let s_inner = Arc::clone(&s1);
+                            let gp = ga_path.clone();
+                            let gi = ga_id.clone();
+                            let nb = nb1.clone();
+                            tokio::task::spawn_blocking(move || {
+                                rename_file_with_grant("main", &gp, &gi, &nb, &s_inner, |_| false)
+                            })
+                            .await
+                            .unwrap()
+                        },
+                        |entries| async { Ok(grant_recent("main", &s1, entries)) },
+                    )
+                    .await
+                    .unwrap()
+                });
+
+                let b2 = Arc::clone(&barrier);
+                let s2 = Arc::clone(&services);
+                let r2 = Arc::clone(&runtime);
+                let gb_path = grant_b.path.clone();
+                let gb_id = grant_b.grant_id.clone();
+                let na2 = name_a.clone();
+                let t2 = tokio::spawn(async move {
+                    b2.wait().await;
+                    rename_granted_file(
+                        canonical_b,
+                        &na2,
+                        &s2,
+                        &r2,
+                        |_| false,
+                        || async {
+                            let s_inner = Arc::clone(&s2);
+                            let gp = gb_path.clone();
+                            let gi = gb_id.clone();
+                            let na = na2.clone();
+                            tokio::task::spawn_blocking(move || {
+                                rename_file_with_grant("main", &gp, &gi, &na, &s_inner, |_| false)
+                            })
+                            .await
+                            .unwrap()
+                        },
+                        |entries| async { Ok(grant_recent("main", &s2, entries)) },
+                    )
+                    .await
+                    .unwrap()
+                });
+
+                let res1 = t1.await.unwrap();
+                let res2 = t2.await.unwrap();
+                assert_eq!(res1.error_code, Some("name-exists"));
+                assert_eq!(res2.error_code, Some("name-exists"));
+            }
+        })
+        .await
+        .expect("bidirectional concurrent rename must not deadlock");
+
+        // 2. Case-only rename: a.txt -> A.txt (no self-deadlock).
+        let lower_path = workspace.join("a.txt");
+        std::fs::write(&lower_path, "case-only-body").unwrap();
+        let lower_grant = services
+            .access
+            .grant_existing("main", &lower_path, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let lower_canonical =
+            resolve_rename_source("main", &lower_grant.path, &lower_grant.grant_id, &services)
+                .unwrap();
+
+        let case_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            rename_granted_file(
+                lower_canonical,
+                "A.txt",
+                &services,
+                &runtime,
+                |_| false,
+                || async {
+                    let s_inner = Arc::clone(&services);
+                    let gp = lower_grant.path.clone();
+                    let gi = lower_grant.grant_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        rename_file_with_grant("main", &gp, &gi, "A.txt", &s_inner, |_| false)
+                    })
+                    .await
+                    .unwrap()
+                },
+                |entries| async { Ok(grant_recent("main", &services, entries)) },
+            ),
+        )
+        .await
+        .expect("case-only rename must not self-deadlock")
+        .unwrap();
+        assert!(case_res.success);
+        let upper_path = workspace.join("A.txt");
+        assert!(upper_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&upper_path).unwrap(),
+            "case-only-body"
+        );
+
+        // 3. Same-name rename: A.txt -> A.txt (exact equal path_key deduplication).
+        let upper_grant_id = case_res
+            .grant_id
+            .expect("case-only rename must return grant");
+        let upper_grant_path = case_res.path.expect("case-only rename must return path");
+        let upper_canonical =
+            resolve_rename_source("main", &upper_grant_path, &upper_grant_id, &services).unwrap();
+        let same_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            rename_granted_file(
+                upper_canonical,
+                "A.txt",
+                &services,
+                &runtime,
+                |_| false,
+                || async {
+                    let s_inner = Arc::clone(&services);
+                    let gp = upper_grant_path.clone();
+                    let gi = upper_grant_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        rename_file_with_grant("main", &gp, &gi, "A.txt", &s_inner, |_| false)
+                    })
+                    .await
+                    .unwrap()
+                },
+                |entries| async { Ok(grant_recent("main", &services, entries)) },
+            ),
+        )
+        .await
+        .expect("same-name rename must not self-deadlock")
+        .unwrap();
+        assert!(same_res.success);
+    }
+
+    #[tokio::test]
+    async fn rename_post_commit_grant_failure_still_revokes_old_grant_and_evicts_caches() {
+        use crate::agents::models::{AgentAttachment, AttachmentSource, ChatMessage, ChatRole};
+        use tokio_util::sync::CancellationToken;
+
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        use std::io::{Cursor, Write};
+        use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let old_path = workspace.join("grant-fail-old.docx");
+        let payload = {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("[Content_Types].xml", opts).unwrap();
+            writer
+                .write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>")
+                .unwrap();
+            writer.start_file("word/document.xml", opts).unwrap();
+            writer
+                .write_all(b"<w:document><w:body><w:p><w:r><w:t>grant failure body</w:t></w:r></w:p></w:body></w:document>")
+                .unwrap();
+            writer.finish().unwrap().into_inner()
+        };
+        std::fs::write(&old_path, &payload).unwrap();
+
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+        let grant = services
+            .access
+            .grant_existing("main", &old_path, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let old_canonical =
+            resolve_rename_source("main", &grant.path, &grant.grant_id, &services).unwrap();
+
+        // Populate PrepareCache, AgentRuntime attachment cache, history, and recent files.
+        let _ = crate::documents::converter::prepare_word_with_metadata(&old_canonical)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::documents::converter::cached_bytes_for_path(&old_canonical),
+            payload.len()
+        );
+        let attach_grant = services
+            .access
+            .grant_existing("main", &old_canonical, false, GrantSource::Attachment)
+            .unwrap();
+        let msg = ChatMessage {
+            role: ChatRole::User,
+            content: "inspect".to_owned(),
+            attachments: Some(vec![AgentAttachment {
+                path: attach_grant.path,
+                grant_id: attach_grant.grant_id,
+                name: "grant-fail-old.docx".to_owned(),
+                source: AttachmentSource::Picker,
+            }]),
+        };
+        let _ = runtime
+            .attachment_context(
+                "main",
+                "conv-ren-fail",
+                &msg,
+                &services,
+                4096,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(runtime.attachment_cache_bytes() > 0);
+        services.recent.add(&old_canonical, true).await.unwrap();
+        assert!(services
+            .history
+            .snapshot(&old_canonical, true)
+            .await
+            .unwrap());
+
+        let (result, renamed) = rename_file_with_grant_with_granter(
+            "main",
+            &grant.path,
+            &grant.grant_id,
+            "grant-fail-new.docx",
+            &services,
+            |_| false,
+            |_| Err(AppError::internal("simulated grant_existing failure")),
+        )
+        .unwrap();
+
+        assert!(result.success);
+        assert!(
+            renamed.is_some(),
+            "post-commit grant failure must still return RenamedFileGrant for finalize_rename_result"
+        );
+        // Old grant must already be revoked immediately after commit.
+        let old_resolve =
+            services
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, true, Some(false));
+        assert!(
+            old_resolve.is_err(),
+            "old_path grant must be revoked even when grant_existing fails"
+        );
+
+        let finalized =
+            finalize_rename_result(&services, &runtime, result, renamed, |entries| async {
+                Ok(grant_recent("main", &services, entries))
+            })
+            .await;
+
+        let new_path = workspace.join("grant-fail-new.docx");
+        let new_canonical = std::fs::canonicalize(&new_path).unwrap();
+        assert!(finalized.success);
+        assert!(
+            finalized.grant_id.is_none(),
+            "grant_id must be None when grant_existing failed"
+        );
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+        assert_eq!(
+            crate::documents::converter::cached_bytes_for_path(&old_canonical),
+            0,
+            "PrepareCache for old_path must be evicted"
+        );
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "AgentRuntime attachment cache for old_path must be evicted"
+        );
+        assert!(
+            !services
+                .history
+                .list(&new_canonical)
+                .await
+                .unwrap()
+                .is_empty(),
+            "history must be moved to new_path"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_rename_atomically_migrates_active_current_file_protection() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let old_file = workspace.join("foo.txt");
+        let other_tab = workspace.join("keep-open.txt");
+        std::fs::write(&old_file, b"v1").unwrap();
+        std::fs::write(&other_tab, b"stay").unwrap();
+
+        let state = AppState::for_test(temp.path().join("app-data"), workspace.clone()).unwrap();
+        let canonical_old = std::fs::canonicalize(&old_file).unwrap();
+        let canonical_other = std::fs::canonicalize(&other_tab).unwrap();
+
+        // Seed history on old_file so we can verify history restore blocking after rename.
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical_old, b"v2")
+            .await
+            .unwrap();
+        let versions_before = state.files.history.list(&canonical_old).await.unwrap();
+        let v1_id = versions_before[0].id.clone();
+
+        // window-1 opens both old_file and other_tab.
+        let grant_w1_old = state
+            .files
+            .access
+            .grant_existing(
+                "window-1",
+                &canonical_old,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_w1_other = state
+            .files
+            .access
+            .grant_existing(
+                "window-1",
+                &canonical_other,
+                true,
+                GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        crate::commands::documents::set_open_files_for_owner(
+            "window-1",
+            vec![
+                PathAccessRequest {
+                    path: grant_w1_old.path.clone(),
+                    grant_id: grant_w1_old.grant_id.clone(),
+                },
+                PathAccessRequest {
+                    path: grant_w1_other.path.clone(),
+                    grant_id: grant_w1_other.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+
+        // window-1 renames foo.txt -> bar.txt. No frontend setCurrentFile/setOpenFiles call follows.
+        let (rename_result, renamed) = rename_file_for_state(
+            "window-1",
+            &grant_w1_old.path,
+            &grant_w1_old.grant_id,
+            "bar.txt",
+            &state,
+        )
+        .unwrap();
+        assert!(rename_result.success);
+        let renamed_info = renamed.expect("renamed grant info");
+        let new_path = renamed_info.new_path.clone();
+        let new_grant_id = renamed_info
+            .granted
+            .as_ref()
+            .expect("renamed grant")
+            .grant_id
+            .clone();
+
+        // Immediately after rename_file_for_state (even before finalize_rename_result):
+        // - new_path is protected against other windows
+        // - old_path is no longer protected
+        // - other_tab remains protected
+        // - window-1's current_files entry holds the new grant_id
+        assert!(state.is_file_open_in_other_window("window-2", &new_path));
+        assert!(!state.is_file_open_in_other_window("window-2", &canonical_old));
+        assert!(state.is_file_open_in_other_window("window-2", &canonical_other));
+        {
+            let current = state.current_files.lock();
+            let w1_tabs = current.get("window-1").expect("window-1 open files");
+            assert_eq!(w1_tabs.len(), 2);
+            assert!(w1_tabs.values().any(|entry| entry.grant_id == new_grant_id));
+        }
+
+        // Move history as files_rename finalize does, then verify window-2 is blocked
+        // on rename, delete, and history restore for new_path.
+        let _ = finalize_rename_result(
+            &state.files,
+            &state.agent_runtime,
+            rename_result,
+            Some(renamed_info),
+            |entries| async { Ok(grant_recent("window-1", &state.files, entries)) },
+        )
+        .await;
+
+        let grant_w2_new = state
+            .files
+            .access
+            .grant_existing("window-2", &new_path, true, GrantSource::Dialog)
+            .unwrap();
+
+        let (w2_rename, _) = rename_file_with_grant(
+            "window-2",
+            &grant_w2_new.path,
+            &grant_w2_new.grant_id,
+            "stolen.txt",
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .unwrap();
+        assert!(!w2_rename.success);
+        assert_eq!(w2_rename.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let (_, w2_delete) = delete_file_with_resolve(
+            "window-2",
+            &grant_w2_new.path,
+            &grant_w2_new.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .unwrap();
+        assert!(!w2_delete.success);
+        assert_eq!(w2_delete.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        let w2_restore = restore_file_history_for_owner(
+            "window-2",
+            &grant_w2_new.path,
+            &grant_w2_new.grant_id,
+            &v1_id,
+            &state.files,
+            &state.agent_runtime,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .await
+        .unwrap();
+        assert!(!w2_restore.success);
+        assert_eq!(w2_restore.error_code, Some(FILE_OPEN_ERROR_CODE));
+
+        // Recreating a file at old_path is NOT blocked for window-2 because old_path was released.
+        std::fs::write(&canonical_old, b"fresh").unwrap();
+        let grant_w2_old = state
+            .files
+            .access
+            .grant_existing("window-2", &canonical_old, true, GrantSource::Dialog)
+            .unwrap();
+        let (_, w2_delete_old) = delete_file_with_resolve(
+            "window-2",
+            &grant_w2_old.path,
+            &grant_w2_old.grant_id,
+            &state.files,
+            |p| state.is_file_open_in_other_window("window-2", p),
+        )
+        .unwrap();
+        assert!(w2_delete_old.success);
     }
 }
