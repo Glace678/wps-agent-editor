@@ -301,16 +301,25 @@ function testSidebarAndChatBatchingContracts(): void {
     'synthetic run-cancelled must be emitted before setActiveRunId(null) in handleMultiAgent',
   )
 
-  // Verify unmount cleanup latches stop intent and closes activeRunId
-  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?pendingStreamDeltasRef\.current\.clear\(\)[\s\S]*?\},\s*\[flushPendingCollaborationEvents\]\)/.exec(sidebarSrc)
+  // Verify unmount cleanup latches stop intent, flushes streams, and closes activeRunId
+  const unmountMatch = /useEffect\(\(\)\s*=>\s*\(\)\s*=>\s*\{[\s\S]*?cleanupAgentSidebarOnUnmount\([\s\S]*?\},\s*\[flushPendingCollaborationEvents,\s*flushPendingStreamDeltas\]\)/.exec(sidebarSrc)
   assert.ok(unmountMatch, 'AgentSidebar unmount cleanup must exist')
   assert.ok(
-    unmountMatch[0].includes('stopLatchRef.current.latch(currentRunId)'),
-    'AgentSidebar unmount cleanup must latch stopLatchRef for currentRunId',
+    unmountMatch[0].includes('stopLatchRef.current.latch(runId)'),
+    'AgentSidebar unmount cleanup must latch stopLatchRef for active runId',
   )
   assert.ok(
-    unmountMatch[0].includes('setActiveRunId(null)'),
-    'AgentSidebar unmount cleanup must close currentRunId via setActiveRunId(null)',
+    unmountMatch[0].includes('setActiveRunId'),
+    'AgentSidebar unmount cleanup must close activeRunId via setActiveRunId',
+  )
+  const lifecycleSrc = fs.readFileSync(
+    path.join(root, 'src/lib/agent-session-lifecycle.ts'),
+    'utf8',
+  )
+  assert.ok(
+    lifecycleSrc.includes('export function cleanupAgentSidebarOnUnmount(')
+      && lifecycleSrc.includes('setActiveRunId(null)'),
+    'cleanupAgentSidebarOnUnmount must clear activeRunId on unmount',
   )
 
   const chatSrc = fs.readFileSync(

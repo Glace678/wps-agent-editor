@@ -76,6 +76,7 @@ export type ActiveEditorEditAction =
   | 'cut'
   | 'copy'
   | 'paste'
+  | 'pasteTextOnly'
   | 'selectAll'
 
 export type ActiveEditorCommandAction = ActiveEditorEditAction | 'saveAs'
@@ -86,6 +87,7 @@ export interface ActiveEditorCommandHandlers {
   cut?: (invocation?: OfficeActionInvocation) => boolean | void
   copy?: (invocation?: OfficeActionInvocation) => boolean | void
   paste?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
+  pasteTextOnly?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
   selectAll?: (invocation?: OfficeActionInvocation) => boolean | void
   saveAs?: () => Promise<void> | void
   /**
@@ -260,6 +262,13 @@ export function useBinaryDocShortcuts(
       }
       return executeActiveEditorEditAction(action, invocation)
     }
+    const resolvedSaveAsError =
+      onSaveError ??
+      (kind === 'word' || kind === 'excel'
+        ? (error: unknown) => {
+            void handleBinaryDocSave(() => Promise.reject(error), { kind, t })
+          }
+        : undefined)
     return {
       ...delegated,
       save: () => {
@@ -267,18 +276,38 @@ export function useBinaryDocShortcuts(
       },
       saveAs: (invocation) => {
         const delegatedSaveAs = kind === 'word' ? editorHandlersRef?.current?.saveAs : undefined
-        if (delegatedSaveAs) return delegatedSaveAs(invocation)
+        if (delegatedSaveAs) {
+          let result: void | boolean | Promise<void>
+          try {
+            result = delegatedSaveAs(invocation)
+          } catch (error) {
+            if (resolvedSaveAsError) {
+              resolvedSaveAsError(error)
+              return true
+            }
+            throw error
+          }
+          if (result === false) return false
+          if (result && typeof (result as Promise<void>).then === 'function') {
+            if (resolvedSaveAsError) {
+              void Promise.resolve(result).catch(resolvedSaveAsError)
+              return true
+            }
+            return result
+          }
+          return result
+        }
         if (saveAsRef?.current) {
           const pending = saveAsRef.current()
           if (pending) {
             void pending.catch((error) => {
-              if (onSaveError) onSaveError(error)
+              if (resolvedSaveAsError) resolvedSaveAsError(error)
               else console.error('Document saveAs failed', error)
             })
           }
           return true
         }
-        return executeActiveEditorSaveAs(onSaveError)
+        return executeActiveEditorSaveAs(resolvedSaveAsError)
       },
       newWindow: () => {
         void desktopApi.app.newWindow()
@@ -340,6 +369,10 @@ export function useBinaryDocShortcuts(
         return kind === 'pdf' ? (copyRef?.current?.() ?? false) : false
       },
       paste: (invocation) => runEditMenuCommand('paste', invocation),
+      pasteTextOnly: (invocation) => {
+        if (kind === 'word') return delegated.pasteTextOnly ? delegated.pasteTextOnly(invocation) : false
+        return executeActiveEditorEditAction('pasteTextOnly', invocation)
+      },
       selectAll: (invocation) => {
         if (runEditMenuCommand('selectAll', invocation)) return true
         return kind === 'pdf' ? (selectAllRef?.current?.() ?? false) : false

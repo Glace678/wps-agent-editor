@@ -4,9 +4,11 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { isImeComposing } from '@/lib/ime'
+import { getParentDirectoryPath } from '../document-tabs'
 
 interface SaveConfirmDialogProps {
   fileName: string
+  filePath?: string
   isOpen: boolean
   onSave: () => void | Promise<void>
   onDontSave: () => void
@@ -89,6 +91,7 @@ const SAVE_CONFIRM_TEXTS: Record<LanguageCode, SaveConfirmTexts> = {
 
 export function SaveConfirmDialog({
   fileName,
+  filePath,
   isOpen,
   onSave,
   onDontSave,
@@ -103,7 +106,7 @@ export function SaveConfirmDialog({
 
   useEffect(() => {
     setSaveError(false)
-  }, [fileName, isOpen])
+  }, [fileName, filePath, isOpen])
 
   // Guard against double-trigger (rapid Enter/S/clicks) and surface async save
   // failures instead of dropping the rejection and letting the user assume the
@@ -173,6 +176,7 @@ export function SaveConfirmDialog({
 
   const titleText = texts.title
   const messageText = texts.message(fileName)
+  const parentDir = filePath && filePath !== fileName ? getParentDirectoryPath(filePath) : null
   const saveText = texts.save
   const dontSaveText = texts.dontSave
   const cancelText = texts.cancel
@@ -214,6 +218,15 @@ export function SaveConfirmDialog({
           <p className="text-[14px] leading-relaxed text-foreground/90 dark:text-[#e0e0e0]">
             {messageText}
           </p>
+          {parentDir && (
+            <p
+              className="mt-1.5 truncate font-mono text-[12px] text-muted-foreground"
+              title={filePath}
+              data-testid="save-confirm-file-path"
+            >
+              {parentDir}
+            </p>
+          )}
           {saveError && (
             <p className="mt-2 text-[13px] text-red-600 dark:text-red-400" role="alert">
               {t('recentFiles.errorOperationFailed')}
