@@ -4,7 +4,8 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -329,9 +330,38 @@ async fn build_plan(file: &Path, temp: &TempDir) -> AppResult<Option<RunPlan>> {
     Ok(Some(plan))
 }
 
+fn is_bare_command(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn resolve_command_executable(command: &str) -> PathBuf {
+    let path = Path::new(command);
+    if is_bare_command(path) {
+        super::dependencies::resolve_executable(command).unwrap_or_else(|| PathBuf::from(command))
+    } else {
+        PathBuf::from(command)
+    }
+}
+
+#[cfg(test)]
+fn resolve_command_executable_in(
+    command: &str,
+    search_path: Option<&OsStr>,
+    cwd: &Path,
+) -> PathBuf {
+    let path = Path::new(command);
+    if is_bare_command(path) {
+        super::dependencies::resolve_executable_in(command, search_path, cwd)
+            .unwrap_or_else(|| PathBuf::from(command))
+    } else {
+        PathBuf::from(command)
+    }
+}
+
 fn spec<'a>(command: &str, args: impl IntoIterator<Item = &'a str>) -> CommandSpec {
     CommandSpec {
-        executable: PathBuf::from(command),
+        executable: resolve_command_executable(command),
         args: args.into_iter().map(str::to_owned).collect(),
     }
 }
@@ -411,6 +441,15 @@ fn esbuild_override_is_contained(candidate: &Path) -> std::io::Result<bool> {
 }
 
 async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOutput {
+    execute_with_path(spec, cwd, timeout, super::env::enriched_path()).await
+}
+
+async fn execute_with_path(
+    spec: &CommandSpec,
+    cwd: &Path,
+    timeout: Duration,
+    path_env: &OsStr,
+) -> CommandOutput {
     let mut command = Command::new(&spec.executable);
     command
         .args(&spec.args)
@@ -419,6 +458,9 @@ async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if !path_env.is_empty() {
+        command.env("PATH", path_env);
+    }
     reaper::configure_process_group(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -852,5 +894,109 @@ mod tests {
             let out = truncate_to_limit(input.clone(), limit);
             assert!(std::str::from_utf8(out.as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn resolve_command_executable_only_resolves_bare_commands() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+
+        let tool_name = if cfg!(windows) {
+            "wae-runner-tool.exe"
+        } else {
+            "wae-runner-tool"
+        };
+        let tool_path = bin_dir.join(tool_name);
+        std::fs::write(&tool_path, b"#!/bin/sh\necho ok\n").expect("write mock tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755))
+                .expect("mark executable");
+        }
+
+        let search_path = std::env::join_paths([&bin_dir]).expect("join search path");
+        assert_eq!(
+            resolve_command_executable_in(
+                "wae-runner-tool",
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            tool_path
+        );
+
+        let absolute = temp.path().join("program");
+        assert_eq!(
+            resolve_command_executable_in(
+                &absolute.to_string_lossy(),
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            absolute
+        );
+
+        let relative_with_sep = if cfg!(windows) {
+            r".\wae-runner-tool"
+        } else {
+            "./wae-runner-tool"
+        };
+        assert_eq!(
+            resolve_command_executable_in(
+                relative_with_sep,
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            PathBuf::from(relative_with_sep)
+        );
+
+        assert_eq!(
+            resolve_command_executable_in(
+                "wae-nonexistent-runtime-xyz",
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            PathBuf::from("wae-nonexistent-runtime-xyz")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_with_path_propagates_enriched_path_to_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let bin_dir = temp.path().join("extra-bin");
+        std::fs::create_dir_all(&bin_dir).expect("create extra bin dir");
+
+        let helper = bin_dir.join("wae-child-helper");
+        std::fs::write(&helper, b"#!/bin/sh\necho child-helper-ok\n").expect("write helper script");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+
+        let enriched_path = std::env::join_paths([
+            bin_dir.clone(),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .expect("join enriched path");
+
+        let command_spec = CommandSpec {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "wae-child-helper".to_owned()],
+        };
+        let output = execute_with_path(
+            &command_spec,
+            temp.path(),
+            Duration::from_secs(5),
+            enriched_path.as_os_str(),
+        )
+        .await;
+        assert!(
+            output.success,
+            "expected child to find helper via injected PATH, stderr: {}",
+            output.stderr
+        );
+        assert_eq!(output.stdout.trim(), "child-helper-ok");
     }
 }

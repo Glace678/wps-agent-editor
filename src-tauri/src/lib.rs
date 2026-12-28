@@ -198,6 +198,7 @@ pub fn run() {
             register_initial_file(&state, "main");
             app.manage(state);
             documents::fonts::prewarm_catalog();
+            process::env::prewarm();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

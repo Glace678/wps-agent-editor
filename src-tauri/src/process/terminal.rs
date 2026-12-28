@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
@@ -300,6 +300,23 @@ fn shell_command() -> PathBuf {
     }
 }
 
+fn shell_args_for_platform(shell: &Path, is_macos: bool) -> Vec<&'static str> {
+    if !is_macos {
+        return Vec::new();
+    }
+    let Some(name) = shell.file_name().and_then(|value| value.to_str()) else {
+        return Vec::new();
+    };
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "zsh" | "bash" | "fish" | "sh" | "ksh" | "dash"
+    ) {
+        vec!["-l"]
+    } else {
+        Vec::new()
+    }
+}
+
 pub fn start(
     window: WebviewWindow,
     events: Channel<TerminalEvent>,
@@ -367,7 +384,11 @@ pub fn start(
             "Failed to start terminal writer thread: {error}"
         )));
     }
-    let mut command = CommandBuilder::new(shell_command());
+    let shell = shell_command();
+    let mut command = CommandBuilder::new(&shell);
+    for arg in shell_args_for_platform(&shell, cfg!(target_os = "macos")) {
+        command.arg(arg);
+    }
     command.cwd(&cwd);
     command.env("TERM", "xterm-256color");
     if cfg!(windows) {
@@ -1437,6 +1458,39 @@ mod tests {
             "wait_readable took too long to wake from pipe: {:?}",
             wake_started.elapsed()
         );
+    }
+
+    #[test]
+    fn shell_args_for_platform_uses_login_flag_only_for_supported_macos_shells() {
+        for shell in [
+            "/bin/zsh",
+            "/opt/homebrew/bin/fish",
+            "/bin/bash",
+            "/bin/sh",
+            "/bin/ksh",
+            "/bin/dash",
+        ] {
+            assert_eq!(
+                shell_args_for_platform(Path::new(shell), true),
+                vec!["-l"],
+                "expected macOS login flag for {shell}"
+            );
+            assert!(
+                shell_args_for_platform(Path::new(shell), false).is_empty(),
+                "expected no login flag on non-macOS for {shell}"
+            );
+        }
+
+        for non_posix in ["/usr/local/bin/nu", "/usr/bin/pwsh", "cmd.exe"] {
+            assert!(
+                shell_args_for_platform(Path::new(non_posix), true).is_empty(),
+                "expected no -l flag on macOS for {non_posix}"
+            );
+            assert!(
+                shell_args_for_platform(Path::new(non_posix), false).is_empty(),
+                "expected no -l flag on non-macOS for {non_posix}"
+            );
+        }
     }
 }
 

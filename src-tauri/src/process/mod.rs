@@ -1,5 +1,6 @@
 pub mod debugger;
 pub mod dependencies;
+pub mod env;
 pub mod reaper;
 pub mod runner;
 pub mod terminal;

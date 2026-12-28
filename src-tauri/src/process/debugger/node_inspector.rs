@@ -389,6 +389,10 @@ pub(super) fn start_node(
     };
 
     let mut command = Command::new(executable);
+    let enriched_path = crate::process::env::enriched_path();
+    if !enriched_path.is_empty() {
+        command.env("PATH", enriched_path);
+    }
     command
         .arg("--enable-source-maps")
         .arg("--inspect-brk=0")
