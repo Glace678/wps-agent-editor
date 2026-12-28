@@ -47,10 +47,13 @@ import {
 } from './excel-document-ops'
 import {
   createVirtualExcelSheetOverlay,
+  createVirtualPdfDocument,
   createVirtualWordBlocks,
   stepVirtualExcelBatch,
+  stepVirtualPdfBatch,
   stepVirtualWordBatch,
   type VirtualExcelSheetOverlay,
+  type VirtualPdfDocument,
   type VirtualWordBlocks,
 } from './virtual-batch-state'
 
@@ -633,6 +636,24 @@ export const documentBridge = {
   },
 
   async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
+    if (
+      command.action !== 'readDocument'
+      && command.baseRevision !== undefined
+      && command.baseRevision !== state.revision
+    ) {
+      const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
+      return {
+        canApply: false,
+        action: command.action,
+        filePath: state.filePath,
+        engine: engineForKind(state.kind),
+        baseRevision: state.revision,
+        locationLabel: '',
+        summary: message,
+        hunks: [],
+        error: message,
+      }
+    }
     return generateDocumentPreview(
       {
         kind: state.kind,
@@ -1139,6 +1160,7 @@ function normalizeBatchSubCommand(raw: Record<string, unknown>, parent: AgentEdi
 interface BatchValidationVirtualState {
   word?: VirtualWordBlocks
   excel?: VirtualExcelSheetOverlay
+  pdf?: VirtualPdfDocument
 }
 
 function validateBatchSubCommand(
@@ -1244,6 +1266,14 @@ function validateBatchSubCommand(
     if (sub.action === 'replaceText' && !state.pdfAdapter.replaceText) {
       return 'PDF text replacement is not available for this document'
     }
+    if (virtualState?.pdf) {
+      const step = stepVirtualPdfBatch(virtualState.pdf, sub)
+      if (!step.ok) {
+        return step.error
+      }
+      virtualState.pdf = step.nextState
+      return null
+    }
   }
   return null
 }
@@ -1277,10 +1307,53 @@ async function executeBatchEdits(
     return { success: false, changed: false, error: 'batch_edits requires a non-empty edits array' }
   }
 
+  const batchExpectedRevision = state.revision
+
   // Pre-validate every sub-command against a pure sequential virtual state before mutating edit #1.
+  let initialPdfVirtualState: VirtualPdfDocument | undefined
+  if (
+    state.kind === 'pdf'
+    && state.pdfAdapter
+    && typeof state.pdfAdapter.captureVirtualSnapshot === 'function'
+  ) {
+    const pdfReady = typeof state.pdfAdapter.isReady !== 'function' || state.pdfAdapter.isReady()
+    const pdfEditable = typeof state.pdfAdapter.canEdit !== 'function' || state.pdfAdapter.canEdit()
+    if (pdfReady && pdfEditable) {
+      try {
+        const pdfSnapshot = await state.pdfAdapter.captureVirtualSnapshot()
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
+        if (state.revision !== batchExpectedRevision) {
+          return {
+            success: false,
+            changed: false,
+            appliedCount: 0,
+            failedIndex: 0,
+            error: `Document revision conflict: expected ${batchExpectedRevision}, current ${state.revision}`,
+            results: [],
+          }
+        }
+        initialPdfVirtualState = createVirtualPdfDocument(pdfSnapshot)
+      } catch (cause) {
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
+        return {
+          success: false,
+          changed: false,
+          appliedCount: 0,
+          failedIndex: 0,
+          error: errorMessage(cause),
+          results: [],
+        }
+      }
+    }
+  }
   const virtualBatchState: BatchValidationVirtualState = {
     word: state.kind === 'word' ? createVirtualWordBlocks(state.superdoc?.activeEditor) : undefined,
     excel: state.kind === 'excel' ? createVirtualExcelSheetOverlay() : undefined,
+    pdf: initialPdfVirtualState,
   }
   const subCommands: AgentEditCommand[] = []
   for (let i = 0; i < items.length; i++) {
@@ -1509,6 +1582,31 @@ async function executeBatchEdits(
     }
   }
 
+  const abortOnRevisionConflict = async (
+    failedIndex: number,
+  ): Promise<DocumentOperationResult> => {
+    const hasMutated = anyChanged
+      || excelRollbackEntries.length > 0
+      || (wordTracker !== null && wordTracker.appliedSteps > 0)
+    let rolledBack = false
+    if (hasMutated && isSameGeneration()) {
+      rolledBack = await restoreSnapshot()
+    }
+    if (!isStillCurrent()) {
+      return staleResult()
+    }
+    const conflictError = `Document revision conflict: expected ${batchExpectedRevision}, current ${state.revision}`
+    return {
+      success: false,
+      changed: rolledBack ? false : hasMutated,
+      rolledBack,
+      appliedCount: rolledBack ? 0 : appliedCount,
+      failedIndex,
+      error: conflictError,
+      results,
+    }
+  }
+
   try {
     const beginBatch = pdfAdapterSnapshot?.beginBatch
     if (batchKind === 'pdf' && pdfAdapterSnapshot && typeof beginBatch === 'function') {
@@ -1522,6 +1620,9 @@ async function executeBatchEdits(
       const preStepCancelError = checkCancelled()
       if (preStepCancelError) {
         return await cancelBatch(preStepCancelError, i)
+      }
+      if (state.revision !== batchExpectedRevision) {
+        return await abortOnRevisionConflict(i)
       }
 
       const sub = subCommands[i]
