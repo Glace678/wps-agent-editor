@@ -6,6 +6,7 @@ import {
   editWordTableEnhanced,
   formatWordTextEnhanced,
   insertWordContentEnhanced,
+  replaceWordTextEnhanced,
 } from '../src/lightweight-office/agent/word-document-ops'
 
 interface MockTextNode {
@@ -813,6 +814,325 @@ const chainedEditor = {
     [[3, 3 + 'Only item'.length]],
     'sole remaining listItem block must clear inner paragraph content instead of removing listItem node',
   )
+}
+
+const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
+  type: { name },
+  children: [],
+  childCount: 0,
+  nodeSize,
+  forEach() {},
+})
+
+// 10. Non-empty sole table delete: replaceWith empty paragraph when schema supports it,
+//     and reverse per-cell clear without crossing cell boundaries in restricted environments.
+{
+  const soleTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('A1')], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('B1')], {}, true)]),
+    ]),
+  ])
+  const soleTableDoc = makeDoc([soleTable])
+  const blocks = collectWordBlocks(soleTableDoc)
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].kind, 'table')
+  assert.equal(blocks[0].cells?.length, 2)
+
+  // 10a. Schema with paragraph + tr.replaceWith replaces the table with an empty paragraph.
+  const emptyParaSentinel = { type: { name: 'paragraph' }, isEmptyParagraphSentinel: true }
+  const replaceCalls: Array<[number, number, unknown]> = []
+  const deleteCalls: Array<[number, number]> = []
+  let dispatchCount = 0
+  const schemaTableEditor = {
+    state: {
+      doc: soleTableDoc,
+      schema: {
+        nodes: {
+          paragraph: {
+            createAndFill() {
+              return emptyParaSentinel
+            },
+          },
+        },
+      },
+      tr: {
+        setMeta() { return this },
+        replaceWith(from: number, to: number, node: unknown) {
+          replaceCalls.push([from, to, node])
+          return this
+        },
+        delete(from: number, to: number) {
+          deleteCalls.push([from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+  }
+  const replaceRes = deleteWordBlockEnhanced(schemaTableEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean; changed?: boolean; deletedBlock?: number }
+  assert.equal(replaceRes.success, true)
+  assert.equal(replaceRes.changed, true)
+  assert.equal(replaceRes.deletedBlock, 1)
+  assert.equal(dispatchCount, 1)
+  assert.deepEqual(
+    replaceCalls,
+    [[0, soleTable.nodeSize, emptyParaSentinel]],
+    'sole table delete with paragraph schema must replace entire table with empty paragraph',
+  )
+  assert.deepEqual(deleteCalls, [], 'sole table replaceWith path must not call tr.delete')
+
+  // 10b. Restricted environment (no schema / no replaceWith) clears cells in reverse order without crossing cells.
+  const cellDeleteCalls: Array<[number, number]> = []
+  let fallbackDispatches = 0
+  const restrictedTableEditor = {
+    state: {
+      doc: soleTableDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          cellDeleteCalls.push([from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        fallbackDispatches += 1
+      },
+    },
+  }
+  const fallbackRes = deleteWordBlockEnhanced(restrictedTableEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean; changed?: boolean }
+  assert.equal(fallbackRes.success, true)
+  assert.equal(fallbackRes.changed, true)
+  assert.equal(fallbackDispatches, 1)
+  const [cell1, cell2] = blocks[0].cells!
+  assert.deepEqual(
+    cellDeleteCalls,
+    [
+      [cell2.runs[0].from, cell2.runs[cell2.runs.length - 1].to],
+      [cell1.runs[0].from, cell1.runs[cell1.runs.length - 1].to],
+    ],
+    'restricted sole table delete must clear each cell in reverse position order without crossing cell boundaries',
+  )
+}
+
+// 11. Empty sole table delete: returns clearedOnly without deleting tableRow in restricted env.
+{
+  const emptySoleTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [], {}, true)]),
+    ]),
+  ])
+  const emptyTableDoc = makeDoc([emptySoleTable])
+  const deleteCalls: Array<[number, number]> = []
+  let dispatches = 0
+  const emptyTableEditor = {
+    state: {
+      doc: emptyTableDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          deleteCalls.push([from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatches += 1
+      },
+    },
+  }
+  const emptyRes = deleteWordBlockEnhanced(emptyTableEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean; changed?: boolean; deletedBlock?: number; clearedOnly?: boolean }
+  assert.equal(emptyRes.success, true)
+  assert.equal(emptyRes.changed, false)
+  assert.equal(emptyRes.deletedBlock, 1)
+  assert.equal(emptyRes.clearedOnly, true)
+  assert.equal(dispatches, 0, 'empty sole table in restricted env must not dispatch tr')
+  assert.deepEqual(deleteCalls, [], 'empty sole table in restricted env must not delete tableRow nodes')
+}
+
+// 12. Single block with hardBreak supports multiline replaceWordTextEnhanced and formatWordTextEnhanced.
+{
+  const hbPara = makeContainer(
+    'paragraph',
+    [makeText('Line 1'), makeLeaf('hardBreak', 1), makeText('Line 2')],
+    {},
+    true,
+  )
+  const hbDoc = makeDoc([hbPara])
+  const insertTextCalls: Array<[string, number, number]> = []
+  const hbReplaceEditor = {
+    state: {
+      doc: hbDoc,
+      tr: {
+        setMeta() { return this },
+        insertText(text: string, from: number, to: number) {
+          insertTextCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const hbReplaceRes = replaceWordTextEnhanced(hbReplaceEditor, {
+    action: 'replaceText',
+    search: 'Line 1\nLine 2',
+    replace: 'Merged line',
+  }) as { success: boolean; replaced?: number }
+  assert.equal(hbReplaceRes.success, true, 'multiline replace must match hardBreak inside single block')
+  assert.equal(hbReplaceRes.replaced, 1)
+  assert.deepEqual(insertTextCalls, [['Merged line', 1, 1 + 'Line 1'.length + 1 + 'Line 2'.length]])
+
+  // formatWordTextEnhanced on the same single block with hardBreak.
+  let currentSelection: { from: number; to: number } = { from: 1, to: 1 }
+  let formattedRange: { from: number; to: number } | null = null
+  const hbFormatEditor = {
+    state: {
+      doc: hbDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {
+      setTextSelection(sel: { from: number; to: number } | number) {
+        if (typeof sel === 'number') {
+          currentSelection = { from: sel, to: sel }
+        } else {
+          currentSelection = { from: sel.from, to: sel.to }
+        }
+      },
+      setBold() {
+        formattedRange = { ...currentSelection }
+      },
+    },
+  }
+  const hbFormatRes = formatWordTextEnhanced(hbFormatEditor, {
+    action: 'formatText',
+    search: 'Line 1\nLine 2',
+    bold: true,
+    blockIndex: 1,
+  }) as { success: boolean }
+  assert.equal(hbFormatRes.success, true, 'multiline format must match hardBreak inside single block')
+  assert.deepEqual(formattedRange, { from: 1, to: 1 + 'Line 1'.length + 1 + 'Line 2'.length })
+}
+
+// 13. Multi-paragraph table cell supports multiline replaceWordTextEnhanced.
+{
+  const multiParaTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [
+        makeContainer('paragraph', [makeText('Cell line 1')], {}, true),
+        makeContainer('paragraph', [makeText('Cell line 2')], {}, true),
+      ]),
+    ]),
+  ])
+  const cellDoc = makeDoc([multiParaTable])
+  const blocks = collectWordBlocks(cellDoc)
+  const cell = blocks[0].cells![0]
+  assert.equal(cell.text, 'Cell line 1\nCell line 2')
+
+  const insertTextCalls: Array<[string, number, number]> = []
+  const cellEditor = {
+    state: {
+      doc: cellDoc,
+      tr: {
+        setMeta() { return this },
+        insertText(text: string, from: number, to: number) {
+          insertTextCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const cellRes = replaceWordTextEnhanced(cellEditor, {
+    action: 'replaceText',
+    search: 'Cell line 1\nCell line 2',
+    replace: 'Cell merged',
+    blockIndex: 1,
+  }) as { success: boolean; replaced?: number }
+  assert.equal(cellRes.success, true, 'multiline replace must match across paragraphs within a table cell')
+  assert.equal(cellRes.replaced, 1)
+  assert.deepEqual(
+    insertTextCalls,
+    [['Cell merged', cell.runs[0].from, cell.runs[cell.runs.length - 1].to]],
+  )
+}
+
+// 14. Cross-block multiline replace stays intact and contiguous blocks with hardBreak do not duplicate candidates.
+{
+  const p1 = makeContainer(
+    'paragraph',
+    [makeText('Alpha'), makeLeaf('hardBreak', 1), makeText('Beta')],
+    {},
+    true,
+  )
+  const p2 = makeContainer('paragraph', [makeText('Gamma')], {}, true)
+  const crossDoc = makeDoc([p1, p2])
+  const blocks = collectWordBlocks(crossDoc)
+
+  // 14a. Intra-block hardBreak query in a multi-block doc must NOT trigger AMBIGUOUS_MATCH from duplicate scans.
+  const intraCalls: Array<[string, number, number]> = []
+  const intraEditor = {
+    state: {
+      doc: crossDoc,
+      tr: {
+        setMeta() { return this },
+        insertText(text: string, from: number, to: number) {
+          intraCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const intraRes = replaceWordTextEnhanced(intraEditor, {
+    action: 'replaceText',
+    search: 'Alpha\nBeta',
+    replace: 'AlphaBeta',
+  }) as { success: boolean; replaced?: number; error?: string }
+  assert.equal(intraRes.success, true, `expected single deduplicated match, got ${intraRes.error ?? 'ok'}`)
+  assert.equal(intraRes.replaced, 1)
+  // Prefix run 'Alpha' and suffix run 'Beta' are unchanged, so mark-preserving replace trims to the hardBreak run.
+  assert.deepEqual(intraCalls, [['', blocks[0].runs[1].from, blocks[0].runs[1].to]])
+
+  // 14b. Existing cross-block multiline replace (Beta -> Gamma across p1 & p2) still works.
+  const crossCalls: Array<[string, number, number]> = []
+  const crossEditor = {
+    state: {
+      doc: crossDoc,
+      tr: {
+        setMeta() { return this },
+        insertText(text: string, from: number, to: number) {
+          crossCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const crossRes = replaceWordTextEnhanced(crossEditor, {
+    action: 'replaceText',
+    search: 'Beta\nGamma',
+    replace: 'BetaGamma',
+  }) as { success: boolean; replaced?: number }
+  assert.equal(crossRes.success, true, 'cross-block multiline replace across adjacent paragraphs must still succeed')
+  assert.equal(crossRes.replaced, 1)
+  assert.deepEqual(crossCalls, [['BetaGamma', blocks[0].runs[2].from, blocks[1].runs[0].to]])
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')

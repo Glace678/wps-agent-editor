@@ -786,9 +786,6 @@ function collectCandidates(
 
   const searchInMode = (mode: 'exact' | 'normalized'): TextMatchCandidate[] => {
     const out: TextMatchCandidate[] = []
-    if (search.includes('\n')) {
-      return findCrossBlockMatches(targetBlocks, search, mode)
-    }
     for (const block of targetBlocks) {
       if (block.kind === 'table' && block.cells) {
         for (const cell of block.cells) {
@@ -798,7 +795,20 @@ function collectCandidates(
         out.push(...findMatchesInSegment(block.blockIndex, block.text, block.runs, search, mode))
       }
     }
-    return out
+    if (search.includes('\n') && targetBlocks.length >= 2) {
+      out.push(...findCrossBlockMatches(targetBlocks, search, mode))
+    }
+    if (out.length <= 1) return out
+    const seen = new Set<string>()
+    const deduped: TextMatchCandidate[] = []
+    for (const candidate of out) {
+      const key = `${candidate.from}:${candidate.to}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(candidate)
+    }
+    deduped.sort((a, b) => a.from - b.from || a.to - b.to)
+    return deduped
   }
 
   const exact = searchInMode('exact')
@@ -2190,11 +2200,40 @@ export function deleteWordBlockEnhanced(
   const tr = editor.state.tr
   tr.setMeta?.(AGENT_EDIT_META_KEY, true)
   if (blocks.length === 1) {
-    // Keep document schema-valid: clear content of the sole remaining block instead of deleting it.
-    const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
-    const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
-    if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
-    else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+    if (target.kind === 'table') {
+      const paragraphType = editor.state.schema?.nodes?.paragraph
+      const emptyParagraph = typeof paragraphType?.createAndFill === 'function'
+        ? paragraphType.createAndFill()
+        : typeof paragraphType?.create === 'function'
+          ? paragraphType.create()
+          : null
+      if (emptyParagraph && typeof tr.replaceWith === 'function') {
+        tr.replaceWith(target.nodePos, target.nodePos + target.nodeSize, emptyParagraph)
+      } else {
+        // Restricted environment without paragraph schema or replaceWith: clear each non-empty cell
+        // in reverse document order so deletions never cross cell boundaries or wipe tableRow nodes.
+        const cellRanges = (target.cells ?? [])
+          .filter((cell) => cell.runs.length > 0)
+          .map((cell) => ({
+            from: cell.runs[0].from,
+            to: cell.runs[cell.runs.length - 1].to,
+          }))
+          .filter((range) => range.to > range.from)
+          .sort((a, b) => b.from - a.from)
+        if (cellRanges.length === 0) {
+          return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+        }
+        for (const range of cellRanges) {
+          tr.delete(range.from, range.to)
+        }
+      }
+    } else {
+      // Keep document schema-valid: clear content of the sole remaining block instead of deleting it.
+      const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
+      const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
+      if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
+      else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+    }
   } else {
     tr.delete(target.nodePos, target.nodePos + target.nodeSize)
   }
