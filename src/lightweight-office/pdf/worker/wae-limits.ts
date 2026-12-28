@@ -1,4 +1,4 @@
-import type { PdfFontDescriptor, PdfNormalizedRect, PdfTextSpan } from '../mupdf-protocol'
+import type { PdfFontDescriptor, PdfNormalizedRect, PdfRotation, PdfTextSpan } from '../mupdf-protocol'
 
 export const MAX_PAGE_PIXELS = 16_777_216
 export const MAX_PAGE_SIDE = 16_384
@@ -93,6 +93,13 @@ export function validNormalizedRect(value: unknown): value is PdfNormalizedRect 
   return [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)
     && Number(rect.width) > 0
     && Number(rect.height) > 0
+}
+
+export function sanitizeAppearanceRotation(value: unknown): PdfRotation | undefined {
+  if (value === 0 || value === 90 || value === 180 || value === 270) {
+    return value
+  }
+  return undefined
 }
 
 /**

@@ -30,12 +30,6 @@ export interface PdfScrollAnchor {
   align?: 'center' | 'top'
 }
 
-/**
- * Compute content-relative vertical page bands (px) matching the JSX layout:
- * scroller has `p-4` (`CONTAINER_PADDING = 16`), both `flex-col` and `grid`
- * gaps are `PAGE_GAP = 16`, and two-page rows (`grid-cols-2 items-start`)
- * advance by the taller page in each row.
- */
 export function computePdfPageBands(
   pages: readonly PdfPageInfo[],
   rotation: PdfRotation,
@@ -54,31 +48,16 @@ export function computePdfPageBands(
       const leftHeight = heights[index]
       const rightHeight = heights[index + 1]
       const rowHeight = Math.max(leftHeight, rightHeight ?? 0)
-      bands[index] = {
-        index,
-        top: cursor,
-        height: leftHeight,
-        bottom: cursor + leftHeight,
-      }
+      bands[index] = { index, top: cursor, height: leftHeight, bottom: cursor + leftHeight }
       if (rightHeight !== undefined) {
-        bands[index + 1] = {
-          index: index + 1,
-          top: cursor,
-          height: rightHeight,
-          bottom: cursor + rightHeight,
-        }
+        bands[index + 1] = { index: index + 1, top: cursor, height: rightHeight, bottom: cursor + rightHeight }
       }
       cursor += rowHeight + PAGE_GAP
     }
   } else {
     for (let index = 0; index < heights.length; index += 1) {
       const height = heights[index]
-      bands[index] = {
-        index,
-        top: cursor,
-        height,
-        bottom: cursor + height,
-      }
+      bands[index] = { index, top: cursor, height, bottom: cursor + height }
       cursor += height + PAGE_GAP
     }
   }
@@ -125,8 +104,6 @@ function pickRowPage(
       return bands[i]
     }
   }
-  // When viewCenter is outside all bands in the row (e.g. above first row or below last row),
-  // prefer `preferredPageIndex` if it belongs to this row, otherwise the tallest page in the row.
   if (
     preferredPageIndex !== undefined
     && preferredPageIndex >= row.start
@@ -141,11 +118,6 @@ function pickRowPage(
   return tallest
 }
 
-/**
- * Capture the page-relative vertical anchor at the viewport center using O(log N)
- * binary search over `bands` (no DOM traversal). Handles two-page rows with unequal
- * page heights and viewport centers falling inside a `PAGE_GAP`.
- */
 export function capturePdfScrollAnchor(
   bands: readonly PdfLayoutPageBand[],
   scrollTop: number,
@@ -154,58 +126,38 @@ export function capturePdfScrollAnchor(
 ): PdfScrollAnchor | null {
   if (bands.length === 0) return null
   const viewCenter = scrollTop + clientHeight / 2
-
-  // Binary search for the first band whose row bottom is >= viewCenter.
   let lo = 0
   let hi = bands.length
   while (lo < hi) {
     const mid = (lo + hi) >>> 1
     const row = rowBoundsAt(bands, mid)
-    if (row.bottom < viewCenter) {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
+    if (row.bottom < viewCenter) lo = mid + 1
+    else hi = mid
   }
-
   if (lo >= bands.length) {
     const lastRow = rowBoundsAt(bands, bands.length - 1)
     const band = pickRowPage(bands, lastRow, lastRow.bottom, preferredPageIndex)
     return { pageIndex: band.index, offsetRatio: 1, align: 'center' }
   }
-
   const row = rowBoundsAt(bands, lo)
   if (viewCenter < row.top) {
-    // Above the first page
     if (row.start === 0) {
       const band = pickRowPage(bands, row, row.top, preferredPageIndex)
       return { pageIndex: band.index, offsetRatio: 0, align: 'center' }
     }
-    // Inside the PAGE_GAP between the previous row and `row`
     const prevRow = rowBoundsAt(bands, row.start - 1)
-    const distToPrev = viewCenter - prevRow.bottom
-    const distToNext = row.top - viewCenter
-    if (distToPrev <= distToNext) {
+    if (viewCenter - prevRow.bottom <= row.top - viewCenter) {
       const band = pickRowPage(bands, prevRow, prevRow.bottom, preferredPageIndex)
       return { pageIndex: band.index, offsetRatio: 1, align: 'center' }
     }
     const band = pickRowPage(bands, row, row.top, preferredPageIndex)
     return { pageIndex: band.index, offsetRatio: 0, align: 'center' }
   }
-
   const band = pickRowPage(bands, row, viewCenter, preferredPageIndex)
   const ratio = band.height > 0 ? (viewCenter - band.top) / band.height : 0
-  return {
-    pageIndex: band.index,
-    offsetRatio: clampUnit(ratio),
-    align: 'center',
-  }
+  return { pageIndex: band.index, offsetRatio: clampUnit(ratio), align: 'center' }
 }
 
-/**
- * Resolve the target `scrollTop` for `anchor` against the new `bands` geometry,
- * clamped to the valid scroll range `[0, maxScrollTop]`.
- */
 export function resolvePdfScrollTop(
   bands: readonly PdfLayoutPageBand[],
   anchor: PdfScrollAnchor,
@@ -233,11 +185,6 @@ function pdfContentWidth(displayWidth: number, layout: PdfPageLayout): number {
   return layout === 'two' ? displayWidth * 2 + PAGE_GAP : displayWidth
 }
 
-/**
- * Map horizontal `scrollLeft` across a `displayWidth` (and optional `layout`) change
- * by subtracting container horizontal padding and `mx-auto` centering margin before
- * scaling the viewport center relative to the page content width.
- */
 export function resolvePdfScrollLeft(
   scrollLeft: number,
   clientWidth: number,

@@ -12,6 +12,7 @@ export const THUMBNAIL_RENDER_WIDTH = 372
 export const THUMBNAIL_ROW_CHROME_WIDTH = 40
 export const THUMBNAIL_OBSERVER_ROOT_MARGIN = '300px 0px'
 export const THUMBNAIL_LRU_CAPACITY = 28
+export const PRESENTATION_MEDIA_CACHE_BUDGET_BYTES = 64 * 1024 * 1024
 export const THUMBNAIL_PANE_STORAGE_KEY = 'presentation-thumbnail-pane-width'
 export const WHEEL_NAVIGATION_THRESHOLD = 32
 export const WHEEL_NAVIGATION_IDLE_MS = 160

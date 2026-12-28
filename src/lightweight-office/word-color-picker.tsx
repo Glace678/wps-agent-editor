@@ -387,10 +387,10 @@ export function installWordFontColorPicker({
   }
 
   const cleanupClosedMenus = () => {
-    for (const state of mounted.values()) {
-      if (!state.menu.isConnected) {
+    for (const state of [...mounted.values()]) {
+      if (!state.menu.isConnected || !isVisibleMenu(state.menu)) {
         disposeMenu(state)
-      } else if (isVisibleMenu(state.menu)) {
+      } else {
         // Vue can reconcile the render-only slot after a toolbar state update.
         // Move the existing root into the newest host so HSV state survives.
         syncMountedMenu(state)

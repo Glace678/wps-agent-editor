@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { sameNumberArray } from '../pdf/pdf-viewer-utils'
 import type { PdfPageInfo } from '../pdf/mupdf-protocol'
 
@@ -169,6 +169,11 @@ export function shouldUpdateTextViewport(
   return Math.abs(nextTop - previous.top) >= hysteresis
 }
 
+export function computePagesGeometryKey(pages: readonly PdfPageInfo[]): string {
+  if (pages.length === 0) return ''
+  return pages.map((page) => `${page.index}:${page.width}x${page.height}`).join('|')
+}
+
 export interface PdfAnchoredPageLock {
   pageNumber: number
   scrollTop: number
@@ -177,6 +182,7 @@ export interface PdfAnchoredPageLock {
 interface PdfPageVisibilityOptions {
   scrollRef: React.RefObject<HTMLDivElement>
   pages: PdfPageInfo[]
+  pagesGeometryKey?: string
   currentPageRef: React.MutableRefObject<number>
   setCurrentPage: React.Dispatch<React.SetStateAction<number>>
   setTextViewport: React.Dispatch<React.SetStateAction<{ top: number; bottom: number; }>>
@@ -190,9 +196,13 @@ interface PdfPageVisibilityOptions {
 }
 
 export function usePdfPageVisibility({
-    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
+    scrollRef, pages, pagesGeometryKey, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
     viewportHeight, layout, rotation, anchoredPageRef
 }: PdfPageVisibilityOptions) {
+  const geometryKey = useMemo(
+    () => pagesGeometryKey ?? computePagesGeometryKey(pages),
+    [pages, pagesGeometryKey],
+  )
   useEffect(() => {
     const element = scrollRef.current
     if (!element || pages.length === 0) return
@@ -248,5 +258,5 @@ export function usePdfPageVisibility({
       element.removeEventListener('scroll', schedule)
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [displayWidth, layout, pages.length, rotation, viewportHeight])
+  }, [displayWidth, geometryKey, layout, pages.length, rotation, viewportHeight])
 }
