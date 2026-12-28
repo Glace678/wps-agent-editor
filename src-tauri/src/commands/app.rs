@@ -195,6 +195,7 @@ pub(crate) const QUIT_CANCEL_EVENT: &str = "app:quit-cancel";
 pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
 pub(crate) const WINDOW_SCALE_FACTOR_CHANGED_EVENT: &str = "app:window-scale-factor-changed";
 pub(crate) const WINDOW_OCCLUDED_EVENT: &str = "app:window-occluded";
+pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1270,6 +1271,21 @@ pub(crate) fn target_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
         .collect();
     let chosen = select_target_window_label(&candidates)?;
     windows.get(chosen).cloned()
+}
+
+/// Notifies a single active window (preferring focused, then `main`, then any
+/// open window) that new recovery notices are ready to drain, preventing
+/// background windows from racing to empty the shared notice queue.
+pub(crate) fn emit_recovery_notices(app: &tauri::AppHandle) {
+    let Some(window) = target_window(app) else {
+        return;
+    };
+    if let Err(error) = window.emit_to(window.label(), RECOVERY_NOTICES_EVENT, ()) {
+        log::warn!(
+            "Failed to emit {RECOVERY_NOTICES_EVENT} to window '{}': {error}",
+            window.label()
+        );
+    }
 }
 
 pub(crate) fn focus_window(window: &WebviewWindow) {

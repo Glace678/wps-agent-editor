@@ -17,7 +17,28 @@ use tauri::{AppHandle, Manager};
 
 pub(crate) const DATA_SCHEMA_VERSION: u32 = 1;
 const MAX_VERSIONED_JSON_BYTES: usize = 32 * 1024 * 1024;
-pub(crate) type RecoveryNotices = Arc<parking_lot::Mutex<Vec<RecoveryNotice>>>;
+
+pub(crate) type RecoveryNoticeNotifier = Arc<dyn Fn() + Send + Sync>;
+
+struct RecoveryNoticeQueue {
+    notices: parking_lot::Mutex<Vec<RecoveryNotice>>,
+    on_push: Option<RecoveryNoticeNotifier>,
+}
+
+#[derive(Clone)]
+pub struct RecoveryNotices(Arc<RecoveryNoticeQueue>);
+
+impl RecoveryNotices {
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, Vec<RecoveryNotice>> {
+        self.0.notices.lock()
+    }
+
+    fn notify(&self) {
+        if let Some(on_push) = &self.0.on_push {
+            on_push();
+        }
+    }
+}
 
 fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path)?;
@@ -111,11 +132,22 @@ impl AppState {
         let home_dir = dirs::home_dir().ok_or_else(|| {
             AppError::not_found("Cannot resolve the current user's home directory")
         })?;
-        Self::new_with_dirs(app_data_dir, home_dir)
+        let app_handle = app.clone();
+        let notifier: RecoveryNoticeNotifier = Arc::new(move || {
+            crate::commands::app::emit_recovery_notices(&app_handle);
+        });
+        Self::new_with_dirs(app_data_dir, home_dir, Some(notifier))
     }
 
-    fn new_with_dirs(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
-        let recovery_notices = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    fn new_with_dirs(
+        app_data_dir: PathBuf,
+        home_dir: PathBuf,
+        on_recovery_notice: Option<RecoveryNoticeNotifier>,
+    ) -> AppResult<Self> {
+        let recovery_notices = match on_recovery_notice {
+            Some(notifier) => new_recovery_notices_with_notifier(notifier),
+            None => new_recovery_notices(),
+        };
 
         Ok(Self {
             files: FileServices::new_with_recovery(
@@ -146,7 +178,7 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn for_test(app_data_dir: PathBuf, home_dir: PathBuf) -> AppResult<Self> {
         std::fs::create_dir_all(&app_data_dir)?;
-        Self::new_with_dirs(app_data_dir, home_dir)
+        Self::new_with_dirs(app_data_dir, home_dir, None)
     }
 
     /// Atomically replaces the set of open files tracked for `window_label`.
@@ -405,7 +437,19 @@ impl StartupFileQueue {
 }
 
 pub(crate) fn new_recovery_notices() -> RecoveryNotices {
-    Arc::new(parking_lot::Mutex::new(Vec::new()))
+    RecoveryNotices(Arc::new(RecoveryNoticeQueue {
+        notices: parking_lot::Mutex::new(Vec::new()),
+        on_push: None,
+    }))
+}
+
+pub(crate) fn new_recovery_notices_with_notifier(
+    notifier: RecoveryNoticeNotifier,
+) -> RecoveryNotices {
+    RecoveryNotices(Arc::new(RecoveryNoticeQueue {
+        notices: parking_lot::Mutex::new(Vec::new()),
+        on_push: Some(notifier),
+    }))
 }
 
 pub(crate) fn read_versioned_json<T>(
@@ -560,25 +604,28 @@ pub(crate) fn push_recovery_notice(
     path: &Path,
     message: impl Into<String>,
 ) {
-    let mut guard = notices.lock();
-    let path_text = path.to_string_lossy();
-    // The same damaged file can be reported repeatedly during index rebuilds;
-    // an identical (resource, action, path) notice carries no new information.
-    if guard.iter().any(|notice| {
-        notice.resource == resource && notice.action == action && notice.path == path_text
-    }) {
-        return;
+    {
+        let mut guard = notices.lock();
+        let path_text = path.to_string_lossy();
+        // The same damaged file can be reported repeatedly during index rebuilds;
+        // an identical (resource, action, path) notice carries no new information.
+        if guard.iter().any(|notice| {
+            notice.resource == resource && notice.action == action && notice.path == path_text
+        }) {
+            return;
+        }
+        // Ring eviction: drop the oldest entry once the cap is reached.
+        if guard.len() >= MAX_RECOVERY_NOTICES {
+            guard.remove(0);
+        }
+        guard.push(RecoveryNotice {
+            resource: resource.to_owned(),
+            action: action.to_owned(),
+            path: path_text.into_owned(),
+            message: message.into(),
+        });
     }
-    // Ring eviction: drop the oldest entry once the cap is reached.
-    if guard.len() >= MAX_RECOVERY_NOTICES {
-        guard.remove(0);
-    }
-    guard.push(RecoveryNotice {
-        resource: resource.to_owned(),
-        action: action.to_owned(),
-        path: path_text.into_owned(),
-        message: message.into(),
-    });
+    notices.notify();
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -1720,5 +1767,79 @@ mod tests {
         state.revoke_window("win-c");
         assert!(!state.is_file_open_in_other_window("win-a", &shared_bg));
         assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn push_recovery_notice_without_notifier_enqueues_and_drains_safely() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data_dir = temp.path().join("app-data");
+        let home_dir = temp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let state = AppState::for_test(app_data_dir, home_dir).unwrap();
+        assert!(state.take_recovery_notices().is_empty());
+
+        let corrupt_path = temp.path().join("conv-1.json");
+        push_recovery_notice(
+            &state.recovery_notices,
+            "conversation record",
+            "quarantined",
+            &corrupt_path,
+            "Isolated damaged conversation record",
+        );
+        // Duplicate notice must not enqueue a second entry.
+        push_recovery_notice(
+            &state.recovery_notices,
+            "conversation record",
+            "quarantined",
+            &corrupt_path,
+            "Isolated damaged conversation record",
+        );
+
+        let drained = state.take_recovery_notices();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].resource, "conversation record");
+        assert_eq!(drained[0].action, "quarantined");
+        assert!(state.take_recovery_notices().is_empty());
+    }
+
+    #[test]
+    fn push_recovery_notice_invokes_notifier_after_unlock_and_skips_duplicates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let notifications_for_cb = Arc::clone(&notifications);
+        let holder: Arc<parking_lot::Mutex<Option<RecoveryNotices>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let holder_for_cb = Arc::clone(&holder);
+
+        let notices = new_recovery_notices_with_notifier(Arc::new(move || {
+            notifications_for_cb.fetch_add(1, Ordering::SeqCst);
+            // Must not deadlock when the callback inspects the queue.
+            if let Some(queue) = holder_for_cb.lock().as_ref() {
+                assert!(!queue.lock().is_empty());
+            }
+        }));
+        *holder.lock() = Some(notices.clone());
+
+        let first_path = Path::new("/tmp/a.json");
+        let second_path = Path::new("/tmp/b.json");
+        push_recovery_notice(&notices, "conversation", "quarantined", first_path, "first");
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        // Deduplicated push must not trigger another notification.
+        push_recovery_notice(&notices, "conversation", "quarantined", first_path, "dup");
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        // Distinct push triggers notification again.
+        push_recovery_notice(
+            &notices,
+            "conversation",
+            "quarantined",
+            second_path,
+            "second",
+        );
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        assert_eq!(notices.lock().len(), 2);
     }
 }

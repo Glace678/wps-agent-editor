@@ -29,6 +29,30 @@ import {
 } from '@/lib/app-menu-events'
 import type { RecoveryNotice } from '@/types/desktop-api'
 
+const MAX_UI_RECOVERY_NOTICES = 256
+
+export function mergeRecoveryNotices(
+  existing: RecoveryNotice[],
+  incoming: RecoveryNotice[],
+): RecoveryNotice[] {
+  if (incoming.length === 0) return existing
+  const seen = new Set(
+    existing.map((notice) => `${notice.resource}\0${notice.action}\0${notice.path}`),
+  )
+  const additions: RecoveryNotice[] = []
+  for (const notice of incoming) {
+    const key = `${notice.resource}\0${notice.action}\0${notice.path}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    additions.push(notice)
+  }
+  if (additions.length === 0) return existing
+  const merged = [...existing, ...additions]
+  return merged.length > MAX_UI_RECOVERY_NOTICES
+    ? merged.slice(merged.length - MAX_UI_RECOVERY_NOTICES)
+    : merged
+}
+
 type EditMenuAction = Extract<
   OfficeActionId,
   'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll'
@@ -141,9 +165,41 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriAvailable()) return
-    void desktopApi.app.takeRecoveryNotices()
-      .then(setRecoveryNotices)
-      .catch((error) => console.error('[state-recovery] Failed to read recovery notices', error))
+    let disposed = false
+    let unlisten: (() => void) | undefined
+
+    const drainRecoveryNotices = async () => {
+      try {
+        const incoming = await desktopApi.app.takeRecoveryNotices()
+        if (disposed || incoming.length === 0) return
+        setRecoveryNotices((current) => mergeRecoveryNotices(current, incoming))
+      } catch (error) {
+        console.error('[state-recovery] Failed to read recovery notices', error)
+      }
+    }
+
+    void (async () => {
+      try {
+        const registeredUnlisten = await desktopApi.app.listen('app:recovery-notices', () => {
+          if (disposed) return
+          void drainRecoveryNotices()
+        })
+        if (disposed) {
+          registeredUnlisten()
+          return
+        }
+        unlisten = registeredUnlisten
+      } catch (error) {
+        console.error('[state-recovery] Failed to listen for recovery notices', error)
+      }
+      if (disposed) return
+      await drainRecoveryNotices()
+    })()
+
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
   }, [])
 
   // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
