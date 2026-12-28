@@ -246,7 +246,11 @@ for (const chunk of converterChunks) {
       && source.includes('function formatChicagoFootnote(')
       && source.includes('chineseLegalSimplified: handleChineseLegalSimplified')
       && source.includes('["CHINESENUM1", "chineseCounting"]')
-      && source.includes('widowControl: resolvedParagraphProperties.widowControl,'),
+      && source.includes('widowControl: resolvedParagraphProperties.widowControl,')
+      && source.includes('fromImport: true,')
+      && source.includes('function isImportedRowTrackChange(')
+      && source.includes('function allocateDerivedTrackChangeAttributes(')
+      && source.includes('if (isImportedRowTrackChange(trackChange))'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
