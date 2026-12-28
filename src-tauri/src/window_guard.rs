@@ -6,6 +6,7 @@
 //! A single [`WindowGuard`] lives in [`crate::state::AppState`].
 
 use std::collections::{HashMap, HashSet};
+use tokio::sync::oneshot;
 
 /// Final process action once a guarded quit flow completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,6 +14,24 @@ pub(crate) enum ExitMode {
     #[default]
     Exit,
     Restart,
+}
+
+/// Outcome of a deferred restart confirmation flow awaited by `app_update_install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferredRestartOutcome {
+    Confirmed,
+    Cancelled,
+}
+
+/// Outcome of expiring unacknowledged windows when the quit fallback timer fires.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct QuitTimeoutOutcome {
+    /// Sorted window labels dropped because their renderer never acknowledged
+    /// `app:quit-requested`.
+    pub(crate) expired_labels: Vec<String>,
+    /// Preserved [`ExitMode`] when dropping unacknowledged windows leaves no
+    /// pending windows and disarms the quit flow.
+    pub(crate) completed_mode: Option<ExitMode>,
 }
 
 #[derive(Default)]
@@ -38,6 +57,11 @@ pub(crate) struct WindowGuard {
 struct QuitGuard {
     /// A quit flow is in progress and windows must ack before exit.
     armed: bool,
+    /// A deferred update restart has been confirmed by all windows and is now
+    /// preparing its health transaction / installing the payload on disk before
+    /// calling `finalize_exit`. Keeps `is_quit_armed()` true so new windows and
+    /// concurrent quit flows remain blocked until installation finishes or fails.
+    deferred_install_in_progress: bool,
     /// Monotonically incremented each time a quit flow is armed so a stale
     /// unresponsive-renderer fallback timer from a cancelled quit can never
     /// force-exit a later quit flow.
@@ -51,10 +75,9 @@ struct QuitGuard {
     /// Window labels whose renderer acknowledged receipt of
     /// `app:quit-requested` for the active quit generation.
     acknowledged: HashSet<String>,
-    /// Total windows captured at arm time; lets the unresponsive-renderer
-    /// fallback distinguish "no renderer answered at all" from "a human is
-    /// slowly working through prompts".
-    total: usize,
+    /// Optional channel notified when a deferred restart flow finishes
+    /// (confirmed or cancelled) instead of immediately finalizing exit.
+    deferred_restart: Option<oneshot::Sender<DeferredRestartOutcome>>,
 }
 
 impl WindowGuard {
@@ -82,9 +105,28 @@ impl WindowGuard {
         self.exit_approved
     }
 
-    /// Whether a coordinated quit flow is currently armed.
+    /// Whether a coordinated quit flow or post-confirm deferred update install
+    /// is currently armed.
     pub(crate) fn is_quit_armed(&self) -> bool {
-        self.quit.armed
+        self.quit.armed || self.quit.deferred_install_in_progress
+    }
+
+    /// Re-verify quit/restart state after a new window finishes `.build()`.
+    ///
+    /// Window construction cannot hold the `WindowGuard` mutex because native
+    /// window creation may synchronously dispatch events that re-enter the
+    /// guard. If a quit, deferred restart, deferred install, or final exit was
+    /// initiated while `.build()` was in flight and `label` was not captured
+    /// in `quit.pending`, reject the window so the caller destroys and revokes
+    /// it immediately instead of leaving an untracked window alive.
+    pub(crate) fn finalize_window_creation(&self, label: &str) -> Result<(), String> {
+        if self.exit_approved
+            || self.quit.deferred_install_in_progress
+            || (self.quit.armed && !self.quit.pending.contains(label))
+        {
+            return Err("application is quitting".to_owned());
+        }
+        Ok(())
     }
 
     /// Begin a quit flow for the given window labels using [`ExitMode::Exit`].
@@ -99,7 +141,9 @@ impl WindowGuard {
 
     /// Begin a quit flow for the given window labels and final [`ExitMode`].
     /// Returns `None` if no windows exist, if exit is already approved, or if a
-    /// quit flow is already armed (duplicate menu/shortcut invocation — ignore).
+    /// quit flow is already armed (duplicate menu/shortcut invocation — ignore,
+    /// except that an armed [`ExitMode::Exit`] flow is upgraded to
+    /// [`ExitMode::Restart`] when a restart is requested).
     /// Otherwise returns the new quit generation token for the
     /// unresponsive-renderer fallback timer.
     pub(crate) fn arm_quit_with_mode<I, S>(&mut self, labels: I, mode: ExitMode) -> Option<u64>
@@ -107,7 +151,13 @@ impl WindowGuard {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        if self.quit.armed || self.exit_approved {
+        if self.exit_approved || self.quit.deferred_install_in_progress {
+            return None;
+        }
+        if self.quit.armed {
+            if mode == ExitMode::Restart {
+                self.quit.mode = ExitMode::Restart;
+            }
             return None;
         }
         let pending: HashSet<String> = labels.into_iter().map(Into::into).collect();
@@ -116,11 +166,88 @@ impl WindowGuard {
         }
         self.quit.generation = self.quit.generation.wrapping_add(1);
         self.quit.armed = true;
+        self.quit.deferred_install_in_progress = false;
         self.quit.mode = mode;
-        self.quit.total = pending.len();
         self.quit.pending = pending;
         self.quit.acknowledged.clear();
+        self.quit.deferred_restart = None;
         Some(self.quit.generation)
+    }
+
+    /// Begin a deferred-restart confirmation flow for the given window labels.
+    pub(crate) fn arm_deferred_restart<I, S>(
+        &mut self,
+        labels: I,
+    ) -> Option<(u64, oneshot::Receiver<DeferredRestartOutcome>)>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if self.is_quit_armed() || self.exit_approved {
+            return None;
+        }
+        let pending: HashSet<String> = labels.into_iter().map(Into::into).collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.quit.generation = self.quit.generation.wrapping_add(1);
+        self.quit.armed = true;
+        self.quit.deferred_install_in_progress = false;
+        self.quit.mode = ExitMode::Restart;
+        self.quit.pending = pending;
+        self.quit.acknowledged.clear();
+        self.quit.deferred_restart = Some(tx);
+        Some((self.quit.generation, rx))
+    }
+
+    /// Enter the post-confirm deferred-install state immediately when no
+    /// windows are open, blocking new windows and concurrent quits until
+    /// [`Self::release_deferred_restart`] runs.
+    pub(crate) fn begin_deferred_install(&mut self) -> Option<u64> {
+        if self.is_quit_armed() || self.exit_approved {
+            return None;
+        }
+        self.quit.generation = self.quit.generation.wrapping_add(1);
+        self.quit.armed = false;
+        self.quit.deferred_install_in_progress = true;
+        self.quit.mode = ExitMode::Restart;
+        self.quit.pending.clear();
+        self.quit.acknowledged.clear();
+        self.quit.deferred_restart = None;
+        Some(self.quit.generation)
+    }
+
+    /// Release a deferred restart / install lease if `generation` is still the
+    /// active quit generation. Safe to call from an RAII drop guard after
+    /// `finalize_exit`, on install failure, on cancel, or on future drop.
+    pub(crate) fn release_deferred_restart(&mut self, generation: u64) {
+        if self.quit.generation != generation {
+            return;
+        }
+        if let Some(tx) = self.quit.deferred_restart.take() {
+            let _ = tx.send(DeferredRestartOutcome::Cancelled);
+        }
+        self.quit.armed = false;
+        self.quit.deferred_install_in_progress = false;
+        self.quit.mode = ExitMode::Exit;
+        self.quit.pending.clear();
+        self.quit.acknowledged.clear();
+    }
+
+    fn complete_armed_quit(&mut self) -> Option<ExitMode> {
+        let mode = self.quit.mode;
+        self.quit.armed = false;
+        self.quit.mode = ExitMode::Exit;
+        self.quit.pending.clear();
+        self.quit.acknowledged.clear();
+        if let Some(tx) = self.quit.deferred_restart.take() {
+            self.quit.deferred_install_in_progress = true;
+            let _ = tx.send(DeferredRestartOutcome::Confirmed);
+            None
+        } else {
+            Some(mode)
+        }
     }
 
     /// Record that a window's renderer received `app:quit-requested` and is
@@ -135,7 +262,8 @@ impl WindowGuard {
 
     /// One window's renderer finished (saved or discarded every dirty tab).
     /// Returns `Some(mode)` when the last pending window confirmed and the app
-    /// must finalize its exit or restart.
+    /// must finalize its exit or restart immediately. For deferred restarts,
+    /// signals [`DeferredRestartOutcome::Confirmed`] and returns `None`.
     pub(crate) fn confirm_quit(&mut self, label: &str) -> Option<ExitMode> {
         if !self.quit.armed {
             return None;
@@ -145,30 +273,29 @@ impl WindowGuard {
         }
         self.quit.acknowledged.remove(label);
         if self.quit.pending.is_empty() {
-            let mode = self.quit.mode;
-            self.quit.armed = false;
-            self.quit.mode = ExitMode::Exit;
-            self.quit.total = 0;
-            self.quit.acknowledged.clear();
-            Some(mode)
+            self.complete_armed_quit()
         } else {
             None
         }
     }
 
     /// Abort the whole flow (a user pressed Cancel in any window).
-    /// Once exit has been approved (e.g. `finalize_exit` already revoked
-    /// window grants and triggered process exit/restart), a late cancel must
-    /// not clear `exit_approved`.
-    pub(crate) fn cancel_quit(&mut self) {
+    /// Returns `true` if an active quit flow was cancelled, or `false` if exit
+    /// was already approved or no quit flow was armed.
+    pub(crate) fn cancel_quit(&mut self) -> bool {
         if self.exit_approved {
-            return;
+            return false;
         }
+        if let Some(tx) = self.quit.deferred_restart.take() {
+            let _ = tx.send(DeferredRestartOutcome::Cancelled);
+        }
+        let was_armed = self.quit.armed;
         self.quit.armed = false;
+        self.quit.deferred_install_in_progress = false;
         self.quit.mode = ExitMode::Exit;
         self.quit.pending.clear();
         self.quit.acknowledged.clear();
-        self.quit.total = 0;
+        was_armed
     }
 
     /// Advance the per-window occlusion generation before spawning an async
@@ -212,6 +339,13 @@ impl WindowGuard {
         }
     }
 
+    /// Returns a snapshot of currently occluded/hidden window labels so callers
+    /// can check other windows' visibility without holding the `WindowGuard`
+    /// lock across other `AppState` locks.
+    pub(crate) fn occluded_windows_snapshot(&self) -> HashSet<String> {
+        self.occluded_windows.clone()
+    }
+
     /// A window was destroyed while a quit flow was active: its ack will never
     /// arrive, so release its label slot if still pending. Returns `Some(mode)`
     /// when it was the last pending window and the app must finalize exit/restart.
@@ -225,48 +359,48 @@ impl WindowGuard {
         if !self.quit.pending.remove(label) {
             return None;
         }
-        let was_acknowledged = self.quit.acknowledged.remove(label);
-        if !was_acknowledged {
-            self.quit.total = self.quit.total.saturating_sub(1);
-        }
+        self.quit.acknowledged.remove(label);
         if self.quit.pending.is_empty() {
-            let mode = self.quit.mode;
-            self.quit.armed = false;
-            self.quit.mode = ExitMode::Exit;
-            self.quit.total = 0;
-            self.quit.acknowledged.clear();
-            Some(mode)
+            self.complete_armed_quit()
         } else {
             None
         }
     }
 
-    /// Whether no window answered the quit request for `generation` yet. The
-    /// unresponsive-renderer fallback uses this to force-exit only when every
-    /// surviving WebView is unresponsive in the same quit flow; as soon as one
-    /// renderer acknowledges, confirms, or cancels this returns false, whereas
-    /// destroying an unanswered window shrinks the pending count without
-    /// disabling the fallback for remaining unresponsive windows.
-    pub(crate) fn quit_completely_unanswered(&self, generation: u64) -> bool {
-        self.quit.armed
-            && self.quit.generation == generation
-            && self.quit.acknowledged.is_empty()
-            && self.quit.pending.len() == self.quit.total
-    }
-
-    /// If `generation` is still completely unanswered, disarm the quit flow and
-    /// return its armed [`ExitMode`] so the fallback timer can finalize exit.
-    pub(crate) fn take_unanswered_quit(&mut self, generation: u64) -> Option<ExitMode> {
-        if !self.quit_completely_unanswered(generation) {
-            return None;
+    /// Expire any still-pending windows for `generation` that have not
+    /// acknowledged `app:quit-requested`.
+    ///
+    /// Acknowledged windows remain in `pending` with `quit.armed == true` so
+    /// user-facing save prompts stay active until confirmed, cancelled, or
+    /// destroyed. If dropping unacknowledged windows empties `pending`, the
+    /// quit flow is disarmed and its preserved [`ExitMode`] is returned.
+    pub(crate) fn expire_unacknowledged_quit(&mut self, generation: u64) -> QuitTimeoutOutcome {
+        if !self.quit.armed || self.quit.generation != generation {
+            return QuitTimeoutOutcome::default();
         }
-        let mode = self.quit.mode;
-        self.quit.armed = false;
-        self.quit.mode = ExitMode::Exit;
-        self.quit.pending.clear();
-        self.quit.acknowledged.clear();
-        self.quit.total = 0;
-        Some(mode)
+        let mut expired_labels: Vec<String> = self
+            .quit
+            .pending
+            .iter()
+            .filter(|label| !self.quit.acknowledged.contains(label.as_str()))
+            .cloned()
+            .collect();
+        expired_labels.sort();
+
+        self.quit
+            .pending
+            .retain(|label| self.quit.acknowledged.contains(label));
+
+        let completed_mode = if self.quit.pending.is_empty() {
+            self.complete_armed_quit()
+        } else {
+            None
+        };
+
+        QuitTimeoutOutcome {
+            expired_labels,
+            completed_mode,
+        }
     }
 }
 
@@ -289,10 +423,18 @@ mod tests {
         assert!(!guard.is_quit_armed());
         assert!(guard.arm_quit(Vec::<String>::new()).is_none());
         assert!(!guard.is_quit_armed());
-        assert!(!guard.quit_completely_unanswered(0));
+        assert_eq!(
+            guard.expire_unacknowledged_quit(0),
+            QuitTimeoutOutcome::default()
+        );
         let generation = guard.arm_quit(["main"]).expect("single window arms quit");
         assert!(guard.is_quit_armed());
-        assert!(guard.quit_completely_unanswered(generation));
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation.wrapping_add(1)),
+            QuitTimeoutOutcome::default(),
+            "non-matching generation must not expire an active quit"
+        );
+        assert!(guard.is_quit_armed());
         assert_eq!(guard.confirm_quit("main"), Some(ExitMode::Exit));
         assert!(!guard.is_quit_armed());
     }
@@ -339,81 +481,146 @@ mod tests {
             .unwrap();
         assert!(guard.is_quit_armed());
         assert!(guard.ack_quit("main"));
-        assert!(!guard.quit_completely_unanswered(first));
-        guard.cancel_quit();
+        assert!(guard.cancel_quit());
         assert!(!guard.is_quit_armed());
+        assert!(
+            !guard.cancel_quit(),
+            "second cancel when already disarmed returns false"
+        );
         assert!(!guard.ack_quit("main"), "ack ignored when quit is disarmed");
         assert_eq!(guard.confirm_quit("main"), None, "no exit after cancel");
         assert_eq!(guard.note_window_destroyed("doc-1"), None);
-        assert!(!guard.quit_completely_unanswered(first));
-        assert_eq!(guard.take_unanswered_quit(first), None);
+        assert_eq!(
+            guard.expire_unacknowledged_quit(first),
+            QuitTimeoutOutcome::default()
+        );
         let second = guard.arm_quit(["main", "doc-1"]).unwrap();
         assert_ne!(first, second);
         assert!(guard.is_quit_armed());
-        assert!(
-            !guard.quit_completely_unanswered(first),
-            "stale timer from quit #1 must not force-exit quit #2"
-        );
-        assert!(
-            guard.quit_completely_unanswered(second),
-            "subsequent quit generation starts with an empty acknowledged set"
-        );
         assert_eq!(
-            guard.take_unanswered_quit(second),
-            Some(ExitMode::Exit),
-            "cancel must reset prior Restart mode back to Exit"
+            guard.expire_unacknowledged_quit(first),
+            QuitTimeoutOutcome::default(),
+            "stale timer from quit #1 must not expire windows in quit #2"
+        );
+        assert!(guard.is_quit_armed());
+        assert_eq!(
+            guard.expire_unacknowledged_quit(second),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned(), "main".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            },
+            "cancel must reset prior Restart mode back to Exit and clear prior acks"
+        );
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn partial_ack_expiration_completes_exit_after_responsive_window_confirms() {
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "document-1"]).unwrap();
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert!(guard.is_quit_armed());
+
+        // document-1 never acknowledged; timeout expires only document-1 and finalizes Exit.
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["document-1".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            }
+        );
+        assert!(!guard.is_quit_armed());
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome::default(),
+            "subsequent expiration on disarmed flow is a no-op"
+        );
+        assert!(
+            guard.arm_quit(["main"]).is_some(),
+            "disarmed guard accepts new quit flows without permanent lockout"
         );
     }
 
     #[test]
-    fn unanswered_tracks_any_interaction() {
+    fn partial_ack_expiration_preserves_acknowledged_window_with_open_dialog() {
         let mut guard = WindowGuard::default();
-        let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
-        assert!(guard.quit_completely_unanswered(generation));
-        assert_eq!(guard.confirm_quit("main"), None);
-        assert!(!guard.quit_completely_unanswered(generation));
-        assert_eq!(guard.take_unanswered_quit(generation), None);
-    }
-
-    #[test]
-    fn receipt_ack_disarms_unresponsive_fallback_without_confirming_quit() {
-        let mut guard = WindowGuard::default();
-        let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
-        assert!(guard.quit_completely_unanswered(generation));
+        let generation = guard.arm_quit(["main", "document-1"]).unwrap();
         assert!(
             !guard.ack_quit("unknown"),
-            "ack from a non-pending window must not disarm the fallback timer"
+            "ack from a non-pending window must be ignored"
         );
-        assert!(guard.quit_completely_unanswered(generation));
-
         assert!(guard.ack_quit("main"));
-        assert!(
-            !guard.quit_completely_unanswered(generation),
-            "receipt ack must disarm the dead-renderer fallback while dialogs are open"
+
+        // Timeout drops only unacknowledged document-1 while main keeps its save dialog open.
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["document-1".to_owned()],
+                completed_mode: None,
+            }
         );
         assert!(
             guard.is_quit_armed(),
-            "receipt ack must keep the quit flow armed until all windows confirm"
+            "quit must remain armed while acknowledged main window holds its save dialog"
         );
-        assert_eq!(guard.confirm_quit("main"), None);
-        assert_eq!(guard.confirm_quit("doc-1"), Some(ExitMode::Exit));
+        assert!(
+            !guard.ack_quit("document-1"),
+            "late ack from already-expired window must be ignored"
+        );
+        assert_eq!(
+            guard.confirm_quit("document-1"),
+            None,
+            "late confirm from already-expired window must be ignored"
+        );
+        assert_eq!(
+            guard.confirm_quit("main"),
+            Some(ExitMode::Exit),
+            "subsequent confirmation from main finalizes exit"
+        );
         assert!(!guard.is_quit_armed());
 
         // A later quit generation must start with an empty acknowledged set.
         let next_generation = guard.arm_quit(["main"]).unwrap();
         assert_ne!(generation, next_generation);
-        assert!(guard.quit_completely_unanswered(next_generation));
+        assert_eq!(
+            guard.expire_unacknowledged_quit(next_generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["main".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            }
+        );
     }
 
     #[test]
-    fn unresponsive_fallback_stays_armed_when_no_window_acknowledges() {
+    fn timeout_is_noop_when_all_pending_windows_acknowledged() {
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "document-1"]).unwrap();
+        assert!(guard.ack_quit("main"));
+        assert!(guard.ack_quit("document-1"));
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome::default()
+        );
+        assert!(guard.is_quit_armed());
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(guard.confirm_quit("document-1"), Some(ExitMode::Exit));
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn full_unanswered_timeout_expires_every_pending_window() {
         let mut guard = WindowGuard::default();
         let generation = guard.arm_quit(["main", "doc-1"]).unwrap();
         assert!(guard.is_quit_armed());
-        assert!(
-            guard.quit_completely_unanswered(generation),
-            "with zero acks/confirms/cancels/closes, fallback timer remains active"
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned(), "main".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            }
         );
+        assert!(!guard.is_quit_armed());
     }
 
     #[test]
@@ -423,13 +630,17 @@ mod tests {
         let gen_confirm = guard
             .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
             .expect("arms restart flow");
-        assert!(guard.quit_completely_unanswered(gen_confirm));
+        assert!(guard.is_quit_armed());
         assert_eq!(guard.confirm_quit("main"), None);
         assert_eq!(guard.confirm_quit("doc-1"), Some(ExitMode::Restart));
         assert_eq!(
             guard.confirm_quit("doc-1"),
             None,
             "completed flow cannot fire twice"
+        );
+        assert_eq!(
+            guard.expire_unacknowledged_quit(gen_confirm),
+            QuitTimeoutOutcome::default()
         );
 
         // Destroy path (last pending window destroyed while another window remains open).
@@ -450,20 +661,39 @@ mod tests {
             "destroyed window clears its close_confirmed token"
         );
 
-        // Fallback timer path.
+        // Full-unanswered fallback timer path.
         let mut guard = WindowGuard::default();
         let gen_timeout = guard
             .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
             .expect("arms restart flow for timeout");
         assert_eq!(
-            guard.take_unanswered_quit(gen_timeout),
-            Some(ExitMode::Restart)
+            guard.expire_unacknowledged_quit(gen_timeout),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned(), "main".to_owned()],
+                completed_mode: Some(ExitMode::Restart),
+            }
         );
         assert_eq!(
-            guard.take_unanswered_quit(gen_timeout),
-            None,
+            guard.expire_unacknowledged_quit(gen_timeout),
+            QuitTimeoutOutcome::default(),
             "fallback consumption disarms the flow"
         );
+
+        // Partial-ack fallback timer path (main confirmed, doc-1 never acknowledged).
+        let mut guard = WindowGuard::default();
+        let gen_partial = guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+            .expect("arms restart flow for partial-ack timeout");
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            guard.expire_unacknowledged_quit(gen_partial),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned()],
+                completed_mode: Some(ExitMode::Restart),
+            }
+        );
+        assert!(!guard.is_quit_armed());
     }
 
     #[test]
@@ -483,14 +713,17 @@ mod tests {
             "already-approved exit must not arm a new restart flow"
         );
 
-        guard.cancel_quit();
+        assert!(
+            !guard.cancel_quit(),
+            "late cancel after approve_exit must return false"
+        );
         assert!(
             guard.is_exit_approved(),
-            "late cancel must not clear an already-approved exit"
+            "late cancel after approve_exit must not clear exit_approved"
         );
         assert!(
             guard.arm_quit(["main"]).is_none(),
-            "already-approved exit must remain locked after late cancel"
+            "approved exit remains terminal after a late cancel"
         );
     }
 
@@ -500,16 +733,14 @@ mod tests {
         let generation = guard
             .arm_quit_with_mode(["main", "doc-1"], ExitMode::Exit)
             .expect("arms multi-window quit");
-        assert!(guard.quit_completely_unanswered(generation));
 
         assert_eq!(guard.note_window_destroyed("doc-1"), None);
-        assert!(
-            guard.quit_completely_unanswered(generation),
-            "destroying an unanswered window must keep fallback active for remaining hung windows"
-        );
         assert_eq!(
-            guard.take_unanswered_quit(generation),
-            Some(ExitMode::Exit),
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["main".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            },
             "fallback timer must finalize exit when surviving windows stay unresponsive"
         );
         assert!(!guard.is_quit_armed());
@@ -517,35 +748,68 @@ mod tests {
 
     #[test]
     fn destroying_acknowledged_or_other_window_after_interaction_keeps_fallback_disarmed() {
-        // An acknowledged window is destroyed while another window may still be
-        // showing its save prompt: the remaining window must not be treated as
-        // completely unanswered.
         let mut guard = WindowGuard::default();
         let generation = guard.arm_quit(["main", "doc-1"]).expect("arms quit");
         assert!(guard.ack_quit("main"));
-        assert!(!guard.quit_completely_unanswered(generation));
         assert_eq!(guard.note_window_destroyed("main"), None);
-        assert!(
-            !guard.quit_completely_unanswered(generation),
-            "destroying a window that already acknowledged must not re-enable dead-renderer fallback"
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            }
         );
-        assert_eq!(guard.take_unanswered_quit(generation), None);
-        assert_eq!(guard.confirm_quit("doc-1"), Some(ExitMode::Exit));
+        assert!(!guard.is_quit_armed());
 
-        // One window already confirmed, then a second unanswered window is
-        // destroyed while a third window is still resolving its prompt.
         let mut guard = WindowGuard::default();
         let generation = guard
             .arm_quit(["main", "doc-1", "doc-2"])
             .expect("arms 3-window quit");
         assert_eq!(guard.confirm_quit("main"), None);
         assert_eq!(guard.note_window_destroyed("doc-1"), None);
-        assert!(
-            !guard.quit_completely_unanswered(generation),
-            "a confirmed window must keep fallback disarmed even if another unanswered window is destroyed"
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-2".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            }
         );
-        assert_eq!(guard.take_unanswered_quit(generation), None);
-        assert_eq!(guard.confirm_quit("doc-2"), Some(ExitMode::Exit));
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn arm_quit_with_restart_upgrades_active_exit_mode_without_downgrading() {
+        // Confirm path: Exit -> Restart upgrade.
+        let mut guard = WindowGuard::default();
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(
+            guard
+                .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+                .is_none(),
+            "upgrading an already-armed quit returns None"
+        );
+        // Subsequent Exit request must not downgrade Restart back to Exit.
+        assert!(guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Exit)
+            .is_none());
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            guard.confirm_quit("doc-1"),
+            Some(ExitMode::Restart),
+            "upgraded quit completes as Restart"
+        );
+
+        // Fallback timer path: Exit -> Restart upgrade.
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).expect("arms Exit quit");
+        assert!(guard
+            .arm_quit_with_mode(["main", "doc-1"], ExitMode::Restart)
+            .is_none());
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation).completed_mode,
+            Some(ExitMode::Restart),
+            "unanswered fallback completes as Restart after upgrade"
+        );
     }
 
     #[test]
@@ -579,5 +843,273 @@ mod tests {
         let blur_gen_3 = guard.bump_occlusion_generation("main");
         assert_eq!(guard.note_window_destroyed("main"), None);
         assert!(!guard.set_window_occluded_if_generation("main", blur_gen_3, true));
+    }
+
+    #[test]
+    fn deferred_restart_signals_confirmed_only_when_last_window_confirms() {
+        let mut guard = WindowGuard::default();
+        let (generation, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(guard.is_quit_armed());
+        assert!(
+            guard.arm_deferred_restart(["main"]).is_none(),
+            "duplicate deferred restart arm is ignored"
+        );
+
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "channel must remain pending until all windows confirm"
+        );
+        assert_eq!(
+            guard.confirm_quit("main"),
+            None,
+            "duplicate confirmation from the same window must not satisfy doc-1"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert_eq!(
+            guard.confirm_quit("doc-1"),
+            None,
+            "deferred restart must not trigger immediate finalize_exit"
+        );
+        assert_eq!(
+            rx.try_recv().expect("confirmed outcome"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(
+            guard.is_quit_armed(),
+            "guard stays armed during post-confirm install so new windows stay blocked"
+        );
+        assert!(!guard.is_exit_approved());
+        assert!(
+            guard.arm_quit(["main"]).is_none(),
+            "concurrent quit must be blocked during post-confirm install"
+        );
+
+        guard.release_deferred_restart(generation);
+        assert!(!guard.is_quit_armed());
+        assert!(guard.arm_quit(["main"]).is_some());
+    }
+
+    #[test]
+    fn deferred_restart_signals_confirmed_on_last_window_destroyed_and_timeout() {
+        // Destroy path.
+        let mut guard = WindowGuard::default();
+        let (gen_destroy, mut rx_destroy) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart for destroy path");
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert!(matches!(
+            rx_destroy.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            guard.note_window_destroyed("doc-1"),
+            None,
+            "destroying last window signals deferred channel instead of finalizing exit"
+        );
+        assert_eq!(
+            rx_destroy.try_recv().expect("confirmed on destroy"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(guard.is_quit_armed());
+        guard.release_deferred_restart(gen_destroy);
+        assert!(!guard.is_quit_armed());
+
+        // Full-unanswered timeout fallback path.
+        let (gen_timeout, mut rx_timeout) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart for timeout path");
+        assert_eq!(
+            guard.expire_unacknowledged_quit(gen_timeout),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned(), "main".to_owned()],
+                completed_mode: None,
+            },
+            "unanswered timeout signals deferred channel instead of finalizing exit"
+        );
+        assert_eq!(
+            rx_timeout.try_recv().expect("confirmed on timeout"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(guard.is_quit_armed());
+        assert_eq!(
+            guard.expire_unacknowledged_quit(gen_timeout),
+            QuitTimeoutOutcome::default(),
+            "fallback cannot fire twice"
+        );
+        guard.release_deferred_restart(gen_timeout);
+        assert!(!guard.is_quit_armed());
+
+        // Partial-ack timeout fallback path (main confirmed, doc-1 never acknowledged).
+        let (gen_partial, mut rx_partial) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart for partial-ack timeout");
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            guard.expire_unacknowledged_quit(gen_partial),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned()],
+                completed_mode: None,
+            }
+        );
+        assert_eq!(
+            rx_partial
+                .try_recv()
+                .expect("confirmed on partial-ack timeout"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert!(guard.is_quit_armed());
+        guard.release_deferred_restart(gen_partial);
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn deferred_restart_signals_cancelled_on_cancel_quit_and_allows_rearm() {
+        let mut guard = WindowGuard::default();
+        let (first_gen, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(guard.is_quit_armed());
+        assert!(guard.ack_quit("main"));
+
+        guard.cancel_quit();
+        assert!(!guard.is_quit_armed());
+        assert!(!guard.is_exit_approved());
+        assert_eq!(
+            rx.try_recv().expect("cancelled outcome"),
+            DeferredRestartOutcome::Cancelled
+        );
+
+        let (second_gen, mut rx2) = guard
+            .arm_deferred_restart(["main"])
+            .expect("re-arms deferred restart after cancel");
+        assert_ne!(first_gen, second_gen);
+        // Releasing the stale generation must not disarm the new flow.
+        guard.release_deferred_restart(first_gen);
+        assert!(guard.is_quit_armed());
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            rx2.try_recv().expect("second confirmed"),
+            DeferredRestartOutcome::Confirmed
+        );
+        guard.release_deferred_restart(second_gen);
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn finalize_window_creation_rejects_untracked_window_across_quit_states() {
+        let mut guard = WindowGuard::default();
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Quit armed with snapshot missing "document-1" rejects it, while a
+        // window already captured in `quit.pending` is allowed to proceed.
+        assert!(guard.arm_quit_with_mode(["main"], ExitMode::Exit).is_some());
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        assert_eq!(guard.finalize_window_creation("main"), Ok(()));
+        assert!(guard.cancel_quit());
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Deferred restart armed and post-confirm deferred install both reject.
+        let (deferred_gen, mut rx) = guard
+            .arm_deferred_restart(["main"])
+            .expect("arms deferred restart");
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            rx.try_recv().expect("confirmed"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        guard.release_deferred_restart(deferred_gen);
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Zero-window deferred install rejects new windows.
+        let install_gen = guard
+            .begin_deferred_install()
+            .expect("begins deferred install");
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        guard.release_deferred_restart(install_gen);
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Approved exit is terminal and always rejects new windows.
+        guard.approve_exit();
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+    }
+
+    #[test]
+    fn fixed_2_window_creation_reservation_prevents_untracked_window_during_quit() {
+        use std::sync::{Arc, Barrier};
+
+        let guard = Arc::new(parking_lot::Mutex::new(WindowGuard::default()));
+        let build_started = Arc::new(Barrier::new(2));
+        let quit_armed = Arc::new(Barrier::new(2));
+
+        let quit_guard = Arc::clone(&guard);
+        let quit_started = Arc::clone(&build_started);
+        let quit_done = Arc::clone(&quit_armed);
+        let quit_thread = std::thread::spawn(move || {
+            // Wait until the window creator has passed its pre-build check and
+            // entered `.build()` without holding the guard mutex.
+            quit_started.wait();
+            let generation = quit_guard
+                .lock()
+                .arm_quit_with_mode(["main"], ExitMode::Exit);
+            assert!(generation.is_some(), "quit must arm for existing window");
+            quit_done.wait();
+        });
+
+        // Pre-build check passes before quit is armed.
+        {
+            let locked = guard.lock();
+            assert!(!locked.is_quit_armed() && !locked.is_exit_approved());
+        }
+
+        // Simulate `.build()` running concurrently with `arm_quit_with_mode`.
+        build_started.wait();
+        quit_armed.wait();
+        quit_thread.join().expect("quit thread completed");
+
+        // Post-build verification detects the concurrent quit and rejects the
+        // untracked window; destroying it must not disturb `quit.pending`.
+        let finalize_result = guard.lock().finalize_window_creation("document-1");
+        assert_eq!(finalize_result, Err("application is quitting".to_owned()));
+        assert_eq!(
+            guard.lock().note_window_destroyed("document-1"),
+            None,
+            "destroying rejected untracked window must not complete quit for main"
+        );
+        assert!(guard.lock().is_quit_armed());
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Exit),
+            "existing window confirmation still completes exit normally"
+        );
     }
 }
