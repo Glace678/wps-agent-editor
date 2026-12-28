@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import Module from 'node:module'
 import { resolve } from 'node:path'
-import { flushFileSession, installFileSessionPersistence } from '../src/lib/file-session-persistence'
+import {
+  flushFileSession,
+  installFileSessionPersistence,
+  restoreStartupFileSession,
+} from '../src/lib/file-session-persistence'
+import { safeStorage } from '../src/lib/safe-storage'
 import {
   DEFAULT_THUMBNAIL_PANE_WIDTH,
   MAX_THUMBNAIL_PANE_WIDTH,
@@ -13,22 +17,6 @@ import {
 import { useEditorStore } from '../src/stores/editor.store'
 import { selectFileSession, useFileSessionStore } from '../src/stores/file-session.store'
 import type { FileSessionState } from '../src/types/desktop-api'
-
-// Stub heavy UI and asset modules imported by App.tsx so we can import
-// applyColdStartSession directly in Node.
-const moduleWithLoad = Module as unknown as {
-  _load: (request: string, parent: unknown, isMain: boolean) => unknown
-}
-const originalLoad = moduleWithLoad._load
-moduleWithLoad._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
-  if (request === '@/components/layout/AppLayout') {
-    return { AppLayout: () => null }
-  }
-  if (typeof request === 'string' && /\.(?:svg|css|png|jpg|jpeg|webp|woff2?)(?:\?.*)?$/i.test(request)) {
-    return ''
-  }
-  return originalLoad.call(this, request, parent, isMain)
-}
 
 function resetStores(): void {
   useFileSessionStore.setState({
@@ -102,8 +90,6 @@ function createMemoryStorageWindow(initial: Record<string, string> = {}, options
 }
 
 async function main(): Promise<void> {
-  const { applyColdStartSession } = await import('../src/App')
-
   // 1. Restricted storage (SecurityError on window.localStorage access):
   //    App cold-start must still hydrate the file session and drain startup files.
   await withWindow(createThrowingStorageWindow(), async () => {
@@ -116,8 +102,10 @@ async function main(): Promise<void> {
       activeFile: '/workspace/docs/report.docx',
     }
     const events: string[] = []
-    await applyColdStartSession({
+    const restoreDocuments = safeStorage.get('notepad-startup-behavior') !== 'new'
+    await restoreStartupFileSession({
       restoredSession,
+      restoreDocuments,
       preloadEditor: (filePath) => {
         events.push(`preload:${filePath}`)
       },
@@ -129,8 +117,6 @@ async function main(): Promise<void> {
         events.push('drainStartupFiles')
         return 1
       },
-      getRecentFiles: async () => [],
-      openGrantedFile: async () => {},
     })
 
     assert.equal(useFileSessionStore.getState().hydrated, true)
@@ -142,34 +128,7 @@ async function main(): Promise<void> {
     ])
   })
 
-  // 2. Restricted storage with no startup files and no activeFile:
-  //    reaching the notepad-last-file fallback must not throw.
-  await withWindow(createThrowingStorageWindow(), async () => {
-    resetStores()
-    let drained = false
-    await applyColdStartSession({
-      restoredSession: {
-        mainDirectory: '/workspace',
-        currentDirectory: '/workspace',
-        recentDirectories: ['/workspace'],
-        openFiles: [],
-        activeFile: null,
-      },
-      preloadEditor: () => {},
-      drainStartupFiles: async () => {
-        drained = true
-        return 0
-      },
-      getRecentFiles: async () => {
-        throw new Error('getRecentFiles should not be called when safeStorage.get returns null')
-      },
-      openGrantedFile: async () => {},
-    })
-    assert.equal(useFileSessionStore.getState().hydrated, true)
-    assert.equal(drained, true)
-  })
-
-  // 3. readStoredThumbnailPaneWidth() returns 194 without throwing when localStorage throws
+  // 2. readStoredThumbnailPaneWidth() returns 194 without throwing when localStorage throws
   //    or when window is undefined, and preserves clamping when storage is available.
   await withWindow(createThrowingStorageWindow(), () => {
     assert.equal(readStoredThumbnailPaneWidth(), DEFAULT_THUMBNAIL_PANE_WIDTH)
@@ -191,7 +150,7 @@ async function main(): Promise<void> {
     assert.equal(readStoredThumbnailPaneWidth(), DEFAULT_THUMBNAIL_PANE_WIDTH)
   })
 
-  // 4. Normal environment with notepad-startup-behavior === 'new':
+  // 3. Normal environment with notepad-startup-behavior === 'new':
   //    clears openFiles/activeFile on hydrate() without overwriting the persisted disk session.
   {
     const mem = createMemoryStorageWindow({ 'notepad-startup-behavior': 'new' })
@@ -204,7 +163,8 @@ async function main(): Promise<void> {
       try {
         let preloaded = false
         let drained = false
-        await applyColdStartSession({
+        const restoreDocuments = safeStorage.get('notepad-startup-behavior') !== 'new'
+        await restoreStartupFileSession({
           restoredSession: {
             mainDirectory: '/workspace',
             currentDirectory: '/workspace/docs',
@@ -212,6 +172,7 @@ async function main(): Promise<void> {
             openFiles: ['/workspace/docs/a.md', '/workspace/docs/b.md'],
             activeFile: '/workspace/docs/a.md',
           },
+          restoreDocuments,
           preloadEditor: () => {
             preloaded = true
           },
@@ -219,8 +180,6 @@ async function main(): Promise<void> {
             drained = true
             return 0
           },
-          getRecentFiles: async () => [],
-          openGrantedFile: async () => {},
         })
         await Promise.resolve()
         await flushFileSession()
@@ -241,13 +200,13 @@ async function main(): Promise<void> {
     })
   }
 
-  // 5. notepad-last-file removal via safeStorage.remove works normally and does not throw
+  // 4. Legacy notepad-last-file removal via safeStorage.remove works normally and does not throw
   //    when removeItem rejects with SecurityError.
   {
     const mem = createMemoryStorageWindow({ 'notepad-last-file': '/workspace/stale.txt' })
     await withWindow(mem.window, async () => {
       resetStores()
-      await applyColdStartSession({
+      await restoreStartupFileSession({
         restoredSession: {
           mainDirectory: null,
           currentDirectory: null,
@@ -255,10 +214,8 @@ async function main(): Promise<void> {
           openFiles: [],
           activeFile: null,
         },
-        preloadEditor: () => {},
+        restoreDocuments: true,
         drainStartupFiles: async () => 0,
-        getRecentFiles: async () => [],
-        openGrantedFile: async () => {},
       })
       assert.equal(mem.store.has('notepad-last-file'), false)
     })
@@ -269,7 +226,7 @@ async function main(): Promise<void> {
     )
     await withWindow(throwingRemove.window, async () => {
       resetStores()
-      await applyColdStartSession({
+      await restoreStartupFileSession({
         restoredSession: {
           mainDirectory: null,
           currentDirectory: null,
@@ -277,21 +234,19 @@ async function main(): Promise<void> {
           openFiles: [],
           activeFile: null,
         },
-        preloadEditor: () => {},
+        restoreDocuments: true,
         drainStartupFiles: async () => 0,
-        getRecentFiles: async () => [{ path: '/workspace/failing.txt' }],
-        openGrantedFile: async () => {
-          throw new Error('open failed')
-        },
       })
       assert.equal(useFileSessionStore.getState().hydrated, true)
     })
   }
 
-  // 6. Source guard: no bare localStorage calls remain in App.tsx or presentation-viewer-constants.ts.
+  // 5. Source guard: no bare localStorage calls remain in App.tsx, file-session-persistence.ts,
+  //    or presentation-viewer-constants.ts.
   const root = resolve(import.meta.dirname, '..')
   for (const relPath of [
     'src/App.tsx',
+    'src/lib/file-session-persistence.ts',
     'src/lightweight-office/utils/presentation-viewer-constants.ts',
   ]) {
     const source = readFileSync(resolve(root, relPath), 'utf8')
