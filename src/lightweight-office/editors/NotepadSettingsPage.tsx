@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useState, type ComponentType, type MutableRefObject, type ReactNode, type RefObject } from 'react'
 import {
   ArrowLeft,
   ChevronDown,
@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
+import { useModalDialog } from '@/lib/use-modal-dialog'
 import { notepadFaceValue as fontFaceValue } from './text-editor/font-choice'
 import type { ThemePreference } from '@/lib/theme'
 import type { SystemFontFace } from '../utils/system-fonts'
@@ -437,18 +438,25 @@ export function NotepadSettingsPage({
     })
   }, [open, initialSection])
 
+  const dialogRef = useModalDialog<HTMLElement>({
+    open,
+    onClose,
+    initialFocus: 'container',
+  })
+
+  const setSectionRef = useCallback((node: HTMLElement | null) => {
+    ;(dialogRef as MutableRefObject<HTMLElement | null>).current = node
+    ;(pageRef as MutableRefObject<HTMLElement | null>).current = node
+  }, [dialogRef, pageRef])
+
   useEffect(() => {
-    if (!open) return
-    let rafId = 0
-    rafId = requestAnimationFrame(() => {
-      pageRef.current?.focus({ preventScroll: true })
-      if (initialSection === 'font') {
-        const fontPanel = document.getElementById('notepad-settings-font-panel')
-        fontPanel?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-      }
+    if (!open || initialSection !== 'font') return
+    const rafId = requestAnimationFrame(() => {
+      const fontPanel = document.getElementById('notepad-settings-font-panel')
+      fontPanel?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     })
     return () => cancelAnimationFrame(rafId)
-  }, [initialSection, open, pageRef])
+  }, [initialSection, open])
 
   useEffect(() => {
     if (!open) return
@@ -489,7 +497,7 @@ export function NotepadSettingsPage({
   return (
     <div className="notepad-settings-overlay" data-testid="notepad-settings-overlay">
       <section
-        ref={pageRef}
+        ref={setSectionRef}
         className="notepad-settings-page"
         role="dialog"
         aria-modal="true"
