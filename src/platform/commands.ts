@@ -35,6 +35,8 @@ export const DESKTOP_COMMANDS = {
     readFont: 'documents_read_font',
     copyImageToClipboard: 'documents_write_png_clipboard',
     setCurrentFile: 'documents_set_current_file',
+    setOpenFiles: 'documents_set_open_files',
+    evictIdleCaches: 'documents_evict_idle_caches',
   },
   agents: {
     list: 'agents_list',
@@ -97,5 +99,7 @@ export const DESKTOP_COMMANDS = {
     markStartupHealthy: 'app_startup_healthy',
     takeStartupFiles: 'app_take_startup_files',
     takeRecoveryNotices: 'app_take_recovery_notices',
+    dialogConfirm: 'app_dialog_confirm',
+    dialogAlert: 'app_dialog_alert',
   },
 } as const satisfies Record<string, Record<string, RegisteredDesktopCommand>>

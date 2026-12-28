@@ -6,57 +6,85 @@ import type { PdfPageSearchMatch } from '../pdf/pdf-search'
 
 type InViewport = (rect: PdfNormalizedRect) => boolean
 
-export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHeight, textEntryVisible }: {
+export function PdfSelectableTextLayer({
+  pageIndex,
+  lines,
+  editMode,
+  allowSelection = false,
+  canonicalWidth,
+  canonicalHeight,
+  textEntryVisible,
+  documentSelected = false,
+}: {
   pageIndex: number
   lines: PdfTextLine[]
   editMode: boolean
+  allowSelection?: boolean
+  canonicalWidth?: number
   canonicalHeight: number
   textEntryVisible: InViewport
+  documentSelected?: boolean
 }) {
+  const interactive = !editMode || allowSelection
+  const verticalFontRefWidth = canonicalWidth ?? canonicalHeight
   return (
     <div
       className="absolute inset-0"
       data-testid={`pdf-text-layer-${pageIndex}`}
+      data-pdf-document-selected={documentSelected ? 'true' : undefined}
       style={{
-        pointerEvents: editMode ? 'none' : 'auto',
-        cursor: editMode ? 'default' : 'text',
+        pointerEvents: interactive ? 'auto' : 'none',
+        cursor: interactive ? 'text' : 'default',
       }}
     >
       {lines
         .map((line, lineIndex) => ({ line, lineIndex }))
         .filter(({ line }) => textEntryVisible(line))
-        .map(({ line, lineIndex }) => (
-        <div
-          key={lineIndex}
-          data-pdf-text-line
-          className="absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25"
-          style={{
-            left: `${line.x * 100}%`,
-            top: `${line.y * 100}%`,
-            width: `${line.width * 100}%`,
-            height: `${line.height * 100}%`,
-            fontSize: `${line.height * canonicalHeight}px`,
-            lineHeight: 1,
-          }}
-        >
-          <span
-            data-pdf-text-line-content
-            className="inline-block [&::selection]:bg-blue-600/25"
-            style={{ transformOrigin: 'left center' }}
-          >
-            {line.text}
-          </span>
-        </div>
-      ))}
+        .map(({ line, lineIndex }) => {
+          const isVerticalBox = line.angle === 90 || line.angle === 270 || (line.vertical === true && line.angle === undefined)
+          const rotate180 = line.angle === 180 || line.angle === 270
+          return (
+            <div
+              key={lineIndex}
+              data-pdf-text-line
+              data-pdf-selected-all={documentSelected ? 'true' : undefined}
+              data-pdf-text-vertical={isVerticalBox ? 'true' : undefined}
+              data-pdf-text-angle={line.angle !== undefined ? String(line.angle) : undefined}
+              className={cn(
+                'absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25',
+                documentSelected && 'bg-blue-600/25',
+              )}
+              style={{
+                left: `${line.x * 100}%`,
+                top: `${line.y * 100}%`,
+                width: `${line.width * 100}%`,
+                height: `${line.height * 100}%`,
+                fontSize: `${isVerticalBox ? line.width * verticalFontRefWidth : line.height * canonicalHeight}px`,
+                lineHeight: 1,
+                writingMode: isVerticalBox ? 'vertical-rl' : undefined,
+                transform: rotate180 ? 'rotate(180deg)' : undefined,
+              }}
+            >
+              <span
+                data-pdf-text-line-content
+                className="inline-block [&::selection]:bg-blue-600/25"
+                style={{ transformOrigin: isVerticalBox ? 'center top' : 'left center' }}
+              >
+                {line.text}
+              </span>
+            </div>
+          )
+        })}
     </div>
   )
 }
 
-export function PdfPageImageLayer({ pageIndex, images, selectedIndex, interactive = true, deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
+export function PdfPageImageLayer({ pageIndex, images, selectedIndex, interactive = true, imageLabel = 'Image', deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
   pageIndex: number
   images: PdfPageImage[]
   selectedIndex: number | null
   interactive?: boolean
+  imageLabel?: string
   deleteLabel: string
   replaceLabel?: string
   onSelect: (index: number, rect: PdfPageImage) => void
@@ -71,41 +99,63 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, interactiv
     >
       {images.map((imgRect, imgIndex) => {
         const isSelectedImg = interactive && selectedIndex === imgIndex
+        const accessibleImageName = `${imageLabel} ${imgIndex + 1}`
         return (
           <div
             key={`img-${imgIndex}`}
-            data-pdf-page-image={`${pageIndex}-${imgIndex}`}
-            role="button"
-            tabIndex={interactive ? 0 : -1}
-            aria-label={deleteLabel}
-            className={cn(
-              'absolute rounded-[2px] border border-transparent transition-colors',
-              interactive && 'hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5',
-              isSelectedImg && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
-            )}
+            role="group"
+            aria-label={accessibleImageName}
+            className="absolute"
             style={{
               left: `${imgRect.x * 100}%`,
               top: `${imgRect.y * 100}%`,
               width: `${imgRect.width * 100}%`,
               height: `${imgRect.height * 100}%`,
-              pointerEvents: interactive ? 'auto' : 'none',
-              cursor: interactive ? 'pointer' : 'default',
-            }}
-            onPointerDown={(event) => {
-              if (!interactive) return
-              event.preventDefault()
-              event.stopPropagation()
-              onSelect(imgIndex, imgRect)
+              pointerEvents: 'none',
             }}
           >
+            <div
+              data-pdf-page-image={`${pageIndex}-${imgIndex}`}
+              role="button"
+              tabIndex={interactive ? 0 : -1}
+              aria-label={accessibleImageName}
+              aria-pressed={isSelectedImg}
+              className={cn(
+                'absolute inset-0 rounded-[2px] border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1',
+                interactive && 'hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5',
+                isSelectedImg && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
+              )}
+              style={{
+                pointerEvents: interactive ? 'auto' : 'none',
+                cursor: interactive ? 'pointer' : 'default',
+              }}
+              onPointerDown={(event) => {
+                if (!interactive) return
+                event.preventDefault()
+                event.stopPropagation()
+                onSelect(imgIndex, imgRect)
+              }}
+              onKeyDown={(event) => {
+                if (!interactive) return
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  onSelect(imgIndex, imgRect)
+                }
+              }}
+            />
             {isSelectedImg && (
-              <div className="absolute -right-2 -top-2 z-20 flex items-center gap-1">
+              <div
+                data-pdf-page-image-actions={`${pageIndex}-${imgIndex}`}
+                className="pointer-events-auto absolute -right-2 -top-2 z-20 flex items-center gap-1"
+              >
                 {onReplace && (
                   <button
                     type="button"
                     data-testid="pdf-page-image-replace-btn"
                     title={replaceLabel}
-                    className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90"
+                    aria-label={replaceLabel}
+                    className="flex h-6 w-6 items-center justify-center rounded-full bg-[#0f6cbd] text-white shadow hover:bg-[#0f6cbd]/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
                     onPointerDown={(event) => {
                       event.preventDefault()
                       event.stopPropagation()
@@ -123,7 +173,8 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, interactiv
                   type="button"
                   data-testid="pdf-page-image-delete-btn"
                   title={deleteLabel}
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90"
+                  aria-label={deleteLabel}
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow hover:bg-destructive/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
                   onPointerDown={(event) => {
                     event.preventDefault()
                     event.stopPropagation()
@@ -207,7 +258,12 @@ export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, inte
     >
       {paragraphs
         .map((paragraph, paragraphIndex) => ({ paragraph, paragraphIndex }))
-        .filter(({ paragraph }) => textEntryVisible(paragraph))
+        .filter(({ paragraph }) => (
+          textEntryVisible(paragraph)
+          && !paragraph.vertical
+          && paragraph.angle !== 90
+          && paragraph.angle !== 270
+        ))
         .map(({ paragraph, paragraphIndex }) => (
         <button
           type="button"
