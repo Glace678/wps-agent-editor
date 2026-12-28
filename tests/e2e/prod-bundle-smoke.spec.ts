@@ -45,7 +45,152 @@ async function createExcelFixtureBytes(): Promise<number[]> {
   return Array.from(new Uint8Array(await workbook.xlsx.writeBuffer()))
 }
 
-const fixturesPromise = Promise.all([
+interface CodeFixture {
+  session: string
+  path: string
+  grantId: string
+  extension: string
+  content: string
+  expectedText: string
+  expectedWorker: MonacoWorkerKey | null
+  forbiddenWorkers: MonacoWorkerKey[]
+}
+
+type MonacoWorkerKey = 'ts.worker' | 'json.worker' | 'css.worker' | 'html.worker' | 'editor.worker'
+
+const CODE_FIXTURES: readonly CodeFixture[] = [
+  {
+    session: 'code-ts',
+    path: '/mock/smoke.ts',
+    grantId: 'code-ts-grant',
+    extension: 'ts',
+    content: [
+      'export interface WorkerBudget {',
+      '  readonly rawBytes: number',
+      '  readonly gzipBytes: number',
+      '}',
+      '',
+      'export function formatBudget(budget: WorkerBudget): string {',
+      '  return `${budget.rawBytes}/${budget.gzipBytes}`',
+      '}',
+    ].join('\n'),
+    expectedText: 'formatBudget',
+    expectedWorker: 'ts.worker',
+    forbiddenWorkers: ['json.worker', 'css.worker', 'html.worker'],
+  },
+  {
+    session: 'code-js',
+    path: '/mock/smoke.js',
+    grantId: 'code-js-grant',
+    extension: 'js',
+    content: [
+      'export function greetWorkspace(name) {',
+      '  const label = `Office Agentic: ${name}`',
+      '  return label.toUpperCase()',
+      '}',
+    ].join('\n'),
+    expectedText: 'greetWorkspace',
+    expectedWorker: 'ts.worker',
+    forbiddenWorkers: ['json.worker', 'css.worker', 'html.worker'],
+  },
+  {
+    session: 'code-json',
+    path: '/mock/smoke.json',
+    grantId: 'code-json-grant',
+    extension: 'json',
+    content: JSON.stringify(
+      {
+        name: 'office-agentic-csp-smoke',
+        offline: true,
+        workers: ['ts', 'json', 'css', 'html', 'editor'],
+      },
+      null,
+      2,
+    ),
+    expectedText: 'office-agentic-csp-smoke',
+    expectedWorker: 'json.worker',
+    forbiddenWorkers: ['ts.worker', 'css.worker', 'html.worker'],
+  },
+  {
+    session: 'code-css',
+    path: '/mock/smoke.css',
+    grantId: 'code-css-grant',
+    extension: 'css',
+    content: [
+      ':root {',
+      '  --surface-bg: #ffffff;',
+      '}',
+      '',
+      '.editor-shell {',
+      '  background-color: var(--surface-bg);',
+      '  display: flex;',
+      '}',
+    ].join('\n'),
+    expectedText: '--surface-bg',
+    expectedWorker: 'css.worker',
+    forbiddenWorkers: ['ts.worker', 'json.worker', 'html.worker'],
+  },
+  {
+    session: 'code-html',
+    path: '/mock/smoke.html',
+    grantId: 'code-html-grant',
+    extension: 'html',
+    content: [
+      '<!doctype html>',
+      '<html lang="en">',
+      '  <body>',
+      '    <main class="csp-smoke">Monaco HTML Worker</main>',
+      '  </body>',
+      '</html>',
+    ].join('\n'),
+    expectedText: 'Monaco HTML Worker',
+    expectedWorker: 'html.worker',
+    forbiddenWorkers: ['ts.worker', 'json.worker', 'css.worker'],
+  },
+  {
+    session: 'code-py',
+    path: '/mock/smoke.py',
+    grantId: 'code-py-grant',
+    extension: 'py',
+    content: [
+      'def compute_sum(values: list[int]) -> int:',
+      '    total = 0',
+      '    for item in values:',
+      '        total += item',
+      '    return total',
+    ].join('\n'),
+    expectedText: 'compute_sum',
+    expectedWorker: null,
+    forbiddenWorkers: ['ts.worker', 'json.worker', 'css.worker', 'html.worker'],
+  },
+]
+
+const MONACO_WORKER_PATTERNS: ReadonlyArray<{ key: MonacoWorkerKey; pattern: RegExp }> = [
+  { key: 'ts.worker', pattern: /\bts\.worker(?:-[^/?#]+)?\.js(?:\?|$)/ },
+  { key: 'json.worker', pattern: /\bjson\.worker(?:-[^/?#]+)?\.js(?:\?|$)/ },
+  { key: 'css.worker', pattern: /\bcss\.worker(?:-[^/?#]+)?\.js(?:\?|$)/ },
+  { key: 'html.worker', pattern: /\bhtml\.worker(?:-[^/?#]+)?\.js(?:\?|$)/ },
+  { key: 'editor.worker', pattern: /\beditor\.worker(?:-[^/?#]+)?\.js(?:\?|$)/ },
+]
+
+function classifyMonacoWorkerUrl(url: string): MonacoWorkerKey | null {
+  for (const entry of MONACO_WORKER_PATTERNS) {
+    if (entry.pattern.test(url)) {
+      return entry.key
+    }
+  }
+  return null
+}
+
+interface SmokeFixtures {
+  docxBytes: number[]
+  xlsxBytes: number[]
+  pptxBytes: number[]
+  pdfBase64: string
+  codeFiles: Record<string, { path: string; grantId: string; extension: string; content: string }>
+}
+
+const fixturesPromise: Promise<SmokeFixtures> = Promise.all([
   createMinimalPagedDocx(2).then((bytes) => Array.from(bytes)),
   createExcelFixtureBytes(),
   makeSlideshow(2),
@@ -54,14 +199,18 @@ const fixturesPromise = Promise.all([
   xlsxBytes,
   pptxBytes,
   pdfBase64: buildSingleLinePdfBase64('Prod CSP MuPDF Smoke'),
+  codeFiles: Object.fromEntries(
+    CODE_FIXTURES.map((fixture) => [
+      fixture.session,
+      {
+        path: fixture.path,
+        grantId: fixture.grantId,
+        extension: fixture.extension,
+        content: fixture.content,
+      },
+    ]),
+  ),
 }))
-
-interface SmokeFixtures {
-  docxBytes: number[]
-  xlsxBytes: number[]
-  pptxBytes: number[]
-  pdfBase64: string
-}
 
 async function installProdSmokeDesktopMock(page: Page, fixtures: SmokeFixtures): Promise<void> {
   await page.addInitScript((data: SmokeFixtures) => {
@@ -70,11 +219,16 @@ async function installProdSmokeDesktopMock(page: Page, fixtures: SmokeFixtures):
     let startupDrained = false
     const invokedCommands: string[] = []
     const unknownCommands: string[] = []
+    const cspViolations: string[] = []
     const mockResponses: Array<{ command: string; result: unknown }> = []
     const pdfBytes = Uint8Array.from(atob(data.pdfBase64), (ch) => ch.charCodeAt(0))
     const docxBytes = Uint8Array.from(data.docxBytes)
     const xlsxBytes = Uint8Array.from(data.xlsxBytes)
     const pptxBytes = Uint8Array.from(data.pptxBytes)
+
+    window.addEventListener('securitypolicyviolation', (event) => {
+      cspViolations.push(`${event.violatedDirective}:${event.blockedURI}`)
+    })
 
     const encodeWae1 = (metadata: unknown, payload: Uint8Array): Uint8Array => {
       const meta = new TextEncoder().encode(JSON.stringify(metadata))
@@ -190,6 +344,16 @@ async function installProdSmokeDesktopMock(page: Page, fixtures: SmokeFixtures):
             activeFile: '/mock/smoke.pptx',
           }
         }
+        if (kind !== null && Object.prototype.hasOwnProperty.call(data.codeFiles, kind)) {
+          const codeFile = data.codeFiles[kind]
+          return {
+            mainDirectory: null,
+            currentDirectory: null,
+            recentDirectories: [],
+            openFiles: [{ path: codeFile.path, grantId: codeFile.grantId }],
+            activeFile: codeFile.path,
+          }
+        }
         return {
           mainDirectory: null,
           currentDirectory: null,
@@ -234,6 +398,17 @@ async function installProdSmokeDesktopMock(page: Page, fixtures: SmokeFixtures):
             modifiedAt: 1_788_825_600_000,
             createdAt: 1_788_825_600_000,
             extension: 'pptx',
+          }
+        }
+        if (kind !== null && Object.prototype.hasOwnProperty.call(data.codeFiles, kind)) {
+          const codeFile = data.codeFiles[kind]
+          const encoded = new TextEncoder().encode(codeFile.content)
+          return {
+            exists: true,
+            size: encoded.byteLength,
+            modifiedAt: 1_788_825_600_000,
+            createdAt: 1_788_825_600_000,
+            extension: codeFile.extension,
           }
         }
         return {
@@ -294,6 +469,9 @@ async function installProdSmokeDesktopMock(page: Page, fixtures: SmokeFixtures):
         if (kind === 'pptx') {
           return pptxBytes.slice()
         }
+        if (kind !== null && Object.prototype.hasOwnProperty.call(data.codeFiles, kind)) {
+          return new TextEncoder().encode(data.codeFiles[kind].content)
+        }
         return new TextEncoder().encode('typed desktop bridge\n')
       }
       if (command === 'documents_save_text') {
@@ -330,6 +508,7 @@ async function installProdSmokeDesktopMock(page: Page, fixtures: SmokeFixtures):
       },
       __WAE_TEST_COMMANDS__: invokedCommands,
       __WAE_UNKNOWN_COMMANDS__: unknownCommands,
+      __WAE_CSP_VIOLATIONS__: cspViolations,
       __WAE_MOCK_RESPONSES__: mockResponses,
     })
   }, fixtures)
@@ -451,4 +630,116 @@ test('lazy-loads Word, Excel, and PowerPoint editors from production chunks', as
     await expect(page.getByTestId('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
     await expect(page.getByTestId('presentation-slide-host')).toContainText('Animated first body')
   })
+})
+
+test('lazy-loads language-specific Monaco workers on demand under production CSP', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+
+  const observedWorkers = new Set<MonacoWorkerKey>()
+  const observedWorkerResponses = new Set<MonacoWorkerKey>()
+  const onWorker = (worker: { url: () => string }) => {
+    const kind = classifyMonacoWorkerUrl(worker.url())
+    if (kind !== null) {
+      observedWorkers.add(kind)
+    }
+  }
+  const onResponse = (response: { url: () => string }) => {
+    const kind = classifyMonacoWorkerUrl(response.url())
+    if (kind !== null) {
+      observedWorkerResponses.add(kind)
+    }
+  }
+
+  page.on('worker', onWorker)
+  page.on('response', onResponse)
+
+  try {
+    await test.step('non-code home view spawns zero Monaco workers', async () => {
+      observedWorkers.clear()
+      observedWorkerResponses.clear()
+      const response = await page.goto('/')
+      expect(response).not.toBeNull()
+      if (isProdServer) {
+        expect(response!.headers()['content-security-policy']).toBe(tauriConfig.app.security.csp)
+      }
+      await expect(page.getByTestId('file-manager-home-button')).toBeVisible()
+      expect([...observedWorkers]).toEqual([])
+      expect([...observedWorkerResponses]).toEqual([])
+    })
+
+    for (const fixture of CODE_FIXTURES) {
+      await test.step(`CodeEditor (${fixture.extension})`, async () => {
+        observedWorkers.clear()
+        observedWorkerResponses.clear()
+
+        const startedAt = Date.now()
+        const response = await page.goto(`/?session=${fixture.session}`)
+        expect(response).not.toBeNull()
+        if (isProdServer) {
+          expect(response!.headers()['content-security-policy']).toBe(tauriConfig.app.security.csp)
+        }
+
+        const host = page.getByTestId('monaco-editor-host')
+        await expect(host).toBeVisible({ timeout: 30_000 })
+        await expect(host.locator('.view-lines .view-line').first()).toBeVisible({ timeout: 30_000 })
+        await expect(host.locator('.view-lines')).toContainText(fixture.expectedText, { timeout: 15_000 })
+        const firstRenderMs = Date.now() - startedAt
+
+        // Confirm Monaco syntax highlighting tokenized the document into multiple token classes.
+        await expect.poll(async () => page.evaluate(() => {
+          const spans = document.querySelectorAll('[data-testid="monaco-editor-host"] .view-lines span[class*="mtk"]')
+          const tokenClasses = new Set<string>()
+          for (const span of spans) {
+            for (const cls of span.classList) {
+              if (/^mtk\d+$/.test(cls)) {
+                tokenClasses.add(cls)
+              }
+            }
+          }
+          return tokenClasses.size
+        }), { timeout: 15_000 }).toBeGreaterThanOrEqual(2)
+
+        if (fixture.expectedWorker !== null) {
+          const requiredWorker = fixture.expectedWorker
+          await expect.poll(
+            () => observedWorkers.has(requiredWorker),
+            {
+              timeout: 15_000,
+              message: `Expected ${requiredWorker} to start for .${fixture.extension}`,
+            },
+          ).toBe(true)
+        } else {
+          // Give Monaco a brief settle window so any accidental eager language worker would surface.
+          await page.waitForTimeout(400)
+        }
+
+        const checkedWorkers = isProdServer
+          ? new Set<MonacoWorkerKey>([...observedWorkers, ...observedWorkerResponses])
+          : new Set<MonacoWorkerKey>(observedWorkers)
+        for (const forbidden of fixture.forbiddenWorkers) {
+          expect(
+            checkedWorkers.has(forbidden),
+            `Unexpected worker ${forbidden} triggered for .${fixture.extension} (triggered: ${[...checkedWorkers].join(', ')})`,
+          ).toBe(false)
+        }
+
+        const cspViolations = await page.evaluate(() => (
+          (window as unknown as { __WAE_CSP_VIOLATIONS__?: string[] }).__WAE_CSP_VIOLATIONS__ ?? []
+        ))
+        expect(cspViolations, `CSP violations for .${fixture.extension}: ${cspViolations.join(', ')}`).toEqual([])
+
+        if (process.env.WAE_CAPTURE_PROD_CODE_SHOT && fixture.session === 'code-ts') {
+          await page.screenshot({ path: process.env.WAE_CAPTURE_PROD_CODE_SHOT })
+        }
+
+        console.log(
+          `[prod-smoke][monaco] .${fixture.extension} firstRenderMs=${firstRenderMs} `
+          + `workers=[${[...checkedWorkers].sort().join(',')}]`,
+        )
+      })
+    }
+  } finally {
+    page.off('worker', onWorker)
+    page.off('response', onResponse)
+  }
 })
