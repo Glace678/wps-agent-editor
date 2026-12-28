@@ -3662,3 +3662,118 @@ test('deletePageImage copy-on-writes shared single and array /Contents streams w
   expect(result.array).toEqual({ p0After: 1, p1After: 2, reopened: { page0: { imageCount: 1 }, page1: { imageCount: 2 } } })
   expect(pageErrors).toEqual([])
 })
+
+test('PDF annotation sidebar auto-commits comments on switch, close, Ctrl+S, and tab close dirty probe', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfDesktopMock(page, buildTextPdfBase64('PDF Sidebar Auto Commit Regression'))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.goto('/')
+
+  // Wait for PDF page to finish rendering
+  const pageSurface = page.locator('[data-page-num="1"]').first()
+  await expect(pageSurface).toBeVisible({ timeout: e2eStepTimeout() })
+
+  // Enter edit mode and create two sticky note annotations
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-note').click()
+
+  const editPage = page.locator('[data-edit-page="0"]').first()
+  await expect(editPage).toBeVisible({ timeout: e2eStepTimeout() })
+
+  // Note A
+  await editPage.click({ position: { x: 70, y: 120 } })
+  const sidebar = page.getByTestId('pdf-annotation-sidebar')
+  await expect(sidebar).toBeVisible({ timeout: e2eStepTimeout() })
+  await expect(sidebar.locator('[data-testid^="pdf-annotation-item-"]')).toHaveCount(1, { timeout: e2eStepTimeout() })
+
+  // Note B (keep note tool active and click a distinct position on page 1)
+  const noteTool = page.getByTestId('pdf-tool-note')
+  if (await noteTool.getAttribute('aria-pressed') !== 'true') {
+    await noteTool.click()
+  }
+  await editPage.click({ position: { x: 140, y: 240 } })
+  await expect(sidebar.locator('[data-testid^="pdf-annotation-item-"]')).toHaveCount(2, { timeout: e2eStepTimeout() })
+
+  const items = sidebar.locator('[data-testid^="pdf-annotation-item-"]')
+  const commentInput = page.getByTestId('pdf-annotation-comment-input')
+
+  // 1. Switch annotation path: type in Note B (currently selected), click Note A -> Note B comment auto-commits
+  await expect(commentInput).toBeVisible()
+  await commentInput.fill('Note B auto-committed on switch')
+  await items.nth(0).click()
+  await expect(commentInput).toHaveValue('')
+
+  // Verify Note B retained its comment in the list preview
+  await expect(items.nth(1)).toContainText('Note B auto-committed on switch')
+
+  // 2. Close sidebar path: type in Note A, close sidebar -> reopen -> Note A comment retained
+  await commentInput.fill('Note A auto-committed on sidebar close')
+  await page.getByTestId('pdf-annotation-sidebar-close').click()
+  await expect(sidebar).toBeHidden()
+  await page.getByTestId('pdf-toggle-annotations').click()
+  await expect(sidebar).toBeVisible()
+  await expect(commentInput).toHaveValue('Note A auto-committed on sidebar close')
+
+  // 3. Direct Ctrl+S path: edit Note A in textarea and press Ctrl+S without blurring
+  await commentInput.click()
+  await commentInput.fill('Note A saved via direct Ctrl+S')
+  await page.keyboard.press('ControlOrMeta+s')
+  await expect.poll(
+    () => page.evaluate(() => (window as unknown as { __WAE_PDF_SAVE_COUNT__?: number }).__WAE_PDF_SAVE_COUNT__ ?? 0),
+    { timeout: e2eStepTimeout() },
+  ).toBe(1)
+
+  const readSavedComments = async (): Promise<string[]> => page.evaluate(async ({ mupdfUrl }) => {
+    const saved = (window as unknown as { __WAE_SAVED_PDF__?: number[] }).__WAE_SAVED_PDF__
+    if (!saved) return []
+    const { default: mupdf } = await import(mupdfUrl) as typeof import('mupdf')
+    const doc = new mupdf.PDFDocument(new Uint8Array(saved))
+    try {
+      const pdfPage = doc.loadPage(0)
+      try {
+        const annots = pdfPage.getAnnotations()
+        try {
+          return annots.map((annot) => annot.getContents()).sort()
+        } finally {
+          annots.forEach((annot) => annot.destroy())
+        }
+      } finally {
+        pdfPage.destroy()
+      }
+    } finally {
+      doc.destroy()
+    }
+  }, { mupdfUrl: sourceUrl('node_modules/mupdf/dist/mupdf.js') })
+
+  expect(await readSavedComments()).toEqual([
+    'Note A saved via direct Ctrl+S',
+    'Note B auto-committed on switch',
+  ])
+
+  // 4. Close PDF tab with unsaved sidebar comment draft on a clean document -> triggers SaveConfirmDialog
+  await commentInput.click()
+  await commentInput.fill('Note A saved on tab close')
+  await page.keyboard.press('ControlOrMeta+w')
+
+  const saveConfirmDialog = page.getByRole('dialog')
+  await expect(saveConfirmDialog).toBeVisible({ timeout: e2eStepTimeout() })
+  // Cancel close -> save the committed comment -> close the now-clean tab without prompt
+  await saveConfirmDialog.getByRole('button', { name: /^(Cancel|取消)$/i }).last().click()
+  await expect(saveConfirmDialog).toBeHidden({ timeout: e2eStepTimeout() })
+
+  await page.keyboard.press('ControlOrMeta+s')
+  await expect.poll(
+    () => page.evaluate(() => (window as unknown as { __WAE_PDF_SAVE_COUNT__?: number }).__WAE_PDF_SAVE_COUNT__ ?? 0),
+    { timeout: e2eStepTimeout() },
+  ).toBe(2)
+
+  expect(await readSavedComments()).toEqual([
+    'Note A saved on tab close',
+    'Note B auto-committed on switch',
+  ])
+
+  await page.keyboard.press('ControlOrMeta+w')
+  await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0, { timeout: e2eStepTimeout() })
+  expect(pageErrors).toEqual([])
+})
