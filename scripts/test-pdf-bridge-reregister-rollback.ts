@@ -176,7 +176,12 @@ async function testCase08BatchEditsRollbackAcrossPageCountGrowth(): Promise<void
   const harness = createHookHarness()
   const fixture = createOptionsFixture({ filePath: 'case-08.pdf', pageCount: 1, canAnnotate: true })
   let currentOptions: UsePdfBridgeAdapterOptions = fixture.options
+  let upsertCalls = 0
   fixture.options.upsertText = async (_c, record) => {
+    upsertCalls += 1
+    if (upsertCalls === 2) {
+      throw new Error('simulated runtime write failure on step 2')
+    }
     fixture.pushUndoSnapshot()
     const result = fixture.appendAnnotation(record)
     const nextPages = makePages(2)
@@ -198,7 +203,7 @@ async function testCase08BatchEditsRollbackAcrossPageCountGrowth(): Promise<void
     action: 'batchEdits',
     edits: [
       { tool: 'insert_text', args: { text: 'STEP1_NOTE', position: 'end' } },
-      { tool: 'replace_text', args: { search: 'MISSING_MATCH_CASE_08', replace: 'X' } },
+      { tool: 'insert_text', args: { text: 'STEP2_FAILS_AT_RUNTIME', position: 'end' } },
     ],
   }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
   assert.equal(documentBridge.getState().pdfAdapter, initialAdapter)

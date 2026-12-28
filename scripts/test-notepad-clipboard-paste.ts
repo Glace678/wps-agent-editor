@@ -374,6 +374,200 @@ async function main() {
     }
   })
 
+  await testAsync('performClipboardPaste lazily loads dompurify and sanitizes HTML before insertHTML', async () => {
+    const { performClipboardPaste, __setDomPurifyLoaderForTests } = await import('../src/lib/clipboard-paste')
+    const prevTextArea = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement')
+    const prevInput = Object.getOwnPropertyDescriptor(globalThis, 'HTMLInputElement')
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const prevDataTransfer = Object.getOwnPropertyDescriptor(globalThis, 'DataTransfer')
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+
+    const editable = jsdomWindow.document.createElement('div')
+    Object.defineProperty(editable, 'isContentEditable', { value: true, configurable: true })
+    jsdomWindow.document.body.appendChild(editable)
+
+    const execCalls: Array<{ command: string; value: string | undefined }> = []
+    try {
+      Object.defineProperty(globalThis, 'HTMLTextAreaElement', { value: jsdomWindow.HTMLTextAreaElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'HTMLInputElement', { value: jsdomWindow.HTMLInputElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'DataTransfer', { value: undefined, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => [{
+              types: ['text/html', 'text/plain'],
+              getType: async (type: string) => ({
+                text: async () => (
+                  type === 'text/html'
+                    ? '<p onclick="alert(1)" data-x="1"><strong>Safe</strong><script>evil()</script></p>'
+                    : 'Safe'
+                ),
+              }),
+            }],
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (
+        command: string,
+        _showUi?: boolean,
+        value?: string,
+      ) => {
+        execCalls.push({ command, value })
+        return true
+      }
+
+      __setDomPurifyLoaderForTests(null)
+      await performClipboardPaste('Press Ctrl+V', editable)
+
+      assert.equal(execCalls.length, 1, 'should execute insertHTML once')
+      assert.equal(execCalls[0].command, 'insertHTML')
+      const inserted = execCalls[0].value ?? ''
+      assert.ok(inserted.includes('<strong>Safe</strong>'), `expected sanitized strong markup, got: ${inserted}`)
+      assert.ok(!inserted.includes('<script'), `must strip script tag, got: ${inserted}`)
+      assert.ok(!inserted.includes('onclick'), `must strip onclick handler, got: ${inserted}`)
+      assert.ok(!inserted.includes('data-x'), `must strip data-* attributes, got: ${inserted}`)
+    } finally {
+      __setDomPurifyLoaderForTests(null)
+      editable.remove()
+      jsdomWindow.document.getElementById('officeagentic-paste-hint')?.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+      if (prevTextArea) {
+        Object.defineProperty(globalThis, 'HTMLTextAreaElement', prevTextArea)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLTextAreaElement
+      }
+      if (prevInput) {
+        Object.defineProperty(globalThis, 'HTMLInputElement', prevInput)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLInputElement
+      }
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+      if (prevDataTransfer) {
+        Object.defineProperty(globalThis, 'DataTransfer', prevDataTransfer)
+      } else {
+        delete (globalThis as Record<string, unknown>).DataTransfer
+      }
+    }
+  })
+
+  await testAsync('performClipboardPaste fails closed when dompurify import fails and retries after clearing failed cache', async () => {
+    const { performClipboardPaste, __setDomPurifyLoaderForTests } = await import('../src/lib/clipboard-paste')
+    const prevTextArea = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement')
+    const prevInput = Object.getOwnPropertyDescriptor(globalThis, 'HTMLInputElement')
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const prevDataTransfer = Object.getOwnPropertyDescriptor(globalThis, 'DataTransfer')
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    const prevConsoleError = console.error
+
+    const editable = jsdomWindow.document.createElement('div')
+    Object.defineProperty(editable, 'isContentEditable', { value: true, configurable: true })
+    jsdomWindow.document.body.appendChild(editable)
+
+    const execCalls: Array<{ command: string; value: string | undefined }> = []
+    const loggedErrors: unknown[][] = []
+    let currentHtml = '<p><strong>Unsafe</strong><script>alert(1)</script></p>'
+    let currentText: string | null = 'Plain fallback'
+    let loadAttempts = 0
+
+    try {
+      Object.defineProperty(globalThis, 'HTMLTextAreaElement', { value: jsdomWindow.HTMLTextAreaElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'HTMLInputElement', { value: jsdomWindow.HTMLInputElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'DataTransfer', { value: undefined, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => [{
+              types: currentText !== null ? ['text/html', 'text/plain'] : ['text/html'],
+              getType: async (type: string) => ({
+                text: async () => (type === 'text/html' ? currentHtml : (currentText ?? '')),
+              }),
+            }],
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (
+        command: string,
+        _showUi?: boolean,
+        value?: string,
+      ) => {
+        execCalls.push({ command, value })
+        return true
+      }
+      console.error = (...args: unknown[]) => {
+        loggedErrors.push(args)
+      }
+
+      __setDomPurifyLoaderForTests(async () => {
+        loadAttempts += 1
+        if (loadAttempts <= 2) {
+          throw new Error(`simulated dompurify load failure #${loadAttempts}`)
+        }
+        return await import('dompurify')
+      })
+
+      // 1. HTML + plain text when loader fails -> fail closed (no insertHTML), fall back to insertText.
+      await performClipboardPaste('Press Ctrl+V', editable)
+      assert.equal(loadAttempts, 1, 'should attempt to load dompurify once')
+      assert.equal(execCalls.some((c) => c.command === 'insertHTML'), false, 'must never insert unsanitized HTML')
+      assert.deepEqual(execCalls, [{ command: 'insertText', value: 'Plain fallback' }])
+      assert.equal(loggedErrors.length, 1, 'should log dompurify load failure')
+
+      // 2. HTML only when loader fails -> fail closed (no insertHTML) and show paste hint.
+      execCalls.length = 0
+      currentText = null
+      await performClipboardPaste('Press Ctrl+V', editable)
+      assert.equal(loadAttempts, 2, 'failed promise cache must be cleared so second call retries')
+      assert.equal(execCalls.length, 0, 'must not insert unsanitized HTML or empty text')
+      assert.equal(
+        jsdomWindow.document.getElementById('officeagentic-paste-hint')?.textContent,
+        'Press Ctrl+V',
+        'should show paste hint when HTML cannot be sanitized and no plain text exists',
+      )
+
+      // 3. Subsequent retry succeeds once dompurify chunk becomes available.
+      currentHtml = '<b>Recovered</b><script>bad()</script>'
+      await performClipboardPaste('Press Ctrl+V', editable)
+      assert.equal(loadAttempts, 3, 'third call should retry and succeed')
+      assert.equal(execCalls.length, 1)
+      assert.equal(execCalls[0].command, 'insertHTML')
+      assert.equal(execCalls[0].value, '<b>Recovered</b>')
+    } finally {
+      console.error = prevConsoleError
+      __setDomPurifyLoaderForTests(null)
+      editable.remove()
+      jsdomWindow.document.getElementById('officeagentic-paste-hint')?.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+      if (prevTextArea) {
+        Object.defineProperty(globalThis, 'HTMLTextAreaElement', prevTextArea)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLTextAreaElement
+      }
+      if (prevInput) {
+        Object.defineProperty(globalThis, 'HTMLInputElement', prevInput)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLInputElement
+      }
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+      if (prevDataTransfer) {
+        Object.defineProperty(globalThis, 'DataTransfer', prevDataTransfer)
+      } else {
+        delete (globalThis as Record<string, unknown>).DataTransfer
+      }
+    }
+  })
+
   if (process.exitCode) {
     process.exit(1)
   }
