@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
 import { EXTRACT_TEXT_CHUNK_PAGES, MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
 import { extractText as unchunkedExtractText } from '../src/lightweight-office/pdf/mupdf-content.ts'
+import { getShrinkStoreCalls } from '../src/lightweight-office/pdf/mupdf-engine.ts'
 import { INITIAL_EAGER_STAMP_PREVIEW_PAGES } from '../src/lightweight-office/pdf/mupdf-annotations.ts'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache.ts'
 import {
@@ -19,6 +20,7 @@ import {
   MIN_PDF_DEVICE_SCALE,
   computePdfDeviceScale,
   computeRenderedRgbaBytes,
+  dispatchPdfVisibleRenders,
   evictRenderedLru,
   totalRenderedRgbaBytes,
 } from '../src/lightweight-office/editors/use-pdf-visible-renders.tsx'
@@ -175,6 +177,55 @@ async function testRgbaByteBudgetedLruEviction() {
   assert.ok(closedIds.includes('zoom-0'), 'evicted overscan zoom page 0 ImageBitmap was closed')
   assert.ok(closedIds.includes('zoom-2'), 'evicted overscan zoom page 2 ImageBitmap was closed')
   assert.ok(!closedIds.includes('zoom-1'), 'visible zoom page 1 ImageBitmap remains open')
+
+  // Two-page spread mode shares DEFAULT_MAX_RENDERED_RGBA_BYTES across visible pages (#492).
+  const largePages = [
+    { index: 0, width: 1600, height: 2200 },
+    { index: 1, width: 1600, height: 2200 },
+  ]
+  const spreadRendered = new Map()
+  const spreadClient = {
+    render(pageIndex, targetWidth) {
+      const page = largePages[pageIndex]
+      const height = Math.round(targetWidth * (page.height / page.width))
+      return Promise.resolve({ pageIndex, width: targetWidth, height, rgba: new ArrayBuffer(0) })
+    },
+  }
+  const makeDispatchConfig = (visiblePages, renderTargets, renderedPagesRef) => ({
+    clientRef: { current: spreadClient },
+    pages: largePages,
+    visiblePages,
+    renderTargets,
+    renderTargetsRef: { current: new Set(renderTargets) },
+    prevRenderConfigRef: {
+      current: { client: null, devicePixelRatio: 0, displayWidth: 0, rotation: 0, pagesLength: 0, targetsKey: '' },
+    },
+    displayWidth: 1600,
+    rotation: 0,
+    renderEpochRef: { current: 0 },
+    inFlightRendersRef: { current: new Map() },
+    renderedPagesRef,
+    setRenderRevision() {},
+    devicePixelRatio: 2,
+    forcedRerenderRef: { current: new Set() },
+    renderSequenceRef: { current: new Map() },
+  })
+  dispatchPdfVisibleRenders(makeDispatchConfig([0, 1], [0, 1], { current: spreadRendered }), spreadClient)
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(spreadRendered.size, 2, 'both spread pages must finish rendering')
+  assert.ok(
+    totalRenderedRgbaBytes(spreadRendered) <= DEFAULT_MAX_RENDERED_RGBA_BYTES,
+    'two-page spread RGBA bytes must stay within DEFAULT_MAX_RENDERED_RGBA_BYTES',
+  )
+
+  const singleRendered = new Map()
+  dispatchPdfVisibleRenders(makeDispatchConfig([0], [0], { current: singleRendered }), spreadClient)
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(singleRendered.get(0)?.deviceScale, 2, 'single-page mode must preserve full 2x deviceScale under budget')
 }
 
 function testOffscreenPageImageVirtualization() {
@@ -443,6 +494,40 @@ async function testIncrementalStampPreviewsAndPasswordRetry() {
         chunkedSearchZero,
         unchunkedExtractText(refState, { search: 'no_such_token' }),
         'chunked zero-match search must match unchunked output exactly',
+      )
+
+      // Tail trimStore(0) contract for extractText:
+      // - 3 pages (< 10) must trigger 1 tail trimStore(0) call.
+      // - 10 pages (exact multiple) must trigger 1 in-loop trimStore(0) call (no double-trim).
+      // - 13 pages (10 + 3 tail) must trigger 2 trimStore(0) calls.
+      const before3 = getShrinkStoreCalls()
+      unchunkedExtractText(refState, { startPage: 1, endPage: 3 })
+      assert.equal(
+        getShrinkStoreCalls() - before3,
+        1,
+        'extractText on 3 pages (< 10) must call tail trimStore(0) once',
+      )
+      const before10 = getShrinkStoreCalls()
+      unchunkedExtractText(refState, { startPage: 1, endPage: 10 })
+      assert.equal(
+        getShrinkStoreCalls() - before10,
+        1,
+        'extractText on 10 pages (exact interval) must call trimStore(0) once without double-trim',
+      )
+      const before13 = getShrinkStoreCalls()
+      unchunkedExtractText(refState, { startPage: 1, endPage: 13 })
+      assert.equal(
+        getShrinkStoreCalls() - before13,
+        2,
+        'extractText on 13 pages must call trimStore(0) at page 10 and tail',
+      )
+
+      // Worker telemetry shrinkStoreCalls also increments for a 3-page extractText via client.
+      const telemetryBefore3 = client.memoryStats.shrinkStoreCalls
+      await deadline(client.extractText({ startPage: 1, endPage: 3 }), '3-page client extractText telemetry')
+      assert.ok(
+        client.memoryStats.shrinkStoreCalls > telemetryBefore3,
+        `expected client shrinkStoreCalls to increment on 3-page extractText (before=${telemetryBefore3}, after=${client.memoryStats.shrinkStoreCalls})`,
       )
     } finally {
       refDoc.destroy()
