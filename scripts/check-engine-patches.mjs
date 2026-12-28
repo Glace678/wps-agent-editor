@@ -298,7 +298,10 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
       && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1')
       && content.includes('getHistoryDepth: function getHistoryDepth()')
-      && content.includes('clearRedoHistory: function clearRedoHistory()'),
+      && content.includes('clearRedoHistory: function clearRedoHistory()')
+      && content.includes('canvas.width > 0 && canvas.height > 0')
+      && content.includes('function resolveUndoHistoryBudget()')
+      && content.includes('function pushUndoHistoryEntry(undoList, entry)'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -396,7 +399,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
-      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)')
+      && content.includes('var MEASURE_TEXT_CACHE_LIMIT = 4096;')
+      && content.includes('var effectiveFont = fontset || renderCtx.font;')
+      && content.includes('var textBaseline = renderCtx.textBaseline || "";')
+      && content.includes('var alphabeticDescentCache = Object.create(null);'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

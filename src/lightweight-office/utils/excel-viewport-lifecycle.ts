@@ -31,6 +31,103 @@ export function releaseExcelCanvases(root: CanvasContainerLike | null | undefine
   return canvases.length
 }
 
+export interface ExcelHiddenEvictionControllerOptions {
+  onClearTextCaches: () => void
+  isSaving: () => boolean
+  isWindowHidden: () => boolean
+  releaseCanvases: () => number
+  onRestoreViewport: () => void
+  requestFrame?: (cb: FrameRequestCallback) => number
+  cancelFrame?: (id: number) => void
+}
+
+export interface ExcelHiddenEvictionController {
+  evictIdle: () => number
+  clear: () => void
+  handleVisibilityChange: () => void
+  isCanvasesReleased: () => boolean
+  dispose: () => void
+}
+
+export function createExcelHiddenEvictionController({
+  onClearTextCaches,
+  isSaving,
+  isWindowHidden,
+  releaseCanvases,
+  onRestoreViewport,
+  requestFrame = (cb) => requestAnimationFrame(cb),
+  cancelFrame = (id) => cancelAnimationFrame(id),
+}: ExcelHiddenEvictionControllerOptions): ExcelHiddenEvictionController {
+  let canvasesReleased = false
+  let restoreFrameId: number | null = null
+  let disposed = false
+
+  const cancelPendingRestore = () => {
+    if (restoreFrameId !== null) {
+      cancelFrame(restoreFrameId)
+      restoreFrameId = null
+    }
+  }
+
+  return {
+    evictIdle(): number {
+      if (disposed) {
+        return 0
+      }
+      onClearTextCaches()
+      return 0
+    },
+    clear(): void {
+      if (disposed) {
+        return
+      }
+      onClearTextCaches()
+      if (isSaving()) {
+        return
+      }
+      if (!isWindowHidden()) {
+        return
+      }
+      cancelPendingRestore()
+      const releasedCount = releaseCanvases()
+      if (releasedCount > 0) {
+        canvasesReleased = true
+      }
+    },
+    handleVisibilityChange(): void {
+      if (disposed) {
+        return
+      }
+      if (isWindowHidden()) {
+        cancelPendingRestore()
+        return
+      }
+      if (!canvasesReleased) {
+        return
+      }
+      if (restoreFrameId !== null) {
+        return
+      }
+      restoreFrameId = requestFrame(() => {
+        restoreFrameId = null
+        if (disposed || isWindowHidden() || !canvasesReleased) {
+          return
+        }
+        canvasesReleased = false
+        onRestoreViewport()
+      })
+    },
+    isCanvasesReleased(): boolean {
+      return canvasesReleased
+    },
+    dispose(): void {
+      disposed = true
+      cancelPendingRestore()
+      canvasesReleased = false
+    },
+  }
+}
+
 export interface ExcelLayoutSyncRequest {
   toolbar?: boolean
   viewport?: boolean
