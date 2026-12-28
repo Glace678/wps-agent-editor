@@ -343,7 +343,16 @@ test('clears documentBridge when switching filePath', async () => {
   assert.equal(clearCalls, 1, 'switching filePath must clear documentBridge once')
   assert.equal(documentBridge.getState().kind, 'presentation')
   assert.equal(documentBridge.getState().filePath, '/decks/deck-b.pptx')
-  assert.match(documentBridge.getState().presentationText, /Deck B/)
+
+  const runIdB = 'run-deck-b'
+  documentBridge.beginRun(runIdB, '/decks/deck-b.pptx')
+  cleanupFns.push(() => documentBridge.endRun(runIdB))
+  const deckBRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: runIdB,
+  }) as { success: boolean; content?: string }
+  assert.equal(deckBRead.success, true)
+  assert.match(deckBRead.content ?? '', /Deck B/)
 
   const staleResult = await documentBridge.execute({
     action: 'readDocument',

@@ -13,13 +13,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 // Verbatim copy of the segments chained by `test:web-canaries` in package.json,
 // in the original order. If package.json's chain changes, change this list.
-export const WEB_CANARY_STEPS = [
+export const WEB_CANARY_NON_E2E_STEPS = [
   'node scripts/test-office-shortcuts-structural.mjs',
   'npm run check:test-scripts',
   'npm run test:structural',
   'npm run test:agent-document-bridge',
   'npm run test:agent-reasoning',
   'npm run test:agent-model-display',
+  'npm run test:xlsx-convert-loader',
   'npm run test:collaboration-transcript',
   'npm run test:document-zoom-wheel',
   'npm run test:binary-doc-shortcuts',
@@ -34,24 +35,46 @@ export const WEB_CANARY_STEPS = [
   'npm run test:word-toolbar-i18n',
   'npm run test:word-caret',
   'npm run test:terminal-contract',
+]
+
+export const WEB_CANARY_E2E_STEPS = [
   'npm run test:color-pickers-e2e',
   'npm run test:pdf-worker-e2e',
   'npm run test:terminal-e2e',
 ]
 
+export const WEB_CANARY_STEPS = [
+  ...WEB_CANARY_NON_E2E_STEPS,
+  ...WEB_CANARY_E2E_STEPS,
+]
+
+export function parseWebCanaryArgs(argv = process.argv.slice(2)) {
+  let skipE2e = false
+  for (const arg of argv) {
+    if (arg === '--skip-e2e') {
+      skipE2e = true
+    } else {
+      throw new Error(`Unknown argument for run-web-canaries.mjs: ${arg}`)
+    }
+  }
+  return { skipE2e }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  for (const [index, step] of WEB_CANARY_STEPS.entries()) {
+  const { skipE2e } = parseWebCanaryArgs()
+  const steps = skipE2e ? WEB_CANARY_NON_E2E_STEPS : WEB_CANARY_STEPS
+  for (const [index, step] of steps.entries()) {
     const n = index + 1
-    console.log(`\n[${n}/${WEB_CANARY_STEPS.length}] ${step}`)
+    console.log(`\n[${n}/${steps.length}] ${step}`)
     const result = spawnSync(step, { cwd: root, shell: true, encoding: 'utf8' })
     if (result.status === 0) {
-      console.log(`PASS [${n}/${WEB_CANARY_STEPS.length}]`)
+      console.log(`PASS [${n}/${steps.length}]`)
     } else {
-      console.error(`FAIL [${n}/${WEB_CANARY_STEPS.length}] ${step} (exit ${result.status})`)
+      console.error(`FAIL [${n}/${steps.length}] ${step} (exit ${result.status})`)
       if (result.stdout) console.error(result.stdout)
       if (result.stderr) console.error(result.stderr)
       process.exit(result.status ?? 1)
     }
   }
-  console.log(`\n${WEB_CANARY_STEPS.length}/${WEB_CANARY_STEPS.length} web canaries passed`)
+  console.log(`\n${steps.length}/${steps.length} web canaries passed`)
 }
