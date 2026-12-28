@@ -302,7 +302,10 @@ export function evaluateInitialOperationsForBridge(
   }
   if (state.pendingAgentEcho) {
     state.pendingAgentEcho = false
-    return { markUserEditCount: 2, consumedPendingEcho: true }
+    // documentBridge.markUserEdit() compares the current workbook fingerprint
+    // against lastAgentWorkbookFingerprint, so a single call both clears the
+    // pending echo fingerprint and bumps revision for the genuine user edit.
+    return { markUserEditCount: 1, consumedPendingEcho: true }
   }
   return { markUserEditCount: 1, consumedPendingEcho: false }
 }
@@ -1698,7 +1701,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     applyGuardState(nextGuard)
     if (echoDecision.consumedPendingEcho) {
       cancelPendingAgentEcho()
-      documentBridge.markUserEdit()
     }
     if (!documentBridge.isAgentMutating()) {
       documentBridge.markUserEdit()

@@ -287,14 +287,14 @@ async function testUserEditBeforeEchoDuringSettleStillBumpsRevisionToTwo(): Prom
       isAgentMutating: documentBridge.isAgentMutating(),
     })
     assert.deepEqual(userOpDecision, {
-      markUserEditCount: 2,
+      markUserEditCount: 1,
       consumedPendingEcho: true,
     })
     assert.equal(guard.pendingAgentEcho, false)
     for (let i = 0; i < userOpDecision.markUserEditCount; i += 1) {
       documentBridge.markUserEdit()
     }
-    // First markUserEdit drained pendingAgentEcho; second bumped revision to 2.
+    // Single markUserEdit clears lastAgentWorkbookFingerprint and bumps revision to 2.
     assert.equal(documentBridge.getState().revision, 2)
 
     // 3. Delayed async echo onChange arrives during settle -> must NOT bump revision again.
