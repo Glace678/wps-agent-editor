@@ -26,8 +26,10 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
     && request.type !== 'searchText'
     && request.type !== 'renderStampPreview'
     && request.type !== 'warmup'
+    && request.type !== 'trimStore'
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
+    && request.type !== 'cancelPageLinks'
     && request.type !== 'cancelSearch'
     && request.type !== 'cancelExtractText'
 }
@@ -40,6 +42,7 @@ function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'renderStampPreview') return 2
   if (request.type === 'searchText') return 4
   if (request.type === 'extractText') return 5
+  if (request.type === 'trimStore') return 6
   return 6
 }
 
@@ -98,6 +101,15 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
   await initializeMuPdf()
   if (request.type === 'warmup') {
     return { result: { ready: true } }
+  }
+  if (request.type === 'trimStore') {
+    const percent = typeof request.percent === 'number' && Number.isFinite(request.percent)
+      ? Math.min(Math.max(Math.round(request.percent), 0), 100)
+      : 0
+    const trimmed = trimStore(percent)
+    renderedPixelsSinceTrim = 0
+    renderCountSinceTrim = 0
+    return { result: { trimmed } }
   }
   if (request.type === 'optimizeSavedPdf') {
     let secret = request.password
@@ -641,6 +653,26 @@ function cancelQueuedTextLayers(
   }
 }
 
+function cancelQueuedPageLinks(
+  documentId: string,
+  pages?: readonly number[],
+  keepPages?: readonly number[],
+): void {
+  const cancelSet = pages !== undefined ? new Set(pages) : null
+  const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'loadPageLinks' || existing.documentId !== documentId) continue
+    const shouldCancel = (cancelSet !== null && cancelSet.has(existing.pageIndex))
+      || (keepSet !== null && !keepSet.has(existing.pageIndex))
+      || (cancelSet === null && keepSet === null)
+    if (shouldCancel) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'page-links-cancelled', 'Cancelled by a newer viewport')
+    }
+  }
+}
+
 function isBetterReadCandidate(candidate: PdfWorkerRequest, best: PdfWorkerRequest): boolean {
   const candidatePriority = readRequestPriority(candidate)
   const bestPriority = readRequestPriority(best)
@@ -758,6 +790,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   }
   if (request.type === 'cancelTextLayers') {
     cancelQueuedTextLayers(request.documentId, request.pages, request.keepPages)
+    return
+  }
+  if (request.type === 'cancelPageLinks') {
+    cancelQueuedPageLinks(request.documentId, request.pages, request.keepPages)
     return
   }
   if (request.type === 'cancelSearch') {

@@ -60,3 +60,22 @@ export function setStampPreviewLru(
   cache.set(annotationId, url)
   evictStampPreviewLru(cache, protectedIds, maxEntries, revokeBlobUrl)
 }
+
+/**
+ * Evict and revoke every Stamp preview Blob URL whose annotation ID is not in
+ * `protectedIds`. Returns the number of revoked entries.
+ */
+export function evictOffscreenStampPreviews(
+  cache: Map<string, string>,
+  protectedIds: ReadonlySet<string>,
+  revokeBlobUrl: (url: string) => void = scheduleBlobUrlRevoke,
+): number {
+  let evicted = 0
+  for (const [id, url] of [...cache.entries()]) {
+    if (protectedIds.has(id)) continue
+    cache.delete(id)
+    revokeBlobUrl(url)
+    evicted += 1
+  }
+  return evicted
+}

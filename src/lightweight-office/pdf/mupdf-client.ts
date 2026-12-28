@@ -1152,6 +1152,71 @@ export class MuPdfWorkerClient {
     }
   }
 
+  cancelPageLinks(options?: { pages?: number[]; keepPages?: number[] }): void {
+    if (this.disposed || this.workerFailed || this.degraded) return
+    const cancelSet = options?.pages !== undefined ? new Set(options.pages) : null
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'loadPageLinks' || pending.pageIndex === undefined) continue
+      const shouldCancel = (cancelSet !== null && cancelSet.has(pending.pageIndex))
+        || (keepSet !== null && !keepSet.has(pending.pageIndex))
+        || (cancelSet === null && keepSet === null)
+      if (shouldCancel) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        if (pending.promise && this.pageLinksCache.get(pending.pageIndex) === pending.promise) {
+          this.pageLinksCache.delete(pending.pageIndex)
+        }
+        pending.reject(new MuPdfClientError('page-links-cancelled', 'Cancelled by a newer viewport'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelPageLinks',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        pages: options?.pages,
+        keepPages: options?.keepPages,
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
+  }
+
+  /**
+   * Prune client-side cached text-layer and page-link promises for off-screen
+   * pages so hidden eviction frees their retained JS objects as well.
+   */
+  evictOffscreenCaches(keepPages?: readonly number[]): number {
+    const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+    let evicted = 0
+    for (const pageIndex of [...this.textLayerCache.keys()]) {
+      if (keepSet && keepSet.has(pageIndex)) continue
+      this.textLayerCache.delete(pageIndex)
+      evicted += 1
+    }
+    for (const pageIndex of [...this.pageLinksCache.keys()]) {
+      if (keepSet && keepSet.has(pageIndex)) continue
+      this.pageLinksCache.delete(pageIndex)
+      evicted += 1
+    }
+    return evicted
+  }
+
+  /**
+   * Ask the MuPDF worker to shrink its shared internal decode/resource store
+   * via a lightweight, low-priority, non-barrier read request.
+   */
+  trimStore(percent = 0): Promise<{ trimmed: boolean }> {
+    if (this.disposed || this.workerFailed || this.degraded) {
+      return Promise.resolve({ trimmed: false })
+    }
+    const clampedPercent = Number.isFinite(percent)
+      ? Math.min(Math.max(Math.round(percent), 0), 100)
+      : 0
+    return this.request<{ trimmed: boolean }>({ type: 'trimStore', percent: clampedPercent })
+  }
+
   /** 正文行被替换后，该页文字层已失效，必须丢弃缓存以便重新提取。 */
   invalidateTextLayer(pageIndex: number): void {
     this.textLayerCache.delete(pageIndex)

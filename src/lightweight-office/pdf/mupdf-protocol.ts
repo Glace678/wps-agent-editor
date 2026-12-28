@@ -380,6 +380,19 @@ export type PdfWorkerRequest =
       keepPages?: number[]
     }
   | {
+      type: 'cancelPageLinks'
+      requestId: string
+      documentId: string
+      pages?: number[]
+      keepPages?: number[]
+    }
+  | {
+      type: 'trimStore'
+      requestId: string
+      documentId: string
+      percent?: number
+    }
+  | {
       type: 'upsertText'
       requestId: string
       documentId: string
@@ -830,10 +843,12 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'loadOutline': return Array.isArray(value) && value.every((item) => validOutlineItem(item, 0))
     case 'loadPageLinks': return Array.isArray(value) && value.every(validPageLink)
     case 'warmup': return record(value) && value.ready === true
+    case 'trimStore': return record(value) && typeof value.trimmed === 'boolean'
     case 'beginBatch': return record(value) && value.active === true
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':
+    case 'cancelPageLinks':
     case 'cancelSearch':
     case 'cancelExtractText':
       return false

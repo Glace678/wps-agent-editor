@@ -9,8 +9,10 @@ import {
   RotateCw,
   Trash2,
 } from 'lucide-react'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { pdfViewSize } from '../pdf/pdf-coordinates'
@@ -18,6 +20,7 @@ import {
   MAX_ORGANIZER_THUMBNAILS,
   clearOrganizerThumbnailLru,
   evictOrganizerThumbnailLru,
+  releaseOrganizerThumbnail,
   setOrganizerThumbnailLru,
   touchOrganizerThumbnailLru,
   type RenderedOrganizerThumbnail,
@@ -46,6 +49,7 @@ interface PdfPageOrganizerProps {
 
 const THUMBNAIL_WIDTH = 160
 const EAGER_THUMBNAIL_CAP = 24
+let nextOrganizerCacheParticipantSeq = 0
 
 type PendingThumbnailFlush =
   | { kind: 'raf'; id: number }
@@ -135,6 +139,10 @@ export function PdfPageOrganizer({
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const optionRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const [visibleIndices, setVisibleIndices] = useState<number[]>([])
+  const visibleIndicesRef = useRef<number[]>([])
+  visibleIndicesRef.current = visibleIndices
+  const evictedWhileHiddenRef = useRef(false)
+  const [hiddenRestoreTick, setHiddenRestoreTick] = useState(0)
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [focusedIndex, setFocusedIndex] = useState<number>(() => {
@@ -312,7 +320,53 @@ export function PdfPageOrganizer({
     return () => {
       cancelled = true
     }
-  }, [clientRef, pages, rotation, scheduleThumbnailFlush, thumbnailVersion, visibleIndices])
+  }, [clientRef, hiddenRestoreTick, pages, rotation, scheduleThumbnailFlush, thumbnailVersion, visibleIndices])
+
+  // Participate in cache-lifecycle idle sweeps and hidden/occluded eviction so
+  // off-screen or background thumbnail ImageBitmaps are closed promptly.
+  useEffect(() => {
+    nextOrganizerCacheParticipantSeq += 1
+    const participantId = `pdfPageOrganizer:${nextOrganizerCacheParticipantSeq}`
+    const unregisterCache = registerCacheEvictionParticipant({
+      id: participantId,
+      evictIdle: () => {
+        const visibleSet = new Set(visibleIndicesRef.current)
+        let evicted = 0
+        for (const [pageIndex, entry] of [...thumbnailsRef.current.entries()]) {
+          if (visibleSet.has(pageIndex)) continue
+          releaseOrganizerThumbnail(entry)
+          thumbnailsRef.current.delete(pageIndex)
+          evicted += 1
+        }
+        if (evicted > 0) {
+          scheduleThumbnailFlush()
+        }
+        return evicted
+      },
+      clear: () => {
+        evictedWhileHiddenRef.current = true
+        clearThumbnails()
+      },
+    })
+    const onRestoreVisibility = () => {
+      if (!evictedWhileHiddenRef.current || isWindowEffectivelyHidden()) return
+      evictedWhileHiddenRef.current = false
+      setHiddenRestoreTick((value) => value + 1)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onRestoreVisibility)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      onRestoreVisibility()
+    })
+    return () => {
+      unregisterCache()
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onRestoreVisibility)
+      }
+    }
+  }, [clearThumbnails, scheduleThumbnailFlush])
 
   useEffect(() => () => {
     organizerEpochRef.current += 1

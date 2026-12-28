@@ -145,6 +145,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-find-search.ts',
   'test-pdf-font-lru-and-journal-checkpoint.ts',
   'test-pdf-font-normalization.ts',
+  'test-pdf-hidden-cache-eviction.ts',
   'test-pdf-image-delete-clip-and-form.ts',
   'test-pdf-image-mime-and-signature.ts',
   'test-pdf-inline-edit-dom.ts',

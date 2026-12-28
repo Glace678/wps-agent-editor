@@ -5,6 +5,7 @@ import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
@@ -41,6 +42,7 @@ import {
 } from './pdf-view-layout'
 import {
   MAX_STAMP_PREVIEW_URLS,
+  evictOffscreenStampPreviews,
   evictStampPreviewLru,
   setStampPreviewLru,
   touchStampPreviewLru,
@@ -51,7 +53,7 @@ import {
   type PdfViewStateSnapshot,
 } from './pdf-view-state-cache'
 import { computePagesGeometryKey, usePdfPageVisibility, type PdfAnchoredPageLock } from './use-pdf-page-visibility'
-import { releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
+import { evictNonVisibleRenderedPages, releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
 import { isBlockedShortcutTarget, usePdfEditShortcuts, usePdfViewShortcuts } from './use-pdf-shortcuts'
@@ -514,6 +516,122 @@ export function createDeferredPdfUserEditTracker(
   return { recordUserEdit, flush, scheduleFlush, reset, hasPendingUserEdit: () => pending, attach }
 }
 
+export type PdfViewerEvictionClient = Partial<
+  Pick<
+    MuPdfWorkerClient,
+    'cancelRenders' | 'cancelTextLayers' | 'cancelPageLinks' | 'evictOffscreenCaches' | 'trimStore'
+  >
+>
+
+export interface RegisterPdfViewerCacheEvictionOptions {
+  filePath: string
+  clientRef: React.MutableRefObject<PdfViewerEvictionClient | null>
+  getVisiblePages: () => Set<number>
+  getIdleProtectedPages: () => Set<number>
+  getPinnedSelectionSpan: () => PdfPinnedSelectionSpan | null
+  getAnnotations: () => readonly PdfUiAnnotation[]
+  renderedPagesRef: React.MutableRefObject<Map<number, RenderedPage>>
+  inFlightRendersRef: React.MutableRefObject<Map<number, unknown>>
+  textLayersRef: React.MutableRefObject<Map<number, PdfTextLayer>>
+  pageLinksRef: React.MutableRefObject<Map<number, PdfPageLink[]>>
+  previewUrlsRef: React.MutableRefObject<Map<string, string>>
+  previewRectDimsRef: React.MutableRefObject<Map<string, string>>
+  onRenderedPagesChanged: () => void
+  onTextLayersChanged: () => void
+  onPageLinksChanged: () => void
+  onPreviewUrlsChanged: () => void
+  revokeBlobUrl?: (url: string) => void
+}
+
+let nextPdfViewerCacheParticipantSeq = 0
+
+export function registerPdfViewerCacheEviction(
+  options: RegisterPdfViewerCacheEvictionOptions,
+): () => void {
+  nextPdfViewerCacheParticipantSeq += 1
+  const participantId = `pdfViewer:${nextPdfViewerCacheParticipantSeq}:${options.filePath}`
+  const revokeBlobUrl = options.revokeBlobUrl ?? scheduleBlobUrlRevoke
+
+  const evictOutside = (protectedPages: ReadonlySet<number>, cancelAndTrim: boolean): number => {
+    const client = options.clientRef.current
+    const keepPages = [...protectedPages]
+    if (cancelAndTrim) {
+      client?.cancelRenders?.({ keepPages, scope: 'viewport' })
+      client?.cancelTextLayers?.({ keepPages })
+      client?.cancelPageLinks?.({ keepPages })
+      for (const pageIndex of [...options.inFlightRendersRef.current.keys()]) {
+        if (!protectedPages.has(pageIndex)) {
+          options.inFlightRendersRef.current.delete(pageIndex)
+        }
+      }
+    }
+
+    const evictedRendered = evictNonVisibleRenderedPages(
+      options.renderedPagesRef.current,
+      protectedPages,
+      releaseRenderedPage,
+    )
+    if (evictedRendered > 0) {
+      options.onRenderedPagesChanged()
+    }
+
+    const pinnedSpan = options.getPinnedSelectionSpan()
+    let evictedTextLayers = 0
+    for (const pageIndex of [...options.textLayersRef.current.keys()]) {
+      if (protectedPages.has(pageIndex) || isPageInPinnedSpan(pageIndex, pinnedSpan)) continue
+      options.textLayersRef.current.delete(pageIndex)
+      evictedTextLayers += 1
+    }
+    if (evictedTextLayers > 0) {
+      options.onTextLayersChanged()
+    }
+
+    let evictedPageLinks = 0
+    for (const pageIndex of [...options.pageLinksRef.current.keys()]) {
+      if (protectedPages.has(pageIndex)) continue
+      options.pageLinksRef.current.delete(pageIndex)
+      evictedPageLinks += 1
+    }
+    if (evictedPageLinks > 0) {
+      options.onPageLinksChanged()
+    }
+
+    const protectedStampIds = new Set<string>()
+    for (const record of options.getAnnotations()) {
+      if (record.type === 'image' && protectedPages.has(record.pageIndex)) {
+        protectedStampIds.add(record.id)
+      }
+    }
+    const evictedPreviews = evictOffscreenStampPreviews(
+      options.previewUrlsRef.current,
+      protectedStampIds,
+      revokeBlobUrl,
+    )
+    if (evictedPreviews > 0) {
+      for (const id of [...options.previewRectDimsRef.current.keys()]) {
+        if (!options.previewUrlsRef.current.has(id)) {
+          options.previewRectDimsRef.current.delete(id)
+        }
+      }
+      options.onPreviewUrlsChanged()
+    }
+
+    const evictedClientMetadata = client?.evictOffscreenCaches?.(keepPages) ?? 0
+    if (cancelAndTrim) {
+      void client?.trimStore?.(0)?.catch(() => {})
+    }
+    return evictedRendered + evictedTextLayers + evictedPageLinks + evictedPreviews + evictedClientMetadata
+  }
+
+  return registerCacheEvictionParticipant({
+    id: participantId,
+    evictIdle: () => evictOutside(options.getIdleProtectedPages(), false),
+    clear: () => {
+      evictOutside(options.getVisiblePages(), true)
+    },
+  })
+}
+
 export function PdfViewer({
   filePath,
   onReady,
@@ -536,6 +654,8 @@ export function PdfViewer({
   const [rotation, setRotation] = useState<PdfRotation>(0)
   const [currentPage, setCurrentPage] = useState(1)
   const [visiblePages, setVisiblePages] = useState<number[]>([])
+  const visiblePagesRef = useRef<number[]>([])
+  visiblePagesRef.current = visiblePages
   const [renderTargets, setRenderTargets] = useState<number[]>([])
   // Repaint-only tick: bumped when the ref-held rendered-page map mutates
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
@@ -1415,6 +1535,40 @@ export function PdfViewer({
 
   latestRenderTargetsRef.current = renderTargets
 
+  useEffect(() => registerPdfViewerCacheEviction({
+    filePath,
+    clientRef,
+    getVisiblePages: () => {
+      if (visiblePagesRef.current.length > 0) return new Set(visiblePagesRef.current)
+      if (pagesRef.current.length > 0) {
+        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+        return new Set([clamped])
+      }
+      return new Set()
+    },
+    getIdleProtectedPages: () => {
+      const protectedPages = new Set(renderTargetsRef.current)
+      for (const pageIndex of visiblePagesRef.current) protectedPages.add(pageIndex)
+      if (protectedPages.size === 0 && pagesRef.current.length > 0) {
+        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+        protectedPages.add(clamped)
+      }
+      return protectedPages
+    },
+    getPinnedSelectionSpan: () => pinnedSelectionSpanRef.current,
+    getAnnotations: () => annotationsRef.current,
+    renderedPagesRef,
+    inFlightRendersRef,
+    textLayersRef,
+    pageLinksRef,
+    previewUrlsRef,
+    previewRectDimsRef,
+    onRenderedPagesChanged: () => setRenderRevision((value) => value + 1),
+    onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
+    onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
+    onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
+  }), [filePath])
+
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
   // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
   const mountedPages = useMemo(() => {
@@ -1645,7 +1799,7 @@ export function PdfViewer({
         })
         .catch((cause) => {
           if (cancelled || clientRef.current !== client) return
-          if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) return
+          if (cause instanceof MuPdfClientError && ['page-links-cancelled', 'pdf-worker-closed', 'stale-document'].includes(cause.code)) return
           console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
         })
     }
