@@ -10,8 +10,13 @@ import type {
   DocumentOperationResult,
   DocumentPosition,
   DocumentRange,
+  LocateResult,
   PdfDocumentBridgeAdapter,
+  PdfNormalizedRect,
+  PdfOutlineNode,
+  PdfReadDocumentResult,
   PdfReplaceTextOptions,
+  PdfSearchMatch,
 } from '@/types/document'
 import { generateDocumentPreview } from './document-preview'
 import { LiveOperationQueue } from './live-operation-queue'
@@ -54,7 +59,52 @@ import {
   type VirtualWordBlocks,
 } from './virtual-batch-state'
 
-export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
+export type {
+  DocumentEditResult,
+  LocateResult,
+  PdfDocumentBridgeAdapter,
+  PdfNormalizedRect,
+  PdfOutlineNode,
+  PdfReadDocumentResult,
+  PdfReplaceTextOptions,
+  PdfSearchMatch,
+}
+
+const PDF_SLICE_SAFE_BYTES = 160 * 1024
+const bridgeTextEncoder = new TextEncoder()
+
+function bridgeUtf8Bytes(value: string): number {
+  return bridgeTextEncoder.encode(value).byteLength
+}
+
+function clampPdfTextToSafeBudget(text: string, maxBytes: number): { content: string; truncated: boolean } {
+  if (bridgeUtf8Bytes(text) <= maxBytes) {
+    return { content: text, truncated: false }
+  }
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (bridgeUtf8Bytes(text.slice(0, mid)) <= maxBytes) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  let cut = low
+  const lastNewline = text.lastIndexOf('\n', cut)
+  if (lastNewline > Math.floor(cut * 0.6)) {
+    cut = lastNewline
+  }
+  return { content: text.slice(0, cut), truncated: true }
+}
+
+function currentPdfDocVersion(): string {
+  if (state.pdfAdapter && typeof state.pdfAdapter.getDocVersion === 'function') {
+    return state.pdfAdapter.getDocVersion()
+  }
+  return `${state.filePath ?? ''}:${documentGeneration}:${state.revision}`
+}
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
 export type PresentationTextProvider = () => string | Promise<string>
@@ -741,18 +791,8 @@ export const documentBridge = {
     }
 
     if (state.kind === 'pdf') {
-      const page = target.position?.page
-      if (typeof page !== 'number' || !Number.isFinite(page) || page < 1) return false
-      try {
-        state.pdfAdapter?.goToPage?.(page)
-      } catch {
-        /* Best-effort PDF page locate must not throw. */
-      }
-      emitDocumentEvent('cursor-moved', locateCommand, {
-        position: { page },
-        text: target.searchText,
-      })
-      return true
+      const detailed = await this.locateDetailed(target)
+      return detailed.ok
     }
 
     if (state.kind === 'text' && state.codeEditor) {
@@ -861,6 +901,108 @@ export const documentBridge = {
     runTargets.delete(runId)
     runRevisions.delete(runId)
     notifyRunEndListeners(runId)
+  },
+
+  async locateDetailed(target: DocumentLocateTarget): Promise<LocateResult> {
+    if (
+      target.filePath
+      && state.filePath
+      && !isSamePath(target.filePath, state.filePath)
+    ) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Target file path does not match the active document.',
+      }
+    }
+
+    if (state.kind !== 'pdf') {
+      const ok = await this.locate(target)
+      if (ok) {
+        return { ok: true }
+      }
+      return { ok: false, code: 'NOT_FOUND', error: 'Locate target could not be resolved.' }
+    }
+
+    const docVersion = currentPdfDocVersion()
+    if (target.docVersion !== undefined && target.docVersion !== docVersion) {
+      return {
+        ok: false,
+        code: 'STALE_VERSION',
+        error: 'PDF document version has changed since this locate target was created.',
+        docVersion,
+      }
+    }
+
+    const page = target.position?.page
+    if (typeof page !== 'number' || !Number.isFinite(page) || !Number.isInteger(page) || page < 1) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Invalid PDF page number.',
+        docVersion,
+      }
+    }
+
+    const totalPages = state.pdfAdapter && typeof state.pdfAdapter.getPageCount === 'function'
+      ? state.pdfAdapter.getPageCount()
+      : 0
+    if (totalPages > 0 && page > totalPages) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: `Page ${page} is out of bounds (total pages: ${totalPages}).`,
+        docVersion,
+      }
+    }
+
+    const locateCommand: AgentEditCommand = {
+      action: 'readDocument',
+      operationId: crypto.randomUUID(),
+      ...(target.searchText ? { text: target.searchText } : {}),
+    }
+
+    if (state.pdfAdapter && typeof state.pdfAdapter.locateMatch === 'function') {
+      const matchResult = await state.pdfAdapter.locateMatch({
+        page,
+        ...(target.bbox ? { bbox: target.bbox } : {}),
+        ...(target.searchText ? { searchText: target.searchText } : {}),
+        ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
+        ...(target.docVersion !== undefined ? { docVersion: target.docVersion } : {}),
+      })
+      if (!matchResult.ok) {
+        return matchResult
+      }
+      const resolvedPage = matchResult.page ?? page
+      const resolvedBbox = matchResult.bbox ?? target.bbox
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position: { page: resolvedPage },
+        text: target.searchText,
+        ...(resolvedBbox ? { bbox: resolvedBbox } : {}),
+        ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
+        docVersion: matchResult.docVersion ?? docVersion,
+      })
+      return matchResult
+    }
+
+    try {
+      state.pdfAdapter?.goToPage?.(page)
+    } catch (cause) {
+      console.warn('[DocumentBridge] Best-effort PDF page locate failed:', cause)
+    }
+    emitDocumentEvent('cursor-moved', locateCommand, {
+      position: { page },
+      text: target.searchText,
+      ...(target.bbox ? { bbox: target.bbox } : {}),
+      ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
+      docVersion,
+    })
+    return {
+      ok: true,
+      page,
+      ...(target.bbox ? { bbox: target.bbox } : {}),
+      docVersion,
+    }
   },
 
   getDocumentGeneration(): number {
@@ -2047,7 +2189,18 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
   }
   if (snapshot.kind === 'pdf') {
     if (snapshot.pdfAdapter) {
-      const content = await snapshot.pdfAdapter.readDocument({
+      if (typeof snapshot.pdfAdapter.readDocumentStructured === 'function') {
+        const structured = await snapshot.pdfAdapter.readDocumentStructured({
+          startPage: command.startPage,
+          endPage: command.endPage,
+          search: command.search,
+        })
+        if (identityStale()) {
+          return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+        }
+        return structured
+      }
+      const rawContent = await snapshot.pdfAdapter.readDocument({
         startPage: command.startPage,
         endPage: command.endPage,
         search: command.search,
@@ -2055,9 +2208,27 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
       if (identityStale()) {
         return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
       }
-      return { success: true, content }
+      const clamped = clampPdfTextToSafeBudget(rawContent, PDF_SLICE_SAFE_BYTES - 512)
+      if (clamped.truncated) {
+        return {
+          success: true,
+          content: clamped.content,
+          truncated: true,
+          docVersion: currentPdfDocVersion(),
+        }
+      }
+      return { success: true, content: clamped.content }
     }
-    return { success: true, content: state.pdfText }
+    const clampedFallback = clampPdfTextToSafeBudget(state.pdfText, PDF_SLICE_SAFE_BYTES - 512)
+    if (clampedFallback.truncated) {
+      return {
+        success: true,
+        content: clampedFallback.content,
+        truncated: true,
+        docVersion: currentPdfDocVersion(),
+      }
+    }
+    return { success: true, content: clampedFallback.content }
   }
   if (snapshot.kind === 'presentation') {
     if (snapshot.presentationTextProvider) {

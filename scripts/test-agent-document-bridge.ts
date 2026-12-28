@@ -28,8 +28,11 @@ import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
+  PDF_SLICE_SAFE_BYTES,
   remapPdfLineSpans,
+  utf8ByteLength,
   type PdfBodyDraftGuardEntry,
+  type PdfCachedExtractEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
 import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
@@ -7095,6 +7098,279 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
+  const totalPages = 120
+  const pages = Array.from({ length: totalPages }, (_, index) => ({
+    index,
+    width: 612,
+    height: 792,
+  }))
+  const perPageBody = (pageNum: number): string => {
+    const repeated = `Section ${pageNum} analysis paragraph with deterministic content for budget testing. `.repeat(60)
+    return `Page ${pageNum} Heading\n${repeated}\nMARKER_PAGE_${pageNum}_END`
+  }
+
+  const extractCalls: Array<{ startPage?: number; endPage?: number; search?: string }> = []
+  let outlineCalls = 0
+  const searchCalls: Array<{ query: string; startPage?: number; endPage?: number }> = []
+  const locatedRegions: Array<{ page: number; bbox?: PdfNormalizedRect; rects?: PdfNormalizedRect[] }> = []
+
+  const mockOutline = [
+    {
+      title: 'Chapter 1: Overview',
+      pageIndex: 0,
+      children: [{ title: '1.1 Executive Summary', pageIndex: 1, children: [] }],
+    },
+    {
+      title: 'Chapter 9: Deep Dive',
+      pageIndex: 90,
+      children: [{ title: '9.7 Critical Clause', pageIndex: 96, children: [] }],
+    },
+  ]
+
+  const mockClient = {
+    async extractText(options?: { startPage?: number; endPage?: number; search?: string }): Promise<string> {
+      extractCalls.push({ ...options })
+      const start = Math.max(1, options?.startPage ?? 1)
+      const end = Math.min(totalPages, options?.endPage ?? totalPages)
+      const sections: string[] = []
+      for (let p = start; p <= end; p += 1) {
+        sections.push(`--- Page ${p} / ${totalPages} ---\n${perPageBody(p)}`)
+      }
+      return `[PDF Document: pages ${start}-${end} of ${totalPages}]\n\n${sections.join('\n\n')}`
+    },
+    async loadOutline() {
+      outlineCalls += 1
+      return mockOutline
+    },
+    async searchText(query: string, options?: { startPage?: number; endPage?: number; maxHits?: number }) {
+      searchCalls.push({ query, startPage: options?.startPage, endPage: options?.endPage })
+      if (query === 'MARKER_PAGE_97_END' && (!options?.startPage || (options.startPage <= 97 && (options.endPage ?? totalPages) >= 97))) {
+        return {
+          query,
+          matches: [
+            {
+              pageIndex: 96,
+              rects: [{ x: 0.12, y: 0.64, width: 0.31, height: 0.03 }],
+            },
+          ],
+          truncated: false,
+          hasSelectableText: true,
+        }
+      }
+      return {
+        query,
+        matches: [],
+        truncated: false,
+        hasSelectableText: true,
+      }
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const editEpochRef = { current: 1 }
+  const cachedExtractRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const adapter = createPdfBridgeAdapter(
+    () => ({
+      filePath: 'large-120-pages.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef: { current: mockClient },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+      locateRegion: (target) => {
+        locatedRegions.push(target)
+      },
+    }),
+    cachedExtractRef,
+  )
+
+  documentBridge.setPdfAdapter(adapter, 'large-120-pages.pdf')
+
+  // 1. Default read of 120-page PDF stays strictly <= 160 KiB, returns outline summary,
+  //    complete pages (no mid-page silent slicing), and explicit nextSuggestedRange + docVersion.
+  const defaultRead = await documentBridge.execute({ action: 'readDocument' }) as {
+    success: boolean
+    content: string
+    truncated: boolean
+    returnedPageRange: [number, number]
+    totalPages: number
+    nextSuggestedRange: [number, number]
+    outline: Array<{ title: string; page: number | null }>
+    docVersion: string
+  }
+  assert.equal(defaultRead.success, true)
+  assert.equal(defaultRead.truncated, true)
+  assert.equal(defaultRead.totalPages, 120)
+  assert.equal(defaultRead.returnedPageRange[0], 1)
+  assert.ok(defaultRead.returnedPageRange[1] >= 1 && defaultRead.returnedPageRange[1] <= 10)
+  const returnedEnd = defaultRead.returnedPageRange[1]
+  assert.deepEqual(defaultRead.nextSuggestedRange, [returnedEnd + 1, Math.min(120, returnedEnd + 10)])
+  assert.ok(Array.isArray(defaultRead.outline) && defaultRead.outline.length === 2)
+  assert.equal(defaultRead.outline[0].page, 1)
+  assert.equal(defaultRead.outline[1].page, 91)
+  assert.ok(defaultRead.content.includes('[PDF Outline]'))
+  assert.ok(defaultRead.content.includes(`MARKER_PAGE_${returnedEnd}_END`), 'returned pages must not be sliced mid-page')
+  assert.ok(utf8ByteLength(JSON.stringify(defaultRead)) <= PDF_SLICE_SAFE_BYTES, 'serialized JSON payload must stay within 160 KiB safe budget')
+  assert.ok(outlineCalls >= 1)
+  const initialDocVersion = defaultRead.docVersion
+  assert.ok(initialDocVersion.length > 0)
+
+  // 2. Ranged query startPage=91, endPage=100 populates page-level cache; second query hits cache
+  //    with 0 additional extractText calls; incrementing editEpochRef immediately invalidates cache.
+  const callsBeforeRange = extractCalls.length
+  const rangeFirst = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+  }) as {
+    success: boolean
+    content: string
+    returnedPageRange: [number, number]
+    truncated: boolean
+    docVersion: string
+  }
+  assert.equal(rangeFirst.success, true)
+  assert.deepEqual(rangeFirst.returnedPageRange, [91, 100])
+  assert.equal(rangeFirst.truncated, false)
+  assert.ok(rangeFirst.content.includes('MARKER_PAGE_97_END'))
+  assert.equal(extractCalls.length, callsBeforeRange + 1)
+
+  const rangeSecond = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+  }) as { success: boolean; content: string }
+  assert.equal(rangeSecond.success, true)
+  assert.equal(extractCalls.length, callsBeforeRange + 1, 'second query for pages 91-100 must hit page-level cache')
+
+  editEpochRef.current += 1
+  const rangeAfterEdit = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+  }) as { success: boolean; docVersion: string }
+  assert.equal(rangeAfterEdit.success, true)
+  assert.equal(extractCalls.length, callsBeforeRange + 2, 'incrementing editEpochRef must invalidate page-level cache')
+  assert.notEqual(rangeAfterEdit.docVersion, initialDocVersion)
+  const updatedDocVersion = rangeAfterEdit.docVersion
+
+  // Out-of-bounds page and 0-hit search return structured NOT_FOUND without fabricating success.
+  const outOfBoundsRead = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 121,
+    endPage: 125,
+  }) as { success: boolean; code?: string }
+  assert.equal(outOfBoundsRead.success, false)
+  assert.equal(outOfBoundsRead.code, 'NOT_FOUND')
+
+  const zeroHitSearch = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+    search: 'NON_EXISTENT_PHRASE_XYZ',
+  }) as { success: boolean; code?: string }
+  assert.equal(zeroHitSearch.success, false)
+  assert.equal(zeroHitSearch.code, 'NOT_FOUND')
+
+  // 3. getOutline, searchMatches, and locateDetailed/locate on page 97 with bbox/searchText + boundary checks.
+  const outlineNodes = await adapter.getOutline!()
+  assert.equal(outlineNodes.length, 2)
+  assert.equal(outlineNodes[1].children[0].page, 97)
+
+  const matches = await adapter.searchMatches!('MARKER_PAGE_97_END', { startPage: 91, endPage: 100 })
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0].page, 97)
+  assert.deepEqual(matches[0].bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.ok(matches[0].snippet.includes('MARKER_PAGE_97_END'))
+
+  const cursorEvents: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+    if (event.type === 'cursor-moved') {
+      cursorEvents.push(event)
+    }
+  })
+
+  const bboxLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 97 },
+    bbox: { x: 0.12, y: 0.64, width: 0.31, height: 0.03 },
+    docVersion: updatedDocVersion,
+  })
+  assert.equal(bboxLocate.ok, true)
+  assert.equal(bboxLocate.page, 97)
+  assert.deepEqual(bboxLocate.bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.equal(locatedRegions.length, 1)
+  assert.equal(locatedRegions[0].page, 97)
+  assert.deepEqual(locatedRegions[0].bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.equal(cursorEvents.length, 1)
+  assert.deepEqual(cursorEvents[0].bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+
+  const searchLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 97 },
+    searchText: 'MARKER_PAGE_97_END',
+    docVersion: updatedDocVersion,
+  })
+  assert.equal(searchLocate.ok, true)
+  assert.equal(searchLocate.page, 97)
+  assert.deepEqual(searchLocate.bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.equal(locatedRegions.length, 2)
+  assert.ok(searchCalls.some((c) => c.query === 'MARKER_PAGE_97_END' && c.startPage === 97 && c.endPage === 97))
+
+  const outOfBoundsLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 121 },
+    docVersion: updatedDocVersion,
+  })
+  assert.equal(outOfBoundsLocate.ok, false)
+  assert.equal(outOfBoundsLocate.code, 'NOT_FOUND')
+
+  const staleVersionLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 97 },
+    bbox: { x: 0.12, y: 0.64, width: 0.31, height: 0.03 },
+    docVersion: initialDocVersion,
+  })
+  assert.equal(staleVersionLocate.ok, false)
+  assert.equal(staleVersionLocate.code, 'STALE_VERSION')
+  assert.equal(locatedRegions.length, 2, 'stale locate must not trigger region scroll/highlight')
+
+  unsubscribe()
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -7124,6 +7400,7 @@ async function main(): Promise<void> {
   await verifyPreviewCancelBarrierAndEndRunCleanup()
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
+  await verifyPdfPageCacheBudgetOutlineAndLocate()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

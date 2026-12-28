@@ -142,6 +142,62 @@ export type DocumentEventType =
  * May omit `runId` for local-only events and carries UI-local `eventId`/`text`.
  * IPC calls to Rust (`agents_document_event`) use {@link WireDocumentEvent}.
  */
+export interface PdfNormalizedRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface PdfOutlineNode {
+  title: string
+  page: number | null
+  pageIndex: number | null
+  open?: boolean
+  children: PdfOutlineNode[]
+}
+
+export interface PdfSearchMatch {
+  page: number
+  pageIndex: number
+  matchIndex: number
+  bbox: PdfNormalizedRect
+  rects: PdfNormalizedRect[]
+  snippet: string
+}
+
+export type LocateErrorCode = 'STALE_VERSION' | 'NOT_FOUND' | 'NOT_READY'
+
+export interface LocateResult {
+  ok: boolean
+  code?: LocateErrorCode
+  error?: string
+  page?: number
+  bbox?: PdfNormalizedRect
+  docVersion?: string
+}
+
+export interface PdfLocateMatchTarget {
+  page: number
+  bbox?: PdfNormalizedRect
+  searchText?: string
+  matchIndex?: number
+  docVersion?: string
+}
+
+export interface PdfReadDocumentResult {
+  success: boolean
+  content: string
+  truncated: boolean
+  returnedPageRange?: [number, number]
+  totalPages: number
+  nextSuggestedRange?: [number, number]
+  outline?: PdfOutlineNode[]
+  docVersion: string
+  code?: 'NOT_FOUND'
+  error?: string
+}
+
 export interface DocumentEvent {
   eventId: string
   type: DocumentEventType
@@ -157,6 +213,9 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  bbox?: PdfNormalizedRect
+  matchIndex?: number
+  docVersion?: string
   phase?: string
   message?: string
 }
@@ -188,6 +247,9 @@ export interface DocumentLocateTarget {
   range?: DocumentRange
   searchText?: string
   blockIndex?: number
+  bbox?: PdfNormalizedRect
+  matchIndex?: number
+  docVersion?: string
 }
 
 export interface DocumentDiffHunk {
@@ -236,6 +298,23 @@ export interface PdfDocumentBridgeAdapter {
     endPage?: number
     search?: string
   }) => Promise<string> | string
+  readDocumentStructured?: (options?: {
+    startPage?: number
+    endPage?: number
+    search?: string
+  }) => Promise<PdfReadDocumentResult> | PdfReadDocumentResult
+  getPageCount?: () => number
+  getDocVersion?: () => string
+  getOutline?: () => Promise<PdfOutlineNode[]>
+  searchMatches?: (
+    query: string,
+    options?: {
+      startPage?: number
+      endPage?: number
+      maxMatches?: number
+    },
+  ) => Promise<PdfSearchMatch[]>
+  locateMatch?: (target: PdfLocateMatchTarget) => Promise<LocateResult> | LocateResult
   replaceText?: (
     search: string,
     replace: string,
