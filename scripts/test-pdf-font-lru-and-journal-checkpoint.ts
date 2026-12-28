@@ -219,7 +219,6 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
   )
   assert.equal(errorAttempts, 1)
 
-  // Verify empty-text guard in withWorkerTextFonts and batch-level withWorkerBatchTextFonts
   const batchReads: string[] = []
   const preloaded: string[] = []
   const helperTransfer = createWorkerFontTransfer(async (fontId) => {
@@ -236,27 +235,23 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
   )
   const helperOwner = {}
 
-  // Empty-string record must bypass withFonts so fontA is NOT marked installed.
   await withWorkerTextFonts(helperOwner, makeTextAnnotation('rec-empty', '', fontA), async (primaryBytes, auxFonts) => {
     assert.equal(primaryBytes, undefined)
     assert.equal(auxFonts, undefined)
   })
   assert.equal(batchReads.length, 0, 'empty-text record must not trigger font reads')
 
-  // Next non-empty record with fontA must still receive fontA bytes on the first attempt.
   await withWorkerTextFonts(helperOwner, makeTextAnnotation('rec-non-empty', 'Hello', fontA), async (primaryBytes) => {
     assert.ok(primaryBytes instanceof ArrayBuffer && primaryBytes.byteLength === 4)
   })
   assert.deepEqual(batchReads, ['sys:emptyGuardA'])
 
-  // Batch helper skips empty-text records, preloads & loads all non-empty primary + aux fonts once,
-  // and retries cleanly with fresh buffers on font-data-required.
   const emptyRecord = makeTextAnnotation('rec-batch-empty', '', fontB)
   await withWorkerBatchTextFonts(helperOwner, [emptyRecord], async (bytesByFontId, auxByRecord) => {
     assert.equal(bytesByFontId.size, 0)
     assert.equal(auxByRecord.size, 0)
   })
-  assert.deepEqual(batchReads, ['sys:emptyGuardA'], 'batch of only empty-text records must not mark fonts installed')
+  assert.deepEqual(batchReads, ['sys:emptyGuardA'])
 
   const recWithAux = makeTextAnnotation('rec-with-aux', 'Bold content', fontB)
   const recA = makeTextAnnotation('rec-a', 'Regular content', fontA)
@@ -267,13 +262,11 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
     assert.deepEqual(auxByRecord.get(recWithAux), [auxBold])
     assert.deepEqual(auxByRecord.get(recA), [])
     if (batchHelperAttempts === 1) {
-      // fontA was previously installed; fontB and auxBold are missing on first attempt.
       assert.equal(bytesByFontId.has('sys:emptyGuardA'), false)
       assert.ok(bytesByFontId.get('sys:batchFontB') instanceof ArrayBuffer)
       assert.ok(bytesByFontId.get('sys:batchAuxBold') instanceof ArrayBuffer)
       throw new PdfWorkerError('font-data-required', 'Simulated LRU eviction of fontA')
     }
-    // Retry must provide fresh buffers for all custom fonts in the batch.
     assert.ok(bytesByFontId.get('sys:emptyGuardA') instanceof ArrayBuffer)
     assert.ok(bytesByFontId.get('sys:batchFontB') instanceof ArrayBuffer)
     assert.ok(bytesByFontId.get('sys:batchAuxBold') instanceof ArrayBuffer)
@@ -281,7 +274,8 @@ async function testTransparentClientRetryOnEvictedFont(): Promise<void> {
   })
   assert.equal(batchHelperResult, 'batch-helper-recovered')
   assert.equal(batchHelperAttempts, 2)
-  assert.ok(preloaded.includes('sys:batchFontB') && preloaded.includes('sys:batchAuxBold'))
+  assert.ok(preloaded.includes('sys:batchFontB'))
+  assert.ok(preloaded.includes('sys:batchAuxBold'))
 }
 
 function testRealMuPdfFontPinningAndEviction(): void {

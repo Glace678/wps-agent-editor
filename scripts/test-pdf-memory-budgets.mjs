@@ -19,6 +19,7 @@ import {
   MIN_PDF_DEVICE_SCALE,
   computePdfDeviceScale,
   computeRenderedRgbaBytes,
+  dispatchPdfVisibleRenders,
   evictRenderedLru,
   totalRenderedRgbaBytes,
 } from '../src/lightweight-office/editors/use-pdf-visible-renders.tsx'
@@ -175,6 +176,55 @@ async function testRgbaByteBudgetedLruEviction() {
   assert.ok(closedIds.includes('zoom-0'), 'evicted overscan zoom page 0 ImageBitmap was closed')
   assert.ok(closedIds.includes('zoom-2'), 'evicted overscan zoom page 2 ImageBitmap was closed')
   assert.ok(!closedIds.includes('zoom-1'), 'visible zoom page 1 ImageBitmap remains open')
+
+  // Two-page spread mode shares DEFAULT_MAX_RENDERED_RGBA_BYTES across visible pages (#492).
+  const largePages = [
+    { index: 0, width: 1600, height: 2200 },
+    { index: 1, width: 1600, height: 2200 },
+  ]
+  const spreadRendered = new Map()
+  const spreadClient = {
+    render(pageIndex, targetWidth) {
+      const page = largePages[pageIndex]
+      const height = Math.round(targetWidth * (page.height / page.width))
+      return Promise.resolve({ pageIndex, width: targetWidth, height, rgba: new ArrayBuffer(0) })
+    },
+  }
+  const makeDispatchConfig = (visiblePages, renderTargets, renderedPagesRef) => ({
+    clientRef: { current: spreadClient },
+    pages: largePages,
+    visiblePages,
+    renderTargets,
+    renderTargetsRef: { current: new Set(renderTargets) },
+    prevRenderConfigRef: {
+      current: { client: null, devicePixelRatio: 0, displayWidth: 0, rotation: 0, pagesLength: 0, targetsKey: '' },
+    },
+    displayWidth: 1600,
+    rotation: 0,
+    renderEpochRef: { current: 0 },
+    inFlightRendersRef: { current: new Map() },
+    renderedPagesRef,
+    setRenderRevision() {},
+    devicePixelRatio: 2,
+    forcedRerenderRef: { current: new Set() },
+    renderSequenceRef: { current: new Map() },
+  })
+  dispatchPdfVisibleRenders(makeDispatchConfig([0, 1], [0, 1], { current: spreadRendered }), spreadClient)
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(spreadRendered.size, 2, 'both spread pages must finish rendering')
+  assert.ok(
+    totalRenderedRgbaBytes(spreadRendered) <= DEFAULT_MAX_RENDERED_RGBA_BYTES,
+    'two-page spread RGBA bytes must stay within DEFAULT_MAX_RENDERED_RGBA_BYTES',
+  )
+
+  const singleRendered = new Map()
+  dispatchPdfVisibleRenders(makeDispatchConfig([0], [0], { current: singleRendered }), spreadClient)
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(singleRendered.get(0)?.deviceScale, 2, 'single-page mode must preserve full 2x deviceScale under budget')
 }
 
 function testOffscreenPageImageVirtualization() {
