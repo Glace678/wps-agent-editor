@@ -89,6 +89,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'providers_get',
   'providers_list',
   'providers_set_base_url',
+  'sync_native_menu_accelerators',
 ] as const
 
 export type RegisteredDesktopCommand = (typeof REGISTERED_DESKTOP_COMMANDS)[number]

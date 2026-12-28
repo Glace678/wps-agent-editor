@@ -10,6 +10,26 @@ export const EXCEL_CELL_EDIT_IN_PROGRESS_ERROR =
 
 type EditableWorkbookHandle = WorkbookInstance & {
   isEditingCell?: () => boolean
+  handleUndo?: () => void
+  handleRedo?: () => void
+  getHistoryDepth?: () => { undo: number; redo: number }
+  clearRedoHistory?: () => void
+  trimUndoHistory?: (targetLength: number) => void
+}
+
+export function getExcelUndoDepth(workbook: WorkbookInstance | null | undefined): number | null {
+  if (!workbook) return null
+  const fn = (workbook as EditableWorkbookHandle).getHistoryDepth
+  if (typeof fn !== 'function') return null
+  try {
+    const depth = fn.call(workbook)
+    if (depth && typeof depth.undo === 'number' && Number.isFinite(depth.undo) && depth.undo >= 0) {
+      return depth.undo
+    }
+  } catch {
+    return null
+  }
+  return null
 }
 
 export function isExcelWorkbookEditingCell(workbook: WorkbookInstance | null | undefined): boolean {
@@ -582,6 +602,29 @@ function recalculateSheets(
   }
 }
 
+export interface ExcelVirtualCellStateLike {
+  readonly isFormula: boolean
+  readonly formula?: string
+  readonly value: unknown
+}
+
+export type ExcelVirtualCellLookup = (
+  sheetName: string,
+  row: number,
+  col: number,
+) => ExcelVirtualCellStateLike | undefined
+
+export interface ResolvedExcelWriteSummary {
+  sheetName: string
+  sheetId?: string
+  row: number
+  col: number
+  ref: string
+  value: unknown
+  isFormula: boolean
+  normalizedFormula?: string
+}
+
 function resolveSingleWrite(
   workbook: WorkbookInstance,
   item: {
@@ -594,6 +637,7 @@ function resolveSingleWrite(
     allowOverwriteFormula?: boolean
   },
   defaultSheet?: string,
+  lookupVirtualCell?: ExcelVirtualCellLookup,
 ): ResolvedCellWrite | { error: string; existingFormula?: string; ref?: string; anchorRef?: string } {
   let row: number
   let col: number
@@ -641,7 +685,10 @@ function resolveSingleWrite(
   const classifiedValue = classifyExcelWriteValue(value)
 
   if (!allowOverwriteFormula && !classifiedValue.isFormula) {
-    const existingFormula = readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
+    const virtualCell = lookupVirtualCell?.(sheetRes.name, row, col)
+    const existingFormula = virtualCell !== undefined
+      ? (virtualCell.isFormula ? (virtualCell.formula ?? String(virtualCell.value ?? '')) : null)
+      : readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
     if (existingFormula) {
       return {
         error: `FORMULA_OVERWRITE_BLOCKED: ${sheetRes.name}!${ref} contains formula "${existingFormula}". Pass allowOverwriteFormula: true to overwrite it.`,
@@ -749,19 +796,45 @@ export interface ExcelCellRollbackEntry {
   previousValue: CellRollbackSnapshot
 }
 
-export function validateExcelBatchCommand(
+function makeLocalOverlayKey(sheetName: string, row: number, col: number): string {
+  return `${sheetName.toLowerCase()}:${row}:${col}`
+}
+
+export function resolveExcelBatchWrites(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
-): string | null {
+  lookupVirtualCell?: ExcelVirtualCellLookup,
+): { ok: true; writes: ResolvedExcelWriteSummary[] } | { ok: false; error: string } {
   if (command.action === 'setCellValue') {
-    const resolved = resolveSingleWrite(workbook, command)
-    return 'error' in resolved ? resolved.error : null
+    const resolved = resolveSingleWrite(workbook, command, undefined, lookupVirtualCell)
+    if ('error' in resolved) return { ok: false, error: resolved.error }
+    const classified = classifyExcelWriteValue(resolved.value)
+    return {
+      ok: true,
+      writes: [{
+        sheetName: resolved.sheetName,
+        sheetId: resolved.sheetId,
+        row: resolved.row,
+        col: resolved.col,
+        ref: resolved.ref,
+        value: resolved.value,
+        isFormula: classified.isFormula,
+        normalizedFormula: classified.normalizedFormula,
+      }],
+    }
   }
   if (command.action === 'setCells') {
     const items = Array.isArray(command.cells) ? command.cells : []
     if (items.length === 0) {
-      return 'set_cells requires a non-empty cells array'
+      return { ok: false, error: 'set_cells requires a non-empty cells array' }
     }
+    const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+    const combinedLookup: ExcelVirtualCellLookup = (sheetName, row, col) => {
+      const local = localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
+      if (local !== undefined) return local
+      return lookupVirtualCell?.(sheetName, row, col)
+    }
+    const writes: ResolvedExcelWriteSummary[] = []
     for (let i = 0; i < items.length; i++) {
       const resolved = resolveSingleWrite(
         workbook,
@@ -770,14 +843,40 @@ export function validateExcelBatchCommand(
           allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
         },
         command.sheet,
+        combinedLookup,
       )
       if ('error' in resolved) {
-        return `Cell #${i + 1}: ${resolved.error}`
+        return { ok: false, error: `Cell #${i + 1}: ${resolved.error}` }
       }
+      const classified = classifyExcelWriteValue(resolved.value)
+      localOverlay.set(makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col), {
+        isFormula: classified.isFormula,
+        formula: classified.normalizedFormula,
+        value: classified.writeValue,
+      })
+      writes.push({
+        sheetName: resolved.sheetName,
+        sheetId: resolved.sheetId,
+        row: resolved.row,
+        col: resolved.col,
+        ref: resolved.ref,
+        value: resolved.value,
+        isFormula: classified.isFormula,
+        normalizedFormula: classified.normalizedFormula,
+      })
     }
-    return null
+    return { ok: true, writes }
   }
-  return null
+  return { ok: true, writes: [] }
+}
+
+export function validateExcelBatchCommand(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+  lookupVirtualCell?: ExcelVirtualCellLookup,
+): string | null {
+  const res = resolveExcelBatchWrites(workbook, command, lookupVirtualCell)
+  return res.ok ? null : res.error
 }
 
 export function captureExcelCommandRollbackEntries(
@@ -819,6 +918,75 @@ export function captureExcelCommandRollbackEntries(
     return entries
   }
   return []
+}
+
+export interface ExcelBatchRollbackOptions {
+  undoDepthBefore?: number | null
+  appliedSteps?: number
+}
+
+export function rollbackExcelBatch(
+  workbook: WorkbookInstance,
+  entries: ExcelCellRollbackEntry[],
+  options: ExcelBatchRollbackOptions = {},
+): boolean {
+  const handle = workbook as EditableWorkbookHandle
+  const undoDepthBefore = typeof options.undoDepthBefore === 'number' && Number.isFinite(options.undoDepthBefore)
+    ? options.undoDepthBefore
+    : null
+  const appliedSteps = typeof options.appliedSteps === 'number' && Number.isInteger(options.appliedSteps) && options.appliedSteps > 0
+    ? options.appliedSteps
+    : 0
+
+  if (typeof handle.handleUndo === 'function') {
+    const currentDepth = getExcelUndoDepth(workbook)
+    const stepsToUndo = undoDepthBefore !== null && currentDepth !== null
+      ? Math.max(0, currentDepth - undoDepthBefore)
+      : appliedSteps
+    if (stepsToUndo > 0) {
+      let undoProgressed = true
+      let undoneCount = 0
+      try {
+        for (let i = 0; i < stepsToUndo; i++) {
+          const depthBeforeStep = getExcelUndoDepth(workbook)
+          handle.handleUndo()
+          undoneCount += 1
+          const depthAfterStep = getExcelUndoDepth(workbook)
+          if (depthBeforeStep !== null && depthAfterStep !== null && depthAfterStep >= depthBeforeStep) {
+            undoProgressed = false
+            break
+          }
+        }
+        if (typeof handle.clearRedoHistory === 'function') {
+          handle.clearRedoHistory()
+        }
+        const finalDepth = getExcelUndoDepth(workbook)
+        const depthRestored = undoDepthBefore === null || finalDepth === null || finalDepth === undoDepthBefore
+        if (undoProgressed && undoneCount === stepsToUndo && depthRestored) {
+          return true
+        }
+        console.warn('[ExcelOps] Native handleUndo rollback was incomplete; falling back to inverse cell writes')
+      } catch (error) {
+        console.warn('[ExcelOps] Native handleUndo rollback threw; falling back to inverse cell writes:', error)
+      }
+    } else if (entries.length === 0) {
+      if (typeof handle.clearRedoHistory === 'function') {
+        handle.clearRedoHistory()
+      }
+      return true
+    }
+  }
+
+  const restored = rollbackExcelCellWrites(workbook, entries)
+  if (restored) {
+    if (undoDepthBefore !== null && typeof handle.trimUndoHistory === 'function') {
+      handle.trimUndoHistory(undoDepthBefore)
+    }
+    if (typeof handle.clearRedoHistory === 'function') {
+      handle.clearRedoHistory()
+    }
+  }
+  return restored
 }
 
 export function rollbackExcelCellWrites(
@@ -947,6 +1115,11 @@ export function setExcelCellsBatch(
   }
 
   // Validate all writes before mutating so a single bad ref or formula guard fails atomically.
+  // Track touched cells in a lightweight local overlay so chained writes on the same cell
+  // (e.g. clearing a formula with allowOverwriteFormula: true, then updating the value) succeed.
+  const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+  const lookupLocal: ExcelVirtualCellLookup = (sheetName, row, col) =>
+    localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
   const resolvedWrites: ResolvedCellWrite[] = []
   for (let i = 0; i < items.length; i++) {
     const resolved = resolveSingleWrite(
@@ -956,6 +1129,7 @@ export function setExcelCellsBatch(
         allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
       },
       command.sheet,
+      lookupLocal,
     )
     if ('error' in resolved) {
       return {
@@ -968,6 +1142,12 @@ export function setExcelCellsBatch(
         ...(resolved.anchorRef ? { anchorRef: resolved.anchorRef } : {}),
       }
     }
+    const classified = classifyExcelWriteValue(resolved.value)
+    localOverlay.set(makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col), {
+      isFormula: classified.isFormula,
+      formula: classified.normalizedFormula,
+      value: classified.writeValue,
+    })
     resolvedWrites.push(resolved)
   }
 

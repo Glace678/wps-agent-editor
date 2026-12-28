@@ -62,6 +62,7 @@ interface TextEditorProps {
   onReady: () => void
 
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
@@ -109,6 +110,7 @@ export function TextEditor({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   showTabBar = true,
@@ -349,9 +351,10 @@ export function TextEditor({
         : tab)
       tabsRef.current = nextTabs
       setTabs(nextTabs)
-      if (nextDirty) onDirty()
+      if (onDirtyChange) onDirtyChange(nextDirty)
+      else if (nextDirty) onDirty()
     },
-    [onDirty, setIsDirty],
+    [onDirty, onDirtyChange, setIsDirty],
   )
 
   const focusSelection = useCallback((start: number, end = start) => {
@@ -797,11 +800,6 @@ export function TextEditor({
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
         resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding, openStat)
-        try {
-          localStorage.setItem('notepad-last-file', filePath)
-        } catch {
-          /* ignore storage quota / access errors */
-        }
         setLoading(false)
         if (!readyOnceRef.current) {
           readyOnceRef.current = true
@@ -878,7 +876,7 @@ export function TextEditor({
   )
 
   const { findOpen, openFind, closeFind, navigateFind, setFindOpen, findBarProps } = useNotepadFind({
-    text, selection, textRef, textareaRef, currentSelection, focusSelection, replaceSelection, applyText,
+    text, selection, textRef, textareaRef, previewRef, currentSelection, focusSelection, replaceSelection, applyText,
   })
 
   const handleTextareaCompositionStart = useCallback(() => {
@@ -1287,6 +1285,7 @@ export function TextEditor({
   const pasteIntoFormattedView = useCallback((
     payload: { html?: string; plain?: string },
     explicitRange?: Range | null,
+    options?: { plainTextOnly?: boolean },
   ) => {
     const root = previewRef.current
     const range = explicitRange ?? getActivePreviewRange()
@@ -1323,7 +1322,10 @@ export function TextEditor({
       return
     }
 
-    const converted = convertClipboardPayloadToMarkdown(payload)
+    const plainTextOnly = Boolean(options?.plainTextOnly)
+    const converted = plainTextOnly
+      ? extractPlainTextFromClipboardPayload({ html: payload.html, plain })
+      : convertClipboardPayloadToMarkdown(payload)
     if (!converted) return
 
     let caretRange = range
@@ -1340,7 +1342,14 @@ export function TextEditor({
       caretRange ?? previewSelectionRef.current,
       documentType,
     )
-    const spliced = spliceMarkdownPaste(source, sourceRange, converted)
+    const start = Math.max(0, Math.min(source.length, Math.min(sourceRange.start, sourceRange.end)))
+    const end = Math.max(start, Math.min(source.length, Math.max(sourceRange.start, sourceRange.end)))
+    const spliced = plainTextOnly
+      ? {
+          source: source.slice(0, start) + converted + source.slice(end),
+          caret: start + converted.length,
+        }
+      : spliceMarkdownPaste(source, sourceRange, converted)
     previewSelectionRef.current = null
     setHasPreviewSelection(false)
     livePreviewSourceRef.current = null
@@ -1423,17 +1432,37 @@ export function TextEditor({
     replaceSelection('')
   }, [deletePreviewSelection, markdownView, replaceSelection])
 
-  const paste = useCallback(async () => {
+  const paste = useCallback(async (options?: { plainTextOnly?: boolean }) => {
     setClipboardIssue(null)
     if (!navigator.clipboard) {
       setClipboardIssue(`${t('errors.clipboard-unavailable')} ${t('menu.pasteHint')}`)
       return
     }
-    const preferHtml = markdownView === 'formatted' && documentType === 'markdown'
+    const plainTextOnly = Boolean(options?.plainTextOnly)
+    const preferHtml = !plainTextOnly && markdownView === 'formatted' && documentType === 'markdown'
     let html = ''
     let plain = ''
     try {
-      if (preferHtml && typeof navigator.clipboard.read === 'function') {
+      if (plainTextOnly) {
+        plain = await navigator.clipboard.readText()
+        if (!plain && typeof navigator.clipboard.read === 'function') {
+          try {
+            const items = await navigator.clipboard.read()
+            for (const item of items) {
+              if (!html && item.types.includes('text/html')) {
+                html = await (await item.getType('text/html')).text()
+              }
+              if (!plain && item.types.includes('text/plain')) {
+                plain = await (await item.getType('text/plain')).text()
+              }
+            }
+          } catch {
+            // Keep empty plain when optional HTML fallback read is unavailable.
+          }
+        }
+        plain = extractPlainTextFromClipboardPayload({ html, plain })
+        html = ''
+      } else if (preferHtml && typeof navigator.clipboard.read === 'function') {
         try {
           const items = await navigator.clipboard.read()
           for (const item of items) {
@@ -1456,7 +1485,7 @@ export function TextEditor({
     }
 
     if (markdownView === 'formatted') {
-      pasteIntoFormattedView({ html, plain })
+      pasteIntoFormattedView({ html, plain }, undefined, { plainTextOnly })
       return
     }
     replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
@@ -1998,9 +2027,10 @@ export function TextEditor({
         if (invocation?.source !== 'menu' || isOtherEditableFocused()) return false
         void paste()
       },
-      pasteTextOnly: (invocation) => {
-        if (invocation?.source !== 'menu' || isOtherEditableFocused()) return false
-        void paste()
+      pasteTextOnly: () => {
+        if (isOtherEditableFocused()) return false
+        void paste({ plainTextOnly: true })
+        return true
       },
       delete: () => {
         if (!isTextareaFocused()) return false
@@ -2117,7 +2147,6 @@ export function TextEditor({
       else if (pageSetupOpen) setPageSetupOpen(false)
       else if (saveAsOpen) setSaveAsOpen(false)
       else if (linkDialogOpen) setLinkDialogOpen(false)
-      else if (settingsOpen) closeSettings()
       return
     }
   }
@@ -2527,6 +2556,7 @@ export function TextEditor({
         <SaveConfirmDialog
           isOpen={Boolean(savePrompt)}
           fileName={savePrompt.tab.name}
+          filePath={savePrompt.tab.path ?? undefined}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}
