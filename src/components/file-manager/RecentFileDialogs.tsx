@@ -8,6 +8,7 @@ import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { invalidatePreparedFileCache } from '@/lightweight-office/utils/file-io'
+import { getParentDirectoryPath } from '@/lightweight-office/document-tabs'
 import { FileIcon } from './FileIcon'
 import {
   executeHistoryRestore,
@@ -270,6 +271,17 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const historyRequestRef = useRef(0)
+  const mountedRef = useRef(true)
+  const activeFilePathRef = useRef(file.path)
+  activeFilePathRef.current = file.path
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      historyRequestRef.current += 1
+    }
+  }, [])
 
   const describeHistoryError = (thrown: unknown): string => {
     const code = typeof thrown === 'object' && thrown !== null && 'code' in thrown
@@ -281,21 +293,37 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
     return t('recentFiles.errorOperationFailed')
   }
 
-  const reload = async () => {
+  const reload = async (targetPath = file.path) => {
     const requestId = ++historyRequestRef.current
     try {
-      const list = await desktopApi.files.historyList(file.path)
-      if (requestId !== historyRequestRef.current) return
+      const list = await desktopApi.files.historyList(targetPath)
+      if (!mountedRef.current || requestId !== historyRequestRef.current || activeFilePathRef.current !== targetPath) {
+        return
+      }
       setVersions(list)
       setError(null)
     } catch (thrown) {
-      if (requestId !== historyRequestRef.current) return
+      if (!mountedRef.current || requestId !== historyRequestRef.current || activeFilePathRef.current !== targetPath) {
+        return
+      }
       setError(describeHistoryError(thrown))
     }
   }
 
   useEffect(() => {
-    void reload()
+    setVersions(null)
+    setConfirming(null)
+    setRestoredId(null)
+    setWarning(null)
+    setError(null)
+    setBusy(false)
+  }, [file.path])
+
+  useEffect(() => {
+    void reload(file.path)
+    return () => {
+      historyRequestRef.current += 1
+    }
     // reload is recreated every render; only re-run on path/language changes.
     // #11: language makes the error branch use the current t.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -303,26 +331,32 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
 
   const restore = async (version: FileVersion) => {
     if (busy) return
+    const targetPath = file.path
+    const isStale = () => !mountedRef.current || activeFilePathRef.current !== targetPath
     setBusy(true)
     setError(null)
     setWarning(null)
     try {
-      const outcome = await executeHistoryRestore(file.path, version.id, {
+      const outcome = await executeHistoryRestore(targetPath, version.id, {
         restore: desktopApi.files.historyRestore,
         invalidateCache: invalidatePreparedFileCache,
       })
+      if (isStale()) return
       if (!outcome.ok) {
         setError(t(outcome.errorKey))
         return
       }
       setRestoredId(version.id)
       setWarning(outcome.historyWarning ?? null)
-      await reload()
+      await reload(targetPath)
     } catch (thrown) {
+      if (isStale()) return
       setError(describeHistoryError(thrown))
     } finally {
-      setBusy(false)
-      setConfirming(null)
+      if (!isStale()) {
+        setBusy(false)
+        setConfirming(null)
+      }
     }
   }
 
@@ -378,11 +412,24 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
     )
   }
 
+  const parentDir = getParentDirectoryPath(file.path)
+
   return (
     <ModalShell title={t('recentFiles.historyTitle')} onClose={onClose} testId="history-dialog">
-      <div className="mb-2 flex items-center gap-2">
+      <div className="mb-2 flex items-start gap-2">
         <FileIcon filePath={file.path} />
-        <span className="break-all text-[13px] text-muted-foreground">{file.name}</span>
+        <div className="min-w-0 flex-1">
+          <div className="break-all text-[13px] font-medium text-foreground">{file.name}</div>
+          {parentDir && (
+            <div
+              className="truncate font-mono text-[11.5px] text-muted-foreground"
+              title={file.path}
+              data-testid="history-dialog-file-path"
+            >
+              {parentDir}
+            </div>
+          )}
+        </div>
       </div>
       {warning && (
         <p

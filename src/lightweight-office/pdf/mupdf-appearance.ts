@@ -193,8 +193,12 @@ export function applyTextAppearance(
 ): void {
   const bounds = pageBounds(page)
   const rect = denormalizeRect(page, record.rect)
-  let width = Math.max(1, rect[2] - rect[0])
-  let height = Math.max(1, rect[3] - rect[1])
+  const pageRotation = getPageRotation(page)
+  const appearanceRotation = record.appearanceRotation ?? pageRotation
+  const relativeDelta = (((pageRotation - appearanceRotation) % 360) + 360) % 360 as PdfRotation
+  const swapped = relativeDelta === 90 || relativeDelta === 270
+  let width = Math.max(1, swapped ? rect[3] - rect[1] : rect[2] - rect[0])
+  let height = Math.max(1, swapped ? rect[2] - rect[0] : rect[3] - rect[1])
   const fontSize = Math.min(Math.max(record.fontSize, 0.1), 288)
   const defaultColor = colorComponents(record.color)
   const pinnedFontIds: string[] = []
@@ -335,33 +339,47 @@ export function applyTextAppearance(
         Math.max(max, measureVisualLineWidth(visualSpans[idx]) + (idx === 0 ? firstLineIndent : 0) + 2)
       ), width)
       if (neededWidth > width) {
-        if (record.align === 'right') {
-          const nextLeft = Math.max(bounds[0] + 2, rect[2] - neededWidth)
-          const nextRight = Math.min(bounds[2] - 2, Math.max(rect[2], nextLeft + neededWidth))
-          rect[0] = nextLeft
-          rect[2] = nextRight
-          width = Math.max(1, rect[2] - rect[0])
-        } else if (record.align === 'center') {
-          const center = (rect[0] + rect[2]) / 2
-          const maxSpan = Math.max(width, bounds[2] - bounds[0] - 4)
-          const targetW = Math.min(maxSpan, neededWidth)
-          let nextLeft = center - targetW / 2
-          let nextRight = center + targetW / 2
-          if (nextLeft < bounds[0] + 2) {
-            nextRight = Math.min(bounds[2] - 2, nextRight + (bounds[0] + 2 - nextLeft))
-            nextLeft = bounds[0] + 2
+        if (relativeDelta === 0) {
+          if (record.align === 'right') {
+            const nextLeft = Math.max(bounds[0] + 2, rect[2] - neededWidth)
+            const nextRight = Math.min(bounds[2] - 2, Math.max(rect[2], nextLeft + neededWidth))
+            rect[0] = nextLeft
+            rect[2] = nextRight
+            width = Math.max(1, rect[2] - rect[0])
+          } else if (record.align === 'center') {
+            const center = (rect[0] + rect[2]) / 2
+            const maxSpan = Math.max(width, bounds[2] - bounds[0] - 4)
+            const targetW = Math.min(maxSpan, neededWidth)
+            let nextLeft = center - targetW / 2
+            let nextRight = center + targetW / 2
+            if (nextLeft < bounds[0] + 2) {
+              nextRight = Math.min(bounds[2] - 2, nextRight + (bounds[0] + 2 - nextLeft))
+              nextLeft = bounds[0] + 2
+            }
+            if (nextRight > bounds[2] - 2) {
+              nextLeft = Math.max(bounds[0] + 2, nextLeft - (nextRight - (bounds[2] - 2)))
+              nextRight = bounds[2] - 2
+            }
+            rect[0] = nextLeft
+            rect[2] = nextRight
+            width = Math.max(1, rect[2] - rect[0])
+          } else {
+            const maxPageWidth = Math.max(width, bounds[2] - rect[0] - 2)
+            width = Math.min(maxPageWidth, Math.max(width, neededWidth))
+            rect[2] = rect[0] + width
           }
-          if (nextRight > bounds[2] - 2) {
-            nextLeft = Math.max(bounds[0] + 2, nextLeft - (nextRight - (bounds[2] - 2)))
-            nextRight = bounds[2] - 2
-          }
-          rect[0] = nextLeft
-          rect[2] = nextRight
-          width = Math.max(1, rect[2] - rect[0])
+        } else if (relativeDelta === 90) {
+          const maxSpan = Math.max(width, bounds[3] - rect[1] - 2)
+          width = Math.min(maxSpan, neededWidth)
+          rect[3] = rect[1] + width
+        } else if (relativeDelta === 180) {
+          const maxSpan = Math.max(width, rect[2] - bounds[0] - 2)
+          width = Math.min(maxSpan, neededWidth)
+          rect[0] = rect[2] - width
         } else {
-          const maxPageWidth = Math.max(width, bounds[2] - rect[0] - 2)
-          width = Math.min(maxPageWidth, Math.max(width, neededWidth))
-          rect[2] = rect[0] + width
+          const maxSpan = Math.max(width, rect[3] - bounds[1] - 2)
+          width = Math.min(maxSpan, neededWidth)
+          rect[1] = rect[3] - width
         }
       }
     } else {
@@ -391,12 +409,25 @@ export function applyTextAppearance(
         ? (rawLines.length > 1 ? record.baseline + (rawLines.length - 1) * lineHeight + fontSize * 0.45 : height)
         : padding * 2 + fontSize + Math.max(0, rawLines.length - 1) * lineHeight + fontSize * 0.35
       if (neededHeight > height) {
-        const maxPageHeight = Math.max(height, bounds[3] - rect[1] - 2)
-        height = Math.min(maxPageHeight, neededHeight)
-        rect[3] = rect[1] + height
+        if (relativeDelta === 0) {
+          const maxPageHeight = Math.max(height, bounds[3] - rect[1] - 2)
+          height = Math.min(maxPageHeight, neededHeight)
+          rect[3] = rect[1] + height
+        } else if (relativeDelta === 90) {
+          const maxSpan = Math.max(height, rect[2] - bounds[0] - 2)
+          height = Math.min(maxSpan, neededHeight)
+          rect[0] = rect[2] - height
+        } else if (relativeDelta === 180) {
+          const maxSpan = Math.max(height, rect[3] - bounds[1] - 2)
+          height = Math.min(maxSpan, neededHeight)
+          rect[1] = rect[3] - height
+        } else {
+          const maxSpan = Math.max(height, bounds[2] - rect[0] - 2)
+          height = Math.min(maxSpan, neededHeight)
+          rect[2] = rect[0] + height
+        }
       }
     }
-    const appearanceRotation = getPageRotation(page)
     const normalizedRect = normalizeRect(page, rect)
     const storedRecord: PdfTextAnnotationRecord = {
       ...record,

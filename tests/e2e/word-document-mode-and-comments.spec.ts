@@ -550,3 +550,661 @@ test('Word Viewing mode blocks mutating shortcuts and Edit menu writes while pre
 
   expect(errors).toEqual([])
 })
+
+async function createTablePropertyRevisionsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>Contract table revision review intro</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tblPr>
+            <w:tblW w:w="9000" w:type="dxa"/>
+            <w:tblPrChange w:id="501" w:author="Reviewer A" w:date="2026-01-10T09:00:00Z">
+              <w:tblPr><w:tblW w:w="8200" w:type="dxa"/></w:tblPr>
+            </w:tblPrChange>
+          </w:tblPr>
+          <w:tblGrid>
+            <w:gridCol w:w="4500"/>
+            <w:gridCol w:w="4500"/>
+            <w:tblGridChange w:id="502">
+              <w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4200"/></w:tblGrid>
+            </w:tblGridChange>
+          </w:tblGrid>
+          <w:tr>
+            <w:trPr>
+              <w:trHeight w:val="420" w:hRule="atLeast"/>
+              <w:ins w:id="510" w:author="Reviewer B" w:date="2026-01-10T09:05:00Z"/>
+              <w:trPrChange w:id="503" w:author="Reviewer A" w:date="2026-01-10T09:01:00Z">
+                <w:trPr><w:trHeight w:val="360" w:hRule="atLeast"/></w:trPr>
+              </w:trPrChange>
+            </w:trPr>
+            <w:tc>
+              <w:tcPr>
+                <w:tcW w:w="4500" w:type="dxa"/>
+                <w:vMerge w:val="restart"/>
+                <w:tcPrChange w:id="504" w:author="Reviewer A" w:date="2026-01-10T09:02:00Z">
+                  <w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>
+                </w:tcPrChange>
+              </w:tcPr>
+              <w:p><w:r><w:t>Clause Item A1</w:t></w:r></w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>Amount B1</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4500" w:type="dxa"/><w:vMerge/></w:tcPr>
+              <w:p/>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>Amount B2</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+        </w:tbl>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+          <w:sectPrChange w:id="505" w:author="Reviewer A" w:date="2026-01-10T09:03:00Z">
+            <w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>
+          </w:sectPrChange>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+function expectTablePropertyRevisionsIntact(xml: string): void {
+  expect(xml).toMatch(/<w:tblPrChange\b[^>]*w:id="501"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:00:00Z"[^>]*>[\s\S]*?<w:tblW\b[^>]*w:w="8200"[^>]*\/>[\s\S]*?<\/w:tblPrChange>/)
+  expect(xml).toMatch(/<w:tblGridChange\b[^>]*w:id="502"[^>]*>[\s\S]*?<w:gridCol\b[^>]*w:w="4000"[^>]*\/>[\s\S]*?<w:gridCol\b[^>]*w:w="4200"[^>]*\/>[\s\S]*?<\/w:tblGridChange>/)
+  expect(xml).toMatch(/<w:trPrChange\b[^>]*w:id="503"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:01:00Z"[^>]*>[\s\S]*?<w:trHeight\b[^>]*w:val="360"[^>]*\/>[\s\S]*?<\/w:trPrChange>/)
+  expect(xml).toMatch(/<w:tcPrChange\b[^>]*w:id="504"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:02:00Z"[^>]*>[\s\S]*?<w:tcW\b[^>]*w:w="4000"[^>]*\/>[\s\S]*?<\/w:tcPrChange>/)
+  expect(xml).toMatch(/<w:sectPrChange\b[^>]*w:id="505"[^>]*w:author="Reviewer A"[^>]*w:date="2026-01-10T09:03:00Z"[^>]*>/)
+  expect(xml).toMatch(/<\/w:tblPrChange><\/w:tblPr>/)
+  expect(xml).toMatch(/<w:gridCol\b[^>]*\/><w:tblGridChange\b[\s\S]*?<\/w:tblGridChange><\/w:tblGrid>/)
+  const trPrMatch = xml.match(/<w:trPr>([\s\S]*?<\/w:trPrChange>)<\/w:trPr>/)
+  expect(trPrMatch).not.toBeNull()
+  const trPrInner = trPrMatch![1]
+  expect(trPrInner.indexOf('<w:ins')).toBeGreaterThanOrEqual(0)
+  expect(trPrInner.indexOf('<w:ins')).toBeLessThan(trPrInner.indexOf('<w:trPrChange'))
+  expect(xml).toMatch(/<\/w:tcPrChange><\/w:tcPr>/)
+  expect(xml.match(/<w:tcPrChange\b/g)?.length ?? 0).toBe(1)
+}
+
+test('Word preserves tblPrChange, tblGridChange, trPrChange, and tcPrChange across open, body edit, save, and reopen', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const initialDocx = await createTablePropertyRevisionsDocx()
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Pass 1: Save immediately without editing
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+  const firstZip = await JSZip.loadAsync(store.bytes)
+  const firstXml = await firstZip.file('word/document.xml')?.async('string')
+  expect(firstXml).toBeTruthy()
+  expectTablePropertyRevisionsIntact(firstXml!)
+
+  // Pass 2: Edit body paragraph text and save
+  await clickFirstWordParagraph(page)
+  const bodyEditMarker = 'BODY_EDIT_PRESERVES_TBL_REVS '
+  await page.keyboard.type(bodyEditMarker, { delay: 15 })
+  await expectDirtyDot(page, true)
+
+  const screenshotPath = process.env.WAE_TABLE_REVISIONS_SCREENSHOT_PATH
+  if (screenshotPath) {
+    await page.screenshot({ path: screenshotPath })
+  }
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+  await expectDirtyDot(page, false)
+
+  const secondZip = await JSZip.loadAsync(store.bytes)
+  const secondXml = await secondZip.file('word/document.xml')?.async('string')
+  expect(secondXml).toBeTruthy()
+  expect(secondXml).toContain(bodyEditMarker.trim())
+  expectTablePropertyRevisionsIntact(secondXml!)
+
+  // Pass 3: Reopen saved document and save once more
+  await page.reload()
+  await waitForWordReady(page)
+  await expect(page.locator('.superdoc-page').first()).toContainText(bodyEditMarker.trim())
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(3)
+  const thirdZip = await JSZip.loadAsync(store.bytes)
+  const thirdXml = await thirdZip.file('word/document.xml')?.async('string')
+  expect(thirdXml).toBeTruthy()
+  expectTablePropertyRevisionsIntact(thirdXml!)
+
+  expect(errors).toEqual([])
+})
+
+async function createRowTrackChangeDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:r><w:t>Row Track-Change Roundtrip Audit</w:t></w:r></w:p>
+        <w:tbl>
+          <w:tblPr>
+            <w:tblW w:w="9000" w:type="dxa"/>
+            <w:tblBorders>
+              <w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+              <w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+              <w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+              <w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+              <w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+              <w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+            </w:tblBorders>
+          </w:tblPr>
+          <w:tblGrid>
+            <w:gridCol w:w="4500"/>
+            <w:gridCol w:w="4500"/>
+          </w:tblGrid>
+          <w:tr>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Header Col 1</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Header Col 2</w:t></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:trPr>
+              <w:ins w:id="203" w:author="Alice" w:date="2026-01-10T10:00:00Z"/>
+            </w:trPr>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>ROW_INS_CELL_A</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>ROW_INS_CELL_B</w:t></w:r></w:p></w:tc>
+          </w:tr>
+          <w:tr>
+            <w:trPr>
+              <w:del w:id="312" w:author="Bob" w:date="2026-01-11T11:00:00Z"/>
+            </w:trPr>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>ROW_DEL_CELL_A</w:t></w:r></w:p></w:tc>
+            <w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>ROW_DEL_CELL_B</w:t></w:r></w:p></w:tc>
+          </w:tr>
+        </w:tbl>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+function inspectRowTrackChangeDocumentXml(documentXml: string) {
+  const revisionTagRegex = /<(w:ins|w:del|w:[A-Za-z0-9]+Change)\b([^>]*)>/g
+  const ids: string[] = []
+  let insCount = 0
+  let delCount = 0
+  for (const match of documentXml.matchAll(revisionTagRegex)) {
+    const tagName = match[1]
+    const attrs = match[2] ?? ''
+    if (tagName === 'w:ins') {
+      insCount += 1
+    } else if (tagName === 'w:del') {
+      delCount += 1
+    }
+    const idMatch = attrs.match(/\bw:id="([^"]+)"/)
+    if (idMatch) {
+      ids.push(idMatch[1])
+    }
+  }
+  const uniqueIds = new Set(ids)
+  return {
+    ids,
+    duplicateCount: ids.length - uniqueIds.size,
+    insCount,
+    delCount,
+    id203Count: ids.filter((id) => id === '203').length,
+    id312Count: ids.filter((id) => id === '312').length,
+    delTextCount: (documentXml.match(/<w:delText\b/g) ?? []).length,
+  }
+}
+
+test('Word imported table row track changes preserve unique w:id and unmodified cell text across save and reopen', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const errors: Error[] = []
+  const consoleErrors: string[] = []
+  page.on('pageerror', (error) => errors.push(error))
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text())
+    }
+  })
+
+  const initialDocx = await createRowTrackChangeDocx()
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.goto('/')
+  await waitForWordReady(page)
+  await expect(page.locator('.superdoc-page').first()).toContainText('ROW_INS_CELL_A')
+  await expect(page.locator('.superdoc-page').first()).toContainText('ROW_DEL_CELL_A')
+
+  const screenshotPath = process.env.WAE_ROW_TC_SCREENSHOT_PATH
+  if (screenshotPath) {
+    await page.screenshot({ path: screenshotPath })
+  }
+
+  // Round 1: save without editing the table
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+
+  const firstZip = await JSZip.loadAsync(store.bytes)
+  const firstXml = await firstZip.file('word/document.xml')?.async('string')
+  expect(firstXml).toBeTruthy()
+  const firstStats = inspectRowTrackChangeDocumentXml(firstXml!)
+  expect(firstStats.duplicateCount).toBe(0)
+  expect(firstStats.insCount).toBe(1)
+  expect(firstStats.delCount).toBe(1)
+  expect(firstStats.id203Count).toBe(1)
+  expect(firstStats.id312Count).toBe(1)
+  expect(firstStats.delTextCount).toBe(0)
+  expect(firstXml).toMatch(/<w:trPr>[\s\S]*?<w:ins\b[^>]*\bw:id="203"/)
+  expect(firstXml).toMatch(/<w:trPr>[\s\S]*?<w:del\b[^>]*\bw:id="312"/)
+  expect(firstXml).toMatch(/<w:t(?:\s[^>]*)?>ROW_DEL_CELL_A<\/w:t>/)
+  expect(firstXml).toMatch(/<w:t(?:\s[^>]*)?>ROW_DEL_CELL_B<\/w:t>/)
+
+  // Round 2: reopen saved document and save again — must remain idempotent
+  await page.reload()
+  await waitForWordReady(page)
+  await expect(page.locator('.superdoc-page').first()).toContainText('ROW_INS_CELL_A')
+  await expect(page.locator('.superdoc-page').first()).toContainText('ROW_DEL_CELL_A')
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+
+  const secondZip = await JSZip.loadAsync(store.bytes)
+  const secondXml = await secondZip.file('word/document.xml')?.async('string')
+  expect(secondXml).toBeTruthy()
+  const secondStats = inspectRowTrackChangeDocumentXml(secondXml!)
+  expect(secondStats.duplicateCount).toBe(0)
+  expect(secondStats.insCount).toBe(1)
+  expect(secondStats.delCount).toBe(1)
+  expect(secondStats.id203Count).toBe(1)
+  expect(secondStats.id312Count).toBe(1)
+  expect(secondStats.delTextCount).toBe(0)
+  expect(secondXml).toMatch(/<w:trPr>[\s\S]*?<w:ins\b[^>]*\bw:id="203"/)
+  expect(secondXml).toMatch(/<w:trPr>[\s\S]*?<w:del\b[^>]*\bw:id="312"/)
+  expect(secondXml).toMatch(/<w:t(?:\s[^>]*)?>ROW_DEL_CELL_A<\/w:t>/)
+  expect(secondXml).toMatch(/<w:t(?:\s[^>]*)?>ROW_DEL_CELL_B<\/w:t>/)
+
+  expect(errors).toEqual([])
+  expect(consoleErrors).toEqual([])
+})
+
+
+async function createModernCommentsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>
+      <Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"/>
+      <Override PartName="/word/commentsIds.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml"/>
+      <Override PartName="/word/commentsExtensible.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtensible+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+      <Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>
+      <Relationship Id="rId4" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/>
+      <Relationship Id="rId5" Type="http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible" Target="commentsExtensible.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="CommentReference">
+        <w:name w:val="annotation reference"/>
+        <w:rPr><w:sz w:val="16"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+      <w:body>
+        <w:p w14:paraId="00000001">
+          <w:r><w:t xml:space="preserve">Contract Clause One </w:t></w:r>
+          <w:commentRangeStart w:id="10"/>
+          <w:commentRangeStart w:id="11"/>
+          <w:r><w:t>deliverable schedule</w:t></w:r>
+          <w:commentRangeEnd w:id="10"/>
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="10"/></w:r>
+          <w:commentRangeEnd w:id="11"/>
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="11"/></w:r>
+          <w:r><w:t xml:space="preserve"> must be verified.</w:t></w:r>
+        </w:p>
+        <w:p w14:paraId="00000002">
+          <w:r><w:t xml:space="preserve">Contract Clause Two </w:t></w:r>
+          <w:commentRangeStart w:id="20"/>
+          <w:commentRangeStart w:id="21"/>
+          <w:r><w:t>payment terms</w:t></w:r>
+          <w:commentRangeEnd w:id="20"/>
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="20"/></w:r>
+          <w:commentRangeEnd w:id="21"/>
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="21"/></w:r>
+          <w:r><w:t xml:space="preserve"> are finalized.</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('comments.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+      <w:comment w:id="10" w:author="ReviewerAlpha" w:date="2026-01-10T08:00:00Z" w:initials="RA">
+        <w:p w14:paraId="11111111">
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>
+          <w:r><w:t>Confirm milestone dates.</w:t></w:r>
+        </w:p>
+      </w:comment>
+      <w:comment w:id="11" w:author="ReviewerReply" w:date="2026-01-10T09:00:00Z" w:initials="RR">
+        <w:p w14:paraId="22222222">
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>
+          <w:r><w:t>Milestone dates confirmed with ops.</w:t></w:r>
+        </w:p>
+      </w:comment>
+      <w:comment w:id="20" w:author="ReviewerSecond" w:date="2026-01-11T10:00:00Z" w:initials="RS">
+        <w:p w14:paraId="33333333">
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>
+          <w:r><w:t>Check net-30 wording.</w:t></w:r>
+        </w:p>
+      </w:comment>
+      <w:comment w:id="21" w:author="ReviewerAlpha" w:date="2026-01-11T11:00:00Z" w:initials="RA">
+        <w:p w14:paraId="44444444">
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>
+          <w:r><w:t>Net-30 wording approved.</w:t></w:r>
+        </w:p>
+      </w:comment>
+    </w:comments>`)
+  zip.folder('word')?.file('commentsExtended.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">
+      <w15:commentEx w15:paraId="11111111" w15:done="0"/>
+      <w15:commentEx w15:paraId="22222222" w15:paraIdParent="11111111" w15:done="0"/>
+      <w15:commentEx w15:paraId="33333333" w15:done="1"/>
+      <w15:commentEx w15:paraId="44444444" w15:paraIdParent="33333333" w15:done="1"/>
+    </w15:commentsEx>`)
+  zip.folder('word')?.file('commentsIds.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w16cid:commentsIds xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid">
+      <w16cid:commentId w16cid:paraId="11111111" w16cid:durableId="12345678"/>
+      <w16cid:commentId w16cid:paraId="22222222" w16cid:durableId="87654321"/>
+      <w16cid:commentId w16cid:paraId="33333333" w16cid:durableId="AAAABBBB"/>
+      <w16cid:commentId w16cid:paraId="44444444" w16cid:durableId="CCCCDDDD"/>
+    </w16cid:commentsIds>`)
+  zip.folder('word')?.file('commentsExtensible.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w16cex:commentsExtensible xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex">
+      <w16cex:commentExtensible w16cex:durableId="12345678" w16cex:dateUtc="2026-01-10T08:00:00Z"/>
+      <w16cex:commentExtensible w16cex:durableId="87654321" w16cex:dateUtc="2026-01-10T09:00:00Z"/>
+      <w16cex:commentExtensible w16cex:durableId="AAAABBBB" w16cex:dateUtc="2026-01-11T10:00:00Z"/>
+      <w16cex:commentExtensible w16cex:durableId="CCCCDDDD" w16cex:dateUtc="2026-01-11T11:00:00Z"/>
+    </w16cex:commentsExtensible>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+async function assertStableHistoricalModernComments(bytes: Uint8Array, expectedComment10Done: '0' | '1'): Promise<{
+  documentXml: string
+  commentsXml: string
+  commentsExtendedXml: string
+  commentsIdsXml: string
+  commentsExtensibleXml: string
+}> {
+  const zip = await JSZip.loadAsync(bytes)
+  const documentXml = (await zip.file('word/document.xml')?.async('string')) ?? ''
+  const commentsXml = (await zip.file('word/comments.xml')?.async('string')) ?? ''
+  const commentsExtendedXml = (await zip.file('word/commentsExtended.xml')?.async('string')) ?? ''
+  const commentsIdsXml = (await zip.file('word/commentsIds.xml')?.async('string')) ?? ''
+  const commentsExtensibleXml = (await zip.file('word/commentsExtensible.xml')?.async('string')) ?? ''
+
+  expect(documentXml).toBeTruthy()
+  expect(commentsXml).toBeTruthy()
+  expect(commentsExtendedXml).toBeTruthy()
+  expect(commentsIdsXml).toBeTruthy()
+  expect(commentsExtensibleXml).toBeTruthy()
+
+  // Zero w: namespace pollution
+  expect(commentsXml).not.toContain('xmlns:custom')
+  expect(commentsXml).not.toMatch(/\bcustom:[A-Za-z]+/)
+
+  // Stable w:id and w:initials for all 4 historical comments
+  expect(commentsXml).toMatch(/<w:comment\b[^>]*\bw:id="10"[^>]*\bw:initials="RA"/)
+  expect(commentsXml).toMatch(/<w:comment\b[^>]*\bw:id="11"[^>]*\bw:initials="RR"/)
+  expect(commentsXml).toMatch(/<w:comment\b[^>]*\bw:id="20"[^>]*\bw:initials="RS"/)
+  expect(commentsXml).toMatch(/<w:comment\b[^>]*\bw:id="21"[^>]*\bw:initials="RA"/)
+
+  // Stable w14:paraId in comments.xml
+  for (const paraId of ['11111111', '22222222', '33333333', '44444444']) {
+    expect(commentsXml).toContain(`w14:paraId="${paraId}"`)
+  }
+
+  // Stable w15:paraId and done state in commentsExtended.xml
+  expect(commentsExtendedXml).toMatch(new RegExp(`<w15:commentEx\\b[^>]*w15:paraId="11111111"[^>]*w15:done="${expectedComment10Done}"`))
+  expect(commentsExtendedXml).toContain('w15:paraId="22222222"')
+  expect(commentsExtendedXml).toContain('w15:paraId="33333333"')
+  expect(commentsExtendedXml).toContain('w15:paraId="44444444"')
+
+  // Stable durableId and dateUtc in commentsIds.xml and commentsExtensible.xml
+  const expectedPairs: Array<[string, string, string]> = [
+    ['11111111', '12345678', '2026-01-10T08:00:00Z'],
+    ['22222222', '87654321', '2026-01-10T09:00:00Z'],
+    ['33333333', 'AAAABBBB', '2026-01-11T10:00:00Z'],
+    ['44444444', 'CCCCDDDD', '2026-01-11T11:00:00Z'],
+  ]
+  for (const [paraId, durableId, dateUtc] of expectedPairs) {
+    expect(commentsIdsXml).toMatch(new RegExp(`<w16cid:commentId\\b[^>]*w16cid:paraId="${paraId}"[^>]*w16cid:durableId="${durableId}"`))
+    expect(commentsExtensibleXml).toMatch(new RegExp(`<w16cex:commentExtensible\\b[^>]*w16cex:durableId="${durableId}"[^>]*w16cex:dateUtc="${dateUtc}"`))
+  }
+
+  // Body anchors preserve w:id and do not inject spurious empty <w:r /> after <w:commentReference>
+  for (const id of ['10', '11', '20', '21']) {
+    expect(documentXml).toContain(`<w:commentRangeStart w:id="${id}"`)
+    expect(documentXml).toContain(`<w:commentRangeEnd w:id="${id}"`)
+    expect(documentXml).toContain(`<w:commentReference w:id="${id}"`)
+  }
+  expect(documentXml).not.toMatch(/<w:commentReference\b[^>]*\/><\/w:r>\s*<w:r(?:\s*\/>|><w:rPr><w:rStyle w:val="CommentReference"\/><\/w:rPr><\/w:r>)/)
+
+  return {
+    documentXml,
+    commentsXml,
+    commentsExtendedXml,
+    commentsIdsXml,
+    commentsExtensibleXml,
+  }
+}
+
+test('Word Modern Comments preserve w:id, initials, paraId, durableId, zero w: namespace pollution, and passthrough unmodified parts across saves', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const initialDocx = await createModernCommentsDocx()
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Wait for all 4 imported comments to hydrate into SuperDoc's commentsStore
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+        __vueParentComponent?: { proxy?: { $superdoc?: { commentsStore?: { commentsList?: Array<{ commentText?: string }> } } } }
+      }) | null
+      return superdocEl?.__vueParentComponent?.proxy?.$superdoc?.commentsStore?.commentsList?.length ?? 0
+    })
+  }).toBe(4)
+
+  // 1. Unmodified save (passthrough path)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+  await assertStableHistoricalModernComments(store.bytes, '0')
+
+  // 2. Body-only edit save + reload + re-save (passthrough path with modified body)
+  await clickFirstWordParagraph(page)
+  const bodyEditMarker = 'BODY_ONLY_EDIT_OK '
+  await page.keyboard.type(bodyEditMarker, { delay: 12 })
+  await expectDirtyDot(page, true)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+  await expectDirtyDot(page, false)
+  const afterBodyEdit = await assertStableHistoricalModernComments(store.bytes, '0')
+  expect(afterBodyEdit.documentXml).toContain('BODY_ONLY_EDIT_OK')
+
+  await page.reload()
+  await waitForWordReady(page)
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+        __vueParentComponent?: { proxy?: { $superdoc?: { commentsStore?: { commentsList?: Array<{ commentText?: string }> } } } }
+      }) | null
+      return superdocEl?.__vueParentComponent?.proxy?.$superdoc?.commentsStore?.commentsList?.length ?? 0
+    })
+  }).toBe(4)
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(3)
+  const afterReopenSave = await assertStableHistoricalModernComments(store.bytes, '0')
+  expect(afterReopenSave.documentXml).toContain('BODY_ONLY_EDIT_OK')
+
+  // 3. Add a new comment and resolve historical comment 10, then save (rebuild path with stable historical IDs)
+  await selectFirstWordText(page)
+  const addCommentBtn = page.locator('.superdoc-toolbar [data-item="btn-addComment"]').first()
+  await expect(addCommentBtn).toBeVisible()
+  await addCommentBtn.click()
+
+  const commentSidebar = page.locator('.superdoc__right-sidebar, .superdoc__compact-comment-popover').first()
+  await expect(commentSidebar).toBeVisible()
+  const commentInput = commentSidebar.locator('.ProseMirror, textarea, [contenteditable="true"]').first()
+  await expect(commentInput).toBeVisible()
+  await commentInput.click()
+  const newCommentBody = 'New follow-up review note.'
+  await page.keyboard.type(newCommentBody, { delay: 15 })
+
+  const submitBtn = commentSidebar.locator('button[data-test="comment-submit"], button.primary, button[type="submit"], button').filter({
+    hasText: /Comment|Post|Submit|Add|Save|评论|批注|发布|提交|保存/i,
+  }).first()
+  if (await submitBtn.count()) {
+    await submitBtn.click()
+  } else {
+    await page.keyboard.press('Control+Enter')
+  }
+
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+        __vueParentComponent?: { proxy?: { $superdoc?: { commentsStore?: { commentsList?: Array<{ commentText?: string }> } } } }
+      }) | null
+      const list = superdocEl?.__vueParentComponent?.proxy?.$superdoc?.commentsStore?.commentsList ?? []
+      return list.map((c) => c.commentText ?? '').join('\n')
+    })
+  }).toContain(newCommentBody)
+
+  // Resolve comment 10 via SuperDoc commentsStore API
+  await page.evaluate(() => {
+    const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+      __vueParentComponent?: {
+        proxy?: {
+          $superdoc?: {
+            commentsStore?: {
+              commentsList?: Array<{
+                commentId?: string
+                importedId?: string
+                commentText?: string
+                resolveComment?: (params: { superdoc: unknown; name: string; email: string }) => void
+              }>
+            }
+          }
+        }
+      }
+    }) | null
+    const superdoc = superdocEl?.__vueParentComponent?.proxy?.$superdoc
+    const target = superdoc?.commentsStore?.commentsList?.find((c) => (c.commentText ?? '').includes('Confirm milestone dates.'))
+    if (target && typeof target.resolveComment === 'function') {
+      target.resolveComment({ superdoc, name: 'ReviewerAlpha', email: 'ra@example.com' })
+    }
+  })
+
+  const modernCommentsScreenshotPath = process.env.WAE_MODERN_COMMENTS_SCREENSHOT_PATH
+  if (modernCommentsScreenshotPath) {
+    await page.screenshot({ path: modernCommentsScreenshotPath })
+  }
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(4)
+
+  const afterMutate = await assertStableHistoricalModernComments(store.bytes, '1')
+  expect(afterMutate.commentsXml).toContain(newCommentBody)
+  // New comment allocated maxNumericImportedId + 1 = 22 in both comments.xml and document.xml
+  expect(afterMutate.commentsXml).toMatch(/<w:comment\b[^>]*\bw:id="22"/)
+  expect(afterMutate.documentXml).toContain('<w:commentRangeStart w:id="22"')
+  expect(afterMutate.documentXml).toContain('<w:commentRangeEnd w:id="22"')
+  expect(afterMutate.documentXml).toContain('<w:commentReference w:id="22"')
+
+  expect(errors).toEqual([])
+})
+
