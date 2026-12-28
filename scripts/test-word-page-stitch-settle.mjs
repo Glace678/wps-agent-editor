@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {
   SETTLE_FRAMES,
+  restoreStitchGapOnExit,
   startScrollAnchorSettle,
 } from '../src/lightweight-office/components/WordPageStitch'
 
@@ -308,6 +309,48 @@ function createScrollFixture(options) {
   } finally {
     raf.restore()
   }
+}
+
+// 7. Leaving vertical mode while stitched restores original virtualization.gap and clears originalRef.
+{
+  const virtualization = { enabled: true, gap: 0 }
+  const fakeSuperdoc = {
+    activeEditor: {
+      presentationEditor: {
+        getLayoutOptions: () => ({ layoutMode: 'vertical', virtualization }),
+      },
+    },
+  }
+  const originalRef = { current: { gap: 24, enabled: true } }
+
+  const restored = restoreStitchGapOnExit(fakeSuperdoc, originalRef)
+  assert.equal(restored, true, 'restoreStitchGapOnExit should restore original gap when stitched')
+  assert.equal(virtualization.gap, 24, 'virtualization.gap must be restored to pre-stitch non-zero value')
+  assert.equal(originalRef.current, null, 'originalRef must be cleared after stitch exit cleanup')
+
+  // Calling again after cleanup is a safe no-op and does not mutate gap.
+  virtualization.gap = 32
+  const second = restoreStitchGapOnExit(fakeSuperdoc, originalRef)
+  assert.equal(second, false, 'second exit cleanup with cleared originalRef must be a no-op')
+  assert.equal(virtualization.gap, 32, 'no-op cleanup must not overwrite current gap')
+}
+
+// 8. Leaving vertical mode when original gap was undefined restores undefined cleanly.
+{
+  const virtualization = { enabled: true, gap: 0 }
+  const fakeSuperdoc = {
+    activeEditor: {
+      presentationEditor: {
+        getLayoutOptions: () => ({ layoutMode: 'book', virtualization }),
+      },
+    },
+  }
+  const originalRef = { current: { gap: undefined, enabled: undefined } }
+
+  const restored = restoreStitchGapOnExit(fakeSuperdoc, originalRef)
+  assert.equal(restored, true)
+  assert.equal(virtualization.gap, undefined, 'undefined original gap must be restored as undefined')
+  assert.equal(originalRef.current, null)
 }
 
 console.log('PASS WordPageStitch settle loop termination regression tests')

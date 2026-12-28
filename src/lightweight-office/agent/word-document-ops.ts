@@ -786,9 +786,6 @@ function collectCandidates(
 
   const searchInMode = (mode: 'exact' | 'normalized'): TextMatchCandidate[] => {
     const out: TextMatchCandidate[] = []
-    if (search.includes('\n')) {
-      return findCrossBlockMatches(targetBlocks, search, mode)
-    }
     for (const block of targetBlocks) {
       if (block.kind === 'table' && block.cells) {
         for (const cell of block.cells) {
@@ -798,7 +795,20 @@ function collectCandidates(
         out.push(...findMatchesInSegment(block.blockIndex, block.text, block.runs, search, mode))
       }
     }
-    return out
+    if (search.includes('\n') && targetBlocks.length >= 2) {
+      out.push(...findCrossBlockMatches(targetBlocks, search, mode))
+    }
+    if (out.length <= 1) return out
+    const seen = new Set<string>()
+    const deduped: TextMatchCandidate[] = []
+    for (const candidate of out) {
+      const key = `${candidate.from}:${candidate.to}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(candidate)
+    }
+    deduped.sort((a, b) => a.from - b.from || a.to - b.to)
+    return deduped
   }
 
   const exact = searchInMode('exact')
@@ -1260,16 +1270,22 @@ function markMatchesName(mark: any, markName: string): boolean {
   return false
 }
 
-function isMarkActiveInRange(editor: any, from: number, to: number, markName: string): boolean {
-  const fallbackIsActive = () =>
-    typeof editor?.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
-  const doc = editor?.state?.doc
-  if (!doc || from >= to) {
-    return fallbackIsActive()
+function isMarkActiveInRange(
+  editor: any,
+  from: number,
+  to: number,
+  markName: string,
+): { all: boolean; any: boolean } {
+  const fallbackCoverage = () => {
+    const active = typeof editor?.isActive === 'function' ? Boolean(editor.isActive(markName)) : false
+    return { all: active, any: active }
   }
+  const doc = editor?.state?.doc
+  if (!doc || from >= to) return fallbackCoverage()
 
   let overlappingTextNodes = 0
   let allHaveMark = true
+  let anyHasMark = false
 
   const visitTextNode = (node: any, pos: number) => {
     if (!node?.isText || typeof node.text !== 'string' || node.text.length === 0) return
@@ -1277,9 +1293,9 @@ function isMarkActiveInRange(editor: any, from: number, to: number, markName: st
     if (nodeEnd <= from || pos >= to) return
     overlappingTextNodes += 1
     const marks = Array.isArray(node.marks) ? node.marks : []
-    if (!marks.some((m: unknown) => markMatchesName(m, markName))) {
-      allHaveMark = false
-    }
+    const hasMark = marks.some((m: unknown) => markMatchesName(m, markName))
+    if (hasMark) anyHasMark = true
+    else allHaveMark = false
   }
 
   if (typeof doc.nodesBetween === 'function') {
@@ -1304,14 +1320,54 @@ function isMarkActiveInRange(editor: any, from: number, to: number, markName: st
     })
   }
 
-  if (overlappingTextNodes === 0) {
-    return fallbackIsActive()
+  if (overlappingTextNodes === 0) return fallbackCoverage()
+  return { all: allHaveMark, any: anyHasMark }
+}
+
+const CLOSE_HISTORY_META_KEY = 'closeHistory$'
+const HISTORY_PLUGIN_KEY = 'history$'
+const PROSEMIRROR_HISTORY_MIN_DEPTH = 100
+
+function closeWordHistoryGroup(editor: any): boolean {
+  const tr = editor?.state?.tr
+  if (!tr || typeof tr.setMeta !== 'function' || typeof editor?.view?.dispatch !== 'function') {
+    return false
   }
-  return allHaveMark
+  try {
+    tr.setMeta(CLOSE_HISTORY_META_KEY, true)
+    tr.setMeta(AGENT_EDIT_META_KEY, true)
+    editor.view.dispatch(tr)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function getWordUndoDepth(editor: any): number | null {
+  const state = editor?.state
+  if (!state || typeof state !== 'object') return null
+  const directCount = state[HISTORY_PLUGIN_KEY]?.done?.eventCount
+  if (typeof directCount === 'number' && Number.isFinite(directCount) && directCount >= 0) {
+    return directCount
+  }
+  if (Array.isArray(state.plugins)) {
+    for (const plugin of state.plugins) {
+      const key = typeof plugin?.key === 'string' ? plugin.key : ''
+      if (key !== HISTORY_PLUGIN_KEY && !key.startsWith(HISTORY_PLUGIN_KEY)) continue
+      const pluginState = typeof plugin.getState === 'function' ? plugin.getState(state) : state[key]
+      const count = pluginState?.done?.eventCount
+      if (typeof count === 'number' && Number.isFinite(count) && count >= 0) return count
+    }
+  }
+  return null
 }
 
 export interface WordBatchRollbackTracker {
+  editor: any
   initialSelection: SelectionSnapshot | null
+  initialUndoDepth: number | null
+  lastObservedUndoDepth: number | null
+  createdUndoGroups: number
   appliedSteps: number
   inverseStepBatches: unknown[][]
   allStepsInvertible: boolean
@@ -1327,9 +1383,7 @@ function extractInverseSteps(tr: any): unknown[] | null {
   for (let i = tr.steps.length - 1; i >= 0; i--) {
     const step = tr.steps[i]
     const docBefore = tr.docs[i]
-    if (typeof step?.invert !== 'function' || !docBefore) {
-      return null
-    }
+    if (typeof step?.invert !== 'function' || !docBefore) return null
     inverted.push(step.invert(docBefore))
   }
   return inverted
@@ -1343,11 +1397,38 @@ function recordDispatchedWordStep(inverseSteps: unknown[] | null): void {
   } else {
     activeWordBatchTracker.allStepsInvertible = false
   }
+  const tracker = activeWordBatchTracker
+  if (tracker.initialUndoDepth !== null && tracker.lastObservedUndoDepth !== null) {
+    const depthAfter = getWordUndoDepth(tracker.editor)
+    if (depthAfter !== null) {
+      if (depthAfter > tracker.lastObservedUndoDepth) {
+        tracker.createdUndoGroups += depthAfter - tracker.lastObservedUndoDepth
+      } else if (
+        tracker.lastObservedUndoDepth >= PROSEMIRROR_HISTORY_MIN_DEPTH
+        && depthAfter < tracker.lastObservedUndoDepth
+      ) {
+        // ProseMirror Branch.addTransform trimmed done events at depth + DEPTH_OVERFLOW (120 -> 100).
+        tracker.createdUndoGroups += 1
+      }
+      tracker.lastObservedUndoDepth = depthAfter
+      if (tracker.createdUndoGroups > depthAfter) {
+        tracker.createdUndoGroups = depthAfter
+      }
+    }
+  } else if (tracker.initialUndoDepth === null) {
+    closeWordHistoryGroup(tracker.editor)
+  }
 }
 
 export function beginWordBatchTracking(editor: any): WordBatchRollbackTracker {
+  closeWordHistoryGroup(editor)
+  const initialUndoDepth = getWordUndoDepth(editor)
   const tracker: WordBatchRollbackTracker = {
+    editor,
     initialSelection: snapshotWordSelection(editor),
+    initialUndoDepth,
+    lastObservedUndoDepth: initialUndoDepth,
+    createdUndoGroups: 0,
     appliedSteps: 0,
     inverseStepBatches: [],
     allStepsInvertible: true,
@@ -1366,13 +1447,27 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   if (tracker.appliedSteps <= 0) return true
   if (!editor) return false
 
-  if (typeof editor.commands?.undo === 'function') {
+  const tryUndo = (): boolean | null => {
+    if (typeof editor.commands?.undo !== 'function') return null
     try {
-      for (let i = 0; i < tracker.appliedSteps; i++) {
-        const undone = editor.commands.undo()
-        if (undone === false) {
-          return false
+      const currentUndoDepth = tracker.initialUndoDepth !== null
+        ? getWordUndoDepth(editor)
+        : null
+      let undoCount = tracker.appliedSteps
+      if (tracker.initialUndoDepth !== null && currentUndoDepth !== null) {
+        if (tracker.createdUndoGroups > 0) {
+          undoCount = Math.min(tracker.createdUndoGroups, currentUndoDepth)
+        } else {
+          undoCount = currentUndoDepth - tracker.initialUndoDepth
         }
+      }
+      if (undoCount <= 0) return false
+      for (let i = 0; i < undoCount; i++) {
+        if (tracker.initialUndoDepth !== null) {
+          const depthNow = getWordUndoDepth(editor)
+          if (depthNow !== null && depthNow <= 0) break
+        }
+        if (editor.commands.undo() === false) return false
       }
       restoreWordSelection(editor, tracker.initialSelection)
       return true
@@ -1381,14 +1476,18 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
     }
   }
 
-  if (
-    tracker.allStepsInvertible
-    && tracker.inverseStepBatches.length > 0
-    && typeof editor.state?.tr?.step === 'function'
-    && typeof editor.view?.dispatch === 'function'
-  ) {
+  const tryInverseReplay = (): boolean => {
+    if (
+      !tracker.allStepsInvertible
+      || tracker.inverseStepBatches.length === 0
+      || typeof editor.state?.tr?.step !== 'function'
+      || typeof editor.view?.dispatch !== 'function'
+    ) {
+      return false
+    }
     try {
       const tr = editor.state.tr
+      tr.setMeta?.('addToHistory', false)
       tr.setMeta?.(AGENT_EDIT_META_KEY, true)
       for (let i = tracker.inverseStepBatches.length - 1; i >= 0; i--) {
         for (const invStep of tracker.inverseStepBatches[i]) {
@@ -1403,7 +1502,16 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
     }
   }
 
-  return false
+  // When real ProseMirror history$ is present (isolated via closeHistory$), pop AI undo groups
+  // cleanly with depth-bounded commands.undo() FIRST so no phantom entries remain on history$.done.
+  if (tracker.initialUndoDepth !== null && typeof editor.commands?.undo === 'function') {
+    const undone = tryUndo()
+    if (undone === true) return true
+    return tryInverseReplay()
+  }
+
+  if (tryInverseReplay()) return true
+  return tryUndo() === true
 }
 
 const WORD_TABLE_COMMAND_MAP: Record<string, string> = {
@@ -1527,11 +1635,23 @@ export function validateWordBatchCommand(
       return `Unsupported edit_table operation: ${command.operation}`
     }
     if (command.row !== undefined || command.col !== undefined) {
-      const targetRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
-      const targetCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
+      const hasExplicitRow = command.row !== undefined
+      const hasExplicitCol = command.col !== undefined
+      const targetRow = hasExplicitRow
+        ? (typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : -1)
+        : 1
+      const targetCol = hasExplicitCol
+        ? (typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1)
+        : 1
       const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
       if (!cell) {
-        return `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+        const rowLabel = hasExplicitRow && (typeof command.row !== 'number' || !Number.isFinite(command.row))
+          ? String(command.row)
+          : String(targetRow)
+        const colLabel = hasExplicitCol && (typeof command.col !== 'number' || !Number.isFinite(command.col))
+          ? String(command.col)
+          : String(targetCol)
+        return `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
       }
     }
     return null
@@ -1741,6 +1861,7 @@ export function formatWordTextEnhanced(
   let selectionMutated = false
   let selectionRestoredInChain = false
   let directMutatingSteps = 0
+  const prevBatchInvertible = activeWordBatchTracker?.allStepsInvertible ?? true
 
   const hasCmd = (cmdName: string): boolean =>
     useChain ? typeof chain?.[cmdName] === 'function' : typeof cmds[cmdName] === 'function'
@@ -1752,6 +1873,7 @@ export function formatWordTextEnhanced(
       if (next) chain = next
       return true
     }
+    if (rejectedCommands.length > 0) return false
     const result = cmds[cmdName](...args)
     if (result === false) {
       rejectedCommands.push(cmdName)
@@ -1793,8 +1915,9 @@ export function formatWordTextEnhanced(
       } else if (!want && hasCmd(unsetCmd)) {
         if (invoke(unsetCmd)) applied.push(`unset:${markName}`)
       } else if (hasCmd(toggleCmd)) {
-        const active = isMarkActiveInRange(editor, from, to, markName)
-        if (active !== want) {
+        const { all, any } = isMarkActiveInRange(editor, from, to, markName)
+        const alreadySatisfied = (want && all) || (!want && !any)
+        if (!alreadySatisfied) {
           if (!invoke(toggleCmd)) return
         }
         applied.push(want ? markName : `unset:${markName}`)
@@ -1841,9 +1964,42 @@ export function formatWordTextEnhanced(
     }
 
     if (rejectedCommands.length > 0) {
+      if (directMutatingSteps > 0) {
+        let rolledBack = false
+        let undoneSteps = 0
+        if (typeof cmds.undo === 'function') {
+          try {
+            let allUndone = true
+            for (let i = 0; i < directMutatingSteps; i++) {
+              const undone = cmds.undo()
+              if (undone === false) {
+                allUndone = false
+                break
+              }
+              undoneSteps += 1
+            }
+            rolledBack = allUndone
+          } catch {
+            rolledBack = false
+          }
+        }
+        if (activeWordBatchTracker && undoneSteps > 0) {
+          activeWordBatchTracker.appliedSteps = Math.max(0, activeWordBatchTracker.appliedSteps - undoneSteps)
+          if (rolledBack) {
+            activeWordBatchTracker.allStepsInvertible = prevBatchInvertible
+          }
+        }
+        return {
+          success: false,
+          changed: !rolledBack,
+          rolledBack,
+          error: `Format command rejected: ${rejectedCommands.join(', ')}`,
+        }
+      }
       return {
         success: false,
-        changed: false,
+        changed: directMutatingSteps > 0,
+        appliedSteps: directMutatingSteps,
         error: `Format command rejected: ${rejectedCommands.join(', ')}`,
       }
     }
@@ -2101,11 +2257,32 @@ export function editWordTableEnhanced(
   }
 
   // Structural table actions: move cursor to targeted cell (or first cell) and invoke command.
+  const hasExplicitRow = command.row !== undefined
+  const hasExplicitCol = command.col !== undefined
+  const hasExplicitCoord = hasExplicitRow || hasExplicitCol
+  const anchorRow = hasExplicitRow
+    ? (typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : -1)
+    : 1
+  const anchorCol = hasExplicitCol
+    ? (typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1)
+    : 1
+  const matchedCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol)
+  if (hasExplicitCoord && !matchedCell) {
+    const rowLabel = hasExplicitRow && (typeof command.row !== 'number' || !Number.isFinite(command.row))
+      ? String(command.row)
+      : String(anchorRow)
+    const colLabel = hasExplicitCol && (typeof command.col !== 'number' || !Number.isFinite(command.col))
+      ? String(command.col)
+      : String(anchorCol)
+    return {
+      success: false,
+      changed: false,
+      error: `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`,
+    }
+  }
+  const anchorCell = matchedCell ?? table.cells[0]
   const prevSelection = snapshotWordSelection(editor)
   let mappedSelection: SelectionSnapshot | null = null
-  const anchorRow = typeof command.row === 'number' && Number.isFinite(command.row) ? Math.floor(command.row) : 1
-  const anchorCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : 1
-  const anchorCell = table.cells.find((c) => c.row === anchorRow && c.col === anchorCol) ?? table.cells[0]
   let selectionMutated = false
   let selectionRestoredInChain = false
   try {
@@ -2190,11 +2367,40 @@ export function deleteWordBlockEnhanced(
   const tr = editor.state.tr
   tr.setMeta?.(AGENT_EDIT_META_KEY, true)
   if (blocks.length === 1) {
-    // Keep document schema-valid: clear content of the sole remaining block instead of deleting it.
-    const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
-    const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
-    if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
-    else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+    if (target.kind === 'table') {
+      const paragraphType = editor.state.schema?.nodes?.paragraph
+      const emptyParagraph = typeof paragraphType?.createAndFill === 'function'
+        ? paragraphType.createAndFill()
+        : typeof paragraphType?.create === 'function'
+          ? paragraphType.create()
+          : null
+      if (emptyParagraph && typeof tr.replaceWith === 'function') {
+        tr.replaceWith(target.nodePos, target.nodePos + target.nodeSize, emptyParagraph)
+      } else {
+        // Restricted environment without paragraph schema or replaceWith: clear each non-empty cell
+        // in reverse document order so deletions never cross cell boundaries or wipe tableRow nodes.
+        const cellRanges = (target.cells ?? [])
+          .filter((cell) => cell.runs.length > 0)
+          .map((cell) => ({
+            from: cell.runs[0].from,
+            to: cell.runs[cell.runs.length - 1].to,
+          }))
+          .filter((range) => range.to > range.from)
+          .sort((a, b) => b.from - a.from)
+        if (cellRanges.length === 0) {
+          return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+        }
+        for (const range of cellRanges) {
+          tr.delete(range.from, range.to)
+        }
+      }
+    } else {
+      // Keep document schema-valid: clear content of the sole remaining block instead of deleting it.
+      const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
+      const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
+      if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
+      else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+    }
   } else {
     tr.delete(target.nodePos, target.nodePos + target.nodeSize)
   }

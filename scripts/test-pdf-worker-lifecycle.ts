@@ -18,7 +18,7 @@ import type {
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { batchReplaceText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
-import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
@@ -28,7 +28,8 @@ import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
 import { rotateResizeCorner } from '../src/lightweight-office/pdf/pdf-coordinates'
 import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs'
 import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
-import { createCachedFontReader } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { createPdfWorkerTextFontHelpers } from '../src/lightweight-office/editors/use-pdf-worker-fonts'
 import {
   createPdfBridgeAdapter,
   replacePdfBridgeText,
@@ -1116,8 +1117,8 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
 }
 
 async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
-  // 1. Source guard: PdfViewer.tsx queueMutation must wire documentBridge.markUserEdit()
-  //    guarded by !documentBridge.isAgentMutating().
+  // 1. Source guard: PdfViewer.tsx queueMutation must report user edits via
+  //    deferredUserEditTrackerRef (recording immediately or deferring until agent mutation settles).
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const pdfViewerSource = fs.readFileSync(
     path.join(repoRoot, 'src/lightweight-office/editors/PdfViewer.tsx'),
@@ -1128,8 +1129,13 @@ async function pdfBridgeConcurrencyAmbiguityRollbackAndRetry(): Promise<void> {
   assert.ok(queueMutationMatch, 'expected queueMutation callback in PdfViewer.tsx')
   assert.match(
     queueMutationMatch[0],
-    /if\s*\(\s*!documentBridge\.isAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)\s*\}/,
-    'queueMutation must call documentBridge.markUserEdit() when not agent-mutating',
+    /deferredUserEditTrackerRef\.current\?\.recordUserEdit\(\)/,
+    'queueMutation must record user edits via deferredUserEditTrackerRef',
+  )
+  assert.match(
+    queueMutationMatch[0],
+    /deferredUserEditTrackerRef\.current\?\.flush\(\)/,
+    'queueMutation must flush deferred user edits after operation resolves',
   )
 
   const makeParagraph = (text: string, y = 0.1): PdfTextParagraph => ({
@@ -1673,6 +1679,163 @@ async function verifyPdfBatchReplaceAndSaveQueue(): Promise<void> {
   assert.deepEqual(order, ['save:start', 'save:end', 'ai:insert'])
 }
 
+async function verifyPdfBatchFontRetryAndEmptyDelete(): Promise<void> {
+  const customFaceA: SystemFontFace = {
+    ...PDF_BASE_FONT, fontId: 'sys:CustomA', familyName: 'CustomA', displayName: 'CustomA', faceName: 'CustomA',
+  }
+  const customFaceB: SystemFontFace = {
+    ...PDF_BASE_FONT, fontId: 'sys:CustomB', familyName: 'CustomB', displayName: 'CustomB', faceName: 'CustomB',
+  }
+  const auxFaceBold: SystemFontFace = {
+    ...PDF_BASE_FONT, fontId: 'sys:CustomAuxBold', familyName: 'CustomAuxBold', displayName: 'CustomAuxBold', faceName: 'CustomAuxBold', weight: 700,
+  }
+  const transferBatchSteps = (steps: PdfBatchReplaceStep[]): PdfBatchReplaceStep[] => {
+    const seen = new Set<ArrayBuffer>()
+    const transfer: Transferable[] = []
+    for (const step of steps) {
+      if (step.kind === 'delete') continue
+      if (step.fontData && !seen.has(step.fontData)) { seen.add(step.fontData); transfer.push(step.fontData) }
+      if (step.auxFonts) {
+        for (const aux of step.auxFonts) {
+          if (aux.data && !seen.has(aux.data)) { seen.add(aux.data); transfer.push(aux.data) }
+        }
+      }
+    }
+    return structuredClone(steps, { transfer })
+  }
+
+  // Case A: Empty-string body deletion must NOT mark custom font installed.
+  {
+    const workerInstalled = new Set<string>()
+    const dispatchedBatches: PdfBatchReplaceStep[][] = []
+    const fontTransfer = createWorkerFontTransfer(async (fontId) => Uint8Array.from([fontId.length, 1, 2, 3]))
+    const fontHelpers = createPdfWorkerTextFontHelpers(fontTransfer, () => [])
+    const pageLayers = new Map<number, PdfTextLayer>([[0, {
+      pageIndex: 0, lines: [], images: [],
+      paragraphs: [
+        { text: 'DELETE_ME', x: 0.1, y: 0.2, width: 0.4, height: 0.05, fontSize: 12, fontFamily: 'CustomA', lines: [{ text: 'DELETE_ME', x: 0.1, y: 0.2, width: 0.4, height: 0.05 }] },
+        { text: 'KEEP_AND_REPLACE', x: 0.1, y: 0.4, width: 0.5, height: 0.05, fontSize: 12, fontFamily: 'CustomA', lines: [{ text: 'KEEP_AND_REPLACE', x: 0.1, y: 0.4, width: 0.5, height: 0.05 }] },
+      ],
+    }]])
+    const mockClient = {
+      async extractText() { return 'DELETE_ME\nKEEP_AND_REPLACE' },
+      async loadTextLayer(pageIndex: number) { return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] } },
+      invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+        const cloned = transferBatchSteps(steps)
+        dispatchedBatches.push(cloned)
+        for (const step of cloned) {
+          if (step.kind === 'delete' || (step.kind === 'body' && step.annotation.text.length === 0)) continue
+          const fontId = step.annotation.font.fontId
+          if (!fontId.startsWith('builtin:')) {
+            if (step.fontData) workerInstalled.add(fontId)
+            else if (!workerInstalled.has(fontId)) throw new PdfWorkerError('font-data-required', `Font ${fontId} not installed`)
+          }
+        }
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+      },
+      async undo(): Promise<PdfMutationResult> { return { annotations: [], canUndo: false, canRedo: true, dirty: false } },
+    }
+    const pages = [{ index: 0, width: 300, height: 400 }]
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: '/mock/empty-delete.pdf', pages, canAnnotate: true,
+      clientRef: { current: mockClient as never }, pagesRef: { current: pages }, currentPageRef: { current: 1 },
+      annotationsRef: { current: [] }, editEpochRef: { current: 0 }, queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() }, bodyEditedPagesRef: { current: new Set<number>() },
+      forcedRerenderRef: { current: new Set<number>() }, textLayersRef: { current: new Map<number, PdfTextLayer>() },
+      setTextLayerVersion: () => {}, setRenderDispatchTick: () => {}, applyMutationResult: () => {},
+      eligibleFontFaces: [customFaceA, PDF_BASE_FONT], selectFontFace: () => customFaceA,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: fontHelpers.withWorkerTextFonts,
+      withWorkerBatchTextFonts: fontHelpers.withWorkerBatchTextFonts,
+    }))
+    const deleteRes = await adapter.replaceText!('DELETE_ME', '', false)
+    assert.equal(deleteRes.success, true)
+    assert.equal(workerInstalled.has('sys:CustomA'), false)
+    const replaceRes = await adapter.replaceText!('KEEP_AND_REPLACE', 'UPDATED_TEXT', false)
+    assert.equal(replaceRes.success, true)
+    assert.equal(dispatchedBatches.length, 2)
+  }
+
+  // Case B & C: Primary batch path + legacy fallback retry cleanly on font-data-required without duplicating steps.
+  for (const useBatchHelper of [true, false]) {
+    const workerInstalled = new Set<string>()
+    const dispatchedBatches: PdfBatchReplaceStep[][] = []
+    let fontReadCount = 0
+    const fontTransfer = createWorkerFontTransfer(async (fontId) => {
+      fontReadCount += 1
+      return Uint8Array.from([fontId.length, fontReadCount, 5, 6])
+    })
+    const fontHelpers = createPdfWorkerTextFontHelpers(fontTransfer, (record) => (
+      record.id === 'annot-batch-retry'
+        ? [{ fontId: auxFaceBold.fontId, familyName: auxFaceBold.familyName, faceIndex: 0, weight: 700, style: 'normal' }]
+        : []
+    ))
+    const existingAnnot: PdfTextAnnotationRecord = {
+      id: 'annot-batch-retry', type: 'text', pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.08 }, text: 'BatchTarget note',
+      font: { fontId: 'sys:CustomA', familyName: 'CustomA', faceIndex: 0, weight: 400, style: 'normal' },
+      fontSize: 12, underline: false, color: '#000000',
+    }
+    const pageLayers = new Map<number, PdfTextLayer>([[0, {
+      pageIndex: 0, lines: [], images: [],
+      paragraphs: [{
+        text: 'BatchTarget body', x: 0.1, y: 0.3, width: 0.5, height: 0.06, fontSize: 12, fontFamily: 'CustomB',
+        lines: [{ text: 'BatchTarget body', x: 0.1, y: 0.3, width: 0.5, height: 0.06 }],
+      }],
+    }]])
+    const mockClient = {
+      async extractText() { return 'BatchTarget note\nBatchTarget body' },
+      async loadTextLayer(pageIndex: number) { return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] } },
+      invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+        const cloned = transferBatchSteps(steps)
+        dispatchedBatches.push(cloned)
+        for (const step of cloned) {
+          if (step.kind === 'delete' || (step.kind === 'body' && step.annotation.text.length === 0)) continue
+          const fontId = step.annotation.font.fontId
+          if (!fontId.startsWith('builtin:')) {
+            if (step.fontData) workerInstalled.add(fontId)
+            else if (!workerInstalled.has(fontId)) throw new PdfWorkerError('font-data-required', `Font ${fontId} evicted`)
+          }
+          if (step.auxFonts) {
+            for (const aux of step.auxFonts) {
+              if (!aux.descriptor.fontId.startsWith('builtin:')) {
+                if (aux.data) workerInstalled.add(aux.descriptor.fontId)
+                else if (!workerInstalled.has(aux.descriptor.fontId)) throw new PdfWorkerError('font-data-required', `Aux ${aux.descriptor.fontId} evicted`)
+              }
+            }
+          }
+        }
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+      },
+      async undo(): Promise<PdfMutationResult> { return { annotations: [], canUndo: false, canRedo: true, dirty: false } },
+    }
+    await fontTransfer.withFonts(mockClient, ['sys:CustomA'], async () => {})
+    workerInstalled.clear()
+    const editEpochRef = { current: 5 }
+    const pages = [{ index: 0, width: 300, height: 400 }]
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: '/mock/batch-retry.pdf', pages, canAnnotate: true,
+      clientRef: { current: mockClient as never }, pagesRef: { current: pages }, currentPageRef: { current: 1 },
+      annotationsRef: { current: [existingAnnot] }, editEpochRef, queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() }, bodyEditedPagesRef: { current: new Set<number>() },
+      forcedRerenderRef: { current: new Set<number>() }, textLayersRef: { current: new Map<number, PdfTextLayer>() },
+      setTextLayerVersion: () => {}, setRenderDispatchTick: () => {}, applyMutationResult: () => {},
+      eligibleFontFaces: [customFaceB, customFaceA, auxFaceBold, PDF_BASE_FONT], selectFontFace: () => customFaceB,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: fontHelpers.withWorkerTextFonts,
+      ...(useBatchHelper ? { withWorkerBatchTextFonts: fontHelpers.withWorkerBatchTextFonts } : {}),
+    }))
+    const retryRes = await adapter.replaceText!('BatchTarget', 'UpdatedBatch', true)
+    assert.equal(retryRes.success, true, `retry failed: ${retryRes.error}`)
+    assert.equal(editEpochRef.current, 6, 'editEpochRef must increment once per logical batch even on retry')
+    assert.equal(dispatchedBatches.length, 2, 'must dispatch initial attempt + 1 clean retry')
+    assert.equal(dispatchedBatches[0]!.length, 2)
+    assert.equal(dispatchedBatches[1]!.length, 2)
+  }
+}
+
 async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
   MuPdfWorkerClient.clearWarmPool()
   MuPdfWorkerClient.configureWarmPoolLimits(null)
@@ -1739,8 +1902,35 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
       crashClient.dispose()
     }
 
-    // 3. Deterministic content error (font-subset-failed / pdf-too-large) propagates without fallback.
-    for (const code of ['font-subset-failed', 'pdf-too-large'] as const) {
+    // 3. font-subset-failed falls back to safe skipSubsetting save; pdf-too-large still propagates.
+    {
+      const subsetClient = new MuPdfWorkerClient('ephemeral-err-font-subset-failed')
+      const subsetLive = WorkerPort.latest!
+      try {
+        const subsetSave = subsetClient.save()
+        subsetLive.reply(subsetLive.requestAt(0), { data: pdfBytes(), needsOptimization: true })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const errEphemeral = WorkerPort.latest!
+        const optReq = errEphemeral.requestAt(0)
+        errEphemeral.respond({
+          requestId: optReq.requestId,
+          documentId: optReq.documentId,
+          ok: false,
+          error: { code: 'font-subset-failed', message: 'simulated font-subset-failed' },
+        })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const fallbackReq = subsetLive.requestAt(1)
+        assert.equal(fallbackReq.type, 'save')
+        assert.equal(fallbackReq.skipSubsetting, true)
+        subsetLive.reply(fallbackReq, { data: pdfBytes() })
+        const saved = await deadline(subsetSave, 'ephemeral font-subset-failed fallback')
+        assert.equal(saved.data.byteLength > 0, true)
+        assert.equal(errEphemeral.terminated, true)
+      } finally {
+        subsetClient.dispose()
+      }
+    }
+    for (const code of ['pdf-too-large'] as const) {
       const errClient = new MuPdfWorkerClient(`ephemeral-err-${code}`)
       const errLive = WorkerPort.latest!
       try {
@@ -1841,6 +2031,100 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
   }
 }
 
+async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promise<void> {
+  // Case B: cancelRenders + immediate dispose() parks healthy worker; warm pool must drain late ImageBitmap
+  // responses and detach the idle listener once the worker is re-acquired.
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+  const originalImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'ImageBitmap')
+  class FakeImageBitmap {
+    closed = 0
+    constructor(readonly width: number, readonly height: number) {}
+    close(): void {
+      this.closed += 1
+    }
+  }
+  Object.defineProperty(globalThis, 'ImageBitmap', { value: FakeImageBitmap, configurable: true })
+  try {
+    const firstClient = MuPdfWorkerClient.acquire('warm-drain-doc-1')
+    const sharedWorker = WorkerPort.latest!
+    const canceledRender = assert.rejects(firstClient.render(0, 120, 0), matchesCode('render-superseded'))
+    const canceledReq = sharedWorker.requestAt(0)
+    assert.equal(canceledReq.type, 'render')
+    firstClient.cancelRenders({ keepPages: [5] })
+    await canceledRender
+    firstClient.dispose()
+    assert.equal(sharedWorker.terminated, false, 'pooled healthy worker should enter warm pool')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'warm pool should hold the recycled worker')
+
+    // Deliver a late render response while the worker is parked idle in the warm pool.
+    const lateBitmap = new FakeImageBitmap(16, 16)
+    sharedWorker.reply(canceledReq, { pageIndex: 0, width: 16, height: 16, bitmap: lateBitmap })
+    assert.equal(lateBitmap.closed, 1, 'warm pool idle listener must close late in-flight ImageBitmap once')
+
+    // Re-acquire the warm worker: idle listener must be detached so active bitmaps stay open.
+    const secondClient = MuPdfWorkerClient.acquire('warm-drain-doc-2')
+    try {
+      const activeRender = secondClient.render(0, 120, 0)
+      const activeReq = sharedWorker.requests[sharedWorker.requests.length - 1]
+      assert.ok(activeReq && activeReq.type === 'render')
+      const activeBitmap = new FakeImageBitmap(32, 32)
+      sharedWorker.reply(activeReq, { pageIndex: 0, width: 32, height: 32, bitmap: activeBitmap })
+      const rendered = await deadline(activeRender, 'reacquired warm worker render')
+      assert.equal(rendered.bitmap, activeBitmap as unknown as ImageBitmap)
+      assert.equal(activeBitmap.closed, 0, 'active session ImageBitmap must not be closed by detached idle listener')
+    } finally {
+      secondClient.dispose()
+    }
+  } finally {
+    MuPdfWorkerClient.clearWarmPool()
+    if (originalImageBitmap) Object.defineProperty(globalThis, 'ImageBitmap', originalImageBitmap)
+    else Reflect.deleteProperty(globalThis, 'ImageBitmap')
+  }
+
+  // Case C: Recovering from a timeout (and receiving late mutations) must clear textLayerCache
+  // before recovery listeners fire so subsequent loadTextLayer issues a fresh worker request.
+  const recoveryClient = new MuPdfWorkerClient('timeout-recovery-text-cache')
+  const recoveryWorker = workerFor(recoveryClient)
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const initialLayerPromise = recoveryClient.loadTextLayer(0)
+    const initialLayerReq = recoveryWorker.requestAt(0)
+    assert.equal(initialLayerReq.type, 'loadTextLayer')
+    recoveryWorker.reply(initialLayerReq, textLayer(0, 'stale cached text'))
+    assert.equal((await initialLayerPromise).lines[0]?.text, 'stale cached text')
+    assert.equal(recoveryClient.loadTextLayer(0), initialLayerPromise, 'textLayerCache should hit before timeout')
+    assert.equal(recoveryWorker.requests.length, 1)
+
+    let requestCountInRecoveredCallback = -1
+    const refreshedInRecoveredCallback: { promise?: Promise<PdfTextLayer> } = {}
+    recoveryClient.onRecovered(() => {
+      refreshedInRecoveredCallback.promise = recoveryClient.loadTextLayer(0)
+      requestCountInRecoveredCallback = recoveryWorker.requests.length
+    })
+
+    const timedOutMutation = assert.rejects(recoveryClient.upsertText(annotation), matchesCode('request-timeout'))
+    const mutationReq = recoveryWorker.requestAt(1)
+    assert.equal(mutationReq.type, 'upsertText')
+    mock.timers.tick(120_000)
+    await timedOutMutation
+    assert.equal(recoveryClient.isDegraded, true)
+
+    recoveryWorker.reply(mutationReq, pendingResult(true, [annotation]))
+    assert.equal(recoveryClient.isDegraded, false)
+    assert.equal(requestCountInRecoveredCallback, 3, 'loadTextLayer inside onRecovered must dispatch a new worker request')
+    assert.ok(refreshedInRecoveredCallback.promise, 'expected refreshed text layer promise in onRecovered')
+    assert.notEqual(refreshedInRecoveredCallback.promise, initialLayerPromise)
+    const refreshedReq = recoveryWorker.requestAt(2)
+    assert.equal(refreshedReq.type, 'loadTextLayer')
+    recoveryWorker.reply(refreshedReq, textLayer(0, 'fresh post-recovery text'))
+    assert.equal((await refreshedInRecoveredCallback.promise).lines[0]?.text, 'fresh post-recovery text')
+  } finally {
+    recoveryClient.dispose()
+    mock.timers.reset()
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -1850,9 +2134,11 @@ async function main(): Promise<void> {
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
     await ephemeralSaveWorkerFallbackAndTelemetry()
+    await warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache()
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await verifyPdfBatchReplaceAndSaveQueue()
+    await verifyPdfBatchFontRetryAndEmptyDelete()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()

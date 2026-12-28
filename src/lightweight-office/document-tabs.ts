@@ -33,6 +33,13 @@ export function tabIndexByOffset(
   return (currentIndex + offset + length) % length
 }
 
+function findTabIndex<T extends DocumentTabBase>(tabs: readonly T[], id: string): number {
+  for (let i = 0; i < tabs.length; i++) {
+    if (tabs[i].id === id) return i
+  }
+  return -1
+}
+
 /**
  * Calculate horizontal translation for tab displacement animation during drag-and-drop reordering.
  * When dragging a tab across others, unaffected tabs remain at 0, while tabs between from and to
@@ -46,26 +53,25 @@ export function getTabTransformX<T extends DocumentTabBase>(
   tabs: readonly T[],
   tabWidths: Record<string, number>,
   gap = 4,
+  precomputedFromIndex?: number,
+  precomputedTargetIndex?: number,
 ): number {
   if (!draggingId || !dropTargetId || draggingId === dropTargetId) return 0
-  const fromIndex = tabs.findIndex((t) => t.id === draggingId)
-  const targetIndex = tabs.findIndex((t) => t.id === dropTargetId)
-  if (fromIndex === -1 || targetIndex === -1) return 0
-
   // The dragged tab itself doesn't translate horizontally in the track because the user is holding it
   if (tabId === draggingId) return 0
-
-  const draggedWidth = (tabWidths[draggingId] || 120) + gap
+  const fromIndex = precomputedFromIndex ?? findTabIndex(tabs, draggingId)
+  const targetIndex = precomputedTargetIndex ?? findTabIndex(tabs, dropTargetId)
+  if (fromIndex === -1 || targetIndex === -1) return 0
 
   if (fromIndex < targetIndex) {
     // Dragging forward (to the right): tabs between fromIndex and targetIndex shift left
     if (tabIndex > fromIndex && tabIndex <= targetIndex) {
-      return -draggedWidth
+      return -((tabWidths[draggingId] || 120) + gap)
     }
   } else if (fromIndex > targetIndex) {
     // Dragging backward (to the left): tabs between targetIndex and fromIndex shift right
     if (tabIndex >= targetIndex && tabIndex < fromIndex) {
-      return draggedWidth
+      return (tabWidths[draggingId] || 120) + gap
     }
   }
 

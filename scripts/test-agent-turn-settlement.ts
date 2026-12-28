@@ -1,20 +1,30 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   createStopIntentLatch,
   formatInvocationStreamKey,
+  hasNewSettledMessage,
   parseStreamOperationKey,
   persistedMessages,
+  prepareRetryHistory,
   resolveAgentError,
   resolveTaskStatusTone,
+  restoreFailedDraftToStore,
   settleSingleAgentTurn,
   type TaskStatusTone,
 } from '../src/lib/agent-turn-settlement'
 import { t } from '../src/lib/i18n/translate'
-import { useAgentStore } from '../src/stores/agent.store'
-import type { ChatMessage } from '../src/types/agent'
-import type { ConversationMessage } from '../src/types/generated'
+import { summarizeSessionCacheKey } from '../src/lib/agent-session-cache'
+import {
+  MAX_MESSAGES_PER_AGENT,
+  resolveMessagesForConversationSave,
+  useAgentStore,
+} from '../src/stores/agent.store'
+import type { AgentAttachment, ChatMessage } from '../src/types/agent'
+import type { ConversationMessage, ConversationRecord } from '../src/types/generated'
 
 const labels = {
   stopped: t('codeEditor.stopDebug'),
@@ -30,9 +40,16 @@ function resetStore(): void {
   state.setIsStopping(false)
   state.setActiveRunId(null)
   state.setTaskStatus('')
+  state.clearLastRetryableRequest()
   state.clearCollaborationEvents()
   for (const agentId of Object.keys(state.messages)) {
     state.clearMessages(agentId)
+  }
+  for (const agentId of Object.keys(state.drafts)) {
+    state.setDraft(agentId, '')
+  }
+  for (const agentId of Object.keys(state.attachmentDrafts)) {
+    state.clearDraftAttachments(agentId)
   }
 }
 
@@ -191,6 +208,203 @@ async function testPreTokenFailureLeavesNoEmptyAssistantBubble(): Promise<void> 
   assert.equal(persistedSnapshots.length, 0, 'no extra persist write needed when no assistant text arrived')
   assert.equal(useAgentStore.getState().taskStatusTone, 'error')
   assert.equal(useAgentStore.getState().taskStatusRetryable, false)
+}
+
+async function testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderHistory(): Promise<void> {
+  for (const initialCount of [MAX_MESSAGES_PER_AGENT - 1, MAX_MESSAGES_PER_AGENT]) {
+    resetStore()
+    const store = useAgentStore.getState()
+    const agentId = 'writer'
+    const conversationId = `conv-cap-${initialCount}`
+    const runId = `run-cap-fail-${initialCount}`
+
+    const initialMessages: ChatMessage[] = Array.from({ length: initialCount }, (_, i) => ({
+      id: `hist-${initialCount}-${i}`,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `history-${i}`,
+      timestamp: 10_000 + i,
+    }))
+    let diskMessages: ConversationMessage[] = initialMessages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      timestamp: m.timestamp,
+    }))
+    const buildDiskRecord = (): ConversationRecord => ({
+      summary: {
+        id: conversationId,
+        title: `Cap ${initialCount}`,
+        source: 'native',
+        createdAt: 10_000,
+        updatedAt: 20_000,
+        messageCount: diskMessages.length,
+        importedMessageCount: 0,
+        archived: false,
+        sourceSize: 0,
+        sourceModifiedAt: 0,
+      },
+      messages: diskMessages.map((m) => ({ ...m })),
+    })
+
+    store.loadConversation(agentId, buildDiskRecord())
+    assert.equal((useAgentStore.getState().messages[agentId] || []).length, initialCount)
+
+    const userMessage: ChatMessage = {
+      id: `user-cap-${initialCount}`,
+      role: 'user',
+      content: `question-at-${initialCount}`,
+      timestamp: 30_000,
+    }
+    const history = [...(useAgentStore.getState().messages[agentId] || []), userMessage]
+    store.addMessage(agentId, userMessage)
+    store.setIsRunning(true)
+    store.setActiveRunId(runId)
+
+    const persistConversation = async (cid: string, msgs: ChatMessage[]) => {
+      const merged = await resolveMessagesForConversationSave(
+        cid,
+        persistedMessages(msgs),
+        {
+          isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
+          getConversation: async () => buildDiskRecord(),
+        },
+      )
+      diskMessages = merged
+      return merged
+    }
+
+    const initialPersist = persistConversation(conversationId, history)
+    let failedPersistCalls = 0
+
+    const outcome = await settleSingleAgentTurn({
+      agentId,
+      conversationId,
+      runId,
+      history,
+      initialPersist,
+      executeChat: async () => {
+        useAgentStore.getState().appendAssistantStream(
+          agentId,
+          parseStreamOperationKey(`stream:${agentId}:tok-cap-${initialCount}:0`, runId),
+          runId,
+          `Partial reply at ${initialCount}`,
+        )
+        throw new Error(JSON.stringify({
+          code: 'provider-timeout',
+          messageKey: 'errors.provider-timeout',
+          message: 'timed out',
+          retryable: true,
+        }))
+      },
+      isStopLatched: () => false,
+      flushPendingStreamDeltas: () => {},
+      completeAssistantStream: store.completeAssistantStream,
+      settleStreamingMessages: store.settleStreamingMessages,
+      getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+      persistConversation: async (cid, msgs) => {
+        failedPersistCalls++
+        return persistConversation(cid, msgs)
+      },
+      setTaskStatus: store.setTaskStatus,
+      labels,
+    })
+
+    assert.equal(outcome.kind, 'failed')
+    assert.equal(
+      failedPersistCalls,
+      1,
+      `mid-stream failure at ${initialCount} messages must persist non-empty partial reply even when memory is capped at ${MAX_MESSAGES_PER_AGENT}`,
+    )
+
+    const memoryMessages = useAgentStore.getState().messages[agentId] || []
+    assert.equal(memoryMessages.length, MAX_MESSAGES_PER_AGENT, 'in-memory cap must remain unchanged')
+    assert.equal(memoryMessages[memoryMessages.length - 1]?.content, `Partial reply at ${initialCount}`)
+    assert.equal(memoryMessages[memoryMessages.length - 1]?.streamingRunId, undefined)
+
+    assert.equal(
+      diskMessages.length,
+      initialCount + 2,
+      `on-disk conversation at ${initialCount} must preserve all older messages plus new user turn and partial reply`,
+    )
+    assert.equal(diskMessages[0]?.content, 'history-0', 'earliest trimmed history message must remain preserved on disk')
+    assert.equal(diskMessages[diskMessages.length - 2]?.content, `question-at-${initialCount}`)
+    assert.equal(diskMessages[diskMessages.length - 1]?.role, 'assistant')
+    assert.equal(diskMessages[diskMessages.length - 1]?.content, `Partial reply at ${initialCount}`)
+  }
+
+  // Pre-token / whitespace-only failure at 200-message cap must NOT execute a redundant persist call
+  for (const delta of [null, '   '] as const) {
+    resetStore()
+    const store = useAgentStore.getState()
+    const agentId = 'writer'
+    const conversationId = `conv-cap-empty-${delta === null ? 'none' : 'ws'}`
+    const runId = `run-cap-empty-${delta === null ? 'none' : 'ws'}`
+    store.loadConversation(agentId, {
+      summary: {
+        id: conversationId,
+        title: 'Cap 200 Empty',
+        source: 'native',
+        createdAt: 10_000,
+        updatedAt: 20_000,
+        messageCount: MAX_MESSAGES_PER_AGENT,
+        importedMessageCount: 0,
+        archived: false,
+        sourceSize: 0,
+        sourceModifiedAt: 0,
+      },
+      messages: Array.from({ length: MAX_MESSAGES_PER_AGENT }, (_, i) => ({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `history-${i}`,
+        timestamp: 10_000 + i,
+      })),
+    })
+    const userMessage: ChatMessage = {
+      id: `user-empty-${runId}`,
+      role: 'user',
+      content: 'question without reply',
+      timestamp: 30_000,
+    }
+    const history = [...(useAgentStore.getState().messages[agentId] || []), userMessage]
+    store.addMessage(agentId, userMessage)
+    store.setIsRunning(true)
+    store.setActiveRunId(runId)
+
+    let failedPersistCalls = 0
+    const outcome = await settleSingleAgentTurn({
+      agentId,
+      conversationId,
+      runId,
+      history,
+      initialPersist: Promise.resolve(),
+      executeChat: async () => {
+        if (delta !== null) {
+          useAgentStore.getState().appendAssistantStream(
+            agentId,
+            parseStreamOperationKey(`stream:${agentId}:tok-ws:0`, runId),
+            runId,
+            delta,
+          )
+        }
+        throw new Error('network down before first token')
+      },
+      isStopLatched: () => false,
+      flushPendingStreamDeltas: () => {},
+      completeAssistantStream: store.completeAssistantStream,
+      settleStreamingMessages: store.settleStreamingMessages,
+      getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+      persistConversation: async () => {
+        failedPersistCalls++
+      },
+      setTaskStatus: store.setTaskStatus,
+      labels,
+    })
+
+    assert.equal(outcome.kind, 'failed')
+    assert.equal(
+      failedPersistCalls,
+      0,
+      `pre-token failure at 200-message cap (delta=${JSON.stringify(delta)}) must not issue redundant persistConversation`,
+    )
+  }
 }
 
 async function testStopVsFailureRacePersistsPartialOutput(): Promise<void> {
@@ -362,6 +576,9 @@ async function testTaskStatusToneRendering(): Promise<void> {
       isRunning: boolean
       tone?: TaskStatusTone
       retryable?: boolean
+      onRetry?: () => void
+      onRestoreDraft?: () => void
+      disabled?: boolean
     }>
   }
 
@@ -401,8 +618,23 @@ async function testTaskStatusToneRendering(): Promise<void> {
   )
   assert.match(retryableErrorHtml, /data-status-tone="error"/)
   assert.match(retryableErrorHtml, /text-destructive/)
-  assert.match(retryableErrorHtml, /data-testid="task-status-retryable"/)
+  assert.match(retryableErrorHtml, /<span[^>]*data-testid="task-status-retryable"/)
+  assert.doesNotMatch(retryableErrorHtml, /<button[^>]*data-testid="task-status-retryable"/)
+  assert.doesNotMatch(retryableErrorHtml, /data-testid="task-status-restore-draft"/)
   assert.doesNotMatch(retryableErrorHtml, /text-emerald-500/)
+
+  const interactiveRetryHtml = renderToStaticMarkup(
+    React.createElement(TaskStatus, {
+      status: 'Request failed: timed out',
+      isRunning: false,
+      tone: 'error',
+      retryable: true,
+      onRetry: () => {},
+      onRestoreDraft: () => {},
+    }),
+  )
+  assert.match(interactiveRetryHtml, /<button[^>]*type="button"[^>]*data-testid="task-status-retryable"/)
+  assert.match(interactiveRetryHtml, /<button[^>]*type="button"[^>]*data-testid="task-status-restore-draft"/)
 
   const nonRetryableErrorHtml = renderToStaticMarkup(
     React.createElement(TaskStatus, {
@@ -502,13 +734,196 @@ function testColonAgentIdStreamKeyParsingAndConcurrentBubbles(): void {
   )
 }
 
+function testPersistedMessagesAndLoadConversationPreserveCacheMetadata(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'gemini-agent'
+  const originalMessages: ChatMessage[] = [
+    { id: 'u1', role: 'user', content: 'First prompt', timestamp: 1_700_000_000_001 },
+    {
+      id: 'a1',
+      role: 'assistant',
+      content: 'First reply (zero-hit miss)',
+      timestamp: 1_700_000_000_002,
+      providerId: 'google',
+      model: 'gemini-2.5-pro',
+      cacheUsage: {
+        measured: true,
+        requests: 1,
+        promptTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheMissTokens: 10_000,
+        cacheWriteTokens: 0,
+        completionTokens: 200,
+        reasoningTokens: 0,
+        totalTokens: 10_200,
+        hitRate: 0,
+      },
+    },
+    { id: 'u2', role: 'user', content: 'Second prompt', timestamp: 1_700_000_000_003 },
+    {
+      id: 'a2',
+      role: 'assistant',
+      content: 'Second reply (cached)',
+      timestamp: 1_700_000_000_004,
+      providerId: 'google',
+      model: 'gemini-2.5-pro',
+      cacheUsage: {
+        measured: true,
+        requests: 1,
+        promptTokens: 12_000,
+        cacheReadTokens: 9_500,
+        cacheMissTokens: 2_500,
+        cacheWriteTokens: 0,
+        completionTokens: 250,
+        reasoningTokens: 0,
+        totalTokens: 12_250,
+        hitRate: 9_500 / 12_000,
+      },
+    },
+  ]
+
+  const scope = { providerId: 'google', model: 'gemini-2.5-pro' }
+  const keyBefore = summarizeSessionCacheKey(originalMessages, scope)
+  assert.equal(keyBefore, '9500|0|12500|2')
+
+  const saved = persistedMessages(originalMessages)
+  assert.equal(saved.length, 4)
+  assert.equal(saved[1].providerId, 'google')
+  assert.equal(saved[1].model, 'gemini-2.5-pro')
+  assert.deepEqual(saved[1].cacheUsage, originalMessages[1].cacheUsage)
+  assert.equal(saved[3].providerId, 'google')
+  assert.equal(saved[3].model, 'gemini-2.5-pro')
+  assert.deepEqual(saved[3].cacheUsage, originalMessages[3].cacheUsage)
+
+  store.loadConversation(agentId, {
+    summary: {
+      id: 'conv-gemini-roundtrip',
+      title: 'Gemini cache roundtrip',
+      source: 'native',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_004,
+      messageCount: saved.length,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+    },
+    messages: saved,
+  })
+
+  const reloaded = useAgentStore.getState().messages[agentId] || []
+  assert.equal(reloaded.length, 4)
+  assert.equal(reloaded[1].providerId, 'google')
+  assert.equal(reloaded[1].model, 'gemini-2.5-pro')
+  assert.deepEqual(reloaded[1].cacheUsage, originalMessages[1].cacheUsage)
+  assert.equal(summarizeSessionCacheKey(reloaded, scope), keyBefore)
+
+  // Legacy conversation without cacheUsage, providerId, model loads cleanly
+  store.loadConversation(agentId, {
+    summary: {
+      id: 'conv-legacy',
+      title: 'Legacy',
+      source: 'native',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_001,
+      messageCount: 1,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+    },
+    messages: [{ role: 'assistant', content: 'Old message', timestamp: 1_700_000_000_001 }],
+  })
+  const legacyLoaded = useAgentStore.getState().messages[agentId] || []
+  assert.equal(legacyLoaded.length, 1)
+  assert.equal(legacyLoaded[0].cacheUsage, undefined)
+  assert.equal(legacyLoaded[0].providerId, undefined)
+  assert.equal(legacyLoaded[0].model, undefined)
+  assert.equal(summarizeSessionCacheKey(legacyLoaded, scope), '')
+}
+
+async function testRetryableRecoveryAuditFixesAndHasNewSettledMessage(): Promise<void> {
+  // #500: hasNewSettledMessage handles capped tail replacement and unchanged user tail.
+  assert.equal(hasNewSettledMessage([], [{ id: 'u1', role: 'user', content: 'hi', timestamp: 1 }]), false)
+  assert.equal(
+    hasNewSettledMessage(
+      [{ id: 'a1', role: 'assistant', content: 'updated', timestamp: 2 }],
+      [{ id: 'a1', role: 'assistant', content: 'initial', timestamp: 2 }],
+    ),
+    true,
+  )
+  assert.equal(
+    hasNewSettledMessage(
+      [{ role: 'user', content: 'hi', timestamp: 1 }],
+      [{ role: 'user', content: 'hi', timestamp: 1 }],
+    ),
+    false,
+  )
+
+  // #672 Audit Fix 1: prepareRetryHistory strips trailing non-empty partial assistant message.
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'writer'
+  const convId = store.ensureConversationId(agentId)
+  const attachment: AgentAttachment = { path: '/tmp/doc.docx', grantId: 'g1', name: 'doc.docx', source: 'picker' }
+  const userMsg: ChatMessage = { id: 'u-retry', role: 'user', content: 'Original prompt', attachments: [attachment], timestamp: 1 }
+  const partialAssistant: ChatMessage = { id: 'a-partial', role: 'assistant', content: 'Half-written partial...', timestamp: 2 }
+  store.addMessage(agentId, userMsg)
+  store.addMessage(agentId, partialAssistant)
+  const prepared = prepareRetryHistory(useAgentStore.getState().messages[agentId] || [], userMsg.id!)
+  assert.equal(prepared.reused, true)
+  assert.equal(prepared.removedCount, 1)
+  assert.equal(prepared.history.length, 1)
+  assert.equal(prepared.history[0].role, 'user')
+
+  // #672 Audit Fix 2: restoreFailedDraftToStore + markRetryableDraftRestored + edited retry override + draft clear.
+  store.setTaskStatus('Request failed: timeout', 'error', { retryable: true })
+  store.setLastRetryableRequest({
+    kind: 'single', agentId, conversationId: convId, userMessageId: userMsg.id!, content: 'Original prompt', attachments: [attachment],
+  })
+  restoreFailedDraftToStore(useAgentStore.getState(), agentId, 'Original prompt', [attachment])
+  store.markRetryableDraftRestored()
+  const retryReq = useAgentStore.getState().lastRetryableRequest
+  assert.equal(retryReq?.kind, 'single')
+  assert.equal(retryReq?.kind === 'single' ? retryReq.draftRestored : false, true)
+  const edited = prepareRetryHistory(useAgentStore.getState().messages[agentId] || [], userMsg.id!, { content: 'Edited prompt', attachments: [attachment] })
+  assert.equal(edited.history.length, 1)
+  assert.equal(edited.history[0].content, 'Edited prompt')
+  store.replaceAgentMessages(agentId, edited.history)
+  assert.equal((useAgentStore.getState().messages[agentId] || []).length, 1)
+  assert.equal((useAgentStore.getState().messages[agentId] || [])[0].content, 'Edited prompt')
+
+  // Cleanup triggers & collaboration sidebar mount checks.
+  store.setTaskStatus('Fatal error', 'error', { retryable: false })
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null)
+  store.setTaskStatus('Collab failed', 'error', { retryable: true })
+  store.setLastRetryableRequest({ kind: 'collaboration', task: 'Review', agentIds: ['writer', 'reviewer'], rootAgentId: 'writer', mode: 'directed' })
+  store.clearMessages(agentId)
+  assert.equal(useAgentStore.getState().lastRetryableRequest?.kind, 'collaboration')
+  store.setTaskStatus('')
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null)
+
+  const sidebarSrc = readFileSync(path.resolve(process.cwd(), 'src/components/agent/AgentSidebar.tsx'), 'utf8')
+  const collabBranchStart = sidebarSrc.indexOf('{collaborationMode ? (')
+  const collabBranchEnd = sidebarSrc.indexOf(') : (', collabBranchStart)
+  const collabBranch = sidebarSrc.slice(collabBranchStart, collabBranchEnd)
+  assert.match(collabBranch, /<TaskStatus\b/)
+  assert.match(collabBranch, /onRetry=\{canRetryCollaboration \? handleRetryCollaboration : undefined\}/)
+  assert.match(sidebarSrc, /markRetryableDraftRestored\(\)/)
+  assert.match(sidebarSrc, /clearDraftOnStart:\s*true/)
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
+  await testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderHistory()
   await testStopVsFailureRacePersistsPartialOutput()
   await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
   await testTaskStatusToneRendering()
   testColonAgentIdStreamKeyParsingAndConcurrentBubbles()
+  testPersistedMessagesAndLoadConversationPreserveCacheMetadata()
+  await testRetryableRecoveryAuditFixesAndHasNewSettledMessage()
   console.log('PASS agent turn settlement & stream key parsing tests')
 }
 

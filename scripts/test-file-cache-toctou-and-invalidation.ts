@@ -19,8 +19,11 @@ import {
   readFileBuffer,
   readFileBytes,
   readPresentationBuffer,
+  readPresentationBytes,
   readSpreadsheetBuffer,
+  readSpreadsheetBytes,
   readWordBuffer,
+  readWordBytes,
   saveFileBuffer,
 } from '../src/lightweight-office/utils/file-io'
 import {
@@ -54,6 +57,17 @@ function filledBytes(length: number, fill: number): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(new ArrayBuffer(length))
   bytes.fill(fill)
   return bytes
+}
+
+function prefixedSubarray(
+  prefixLength: number,
+  payloadLength: number,
+  fill: number,
+): Uint8Array<ArrayBuffer> {
+  const backing = new Uint8Array(new ArrayBuffer(prefixLength + payloadLength))
+  backing.fill(0xaa, 0, prefixLength)
+  backing.fill(fill, prefixLength)
+  return backing.subarray(prefixLength)
 }
 
 async function testToctouAcrossAllReaders(): Promise<void> {
@@ -507,9 +521,151 @@ function testSourceGuardsAndNoCircularImports(): void {
   )
 }
 
+async function testNonZeroByteOffsetViews(): Promise<void> {
+  const prevStat = desktopApi.files.stat
+  const prevReadFile = desktopApi.documents.readFile
+  const prevPrepareWord = desktopApi.documents.prepareWord
+  const prevPreparePresentation = desktopApi.documents.preparePresentation
+  const prevPrepareSpreadsheet = desktopApi.documents.prepareSpreadsheet
+  const prevSaveBinary = desktopApi.documents.saveBinary
+
+  try {
+    clearPreparedFileCache()
+    const prefix = 64
+    const payloadSize = 2048
+    const stat = makeStat(payloadSize, 1700000300000)
+    const rawSubarray = prefixedSubarray(prefix, payloadSize, 0x31)
+    const wordSubarray = prefixedSubarray(prefix, payloadSize, 0x32)
+    const pptSubarray = prefixedSubarray(prefix, payloadSize, 0x33)
+    const xlsxSubarray = prefixedSubarray(prefix, payloadSize, 0x34)
+
+    desktopApi.files.stat = async () => stat
+    desktopApi.documents.readFile = async () => rawSubarray
+    desktopApi.documents.prepareWord = async () => ({
+      data: wordSubarray,
+      encoding: 'binary',
+      convertedFromLegacy: false,
+      converter: null,
+      nativeConversionFailed: false,
+      normalizedLegacyImageCount: 0,
+      normalizedTableCount: 0,
+      removedUnderlineRunCount: 0,
+    })
+    desktopApi.documents.preparePresentation = async () => ({
+      data: pptSubarray,
+      encoding: 'binary',
+      convertedFromLegacy: false,
+      converter: null,
+      normalizedWmfCount: 0,
+    })
+    desktopApi.documents.prepareSpreadsheet = async () => xlsxSubarray
+
+    const fileView = await readFileBytes('/tmp/subarray-view.bin')
+    assert.equal(fileView.buffer, rawSubarray.buffer)
+    assert.equal(fileView.byteOffset, prefix)
+    assert.equal(fileView.byteLength, payloadSize)
+    assert.equal(getPreparedFileCacheStats().bytes, payloadSize)
+
+    const wordView = await readWordBytes('/tmp/subarray-view.docx')
+    assert.equal(wordView.buffer, wordSubarray.buffer)
+    assert.equal(wordView.byteOffset, prefix)
+    assert.equal(getPreparedFileCacheStats().bytes, payloadSize * 2)
+
+    const pptView = await readPresentationBytes('/tmp/subarray-view.pptx')
+    assert.equal(pptView.buffer, pptSubarray.buffer)
+    assert.equal(pptView.byteOffset, prefix)
+    assert.equal(getPreparedFileCacheStats().bytes, payloadSize * 3)
+
+    const xlsxView = await readSpreadsheetBytes('/tmp/subarray-view.xlsx')
+    assert.equal(xlsxView.buffer, xlsxSubarray.buffer)
+    assert.equal(xlsxView.byteOffset, prefix)
+    assert.equal(getPreparedFileCacheStats().bytes, payloadSize * 4)
+
+    const clonedXlsx = await readSpreadsheetBytes('/tmp/subarray-view.xlsx', { clone: true })
+    assert.equal(clonedXlsx.byteOffset, 0)
+    assert.notEqual(clonedXlsx.buffer, xlsxSubarray.buffer)
+    clonedXlsx[0] = 0xfe
+    assert.equal(xlsxSubarray[0], 0x34)
+    assert.equal(new Uint8Array(xlsxSubarray.buffer)[0], 0xaa)
+
+    // 2. Raw size mismatch guard checks payload.byteLength (not backing buffer.byteLength).
+    clearPreparedFileCache()
+    desktopApi.files.stat = async () => makeStat(prefix + payloadSize, 1700000301000)
+    desktopApi.documents.readFile = async () => prefixedSubarray(prefix, payloadSize, 0x41)
+    const mismatchedSubarray = await readFileBytes('/tmp/subarray-size-mismatch.bin')
+    assert.equal(mismatchedSubarray.byteLength, payloadSize)
+    assert.equal(getPreparedFileCacheStats().entries, 0)
+
+    // 3. TOCTOU drift skips caching for non-zero byteOffset subarray views.
+    clearPreparedFileCache()
+    let toctouStatIdx = 0
+    let toctouReads = 0
+    const toctouStats = [
+      makeStat(payloadSize, 1700000302000),
+      makeStat(payloadSize, 1700000303000),
+      makeStat(payloadSize, 1700000303000),
+      makeStat(payloadSize, 1700000303000),
+    ]
+    desktopApi.files.stat = async () => toctouStats[Math.min(toctouStatIdx++, toctouStats.length - 1)]!
+    desktopApi.documents.prepareSpreadsheet = async () => {
+      toctouReads += 1
+      return toctouReads === 1
+        ? prefixedSubarray(prefix, payloadSize, 0x51)
+        : prefixedSubarray(prefix, payloadSize, 0x52)
+    }
+    const staleXlsx = await readSpreadsheetBytes('/tmp/subarray-toctou.xlsx')
+    assert.equal(staleXlsx[0], 0x51)
+    assert.equal(getPreparedFileCacheStats().entries, 0)
+    const freshXlsx = await readSpreadsheetBytes('/tmp/subarray-toctou.xlsx')
+    assert.equal(toctouReads, 2)
+    assert.equal(freshXlsx[0], 0x52)
+    assert.equal(getPreparedFileCacheStats().bytes, payloadSize)
+
+    // 4. saveFileBuffer accepts a non-zero byteOffset Uint8Array directly and invalidates cache.
+    let savedView: Uint8Array | null = null
+    desktopApi.documents.saveBinary = async (_path, data) => {
+      savedView = data as Uint8Array
+      return { success: true }
+    }
+    const writeSubarray = prefixedSubarray(16, 128, 0x66)
+    await saveFileBuffer('/tmp/subarray-toctou.xlsx', writeSubarray)
+    assert.equal(savedView, writeSubarray)
+    assert.equal(getPreparedFileCacheStats().entries, 0)
+
+    // 5. Detached backing ArrayBuffer invalidates cached subarray view on next read.
+    clearPreparedFileCache()
+    const detachStat = makeStat(payloadSize, 1700000304000)
+    const detachableBacking = new ArrayBuffer(prefix + payloadSize)
+    const detachableView = new Uint8Array(detachableBacking, prefix, payloadSize)
+    detachableView.fill(0x71)
+    let detachReads = 0
+    desktopApi.files.stat = async () => detachStat
+    desktopApi.documents.readFile = async () => {
+      detachReads += 1
+      return detachReads === 1 ? detachableView : prefixedSubarray(prefix, payloadSize, 0x72)
+    }
+    const firstDetachRead = await readFileBytes('/tmp/subarray-detach.bin')
+    assert.equal(firstDetachRead[0], 0x71)
+    structuredClone(detachableBacking, { transfer: [detachableBacking] })
+    const afterDetachRead = await readFileBytes('/tmp/subarray-detach.bin')
+    assert.equal(detachReads, 2)
+    assert.equal(afterDetachRead[0], 0x72)
+    assert.equal(getPreparedFileCacheStats().bytes, payloadSize)
+  } finally {
+    desktopApi.files.stat = prevStat
+    desktopApi.documents.readFile = prevReadFile
+    desktopApi.documents.prepareWord = prevPrepareWord
+    desktopApi.documents.preparePresentation = prevPreparePresentation
+    desktopApi.documents.prepareSpreadsheet = prevPrepareSpreadsheet
+    desktopApi.documents.saveBinary = prevSaveBinary
+    clearPreparedFileCache()
+  }
+}
+
 async function main(): Promise<void> {
   await testToctouAcrossAllReaders()
   await testMutationsAndPdfSaveInvalidation()
+  await testNonZeroByteOffsetViews()
   await runFiveTrialABBenchmark()
   testSourceGuardsAndNoCircularImports()
   console.log('File cache TOCTOU and mutation invalidation tests passed (5-trial A/B: 0 stale hits, 0.00 MiB retained)')
