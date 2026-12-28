@@ -36,6 +36,7 @@ export const DESKTOP_COMMANDS = {
     copyImageToClipboard: 'documents_write_png_clipboard',
     setCurrentFile: 'documents_set_current_file',
     setOpenFiles: 'documents_set_open_files',
+    evictIdleCaches: 'documents_evict_idle_caches',
   },
   agents: {
     list: 'agents_list',
@@ -81,6 +82,7 @@ export const DESKTOP_COMMANDS = {
     setLanguage: 'app_i18n_set_language',
     setTheme: 'app_theme_set',
     performMenuAction: 'app_menu_perform',
+    syncNativeMenuAccelerators: 'sync_native_menu_accelerators',
     minimize: 'app_window_minimize',
     maximize: 'app_window_toggle_maximize',
     newWindow: 'app_window_new',
@@ -98,5 +100,7 @@ export const DESKTOP_COMMANDS = {
     markStartupHealthy: 'app_startup_healthy',
     takeStartupFiles: 'app_take_startup_files',
     takeRecoveryNotices: 'app_take_recovery_notices',
+    dialogConfirm: 'app_dialog_confirm',
+    dialogAlert: 'app_dialog_alert',
   },
 } as const satisfies Record<string, Record<string, RegisteredDesktopCommand>>

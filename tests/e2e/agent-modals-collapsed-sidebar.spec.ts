@@ -16,6 +16,8 @@ interface MockAgentRecord {
 interface MockOptions {
   withConfiguredProvider?: boolean
   storageKey?: string
+  initialRightCollapsed?: boolean
+  modelDisplayName?: string
 }
 
 async function installCollapsedSidebarMock(
@@ -25,9 +27,21 @@ async function installCollapsedSidebarMock(
   const {
     withConfiguredProvider = true,
     storageKey = 'wae:test:collapsed-sidebar-agents',
+    initialRightCollapsed = false,
+    modelDisplayName = 'test-model',
   } = options
 
-  await page.addInitScript(({ configured, key }) => {
+  await page.addInitScript(({ configured, key, startRightCollapsed, displayModelName }) => {
+    if (startRightCollapsed) {
+      try {
+        window.localStorage.setItem(
+          'officeagentic-panel-collapsed',
+          JSON.stringify({ left: false, right: true }),
+        )
+      } catch {
+        // Ignore storage write errors in test mock.
+      }
+    }
     let callbackId = 0
     const channelCallbacks = new Map<number, (message: unknown) => void>()
 
@@ -82,6 +96,7 @@ async function installCollapsedSidebarMock(
     let agents = loadAgents()
     const savedCalls: MockAgentRecord[] = []
     const runTaskCalls: Array<Record<string, unknown>> = []
+    let providersListCalls = 0
 
     const providers = configured
       ? [{
@@ -92,7 +107,7 @@ async function installCollapsedSidebarMock(
           env: [],
           protocol: 'openaiCompatible',
           defaultModel: 'test-model',
-          models: [{ id: 'test-model', name: 'test-model' }],
+          models: [{ id: 'test-model', name: displayModelName }],
           isCustom: false,
           isLocal: true,
         }]
@@ -114,6 +129,7 @@ async function installCollapsedSidebarMock(
         getSavedCalls: () => savedCalls,
         getRunTaskCalls: () => runTaskCalls,
         getAgents: () => agents,
+        getProvidersListCalls: () => providersListCalls,
       },
       __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
       __TAURI_INTERNALS__: {
@@ -177,6 +193,7 @@ async function installCollapsedSidebarMock(
               return []
             }
             case 'providers_list':
+              providersListCalls += 1
               return providers
             case 'providers_auth_status':
               return {}
@@ -188,7 +205,12 @@ async function installCollapsedSidebarMock(
         },
       },
     })
-  }, { configured: withConfiguredProvider, key: storageKey })
+  }, {
+    configured: withConfiguredProvider,
+    key: storageKey,
+    startRightCollapsed: initialRightCollapsed,
+    displayModelName: modelDisplayName,
+  })
 }
 
 async function collapseRightSidebar(page: Page): Promise<void> {
@@ -355,5 +377,59 @@ test.describe('Agent modals when right sidebar is collapsed', () => {
       return mock.getSavedCalls()
     })
     expect(savedCalls).toHaveLength(0)
+  })
+
+  test('does not preload full provider catalog when right sidebar starts collapsed and loads on demand for CollaborationConfigDialog and AgentList', async ({ page }) => {
+    const getProvidersListCalls = () => page.evaluate(() => {
+      const mock = (window as unknown as {
+        __WAE_COLLAPSED_MODAL_MOCK__: { getProvidersListCalls: () => number }
+      }).__WAE_COLLAPSED_MODAL_MOCK__
+      return mock.getProvidersListCalls()
+    })
+
+    await installCollapsedSidebarMock(page, {
+      withConfiguredProvider: true,
+      storageKey: 'wae:test:collapsed-sidebar-lazy-catalog',
+      initialRightCollapsed: true,
+      modelDisplayName: 'Ollama Friendly Model',
+    })
+    await page.goto('/')
+
+    const rightPanel = page.locator('[data-panel="agent-assistant"]')
+    await expect(rightPanel).toHaveAttribute('data-collapsed', 'true')
+
+    // Wait beyond the legacy 2.5s-3.5s idle preload window and confirm no catalog IPC ran.
+    await page.waitForTimeout(4_000)
+    expect(await getProvidersListCalls()).toBe(0)
+
+    // Opening CollaborationConfigDialog while collapsed loads the catalog on demand and renders model/provider names.
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('app-menu:run-multi-agent'))
+    })
+    const collabDialog = await assertDialogPortaledAndInteractive(page)
+    await expect.poll(getProvidersListCalls).toBeGreaterThanOrEqual(1)
+    await expect(collabDialog).toContainText('Ollama Friendly Model')
+    await expect(collabDialog).toContainText('Ollama')
+
+    const cancelCollabButton = collabDialog.locator('div.border-t button[type="button"]')
+    await cancelCollabButton.click()
+    await expect(collabDialog).toHaveCount(0)
+
+    // Reload with a clean module cache while still collapsed, then expand sidebar and open AgentList dropdown.
+    await page.reload()
+    await expect(rightPanel).toHaveAttribute('data-collapsed', 'true')
+    expect(await getProvidersListCalls()).toBe(0)
+
+    const expandBtn = rightPanel.locator('[data-panel-collapsed-rail] button').first()
+    await expandBtn.click()
+    await expect(rightPanel).not.toHaveAttribute('data-collapsed', 'true')
+    expect(await getProvidersListCalls()).toBe(0)
+
+    await rightPanel.getByTestId('agent-selector-trigger').click()
+    const agentList = rightPanel.getByTestId('agent-selector-list')
+    await expect(agentList).toBeVisible()
+    await expect.poll(getProvidersListCalls).toBeGreaterThanOrEqual(1)
+    await expect(agentList).toContainText('Ollama Friendly Model')
+    await expect(agentList).toContainText('Ollama')
   })
 })

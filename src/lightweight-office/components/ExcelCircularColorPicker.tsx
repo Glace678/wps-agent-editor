@@ -1,6 +1,12 @@
 import { normalizeExcelToolbarColor } from '../utils/excel-color'
+import {
+  createLatestFrameCoalescer,
+  getCappedExcelDevicePixelRatio,
+} from '../utils/excel-viewport-lifecycle'
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 
 export interface RGB {
   r: number
@@ -259,6 +265,7 @@ export interface ExcelCircularColorPickerProps {
   onSelectColor?: (color: string) => void
   onConfirm?: (color: string) => void
   onReset?: () => void
+  onClose?: () => void
 }
 
 export function ExcelCircularColorPicker({
@@ -267,6 +274,7 @@ export function ExcelCircularColorPicker({
   onSelectColor,
   onConfirm,
   onReset,
+  onClose,
 }: ExcelCircularColorPickerProps) {
   const labels = useMemo(() => resolveColorPickerLabels(language), [language])
   const initialRgb = useMemo(() => {
@@ -311,7 +319,7 @@ export function ExcelCircularColorPicker({
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
-    const dpr = window.devicePixelRatio || 1
+    const dpr = getCappedExcelDevicePixelRatio()
     // Round to an integer backing size: a fractional dpr would otherwise make
     // canvas.width / createImageData / loop bounds / pixel index disagree.
     const pixelSize = Math.round(WHEEL_SIZE * dpr)
@@ -353,6 +361,11 @@ export function ExcelCircularColorPicker({
     }
 
     ctx.putImageData(imgData, 0, 0)
+
+    return () => {
+      canvas.width = 0
+      canvas.height = 0
+    }
   }, [])
 
   // Detach any in-flight window pointer listeners on unmount.
@@ -364,10 +377,9 @@ export function ExcelCircularColorPicker({
   }, [])
 
   // Handle color selection on the wheel
-  const handleWheelCoord = useCallback((clientX: number, clientY: number) => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
+  const handleWheelCoord = useCallback((clientX: number, clientY: number, cachedRect?: DOMRect | null) => {
+    const rect = cachedRect ?? canvasRef.current?.getBoundingClientRect()
+    if (!rect) return
     const cx = rect.left + rect.width / 2
     const cy = rect.top + rect.height / 2
     const dx = clientX - cx
@@ -389,10 +401,9 @@ export function ExcelCircularColorPicker({
   }, [])
 
   // Handle brightness slider interaction
-  const handleSliderCoord = useCallback((clientY: number) => {
-    const slider = sliderRef.current
-    if (!slider) return
-    const rect = slider.getBoundingClientRect()
+  const handleSliderCoord = useCallback((clientY: number, cachedRect?: DOMRect | null) => {
+    const rect = cachedRect ?? sliderRef.current?.getBoundingClientRect()
+    if (!rect || rect.height <= 0) return
     const y = clientY - rect.top
     const ratio = Math.max(0, Math.min(1, y / rect.height))
     const v = 1 - ratio
@@ -407,19 +418,42 @@ export function ExcelCircularColorPicker({
   const onWheelPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
+    wheelDetachRef.current?.()
+    wheelDetachRef.current = null
+    const rect = canvasRef.current?.getBoundingClientRect()
+    if (!rect) return
+
     isDraggingWheel.current = true
-    handleWheelCoord(event.clientX, event.clientY)
+    handleWheelCoord(event.clientX, event.clientY, rect)
+
+    const coalescer = createLatestFrameCoalescer<{ x: number; y: number }>({
+      commit: ({ x, y }) => {
+        handleWheelCoord(x, y, rect)
+      },
+    })
 
     const onPointerMove = (e: PointerEvent) => {
       if (!isDraggingWheel.current) return
       e.preventDefault()
       e.stopPropagation()
-      handleWheelCoord(e.clientX, e.clientY)
+      coalescer.schedule({ x: e.clientX, y: e.clientY })
     }
 
     const onPointerUp = (e: PointerEvent) => {
       if (!isDraggingWheel.current) return
-      isDraggingWheel.current = false
+      e.preventDefault()
+      e.stopPropagation()
+      const detach = wheelDetachRef.current
+      wheelDetachRef.current = null
+      try {
+        coalescer.flush()
+      } finally {
+        detach?.()
+      }
+    }
+
+    const onPointerCancel = (e: PointerEvent) => {
+      if (!isDraggingWheel.current) return
       e.preventDefault()
       e.stopPropagation()
       wheelDetachRef.current?.()
@@ -428,11 +462,13 @@ export function ExcelCircularColorPicker({
 
     window.addEventListener('pointermove', onPointerMove, true)
     window.addEventListener('pointerup', onPointerUp, true)
-    window.addEventListener('pointercancel', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerCancel, true)
     wheelDetachRef.current = () => {
+      isDraggingWheel.current = false
+      coalescer.cancel()
       window.removeEventListener('pointermove', onPointerMove, true)
       window.removeEventListener('pointerup', onPointerUp, true)
-      window.removeEventListener('pointercancel', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerCancel, true)
     }
   }
 
@@ -440,19 +476,42 @@ export function ExcelCircularColorPicker({
   const onSliderPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     event.stopPropagation()
+    sliderDetachRef.current?.()
+    sliderDetachRef.current = null
+    const rect = sliderRef.current?.getBoundingClientRect()
+    if (!rect || rect.height <= 0) return
+
     isDraggingSlider.current = true
-    handleSliderCoord(event.clientY)
+    handleSliderCoord(event.clientY, rect)
+
+    const coalescer = createLatestFrameCoalescer<number>({
+      commit: (clientY) => {
+        handleSliderCoord(clientY, rect)
+      },
+    })
 
     const onPointerMove = (e: PointerEvent) => {
       if (!isDraggingSlider.current) return
       e.preventDefault()
       e.stopPropagation()
-      handleSliderCoord(e.clientY)
+      coalescer.schedule(e.clientY)
     }
 
     const onPointerUp = (e: PointerEvent) => {
       if (!isDraggingSlider.current) return
-      isDraggingSlider.current = false
+      e.preventDefault()
+      e.stopPropagation()
+      const detach = sliderDetachRef.current
+      sliderDetachRef.current = null
+      try {
+        coalescer.flush()
+      } finally {
+        detach?.()
+      }
+    }
+
+    const onPointerCancel = (e: PointerEvent) => {
+      if (!isDraggingSlider.current) return
       e.preventDefault()
       e.stopPropagation()
       sliderDetachRef.current?.()
@@ -461,11 +520,13 @@ export function ExcelCircularColorPicker({
 
     window.addEventListener('pointermove', onPointerMove, true)
     window.addEventListener('pointerup', onPointerUp, true)
-    window.addEventListener('pointercancel', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerCancel, true)
     sliderDetachRef.current = () => {
+      isDraggingSlider.current = false
+      coalescer.cancel()
       window.removeEventListener('pointermove', onPointerMove, true)
       window.removeEventListener('pointerup', onPointerUp, true)
-      window.removeEventListener('pointercancel', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerCancel, true)
     }
   }
 
@@ -522,7 +583,15 @@ export function ExcelCircularColorPicker({
       data-selected-color={currentHex}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (!isImeComposing(e) && e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          onClose?.()
+          return
+        }
+        e.stopPropagation()
+      }}
       role="region"
       aria-label={labels.region}
     >
@@ -708,6 +777,7 @@ export function mountExcelCircularColorPicker(
     onSelectColor?: (color: string) => void
     onConfirm?: (color: string) => void
     onReset?: () => void
+    onClose?: () => void
   },
 ): void {
   if (container.dataset.excelCircularColorPickerMounted === 'true') {
@@ -764,7 +834,30 @@ export function mountExcelCircularColorPicker(
     options?.onSelectColor?.(color)
   }
 
+  const scheduleWorksheetFocus = (scope: ParentNode | null) => {
+    const restore = () => {
+      if (hasOpenModalDialog()) return
+      const overlay = (scope && (!(scope instanceof Node) || scope.isConnected) ? scope : document)
+        .querySelector<HTMLElement>('.fortune-sheet-overlay')
+        ?? document.querySelector<HTMLElement>('.fortune-sheet-overlay')
+      if (overlay?.isConnected) {
+        overlay.focus({ preventScroll: true })
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(restore)
+    } else {
+      queueMicrotask(restore)
+    }
+  }
+
+  const resolveScope = (): ParentNode =>
+    container.closest<HTMLElement>('[data-testid="excel-editor-shell"], .excel-editor-shell')
+    ?? container.closest<HTMLElement>('.fortune-container')?.parentElement
+    ?? document
+
   const handleConfirm = (color: string) => {
+    const scope = resolveScope()
     handleSelect(color)
     if (options?.onConfirm) {
       options.onConfirm(color)
@@ -772,15 +865,40 @@ export function mountExcelCircularColorPicker(
       const { oldConfirm } = getLegacyColorPickerElements(container)
       oldConfirm?.click()
     }
+    scheduleWorksheetFocus(scope)
   }
 
   const handleReset = () => {
+    const scope = resolveScope()
     if (options?.onReset) {
       options.onReset()
     } else {
       const { oldReset } = getLegacyColorPickerElements(container)
       oldReset?.click()
     }
+    scheduleWorksheetFocus(scope)
+  }
+
+  const handleClose = () => {
+    const scope = resolveScope()
+    if (options?.onClose) {
+      options.onClose()
+    } else {
+      const combo = container.closest<HTMLElement>('.fortune-toobar-combo-container')
+      const arrow = combo?.querySelector<HTMLElement>('.fortune-toolbar-combo-arrow')
+      if (arrow) {
+        arrow.click()
+      } else {
+        const closeBtn = container.closest<HTMLElement>('.fortune-dialog, .fortune-modal-container')
+          ?.querySelector<HTMLElement>('.fortune-modal-dialog-icon-close, .close-button')
+        if (closeBtn) {
+          closeBtn.click()
+        } else {
+          document.body?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+        }
+      }
+    }
+    scheduleWorksheetFocus(scope)
   }
 
   const root = createRoot(mountPoint)
@@ -793,6 +911,7 @@ export function mountExcelCircularColorPicker(
       onSelectColor={handleSelect}
       onConfirm={handleConfirm}
       onReset={handleReset}
+      onClose={handleClose}
     />,
   )
 }
