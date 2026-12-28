@@ -174,7 +174,14 @@ for (const chunk of layoutChunks) {
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
       && source.includes('a.widowControl !== b$1.widowControl')
-      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers =')
+      && source.includes('PROGRESSIVE_SLICE_BUDGET_MS')
+      && source.includes('yieldProgressiveSlice')
+      && source.includes('#revealHiddenHost')
+      && source.includes('#startProgressiveLayoutContinuation')
+      && source.includes('ensureLayoutComplete')
+      && source.includes('wrapper.style.setProperty("contain", "strict");')
+      && source.includes('host.style.setProperty("content-visibility", "hidden");'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -264,6 +271,10 @@ for (const name of wordAppChunks) {
   check(
     source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")'),
     'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) missing from ' + name,
+  )
+  check(
+    source.includes('isProgressive: Boolean(isProgressive)'),
+    'SuperDoc progressive pagination forwarding missing from ' + name,
   )
 }
 const standaloneWord = readText(path.join(chunksDir, '..', 'superdoc.min.js'))

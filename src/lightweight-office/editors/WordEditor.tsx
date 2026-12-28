@@ -608,6 +608,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const instanceRef = useRef<SuperDocInstance | null>(null)
   const [superdocInstance, setSuperdocInstance] = useState<SuperDocInstance | null>(null)
   const [totalPages, setTotalPages] = useState<number | null>(null)
+  const [isLayoutProgressive, setIsLayoutProgressive] = useState(false)
   const savePathRef = useRef(filePath)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   // Stat of the file as last loaded/saved; compared before overwriting to
@@ -1128,6 +1129,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     setSuperdocInstance(null)
     setEditorInstance(null)
     setTotalPages(null)
+    setIsLayoutProgressive(false)
     setDocumentMode('editing')
     setViewMode('page')
     setViewSnapshot({ html: '', outline: [] })
@@ -2227,7 +2229,11 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       data-word-eye-care={eyeCare ? 'true' : 'false'}
       data-manages-document-zoom
     >
-      <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
+      <WordDocumentLayout
+        superdoc={superdocInstance}
+        totalPages={totalPages}
+        isLayoutProgressive={isLayoutProgressive}
+      >
         <SuperDocEditor
           key={`${filePath}:${reloadToken}:${document.name}:${document.size}`}
           className="min-h-0 flex-1"
@@ -2243,11 +2249,25 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             editorRef.current = editor
             setEditorInstance(editor)
           }}
-          onPaginationUpdate={(event: { totalPages?: number }) => {
-            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+          onPaginationUpdate={(event: {
+            totalPages?: number
+            isProgressive?: boolean
+            isFinal?: boolean
+          }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) {
+              return
+            }
+            const progressive = event?.isProgressive === true && event?.isFinal !== true
+            setIsLayoutProgressive(progressive)
             // 构造期回调不会漏掉 onReady 前后的首轮分页事件。
-            if (typeof event?.totalPages === 'number' && event.totalPages > 0) {
-              setTotalPages(event.totalPages)
+            const nextTotalPages = event?.totalPages
+            if (typeof nextTotalPages === 'number' && nextTotalPages > 0) {
+              setTotalPages((prev) => {
+                if (progressive && prev !== null && nextTotalPages < prev) {
+                  return prev
+                }
+                return nextTotalPages
+              })
             }
           }}
           onZoomChange={(event: { zoom?: number }) => {

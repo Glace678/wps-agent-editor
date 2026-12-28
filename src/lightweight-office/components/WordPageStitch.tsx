@@ -40,6 +40,8 @@ export interface PresentationEditorLike {
       suppressSelectionSyncScroll?: boolean
     },
   ) => Promise<boolean>
+  isProgressiveLayoutPending?: () => boolean
+  ensureLayoutComplete?: (options?: { targetPos?: number; timeoutMs?: number }) => Promise<boolean>
   on?: (event: string, handler: () => void) => unknown
   off?: (event: string, handler: () => void) => unknown
 }
