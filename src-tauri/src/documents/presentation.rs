@@ -83,6 +83,20 @@ enum OoxmlConformance {
 }
 
 impl OoxmlConformance {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Transitional => "transitional",
+            Self::Strict => "strict",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Transitional => "Transitional OOXML",
+            Self::Strict => "Strict OOXML",
+        }
+    }
+
     fn presentation_ns(self) -> &'static str {
         match self {
             Self::Transitional => PRESENTATION_NS,
@@ -314,6 +328,7 @@ struct ContentTypes {
 
 #[derive(Debug, Clone)]
 struct ShapeInfo {
+    shape_index: usize,
     id: String,
     placeholder_type: Option<String>,
     text: String,
@@ -391,7 +406,11 @@ pub fn edit_bytes(
             let index = require_slide_index(slide_index, initial_order.len())?;
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
-            package.set_part(path, update_slide_text(&xml, &title, &body)?);
+            let slide_size = parse_slide_size(package.part(package.presentation_part())?)?;
+            package.set_part(
+                path,
+                update_slide_text_with_size(&xml, &title, &body, slide_size)?,
+            );
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::UpdateNodeText {
@@ -403,20 +422,22 @@ pub fn edit_bytes(
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
             let shapes = parse_shapes(&xml)?;
-            let target = shapes.iter().find(|shape| shape.id == node_id);
-            if target.is_none() {
+            let Some(target) = shapes.iter().find(|shape| shape.id == node_id) else {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
                     format!("PRESENTATION_NODE_NOT_FOUND: shape {node_id} does not exist"),
                 ));
-            }
-            if !target.is_some_and(|shape| shape.has_text_body) {
+            };
+            if !target.has_text_body {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_TEXT,
                     format!("PRESENTATION_NODE_NOT_TEXT: shape {node_id} has no text body"),
                 ));
             }
-            package.set_part(path, rewrite_shape_text(&xml, &[(node_id, text)])?);
+            package.set_part(
+                path,
+                rewrite_shape_text_by_index(&xml, &[(target.shape_index, text)])?,
+            );
             finish_result(package, initial_order.len(), index)
         }
         PresentationEditOperation::UpdateNotes { slide_index, notes } => {
@@ -525,6 +546,22 @@ pub fn edit_bytes(
                     format!("PRESENTATION_REUSE_INSERT_FAILED: {error}"),
                 )
             })?;
+            let conformance = detect_presentation_conformance(&package)?;
+            let source_conformance = detect_presentation_conformance(&source)?;
+            if source_conformance != conformance {
+                return Err(AppError::new(
+                    crate::error::codes::PRESENTATION_REUSE_CONFORMANCE_MISMATCH,
+                    format!(
+                        "Cannot reuse slides across incompatible OOXML conformance formats: source is {} while destination is {}. Save both presentations in the same OOXML format before importing.",
+                        source_conformance.display_name(),
+                        conformance.display_name(),
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "sourceConformance": source_conformance.as_str(),
+                    "destinationConformance": conformance.as_str(),
+                })));
+            }
             let source_order = slide_order(&source)?;
             if source_order.is_empty() {
                 return Err(AppError::new(
@@ -558,7 +595,6 @@ pub fn edit_bytes(
                 reserved_lower.insert(destination_slide.to_ascii_lowercase());
                 mapping.insert(source_slide.clone(), destination_slide);
             }
-            let conformance = detect_presentation_conformance(&package)?;
             let mut import_state = ReuseImportState::new(&package, mapping)?;
             for source_slide in &source_order {
                 let new_index = import_slide(

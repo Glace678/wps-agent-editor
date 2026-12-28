@@ -2176,3 +2176,131 @@ fn move_slide_synchronizes_p14_section_list() {
         "<p14:section name=\"Body\" id=\"{2}\"><p14:sldIdLst><p14:sldId id=\"258\"/><p14:sldId id=\"256\"/></p14:sldIdLst></p14:section>"
     ));
 }
+
+#[test]
+fn update_node_text_with_duplicate_shape_ids_rewrites_only_target_and_preserves_other_slides() {
+    let base = make_pptx(
+        &[("First", "Second"), ("Slide 2 Title", "Slide 2 Body")],
+        b"media",
+    );
+    let slide1_dup = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Box A"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Alpha</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Box B"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Beta</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    );
+    let mut pkg = Package::open(&base).unwrap();
+    pkg.set_part("ppt/slides/slide1.xml".to_owned(), slide1_dup.into_bytes());
+    let input = pkg.finish().unwrap();
+    let original_slide2 = read_zip_part(&input, "ppt/slides/slide2.xml");
+
+    let edited = edit(
+        request(
+            input,
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "2".to_owned(),
+                text: "Alpha Edited".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let updated_slide1 = read_zip_part(&edited, "ppt/slides/slide1.xml");
+    let shapes = parse_shapes(&updated_slide1).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0].shape_index, 0);
+    assert_eq!(shapes[0].id, "2");
+    assert_eq!(shapes[0].text, "Alpha Edited");
+    assert_eq!(shapes[1].shape_index, 1);
+    assert_eq!(shapes[1].id, "2");
+    assert_eq!(shapes[1].text, "Beta");
+    assert_eq!(
+        read_zip_part(&edited, "ppt/slides/slide2.xml"),
+        original_slide2
+    );
+}
+
+#[test]
+fn update_text_with_duplicate_title_and_body_ids_updates_both_without_ghost_shape() {
+    let base = make_pptx(&[("Old Title", "Old Body")], b"media");
+    let slide1_dup = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old Title</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body 1"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old Body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    );
+    let mut pkg = Package::open(&base).unwrap();
+    pkg.set_part("ppt/slides/slide1.xml".to_owned(), slide1_dup.into_bytes());
+    let input = pkg.finish().unwrap();
+
+    let edited = edit(
+        request(
+            input,
+            PresentationEditOperation::UpdateText {
+                slide_index: 0,
+                title: "New Title".to_owned(),
+                body: "New Body".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let updated_slide1 = read_zip_part(&edited, "ppt/slides/slide1.xml");
+    let shapes = parse_shapes(&updated_slide1).unwrap();
+    assert_eq!(shapes.len(), 2, "must not inject a third ghost shape");
+    assert_eq!(shapes[0].id, "2");
+    assert_eq!(shapes[0].placeholder_type.as_deref(), Some("title"));
+    assert_eq!(shapes[0].text, "New Title");
+    assert_eq!(shapes[1].id, "2");
+    assert_eq!(shapes[1].placeholder_type.as_deref(), Some("body"));
+    assert_eq!(shapes[1].text, "New Body");
+}
+
+#[test]
+fn update_notes_with_duplicate_shape_ids_rewrites_only_notes_body() {
+    let base = make_pptx(&[("Title", "Body")], b"media");
+    let with_notes = edit(
+        request(
+            base,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: "Initial Note".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let dup_notes_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="3" name="Slide Image"/><p:cNvSpPr/><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Keep Header</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Old Note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
+    );
+    let mut pkg = Package::open(&with_notes).unwrap();
+    pkg.set_part(
+        "ppt/notesSlides/notesSlide1.xml".to_owned(),
+        dup_notes_xml.into_bytes(),
+    );
+    let input = pkg.finish().unwrap();
+
+    let edited = edit(
+        request(
+            input,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: "Updated Note".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let notes_xml = read_zip_part(&edited, "ppt/notesSlides/notesSlide1.xml");
+    let shapes = parse_shapes(&notes_xml).unwrap();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(shapes[0].text, "Keep Header");
+    assert_eq!(shapes[1].text, "Updated Note");
+}

@@ -8,6 +8,9 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
@@ -37,6 +40,7 @@ interface PresentationViewerProps {
   filePath: string
   onReady?: () => void
   onDirty?: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess?: (savedPath?: string) => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
@@ -110,6 +114,30 @@ export function PresentationViewer({
     viewer: PptxViewer
     slides: PresentationOutlineSlide[]
   } | null>(null)
+  const outlineCacheRef = useRef(outlineCache)
+  outlineCacheRef.current = outlineCache
+  const outlineEvictedRef = useRef(false)
+  const [visibilityRestoreTick, setVisibilityRestoreTick] = useState(0)
+  const thumbnailEvictorRef = useRef<(() => number) | null>(null)
+  const clearNotesCacheRef = useRef<(() => number) | null>(null)
+  const registerThumbnailEvictor = useCallback((evictor: (() => number) | null) => {
+    thumbnailEvictorRef.current = evictor
+  }, [])
+  const onEvictDerivedCaches = useCallback((): number => {
+    let evicted = 0
+    if (thumbnailEvictorRef.current) {
+      evicted += thumbnailEvictorRef.current()
+    }
+    if (outlineCacheRef.current !== null) {
+      outlineEvictedRef.current = true
+      setOutlineCache(null)
+      evicted += 1
+    }
+    if (clearNotesCacheRef.current) {
+      evicted += clearNotesCacheRef.current()
+    }
+    return evicted
+  }, [])
   const [thumbnailPaneWidth, setThumbnailPaneWidth] = useState(readStoredThumbnailPaneWidth)
   const [isPresenting, setIsPresenting] = useState(false)
   const [controlsVisible, setControlsVisible] = useState(true)
@@ -136,7 +164,7 @@ export function PresentationViewer({
     slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
   } = usePresentationSlides({
-    file, contentRevision, retryToken, onReady, isPresentingRef,
+    file, contentRevision, retryToken, onReady, isPresentingRef, onEvictDerivedCaches,
   })
 
   const contentChanged = useCallback(() => {
@@ -190,6 +218,7 @@ export function PresentationViewer({
   getNotesSyncRef.current = notes.getNotesSync
   const preloadAllNotesRef = useRef(notes.preloadAllNotes)
   preloadAllNotesRef.current = notes.preloadAllNotes
+  clearNotesCacheRef.current = notes.clearCachedNotes
 
   useEffect(() => {
     const waiters = reloadWaitersRef.current
@@ -372,16 +401,43 @@ export function PresentationViewer({
   }, [aspectRatio, isPresenting, showThumbnails, sidebarView, thumbnailPaneWidth, viewer])
 
   useEffect(() => {
+    const onVisibleRestore = () => {
+      if (isWindowEffectivelyHidden() || !outlineEvictedRef.current) {
+        return
+      }
+      outlineEvictedRef.current = false
+      setVisibilityRestoreTick((tick) => tick + 1)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibleRestore)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      onVisibleRestore()
+    })
+    return () => {
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibleRestore)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
     if (!viewer) {
-      if (outlineCache) setOutlineCache(null)
+      if (outlineCache) {
+        setOutlineCache(null)
+      }
       return
     }
-    if (sidebarView !== 'outline' || outlineCache?.viewer === viewer) return
+    if (sidebarView !== 'outline' || outlineCache?.viewer === viewer || isWindowEffectivelyHidden()) {
+      return
+    }
+    outlineEvictedRef.current = false
     setOutlineCache({
       viewer,
       slides: buildPresentationOutline(viewer.presentationData),
     })
-  }, [outlineCache, sidebarView, viewer])
+  }, [outlineCache, sidebarView, viewer, visibilityRestoreTick])
 
   const presentationOutline = outlineCache?.viewer === viewer ? outlineCache.slides : []
 
@@ -477,7 +533,7 @@ export function PresentationViewer({
   )
 
   const inline = usePresentationInlineField({
-    viewer, viewerRef, slideHostRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation,
+    viewer, viewerRef, slideHostRef, stageFocusRef: rootRef, file, currentSlide, loading, editBusy, isPresenting, executeEditOperation,
   })
 
   useEffect(() => {
@@ -734,6 +790,7 @@ export function PresentationViewer({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (editDialogMode !== null) return
+      if (isImeComposing(event)) return
       const root = rootRef.current
       if (!root) return
       const target = event.target
@@ -816,6 +873,8 @@ export function PresentationViewer({
     }
   }, [])
 
+  const skipPageInputCommitOnBlurRef = useRef(false)
+
   const commitPageInput = () => {
     const requested = Number.parseInt(pageInput, 10)
     if (!Number.isFinite(requested)) {
@@ -826,6 +885,21 @@ export function PresentationViewer({
   }
 
   const onPageInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(event)) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      skipPageInputCommitOnBlurRef.current = true
+      setPageInput(String(currentSlide + 1))
+      event.currentTarget.blur()
+      requestAnimationFrame(() => {
+        if (hasOpenModalDialog()) return
+        if (rootRef.current?.isConnected) {
+          rootRef.current.focus({ preventScroll: true })
+        }
+      })
+      return
+    }
     if (event.key === 'Enter') {
       event.preventDefault()
       commitPageInput()
@@ -1037,7 +1111,13 @@ export function PresentationViewer({
             disabled={loading || slideCount === 0}
             data-testid="presentation-page-input"
             onChange={(event) => setPageInput(event.target.value.replace(/\D/g, '').slice(0, 5))}
-            onBlur={commitPageInput}
+            onBlur={() => {
+              if (skipPageInputCommitOnBlurRef.current) {
+                skipPageInputCommitOnBlurRef.current = false
+                return
+              }
+              commitPageInput()
+            }}
             onKeyDown={onPageInputKeyDown}
           />
           <span className="min-w-[34px] text-muted-foreground">/ {slideCount || 0}</span>
@@ -1120,6 +1200,7 @@ export function PresentationViewer({
               sidebarView={sidebarView} setSidebarView={setSidebarView} presentationOutline={presentationOutline}
               viewer={viewer} slideCount={slideCount} currentSlide={currentSlide} aspectRatio={aspectRatio} goToSlide={goToSlide}
               canReorderSlides={canReorderSlides} onMoveSlide={moveSlide}
+              registerThumbnailEvictor={registerThumbnailEvictor}
             />
             <div
               role="separator"
