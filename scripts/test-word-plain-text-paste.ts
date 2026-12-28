@@ -23,6 +23,11 @@ import {
   type WordPlainTextPasteEditor,
   type WordPlainTextTransactionLike,
 } from '../src/lightweight-office/editors/word-plain-text-paste'
+import {
+  executeWordMenuPasteFallback,
+  type WordClipboardEditorLike,
+  type WordClipboardItemLike,
+} from '../src/lightweight-office/editors/word-clipboard'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const wordEditorSrc = readFileSync(
@@ -274,8 +279,290 @@ test('WordEditor.tsx wires pastePlainText through word-clipboard.ts to readClipb
   assert.doesNotMatch(pasteFnBody, /navigator\.clipboard\.readText/)
 })
 
-if (process.exitCode) {
-  console.error(`\n${passed} passed before failure`)
-  process.exit(1)
+test('WordEditor.tsx wires menu paste fallback through executeWordMenuPasteFallback with async-unconfirmed guard and no duplicate insertContent loop', () => {
+  const wordClipboardSrc = readFileSync(
+    path.join(root, 'src', 'lightweight-office', 'editors', 'word-clipboard.ts'),
+    'utf8',
+  )
+  assert.match(wordClipboardSrc, /if \(outcome === 'async-unconfirmed' \|\| !text\)/)
+  assert.match(wordEditorSrc, /executeWordMenuPasteFallback\(/)
+  const pasteActionMatch = wordEditorSrc.match(/if \(action === 'paste'\) \{[\s\S]*?return true\n      \}/)
+  assert.ok(pasteActionMatch, 'Expected action === "paste" branch in WordEditor.tsx')
+  const pasteActionBody = pasteActionMatch[0]
+  assert.match(pasteActionBody, /executeWordMenuPasteFallback\(/)
+  assert.doesNotMatch(pasteActionBody, /commands\?\.insertContent/)
+  assert.doesNotMatch(pasteActionBody, /state\.tr\.insertText/)
+})
+
+async function testAsync(name: string, fn: () => Promise<void>) {
+  try {
+    await fn()
+    console.log(`PASS  ${name}`)
+    passed += 1
+  } catch (err) {
+    console.error(`FAIL  ${name}`)
+    console.error(err)
+    process.exitCode = 1
+  }
 }
-console.log(`\n${passed} passed`)
+
+function withFakeClipboardGlobals<T>(fn: () => Promise<T>): Promise<T> {
+  const g = globalThis as Record<string, unknown>
+  const prevDT = g.DataTransfer
+  const prevCE = g.ClipboardEvent
+  const prevFile = g.File
+
+  class FakeDataTransfer {
+    readonly data = new Map<string, string>()
+    readonly files: unknown[] = []
+    readonly items = { add: (file: unknown) => this.files.push(file) }
+    setData(type: string, value: string) {
+      this.data.set(type, value)
+    }
+    getData(type: string) {
+      return this.data.get(type) ?? ''
+    }
+  }
+
+  class FakeClipboardEvent {
+    readonly type: string
+    readonly clipboardData: unknown
+    defaultPrevented = false
+    constructor(type: string, init: { clipboardData?: unknown } = {}) {
+      this.type = type
+      this.clipboardData = init.clipboardData
+    }
+    preventDefault() {
+      this.defaultPrevented = true
+    }
+  }
+
+  g.DataTransfer = FakeDataTransfer
+  g.ClipboardEvent = FakeClipboardEvent
+  if (typeof g.File === 'undefined') {
+    g.File = class FakeFile {
+      readonly name: string
+      readonly type: string | undefined
+      constructor(_parts: unknown[], name: string, opts?: { type?: string }) {
+        this.name = name
+        this.type = opts?.type
+      }
+    }
+  }
+
+  return fn().finally(() => {
+    if (prevDT === undefined) delete g.DataTransfer
+    else g.DataTransfer = prevDT
+    if (prevCE === undefined) delete g.ClipboardEvent
+    else g.ClipboardEvent = prevCE
+    if (prevFile === undefined) delete g.File
+    else g.File = prevFile
+  })
+}
+
+function makeClipboardItem(entries: Record<string, string>): WordClipboardItemLike {
+  return {
+    types: Object.keys(entries),
+    async getType(type: string): Promise<Blob> {
+      const value = entries[type] ?? ''
+      return { text: async () => value } as unknown as Blob
+    },
+  }
+}
+
+async function runAsyncTests() {
+  await testAsync(
+    'menu paste blocks plain-text double-write when async rich paste calls preventDefault() and mutates doc after 40ms with non-empty text/plain',
+    async () => {
+      await withFakeClipboardGlobals(async () => {
+        const mock = createMockEditor()
+        const docEntries: string[] = []
+        let richDoc = { id: 1, entries: docEntries }
+
+        const dom = {
+          dispatchEvent(event: { preventDefault(): void }) {
+            event.preventDefault()
+            setTimeout(() => {
+              docEntries.push('RICH_HTML_PASTE')
+              richDoc = { id: 2, entries: [...docEntries] }
+            }, 40)
+            return false
+          },
+        }
+
+        const editor: WordClipboardEditorLike = {
+          ...(mock.editor as unknown as WordClipboardEditorLike),
+          state: {
+            ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+            get doc() {
+              return richDoc
+            },
+          },
+          view: {
+            ...(mock.editor.view as unknown as NonNullable<WordClipboardEditorLike['view']>),
+            dom: dom as unknown as HTMLElement,
+            state: {
+              ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+              get doc() {
+                return richDoc
+              },
+            },
+            dispatch(tr: unknown) {
+              docEntries.push('PLAIN_TEXT_FALLBACK')
+              mock.editor.view?.dispatch?.(tr)
+            },
+          },
+        }
+
+        let plainTextReadCalls = 0
+        const hints: string[] = []
+        const result = await executeWordMenuPasteFallback({
+          hint: 'Press Ctrl+V to paste',
+          isCurrent: () => true,
+          getEditor: () => editor,
+          armDirtyTracking: () => {},
+          focusEditor: () => {},
+          onHint: (msg) => hints.push(msg),
+          readClipboardItems: async () => [
+            makeClipboardItem({
+              'text/html': '<p><b>Rich</b></p>',
+              'text/plain': 'Rich fallback text',
+            }),
+          ],
+          readPlainText: async () => {
+            plainTextReadCalls += 1
+            return { ok: true, text: 'Rich fallback text' }
+          },
+          asyncSettleMs: 15,
+          asyncPollMs: 5,
+        })
+
+        assert.equal(result, false)
+        assert.equal(plainTextReadCalls, 0, 'must not call readPlainText when rich paste is async-unconfirmed')
+        assert.equal(mock.dispatched.length, 0, 'must not dispatch plain-text transaction')
+        assert.deepEqual(hints, ['Press Ctrl+V to paste'])
+
+        // Wait for the 40ms async rich paste to land and verify single insertion only.
+        await new Promise<void>((resolve) => setTimeout(resolve, 60))
+        assert.deepEqual(docEntries, ['RICH_HTML_PASTE'])
+        assert.equal(richDoc.id, 2)
+      })
+    },
+  )
+
+  await testAsync(
+    'menu paste shows hint without plain-text double-write when preventDefault() rich listener fails asynchronously with no doc change',
+    async () => {
+      await withFakeClipboardGlobals(async () => {
+        const mock = createMockEditor()
+        const initialDoc = { id: 1 }
+        const dom = {
+          dispatchEvent(event: { preventDefault(): void }) {
+            event.preventDefault()
+            return false
+          },
+        }
+        const editor: WordClipboardEditorLike = {
+          ...(mock.editor as unknown as WordClipboardEditorLike),
+          state: {
+            ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+            doc: initialDoc,
+          },
+          view: {
+            ...(mock.editor.view as unknown as NonNullable<WordClipboardEditorLike['view']>),
+            dom: dom as unknown as HTMLElement,
+            state: {
+              ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+              doc: initialDoc,
+            },
+          },
+        }
+
+        let plainTextReadCalls = 0
+        const hints: string[] = []
+        const result = await executeWordMenuPasteFallback({
+          hint: 'Press Ctrl+V to paste',
+          isCurrent: () => true,
+          getEditor: () => editor,
+          armDirtyTracking: () => {},
+          focusEditor: () => {},
+          onHint: (msg) => hints.push(msg),
+          readClipboardItems: async () => [
+            makeClipboardItem({
+              'text/html': '<p>Broken rich</p>',
+              'text/plain': 'Should not double-insert',
+            }),
+          ],
+          readPlainText: async () => {
+            plainTextReadCalls += 1
+            return { ok: true, text: 'Should not double-insert' }
+          },
+          asyncSettleMs: 15,
+          asyncPollMs: 5,
+        })
+
+        assert.equal(result, false)
+        assert.equal(plainTextReadCalls, 0)
+        assert.equal(mock.dispatched.length, 0)
+        assert.deepEqual(hints, ['Press Ctrl+V to paste'])
+      })
+    },
+  )
+
+  await testAsync(
+    'menu paste falls back to single-transaction insertWordPlainText when rich paste is unhandled and text/plain is multi-line',
+    async () => {
+      await withFakeClipboardGlobals(async () => {
+        const mock = createMockEditor()
+        const dom = {
+          dispatchEvent() {
+            return true
+          },
+        }
+        const editor: WordClipboardEditorLike = {
+          ...(mock.editor as unknown as WordClipboardEditorLike),
+          view: {
+            ...(mock.editor.view as unknown as NonNullable<WordClipboardEditorLike['view']>),
+            dom: dom as unknown as HTMLElement,
+          },
+        }
+
+        let plainTextReadCalls = 0
+        const hints: string[] = []
+        const result = await executeWordMenuPasteFallback({
+          hint: 'Press Ctrl+V to paste',
+          isCurrent: () => true,
+          getEditor: () => editor,
+          armDirtyTracking: () => {},
+          focusEditor: () => {},
+          onHint: (msg) => hints.push(msg),
+          readClipboardItems: async () => [
+            makeClipboardItem({
+              'text/html': '<p>Line 1</p><p>Line 2</p>',
+              'text/plain': 'Line 1\r\nLine 2',
+            }),
+          ],
+          readPlainText: async () => {
+            plainTextReadCalls += 1
+            return { ok: true, text: 'Line 1\r\nLine 2' }
+          },
+        })
+
+        assert.equal(result, true)
+        assert.equal(plainTextReadCalls, 1)
+        assert.deepEqual(hints, [])
+        assert.equal(mock.dispatched.length, 1)
+        assert.equal(mock.dispatched[0].kind, 'replaceSelection')
+        assert.deepEqual(mock.schemaTextCalls, ['Line 1', 'Line 2'])
+      })
+    },
+  )
+
+  if (process.exitCode) {
+    console.error(`\n${passed} passed before failure`)
+    process.exit(1)
+  }
+  console.log(`\n${passed} passed`)
+}
+
+void runAsyncTests()
