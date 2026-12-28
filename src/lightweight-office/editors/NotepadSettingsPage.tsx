@@ -8,6 +8,7 @@ import {
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { notepadFaceValue as fontFaceValue } from './text-editor/font-choice'
+import { fontStretchValue, type SpellCheckFormat } from './text-editor/format'
 import type { ThemePreference } from '@/lib/theme'
 import type { SystemFontFace } from '../utils/system-fonts'
 
@@ -83,8 +84,6 @@ export function FluentAutoCorrectIcon({ className = 'notepad-settings-card-icon'
   )
 }
 
-type SpellCheckFormat = 'txt' | 'markdown' | 'subtitles' | 'lrc' | 'lic'
-
 interface NotepadSettingsPageProps {
   open: boolean
   initialSection?: 'theme' | 'font' | 'startup' | 'spelling'
@@ -130,21 +129,6 @@ const spellCheckFormats: Array<{ key: SpellCheckFormat; label: string }> = [
   { key: 'lrc', label: '.lrc' },
   { key: 'lic', label: '.lic' },
 ]
-
-function fontStretchValue(stretch: number): string {
-  return [
-    'normal',
-    'ultra-condensed',
-    'extra-condensed',
-    'condensed',
-    'semi-condensed',
-    'normal',
-    'semi-expanded',
-    'expanded',
-    'extra-expanded',
-    'ultra-expanded',
-  ][stretch] || 'normal'
-}
 
 function SelectField({
   id,
