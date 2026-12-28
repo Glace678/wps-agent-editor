@@ -7,10 +7,12 @@ import {
   defaultContext,
   ensureSheetIndex,
   execFunctionGroup,
+  execfunction,
   getSheetIndex,
   groupValuesRefresh,
   setCellValue,
   setFormulaCellInfoMap,
+  type Cell,
   type CellMatrix,
   type Context,
   type Sheet,
@@ -178,6 +180,175 @@ async function main(): Promise<void> {
     assert.ok(pass2Idx > pass1Idx, `${distFile} should run Pass 2 after Pass 1`)
     assert.ok(setFormulaIdx > pass2Idx, `${distFile} should call setFormulaCellInfoMap in Pass 2`)
   }
+
+  // 7. Verify iterative SUM/AVERAGE/MIN/MAX parity (mixed types, errors, blanks, strings, multi-range).
+  const aggSheetId = 'sheet_agg_parity'
+  const aggMatrix: CellMatrix = [
+    [
+      { v: 10, m: '10', ct: { fa: 'General', t: 'n' } },
+      { v: '20.5', m: '20.5', ct: { fa: 'General', t: 'g' } },
+      { v: undefined, m: '', ct: { fa: 'General', t: 'g' } },
+      { v: 5, m: '5', ct: { fa: 'General', t: 'n' } },
+    ],
+    [
+      { v: -4, m: '-4', ct: { fa: 'General', t: 'n' } },
+      { v: 'abc', m: 'abc', ct: { fa: 'General', t: 'g' } },
+      null,
+      { v: 15, m: '15', ct: { fa: 'General', t: 'n' } },
+    ],
+    [
+      { v: true, m: 'TRUE', ct: { fa: 'General', t: 'b' } },
+      { v: false, m: 'FALSE', ct: { fa: 'General', t: 'b' } },
+      null,
+      { v: 25, m: '25', ct: { fa: 'General', t: 'n' } },
+    ],
+    [
+      { v: 6, m: '6', ct: { fa: 'General', t: 'n' } },
+      null,
+      null,
+      null,
+    ],
+  ]
+  const aggSheet: Sheet = {
+    id: aggSheetId,
+    name: 'AggParity',
+    row: 4,
+    column: 4,
+    data: aggMatrix,
+  }
+  const aggCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  ensureSheetIndex([aggSheet], () => aggSheetId)
+  aggCtx.luckysheetfile = [aggSheet]
+  aggCtx.currentSheetId = aggSheetId
+
+  const evalAgg = (formula: string) =>
+    execfunction(aggCtx, formula, 3, 3, aggSheetId, undefined, false, true)[1]
+
+  // SUM: numbers + numeric strings, ignoring booleans/blanks/non-numeric strings.
+  assert.equal(evalAgg('=SUM(A1:B4)'), 10 + 20.5 - 4 + 6)
+  assert.equal(evalAgg('=SUM(A1:A4, D1:D3, 100)'), 10 - 4 + 6 + 5 + 15 + 25 + 100)
+  assert.equal(evalAgg('=SUM(C1:C4)'), 0)
+  assert.equal(evalAgg('=SUM(B2:B3)'), 0)
+
+  // AVERAGE: numbers only, ignoring strings/booleans/blanks; #DIV/0! when no numbers exist.
+  assert.equal(evalAgg('=AVERAGE(A1:B4)'), (10 - 4 + 6) / 3)
+  assert.equal(evalAgg('=AVERAGE(D1:D3)'), 15)
+  assert.equal(evalAgg('=AVERAGE(C1:C4)'), '#DIV/0!')
+  assert.equal(evalAgg('=AVERAGE(B1:B3)'), '#DIV/0!')
+
+  // MIN / MAX: numbers only, 0 when no numeric values exist.
+  assert.equal(evalAgg('=MIN(A1:B4)'), -4)
+  assert.equal(evalAgg('=MAX(A1:B4)'), 10)
+  assert.equal(evalAgg('=MIN(C1:C4)'), 0)
+  assert.equal(evalAgg('=MAX(C1:C4)'), 0)
+  assert.equal(evalAgg('=MIN(B1:B3)'), 0)
+  assert.equal(evalAgg('=MAX(B1:B3)'), 0)
+
+  // Error propagation: first Error instance encountered propagates immediately.
+  assert.equal(evalAgg('=SUM(1/0, NA())'), '#DIV/0!')
+  assert.equal(evalAgg('=SUM(NA(), 1/0)'), '#N/A')
+  assert.equal(evalAgg('=AVERAGE(1/0, 10)'), '#DIV/0!')
+  assert.equal(evalAgg('=MIN(10, NA())'), '#N/A')
+  assert.equal(evalAgg('=MAX(NA(), 10)'), '#N/A')
+  assert.equal(evalAgg('=IFERROR(AVERAGE(C1:C4), -1)'), -1)
+
+  // Whole-column and whole-row bounds (no off-by-one extra row/col).
+  assert.equal(evalAgg('=SUM(A:A)'), 12)
+  assert.equal(evalAgg('=SUM(1:1)'), 10 + 20.5 + 5)
+
+  // 8. Verify in-place overlay mutation during chained formula recalculation (no stale values).
+  const chainSheetId = 'sheet_chain_overlay'
+  const chainMatrix: CellMatrix = [
+    [
+      { v: 10, m: '10', ct: { fa: 'General', t: 'n' } },
+      { f: '=SUM(A1:A2)', v: 30, m: '30', ct: { fa: 'General', t: 'n' } },
+      { f: '=SUM(B1:B1)*2', v: 60, m: '60', ct: { fa: 'General', t: 'n' } },
+    ],
+    [
+      { v: 20, m: '20', ct: { fa: 'General', t: 'n' } },
+      null,
+      null,
+    ],
+  ]
+  const chainSheet: Sheet = {
+    id: chainSheetId,
+    name: 'ChainOverlay',
+    row: 2,
+    column: 3,
+    data: chainMatrix,
+    calcChain: [
+      { r: 0, c: 1, id: chainSheetId, func: [true, 30, '=SUM(A1:A2)'] },
+      { r: 0, c: 2, id: chainSheetId, func: [true, 60, '=SUM(B1:B1)*2'] },
+    ],
+  }
+  const chainCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  ensureSheetIndex([chainSheet], () => chainSheetId)
+  chainCtx.luckysheetfile = [chainSheet]
+  chainCtx.currentSheetId = chainSheetId
+  setFormulaCellInfoMap(chainCtx, chainSheet.calcChain, chainMatrix)
+
+  editCellAndRecalc(chainCtx, chainSheetId, 0, 0, 50)
+  assert.equal(chainCtx.luckysheetfile[0].data?.[0]?.[1]?.v, 70)
+  assert.equal(chainCtx.luckysheetfile[0].data?.[0]?.[2]?.v, 140)
+  // Second edit on the same cell verifies overlay updates cleanly on subsequent recalcs.
+  editCellAndRecalc(chainCtx, chainSheetId, 0, 0, 5)
+  assert.equal(chainCtx.luckysheetfile[0].data?.[0]?.[1]?.v, 25)
+  assert.equal(chainCtx.luckysheetfile[0].data?.[0]?.[2]?.v, 50)
+
+  // 9. Verify 150,000-row stack-safe aggregation without #ERROR! stack overflow.
+  const largeRows = 150000
+  const largeSheetId = 'sheet_150k'
+  const largeMatrix: CellMatrix = Array.from({ length: largeRows }, () => [
+    { v: 1, m: '1', ct: { fa: 'General', t: 'n' } } as Cell,
+    null,
+  ])
+  const largeSheet: Sheet = {
+    id: largeSheetId,
+    name: 'Large150k',
+    row: largeRows,
+    column: 2,
+    data: largeMatrix,
+  }
+  const largeCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  ensureSheetIndex([largeSheet], () => largeSheetId)
+  largeCtx.luckysheetfile = [largeSheet]
+  largeCtx.currentSheetId = largeSheetId
+
+  assert.equal(execfunction(largeCtx, '=SUM(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 150000)
+  assert.equal(execfunction(largeCtx, '=AVERAGE(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
+  assert.equal(execfunction(largeCtx, '=MIN(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
+  assert.equal(execfunction(largeCtx, '=MAX(A1:A150000)', 0, 1, largeSheetId, undefined, false, true)[1], 1)
+
+  // 10. Verify bulk row insertion preserves formula recalc equivalence (including error propagation).
+  const bulkCtx = mountWorkbookTwoPass([
+    {
+      id: 'bulk_s1',
+      name: 'Sheet1',
+      order: 0,
+      row: 10,
+      column: 4,
+      celldata: [
+        { r: 0, c: 0, v: { v: 10, m: '10', ct: { fa: 'General', t: 'n' } } },
+        { r: 1, c: 0, v: { v: 20, m: '20', ct: { fa: 'General', t: 'n' } } },
+        { r: 2, c: 0, v: { v: 30, m: '30', f: '=SUM(A1:A2)', ct: { fa: 'General', t: 'n' } } },
+        { r: 2, c: 1, v: { v: 60, m: '60', f: '=A3*2', ct: { fa: 'General', t: 'n' } } },
+      ],
+      calcChain: [
+        { r: 2, c: 0, id: 'bulk_s1', func: [true, 30, '=SUM(A1:A2)'] },
+        { r: 2, c: 1, id: 'bulk_s1', func: [true, 60, '=A3*2'] },
+      ],
+    },
+  ])
+  const bulkCore = await import('@fortune-sheet/core')
+  bulkCore.insertRowCol(bulkCtx, { type: 'row', index: 0, count: 100, direction: 'lefttop', id: 'bulk_s1' })
+  assert.equal(bulkCtx.luckysheetfile[0].data?.length, 110)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[0]?.f, '=SUM(A101:A102)')
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[0]?.v, 30)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[1]?.f, '=A103*2')
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[1]?.v, 60)
+  editCellAndRecalc(bulkCtx, 'bulk_s1', 100, 0, 50)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[0]?.v, 70)
+  assert.equal(bulkCtx.luckysheetfile[0].data?.[102]?.[1]?.v, 140)
 
   console.log('test-excel-formula-recalc passed')
 }

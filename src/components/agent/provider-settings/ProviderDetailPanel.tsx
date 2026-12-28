@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import type {
   AuthStatus,
   ProviderDefinition,
@@ -172,13 +173,23 @@ export const ProviderDetailPanel = memo(function ProviderDetailPanel({
           placeholder={labels.apiBaseUrlPlaceholder}
           value={baseURL}
           aria-invalid={Boolean(baseURLError)}
+          aria-describedby={baseURLError ? 'provider-base-url-error' : undefined}
           onChange={(event) => {
             setBaseURL(event.target.value)
             setBaseURLError('')
             setBaseURLSaved(false)
           }}
         />
-        {baseURLError && <p className="text-xs text-destructive">{baseURLError}</p>}
+        {baseURLError && (
+          <LiveFeedback
+            as="p"
+            variant="error"
+            id="provider-base-url-error"
+            className="text-xs text-destructive"
+          >
+            {baseURLError}
+          </LiveFeedback>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           <Button
             data-testid="provider-save-base-url"
@@ -240,24 +251,32 @@ export const ProviderDetailPanel = memo(function ProviderDetailPanel({
             {labels.resetBaseUrl}
           </Button>
           {baseURLSaved && (
-            <span data-testid="provider-base-url-saved" className="inline-flex items-center gap-1 text-xs text-green-600 dark:text-green-400">
-              <Check className="h-3.5 w-3.5" />
+            <LiveFeedback
+              as="span"
+              variant="status"
+              data-testid="provider-base-url-saved"
+              className="inline-flex items-center gap-1 text-xs text-green-600 dark:text-green-400"
+            >
+              <Check className="h-3.5 w-3.5" aria-hidden="true" />
               {labels.baseUrlSaved}
-            </span>
+            </LiveFeedback>
           )}
         </div>
       </div>
       <Separator />
       {!selected.isLocal ? (
         <div className="space-y-2">
-          <label className="text-xs font-medium">{labels.apiKeyStorage}</label>
+          <label className="text-xs font-medium" htmlFor="provider-api-key">{labels.apiKeyStorage}</label>
           <Input
+            id="provider-api-key"
             data-testid="provider-api-key"
             type="password"
             placeholder={authStatus[selectedId]?.configured
               ? labels.configuredKeyPlaceholder
               : labels.enterApiKey}
             value={apiKey}
+            aria-invalid={Boolean(apiKeyError)}
+            aria-describedby={apiKeyError ? 'provider-api-key-error' : undefined}
             onChange={(event) => setApiKey(event.target.value)}
           />
           <div className="flex gap-2">
@@ -280,7 +299,17 @@ export const ProviderDetailPanel = memo(function ProviderDetailPanel({
               </Button>
             )}
           </div>
-          {apiKeyError && <p data-testid="provider-save-key-error" className="text-xs text-destructive">{apiKeyError}</p>}
+          {apiKeyError && (
+            <LiveFeedback
+              as="p"
+              variant="error"
+              id="provider-api-key-error"
+              data-testid="provider-save-key-error"
+              className="text-xs text-destructive"
+            >
+              {apiKeyError}
+            </LiveFeedback>
+          )}
           {selected.env.length > 0 && (
             <p className="text-xs text-muted-foreground">
               {labels.environmentVariables}

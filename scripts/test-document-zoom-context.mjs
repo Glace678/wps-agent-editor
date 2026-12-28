@@ -9,6 +9,7 @@ import {
   invokeDocumentZoomCommand,
   registerDocumentZoomOverride,
 } from '../src/components/layout/modules/DocumentZoom.tsx'
+import { useGlobalOfficeShortcutListener } from '../src/lib/office-shortcuts/index.ts'
 
 const { act, createElement, memo } = React
 
@@ -132,10 +133,13 @@ describe('DocumentZoom context memoization and handler guards', () => {
     const host = document.getElementById('app')
     const root = createRoot(host)
     try {
+      function ZoomHarness() {
+        useGlobalOfficeShortcutListener(true)
+        return createElement(DocumentZoom, null, createElement('div', { id: 'doc-body' }, 'content'))
+      }
+
       await act(async () => {
-        root.render(
-          createElement(DocumentZoom, null, createElement('div', { id: 'doc-body' }, 'content')),
-        )
+        root.render(createElement(ZoomHarness))
       })
 
       const zoomRoot = host.querySelector('.document-zoom-root')
@@ -170,10 +174,11 @@ describe('DocumentZoom context memoization and handler guards', () => {
       )
 
       // With an active override bridge, actual zoom shortcuts and Ctrl+wheel must short-circuit in O(1) without querySelector.
+      const overrideCalls = []
       const disposeOverride = registerDocumentZoomOverride({
-        zoomIn() {},
-        zoomOut() {},
-        zoomReset() {},
+        zoomIn() { overrideCalls.push('zoomIn') },
+        zoomOut() { overrideCalls.push('zoomOut') },
+        zoomReset() { overrideCalls.push('zoomReset') },
       })
       try {
         await act(async () => {
@@ -189,6 +194,7 @@ describe('DocumentZoom context memoization and handler guards', () => {
           0,
           'active overrideZoomBridge must skip root.querySelector on zoom shortcuts and Ctrl+wheel',
         )
+        assert.deepEqual(overrideCalls, ['zoomIn'], 'centralized Ctrl+= must invoke overrideZoomBridge')
         assert.equal(
           zoomRoot.getAttribute('data-document-zoom'),
           '1',
@@ -198,14 +204,19 @@ describe('DocumentZoom context memoization and handler guards', () => {
         disposeOverride()
       }
 
-      // Without overrideZoomBridge, an actual zoom shortcut works and falls back to DOM inspection.
+      // Without overrideZoomBridge, Ctrl+= routes through defaultZoomBridge and Ctrl+wheel checks DOM.
       await act(async () => {
         window.dispatchEvent(
           new window.KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true }),
         )
       })
-      assert.equal(querySelectorCalls, 1, 'actual zoom shortcut checks DOM when no override bridge is active')
       assert.equal(zoomRoot.getAttribute('data-document-zoom'), '1.1', 'Ctrl+= zooms in when unmanaged')
+      await act(async () => {
+        zoomRoot.dispatchEvent(
+          new window.WheelEvent('wheel', { deltaY: -100, ctrlKey: true, bubbles: true, cancelable: true }),
+        )
+      })
+      assert.equal(querySelectorCalls, 1, 'Ctrl+wheel checks DOM when no override bridge is active')
     } finally {
       await act(async () => {
         root.unmount()

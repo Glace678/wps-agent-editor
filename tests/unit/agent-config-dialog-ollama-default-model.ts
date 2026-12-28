@@ -151,6 +151,7 @@ async function main() {
   const dom = setupDom()
   const { createRoot } = await import('react-dom/client')
   const { desktopApi } = await import('@/platform')
+  const { invalidateProviderCatalog } = await import('@/lib/provider-catalog-cache')
   const { AgentConfigDialog } = await import('@/components/agent/AgentConfigDialog')
 
   const originalList = desktopApi.providers.list
@@ -208,12 +209,14 @@ async function main() {
   let passed = 0
   const runCase = async (name: string, fn: () => Promise<void>) => {
     detectOllamaCalls = 0
+    invalidateProviderCatalog()
     try {
       await fn()
       console.log(`PASS  ${name}`)
       passed += 1
     } finally {
       await unmountDialog()
+      invalidateProviderCatalog()
     }
   }
 
