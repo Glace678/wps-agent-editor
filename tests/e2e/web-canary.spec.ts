@@ -382,10 +382,17 @@ test('opens every application menu in every supported language', async ({ page }
 })
 
 test('dispatches every visible application menu action', async ({ page }) => {
-  const menuActions = {
-    file: ['open-file', 'open-folder', 'save', 'print', 'quit'],
-    edit: ['undo', 'redo', 'cut', 'copy', 'paste', 'select-all'],
-    view: [
+  const isProdServer = process.env.WAE_E2E_PROD_SERVER === '1'
+  const viewActions = isProdServer
+    ? [
+      'reload',
+      'force-reload',
+      'reset-zoom',
+      'zoom-in',
+      'zoom-out',
+      'toggle-fullscreen',
+    ]
+    : [
       'reload',
       'force-reload',
       'toggle-dev-tools',
@@ -393,12 +400,22 @@ test('dispatches every visible application menu action', async ({ page }) => {
       'zoom-in',
       'zoom-out',
       'toggle-fullscreen',
-    ],
+    ]
+  const menuActions = {
+    file: ['open-file', 'open-folder', 'save', 'print', 'quit'],
+    edit: ['undo', 'redo', 'cut', 'copy', 'paste', 'select-all'],
+    view: viewActions,
     agent: ['new-agent'],
     help: ['show-about'],
   } as const
 
   await page.goto('/')
+
+  if (isProdServer) {
+    await page.getByTestId('app-menu-view').click()
+    await expect(page.getByTestId('app-menu-action-toggle-dev-tools')).toHaveCount(0)
+    await page.getByTestId('app-menu-view').click()
+  }
 
   for (const [top, actions] of Object.entries(menuActions)) {
     for (const action of actions) {

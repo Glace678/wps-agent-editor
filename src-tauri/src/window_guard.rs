@@ -46,6 +46,10 @@ pub(crate) struct WindowGuard {
     /// transition so a slow asynchronous `Focused(false)` visibility probe can
     /// never overwrite a newer `Focused(true)` or `Resized` state.
     occlusion_generations: HashMap<String, u64>,
+    /// Most-recently-focused window labels ordered from newest (index 0) to
+    /// oldest, used to route external opens and non-key menu actions when no
+    /// window is instantaneously focused.
+    focus_mru: Vec<String>,
     /// Set once a guarded quit/restart (or headless smoke mode) has been
     /// approved to terminate the process so `RunEvent::ExitRequested` lets
     /// `app.exit(0)` or `app.request_restart()` proceed without recursion.
@@ -109,6 +113,24 @@ impl WindowGuard {
     /// is currently armed.
     pub(crate) fn is_quit_armed(&self) -> bool {
         self.quit.armed || self.quit.deferred_install_in_progress
+    }
+
+    /// Re-verify quit/restart state after a new window finishes `.build()`.
+    ///
+    /// Window construction cannot hold the `WindowGuard` mutex because native
+    /// window creation may synchronously dispatch events that re-enter the
+    /// guard. If a quit, deferred restart, deferred install, or final exit was
+    /// initiated while `.build()` was in flight and `label` was not captured
+    /// in `quit.pending`, reject the window so the caller destroys and revokes
+    /// it immediately instead of leaving an untracked window alive.
+    pub(crate) fn finalize_window_creation(&self, label: &str) -> Result<(), String> {
+        if self.exit_approved
+            || self.quit.deferred_install_in_progress
+            || (self.quit.armed && !self.quit.pending.contains(label))
+        {
+            return Err("application is quitting".to_owned());
+        }
+        Ok(())
     }
 
     /// Begin a quit flow for the given window labels using [`ExitMode::Exit`].
@@ -280,6 +302,19 @@ impl WindowGuard {
         was_armed
     }
 
+    /// Abort an active quit flow if `label` is currently participating (present
+    /// in `pending` or `acknowledged`). Used when a participating window reloads
+    /// so `quit.armed` does not stay wedged after the renderer resets.
+    pub(crate) fn cancel_quit_if_participant(&mut self, label: &str) -> bool {
+        if !self.quit.armed {
+            return false;
+        }
+        if !self.quit.pending.contains(label) && !self.quit.acknowledged.contains(label) {
+            return false;
+        }
+        self.cancel_quit()
+    }
+
     /// Advance the per-window occlusion generation before spawning an async
     /// visibility probe so any newer focus/resize/destroy invalidates it.
     pub(crate) fn bump_occlusion_generation(&mut self, label: &str) -> u64 {
@@ -321,6 +356,23 @@ impl WindowGuard {
         }
     }
 
+    /// Record that `label` just received native window focus, moving it to the
+    /// front of the MRU list without duplicating existing entries.
+    pub(crate) fn note_window_focused(&mut self, label: &str) {
+        if self.focus_mru.first().map(String::as_str) == Some(label) {
+            return;
+        }
+        self.focus_mru.retain(|item| item != label);
+        self.focus_mru.insert(0, label.to_owned());
+    }
+
+    /// Returns a snapshot of window labels ordered from most-recently-focused
+    /// to least-recently-focused so callers can resolve target windows without
+    /// holding the `WindowGuard` mutex across window queries.
+    pub(crate) fn focus_mru_snapshot(&self) -> Vec<String> {
+        self.focus_mru.clone()
+    }
+
     /// Returns a snapshot of currently occluded/hidden window labels so callers
     /// can check other windows' visibility without holding the `WindowGuard`
     /// lock across other `AppState` locks.
@@ -335,6 +387,7 @@ impl WindowGuard {
         self.close_confirmed.remove(label);
         self.occluded_windows.remove(label);
         self.occlusion_generations.remove(label);
+        self.focus_mru.retain(|item| item != label);
         if !self.quit.armed {
             return None;
         }
@@ -988,5 +1041,205 @@ mod tests {
         );
         guard.release_deferred_restart(second_gen);
         assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn finalize_window_creation_rejects_untracked_window_across_quit_states() {
+        let mut guard = WindowGuard::default();
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Quit armed with snapshot missing "document-1" rejects it, while a
+        // window already captured in `quit.pending` is allowed to proceed.
+        assert!(guard.arm_quit_with_mode(["main"], ExitMode::Exit).is_some());
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        assert_eq!(guard.finalize_window_creation("main"), Ok(()));
+        assert!(guard.cancel_quit());
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Deferred restart armed and post-confirm deferred install both reject.
+        let (deferred_gen, mut rx) = guard
+            .arm_deferred_restart(["main"])
+            .expect("arms deferred restart");
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            rx.try_recv().expect("confirmed"),
+            DeferredRestartOutcome::Confirmed
+        );
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        guard.release_deferred_restart(deferred_gen);
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Zero-window deferred install rejects new windows.
+        let install_gen = guard
+            .begin_deferred_install()
+            .expect("begins deferred install");
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+        guard.release_deferred_restart(install_gen);
+        assert_eq!(guard.finalize_window_creation("document-1"), Ok(()));
+
+        // Approved exit is terminal and always rejects new windows.
+        guard.approve_exit();
+        assert_eq!(
+            guard.finalize_window_creation("document-1"),
+            Err("application is quitting".to_owned())
+        );
+    }
+
+    #[test]
+    fn fixed_2_window_creation_reservation_prevents_untracked_window_during_quit() {
+        use std::sync::{Arc, Barrier};
+
+        let guard = Arc::new(parking_lot::Mutex::new(WindowGuard::default()));
+        let build_started = Arc::new(Barrier::new(2));
+        let quit_armed = Arc::new(Barrier::new(2));
+
+        let quit_guard = Arc::clone(&guard);
+        let quit_started = Arc::clone(&build_started);
+        let quit_done = Arc::clone(&quit_armed);
+        let quit_thread = std::thread::spawn(move || {
+            // Wait until the window creator has passed its pre-build check and
+            // entered `.build()` without holding the guard mutex.
+            quit_started.wait();
+            let generation = quit_guard
+                .lock()
+                .arm_quit_with_mode(["main"], ExitMode::Exit);
+            assert!(generation.is_some(), "quit must arm for existing window");
+            quit_done.wait();
+        });
+
+        // Pre-build check passes before quit is armed.
+        {
+            let locked = guard.lock();
+            assert!(!locked.is_quit_armed() && !locked.is_exit_approved());
+        }
+
+        // Simulate `.build()` running concurrently with `arm_quit_with_mode`.
+        build_started.wait();
+        quit_armed.wait();
+        quit_thread.join().expect("quit thread completed");
+
+        // Post-build verification detects the concurrent quit and rejects the
+        // untracked window; destroying it must not disturb `quit.pending`.
+        let finalize_result = guard.lock().finalize_window_creation("document-1");
+        assert_eq!(finalize_result, Err("application is quitting".to_owned()));
+        assert_eq!(
+            guard.lock().note_window_destroyed("document-1"),
+            None,
+            "destroying rejected untracked window must not complete quit for main"
+        );
+        assert!(guard.lock().is_quit_armed());
+        assert_eq!(
+            guard.lock().confirm_quit("main"),
+            Some(ExitMode::Exit),
+            "existing window confirmation still completes exit normally"
+        );
+    }
+
+    #[test]
+    fn focus_mru_promotes_focused_window_and_clears_destroyed_windows() {
+        let mut guard = WindowGuard::default();
+        assert!(guard.focus_mru_snapshot().is_empty());
+
+        guard.note_window_focused("main");
+        guard.note_window_focused("window-2");
+        guard.note_window_focused("window-10");
+        assert_eq!(
+            guard.focus_mru_snapshot(),
+            vec![
+                "window-10".to_owned(),
+                "window-2".to_owned(),
+                "main".to_owned(),
+            ]
+        );
+
+        // Re-focusing an existing window moves it to the head without duplicates.
+        guard.note_window_focused("window-2");
+        guard.note_window_focused("window-2");
+        assert_eq!(
+            guard.focus_mru_snapshot(),
+            vec![
+                "window-2".to_owned(),
+                "window-10".to_owned(),
+                "main".to_owned(),
+            ]
+        );
+
+        // Destroying a window removes it from the MRU list while preserving order.
+        assert_eq!(guard.note_window_destroyed("window-2"), None);
+        assert_eq!(
+            guard.focus_mru_snapshot(),
+            vec!["window-10".to_owned(), "main".to_owned()]
+        );
+    }
+
+    #[test]
+    fn cancel_quit_if_participant_disarms_after_ack_and_prevents_subsequent_destroy_exit() {
+        let mut guard = WindowGuard::default();
+        let generation = guard.arm_quit(["main", "doc-1"]).expect("arms quit");
+        assert!(guard.ack_quit("main"));
+        assert!(guard.is_quit_armed());
+
+        // Reloading an acknowledged participant disarms quit.armed completely.
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+        assert!(
+            !guard.cancel_quit_if_participant("main"),
+            "second cancel on already-disarmed guard returns false"
+        );
+
+        // Stale fallback timer from the cancelled quit must be a no-op.
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome::default()
+        );
+
+        // Destroying main later must NOT trigger Exit.
+        assert_eq!(guard.note_window_destroyed("main"), None);
+
+        // Subsequent arm_quit succeeds normally.
+        assert!(
+            guard.arm_quit(["doc-1"]).is_some(),
+            "subsequent arm_quit must succeed after participant reload cancelled quit"
+        );
+    }
+
+    #[test]
+    fn cancel_quit_if_participant_ignores_non_participants_and_cancels_deferred_restart() {
+        let mut guard = WindowGuard::default();
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("doc-1"), None);
+
+        // Unknown or already-confirmed window must not cancel the active quit.
+        assert!(!guard.cancel_quit_if_participant("unknown"));
+        assert!(!guard.cancel_quit_if_participant("doc-1"));
+        assert!(guard.is_quit_armed());
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+
+        // Deferred restart participant reload sends Cancelled and disarms guard.
+        let (_deferred_gen, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(guard.ack_quit("main"));
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+        assert_eq!(
+            rx.try_recv().expect("cancelled outcome"),
+            DeferredRestartOutcome::Cancelled
+        );
     }
 }

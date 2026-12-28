@@ -33,6 +33,14 @@ function isForeignInteractivePanel(root: HTMLElement | null, target: EventTarget
   return Boolean(target.closest('aside, [role="complementary"], [role="dialog"], [role="menu"], [role="menubar"]'))
 }
 
+function hasOpenPdfToolbarPopup(): boolean {
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[data-pdf-toolbar-popup="true"]'))
+}
+
+function isPdfPageInput(target: EventTarget | null): boolean {
+  return Boolean(target instanceof Element && target.closest('[data-testid="pdf-page-input"]'))
+}
+
 function isPdfAnnotationEditor(root: HTMLElement | null, target: EventTarget | null): boolean {
   return Boolean(
     root
@@ -46,6 +54,7 @@ interface EditKeys {
   rootRef: RefObject<HTMLDivElement>
   enabled: () => boolean
   historyEnabled?: () => boolean
+  isFindOpen?: () => boolean
   hasSelection: () => boolean
   clearSelection: () => void
   removeSelectedAnnotation: () => void
@@ -81,7 +90,11 @@ export function usePdfEditShortcuts(actions: EditKeys) {
       }
       if (!command && isForeignInteractivePanel(root, event.target)) return
       if (editEnabled) {
-        if (event.key === 'Escape') { actions.clearSelection(); return }
+        if (event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          if (hasOpenPdfToolbarPopup() || actions.isFindOpen?.()) return
+          actions.clearSelection()
+          return
+        }
         if ((event.key === 'Delete' || event.key === 'Backspace') && actions.hasSelection()) {
           event.preventDefault()
           event.stopImmediatePropagation()
@@ -247,7 +260,9 @@ export function usePdfViewShortcuts({
         && !event.ctrlKey
         && !event.metaKey
         && !event.altKey
+        && !hasOpenPdfToolbarPopup()
         && isFindOpen?.()
+        && !isPdfPageInput(event.target)
         && !isPdfAnnotationEditor(rootRef.current, event.target)
         && !isForeignInteractivePanel(rootRef.current, event.target)
       ) {
