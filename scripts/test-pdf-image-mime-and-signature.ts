@@ -33,13 +33,11 @@ function testMimeTypeGuard(): void {
   assert.equal(isPdfImageMimeType('image/jpeg'), true)
   assert.equal(isPdfImageMimeType('image/webp'), true)
 
-  // Invalid strings
   assert.equal(isPdfImageMimeType('image/gif'), false)
   assert.equal(isPdfImageMimeType('image/svg+xml'), false)
   assert.equal(isPdfImageMimeType('IMAGE/PNG'), false)
   assert.equal(isPdfImageMimeType(''), false)
 
-  // Non-string values (including object with custom toString)
   assert.equal(isPdfImageMimeType(undefined), false)
   assert.equal(isPdfImageMimeType(null), false)
   assert.equal(isPdfImageMimeType(123), false)
@@ -51,21 +49,15 @@ function testMimeTypeGuard(): void {
 
 function testPngSignatureAndHeaderDetection(): void {
   assert.deepEqual(PNG_SIGNATURE, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-
-  // Valid PNG header
   assert.equal(detectImageMime(Uint8Array.from([...PNG_SIGNATURE, 0x00, 0x00])), 'image/png')
-  // Truncated PNG headers
   assert.equal(detectImageMime(new Uint8Array(0)), null)
   assert.equal(detectImageMime(Uint8Array.from(PNG_SIGNATURE.slice(0, 7))), null)
-  // Corrupted PNG header (last byte flipped)
   assert.equal(detectImageMime(Uint8Array.from([...PNG_SIGNATURE.slice(0, 7), 0x0b])), null)
-
-  // JPEG and WebP headers remain intact
   assert.equal(detectImageMime(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg')
   const webp = Uint8Array.from([
-    0x52, 0x49, 0x46, 0x46, // RIFF
+    0x52, 0x49, 0x46, 0x46,
     0x24, 0x00, 0x00, 0x00,
-    0x57, 0x45, 0x42, 0x50, // WEBP
+    0x57, 0x45, 0x42, 0x50,
   ])
   assert.equal(detectImageMime(webp), 'image/webp')
 }
@@ -100,31 +92,12 @@ function testProtocolValidators(): void {
   const truncatedPngBuf = makeBuffer(PNG_SIGNATURE.slice(0, 7))
   const badPngBuf = makeBuffer([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x00])
 
-  assert.equal(
-    validPdfResult('render', { pageIndex: 0, width: 10, height: 10, png: validPngBuf }),
-    true,
-  )
-  assert.equal(
-    validPdfResult('render', { pageIndex: 0, width: 10, height: 10, png: truncatedPngBuf }),
-    false,
-  )
-  assert.equal(
-    validPdfResult('render', { pageIndex: 0, width: 10, height: 10, png: badPngBuf }),
-    false,
-  )
-
-  assert.equal(
-    validPdfResult('renderStampPreview', { annotationId: 'img-1', previewPng: validPngBuf }),
-    true,
-  )
-  assert.equal(
-    validPdfResult('renderStampPreview', { annotationId: 'img-1', previewPng: truncatedPngBuf }),
-    false,
-  )
-  assert.equal(
-    validPdfResult('renderStampPreview', { annotationId: 'img-1', previewPng: badPngBuf }),
-    false,
-  )
+  assert.equal(validPdfResult('render', { pageIndex: 0, width: 10, height: 10, png: validPngBuf }), true)
+  assert.equal(validPdfResult('render', { pageIndex: 0, width: 10, height: 10, png: truncatedPngBuf }), false)
+  assert.equal(validPdfResult('render', { pageIndex: 0, width: 10, height: 10, png: badPngBuf }), false)
+  assert.equal(validPdfResult('renderStampPreview', { annotationId: 'img-1', previewPng: validPngBuf }), true)
+  assert.equal(validPdfResult('renderStampPreview', { annotationId: 'img-1', previewPng: truncatedPngBuf }), false)
+  assert.equal(validPdfResult('renderStampPreview', { annotationId: 'img-1', previewPng: badPngBuf }), false)
 }
 
 async function testImageImportGuard(): Promise<void> {
