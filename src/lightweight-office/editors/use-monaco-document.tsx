@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import * as monaco from 'monaco-editor'
+import * as monaco from '../utils/code-monaco'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
 import { pathKey } from '@/lib/path'

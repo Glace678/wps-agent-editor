@@ -121,6 +121,7 @@ pub struct AppState {
     pub agents: AgentStore,
     pub conversations: ConversationStore,
     pub agent_runtime: AgentRuntime,
+    pub document_index: crate::documents::index::DocumentIndexService,
     pub providers: ProviderStore,
     pub language: RwLock<String>,
     pub theme: RwLock<String>,
@@ -180,6 +181,9 @@ impl AppState {
                 recovery_notices.clone(),
             )?,
             agent_runtime: AgentRuntime::default(),
+            document_index: crate::documents::index::DocumentIndexService::for_current_tier(
+                app_data_dir.join(crate::documents::index::store::DISK_CACHE_SUBDIR),
+            ),
             providers: ProviderStore::new_with_recovery(app_data_dir, recovery_notices.clone())?,
             language: RwLock::new("zh-CN".to_owned()),
             theme: RwLock::new("system".to_owned()),
@@ -246,7 +250,7 @@ impl AppState {
             Some((map, sole_key))
         };
 
-        let evict_paths = {
+        let (evict_paths, removed_keys) = {
             let mut current = self.current_files.lock();
             if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
                 return false;
@@ -273,21 +277,31 @@ impl AppState {
             };
             drop(active);
 
-            previous
-                .map(|old_files| {
-                    old_files
-                        .into_iter()
-                        .filter_map(|(key, granted)| {
-                            let still_open = current.values().any(|tabs| tabs.contains_key(&key));
-                            (!still_open).then(|| PathBuf::from(granted.path))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+            let mut evict_paths = Vec::new();
+            let mut removed_keys = Vec::new();
+            if let Some(old_files) = previous {
+                let current_window_tabs = current.get(window_label);
+                for (key, granted) in old_files {
+                    let still_in_window =
+                        current_window_tabs.is_some_and(|tabs| tabs.contains_key(&key));
+                    if !still_in_window {
+                        removed_keys.push(key.clone());
+                    }
+                    let still_open = current.values().any(|tabs| tabs.contains_key(&key));
+                    if !still_open {
+                        evict_paths.push(PathBuf::from(granted.path));
+                    }
+                }
+            }
+            (evict_paths, removed_keys)
         };
 
         for path in evict_paths {
             crate::documents::converter::evict_prepare_cache_path(&path);
+        }
+        if !removed_keys.is_empty() {
+            self.document_index
+                .release_window_paths(window_label, &removed_keys);
         }
         true
     }
@@ -422,6 +436,27 @@ impl AppState {
                 None
             }
         })
+    }
+
+    /// Returns the `(path, grant_id)` registered for `window_label`'s active
+    /// document, dropping all internal locks synchronously before returning so
+    /// callers never hold `AppState` locks across `.await`.
+    pub fn active_document_grant(
+        &self,
+        window_label: &str,
+    ) -> Option<crate::files::models::GrantedPath> {
+        let active_key = self.active_files.lock().get(window_label).cloned();
+        let current = self.current_files.lock();
+        let open_files = current.get(window_label)?;
+        if let Some(key) = active_key.filter(|key| !key.is_empty()) {
+            if let Some(granted) = open_files.get(&key) {
+                return Some(granted.clone());
+            }
+        }
+        if open_files.len() == 1 {
+            return open_files.values().next().cloned();
+        }
+        None
     }
 
     /// Returns sorted labels of all other windows that currently have
@@ -652,6 +687,7 @@ impl AppState {
             (removed, remaining_keys, has_remaining)
         };
         self.window_guard.lock().take_close_allowed(window_label);
+        self.document_index.revoke_window(window_label);
 
         let has_remaining_windows =
             has_remaining_grants || has_remaining_startup_files || has_remaining_current_files;
@@ -659,6 +695,7 @@ impl AppState {
             crate::documents::converter::clear_prepare_cache();
             crate::documents::fonts::clear_font_bytes_cache();
             self.agent_runtime.clear_attachment_cache();
+            self.document_index.clear_memory();
             return;
         }
 
@@ -666,6 +703,7 @@ impl AppState {
             let key = simplified_canonical_key(&path);
             if !remaining_current_file_keys.contains(&key) {
                 crate::documents::converter::evict_prepare_cache_path(&path);
+                self.document_index.evict_memory_for_path(&path);
             }
         }
         if let Some(removed_files) = removed_current_files {
@@ -676,6 +714,7 @@ impl AppState {
                     && !self.files.access.has_any_grant_for_path(&current_path)
                 {
                     crate::documents::converter::evict_prepare_cache_path(&current_path);
+                    self.document_index.evict_memory_for_path(&current_path);
                 }
             }
         }
@@ -729,6 +768,7 @@ impl AppState {
             crate::documents::converter::clear_prepare_cache();
             crate::documents::fonts::clear_font_bytes_cache();
             self.agent_runtime.clear_attachment_cache();
+            self.document_index.clear_memory();
             return;
         }
 
@@ -736,6 +776,7 @@ impl AppState {
             let key = simplified_canonical_key(&path);
             if !active_other_current_keys.contains(&key) {
                 crate::documents::converter::evict_prepare_cache_path(&path);
+                self.document_index.evict_memory_for_path(&path);
             }
         }
         for current_path in caller_current_paths {
@@ -748,6 +789,7 @@ impl AppState {
                 )
             {
                 crate::documents::converter::evict_prepare_cache_path(&current_path);
+                self.document_index.evict_memory_for_path(&current_path);
             }
         }
     }

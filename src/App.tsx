@@ -289,7 +289,8 @@ export default function App() {
       return
     }
     let disposed = false
-    let unlisten: (() => void) | undefined
+    let unlistenOpenFile: (() => void) | undefined
+    let unlistenFilesDropped: (() => void) | undefined
     let drainingStartupFiles = false
     let pendingStartupDrain = false
 
@@ -342,9 +343,10 @@ export default function App() {
 
     let startupHydrated = false
     void (async () => {
-      // Register listener and load persisted workspace session in parallel.
+      // Register listeners and load persisted workspace session in parallel.
       // Because `startupHydrated` stays false until `hydrate()` runs, any early
-      // `app:open-file` notification is safely deferred to `drainStartupFiles()`.
+      // `app:open-file` or `app:files-dropped` notification is safely deferred
+      // to `drainStartupFiles()`.
       const emptySession: FileSessionState = {
         mainDirectory: null,
         currentDirectory: null,
@@ -352,18 +354,23 @@ export default function App() {
         openFiles: [],
         activeFile: null,
       }
-      const [registeredUnlisten, restoredSession] = await Promise.all([
-        desktopApi.app.listen('app:open-file', () => {
-          // #5: before hydrate, draining here races loadSession — the opened
-          // file would be clobbered by the stale openFiles from disk. The
-          // native one-shot queue retains the paths; the drain after hydrate
-          // consumes them. Only drain immediately once hydration finished.
-          if (!startupHydrated) return
-          void drainStartupFiles().catch((error) => {
-            console.error('[startup-files] Failed to consume additional files', error)
-          })
-        }).catch((error) => {
+      const onIncomingFiles = () => {
+        // #5: before hydrate, draining here races loadSession — the opened
+        // file would be clobbered by the stale openFiles from disk. The
+        // native one-shot queue retains the paths; the drain after hydrate
+        // consumes them. Only drain immediately once hydration finished.
+        if (!startupHydrated) return
+        void drainStartupFiles().catch((error) => {
+          console.error('[startup-files] Failed to consume additional files', error)
+        })
+      }
+      const [registeredOpenUnlisten, registeredDroppedUnlisten, restoredSession] = await Promise.all([
+        desktopApi.app.listen('app:open-file', onIncomingFiles).catch((error) => {
           console.error('[startup-files] Failed to listen for additional files', error)
+          return undefined
+        }),
+        desktopApi.app.listen('app:files-dropped', onIncomingFiles).catch((error) => {
+          console.error('[startup-files] Failed to listen for dropped files', error)
           return undefined
         }),
         desktopApi.files.loadSession().catch((error) => {
@@ -371,9 +378,11 @@ export default function App() {
           return emptySession
         }),
       ])
-      unlisten = registeredUnlisten
+      unlistenOpenFile = registeredOpenUnlisten
+      unlistenFilesDropped = registeredDroppedUnlisten
       if (disposed) {
-        unlisten?.()
+        unlistenOpenFile?.()
+        unlistenFilesDropped?.()
         return
       }
 
@@ -394,7 +403,8 @@ export default function App() {
 
     return () => {
       disposed = true
-      unlisten?.()
+      unlistenOpenFile?.()
+      unlistenFilesDropped?.()
     }
   }, [])
 

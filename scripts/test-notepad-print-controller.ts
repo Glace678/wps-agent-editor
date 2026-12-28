@@ -259,6 +259,150 @@ async function main() {
     }
   }
 
+  // 2b. Async WebView window.print() keeps print DOM and @page style alive past 2000ms,
+  //     ignores early focus jitter, cleans up both immediately on afterprint, and restores on post-grace focus/visibility.
+  {
+    const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root">app</div></body></html>')
+    const prior = ['window', 'document', 'HTMLElement', 'Event'].map((k) => [
+      k,
+      Object.getOwnPropertyDescriptor(globalThis, k),
+    ] as const)
+    let printCalls = 0
+    const rafCallbacks: Array<() => void> = []
+    let nextRafId = 1
+    let visibilityState: DocumentVisibilityState = 'hidden'
+
+    Object.defineProperty(dom.window.document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    })
+
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Event: dom.window.Event,
+    })
+    Object.assign(dom.window, {
+      print: () => {
+        printCalls += 1
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        rafCallbacks.push(cb)
+        return nextRafId++
+      },
+      cancelAnimationFrame: () => {},
+    })
+
+    const media = installFakeMatchMedia(dom.window as unknown as Window, false)
+    const snapshot = makeSnapshot({ text: 'Async notepad print content' })
+
+    const defaultController = createNotepadPrintController({
+      getSnapshot: () => snapshot,
+    })
+    const focusController = createNotepadPrintController({
+      getSnapshot: () => snapshot,
+      focusGraceMs: 40,
+    })
+
+    try {
+      defaultController.triggerPrint()
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 1)
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('[data-notepad-print-container="true"]'),
+        'early focus event within grace window must not remove print container',
+      )
+      assert.ok(
+        dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'),
+        'early focus event within grace window must not remove @page style',
+      )
+
+      await new Promise((resolve) => setTimeout(resolve, 1950))
+      assert.ok(
+        dom.window.document.querySelector('[data-notepad-print-container="true"]'),
+        'async window.print() must preserve print container after 2000ms',
+      )
+      assert.ok(
+        dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'),
+        'async window.print() must preserve @page style after 2000ms',
+      )
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('[data-notepad-print-container="true"]'),
+        null,
+        'afterprint must immediately remove print container',
+      )
+      assert.equal(
+        dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'),
+        null,
+        'afterprint must immediately remove @page style',
+      )
+      defaultController.dispose()
+
+      focusController.triggerPrint()
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 2)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(dom.window.document.querySelector('[data-notepad-print-container="true"]'))
+      assert.ok(dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'))
+
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      visibilityState = 'hidden'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.ok(
+        dom.window.document.querySelector('[data-notepad-print-container="true"]'),
+        'hidden visibilitychange must not remove print container',
+      )
+      assert.ok(
+        dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'),
+        'hidden visibilitychange must not remove @page style',
+      )
+
+      media.setMatches(true)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('[data-notepad-print-container="true"]'),
+        'focus while matchMedia("print") is active must preserve print container',
+      )
+
+      media.setMatches(false)
+      assert.equal(dom.window.document.querySelector('[data-notepad-print-container="true"]'), null)
+      assert.equal(dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'), null)
+
+      focusController.triggerPrint()
+      rafCallbacks.shift()?.()
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      visibilityState = 'visible'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(
+        dom.window.document.querySelector('[data-notepad-print-container="true"]'),
+        null,
+        'visible visibilitychange after grace period must remove print container',
+      )
+      assert.equal(
+        dom.window.document.querySelector('style[data-notepad-print-page-rules="true"]'),
+        null,
+        'visible visibilitychange after grace period must remove @page style together with container',
+      )
+    } finally {
+      defaultController.dispose()
+      focusController.dispose()
+      for (const [k, desc] of prior) {
+        if (desc) {
+          Object.defineProperty(globalThis, k, desc)
+        } else {
+          delete (globalThis as Record<string, unknown>)[k]
+        }
+      }
+      dom.window.close()
+    }
+  }
+
   // 3. Initial printMediaQuery.matches === true mounts immediately on creation.
   {
     const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root">app</div></body></html>')
