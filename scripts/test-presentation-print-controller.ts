@@ -192,6 +192,81 @@ async function main() {
     )
   }
 
+  // 2b. Optional print-with-speaker-notes mode renders notes under each slide in order,
+  //     waits for async notes before window.print, preserves slide-only behavior when disabled,
+  //     and cleans up completely on afterprint / dispose.
+  {
+    const { viewer, disposedSlides } = createFakeViewer({
+      slideCount: 2,
+      slideWidth: 1280,
+      slideHeight: 720,
+    })
+    const notesDeferred = [createDeferred(), createDeferred()]
+    const slideNotes = ['First slide\nSpeaker bullet', 'Second slide notes']
+    let includeNotes = false
+    printCallCount = 0
+    rafQueue.length = 0
+
+    const controller = createPresentationPrintController({
+      getViewer: () => viewer,
+      getIncludeNotes: () => includeNotes,
+      getSlideNotes: async (index) => {
+        await notesDeferred[index].promise
+        return slideNotes[index]
+      },
+      getNotesHeading: () => 'Speaker notes',
+    })
+
+    try {
+      // Disabled: behaves identically to slide-only mode with no .presentation-print-notes.
+      assert.equal(controller.prepareForPrint(), true)
+      const disabledRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
+      assert.ok(disabledRoot, 'slide-only mode must create .presentation-print-root')
+      assert.equal(disabledRoot.classList.contains('presentation-print-root--with-notes'), false)
+      assert.equal(disabledRoot.querySelectorAll('.presentation-print-notes').length, 0)
+      controller.restoreAfterPrint()
+      assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+
+      // Enabled: mounts slide frames + .presentation-print-notes and waits for async notes.
+      includeNotes = true
+      controller.triggerPrint()
+
+      const notesRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
+      assert.ok(notesRoot, 'notes print mode must create .presentation-print-root')
+      assert.equal(notesRoot.classList.contains('presentation-print-root--with-notes'), true)
+      assert.equal(notesRoot.getAttribute('data-print-notes'), 'true')
+
+      const pages = Array.from(notesRoot.querySelectorAll('.presentation-print-page')) as HTMLElement[]
+      assert.equal(pages.length, 2, 'notes print mode must mount every slide page')
+      assert.equal(printCallCount, 0, 'window.print must wait for async slide notes')
+
+      notesDeferred[0].resolve()
+      notesDeferred[1].resolve()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+
+      assert.equal(rafQueue.length, 1, 'notes print mode must schedule rAF after notes resolve')
+      rafQueue.shift()?.()
+      assert.equal(printCallCount, 1, 'window.print must be invoked once after notes resolve')
+
+      const bodies = pages.map((page) => page.querySelector('.presentation-print-notes-body')?.textContent)
+      assert.deepEqual(bodies, slideNotes, 'each print page must display its corresponding speaker notes')
+      assert.equal(
+        pages[0].querySelector('.presentation-print-notes-heading')?.textContent,
+        'Speaker notes',
+      )
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('.presentation-print-root'),
+        null,
+        'afterprint must remove .presentation-print-root in notes mode',
+      )
+      assert.equal(disposedSlides.length, 4, 'all slide handles across both print runs must be disposed')
+    } finally {
+      controller.dispose()
+    }
+  }
+
   // 3. Wiring & CSS contract checks.
   {
     const editorSrc = fs.readFileSync(

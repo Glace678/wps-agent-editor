@@ -40,6 +40,8 @@ const PRESENTATION_PART: &str = "ppt/presentation.xml";
 const PRESENTATION_RELS_PART: &str = "ppt/_rels/presentation.xml.rels";
 const SLIDE_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+const NOTES_SLIDE_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
 const OFFICE_DOCUMENT_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 const STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE: &str =
@@ -48,6 +50,14 @@ const SLIDE_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
 const STRICT_SLIDE_RELATIONSHIP_TYPE: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/slide";
+const NOTES_SLIDE_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
+const STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/notesSlide";
+const NOTES_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster";
+const STRICT_NOTES_MASTER_RELATIONSHIP_TYPE: &str =
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/notesMaster";
 const PACKAGE_RELATIONSHIPS_NS: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships";
 const PACKAGE_CONTENT_TYPES_NS: &str =
@@ -128,6 +138,10 @@ pub enum PresentationEditOperation {
         node_id: String,
         text: String,
     },
+    UpdateNotes {
+        slide_index: isize,
+        notes: String,
+    },
     Duplicate {
         slide_index: isize,
     },
@@ -163,6 +177,7 @@ impl PresentationEditOperation {
             Self::Inspect { slide_index }
             | Self::UpdateText { slide_index, .. }
             | Self::UpdateNodeText { slide_index, .. }
+            | Self::UpdateNotes { slide_index, .. }
             | Self::Duplicate { slide_index }
             | Self::Delete { slide_index } => require_non_negative(*slide_index, "slideIndex"),
             Self::Add { after_slide_index }
@@ -183,6 +198,8 @@ impl PresentationEditOperation {
 pub struct PresentationSlideText {
     pub title: String,
     pub body: String,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -334,6 +351,12 @@ pub fn edit_bytes(
             package.set_part(path, rewrite_shape_text(&xml, &[(node_id, text)])?);
             finish_result(package, initial_order.len(), index)
         }
+        PresentationEditOperation::UpdateNotes { slide_index, notes } => {
+            let index = require_slide_index(slide_index, initial_order.len())?;
+            let path = initial_order[index].clone();
+            update_slide_notes(&mut package, &path, &notes)?;
+            finish_result(package, initial_order.len(), index)
+        }
         PresentationEditOperation::Add { after_slide_index } => {
             let after = require_after_anchor(after_slide_index, initial_order.len())?;
             let template_index = after.min(initial_order.len() - 1);
@@ -473,13 +496,16 @@ fn validate_operation_limits(operation: &PresentationEditOperation) -> AppResult
             check_text(body)
         }
         PresentationEditOperation::UpdateNodeText { text, .. } => check_text(text),
+        PresentationEditOperation::UpdateNotes { notes, .. } => check_text(notes),
         PresentationEditOperation::ImportOutline { slides, .. } => {
             let total = slides.iter().try_fold(0_usize, |total, slide| {
                 check_text(&slide.title)?;
                 check_text(&slide.body)?;
+                check_text(&slide.notes)?;
                 total
                     .checked_add(slide.title.len())
                     .and_then(|value| value.checked_add(slide.body.len()))
+                    .and_then(|value| value.checked_add(slide.notes.len()))
                     .ok_or_else(|| {
                         AppError::new(
                             crate::error::codes::PRESENTATION_TEXT_TOO_LARGE,

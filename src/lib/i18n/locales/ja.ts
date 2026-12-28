@@ -119,6 +119,12 @@ export const ja = {
     legacyUnavailable: '従来の .ppt ファイルを変換できるプログラムが見つかりません。LibreOffice、Microsoft PowerPoint、または WPS Presentation をインストールするか、.pptx として保存してください。',
     invalidPresentation: '有効な .pptx プレゼンテーションではないか、ファイルが破損しています。',
     retry: '再試行',
+    speakerNotes: '発表者ノート',
+    showNotes: '発表者ノートを表示',
+    hideNotes: '発表者ノートを非表示',
+    notesPlaceholder: 'このスライドの発表者ノートを入力...',
+    printWithNotes: '発表者ノート付きで印刷',
+    printWithNotesEnabled: '発表者ノート付きで印刷（有効）',
   },
   agents: {
     agent: 'Agent',

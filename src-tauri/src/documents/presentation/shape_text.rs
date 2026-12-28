@@ -233,15 +233,275 @@ fn resolve_slide_namespaces(xml: &[u8]) -> AppResult<SlideNamespaces> {
     })
 }
 
+fn find_slide_notes_part(package: &Package<'_>, slide_path: &str) -> AppResult<Option<String>> {
+    let rels_path = relationships_part_name(slide_path);
+    let Some(rels_xml) = package.optional_part(&rels_path)? else {
+        return Ok(None);
+    };
+    for relationship in parse_relationships(rels_xml)? {
+        if !is_internal_target_mode(relationship.target_mode.as_deref())? {
+            continue;
+        }
+        if !relationship.relationship_type.ends_with("/notesSlide") {
+            continue;
+        }
+        let target = resolve_relationship_target(slide_path, &relationship.target)?;
+        if package.contains(&target) {
+            return Ok(Some(target));
+        }
+    }
+    Ok(None)
+}
+
+fn is_non_notes_body_placeholder(placeholder_type: Option<&str>) -> bool {
+    matches!(
+        placeholder_type,
+        Some("sldImg" | "sldNum" | "hdr" | "ftr" | "dt")
+    )
+}
+
+fn select_notes_body(shapes: &[ShapeInfo]) -> Option<&ShapeInfo> {
+    shapes
+        .iter()
+        .find(|shape| shape.has_text_body && shape.placeholder_type.as_deref() == Some("body"))
+        .or_else(|| {
+            shapes.iter().find(|shape| {
+                shape.has_text_body
+                    && !is_non_notes_body_placeholder(shape.placeholder_type.as_deref())
+            })
+        })
+}
+
+fn is_strict_ooxml_xml(xml: &[u8]) -> AppResult<bool> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    let mut guard = XmlLoopGuard::new();
+    loop {
+        let event = reader.read_event().map_err(xml_error)?;
+        guard.observe(&event)?;
+        match event {
+            Event::Start(root) | Event::Empty(root) => {
+                for attribute in root.attributes() {
+                    let attribute = attribute.map_err(xml_error)?;
+                    let key = attribute.key.as_ref();
+                    if key == b"xmlns" || key.starts_with(b"xmlns:") {
+                        let value = attribute
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::default(),
+                                reader.decoder(),
+                            )
+                            .map_err(xml_error)?;
+                        if matches!(
+                            value.as_ref(),
+                            STRICT_PRESENTATION_NS
+                                | STRICT_DRAWING_NS
+                                | STRICT_OFFICE_RELATIONSHIPS_NS
+                        ) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                return Ok(false);
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
+fn next_notes_slide_path(package: &Package<'_>) -> AppResult<String> {
+    for index in 1..=MAX_ENTRIES {
+        let candidate = format!("ppt/notesSlides/notesSlide{index}.xml");
+        if !package.contains_ignore_ascii_case(&candidate)
+            && !package.contains_ignore_ascii_case(&relationships_part_name(&candidate))
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(invalid_presentation(
+        "Cannot allocate a new notesSlide part name",
+    ))
+}
+
+fn new_notes_slide_xml(notes: &str, strict: bool) -> AppResult<Vec<u8>> {
+    let presentation_ns = if strict {
+        STRICT_PRESENTATION_NS
+    } else {
+        PRESENTATION_NS
+    };
+    let drawing_ns = if strict {
+        STRICT_DRAWING_NS
+    } else {
+        DRAWING_NS
+    };
+    let rels_ns = if strict {
+        STRICT_OFFICE_RELATIONSHIPS_NS
+    } else {
+        OFFICE_RELATIONSHIPS_NS
+    };
+
+    let paragraphs = split_text_lines(notes)
+        .into_iter()
+        .map(|line| {
+            let sanitized = sanitize_xml_text(line);
+            let escaped = quick_xml::escape::escape(sanitized.as_ref());
+            format!("<a:p><a:r><a:t xml:space=\"preserve\">{escaped}</a:t></a:r></a:p>")
+        })
+        .collect::<String>();
+
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:notes xmlns:a=\"{drawing_ns}\" xmlns:r=\"{rels_ns}\" xmlns:p=\"{presentation_ns}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
+    );
+    let bytes = xml.into_bytes();
+    ensure_xml_limit(&bytes)?;
+    Ok(bytes)
+}
+
+fn new_relationships_xml(relationships: &[Relationship]) -> AppResult<Vec<u8>> {
+    let mut writer = Writer::new(Vec::with_capacity(256 + relationships.len() * 160));
+    writer
+        .get_mut()
+        .write_all(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">"
+            )
+            .as_bytes(),
+        )
+        .map_err(AppError::from)?;
+    for relationship in relationships {
+        write_relationship(&mut writer, relationship)?;
+    }
+    writer
+        .get_mut()
+        .write_all(b"</Relationships>")
+        .map_err(AppError::from)?;
+    let bytes = writer.into_inner();
+    ensure_xml_limit(&bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn update_slide_notes(
+    package: &mut Package<'_>,
+    slide_path: &str,
+    notes: &str,
+) -> AppResult<()> {
+    if let Some(notes_path) = find_slide_notes_part(package, slide_path)? {
+        let notes_xml = package.part(&notes_path)?.to_vec();
+        let shapes = parse_shapes(&notes_xml)?;
+        let updated = if let Some(body_shape) = select_notes_body(&shapes) {
+            rewrite_shape_text(&notes_xml, &[(body_shape.id.clone(), notes.to_owned())])?
+        } else {
+            let mut ids = slide_drawing_ids(&notes_xml)?;
+            let id = ids
+                .allocate()
+                .ok_or_else(|| invalid_presentation("Shape ID space is full"))?;
+            append_text_shape(&notes_xml, id, "body", notes, 3_600_000)?
+        };
+        package.try_set_part(notes_path, updated)?;
+        return Ok(());
+    }
+
+    if notes.is_empty() {
+        return Ok(());
+    }
+
+    let strict = is_strict_ooxml_xml(package.part(slide_path)?)?
+        || is_strict_ooxml_xml(package.part(package.presentation_part())?)?;
+    let notes_path = next_notes_slide_path(package)?;
+    let notes_xml = new_notes_slide_xml(notes, strict)?;
+
+    let slide_rel_type = if strict {
+        STRICT_SLIDE_RELATIONSHIP_TYPE
+    } else {
+        SLIDE_RELATIONSHIP_TYPE
+    };
+    let notes_slide_rel_type = if strict {
+        STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE
+    } else {
+        NOTES_SLIDE_RELATIONSHIP_TYPE
+    };
+    let notes_master_rel_type = if strict {
+        STRICT_NOTES_MASTER_RELATIONSHIP_TYPE
+    } else {
+        NOTES_MASTER_RELATIONSHIP_TYPE
+    };
+
+    let mut notes_rels = vec![Relationship {
+        id: "rId1".to_owned(),
+        relationship_type: slide_rel_type.to_owned(),
+        target: relative_target(&notes_path, slide_path)?,
+        target_mode: None,
+    }];
+    if let Some(notes_master_path) = find_presentation_notes_master(package)? {
+        notes_rels.push(Relationship {
+            id: "rId2".to_owned(),
+            relationship_type: notes_master_rel_type.to_owned(),
+            target: relative_target(&notes_path, &notes_master_path)?,
+            target_mode: None,
+        });
+    }
+    let notes_rels_xml = new_relationships_xml(&notes_rels)?;
+
+    let slide_rels_path = relationships_part_name(slide_path);
+    let updated_slide_rels = if let Some(existing_rels_xml) = package
+        .optional_part(&slide_rels_path)?
+        .map(ToOwned::to_owned)
+    {
+        let existing = parse_relationships(&existing_rels_xml)?;
+        let rel_id = next_relationship_id(&existing);
+        let new_rel = Relationship {
+            id: rel_id,
+            relationship_type: notes_slide_rel_type.to_owned(),
+            target: relative_target(slide_path, &notes_path)?,
+            target_mode: None,
+        };
+        let modified = modify_relationships(
+            &existing_rels_xml,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[new_rel],
+        )?;
+        ensure_xml_limit(&modified)?;
+        modified
+    } else {
+        new_relationships_xml(&[Relationship {
+            id: "rId1".to_owned(),
+            relationship_type: notes_slide_rel_type.to_owned(),
+            target: relative_target(slide_path, &notes_path)?,
+            target_mode: None,
+        }])?
+    };
+
+    let updated_content_types = modify_content_types(
+        package.part(CONTENT_TYPES_PART)?,
+        &[],
+        &[(notes_path.clone(), NOTES_SLIDE_CONTENT_TYPE.to_owned())],
+    )?;
+    ensure_xml_limit(&updated_content_types)?;
+
+    package.try_set_part(notes_path.clone(), notes_xml)?;
+    package.try_set_part(relationships_part_name(&notes_path), notes_rels_xml)?;
+    package.try_set_part(slide_rels_path, updated_slide_rels)?;
+    package.try_set_part(CONTENT_TYPES_PART.to_owned(), updated_content_types)?;
+    Ok(())
+}
+
 pub(super) fn inspect_slide(
     package: &Package<'_>,
     slide_path: &str,
 ) -> AppResult<PresentationSlideText> {
     let shapes = parse_shapes(package.part(slide_path)?)?;
     let (title, body) = select_title_and_body(&shapes);
+    let notes = if let Some(notes_path) = find_slide_notes_part(package, slide_path)? {
+        let notes_shapes = parse_shapes(package.part(&notes_path)?)?;
+        select_notes_body(&notes_shapes).map_or_else(String::new, |shape| shape.text.clone())
+    } else {
+        String::new()
+    };
     Ok(PresentationSlideText {
         title: title.map_or_else(String::new, |shape| shape.text.clone()),
         body: body.map_or_else(String::new, |shape| shape.text.clone()),
+        notes,
     })
 }
 

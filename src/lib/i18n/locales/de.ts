@@ -119,6 +119,12 @@ export const de = {
     legacyUnavailable: 'Es wurde kein kompatibler Konverter für die alte .ppt-Datei gefunden. Installieren Sie LibreOffice, Microsoft PowerPoint oder WPS Presentation, oder speichern Sie die Datei als .pptx.',
     invalidPresentation: 'Die Datei ist keine gültige .pptx-Präsentation oder ist beschädigt.',
     retry: 'Erneut versuchen',
+    speakerNotes: 'Vortragsnotizen',
+    showNotes: 'Vortragsnotizen anzeigen',
+    hideNotes: 'Vortragsnotizen ausblenden',
+    notesPlaceholder: 'Klicken, um Vortragsnotizen für diese Folie hinzuzufügen...',
+    printWithNotes: 'Mit Vortragsnotizen drucken',
+    printWithNotesEnabled: 'Mit Vortragsnotizen drucken (aktiviert)',
   },
   agents: {
     agent: 'Agent',

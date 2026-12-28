@@ -119,6 +119,12 @@ export const es = {
     legacyUnavailable: 'No se encontró un conversor compatible para el archivo .ppt antiguo. Instala LibreOffice, Microsoft PowerPoint o WPS Presentation, o guarda el archivo como .pptx.',
     invalidPresentation: 'El archivo no es una presentación .pptx válida o está dañado.',
     retry: 'Reintentar',
+    speakerNotes: 'Notas del orador',
+    showNotes: 'Mostrar notas del orador',
+    hideNotes: 'Ocultar notas del orador',
+    notesPlaceholder: 'Haz clic para añadir notas del orador a esta diapositiva...',
+    printWithNotes: 'Imprimir con notas del orador',
+    printWithNotesEnabled: 'Imprimir con notas del orador (activado)',
   },
   agents: {
     agent: 'Agent',

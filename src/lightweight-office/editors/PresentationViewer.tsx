@@ -1,8 +1,9 @@
 import { usePresentationThumbnailResize } from './use-presentation-thumbnail-resize'
 import { PresentationInlineField, usePresentationInlineField } from './PresentationInlineField'
+import { PresentationNotesPane, usePresentationNotes } from './PresentationNotesPane'
 import { desktopApi } from '@/platform'
 import { PptxViewer } from '@aiden0z/pptx-renderer'
-import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, RefreshCw, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, LoaderCircle, MoveHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Presentation, Printer, RefreshCw, StickyNote, Trash2 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -97,6 +98,11 @@ export function PresentationViewer({
   const [editSlideIndex, setEditSlideIndex] = useState<number | null>(null)
   const [editTitle, setEditTitle] = useState('')
   const [editBody, setEditBody] = useState('')
+  const [printWithNotes, setPrintWithNotes] = useState(false)
+  const printWithNotesRef = useRef(printWithNotes)
+  printWithNotesRef.current = printWithNotes
+  const notesHeadingRef = useRef('')
+  notesHeadingRef.current = t('presentationViewer.speakerNotes')
   const thumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
   const preferredThumbnailPaneWidthRef = useRef(thumbnailPaneWidth)
 
@@ -116,7 +122,7 @@ export function PresentationViewer({
 
   const contentChanged = useCallback(() => setContentRevision((revision) => revision + 1), [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
-  const { editBusy, editError, setEditError, executeEditOperation } = usePresentationFileActions({
+  const { editBusy, editError, setEditError, executeEditOperation, inspectSlide } = usePresentationFileActions({
     file,
     adoptEditedSlide,
     contentChanged,
@@ -127,6 +133,23 @@ export function PresentationViewer({
     onRegisterSaveAs,
   })
 
+  const notes = usePresentationNotes({
+    file,
+    viewerReady: Boolean(viewer),
+    contentRevision,
+    currentSlide,
+    slideCount,
+    loading,
+    isPresenting,
+    inspectSlide,
+    executeEditOperation,
+  })
+
+  const getNotesForPrintRef = useRef(notes.getNotesForPrint)
+  getNotesForPrintRef.current = notes.getNotesForPrint
+  const getNotesSyncRef = useRef(notes.getNotesSync)
+  getNotesSyncRef.current = notes.getNotesSync
+
   useEffect(() => {
     if (!viewer) {
       onRegisterPrint?.(null)
@@ -134,6 +157,10 @@ export function PresentationViewer({
     }
     const controller = createPresentationPrintController({
       getViewer: () => viewerRef.current ?? viewer,
+      getIncludeNotes: () => printWithNotesRef.current,
+      getSlideNotes: (slideIndex) => getNotesForPrintRef.current(slideIndex),
+      getSlideNotesSync: (slideIndex) => getNotesSyncRef.current(slideIndex),
+      getNotesHeading: () => notesHeadingRef.current,
     })
     onRegisterPrint?.(controller.triggerPrint)
     return () => {
@@ -336,17 +363,21 @@ export function PresentationViewer({
 
   useEffect(() => {
     beforeSaveRef.current = async () => {
-      const committed = await inline.commit()
-      if (!committed) throw new Error('Failed to apply inline slide edit before saving')
+      const [inlineCommitted, notesCommitted] = await Promise.all([
+        inline.commit(),
+        notes.commit(),
+      ])
+      if (!inlineCommitted) throw new Error('Failed to apply inline slide edit before saving')
+      if (!notesCommitted) throw new Error('Failed to apply speaker notes edit before saving')
     }
     return () => {
       beforeSaveRef.current = null
     }
-  }, [inline.commit])
+  }, [inline.commit, notes.commit])
 
   useEffect(
-    () => registerDocumentDirtyProbe(filePath, inline.hasDraft),
-    [filePath, inline.hasDraft],
+    () => registerDocumentDirtyProbe(filePath, () => inline.hasDraft() || notes.hasDraft()),
+    [filePath, inline.hasDraft, notes.hasDraft],
   )
 
   const addSlide = useCallback(() => {
@@ -830,7 +861,46 @@ export function PresentationViewer({
         </PresentationToolbarTooltip>
 
         {!isPresenting ? (
-          <PresentationZoomControls zoom={zoom} onZoom={setClampedZoom} onFit={() => setZoom(100)} />
+          <>
+            <PresentationZoomControls zoom={zoom} onZoom={setClampedZoom} onFit={() => setZoom(100)} />
+            <div className="presentation-toolbar-separator" />
+            <PresentationToolbarTooltip
+              label={notes.showNotes ? t('presentationViewer.hideNotes') : t('presentationViewer.showNotes')}
+            >
+              <button
+                type="button"
+                className={cn(
+                  'presentation-icon-button',
+                  notes.showNotes && 'presentation-icon-button--active',
+                )}
+                disabled={loading || slideCount === 0}
+                aria-label={notes.showNotes ? t('presentationViewer.hideNotes') : t('presentationViewer.showNotes')}
+                aria-pressed={notes.showNotes}
+                data-testid="presentation-notes-toggle"
+                onClick={() => notes.setShowNotes((visible) => !visible)}
+              >
+                <StickyNote />
+              </button>
+            </PresentationToolbarTooltip>
+            <PresentationToolbarTooltip
+              label={printWithNotes ? t('presentationViewer.printWithNotesEnabled') : t('presentationViewer.printWithNotes')}
+            >
+              <button
+                type="button"
+                className={cn(
+                  'presentation-icon-button',
+                  printWithNotes && 'presentation-icon-button--active',
+                )}
+                disabled={loading || slideCount === 0}
+                aria-label={t('presentationViewer.printWithNotes')}
+                aria-pressed={printWithNotes}
+                data-testid="presentation-print-notes-toggle"
+                onClick={() => setPrintWithNotes((enabled) => !enabled)}
+              >
+                <Printer />
+              </button>
+            </PresentationToolbarTooltip>
+          </>
         ) : null}
 
         <div className="flex-1" />
@@ -877,6 +947,7 @@ export function PresentationViewer({
           </>
         ) : null}
 
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <main
           ref={stageRef}
           className="presentation-stage relative min-h-0 min-w-0 flex-1 overflow-auto bg-[#d8dadd] dark:bg-[#0c0d0e]"
@@ -948,6 +1019,8 @@ export function PresentationViewer({
             </div>
           ) : null}
         </main>
+        <PresentationNotesPane notes={notes} isPresenting={isPresenting} />
+        </div>
       </div>
       {editDialogMode ? (
         <PresentationEditDialog

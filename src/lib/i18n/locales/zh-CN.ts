@@ -119,6 +119,12 @@ export const zhCN = {
     legacyUnavailable: '未找到可转换旧版 .ppt 文件的程序。请安装 LibreOffice、Microsoft PowerPoint 或 WPS 演示后重试，也可以先将文件另存为 .pptx。',
     invalidPresentation: '该文件不是有效的 .pptx 演示文稿，或者文件已经损坏。',
     retry: '重试',
+    speakerNotes: '演讲者备注',
+    showNotes: '显示演讲者备注',
+    hideNotes: '隐藏演讲者备注',
+    notesPlaceholder: '在此输入当前幻灯片的演讲者备注...',
+    printWithNotes: '打印时附带演讲者备注',
+    printWithNotesEnabled: '打印时附带演讲者备注（已开启）',
   },
   agents: {
     agent: 'Agent',

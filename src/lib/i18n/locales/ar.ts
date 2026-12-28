@@ -119,6 +119,12 @@ export const ar = {
     legacyUnavailable: 'لم يتم العثور على محول متوافق لملف .ppt القديم. ثبّت LibreOffice أو Microsoft PowerPoint أو WPS Presentation، أو احفظ الملف بصيغة .pptx.',
     invalidPresentation: 'الملف ليس عرض .pptx صالحًا أو أنه تالف.',
     retry: 'إعادة المحاولة',
+    speakerNotes: 'ملاحظات المحاضر',
+    showNotes: 'إظهار ملاحظات المحاضر',
+    hideNotes: 'إخفاء ملاحظات المحاضر',
+    notesPlaceholder: 'انقر لإضافة ملاحظات المحاضر لهذه الشريحة...',
+    printWithNotes: 'الطباعة مع ملاحظات المحاضر',
+    printWithNotesEnabled: 'الطباعة مع ملاحظات المحاضر (مفعّلة)',
   },
   agents: {
     agent: 'Agent',

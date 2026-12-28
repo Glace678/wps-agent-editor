@@ -198,10 +198,13 @@ export function usePresentationFileActions({
     operation: PresentationEditOperation,
   ): Promise<PresentationEditResult | null> => {
     setEditError('')
+    const isVisualMutation = operation.type !== 'updateNotes'
     try {
       return await file.edit(operation, (request) => desktopApi.documents.editPresentation(request), (result) => {
-        adoptEditedSlide(result.currentSlideIndex, result.slideCount)
-        contentChanged()
+        if (isVisualMutation) {
+          adoptEditedSlide(result.currentSlideIndex, result.slideCount)
+          contentChanged()
+        }
         onDirty?.()
       }, setEditBusy)
     } catch (error) {
@@ -211,5 +214,20 @@ export function usePresentationFileActions({
     }
   }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
 
-  return { editBusy, editError, setEditError, executeEditOperation, save, saveAs }
+  const inspectSlide = useCallback(async (slideIndex: number) => {
+    try {
+      const result = await file.edit(
+        { type: 'inspect', slideIndex },
+        (request) => desktopApi.documents.editPresentation(request),
+        () => {},
+        () => {},
+      )
+      return result?.slide ?? null
+    } catch (error) {
+      console.warn('[PresentationViewer] Failed to inspect slide:', error)
+      return null
+    }
+  }, [file])
+
+  return { editBusy, editError, setEditError, executeEditOperation, inspectSlide, save, saveAs }
 }

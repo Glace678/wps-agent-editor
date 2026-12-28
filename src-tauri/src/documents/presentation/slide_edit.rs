@@ -1,8 +1,6 @@
 use super::*;
 use crate::documents::ids::NumericIds;
 
-const NOTES_MASTER_RELATIONSHIP_TYPE: &str =
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster";
 const SLIDE_MASTER_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
 const P14_PRESENTATION_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
@@ -913,7 +911,7 @@ fn insert_slide_master_id(xml: &[u8], relationship_id: &str) -> AppResult<Vec<u8
     ))
 }
 
-fn find_presentation_notes_master(package: &Package<'_>) -> AppResult<Option<String>> {
+pub(super) fn find_presentation_notes_master(package: &Package<'_>) -> AppResult<Option<String>> {
     let presentation_part = package.presentation_part();
     let relationships = parse_relationships(package.part(package.presentation_rels_part())?)?;
     for relationship in relationships {
@@ -2308,6 +2306,7 @@ mod tests {
                     slides: vec![PresentationSlideText {
                         title: "Outline".to_owned(),
                         body: "Body".to_owned(),
+                        notes: String::new(),
                     }],
                 },
             },

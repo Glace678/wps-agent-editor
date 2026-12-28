@@ -22,6 +22,7 @@ const DEFAULT_SLIDE_WIDTH = 960
 const DEFAULT_SLIDE_HEIGHT = 540
 const MAX_PRINT_SLIDE_WIDTH = 960
 const MAX_PRINT_SLIDE_HEIGHT = 680
+const MAX_PRINT_SLIDE_HEIGHT_WITH_NOTES = 440
 const PRINT_READY_TIMEOUT_MS = 2000
 const FALLBACK_RESTORE_MS = 1000
 
@@ -35,9 +36,9 @@ function isPrintMediaActive(): boolean {
   }
 }
 
-function computePrintScale(slideWidth: number, slideHeight: number): number {
+function computePrintScale(slideWidth: number, slideHeight: number, maxHeight: number): number {
   const scaleX = MAX_PRINT_SLIDE_WIDTH / slideWidth
-  const scaleY = MAX_PRINT_SLIDE_HEIGHT / slideHeight
+  const scaleY = maxHeight / slideHeight
   const scale = Math.min(scaleX, scaleY)
   return Number.isFinite(scale) && scale > 0 ? scale : 1
 }
@@ -64,11 +65,16 @@ function waitForReadyWithTimeout(ready: Promise<void>, timeoutMs: number): Promi
  * Before printing (via File -> Print, Ctrl+P, native `beforeprint`, or print
  * media emulation), this controller mounts a dedicated `.presentation-print-root`
  * container containing every slide in order (one slide per page at the deck's
- * aspect ratio), then disposes all temporary slide handles and removes the
- * container on `afterprint`, fallback timeout, or `dispose`.
+ * aspect ratio, optionally with speaker notes underneath each slide frame),
+ * then disposes all temporary slide handles and removes the container on
+ * `afterprint`, fallback timeout, or `dispose`.
  */
 export function createPresentationPrintController(options: {
   getViewer: () => PresentationPrintViewerLike | null
+  getIncludeNotes?: () => boolean
+  getSlideNotes?: (slideIndex: number) => string | Promise<string>
+  getSlideNotesSync?: (slideIndex: number) => string | undefined
+  getNotesHeading?: () => string
 }): PresentationPrintController {
   let printRoot: HTMLDivElement | null = null
   let slideHandles: SlideHandle[] = []
@@ -112,16 +118,24 @@ export function createPresentationPrintController(options: {
     const viewer = options.getViewer()
     if (!viewer || viewer.slideCount <= 0) return false
 
+    const includeNotes = Boolean(options.getIncludeNotes?.())
+    const notesHeading = includeNotes ? (options.getNotesHeading?.() ?? '') : ''
     const slideWidth = viewer.slideWidth > 0 ? viewer.slideWidth : DEFAULT_SLIDE_WIDTH
     const slideHeight = viewer.slideHeight > 0 ? viewer.slideHeight : DEFAULT_SLIDE_HEIGHT
-    const scale = computePrintScale(slideWidth, slideHeight)
+    const maxHeight = includeNotes ? MAX_PRINT_SLIDE_HEIGHT_WITH_NOTES : MAX_PRINT_SLIDE_HEIGHT
+    const scale = computePrintScale(slideWidth, slideHeight, maxHeight)
     const scaledWidth = Math.round(slideWidth * scale * 100) / 100
     const scaledHeight = Math.round(slideHeight * scale * 100) / 100
     const aspectRatio = slideWidth / slideHeight
 
     const root = document.createElement('div')
-    root.className = 'presentation-print-root'
+    root.className = includeNotes
+      ? 'presentation-print-root presentation-print-root--with-notes'
+      : 'presentation-print-root'
     root.setAttribute('data-presentation-print-root', 'true')
+    if (includeNotes) {
+      root.setAttribute('data-print-notes', 'true')
+    }
     root.setAttribute('aria-hidden', 'true')
     root.style.setProperty('--presentation-print-slide-width', `${scaledWidth}px`)
     root.style.setProperty('--presentation-print-slide-height', `${scaledHeight}px`)
@@ -155,6 +169,50 @@ export function createPresentationPrintController(options: {
                 console.warn(`[PresentationPrint] Slide ${index + 1} async resources failed:`, err)
               }),
             )
+          }
+          if (includeNotes) {
+            const notesSection = document.createElement('div')
+            notesSection.className = 'presentation-print-notes'
+            notesSection.dataset.slideIndex = String(index)
+
+            if (notesHeading) {
+              const headingEl = document.createElement('div')
+              headingEl.className = 'presentation-print-notes-heading'
+              headingEl.textContent = notesHeading
+              notesSection.appendChild(headingEl)
+            }
+
+            const notesBody = document.createElement('div')
+            notesBody.className = 'presentation-print-notes-body'
+            const syncNotes = options.getSlideNotesSync?.(index)
+            if (typeof syncNotes === 'string') {
+              notesBody.textContent = syncNotes
+            }
+            notesSection.appendChild(notesBody)
+            page.appendChild(notesSection)
+
+            if (options.getSlideNotes) {
+              try {
+                const resolved = options.getSlideNotes(index)
+                if (typeof resolved === 'string') {
+                  notesBody.textContent = resolved
+                } else {
+                  readyPromises.push(
+                    Promise.resolve(resolved)
+                      .then((text) => {
+                        if (!disposed && root.isConnected) {
+                          notesBody.textContent = text
+                        }
+                      })
+                      .catch((err) => {
+                        console.warn(`[PresentationPrint] Slide ${index + 1} notes failed:`, err)
+                      }),
+                  )
+                }
+              } catch (err) {
+                console.warn(`[PresentationPrint] Slide ${index + 1} notes failed:`, err)
+              }
+            }
           }
         } else {
           page.remove()

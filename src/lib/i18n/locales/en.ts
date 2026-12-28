@@ -117,6 +117,12 @@ export const en = {
     legacyUnavailable: 'No compatible converter for the legacy .ppt file was found. Install LibreOffice, Microsoft PowerPoint, or WPS Presentation and try again, or save the file as .pptx.',
     invalidPresentation: 'This is not a valid .pptx presentation, or the file is damaged.',
     retry: 'Try again',
+    speakerNotes: 'Speaker notes',
+    showNotes: 'Show speaker notes',
+    hideNotes: 'Hide speaker notes',
+    notesPlaceholder: 'Click to add speaker notes for this slide...',
+    printWithNotes: 'Print with speaker notes',
+    printWithNotesEnabled: 'Print with speaker notes (enabled)',
   },
   agents: {
     agent: 'Agent',

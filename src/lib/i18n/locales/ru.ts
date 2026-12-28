@@ -119,6 +119,12 @@ export const ru = {
     legacyUnavailable: 'Не найден совместимый конвертер для старого файла .ppt. Установите LibreOffice, Microsoft PowerPoint или WPS Presentation либо сохраните файл в формате .pptx.',
     invalidPresentation: 'Файл не является допустимой презентацией .pptx или повреждён.',
     retry: 'Повторить',
+    speakerNotes: 'Заметки докладчика',
+    showNotes: 'Показать заметки докладчика',
+    hideNotes: 'Скрыть заметки докладчика',
+    notesPlaceholder: 'Нажмите, чтобы добавить заметки докладчика для этого слайда...',
+    printWithNotes: 'Печать с заметками докладчика',
+    printWithNotesEnabled: 'Печать с заметками докладчика (включено)',
   },
   agents: {
     agent: 'Agent',

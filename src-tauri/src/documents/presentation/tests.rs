@@ -13,6 +13,10 @@ fn request(data: Vec<u8>, operation: PresentationEditOperation) -> PresentationE
 fn negative_slide_indexes_are_rejected_at_the_boundary() {
     let operations = [
         PresentationEditOperation::Inspect { slide_index: -1 },
+        PresentationEditOperation::UpdateNotes {
+            slide_index: -3,
+            notes: "invalid".to_owned(),
+        },
         PresentationEditOperation::Delete { slide_index: -2 },
         PresentationEditOperation::Add {
             after_slide_index: -1,
@@ -389,6 +393,7 @@ fn inspect_update_text_and_node_text_preserve_unknown_parts_and_relationships() 
         PresentationSlideText {
             title: "Roadmap & goals".to_owned(),
             body: "Alpha < Beta".to_owned(),
+            notes: String::new(),
         }
     );
     let node_result = edit(
@@ -546,6 +551,7 @@ fn add_duplicate_and_delete_update_slide_order_and_content_types() {
         PresentationSlideText {
             title: String::new(),
             body: String::new(),
+            notes: String::new(),
         }
     );
     let content_types = String::from_utf8(read_zip_part(&added_data, CONTENT_TYPES_PART)).unwrap();
@@ -609,10 +615,12 @@ fn outline_import_and_slide_reuse_preserve_order_and_remap_media_conflicts() {
                     PresentationSlideText {
                         title: "Outline 1".to_owned(),
                         body: "Body 1".to_owned(),
+                        notes: String::new(),
                     },
                     PresentationSlideText {
                         title: "Outline 2".to_owned(),
                         body: "Body 2".to_owned(),
+                        notes: String::new(),
                     },
                 ],
             },
@@ -975,4 +983,483 @@ fn rewrite_shape_text_splits_paragraphs_and_drops_trailing_empty_bullets() {
     assert_eq!(expanded_xml.matches(r#"<a:rPr b="1"/>"#).count(), 3);
     let parsed_expanded = parse_shapes(&expanded).unwrap();
     assert_eq!(parsed_expanded[0].text, "Line A\nLine B\nLine C");
+}
+
+fn read_optional_zip_part(data: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(data)).unwrap();
+    let mut file = archive.by_name(name).ok()?;
+    let mut out = Vec::new();
+    file.read_to_end(&mut out).unwrap();
+    Some(out)
+}
+
+fn with_notes_slide(pptx: Vec<u8>, notes_xml: &str, include_notes_master: bool) -> Vec<u8> {
+    let mut entries = BTreeMap::new();
+    {
+        let mut archive = ZipArchive::new(Cursor::new(&pptx)).unwrap();
+        for index in 0..archive.len() {
+            let mut file = archive.by_index(index).unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            entries.insert(file.name().to_owned(), bytes);
+        }
+    }
+    let notes_path = "ppt/notesSlides/notesSlide1.xml".to_owned();
+    entries.insert(notes_path.clone(), notes_xml.as_bytes().to_vec());
+
+    let mut notes_rels = vec![Relationship {
+        id: "rId1".to_owned(),
+        relationship_type: SLIDE_RELATIONSHIP_TYPE.to_owned(),
+        target: "../slides/slide1.xml".to_owned(),
+        target_mode: None,
+    }];
+    if include_notes_master {
+        entries.insert(
+            "ppt/notesMasters/notesMaster1.xml".to_owned(),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notesMaster xmlns:a="{A_NS}" xmlns:r="{R_NS}" xmlns:p="{P_NS}"><p:cSld><p:spTree/></p:cSld></p:notesMaster>"#
+            )
+            .into_bytes(),
+        );
+        let pres_rels = entries.get(PRESENTATION_RELS_PART).unwrap().clone();
+        let existing_pres_rels = parse_relationships(&pres_rels).unwrap();
+        let master_rel_id = next_relationship_id(&existing_pres_rels);
+        let updated_pres_rels = modify_relationships(
+            &pres_rels,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[Relationship {
+                id: master_rel_id,
+                relationship_type: NOTES_MASTER_RELATIONSHIP_TYPE.to_owned(),
+                target: "notesMasters/notesMaster1.xml".to_owned(),
+                target_mode: None,
+            }],
+        )
+        .unwrap();
+        entries.insert(PRESENTATION_RELS_PART.to_owned(), updated_pres_rels);
+        notes_rels.push(Relationship {
+            id: "rId2".to_owned(),
+            relationship_type: NOTES_MASTER_RELATIONSHIP_TYPE.to_owned(),
+            target: "../notesMasters/notesMaster1.xml".to_owned(),
+            target_mode: None,
+        });
+    }
+    let mut notes_rels_writer = Writer::new(Vec::new());
+    notes_rels_writer
+        .get_mut()
+        .write_all(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{RELS_NS}\">"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    for rel in &notes_rels {
+        write_relationship(&mut notes_rels_writer, rel).unwrap();
+    }
+    notes_rels_writer
+        .get_mut()
+        .write_all(b"</Relationships>")
+        .unwrap();
+    entries.insert(
+        "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+        notes_rels_writer.into_inner(),
+    );
+
+    let slide_rels = entries
+        .get("ppt/slides/_rels/slide1.xml.rels")
+        .unwrap()
+        .clone();
+    let existing_slide_rels = parse_relationships(&slide_rels).unwrap();
+    let notes_rel_id = next_relationship_id(&existing_slide_rels);
+    let updated_slide_rels = modify_relationships(
+        &slide_rels,
+        &HashSet::new(),
+        &HashMap::new(),
+        &[Relationship {
+            id: notes_rel_id,
+            relationship_type: NOTES_SLIDE_RELATIONSHIP_TYPE.to_owned(),
+            target: "../notesSlides/notesSlide1.xml".to_owned(),
+            target_mode: None,
+        }],
+    )
+    .unwrap();
+    entries.insert(
+        "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+        updated_slide_rels,
+    );
+
+    let content_types = entries.get(CONTENT_TYPES_PART).unwrap().clone();
+    let updated_content_types = modify_content_types(
+        &content_types,
+        &[],
+        &[(notes_path, NOTES_SLIDE_CONTENT_TYPE.to_owned())],
+    )
+    .unwrap();
+    entries.insert(CONTENT_TYPES_PART.to_owned(), updated_content_types);
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn inspect_and_update_existing_notes_slide_preserves_unknown_ooxml_nodes() {
+    let base = make_pptx(&[("Title 1", "Body 1"), ("Title 2", "Body 2")], b"media");
+    let notes_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:a="{A_NS}" xmlns:r="{R_NS}" xmlns:p="{P_NS}" customAttr="keep-me"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image"/><p:cNvSpPr/><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>IGNORE SLDIMG</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Slide Number"/><p:cNvSpPr/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="Notes Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr b="1"/><a:t>Initial note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:extLst><p:ext uri="{{1234}}"><customTag attr="preserved"/></p:ext></p:extLst></p:notes>"#
+    );
+    let deck = with_notes_slide(base, &notes_xml, false);
+
+    let inspected = inspect(deck.clone(), 0);
+    assert_eq!(inspected.title, "Title 1");
+    assert_eq!(inspected.body, "Body 1");
+    assert_eq!(inspected.notes, "Initial note");
+    assert_eq!(inspect(deck.clone(), 1).notes, "");
+
+    let updated = edit(
+        request(
+            deck,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: "Line 1 & <details>\nLine 2".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    assert_eq!(
+        inspect(updated.clone(), 0).notes,
+        "Line 1 & <details>\nLine 2"
+    );
+    let updated_notes_xml =
+        String::from_utf8(read_zip_part(&updated, "ppt/notesSlides/notesSlide1.xml")).unwrap();
+    assert!(updated_notes_xml.contains(r#"customAttr="keep-me""#));
+    assert!(updated_notes_xml.contains(r#"<customTag attr="preserved"/>"#));
+    assert!(updated_notes_xml.contains(r#"<a:rPr b="1"/>"#));
+    assert!(updated_notes_xml.contains("IGNORE SLDIMG"));
+}
+
+#[test]
+fn update_notes_creates_minimal_ooxml_parts_only_for_non_empty_notes() {
+    let base = make_pptx(&[("Slide 1", "Body 1"), ("Slide 2", "Body 2")], b"media");
+
+    // Empty notes on a slide without notesSlide must NOT create any notesSlide part.
+    let unchanged = edit(
+        request(
+            base.clone(),
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: String::new(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert!(read_optional_zip_part(&unchanged, "ppt/notesSlides/notesSlide1.xml").is_none());
+
+    // Add a notesMaster to verify the created notesSlide .rels links to both /slide and /notesMaster.
+    let with_master = {
+        let mut entries = BTreeMap::new();
+        {
+            let mut archive = ZipArchive::new(Cursor::new(&base)).unwrap();
+            for index in 0..archive.len() {
+                let mut file = archive.by_index(index).unwrap();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                entries.insert(file.name().to_owned(), bytes);
+            }
+        }
+        entries.insert(
+            "ppt/notesMasters/notesMaster1.xml".to_owned(),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notesMaster xmlns:a="{A_NS}" xmlns:r="{R_NS}" xmlns:p="{P_NS}"><p:cSld><p:spTree/></p:cSld></p:notesMaster>"#
+            )
+            .into_bytes(),
+        );
+        let pres_rels = entries.get(PRESENTATION_RELS_PART).unwrap().clone();
+        let existing_pres_rels = parse_relationships(&pres_rels).unwrap();
+        let rel_id = next_relationship_id(&existing_pres_rels);
+        let updated_pres_rels = modify_relationships(
+            &pres_rels,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[Relationship {
+                id: rel_id,
+                relationship_type: NOTES_MASTER_RELATIONSHIP_TYPE.to_owned(),
+                target: "notesMasters/notesMaster1.xml".to_owned(),
+                target_mode: None,
+            }],
+        )
+        .unwrap();
+        entries.insert(PRESENTATION_RELS_PART.to_owned(), updated_pres_rels);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(&bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+
+    let created = edit(
+        request(
+            with_master,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 1,
+                notes: "Key takeaway\nQ&A prompt".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    assert_eq!(inspect(created.clone(), 0).notes, "");
+    assert_eq!(
+        inspect(created.clone(), 1).notes,
+        "Key takeaway\nQ&A prompt"
+    );
+    assert!(read_optional_zip_part(&created, "ppt/notesSlides/notesSlide1.xml").is_some());
+
+    let notes_rels = parse_relationships(&read_zip_part(
+        &created,
+        "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+    ))
+    .unwrap();
+    assert!(notes_rels.iter().any(|rel| {
+        rel.relationship_type == SLIDE_RELATIONSHIP_TYPE && rel.target == "../slides/slide2.xml"
+    }));
+    assert!(notes_rels.iter().any(|rel| {
+        rel.relationship_type == NOTES_MASTER_RELATIONSHIP_TYPE
+            && rel.target == "../notesMasters/notesMaster1.xml"
+    }));
+
+    let slide2_rels =
+        parse_relationships(&read_zip_part(&created, "ppt/slides/_rels/slide2.xml.rels")).unwrap();
+    assert!(slide2_rels.iter().any(|rel| {
+        rel.relationship_type == NOTES_SLIDE_RELATIONSHIP_TYPE
+            && rel.target == "../notesSlides/notesSlide1.xml"
+    }));
+
+    let content_types = parse_content_types(&read_zip_part(&created, CONTENT_TYPES_PART)).unwrap();
+    assert_eq!(
+        content_types.for_part("ppt/notesSlides/notesSlide1.xml"),
+        Some(NOTES_SLIDE_CONTENT_TYPE)
+    );
+}
+
+#[test]
+fn update_notes_supports_strict_ooxml_namespaces() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let entries: [(&str, String); 6] = [
+        (
+            CONTENT_TYPES_PART,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/></Types>"
+            ),
+        ),
+        (
+            PACKAGE_RELS_PART,
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            ),
+        ),
+        (
+            PRESENTATION_PART,
+            format!(
+                "<p:presentation xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+            ),
+        ),
+        (
+            PRESENTATION_RELS_PART,
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{STRICT_SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/></Relationships>"
+            ),
+        ),
+        (
+            "ppt/slides/slide1.xml",
+            format!(
+                "<p:sld xmlns:a=\"{STRICT_DRAWING_NS}\" xmlns:r=\"{STRICT_OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{STRICT_PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+            ),
+        ),
+        (
+            "ppt/slides/_rels/slide1.xml.rels",
+            format!("<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"/>"),
+        ),
+    ];
+    for (name, content) in entries {
+        writer
+            .start_file(
+                name,
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    let strict_deck = writer.finish().unwrap().into_inner();
+
+    let updated = edit(
+        request(
+            strict_deck,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: "Strict OOXML note".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    assert_eq!(inspect(updated.clone(), 0).notes, "Strict OOXML note");
+    let notes_xml =
+        String::from_utf8(read_zip_part(&updated, "ppt/notesSlides/notesSlide1.xml")).unwrap();
+    assert!(notes_xml.contains(STRICT_PRESENTATION_NS));
+    assert!(notes_xml.contains(STRICT_DRAWING_NS));
+    assert!(notes_xml.contains(STRICT_OFFICE_RELATIONSHIPS_NS));
+
+    let notes_rels = parse_relationships(&read_zip_part(
+        &updated,
+        "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+    ))
+    .unwrap();
+    assert!(notes_rels
+        .iter()
+        .any(|rel| rel.relationship_type == STRICT_SLIDE_RELATIONSHIP_TYPE));
+
+    let slide_rels =
+        parse_relationships(&read_zip_part(&updated, "ppt/slides/_rels/slide1.xml.rels")).unwrap();
+    assert!(slide_rels
+        .iter()
+        .any(|rel| rel.relationship_type == STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE));
+}
+
+#[test]
+fn update_notes_enforces_size_limit_and_works_with_duplicate_and_delete() {
+    let base = make_pptx(&[("Slide 1", "Body 1"), ("Slide 2", "Body 2")], b"media");
+    let oversized = "x".repeat(MAX_EDIT_TEXT_BYTES + 1);
+    let err = edit(
+        request(
+            base.clone(),
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: oversized,
+            },
+        ),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::PRESENTATION_TEXT_TOO_LARGE);
+
+    // Create notes on slide 0, duplicate slide 0, modify slide 1's notes independently, then delete slide 0.
+    let with_notes = edit(
+        request(
+            base,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 0,
+                notes: "Original speaker note".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let duplicated = edit(
+        request(
+            with_notes,
+            PresentationEditOperation::Duplicate { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(
+        inspect(duplicated.clone(), 0).notes,
+        "Original speaker note"
+    );
+    assert_eq!(
+        inspect(duplicated.clone(), 1).notes,
+        "Original speaker note"
+    );
+
+    let diverged = edit(
+        request(
+            duplicated,
+            PresentationEditOperation::UpdateNotes {
+                slide_index: 1,
+                notes: "Cloned slide note edited".to_owned(),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(inspect(diverged.clone(), 0).notes, "Original speaker note");
+    assert_eq!(
+        inspect(diverged.clone(), 1).notes,
+        "Cloned slide note edited"
+    );
+
+    let after_delete = edit(
+        request(
+            diverged,
+            PresentationEditOperation::Delete { slide_index: 0 },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    assert_eq!(
+        inspect(after_delete.clone(), 0).notes,
+        "Cloned slide note edited"
+    );
+    assert_eq!(inspect(after_delete.clone(), 1).notes, "");
+    // Slide 0's original notesSlide1.xml and its .rels must be removed without orphans.
+    assert!(read_optional_zip_part(&after_delete, "ppt/notesSlides/notesSlide1.xml").is_none());
+    assert!(
+        read_optional_zip_part(&after_delete, "ppt/notesSlides/_rels/notesSlide1.xml.rels")
+            .is_none()
+    );
+    let content_types =
+        String::from_utf8(read_zip_part(&after_delete, CONTENT_TYPES_PART)).unwrap();
+    assert!(!content_types.contains("/ppt/notesSlides/notesSlide1.xml"));
+}
+
+#[test]
+fn presentation_slide_text_deserializes_without_notes_for_backward_compatibility() {
+    let parsed: PresentationSlideText =
+        serde_json::from_str(r#"{"title":"Hello","body":"World"}"#).unwrap();
+    assert_eq!(
+        parsed,
+        PresentationSlideText {
+            title: "Hello".to_owned(),
+            body: "World".to_owned(),
+            notes: String::new(),
+        }
+    );
 }
