@@ -356,7 +356,71 @@ function testBothBundlesPatched(): void {
     assert.ok(content.includes('var MAX_INSERT_ROWS = 1048576;'), `${distFile} missing MAX_INSERT_ROWS`)
     assert.ok(content.includes('var MAX_INSERT_COLS = 16384;'), `${distFile} missing MAX_INSERT_COLS`)
     assert.ok(content.includes('ctx.luckysheet_filter_save = newFilterObj.filter_select;'), `${distFile} missing luckysheet_filter_save sync`)
+    assert.ok(!content.includes('new Function('), `${distFile} must not contain new Function(`)
+    assert.ok(content.includes('function cloneTemplateRow(templateRow)'), `${distFile} missing cloneTemplateRow`)
   }
+}
+
+function testBulkRowInsertBranchesAndBorderShift(): void {
+  const sheets: Sheet[] = [
+    {
+      id: 's1',
+      name: 'Sheet1',
+      order: 0,
+      row: 10,
+      column: 4,
+      celldata: [
+        { r: 0, c: 0, v: numCell(10) },
+        { r: 2, c: 0, v: numCell(20) },
+        { r: 4, c: 0, v: numCell(30, '=A1+A3') },
+      ],
+      calcChain: [{ r: 4, c: 0, id: 's1', func: [true, 30, '=A1+A3'] }],
+      config: {
+        borderInfo: [
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 2,
+              col_index: 0,
+              t: { style: 1, color: '#000000' },
+            },
+          },
+        ],
+      },
+    },
+  ]
+  const ctx = createWorkbookContext(sheets, 10, 4)
+  const s1 = ctx.luckysheetfile[0]
+  ctx.config = s1.config ?? {}
+
+  // Branch 1: lefttop at index 0 (5 rows)
+  insertRowCol(ctx, { type: 'row', index: 0, count: 5, direction: 'lefttop', id: 's1' })
+  assert.equal(s1.data?.length, 15)
+  assert.equal(s1.data?.[5]?.[0]?.v, 10)
+  assert.equal(s1.data?.[7]?.[0]?.v, 20)
+  assert.equal(s1.data?.[9]?.[0]?.f, '=A6+A8')
+  assert.equal(s1.data?.[9]?.[0]?.v, 30)
+  const borderAfterTop = (s1.config?.borderInfo ?? []).filter((b: any) => b.rangeType === 'cell')
+  assert.equal(borderAfterTop[0].value.row_index, 7, 'cell border shifted down by 5 after lefttop index=0')
+
+  // Branch 2: middle lefttop at index 7 (where cell border sits -> copies border into 3 inserted rows)
+  insertRowCol(ctx, { type: 'row', index: 7, count: 3, direction: 'lefttop', id: 's1' })
+  assert.equal(s1.data?.length, 18)
+  assert.equal(s1.data?.[10]?.[0]?.v, 20)
+  assert.equal(s1.data?.[12]?.[0]?.f, '=A6+A11')
+  assert.equal(s1.data?.[12]?.[0]?.v, 30)
+  const borderRowsAfterMid = (s1.config?.borderInfo ?? [])
+    .filter((b: any) => b.rangeType === 'cell')
+    .map((b: any) => b.value.row_index)
+    .sort((a: number, b: number) => a - b)
+  assert.deepEqual(borderRowsAfterMid, [7, 8, 9, 10], 'middle lefttop duplicates cell border across inserted rows and shifts original')
+
+  // Branch 3: rightbottom at last row (append 500 rows)
+  insertRowCol(ctx, { type: 'row', index: 17, count: 500, direction: 'rightbottom', id: 's1' })
+  assert.equal(s1.data?.length, 518)
+  assert.equal(s1.data?.[12]?.[0]?.f, '=A6+A11')
+  assert.equal(s1.data?.[12]?.[0]?.v, 30)
+  assert.notEqual(s1.data?.[18], s1.data?.[19], 'appended rows must not share array reference')
 }
 
 testDirectFunctionStrChangeScoping()
@@ -364,6 +428,7 @@ testMultiSheetRowInsertAndDelete()
 testMultiSheetColumnInsertAndDelete()
 testAutoFilterSync()
 testLargeSheetInsertAndNoUnnecessaryRecalc()
+testBulkRowInsertBranchesAndBorderShift()
 testBothBundlesPatched()
 
 console.log('test-excel-rowcol-formula-scope passed')

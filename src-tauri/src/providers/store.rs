@@ -2,8 +2,8 @@ use crate::{
     error::{AppError, AppResult},
     providers::catalog::{CatalogCache, CATALOG_SNAPSHOT_FILENAME, REMOTE_CATALOG_TTL},
     state::{
-        atomic_write_json, new_recovery_notices, push_recovery_notice, read_versioned_json,
-        RecoveryNotices, DATA_SCHEMA_VERSION,
+        atomic_write_json, backup_original_snapshot, new_recovery_notices, push_recovery_notice,
+        read_versioned_json, RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::RwLock;
@@ -406,31 +406,43 @@ impl ProviderStore {
                 }
             }
         }
-        if !dropped_custom_ids.is_empty() {
-            push_recovery_notice(
-                &notices,
-                "custom provider",
-                "skipped-invalid-id",
+        if !dropped_custom_ids.is_empty() || !dropped_custom.is_empty() {
+            let (notice_path, persistence_note) = persist_sanitized_provider_file(
                 &custom_path,
-                format!(
-                    "Skipped {} custom provider(s) with invalid id: {}",
-                    dropped_custom_ids.len(),
-                    dropped_custom_ids.join(", ")
-                ),
-            );
-        }
-        if !dropped_custom.is_empty() {
-            push_recovery_notice(
-                &notices,
                 "custom provider",
-                "skipped-invalid-url",
-                &custom_path,
-                format!(
-                    "Skipped {} custom provider(s) with invalid base URL: {}",
-                    dropped_custom.len(),
-                    dropped_custom.join(", ")
-                ),
+                &CustomProviderFile {
+                    version: DATA_SCHEMA_VERSION,
+                    providers: valid_custom.clone(),
+                },
             );
+            if !dropped_custom_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "skipped-invalid-id",
+                    &notice_path,
+                    format!(
+                        "Skipped {} custom provider(s) with invalid id: {}{}",
+                        dropped_custom_ids.len(),
+                        dropped_custom_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !dropped_custom.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "skipped-invalid-url",
+                    &notice_path,
+                    format!(
+                        "Skipped {} custom provider(s) with invalid base URL: {}{}",
+                        dropped_custom.len(),
+                        dropped_custom.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
         }
 
         let base_urls: BaseUrlFile =
@@ -452,15 +464,24 @@ impl ProviderStore {
         }
         if !dropped_overrides.is_empty() {
             dropped_overrides.sort();
+            let (notice_path, persistence_note) = persist_sanitized_provider_file(
+                &base_url_path,
+                "provider base URL",
+                &BaseUrlFile {
+                    version: DATA_SCHEMA_VERSION,
+                    overrides: valid_base_urls.clone(),
+                },
+            );
             push_recovery_notice(
                 &notices,
                 "provider base URL",
                 "skipped-invalid-url",
-                &base_url_path,
+                &notice_path,
                 format!(
-                    "Skipped {} provider base URL override(s) with invalid URL: {}",
+                    "Skipped {} provider base URL override(s) with invalid URL: {}{}",
                     dropped_overrides.len(),
-                    dropped_overrides.join(", ")
+                    dropped_overrides.join(", "),
+                    persistence_note,
                 ),
             );
         }
@@ -999,6 +1020,41 @@ impl ProviderStore {
         })
         .await
         .map_err(|_| AppError::internal("credential index persist task panicked"))?
+    }
+}
+
+fn persist_sanitized_provider_file<T: Serialize>(
+    path: &std::path::Path,
+    resource: &str,
+    sanitized: &T,
+) -> (PathBuf, &'static str) {
+    match backup_original_snapshot(path) {
+        Ok(backup_path) => match atomic_write_json(path, sanitized) {
+            Ok(()) => (backup_path, ""),
+            Err(error) => {
+                log::warn!(
+                    "Backed up original {resource} file to {} before filtering invalid entries, \
+                     but failed to write sanitized {resource} file to {}: {error}",
+                    backup_path.display(),
+                    path.display()
+                );
+                (
+                    backup_path,
+                    " (original file preserved unchanged; failed to rewrite primary file)",
+                )
+            }
+        },
+        Err(error) => {
+            log::warn!(
+                "Failed to back up original {resource} file {} before filtering invalid entries; \
+                 leaving original file unmodified: {error}",
+                path.display()
+            );
+            (
+                path.to_path_buf(),
+                " (original file preserved unchanged; backup failed)",
+            )
+        }
     }
 }
 
@@ -3053,5 +3109,381 @@ mod tests {
         )
         .unwrap();
         assert_eq!(persisted_base_urls.overrides.len(), WRITERS);
+    }
+
+    #[tokio::test]
+    async fn new_with_recovery_backs_up_and_rewrites_invalid_provider_configs_idempotently() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+
+        let custom_raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "bad/id",
+                    "name": "Invalid Id",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-bad-url",
+                    "name": "Invalid Url",
+                    "baseUrl": "http://insecure.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid Custom",
+                    "baseUrl": "https://api.example.com/v1/",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                }
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_raw).unwrap();
+
+        let base_urls_raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                "openai": "http://insecure.example.com/v1",
+                "google": "https://gateway.example.com/v1/"
+            }
+        }))
+        .unwrap();
+        std::fs::write(&base_url_path, &base_urls_raw).unwrap();
+
+        // First cold start: filters invalid entries, backs up original files, rewrites primaries.
+        let first_notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), first_notices.clone())
+                .unwrap();
+
+        assert_eq!(store.custom_list().len(), 1);
+        assert_eq!(
+            store.custom_get("custom-valid").unwrap().base_url,
+            "https://api.example.com/v1"
+        );
+        assert!(store.base_url("openai").is_none());
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let recorded = first_notices.lock().clone();
+        assert_eq!(recorded.len(), 3);
+
+        let custom_id_notice = recorded
+            .iter()
+            .find(|n| n.resource == "custom provider" && n.action == "skipped-invalid-id")
+            .expect("skipped-invalid-id notice");
+        let custom_url_notice = recorded
+            .iter()
+            .find(|n| n.resource == "custom provider" && n.action == "skipped-invalid-url")
+            .expect("custom provider skipped-invalid-url notice");
+        let base_url_notice = recorded
+            .iter()
+            .find(|n| n.resource == "provider base URL" && n.action == "skipped-invalid-url")
+            .expect("base URL skipped-invalid-url notice");
+
+        // Both custom provider notices share a single backup snapshot with exact original bytes.
+        assert_eq!(custom_id_notice.path, custom_url_notice.path);
+        let custom_backup = PathBuf::from(&custom_id_notice.path);
+        assert_ne!(custom_backup, custom_path);
+        assert!(custom_backup.exists());
+        assert_eq!(std::fs::read(&custom_backup).unwrap(), custom_raw);
+
+        let base_url_backup = PathBuf::from(&base_url_notice.path);
+        assert_ne!(base_url_backup, base_url_path);
+        assert!(base_url_backup.exists());
+        assert_eq!(std::fs::read(&base_url_backup).unwrap(), base_urls_raw);
+
+        // Primary files on disk now contain only valid entries in v1 JSON.
+        let persisted_custom: CustomProviderFile =
+            read_versioned_json(&custom_path, "custom provider", &new_recovery_notices()).unwrap();
+        assert_eq!(persisted_custom.version, DATA_SCHEMA_VERSION);
+        assert_eq!(persisted_custom.providers.len(), 1);
+        assert_eq!(persisted_custom.providers[0].id, "custom-valid");
+        assert_eq!(
+            persisted_custom.providers[0].base_url,
+            "https://api.example.com/v1"
+        );
+
+        let persisted_base_urls: BaseUrlFile =
+            read_versioned_json(&base_url_path, "provider base URL", &new_recovery_notices())
+                .unwrap();
+        assert_eq!(persisted_base_urls.version, DATA_SCHEMA_VERSION);
+        assert_eq!(persisted_base_urls.overrides.len(), 1);
+        assert_eq!(
+            persisted_base_urls
+                .overrides
+                .get("google")
+                .map(String::as_str),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let migrated_count = || {
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".migrated."))
+                .count()
+        };
+        assert_eq!(migrated_count(), 2);
+
+        // Second cold start: 0 recovery notices and no new backup files.
+        let second_notices = new_recovery_notices();
+        let second_store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), second_notices.clone())
+                .unwrap();
+        assert!(second_notices.lock().is_empty());
+        assert_eq!(migrated_count(), 2);
+        assert_eq!(second_store.custom_list().len(), 1);
+        assert_eq!(
+            second_store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        // Subsequent unrelated saves update primaries & .bak without touching migrated snapshots.
+        second_store
+            .custom_save(sample_custom_provider("custom-new-save"))
+            .await
+            .unwrap();
+        second_store
+            .set_base_url("anthropic", "https://anthropic.example.com/v1")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&custom_backup).unwrap(), custom_raw);
+        assert_eq!(std::fs::read(&base_url_backup).unwrap(), base_urls_raw);
+    }
+
+    #[test]
+    fn new_with_recovery_performs_zero_io_when_all_provider_entries_are_valid() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+
+        std::fs::write(
+            &custom_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": DATA_SCHEMA_VERSION,
+                "providers": [
+                    {
+                        "id": "custom-valid",
+                        "name": "Valid Custom",
+                        "baseUrl": "https://api.example.com/v1",
+                        "defaultModel": "m1",
+                        "models": [],
+                        "protocol": "openai-compatible",
+                        "createdAt": 1
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &base_url_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": DATA_SCHEMA_VERSION,
+                "overrides": {
+                    "google": "https://gateway.example.com/v1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let custom_mtime_before = std::fs::metadata(&custom_path).unwrap().modified().unwrap();
+        let base_url_mtime_before = std::fs::metadata(&base_url_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+        assert!(notices.lock().is_empty());
+        assert_eq!(store.custom_list().len(), 1);
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let custom_mtime_after = std::fs::metadata(&custom_path).unwrap().modified().unwrap();
+        let base_url_mtime_after = std::fs::metadata(&base_url_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(custom_mtime_before, custom_mtime_after);
+        assert_eq!(base_url_mtime_before, base_url_mtime_after);
+
+        let backup_files = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.contains(".migrated.") || name.ends_with(".bak")
+            })
+            .count();
+        assert_eq!(backup_files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_with_recovery_preserves_primary_when_backup_fails_in_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses POSIX directory mode bits; skip only if running as UID 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+
+        let custom_raw = serde_json::to_vec(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "bad/id",
+                    "name": "Invalid",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                }
+            ]
+        }))
+        .unwrap();
+        let base_urls_raw = serde_json::to_vec(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                "openai": "http://insecure.example.com/v1",
+                "google": "https://gateway.example.com/v1"
+            }
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_raw).unwrap();
+        std::fs::write(&base_url_path, &base_urls_raw).unwrap();
+
+        // Make directory read-only so backup_original_snapshot fails with PermissionDenied.
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let notices = new_recovery_notices();
+        let store_result =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone());
+
+        // Restore write permissions before assertions so TempDir cleanup always succeeds.
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = store_result.expect("startup should still succeed with valid subset");
+        assert_eq!(store.custom_list().len(), 1);
+        assert!(store.custom_get("custom-valid").is_some());
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+        assert!(store.base_url("openai").is_none());
+
+        // Primary files must remain completely unmodified.
+        assert_eq!(std::fs::read(&custom_path).unwrap(), custom_raw);
+        assert_eq!(std::fs::read(&base_url_path).unwrap(), base_urls_raw);
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 2);
+        let custom_notice = recorded
+            .iter()
+            .find(|n| n.resource == "custom provider")
+            .unwrap();
+        assert_eq!(custom_notice.path, custom_path.to_string_lossy());
+        assert!(custom_notice.message.contains("preserved unchanged"));
+
+        let base_url_notice = recorded
+            .iter()
+            .find(|n| n.resource == "provider base URL")
+            .unwrap();
+        assert_eq!(base_url_notice.path, base_url_path.to_string_lossy());
+        assert!(base_url_notice.message.contains("preserved unchanged"));
+    }
+
+    #[test]
+    fn new_with_recovery_preserves_primary_when_rewrite_fails_on_readonly_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let custom_raw = serde_json::to_vec(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-bad-url",
+                    "name": "Bad URL",
+                    "baseUrl": "http://insecure.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                }
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_raw).unwrap();
+
+        // Directory is writable (backup succeeds), but primary file is read-only (atomic_write_json fails).
+        let original_perms = std::fs::metadata(&custom_path).unwrap().permissions();
+        let mut readonly_perms = original_perms.clone();
+        readonly_perms.set_readonly(true);
+        std::fs::set_permissions(&custom_path, readonly_perms).unwrap();
+
+        let notices = new_recovery_notices();
+        let store_result =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone());
+
+        std::fs::set_permissions(&custom_path, original_perms).unwrap();
+
+        let store = store_result.expect("startup should still succeed with valid subset");
+        assert_eq!(store.custom_list().len(), 1);
+        assert!(store.custom_get("custom-valid").is_some());
+
+        // Primary file was never moved/removed and remains unmodified.
+        assert_eq!(std::fs::read(&custom_path).unwrap(), custom_raw);
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 1);
+        let backup = PathBuf::from(&recorded[0].path);
+        assert_ne!(backup, custom_path);
+        assert!(backup.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), custom_raw);
+        assert!(recorded[0].message.contains("preserved unchanged"));
     }
 }

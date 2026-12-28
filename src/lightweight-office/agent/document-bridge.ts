@@ -13,38 +13,92 @@ import type {
   PdfDocumentBridgeAdapter,
   PdfReplaceTextOptions,
 } from '@/types/document'
-import { generateDocumentPreview } from './document-preview'
 import { LiveOperationQueue } from './live-operation-queue'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
-import {
-  beginWordBatchTracking,
-  deleteWordBlockEnhanced,
-  editWordTableEnhanced,
-  endWordBatchTracking,
-  formatWordTextEnhanced,
-  insertWordContentEnhanced,
-  readWordDocument,
-  replaceWordTextEnhanced,
-  rollbackWordBatch,
-  validateWordBatchCommand,
-  type WordBatchRollbackTracker,
-} from './word-document-ops'
-import {
-  captureExcelCommandRollbackEntries,
-  EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
-  formatA1Ref,
-  isExcelWorkbookEditingCell,
-  parseA1Ref,
-  readExcelDocument,
-  rollbackExcelCellWrites,
-  setExcelCellsBatch,
-  setExcelCellValue,
-  validateExcelBatchCommand,
-  type ExcelCellRollbackEntry,
-} from './excel-document-ops'
+import type { WordBatchRollbackTracker } from './word-document-ops'
+import type { ExcelCellRollbackEntry } from './excel-document-ops'
+import type { VirtualExcelSheetOverlay, VirtualPdfDocument, VirtualWordBlocks } from './virtual-batch-state'
+
+type DocumentPreviewModule = typeof import('./document-preview')
+type WordDocumentOpsModule = typeof import('./word-document-ops')
+type ExcelDocumentOpsModule = typeof import('./excel-document-ops')
+type VirtualBatchStateModule = typeof import('./virtual-batch-state')
+type ExcelDirtyModule = typeof import('../utils/excel-dirty')
+
+export interface DocumentBridgeModuleLoaders {
+  documentPreview: () => Promise<DocumentPreviewModule>
+  wordDocumentOps: () => Promise<WordDocumentOpsModule>
+  excelDocumentOps: () => Promise<ExcelDocumentOpsModule>
+  virtualBatchState: () => Promise<VirtualBatchStateModule>
+  excelDirty: () => Promise<ExcelDirtyModule>
+}
+
+const defaultModuleLoaders: DocumentBridgeModuleLoaders = {
+  documentPreview: () => import('./document-preview'),
+  wordDocumentOps: () => import('./word-document-ops'),
+  excelDocumentOps: () => import('./excel-document-ops'),
+  virtualBatchState: () => import('./virtual-batch-state'),
+  excelDirty: () => import('../utils/excel-dirty'),
+}
+
+let activeModuleLoaders: DocumentBridgeModuleLoaders = defaultModuleLoaders
+
+function createCachedLoader<T>(getLoader: () => Promise<T>): {
+  load: () => Promise<T>
+  reset: () => void
+} {
+  let pending: Promise<T> | null = null
+  return {
+    load(): Promise<T> {
+      if (pending === null) {
+        pending = getLoader().catch((error: unknown) => {
+          pending = null
+          throw error
+        })
+      }
+      return pending
+    },
+    reset(): void {
+      pending = null
+    },
+  }
+}
+
+const documentPreviewLoader = createCachedLoader(() => activeModuleLoaders.documentPreview())
+const wordDocumentOpsLoader = createCachedLoader(() => activeModuleLoaders.wordDocumentOps())
+const excelDocumentOpsLoader = createCachedLoader(() => activeModuleLoaders.excelDocumentOps())
+const virtualBatchStateLoader = createCachedLoader(() => activeModuleLoaders.virtualBatchState())
+const excelDirtyLoader = createCachedLoader(() => activeModuleLoaders.excelDirty())
+
+let cachedFingerprintExcelSheets: ExcelDirtyModule['fingerprintExcelSheets'] | null = null
+
+async function loadFingerprintExcelSheets(): Promise<ExcelDirtyModule['fingerprintExcelSheets']> {
+  if (cachedFingerprintExcelSheets !== null) {
+    return cachedFingerprintExcelSheets
+  }
+  const excelDirtyModule = await excelDirtyLoader.load()
+  cachedFingerprintExcelSheets = excelDirtyModule.fingerprintExcelSheets
+  return cachedFingerprintExcelSheets
+}
+
+export function setDocumentBridgeModuleLoadersForTesting(
+  overrides: Partial<DocumentBridgeModuleLoaders> | null,
+): void {
+  if (overrides === null) {
+    activeModuleLoaders = defaultModuleLoaders
+  } else {
+    activeModuleLoaders = { ...defaultModuleLoaders, ...overrides }
+  }
+  documentPreviewLoader.reset()
+  wordDocumentOpsLoader.reset()
+  excelDocumentOpsLoader.reset()
+  virtualBatchStateLoader.reset()
+  excelDirtyLoader.reset()
+  cachedFingerprintExcelSheets = null
+}
 
 export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
 
@@ -76,6 +130,11 @@ export interface CodeEditorAdapter {
   }>) => void
   setPosition: (position: { lineNumber: number; column: number }) => void
   revealPositionInCenter: (position: { lineNumber: number; column: number }) => void
+  pushUndoStop?: () => void
+  getAlternativeVersionId?: () => number
+  undo?: () => void
+  captureHistorySnapshot?: () => unknown
+  truncateRedoToSnapshot?: (snapshot: unknown) => boolean
 }
 
 interface BridgeState {
@@ -103,6 +162,7 @@ interface ExecutionGuard {
 type PlainTextListener = (text: string) => void
 type DocumentEventListener = (event: DocumentEvent) => void
 type IdentityResetListener = () => void
+type RunEndListener = (runId: string) => void
 type WordDocumentModeListener = () => void
 
 const state: BridgeState = {
@@ -122,6 +182,7 @@ const state: BridgeState = {
 const plainTextListeners = new Set<PlainTextListener>()
 const documentEventListeners = new Set<DocumentEventListener>()
 const identityResetListeners = new Set<IdentityResetListener>()
+const runEndListeners = new Set<RunEndListener>()
 const wordDocumentModeListeners = new Set<WordDocumentModeListener>()
 const operationQueue = new LiveOperationQueue()
 let wordEditHandler: WordEditActionHandler | null = null
@@ -157,15 +218,76 @@ function notifyIdentityResetListeners(): void {
     }
   }
 }
-// Run targets outlive the editor adapter. Closing or switching the editor is
-// not permission to bind a running conversation to a different document.
-interface RunTarget {
-  filePath: string | null
-  generation: number | null
+
+function notifyRunEndListeners(runId: string): void {
+  for (const listener of runEndListeners) {
+    try {
+      listener(runId)
+    } catch (error) {
+      console.error('[DocumentBridge] Run-end listener failed:', error)
+    }
+  }
 }
-const runTargets = new Map<string, RunTarget>()
-const runRevisions = new Map<string, number>()
+// Run targets outlive the editor adapter. Closing or switching the editor is
+// not permission to bind a running conversation to an unauthorized document.
+// Multi-target runs map `runId -> Map<pathKey, TargetBinding>` so each target
+// tracks its own `generation` and `baseRevision` independently.
+const UNTITLED_TARGET_KEY = '__untitled__'
+const MAX_ROLLBACK_SNAPSHOTS = 64
+
+export interface TargetBinding {
+  filePath: string | null
+  pathKey: string
+  generation: number | null
+  baseRevision?: number
+}
+
+interface ActiveTabRollbackSnapshot {
+  filePath: string | null
+  pathKey: string
+  generation: number
+  kind: 'text'
+  plainText: string
+  codeText?: string
+}
+
+const runTargetBindings = new Map<string, Map<string, TargetBinding>>()
+const rollbackSnapshots = new Map<string, ActiveTabRollbackSnapshot>()
 let documentGeneration = 0
+
+function targetBindingKey(filePath: string | null): string {
+  return filePath === null ? UNTITLED_TARGET_KEY : pathKey(filePath)
+}
+
+function resolveBoundTarget(
+  runId: string,
+  requestedTargetPath?: string,
+): TargetBinding | undefined {
+  const targets = runTargetBindings.get(runId)
+  if (!targets || targets.size === 0) return undefined
+  if (typeof requestedTargetPath === 'string' && requestedTargetPath.trim().length > 0) {
+    return targets.get(targetBindingKey(requestedTargetPath))
+  }
+  if (state.filePath !== null) {
+    const activeMatch = targets.get(targetBindingKey(state.filePath))
+    if (activeMatch) return activeMatch
+  }
+  if (targets.size === 1) {
+    return targets.values().next().value
+  }
+  return undefined
+}
+
+function recordRollbackSnapshot(snapshot: ActiveTabRollbackSnapshot): string {
+  const token = `bridge-rb-${crypto.randomUUID()}`
+  rollbackSnapshots.set(token, snapshot)
+  while (rollbackSnapshots.size > MAX_ROLLBACK_SNAPSHOTS) {
+    const oldest = rollbackSnapshots.keys().next().value
+    if (oldest === undefined) break
+    rollbackSnapshots.delete(oldest)
+  }
+  return token
+}
 
 function changeIdentity(kind: DocKind, filePath: string | null): void {
   const samePath = state.filePath === filePath
@@ -173,26 +295,51 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   if (state.kind === kind && samePath) return
   documentGeneration += 1
   operationQueue.clear()
-  runRevisions.clear()
+  for (const targets of runTargetBindings.values()) {
+    for (const binding of targets.values()) {
+      if (binding.generation !== null && binding.generation !== documentGeneration) {
+        binding.baseRevision = undefined
+      }
+    }
+  }
+  agentMutating = false
   suppressUserRevision = false
   suppressPlainTextNotifications = false
   plainTextNotificationPending = false
   state.revision = 0
-  pendingAgentEcho = false
-  if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
-  pendingEchoTimer = null
+  lastAgentWorkbookFingerprint = null
   notifyIdentityResetListeners()
 }
+let agentMutating = false
 let suppressUserRevision = false
 let suppressPlainTextNotifications = false
 let plainTextNotificationPending = false
-// One-shot absorption of the async editor update that the agent's own mutation
-// provokes. A fixed wall-clock grace window would also swallow genuine user
-// edits typed shortly after an agent edit, so instead we absorb exactly one echo
-// and clear the flag (via a short safety timer) when no echo ever arrives.
-let pendingAgentEcho = false
-let pendingEchoTimer: ReturnType<typeof setTimeout> | null = null
-const AGENT_ECHO_TIMEOUT_MS = 150
+// Expected workbook content fingerprint recorded right after an Excel agent
+// mutation or rollback. Only a subsequent markUserEdit() whose workbook content
+// still matches this fingerprint is absorbed as FortuneSheet's async echo; any
+// real user edit or Undo changes the fingerprint and bumps state.revision.
+let lastAgentWorkbookFingerprint: string | null = null
+
+function computeCurrentWorkbookFingerprint(): string | null {
+  if (state.kind !== 'excel' || !state.workbook || cachedFingerprintExcelSheets === null) {
+    return null
+  }
+  const sheets = state.workbook.getAllSheets?.()
+  if (!Array.isArray(sheets)) {
+    return null
+  }
+  return cachedFingerprintExcelSheets(sheets)
+}
+
+function invokeWithSyncSuppression<T>(fn: () => T): T {
+  const previous = suppressUserRevision
+  suppressUserRevision = true
+  try {
+    return fn()
+  } finally {
+    suppressUserRevision = previous
+  }
+}
 
 function notifyPlainTextListeners(): void {
   if (suppressPlainTextNotifications) {
@@ -250,8 +397,11 @@ function engineForKind(kind: DocKind): DocumentEngine | undefined {
 function excelPositionFromTarget(
   target: { sheet?: unknown; row?: unknown; col?: unknown; ref?: unknown },
   fallbackSheet?: string,
+  excelOps?: ExcelDocumentOpsModule,
 ): DocumentPosition | undefined {
-  const parsed = typeof target.ref === 'string' ? parseA1Ref(target.ref) : null
+  const parsed = typeof target.ref === 'string' && excelOps
+    ? excelOps.parseA1Ref(target.ref)
+    : null
   const sheet = parsed?.sheet
     ?? (typeof target.sheet === 'string' && target.sheet.trim().length > 0 ? target.sheet.trim() : undefined)
     ?? (typeof fallbackSheet === 'string' && fallbackSheet.trim().length > 0 ? fallbackSheet.trim() : undefined)
@@ -260,7 +410,7 @@ function excelPositionFromTarget(
   const col = parsed?.col
     ?? (typeof target.col === 'number' && Number.isInteger(target.col) && target.col >= 0 ? target.col : undefined)
   const ref = parsed?.ref
-    ?? (row !== undefined && col !== undefined ? formatA1Ref(row, col) : undefined)
+    ?? (row !== undefined && col !== undefined && excelOps ? excelOps.formatA1Ref(row, col) : undefined)
   if (sheet === undefined && row === undefined && col === undefined && ref === undefined) {
     return undefined
   }
@@ -272,31 +422,43 @@ function excelPositionFromTarget(
   }
 }
 
-function positionForCommand(command: AgentEditCommand): DocumentPosition | undefined {
-  if (command.action === 'readDocument') return undefined
+function positionForCommand(
+  command: AgentEditCommand,
+  excelOps?: ExcelDocumentOpsModule,
+): DocumentPosition | undefined {
+  if (command.action === 'readDocument') {
+    return undefined
+  }
   if (typeof command.line === 'number' && typeof command.column === 'number') {
     return { line: command.line, column: command.column }
   }
   if (command.action === 'setCellValue') {
-    return excelPositionFromTarget(command)
+    return excelPositionFromTarget(command, undefined, excelOps)
   }
   if (command.action === 'setCells' && Array.isArray(command.cells) && command.cells.length > 0) {
-    return excelPositionFromTarget(command.cells[0], command.sheet)
+    return excelPositionFromTarget(command.cells[0], command.sheet, excelOps)
   }
   return undefined
 }
 
-function positionFromResult(result: Record<string, unknown>): DocumentPosition | undefined {
+function positionFromResult(
+  result: Record<string, unknown>,
+  excelOps?: ExcelDocumentOpsModule,
+): DocumentPosition | undefined {
   if (typeof result.offset === 'number' && Number.isFinite(result.offset)) {
     return { offset: result.offset }
   }
-  const directExcel = excelPositionFromTarget(result)
-  if (directExcel) return directExcel
+  const directExcel = excelPositionFromTarget(result, undefined, excelOps)
+  if (directExcel) {
+    return directExcel
+  }
   if (Array.isArray(result.updated) && result.updated.length > 0) {
     const first = result.updated[0]
     if (first && typeof first === 'object') {
-      const updatedExcel = excelPositionFromTarget(first as Record<string, unknown>)
-      if (updatedExcel) return updatedExcel
+      const updatedExcel = excelPositionFromTarget(first as Record<string, unknown>, undefined, excelOps)
+      if (updatedExcel) {
+        return updatedExcel
+      }
     }
   }
   if (typeof result.page === 'number' && Number.isFinite(result.page)) {
@@ -313,20 +475,29 @@ function positionFromResult(result: Record<string, unknown>): DocumentPosition |
     for (let i = result.results.length - 1; i >= 0; i--) {
       const entry = result.results[i]
       if (entry && typeof entry === 'object') {
-        const subPos = positionFromResult(entry as Record<string, unknown>)
-        if (subPos) return subPos
+        const subPos = positionFromResult(entry as Record<string, unknown>, excelOps)
+        if (subPos) {
+          return subPos
+        }
       }
     }
   }
   return undefined
 }
 
-function rangeFromResult(result: Record<string, unknown>): DocumentRange | undefined {
-  if (Array.isArray(result.updated) && result.updated.length > 1) {
+function rangeFromResult(
+  result: Record<string, unknown>,
+  excelOps?: ExcelDocumentOpsModule,
+): DocumentRange | undefined {
+  if (excelOps && Array.isArray(result.updated) && result.updated.length > 1) {
     const first = result.updated[0]
-    if (!first || typeof first !== 'object') return undefined
-    const anchor = excelPositionFromTarget(first as Record<string, unknown>)
-    if (!anchor || anchor.row === undefined || anchor.col === undefined) return undefined
+    if (!first || typeof first !== 'object') {
+      return undefined
+    }
+    const anchor = excelPositionFromTarget(first as Record<string, unknown>, undefined, excelOps)
+    if (!anchor || anchor.row === undefined || anchor.col === undefined) {
+      return undefined
+    }
     const targetSheet = anchor.sheet
     let minRow = anchor.row
     let maxRow = anchor.row
@@ -334,14 +505,28 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
     let maxCol = anchor.col
     for (let i = 1; i < result.updated.length; i++) {
       const item = result.updated[i]
-      if (!item || typeof item !== 'object') continue
-      const pos = excelPositionFromTarget(item as Record<string, unknown>)
-      if (!pos || pos.row === undefined || pos.col === undefined) continue
-      if (targetSheet !== undefined && pos.sheet !== undefined && pos.sheet !== targetSheet) continue
-      if (pos.row < minRow) minRow = pos.row
-      if (pos.row > maxRow) maxRow = pos.row
-      if (pos.col < minCol) minCol = pos.col
-      if (pos.col > maxCol) maxCol = pos.col
+      if (!item || typeof item !== 'object') {
+        continue
+      }
+      const pos = excelPositionFromTarget(item as Record<string, unknown>, undefined, excelOps)
+      if (!pos || pos.row === undefined || pos.col === undefined) {
+        continue
+      }
+      if (targetSheet !== undefined && pos.sheet !== undefined && pos.sheet !== targetSheet) {
+        continue
+      }
+      if (pos.row < minRow) {
+        minRow = pos.row
+      }
+      if (pos.row > maxRow) {
+        maxRow = pos.row
+      }
+      if (pos.col < minCol) {
+        minCol = pos.col
+      }
+      if (pos.col > maxCol) {
+        maxCol = pos.col
+      }
     }
     if (maxRow > minRow || maxCol > minCol) {
       return {
@@ -349,13 +534,13 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
           ...(targetSheet !== undefined ? { sheet: targetSheet } : {}),
           row: minRow,
           col: minCol,
-          ref: formatA1Ref(minRow, minCol),
+          ref: excelOps.formatA1Ref(minRow, minCol),
         },
         end: {
           ...(targetSheet !== undefined ? { sheet: targetSheet } : {}),
           row: maxRow,
           col: maxCol,
-          ref: formatA1Ref(maxRow, maxCol),
+          ref: excelOps.formatA1Ref(maxRow, maxCol),
         },
       }
     }
@@ -364,8 +549,10 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
     for (let i = result.results.length - 1; i >= 0; i--) {
       const entry = result.results[i]
       if (entry && typeof entry === 'object') {
-        const subRange = rangeFromResult(entry as Record<string, unknown>)
-        if (subRange) return subRange
+        const subRange = rangeFromResult(entry as Record<string, unknown>, excelOps)
+        if (subRange) {
+          return subRange
+        }
       }
     }
   }
@@ -571,6 +758,11 @@ export const documentBridge = {
     return () => identityResetListeners.delete(listener)
   },
 
+  subscribeRunEnd(listener: RunEndListener): () => void {
+    runEndListeners.add(listener)
+    return () => runEndListeners.delete(listener)
+  },
+
   getOperationQueueStats() {
     return operationQueue.getSettledStats()
   },
@@ -588,6 +780,25 @@ export const documentBridge = {
   },
 
   async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
+    if (
+      command.action !== 'readDocument'
+      && command.baseRevision !== undefined
+      && command.baseRevision !== state.revision
+    ) {
+      const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
+      return {
+        canApply: false,
+        action: command.action,
+        filePath: state.filePath,
+        engine: engineForKind(state.kind),
+        baseRevision: state.revision,
+        locationLabel: '',
+        summary: message,
+        hunks: [],
+        error: message,
+      }
+    }
+    const { generateDocumentPreview } = await documentPreviewLoader.load()
     return generateDocumentPreview(
       {
         kind: state.kind,
@@ -632,8 +843,13 @@ export const documentBridge = {
     }
 
     if (state.kind === 'excel') {
+      const expectedGeneration = documentGeneration
+      const excelOps = await excelDocumentOpsLoader.load()
+      if (documentGeneration !== expectedGeneration || state.kind !== 'excel') {
+        return false
+      }
       const parsedRef = typeof target.position?.ref === 'string'
-        ? parseA1Ref(target.position.ref)
+        ? excelOps.parseA1Ref(target.position.ref)
         : null
       const sheetName = target.position?.sheet ?? target.range?.start.sheet ?? parsedRef?.sheet
       const startRow = target.range?.start.row ?? target.position?.row ?? parsedRef?.row
@@ -644,15 +860,18 @@ export const documentBridge = {
         return false
       }
 
+      let resolvedRef: string | undefined
+      if (startRow !== undefined && startCol !== undefined) {
+        resolvedRef = target.position?.ref ?? excelOps.formatA1Ref(startRow, startCol)
+      } else if (target.position?.ref) {
+        resolvedRef = target.position.ref
+      }
+
       const position: DocumentPosition = {
         ...(sheetName !== undefined ? { sheet: sheetName } : {}),
         ...(startRow !== undefined ? { row: startRow } : {}),
         ...(startCol !== undefined ? { col: startCol } : {}),
-        ...(startRow !== undefined && startCol !== undefined
-          ? { ref: target.position?.ref ?? formatA1Ref(startRow, startCol) }
-          : target.position?.ref
-            ? { ref: target.position.ref }
-            : {}),
+        ...(resolvedRef !== undefined ? { ref: resolvedRef } : {}),
       }
 
       if (state.workbook) {
@@ -792,29 +1011,135 @@ export const documentBridge = {
   },
 
   isAgentMutating(): boolean {
-    return suppressUserRevision
+    return agentMutating
   },
 
   beginRun(runId: string, filePath: string | null): void {
     const mountedSameFile = Boolean(
       filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
     )
-    runTargets.set(runId, {
+    const key = targetBindingKey(filePath)
+    const targets = new Map<string, TargetBinding>()
+    targets.set(key, {
       filePath,
+      pathKey: key,
       generation: mountedSameFile ? documentGeneration : null,
+      ...(mountedSameFile ? { baseRevision: state.revision } : {}),
     })
-    if (mountedSameFile) {
-      runRevisions.set(runId, state.revision)
-    } else {
-      runRevisions.delete(runId)
+    runTargetBindings.set(runId, targets)
+  },
+
+  bindRunTarget(runId: string, filePath: string | null, baseRevision?: number): void {
+    const mountedSameFile = Boolean(
+      filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
+    )
+    const key = targetBindingKey(filePath)
+    let targets = runTargetBindings.get(runId)
+    if (!targets) {
+      targets = new Map<string, TargetBinding>()
+      runTargetBindings.set(runId, targets)
+    }
+    const resolvedRevision = baseRevision !== undefined
+      ? baseRevision
+      : mountedSameFile
+        ? state.revision
+        : undefined
+    targets.set(key, {
+      filePath,
+      pathKey: key,
+      generation: mountedSameFile ? documentGeneration : null,
+      ...(resolvedRevision !== undefined ? { baseRevision: resolvedRevision } : {}),
+    })
+  },
+
+  getRunTargetBinding(runId: string, filePath?: string | null): TargetBinding | undefined {
+    const targets = runTargetBindings.get(runId)
+    if (!targets) return undefined
+    if (filePath !== undefined) {
+      return targets.get(targetBindingKey(filePath))
+    }
+    return resolveBoundTarget(runId)
+  },
+
+  rollbackOperation(rollbackToken: string): DocumentOperationResult {
+    const snapshot = rollbackSnapshots.get(rollbackToken)
+    if (!snapshot) {
+      return {
+        success: false,
+        changed: false,
+        errorCode: 'ROLLBACK_TOKEN_NOT_FOUND',
+        error: 'Rollback token not found or already consumed',
+      }
+    }
+    if (
+      snapshot.generation !== documentGeneration
+      || !snapshot.filePath
+      || !state.filePath
+      || !isSamePath(snapshot.filePath, state.filePath)
+    ) {
+      return {
+        success: false,
+        changed: false,
+        stale: true,
+        errorCode: 'STALE_DOCUMENT_TARGET',
+        error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+    rollbackSnapshots.delete(rollbackToken)
+    if (snapshot.kind === 'text') {
+      invokeWithSyncSuppression(() => {
+        if (state.codeEditor && snapshot.codeText !== undefined) {
+          const endLineNumber = Math.max(1, state.codeEditor.getLineCount())
+          const endColumn = Math.max(1, state.codeEditor.getLineMaxColumn(endLineNumber))
+          state.codeEditor.executeEdits('agent-rollback', [
+            {
+              range: { startLineNumber: 1, startColumn: 1, endLineNumber, endColumn },
+              text: snapshot.codeText,
+            },
+          ])
+          state.codeEditor.pushUndoStop?.()
+        }
+        state.plainText = snapshot.plainText
+        notifyPlainTextListeners()
+      })
+      state.revision += 1
+      emitDocumentEvent('operation-undone', { action: 'replaceText' }, {
+        revision: state.revision,
+      })
+      emitDocumentEvent('revision-changed', { action: 'replaceText' }, {
+        revision: state.revision,
+      })
+      return {
+        success: true,
+        changed: true,
+        rolledBack: true,
+        revision: state.revision,
+      }
+    }
+    return {
+      success: false,
+      changed: false,
+      error: 'Unsupported rollback kind',
     }
   },
 
   endRun(runId: string): void {
     // A queued callback must not resurrect an already settled run.
     operationQueue.cancelRun(runId)
-    runTargets.delete(runId)
-    runRevisions.delete(runId)
+    runTargetBindings.delete(runId)
+    notifyRunEndListeners(runId)
+  },
+
+  getDocumentGeneration(): number {
+    return documentGeneration
+  },
+
+  isRunCancelled(runId?: string): boolean {
+    return operationQueue.isCancelled(runId)
+  },
+
+  isOperationCancelled(operationId?: string): boolean {
+    return operationQueue.isOperationCancelled(operationId)
   },
 
   getState() {
@@ -829,7 +1154,7 @@ export const documentBridge = {
     const operation = { ...command, operationId }
     const runId = operation.runId
     const hasRunId = typeof runId === 'string' && runId.trim().length > 0
-    const boundTarget = hasRunId && runTargets.has(runId) ? runTargets.get(runId) : undefined
+    const boundTarget = hasRunId ? resolveBoundTarget(runId, operation.targetPath) : undefined
     const stale = () => ({ success: false, stale: true, operationId, error: 'STALE_DOCUMENT_TARGET' })
     if (hasRunId && !boundTarget && !operationQueue.isCancelled(runId)) {
       return stale()
@@ -862,9 +1187,7 @@ export const documentBridge = {
         if (!stillCurrent()) return stale()
         const expectedRevision = operation.baseRevision !== undefined
           ? operation.baseRevision
-          : operation.runId
-            ? runRevisions.get(operation.runId)
-            : undefined
+          : boundTarget?.baseRevision
         if (
           operation.action !== 'readDocument'
           && expectedRevision !== undefined
@@ -875,14 +1198,52 @@ export const documentBridge = {
             baseRevision: expectedRevision,
             message,
           })
-          return { success: false, operationId, revision: state.revision, error: message }
+          return {
+            success: false,
+            operationId,
+            revision: state.revision,
+            errorCode: 'REVISION_CONFLICT',
+            error: message,
+          }
+        }
+        const needsExcelOps = state.kind === 'excel'
+          || operation.action === 'setCellValue'
+          || operation.action === 'setCells'
+        const needsExcelFingerprint = state.kind === 'excel' && operation.action !== 'readDocument'
+        let excelOps: ExcelDocumentOpsModule | undefined
+        if (needsExcelOps) {
+          if (needsExcelFingerprint) {
+            const [loadedExcelOps] = await Promise.all([
+              excelDocumentOpsLoader.load(),
+              loadFingerprintExcelSheets(),
+            ])
+            excelOps = loadedExcelOps
+          } else {
+            excelOps = await excelDocumentOpsLoader.load()
+          }
+          if (!stillCurrent()) {
+            return stale()
+          }
+          if (
+            operation.action !== 'readDocument'
+            && expectedRevision !== undefined
+            && expectedRevision !== state.revision
+          ) {
+            const message = `Document revision conflict: expected ${expectedRevision}, current ${state.revision}`
+            emitDocumentEvent('conflict', operation, {
+              baseRevision: expectedRevision,
+              message,
+            })
+            return { success: false, operationId, revision: state.revision, error: message }
+          }
         }
         if (
           operation.action !== 'readDocument'
           && state.kind === 'excel'
-          && isExcelWorkbookEditingCell(state.workbook)
+          && excelOps
+          && excelOps.isExcelWorkbookEditingCell(state.workbook)
         ) {
-          const message = EXCEL_CELL_EDIT_IN_PROGRESS_ERROR
+          const message = excelOps.EXCEL_CELL_EDIT_IN_PROGRESS_ERROR
           emitDocumentEvent('conflict', operation, {
             baseRevision: expectedRevision ?? state.revision,
             message,
@@ -895,18 +1256,31 @@ export const documentBridge = {
             error: message,
           }
         }
-        if (operation.runId && !runRevisions.has(operation.runId)) {
-          runRevisions.set(operation.runId, state.revision)
+        if (boundTarget && boundTarget.baseRevision === undefined) {
+          boundTarget.baseRevision = state.revision
         }
         emitDocumentEvent('operation-prepared', operation, {
           baseRevision: state.revision,
-          position: positionForCommand(operation),
+          position: positionForCommand(operation, excelOps),
         })
         let appliedMutation = false
         let excelMutatedOrRolledBack = false
+        const isMutatingOp = operation.action !== 'readDocument'
+        const preEditSnapshot: ActiveTabRollbackSnapshot | null =
+          isMutatingOp && state.kind === 'text' && state.filePath !== null
+            ? {
+                filePath: state.filePath,
+                pathKey: targetBindingKey(state.filePath),
+                generation: documentGeneration,
+                kind: 'text',
+                plainText: state.plainText,
+                ...(state.codeEditor ? { codeText: state.codeEditor.getValue() } : {}),
+              }
+            : null
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
+          const revisionBeforeExec = state.revision
           const expectedGeneration = (boundTarget ? boundTarget.generation : generation) ?? documentGeneration
           const executionGuard: ExecutionGuard = {
             stillCurrent,
@@ -922,7 +1296,11 @@ export const documentBridge = {
               return null
             },
           }
-          suppressUserRevision = operation.action !== 'readDocument'
+          if (isMutatingOp) {
+            lastAgentWorkbookFingerprint = null
+            agentMutating = true
+            suppressUserRevision = state.kind !== 'pdf'
+          }
           const result = await executeVisibleCommand(operation, executionGuard)
           if (!stillCurrent()) return stale()
           const normalized = (result && typeof result === 'object')
@@ -932,9 +1310,6 @@ export const documentBridge = {
             return stale()
           }
           if (!normalized.success) {
-            const isCancelledResult = normalized.cancelled === true
-              || normalized.error === 'AGENT_RUN_CANCELLED'
-              || normalized.error === 'AGENT_OPERATION_CANCELLED'
             if (
               operation.action !== 'readDocument'
               && normalized.changed === true
@@ -943,13 +1318,6 @@ export const documentBridge = {
               appliedMutation = true
               state.revision += 1
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-              if (
-                operation.runId
-                && !operationQueue.isCancelled(operation.runId)
-                && !(isCancelledResult && normalized.error === 'AGENT_RUN_CANCELLED')
-              ) {
-                runRevisions.set(operation.runId, state.revision)
-              }
             }
             if (
               operation.action !== 'readDocument'
@@ -960,25 +1328,35 @@ export const documentBridge = {
             emitDocumentEvent('operation-rejected', operation, { message: normalized.error })
             return { ...normalized, operationId, revision: state.revision }
           }
+          const userEditedDuringExec = state.revision !== revisionBeforeExec
           appliedMutation = operation.action !== 'readDocument' && normalized.changed !== false
+          let rollbackToken: string | undefined
           if (appliedMutation) {
             excelMutatedOrRolledBack = true
             state.revision += 1
+            if (preEditSnapshot) {
+              rollbackToken = recordRollbackSnapshot(preEditSnapshot)
+            }
           }
           const appliedPosition = appliedMutation
-            ? (positionFromResult(normalized) ?? positionForCommand(operation))
+            ? (positionFromResult(normalized, excelOps) ?? positionForCommand(operation, excelOps))
             : undefined
-          const appliedRange = appliedMutation ? rangeFromResult(normalized) : undefined
+          const appliedRange = appliedMutation ? rangeFromResult(normalized, excelOps) : undefined
           emitDocumentEvent('operation-applied', operation, {
             revision: state.revision,
             position: appliedPosition,
             ...(appliedRange ? { range: appliedRange } : {}),
           })
           if (appliedMutation) emitDocumentEvent('revision-changed', operation, { revision: state.revision })
-          if (operation.runId && !operationQueue.isCancelled(operation.runId)) {
-            runRevisions.set(operation.runId, state.revision)
+          if (boundTarget && operation.runId && !operationQueue.isCancelled(operation.runId) && !userEditedDuringExec) {
+            boundTarget.baseRevision = state.revision
           }
-          return { ...normalized, operationId, revision: state.revision }
+          return {
+            ...normalized,
+            operationId,
+            revision: state.revision,
+            ...(rollbackToken ? { rollbackToken } : {}),
+          }
         } catch (error) {
           if (operation.action !== 'readDocument' && state.kind === 'excel') {
             excelMutatedOrRolledBack = true
@@ -989,19 +1367,16 @@ export const documentBridge = {
           return { success: false, operationId, revision: state.revision, error: message }
         } finally {
           const expectedGen = boundTarget ? boundTarget.generation : generation
-          if (expectedGen === documentGeneration) suppressUserRevision = false
+          if (expectedGen === documentGeneration) {
+            agentMutating = false
+            suppressUserRevision = false
+          }
           if (
             (appliedMutation || excelMutatedOrRolledBack)
             && stillCurrent()
             && state.kind === 'excel'
           ) {
-            // Arm one-shot absorption for FortuneSheet's async echo update after an Excel mutation or rollback.
-            pendingAgentEcho = true
-            if (pendingEchoTimer !== null) clearTimeout(pendingEchoTimer)
-            pendingEchoTimer = setTimeout(() => {
-              pendingAgentEcho = false
-              pendingEchoTimer = null
-            }, AGENT_ECHO_TIMEOUT_MS)
+            lastAgentWorkbookFingerprint = computeCurrentWorkbookFingerprint()
           }
         }
       },
@@ -1010,7 +1385,12 @@ export const documentBridge = {
 
   cancelRun(runId: string): void {
     operationQueue.cancelRun(runId)
-    runRevisions.delete(runId)
+    const targets = runTargetBindings.get(runId)
+    if (targets) {
+      for (const binding of targets.values()) {
+        binding.baseRevision = undefined
+      }
+    }
     emitDocumentEvent('run-cancelled', { action: 'readDocument', runId }, { message: 'AGENT_RUN_CANCELLED' })
   },
 
@@ -1020,15 +1400,13 @@ export const documentBridge = {
 
   markUserEdit(): void {
     if (suppressUserRevision) return
-    if (pendingAgentEcho) {
-      // This is the echo of our own agent mutation, not a real user edit: absorb
-      // exactly one and then let subsequent genuine user edits bump the revision.
-      pendingAgentEcho = false
-      if (pendingEchoTimer !== null) {
-        clearTimeout(pendingEchoTimer)
-        pendingEchoTimer = null
+    if (lastAgentWorkbookFingerprint !== null) {
+      const expectedFingerprint = lastAgentWorkbookFingerprint
+      lastAgentWorkbookFingerprint = null
+      const currentFingerprint = computeCurrentWorkbookFingerprint()
+      if (currentFingerprint !== null && currentFingerprint === expectedFingerprint) {
+        return
       }
-      return
     }
     state.revision += 1
     emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
@@ -1086,7 +1464,17 @@ function normalizeBatchSubCommand(raw: Record<string, unknown>, parent: AgentEdi
   } as AgentEditCommand
 }
 
-function validateBatchSubCommand(sub: AgentEditCommand): string | null {
+interface BatchValidationVirtualState {
+  word?: VirtualWordBlocks
+  excel?: VirtualExcelSheetOverlay
+  pdf?: VirtualPdfDocument
+}
+
+function validateBatchSubCommand(
+  sub: AgentEditCommand,
+  virtualState?: BatchValidationVirtualState,
+  virtualBatchModule?: VirtualBatchStateModule,
+): string | null {
   if (sub.action === 'replaceText') {
     if (typeof sub.search !== 'string' || sub.search.length === 0) {
       return 'Empty search'
@@ -1139,7 +1527,18 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
     return 'Use set_cell_value or set_cells to edit spreadsheets'
   }
   if ((sub.action === 'setCellValue' || sub.action === 'setCells') && state.workbook) {
-    return validateExcelBatchCommand(state.workbook, sub)
+    if (!virtualBatchModule) {
+      return 'Excel batch validator not loaded'
+    }
+    const overlay = virtualState?.excel ?? virtualBatchModule.createVirtualExcelSheetOverlay()
+    const step = virtualBatchModule.stepVirtualExcelBatch(state.workbook, overlay, sub)
+    if (!step.ok) {
+      return step.error
+    }
+    if (virtualState) {
+      virtualState.excel = step.nextOverlay
+    }
+    return null
   }
   if (
     state.kind === 'word'
@@ -1152,7 +1551,18 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
       || sub.action === 'deleteBlock'
     )
   ) {
-    return validateWordBatchCommand(state.superdoc?.activeEditor, sub)
+    if (!virtualBatchModule) {
+      return 'Word batch validator not loaded'
+    }
+    const wordState = virtualState?.word ?? virtualBatchModule.createVirtualWordBlocks(state.superdoc?.activeEditor)
+    const step = virtualBatchModule.stepVirtualWordBatch(state.superdoc?.activeEditor, wordState, sub)
+    if (!step.ok) {
+      return step.error
+    }
+    if (virtualState) {
+      virtualState.word = step.nextState
+    }
+    return null
   }
   if (
     state.kind === 'pdf'
@@ -1177,6 +1587,14 @@ function validateBatchSubCommand(sub: AgentEditCommand): string | null {
     }
     if (sub.action === 'replaceText' && !state.pdfAdapter.replaceText) {
       return 'PDF text replacement is not available for this document'
+    }
+    if (virtualState?.pdf && virtualBatchModule) {
+      const step = virtualBatchModule.stepVirtualPdfBatch(virtualState.pdf, sub)
+      if (!step.ok) {
+        return step.error
+      }
+      virtualState.pdf = step.nextState
+      return null
     }
   }
   return null
@@ -1211,7 +1629,65 @@ async function executeBatchEdits(
     return { success: false, changed: false, error: 'batch_edits requires a non-empty edits array' }
   }
 
-  // Pre-validate every sub-command before mutating edit #1.
+  const batchExpectedRevision = state.revision
+
+  // Pre-validate every sub-command against a pure sequential virtual state before mutating edit #1.
+  const needsVirtualBatchState =
+    state.kind === 'word' || state.kind === 'excel' || state.kind === 'pdf' || Boolean(state.workbook)
+  const virtualBatchModule = needsVirtualBatchState ? await virtualBatchStateLoader.load() : undefined
+  if (!isStillCurrent()) {
+    return staleResult()
+  }
+  let initialPdfVirtualState: VirtualPdfDocument | undefined
+  if (
+    state.kind === 'pdf'
+    && virtualBatchModule
+    && state.pdfAdapter
+    && typeof state.pdfAdapter.captureVirtualSnapshot === 'function'
+  ) {
+    const pdfReady = typeof state.pdfAdapter.isReady !== 'function' || state.pdfAdapter.isReady()
+    const pdfEditable = typeof state.pdfAdapter.canEdit !== 'function' || state.pdfAdapter.canEdit()
+    if (pdfReady && pdfEditable) {
+      try {
+        const pdfSnapshot = await state.pdfAdapter.captureVirtualSnapshot()
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
+        if (state.revision !== batchExpectedRevision) {
+          return {
+            success: false,
+            changed: false,
+            appliedCount: 0,
+            failedIndex: 0,
+            error: `Document revision conflict: expected ${batchExpectedRevision}, current ${state.revision}`,
+            results: [],
+          }
+        }
+        initialPdfVirtualState = virtualBatchModule.createVirtualPdfDocument(pdfSnapshot)
+      } catch (cause) {
+        if (!isStillCurrent()) {
+          return staleResult()
+        }
+        return {
+          success: false,
+          changed: false,
+          appliedCount: 0,
+          failedIndex: 0,
+          error: errorMessage(cause),
+          results: [],
+        }
+      }
+    }
+  }
+  const virtualBatchState: BatchValidationVirtualState = {
+    word: state.kind === 'word' && virtualBatchModule
+      ? virtualBatchModule.createVirtualWordBlocks(state.superdoc?.activeEditor)
+      : undefined,
+    excel: state.kind === 'excel' && virtualBatchModule
+      ? virtualBatchModule.createVirtualExcelSheetOverlay()
+      : undefined,
+    pdf: initialPdfVirtualState,
+  }
   const subCommands: AgentEditCommand[] = []
   for (let i = 0; i < items.length; i++) {
     const rawItem = items[i]
@@ -1236,7 +1712,7 @@ async function executeBatchEdits(
         results: [],
       }
     }
-    const validationError = validateBatchSubCommand(sub)
+    const validationError = validateBatchSubCommand(sub, virtualBatchState, virtualBatchModule)
     if (validationError) {
       return {
         success: false,
@@ -1253,20 +1729,35 @@ async function executeBatchEdits(
   const batchKind = state.kind
   const batchFilePath = state.filePath
   const batchGeneration = documentGeneration
+  const batchExcelOps = batchKind === 'excel' ? await excelDocumentOpsLoader.load() : null
+  const batchWordOps = batchKind === 'word' ? await wordDocumentOpsLoader.load() : null
+  if (!isStillCurrent()) {
+    return staleResult()
+  }
   const codeEditorSnapshot = batchKind === 'text' ? state.codeEditor : null
   const plainTextSnapshot = batchKind === 'text' ? state.plainText : null
+  if (codeEditorSnapshot) {
+    codeEditorSnapshot.pushUndoStop?.()
+  }
   const codeValueSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getValue() : null
   const codePositionSnapshot = codeEditorSnapshot ? codeEditorSnapshot.getPosition() : null
+  const codeVersionSnapshot = codeEditorSnapshot?.getAlternativeVersionId?.() ?? null
+  const codeHistorySnapshot = codeEditorSnapshot?.captureHistorySnapshot?.() ?? null
+  let codeAppliedSteps = 0
   const bufferPlainTextNotifications = batchKind === 'text'
 
   const excelRollbackEntries: ExcelCellRollbackEntry[] = []
+  const excelUndoDepthBefore = batchKind === 'excel' && batchExcelOps
+    ? batchExcelOps.getExcelUndoDepth(state.workbook)
+    : null
+  let excelAppliedSteps = 0
   let excelRollbackSupported = Boolean(
     batchKind === 'excel' && state.workbook && typeof state.workbook.setCellValue === 'function',
   )
 
   const wordEditorSnapshot = batchKind === 'word' ? (state.superdoc?.activeEditor ?? null) : null
-  const wordTracker: WordBatchRollbackTracker | null = wordEditorSnapshot
-    ? beginWordBatchTracking(wordEditorSnapshot)
+  const wordTracker: WordBatchRollbackTracker | null = wordEditorSnapshot && batchWordOps
+    ? batchWordOps.beginWordBatchTracking(wordEditorSnapshot)
     : null
 
   const pdfAdapterSnapshot = batchKind === 'pdf' ? state.pdfAdapter : null
@@ -1290,17 +1781,58 @@ async function executeBatchEdits(
       if (codeEditorSnapshot && codeValueSnapshot !== null) {
         if (state.codeEditor !== codeEditorSnapshot) return false
         if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
-          const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
-          const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
-          codeEditorSnapshot.executeEdits('agent-rollback', [{
-            range: {
-              startLineNumber: 1,
-              startColumn: 1,
-              endLineNumber: lastLine,
-              endColumn: lastCol,
-            },
-            text: codeValueSnapshot,
-          }])
+          let restoredViaUndo = false
+          if (typeof codeEditorSnapshot.undo === 'function') {
+            const maxUndoSteps = Math.max(codeAppliedSteps + 2, 16)
+            const hasVersionId = codeVersionSnapshot !== null
+              && typeof codeEditorSnapshot.getAlternativeVersionId === 'function'
+            for (let step = 0; step < maxUndoSteps; step++) {
+              if (hasVersionId) {
+                if (codeEditorSnapshot.getAlternativeVersionId!() === codeVersionSnapshot) break
+              } else if (codeEditorSnapshot.getValue() === codeValueSnapshot) {
+                break
+              }
+              const beforeVer = hasVersionId ? codeEditorSnapshot.getAlternativeVersionId!() : null
+              const beforeVal = codeEditorSnapshot.getValue()
+              codeEditorSnapshot.undo()
+              const afterVer = hasVersionId ? codeEditorSnapshot.getAlternativeVersionId!() : null
+              const afterVal = codeEditorSnapshot.getValue()
+              if (afterVal === beforeVal && (!hasVersionId || afterVer === beforeVer)) {
+                break
+              }
+            }
+            const versionMatches = !hasVersionId
+              || codeEditorSnapshot.getAlternativeVersionId!() === codeVersionSnapshot
+            if (codeEditorSnapshot.getValue() === codeValueSnapshot && versionMatches) {
+              restoredViaUndo = true
+              if (typeof codeEditorSnapshot.truncateRedoToSnapshot === 'function') {
+                try {
+                  const truncated = codeEditorSnapshot.truncateRedoToSnapshot(codeHistorySnapshot)
+                  if (!truncated) {
+                    console.warn('[DocumentBridge] CodeEditor redo branch truncation returned false after rollback')
+                  }
+                } catch (error) {
+                  console.warn('[DocumentBridge] CodeEditor redo branch truncation failed after rollback:', error)
+                }
+              }
+              codeEditorSnapshot.pushUndoStop?.()
+            } else {
+              console.warn('[DocumentBridge] CodeEditor native undo rollback was incomplete; falling back to forward edit restoration')
+            }
+          }
+          if (!restoredViaUndo) {
+            const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
+            const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
+            codeEditorSnapshot.executeEdits('agent-rollback', [{
+              range: {
+                startLineNumber: 1,
+                startColumn: 1,
+                endLineNumber: lastLine,
+                endColumn: lastCol,
+              },
+              text: codeValueSnapshot,
+            }])
+          }
         }
         if (codePositionSnapshot) {
           codeEditorSnapshot.setPosition(codePositionSnapshot)
@@ -1319,6 +1851,7 @@ async function executeBatchEdits(
       const liveWorkbook = state.workbook
       if (
         !excelRollbackSupported
+        || !batchExcelOps
         || documentGeneration !== batchGeneration
         || state.kind !== 'excel'
         || !liveWorkbook
@@ -1326,27 +1859,33 @@ async function executeBatchEdits(
       ) {
         return false
       }
-      return rollbackExcelCellWrites(liveWorkbook, excelRollbackEntries)
+      return batchExcelOps.rollbackExcelBatch(liveWorkbook, excelRollbackEntries, {
+        undoDepthBefore: excelUndoDepthBefore,
+        appliedSteps: excelAppliedSteps,
+      })
     }
 
     if (batchKind === 'word') {
-      if (!wordEditorSnapshot || !wordTracker || state.superdoc?.activeEditor !== wordEditorSnapshot) {
+      if (!wordEditorSnapshot || !wordTracker || !batchWordOps || state.superdoc?.activeEditor !== wordEditorSnapshot) {
         return false
       }
-      return rollbackWordBatch(wordEditorSnapshot, wordTracker)
+      return batchWordOps.rollbackWordBatch(wordEditorSnapshot, wordTracker)
     }
 
     if (batchKind === 'pdf') {
+      const undoSteps = pdfAdapterSnapshot?.undoSteps
       if (
         !pdfAdapterSnapshot
-        || typeof pdfAdapterSnapshot.undoSteps !== 'function'
+        || typeof undoSteps !== 'function'
         || state.pdfAdapter !== pdfAdapterSnapshot
         || pdfAppliedSteps <= 0
       ) {
         return false
       }
       try {
-        const undone = await pdfAdapterSnapshot.undoSteps(pdfAppliedSteps, [...pdfMutatedBodyPages])
+        const undone = await invokeWithSyncSuppression(() => (
+          undoSteps.call(pdfAdapterSnapshot, pdfAppliedSteps, [...pdfMutatedBodyPages])
+        ))
         return Boolean(undone) && !pdfRollbackDegraded
       } catch {
         return false
@@ -1384,9 +1923,35 @@ async function executeBatchEdits(
     }
   }
 
+  const abortOnRevisionConflict = async (
+    failedIndex: number,
+  ): Promise<DocumentOperationResult> => {
+    const hasMutated = anyChanged
+      || excelRollbackEntries.length > 0
+      || (wordTracker !== null && wordTracker.appliedSteps > 0)
+    let rolledBack = false
+    if (hasMutated && isSameGeneration()) {
+      rolledBack = await restoreSnapshot()
+    }
+    if (!isStillCurrent()) {
+      return staleResult()
+    }
+    const conflictError = `Document revision conflict: expected ${batchExpectedRevision}, current ${state.revision}`
+    return {
+      success: false,
+      changed: rolledBack ? false : hasMutated,
+      rolledBack,
+      appliedCount: rolledBack ? 0 : appliedCount,
+      failedIndex,
+      error: conflictError,
+      results,
+    }
+  }
+
   try {
-    if (batchKind === 'pdf' && pdfAdapterSnapshot && typeof pdfAdapterSnapshot.beginBatch === 'function') {
-      await pdfAdapterSnapshot.beginBatch()
+    const beginBatch = pdfAdapterSnapshot?.beginBatch
+    if (batchKind === 'pdf' && pdfAdapterSnapshot && typeof beginBatch === 'function') {
+      await invokeWithSyncSuppression(() => beginBatch.call(pdfAdapterSnapshot))
       pdfBatchActive = true
     }
     for (let i = 0; i < subCommands.length; i++) {
@@ -1396,6 +1961,9 @@ async function executeBatchEdits(
       const preStepCancelError = checkCancelled()
       if (preStepCancelError) {
         return await cancelBatch(preStepCancelError, i)
+      }
+      if (state.revision !== batchExpectedRevision) {
+        return await abortOnRevisionConflict(i)
       }
 
       const sub = subCommands[i]
@@ -1408,10 +1976,10 @@ async function executeBatchEdits(
         const liveWorkbook = documentGeneration === batchGeneration && state.kind === 'excel'
           ? state.workbook
           : null
-        if (!liveWorkbook || typeof liveWorkbook.setCellValue !== 'function') {
+        if (!liveWorkbook || !batchExcelOps || typeof liveWorkbook.setCellValue !== 'function') {
           excelRollbackSupported = false
         } else {
-          stepExcelEntries = captureExcelCommandRollbackEntries(liveWorkbook, sub)
+          stepExcelEntries = batchExcelOps.captureExcelCommandRollbackEntries(liveWorkbook, sub)
           if (stepExcelEntries === null) {
             excelRollbackSupported = false
           }
@@ -1427,6 +1995,9 @@ async function executeBatchEdits(
         }
         if (stepExcelEntries && stepExcelEntries.length > 0) {
           excelRollbackEntries.push(...stepExcelEntries)
+        }
+        if (batchKind === 'text' && codeEditorSnapshot) {
+          codeAppliedSteps += 1
         }
         const catchCancelError = checkCancelled()
         const hasMutated = anyChanged
@@ -1457,8 +2028,14 @@ async function executeBatchEdits(
       if (!normalized.success) {
         if (normalized.changed === true) {
           anyChanged = true
-          if (batchKind === 'excel' && stepExcelEntries && stepExcelEntries.length > 0) {
-            excelRollbackEntries.push(...stepExcelEntries)
+          if (batchKind === 'text' && codeEditorSnapshot) {
+            codeAppliedSteps += 1
+          }
+          if (batchKind === 'excel') {
+            excelAppliedSteps += 1
+            if (stepExcelEntries && stepExcelEntries.length > 0) {
+              excelRollbackEntries.push(...stepExcelEntries)
+            }
           }
           if (batchKind === 'pdf') {
             pdfRollbackDegraded = true
@@ -1488,8 +2065,14 @@ async function executeBatchEdits(
       if (normalized.changed !== false && sub.action !== 'readDocument') {
         anyChanged = true
         appliedCount += 1
-        if (batchKind === 'excel' && stepExcelEntries && stepExcelEntries.length > 0) {
-          excelRollbackEntries.push(...stepExcelEntries)
+        if (batchKind === 'text' && codeEditorSnapshot) {
+          codeAppliedSteps += 1
+        }
+        if (batchKind === 'excel') {
+          excelAppliedSteps += 1
+          if (stepExcelEntries && stepExcelEntries.length > 0) {
+            excelRollbackEntries.push(...stepExcelEntries)
+          }
         }
         if (batchKind === 'pdf') {
           const stepCount = typeof normalized.appliedSteps === 'number'
@@ -1516,6 +2099,9 @@ async function executeBatchEdits(
       }
     }
 
+    if (codeEditorSnapshot && isSameGeneration()) {
+      codeEditorSnapshot.pushUndoStop?.()
+    }
     if (bufferPlainTextNotifications && isSameGeneration()) {
       suppressPlainTextNotifications = false
       const shouldNotify = plainTextNotificationPending && state.plainText !== plainTextSnapshot
@@ -1533,15 +2119,19 @@ async function executeBatchEdits(
       results,
     }
   } finally {
-    if (pdfBatchActive && pdfAdapterSnapshot && typeof pdfAdapterSnapshot.endBatch === 'function') {
+    const endBatch = pdfAdapterSnapshot?.endBatch
+    if (pdfBatchActive && pdfAdapterSnapshot && typeof endBatch === 'function') {
       try {
-        await pdfAdapterSnapshot.endBatch()
+        await invokeWithSyncSuppression(() => endBatch.call(pdfAdapterSnapshot))
       } catch {
         // Best-effort deferred checkpoint release; must not mask batch result or rollback outcome.
       }
     }
-    if (wordTracker) {
-      endWordBatchTracking(wordTracker)
+    if (wordTracker && batchWordOps) {
+      batchWordOps.endWordBatchTracking(wordTracker)
+    }
+    if (codeEditorSnapshot && isSameGeneration()) {
+      codeEditorSnapshot.pushUndoStop?.()
     }
     if (bufferPlainTextNotifications && isSameGeneration()) {
       suppressPlainTextNotifications = false
@@ -1558,7 +2148,12 @@ async function executeVisibleCommand(
     if (command.action === 'readDocument') {
       return readDocument(command)
     }
-    return { success: false, changed: false, error: 'READ_ONLY_PRESENTATION' }
+    return {
+      success: false,
+      changed: false,
+      errorCode: 'READ_ONLY_PRESENTATION',
+      error: 'READ_ONLY_PRESENTATION',
+    }
   }
   if (command.action === 'batchEdits') {
     return executeBatchEdits(command, guard)
@@ -1764,8 +2359,10 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
   }
 
   if (state.kind === 'pdf') {
-    if (state.pdfAdapter?.insertText) {
-      return await state.pdfAdapter.insertText(text, position)
+    const adapter = state.pdfAdapter
+    const insertText = adapter?.insertText
+    if (adapter && insertText) {
+      return await invokeWithSyncSuppression(() => insertText.call(adapter, text, position))
     }
     return { success: false, changed: false, error: 'PDF text insertion is not available for this document' }
   }
@@ -1774,8 +2371,12 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
     return { success: false, changed: false, error: 'Use set_cell_value or set_cells to edit spreadsheets' }
   }
 
-  const editor = state.superdoc?.activeEditor as any
-  return insertWordContentEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { insertWordContentEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return insertWordContentEnhanced(state.superdoc?.activeEditor, command)
 }
 
 async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> {
@@ -1796,7 +2397,9 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
   }
 
   if (state.kind === 'pdf') {
-    if (state.pdfAdapter?.replaceText) {
+    const adapter = state.pdfAdapter
+    const replaceText = adapter?.replaceText
+    if (adapter && replaceText) {
       const options: PdfReplaceTextOptions = {
         ...(command.occurrence !== undefined ? { occurrence: command.occurrence } : {}),
         ...(command.before !== undefined ? { before: command.before } : {}),
@@ -1804,9 +2407,11 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
         ...(command.blockIndex !== undefined ? { blockIndex: command.blockIndex } : {}),
       }
       const hasOptions = Object.keys(options).length > 0
-      return await (hasOptions
-        ? state.pdfAdapter.replaceText(search, replace, all, options)
-        : state.pdfAdapter.replaceText(search, replace, all))
+      return await invokeWithSyncSuppression(() => (
+        hasOptions
+          ? replaceText.call(adapter, search, replace, all, options)
+          : replaceText.call(adapter, search, replace, all)
+      ))
     }
     return { success: false, changed: false, error: 'PDF text replacement is not available for this document' }
   }
@@ -1815,32 +2420,48 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
     return { success: false, changed: false, error: 'Use set_cell_value or set_cells to edit spreadsheets' }
   }
 
-  const editor = state.superdoc?.activeEditor as any
-  return replaceWordTextEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { replaceWordTextEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return replaceWordTextEnhanced(state.superdoc?.activeEditor, command)
 }
 
-function formatDocumentText(command: AgentEditCommand): unknown {
+async function formatDocumentText(command: AgentEditCommand): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'format_text is only supported for Word documents' }
   }
-  const editor = state.superdoc?.activeEditor as any
-  return formatWordTextEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { formatWordTextEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return formatWordTextEnhanced(state.superdoc?.activeEditor, command)
 }
 
-function editDocumentTable(command: AgentEditCommand): unknown {
+async function editDocumentTable(command: AgentEditCommand): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'edit_table is only supported for Word documents' }
   }
-  const editor = state.superdoc?.activeEditor as any
-  return editWordTableEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { editWordTableEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return editWordTableEnhanced(state.superdoc?.activeEditor, command)
 }
 
-function deleteDocumentBlock(command: AgentEditCommand): unknown {
+async function deleteDocumentBlock(command: AgentEditCommand): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'delete_block is only supported for Word documents' }
   }
-  const editor = state.superdoc?.activeEditor as any
-  return deleteWordBlockEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { deleteWordBlockEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return deleteWordBlockEnhanced(state.superdoc?.activeEditor, command)
 }
 
 async function readDocument(command: AgentEditCommand = { action: 'readDocument' }): Promise<unknown> {
@@ -1867,9 +2488,13 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.revision !== snapshot.revision
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
-    const editor = snapshot.superdoc?.activeEditor as any
+    const editor = snapshot.superdoc?.activeEditor
     // Live content is authoritative, even when empty or the disk file moved.
     if (editor?.state?.doc) {
+      const { readWordDocument } = await wordDocumentOpsLoader.load()
+      if (identityStale()) {
+        return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+      }
       return readWordDocument(editor, {
         startBlock: command.startBlock,
         endBlock: command.endBlock,
@@ -1884,8 +2509,12 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     }
     return { success: true, content: result.value }
   }
-  if (state.kind === 'excel' && state.workbook) {
-    return readExcelDocument(state.workbook, {
+  if (snapshot.kind === 'excel' && snapshot.workbook) {
+    const { readExcelDocument } = await excelDocumentOpsLoader.load()
+    if (identityStale()) {
+      return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+    }
+    return readExcelDocument(snapshot.workbook, {
       sheet: command.sheet,
       maxRows: command.maxRows,
       search: command.search,
@@ -1919,12 +2548,26 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
   return { success: false, error: 'No document open' }
 }
 
-function setCell(command: AgentEditCommand): unknown {
-  if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
+async function setCell(command: AgentEditCommand): Promise<unknown> {
+  if (!state.workbook) {
+    return { success: false, error: 'Excel editor not ready' }
+  }
+  const expectedGeneration = documentGeneration
+  const { setExcelCellValue } = await excelDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || !state.workbook) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
   return setExcelCellValue(state.workbook, command)
 }
 
-function setCells(command: AgentEditCommand): unknown {
-  if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
+async function setCells(command: AgentEditCommand): Promise<unknown> {
+  if (!state.workbook) {
+    return { success: false, error: 'Excel editor not ready' }
+  }
+  const expectedGeneration = documentGeneration
+  const { setExcelCellsBatch } = await excelDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || !state.workbook) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
   return setExcelCellsBatch(state.workbook, command)
 }
