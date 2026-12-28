@@ -1,0 +1,289 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
+import {
+  api,
+  defaultContext,
+  deleteRowCol,
+  ensureSheetIndex,
+  execFunctionGroup,
+  execfunction,
+  getSheetIndex,
+  groupValuesRefresh,
+  insertRowCol,
+  setCellValue,
+  setFormulaCellInfoMap,
+  type CellMatrix,
+  type Context,
+  type Sheet,
+} from '@fortune-sheet/core'
+import {
+  sheetsToXlsxBuffer,
+  xlsxBufferToSheetsWithMetadata,
+} from '../src/lightweight-office/utils/xlsx-convert'
+import { asArrayBuffer } from '../src/lightweight-office/utils/xlsx-coordinates'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function hydrateSheet(sheet: Sheet, rows = 20, cols = 10): CellMatrix {
+  const rCount = Math.max(sheet.row ?? rows, rows)
+  const cCount = Math.max(sheet.column ?? cols, cols)
+  const grid: CellMatrix = Array.from({ length: rCount }, () =>
+    Array.from({ length: cCount }, () => null),
+  )
+  for (const item of sheet.celldata ?? []) {
+    if (item.r >= 0 && item.r < rCount && item.c >= 0 && item.c < cCount) {
+      grid[item.r][item.c] = item.v ?? null
+    }
+  }
+  sheet.data = grid
+  sheet.row = rCount
+  sheet.column = cCount
+  delete sheet.celldata
+  return grid
+}
+
+function mountWorkbook(sheets: Sheet[]): Context {
+  const ctx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  const cloned = structuredClone(sheets)
+  ensureSheetIndex(cloned, () => `sheet_${Math.random().toString(36).slice(2)}`)
+  ctx.luckysheetfile = cloned
+  ctx.currentSheetId = cloned[0].id!
+  ctx.groupValuesRefreshData = []
+  ctx.allowEdit = true
+
+  for (const sheet of cloned) {
+    hydrateSheet(sheet)
+  }
+  for (const sheet of cloned) {
+    if (sheet.calcChain?.length) {
+      setFormulaCellInfoMap(ctx, sheet.calcChain, sheet.data)
+    }
+  }
+  return ctx
+}
+
+function editCellAndRecalc(
+  ctx: Context,
+  sheetId: string,
+  r: number,
+  c: number,
+  nextValue: number,
+): void {
+  const idx = getSheetIndex(ctx, sheetId)!
+  const data = ctx.luckysheetfile[idx].data!
+  setCellValue(ctx, r, c, data, nextValue)
+  execFunctionGroup(ctx, r, c, nextValue, sheetId, data)
+  groupValuesRefresh(ctx)
+}
+
+async function readZipEntry(buffer: ArrayBuffer, entryPath: string): Promise<string> {
+  const zip = await JSZip.loadAsync(buffer)
+  const file = zip.file(entryPath)
+  assert.ok(file, `missing ZIP entry: ${entryPath}`)
+  return file.async('string')
+}
+
+async function buildRuntimeFixtureBuffer(): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 10
+  ws1.getCell('A2').value = 20
+  ws1.getCell('A3').value = 30
+  ws1.getCell('B1').value = 100
+  ws1.getCell('D1').value = { formula: 'SUM(MyNums)', result: 60 }
+  ws1.getCell('E1').value = { formula: 'B1*TaxRate', result: 20 }
+  ws1.getCell('F1').value = { formula: 'DoubleNums', result: 120 }
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 100
+  ws2.getCell('B1').value = { formula: 'A1*TaxRate', result: 25 }
+  ws2.getCell('C1').value = { formula: 'SUM(mynums)', result: 60 }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="MyNums">Sheet1!$A$1:$A$3</definedName>'
+      + '<definedName name="BaseVal">Sheet1!$B$1</definedName>'
+      + '<definedName name="DoubleNums">SUM(MyNums)*2</definedName>'
+      + '<definedName name="TaxRate">0.2</definedName>'
+      + '<definedName name="TaxRate" localSheetId="1">0.25</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+async function testRuntimeEvalDependencyAndScoping(): Promise<void> {
+  const fixture = await buildRuntimeFixtureBuffer()
+  const imported = await xlsxBufferToSheetsWithMetadata(fixture)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheet2 = ctx.luckysheetfile[1]
+
+  // 1. Direct evaluation of =SUM(MyNums) yields 60 and preserves formula text.
+  const sumRes = execfunction(ctx, '=SUM(MyNums)', 0, 3, sheet1.id!)
+  assert.equal(sumRes[1], 60)
+  assert.equal(sumRes[2], '=SUM(MyNums)')
+
+  // Global TaxRate on Sheet1 -> 100 * 0.2 = 20; local TaxRate on Sheet2 -> 100 * 0.25 = 25.
+  const globalTaxRes = execfunction(ctx, '=B1*TaxRate', 0, 4, sheet1.id!)
+  assert.equal(globalTaxRes[1], 20)
+  assert.equal(globalTaxRes[2], '=B1*TaxRate')
+
+  const localTaxRes = execfunction(ctx, '=A1*TaxRate', 0, 1, sheet2.id!)
+  assert.equal(localTaxRes[1], 25)
+  assert.equal(localTaxRes[2], '=A1*TaxRate')
+
+  // Case-insensitive lookup on Sheet2: SUM(mynums) -> 60.
+  const caseInsensitiveRes = execfunction(ctx, '=SUM(mynums)', 0, 2, sheet2.id!)
+  assert.equal(caseInsensitiveRes[1], 60)
+
+  // Nested defined name DoubleNums -> 120.
+  const nestedRes = execfunction(ctx, '=DoubleNums', 0, 5, sheet1.id!)
+  assert.equal(nestedRes[1], 120)
+
+  // 2. Edit Sheet1!A1 = 100 -> D1 (=SUM(MyNums)), F1 (=DoubleNums), and Sheet2!C1 auto-recalc!
+  editCellAndRecalc(ctx, sheet1.id!, 0, 0, 100)
+  assert.equal(sheet1.data?.[0]?.[3]?.v, 150)
+  assert.equal(sheet1.data?.[0]?.[3]?.f, '=SUM(MyNums)', 'cell.f must remain unexpanded')
+  assert.equal(sheet1.data?.[0]?.[5]?.v, 300)
+  assert.equal(sheet1.data?.[0]?.[5]?.f, '=DoubleNums', 'nested defined name cell.f must remain unexpanded')
+  assert.equal(sheet2.data?.[0]?.[2]?.v, 150)
+  assert.equal(sheet2.data?.[0]?.[2]?.f, '=SUM(mynums)')
+}
+
+async function testRowInsertRenameAndExportSync(): Promise<void> {
+  const fixture = await buildRuntimeFixtureBuffer()
+  const imported = await xlsxBufferToSheetsWithMetadata(fixture)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+
+  // Update Sheet1!A1 to 100 first so expected sum is 150.
+  editCellAndRecalc(ctx, sheet1.id!, 0, 0, 100)
+  assert.equal(sheet1.data?.[0]?.[3]?.v, 150)
+
+  // Insert 1 row at top (index 0, lefttop) on Sheet1.
+  insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: sheet1.id! })
+
+  // D1 moved to D2, still keeps =SUM(MyNums) and evaluates to 150 using shifted Sheet1!$A$2:$A$4.
+  assert.equal(sheet1.data?.[1]?.[3]?.f, '=SUM(MyNums)')
+  assert.equal(sheet1.data?.[1]?.[3]?.v, 150)
+
+  // Rename Sheet1 -> Revenue via programmatic API.
+  api.setSheetName(ctx, 'Revenue', { id: sheet1.id! })
+  assert.equal(sheet1.name, 'Revenue')
+
+  // Runtime eval after rename must still work (defined names rewritten to Revenue!...).
+  const afterRenameEval = execfunction(ctx, '=SUM(MyNums)', 1, 3, sheet1.id!)
+  assert.equal(afterRenameEval[1], 150)
+
+  // Subsequent edit on Revenue!A2 (was A1) must still propagate to D2!
+  editCellAndRecalc(ctx, sheet1.id!, 1, 0, 200)
+  assert.equal(sheet1.data?.[1]?.[3]?.v, 250)
+
+  // Export even while passing stale import-time workbookMetadata (mirrors ExcelEditor save path).
+  const exported = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const wbXml = await readZipEntry(exported, 'xl/workbook.xml')
+  assert.match(wbXml, /<definedName name="MyNums">Revenue!\$A\$2:\$A\$4<\/definedName>/)
+  assert.match(wbXml, /<definedName name="BaseVal">Revenue!\$B\$2<\/definedName>/)
+  assert.match(wbXml, /<definedName name="TaxRate">0\.2<\/definedName>/)
+  assert.match(wbXml, /<definedName name="TaxRate" localSheetId="1">0\.25<\/definedName>/)
+
+  // Verify deleting a row inside MyNums (row index 2 -> holds 20) shrinks range & recalcs D2!
+  deleteRowCol(ctx, { type: 'row', start: 2, end: 2, id: sheet1.id! })
+  assert.equal(sheet1.data?.[1]?.[3]?.f, '=SUM(MyNums)')
+  assert.equal(sheet1.data?.[1]?.[3]?.v, 230, 'deleting row with 20 must recalc 250 -> 230')
+  const exportedAfterDel = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const wbXmlAfterDel = await readZipEntry(exportedAfterDel, 'xl/workbook.xml')
+  assert.match(wbXmlAfterDel, /<definedName name="MyNums">Revenue!\$A\$2:\$A\$3<\/definedName>/)
+
+  // Verify deleting the row of BaseVal (row index 1 -> Revenue!$B$2) turns BaseVal into #REF!.
+  deleteRowCol(ctx, { type: 'row', start: 1, end: 1, id: sheet1.id! })
+  const deletedBaseEval = execfunction(ctx, '=BaseVal*2', 0, 0, sheet1.id!)
+  assert.equal(deletedBaseEval[1], '#REF!')
+}
+
+function testLexicalSafetyCyclesAndUnknownNames(): void {
+  const ctx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  const sheets: Sheet[] = [
+    {
+      id: 's1',
+      name: 'MyNums',
+      order: 0,
+      row: 10,
+      column: 10,
+      data: Array.from({ length: 10 }, () => Array.from({ length: 10 }, () => null)),
+      calcChain: [],
+    },
+  ]
+  sheets[0].data![0][0] = { v: 7, m: '7', ct: { fa: 'General', t: 'n' } }
+  sheets[0].data![1][0] = { v: 13, m: '13', ct: { fa: 'General', t: 'n' } }
+  ctx.luckysheetfile = sheets
+  ctx.currentSheetId = 's1'
+  ctx.groupValuesRefreshData = []
+  ;(ctx as Context & { workbookMetadata?: { definedNames: Array<{ name: string; formula: string }> } }).workbookMetadata = {
+    definedNames: [
+      { name: 'MyNums', formula: 'MyNums!$A$1:$A$2' },
+      { name: 'SUM', formula: '999' },
+      { name: 'SelfLoop', formula: 'SelfLoop+1' },
+      { name: 'CycleA', formula: 'CycleB+1' },
+      { name: 'CycleB', formula: 'CycleA+1' },
+      ...Array.from({ length: 20 }, (_, i) => ({
+        name: `Chain${i}`,
+        formula: i === 19 ? '1' : `Chain${i + 1}+1`,
+      })),
+    ],
+  }
+
+  // String literal must NOT expand.
+  assert.equal(execfunction(ctx, '="MyNums"', 2, 0, 's1')[1], 'MyNums')
+
+  // Sheet prefix `MyNums!A1` must NOT expand `MyNums`.
+  assert.equal(execfunction(ctx, '=MyNums!A1', 2, 1, 's1')[1], 7)
+
+  // Function call `SUM(...)` must NOT expand `SUM` defined name; `MyNums` inside args DOES expand.
+  assert.equal(execfunction(ctx, '=SUM(MyNums)', 2, 2, 's1')[1], 20)
+
+  // Unknown identifier must still yield #NAME? from formula-parser (no silent fallback).
+  assert.equal(execfunction(ctx, '=UnknownDefinedName+1', 2, 3, 's1')[1], '#NAME?')
+
+  // Self-reference, mutual cycle, and depth > 16 must return #NAME? directly.
+  assert.equal(execfunction(ctx, '=SelfLoop', 2, 4, 's1')[1], '#NAME?')
+  assert.equal(execfunction(ctx, '=CycleA', 2, 5, 's1')[1], '#NAME?')
+  assert.equal(execfunction(ctx, '=Chain0', 2, 6, 's1')[1], '#NAME?')
+}
+
+function testBothCoreBundlesPatched(): void {
+  for (const distFile of ['index.esm.js', 'index.js']) {
+    const filePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
+    const content = readFileSync(filePath, 'utf8')
+    assert.ok(content.includes('function expandDefinedNames(formula, sheetId, ctx)'), `${distFile} missing expandDefinedNames`)
+    assert.ok(content.includes('function buildDefinedNameLookup(ctx, sheetId)'), `${distFile} missing buildDefinedNameLookup`)
+    assert.ok(content.includes('function shiftDefinedNamesAfterRowCol('), `${distFile} missing shiftDefinedNamesAfterRowCol`)
+    assert.ok(content.includes('function renameDefinedNamesSheetReferences('), `${distFile} missing renameDefinedNamesSheetReferences`)
+  }
+}
+
+async function main(): Promise<void> {
+  await testRuntimeEvalDependencyAndScoping()
+  await testRowInsertRenameAndExportSync()
+  testLexicalSafetyCyclesAndUnknownNames()
+  testBothCoreBundlesPatched()
+  console.log('excel definedNames runtime eval and structural sync tests passed')
+}
+
+main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

@@ -30,6 +30,7 @@ import {
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
+import type { PdfAnnotationSidebarHandle } from '../src/lightweight-office/editors/PdfAnnotationSidebar'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -385,6 +386,11 @@ async function main(): Promise<void> {
   assert.match(sidebarSource, /pdf-annotation-sidebar/)
   assert.match(sidebarSource, /readOnly=\{!canAnnotate\}/)
   assert.match(sidebarSource, /onGoToPage\(record\.pageIndex \+ 1\)/)
+  assert.match(sidebarSource, /isImeComposing\(event\)/)
+  assert.match(sidebarSource, /flushCommentDraft/)
+  assert.match(sidebarSource, /hasPendingCommentDraft/)
+  assert.match(sidebarSource, /onBlur=/)
+  assert.match(sidebarSource, /onPointerDown=/)
 
   const viewerSource = fs.readFileSync(
     path.join(REPO_ROOT, 'src/lightweight-office/editors/PdfViewer.tsx'),
@@ -394,8 +400,242 @@ async function main(): Promise<void> {
   assert.match(viewerSource, /PdfReviewAnnotationOverlay/)
   assert.match(viewerSource, /client\.createMarkup/)
   assert.match(viewerSource, /client\.updateMarkup/)
+  assert.match(viewerSource, /annotationSidebarRef/)
+  assert.match(viewerSource, /hasPendingCommentDraft/)
+  assert.match(viewerSource, /flushCommentDraft/)
+
+  const pdfSaveSource = fs.readFileSync(
+    path.join(REPO_ROOT, 'src/lightweight-office/editors/use-pdf-save.ts'),
+    'utf8',
+  )
+  assert.match(pdfSaveSource, /flushCommentDraft\?\.\(\)/)
+  assert.match(pdfSaveSource, /hasPendingCommentDraft\?\.\(\)/)
+
+  // 7. Behavioral unit tests for PdfAnnotationSidebar auto-commit, IME guard, delete skip & ref handle
+  await runSidebarUnitTests()
 
   console.log('test-pdf-review-annotations: ok')
+}
+
+async function runSidebarUnitTests(): Promise<void> {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevNode = globalThis.Node
+  const prevEvent = globalThis.Event
+  const prevCustomEvent = globalThis.CustomEvent
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const prevActEnv = (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: dom.window.navigator,
+  })
+
+  try {
+    const React = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { PdfAnnotationSidebar } = await import(
+      '../src/lightweight-office/editors/PdfAnnotationSidebar'
+    )
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    const noteA: PdfNoteAnnotationRecord = {
+      id: 'note-a',
+      type: 'note',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.05, height: 0.05 },
+      color: '#ffe066',
+      opacity: 1,
+      contents: 'Initial A',
+      icon: 'Note',
+      origin: 'wae',
+    }
+    const noteB: PdfNoteAnnotationRecord = {
+      id: 'note-b',
+      type: 'note',
+      pageIndex: 1,
+      rect: { x: 0.2, y: 0.2, width: 0.05, height: 0.05 },
+      color: '#8ce99a',
+      opacity: 1,
+      contents: 'Initial B',
+      icon: 'Note',
+      origin: 'wae',
+    }
+
+    const updates: Array<{ id: string; contents?: string; pageIndex: number }> = []
+    const deletes: string[] = []
+    const sidebarRef = React.createRef<PdfAnnotationSidebarHandle>()
+
+    const setNativeTextareaValue = (textarea: HTMLTextAreaElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set
+      setter?.call(textarea, value)
+      textarea.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    }
+
+    const renderSidebar = async (props: {
+      annotations: PdfNoteAnnotationRecord[]
+      selectedId: string | null
+      canAnnotate?: boolean
+    }) => {
+      await React.act(async () => {
+        root.render(
+          React.createElement(PdfAnnotationSidebar, {
+            ref: sidebarRef,
+            annotations: props.annotations,
+            selectedId: props.selectedId,
+            canAnnotate: props.canAnnotate ?? true,
+            onSelect: () => undefined,
+            onGoToPage: () => undefined,
+            onUpdate: (id, patch, pageIndex) => {
+              updates.push({ id, contents: patch.contents, pageIndex })
+            },
+            onDelete: (id) => {
+              deletes.push(id)
+            },
+            onClose: () => undefined,
+          }),
+        )
+      })
+    }
+
+    // 7a. onBlur auto-commits edited comment & imperative dirty probe tracks draft state
+    await renderSidebar({ annotations: [noteA, noteB], selectedId: noteA.id })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false)
+
+    const textareaA = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    assert.ok(textareaA)
+    await React.act(async () => {
+      textareaA.focus()
+      setNativeTextareaValue(textareaA, 'Edited A on blur')
+    })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), true, 'dirty probe should report pending comment draft')
+
+    // IME composing Ctrl+Enter must NOT commit
+    await React.act(async () => {
+      textareaA.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        ctrlKey: true,
+        isComposing: true,
+        bubbles: true,
+      }))
+    })
+    assert.equal(updates.length, 0, 'IME composing Ctrl+Enter must not commit comment')
+
+    // Blur commits once
+    await React.act(async () => {
+      textareaA.blur()
+    })
+    assert.equal(updates.length, 1)
+    assert.deepEqual(updates[0], { id: 'note-a', contents: 'Edited A on blur', pageIndex: 0 })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false, 'already-committed draft must not remain pending')
+
+    // 7b. Switching selected annotation auto-commits previous draft without needing blur
+    updates.length = 0
+    await renderSidebar({
+      annotations: [{ ...noteA, contents: 'Edited A on blur' }, noteB],
+      selectedId: noteA.id,
+    })
+    const textareaSwitch = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    await React.act(async () => {
+      setNativeTextareaValue(textareaSwitch, 'Committed on switch')
+    })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), true)
+    await renderSidebar({
+      annotations: [{ ...noteA, contents: 'Edited A on blur' }, noteB],
+      selectedId: noteB.id,
+    })
+    assert.equal(updates.length, 1)
+    assert.deepEqual(updates[0], { id: 'note-a', contents: 'Committed on switch', pageIndex: 0 })
+
+    // 7c. Imperative flushCommentDraft commits immediately (Ctrl+S / saveDocument path)
+    updates.length = 0
+    const textareaB = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    await React.act(async () => {
+      setNativeTextareaValue(textareaB, 'Flushed before save')
+    })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), true)
+    await React.act(async () => {
+      sidebarRef.current?.flushCommentDraft()
+    })
+    assert.equal(updates.length, 1)
+    assert.deepEqual(updates[0], { id: 'note-b', contents: 'Flushed before save', pageIndex: 1 })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false)
+
+    // 7d. Delete button pointerDown skips blur commit and avoids spurious onUpdate
+    updates.length = 0
+    deletes.length = 0
+    await renderSidebar({
+      annotations: [noteA, { ...noteB, contents: 'Flushed before save' }],
+      selectedId: noteB.id,
+    })
+    const textareaDel = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    const deleteBtn = container.querySelector('[data-testid="pdf-annotation-delete"]') as HTMLButtonElement
+    await React.act(async () => {
+      textareaDel.focus()
+      setNativeTextareaValue(textareaDel, 'Unsaved before delete')
+      deleteBtn.dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true }))
+      textareaDel.blur()
+      deleteBtn.click()
+    })
+    await renderSidebar({ annotations: [noteA], selectedId: null })
+    assert.equal(deletes.length, 1)
+    assert.equal(deletes[0], 'note-b')
+    assert.equal(updates.length, 0, 'deleting an annotation must not dispatch spurious onUpdate')
+
+    // 7e. Read-only PDF (!canAnnotate) never commits or reports pending drafts
+    updates.length = 0
+    await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: false })
+    const textareaRo = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    await React.act(async () => {
+      setNativeTextareaValue(textareaRo, 'Attempted readonly edit')
+      sidebarRef.current?.flushCommentDraft()
+      textareaRo.blur()
+    })
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false)
+    assert.equal(updates.length, 0, 'read-only sidebar must never dispatch onUpdate')
+
+    // 7f. Unmount flushes pending draft
+    updates.length = 0
+    await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: true })
+    const textareaUnmount = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    await React.act(async () => {
+      setNativeTextareaValue(textareaUnmount, 'Committed on unmount')
+    })
+    await React.act(async () => {
+      root.unmount()
+    })
+    assert.equal(updates.length, 1)
+    assert.deepEqual(updates[0], { id: 'note-a', contents: 'Committed on unmount', pageIndex: 0 })
+  } finally {
+    Object.assign(globalThis, {
+      window: prevWindow,
+      document: prevDocument,
+      HTMLElement: prevHTMLElement,
+      Node: prevNode,
+      Event: prevEvent,
+      CustomEvent: prevCustomEvent,
+      IS_REACT_ACT_ENVIRONMENT: prevActEnv,
+    })
+    if (prevNavigator) {
+      Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    }
+    dom.window.close()
+  }
 }
 
 main().catch((error) => {
