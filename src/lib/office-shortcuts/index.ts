@@ -30,15 +30,20 @@ export {
   findShortcutConflicts,
   formatChordDisplay,
   getDefaultActionChordMap,
+  isMacPlatform,
   matchKeyEvent,
   normalizeEventKey,
   parseChord,
   resolveActionFromEvent,
   shortcutChordsConflict,
   shortcutContextsOverlap,
+  type CaptureShortcutChordOptions,
+  type MatchKeyEventOptions,
+  type ResolveOptions,
 } from './match'
 
 export {
+  CHORD_OVERRIDES_EVENT,
   __setActiveForTests,
   dispatchOfficeShortcut,
   getActiveShortcutContext,
@@ -50,6 +55,12 @@ export {
   resolveOfficeShortcut,
   saveChordOverrides,
 } from './registry'
+
+export {
+  NATIVE_MENU_SHORTCUT_BINDINGS,
+  buildNativeMenuAccelerators,
+  chordToNativeAccelerator,
+} from './native-menu-sync'
 
 export { useOfficeShortcuts } from './useOfficeShortcuts'
 export {
