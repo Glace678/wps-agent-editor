@@ -262,12 +262,16 @@ test.describe('Notepad isolated print controller and multi-page pagination', () 
     await expect(page.locator('[data-notepad-print-container="true"]')).toHaveCount(0)
     await expect(page.locator('style[data-notepad-print-page-rules="true"]')).toHaveCount(0)
 
-    // Silent dialog cancel (no afterprint): fallback timer cleans up automatically.
+    // Silent dialog cancel (no afterprint): print DOM stays mounted during the
+    // 1.5s WebView focus-grace window and cleans up when window focus returns.
     await page.keyboard.press('Control+p')
     await expect.poll(async () => page.evaluate(
       () => (window as unknown as { __WAE_NOTEPAD_PRINT_RECORD__?: { called: number } }).__WAE_NOTEPAD_PRINT_RECORD__?.called ?? 0,
     ), { timeout: 5_000 }).toBe(2)
 
+    await expect(page.locator('[data-notepad-print-container="true"]')).toHaveCount(1)
+    await page.waitForTimeout(1_650)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
     await expect(page.locator('[data-notepad-print-container="true"]')).toHaveCount(0, { timeout: 5_000 })
     await expect(page.locator('style[data-notepad-print-page-rules="true"]')).toHaveCount(0, { timeout: 5_000 })
   })

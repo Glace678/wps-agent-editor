@@ -138,8 +138,9 @@ pub async fn process_run_code(
     state: State<'_, AppState>,
 ) -> AppResult<CodeRunResult> {
     let path = resolve_execution_target(&state.files.access, window.label(), &path, &grant_id)?;
+    let window_label = window.label().to_owned();
     run_code_with_limit(code_run_semaphore(), || {
-        crate::process::runner::run_file(&path)
+        crate::process::runner::run_file_for_window(&window_label, &path)
     })
     .await
 }
@@ -159,7 +160,9 @@ pub async fn process_debug_start(
     request: DebugStartRequest,
     on_event: Channel<Value>,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<DebugStartResult> {
+    let captured_epoch = state.current_window_epoch(window.label())?;
     run_blocking_debug_task("Debug start task", move || {
         let path = {
             let state = window.state::<AppState>();
@@ -176,6 +179,7 @@ pub async fn process_debug_start(
             request.session_id,
             path,
             request.breakpoints,
+            captured_epoch,
         )
     })
     .await
@@ -259,11 +263,20 @@ pub async fn process_terminal_start(
         request.cwd.as_deref(),
         request.grant_id.as_deref(),
     )?;
+    let captured_epoch = state.current_window_epoch(window.label())?;
     let cols = request.cols.unwrap_or(120);
     let rows = request.rows.unwrap_or(30);
     let session_id = request.session_id;
     tokio::task::spawn_blocking(move || {
-        crate::process::terminal::start(window, on_event, session_id, cwd, cols, rows)
+        crate::process::terminal::start(
+            window,
+            on_event,
+            session_id,
+            cwd,
+            cols,
+            rows,
+            captured_epoch,
+        )
     })
     .await
     .map_err(|error| AppError::internal(format!("Terminal start task failed: {error}")))?
@@ -440,8 +453,14 @@ mod tests {
         assert_eq!(resolved_dialog, canonical_file);
     }
 
+    fn code_run_semaphore_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[tokio::test]
     async fn process_run_code_semaphore_enforces_concurrency_cap() {
+        let _guard = code_run_semaphore_test_lock().lock().await;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -544,5 +563,62 @@ mod tests {
 
         assert!(sibling_result.unwrap());
         assert_eq!(debug_result.unwrap().unwrap(), canonical_file);
+    }
+
+    #[tokio::test]
+    async fn cancel_window_exits_running_child_and_restores_code_run_semaphore_permits() {
+        let _guard = code_run_semaphore_test_lock().lock().await;
+        assert_eq!(
+            code_run_semaphore().available_permits(),
+            MAX_CONCURRENT_CODE_RUNS
+        );
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let marker = temp.path().join("main-run-started");
+        let script = temp.path().join("sleep.js");
+        std::fs::write(
+            &script,
+            format!(
+                "const fs = require('fs');\nfs.writeFileSync({}, 'started');\nsetTimeout(() => {{}}, 30000);\n",
+                serde_json::to_string(&marker.to_string_lossy().as_ref()).unwrap()
+            ),
+        )
+        .expect("write sleep script");
+
+        let run_handle = tokio::spawn({
+            let path = script.clone();
+            async move {
+                run_code_with_limit(code_run_semaphore(), || {
+                    crate::process::runner::run_file_for_window("main", &path)
+                })
+                .await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("child process did not start within timeout");
+
+        assert_eq!(
+            code_run_semaphore().available_permits(),
+            MAX_CONCURRENT_CODE_RUNS - 1
+        );
+
+        assert_eq!(crate::process::runner::cancel_window("main"), 1);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), run_handle)
+            .await
+            .expect("cancelled code run should exit within short timeout")
+            .expect("run task should not panic");
+        let err = result.expect_err("cancelled code run should return cancelled error");
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(
+            code_run_semaphore().available_permits(),
+            MAX_CONCURRENT_CODE_RUNS
+        );
     }
 }

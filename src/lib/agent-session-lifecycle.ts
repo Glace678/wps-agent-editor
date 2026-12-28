@@ -153,6 +153,52 @@ export async function flushActiveAgentRun(deps: FlushActiveAgentRunDeps): Promis
   return activeRunId
 }
 
+export interface AgentSidebarUnmountCleanupDeps {
+  flushPendingStreamDeltas: () => void
+  flushPendingCollaborationEvents?: () => void
+  getActiveRunId: () => string | null
+  getIsRunning?: () => boolean
+  getIsStopping?: () => boolean
+  latchStop?: (runId: string) => void
+  endRun: (runId: string) => void
+  settleStreamingMessages: (runId: string | null, outcome: 'cancelled' | 'error') => void
+  setActiveRunId: (runId: string | null) => void
+  setIsRunning: (running: boolean) => void
+  setIsStopping: (stopping: boolean) => void
+  cancelRun?: (runId: string) => void
+}
+
+/**
+ * Executes the ordered unmount cleanup contract for `AgentSidebar`:
+ * 1. Flush buffered stream deltas & collaboration events BEFORE settling so
+ *    deltas are committed while the run is still open.
+ * 2. Latch stop intent, end document bridge run, settle streaming messages as
+ *    `'cancelled'`, and clear `activeRunId`, `isRunning`, and `isStopping` so
+ *    remounting the sidebar never inherits a locked running state.
+ */
+export function cleanupAgentSidebarOnUnmount(deps: AgentSidebarUnmountCleanupDeps): string | null {
+  deps.flushPendingStreamDeltas()
+  deps.flushPendingCollaborationEvents?.()
+
+  const currentRunId = deps.getActiveRunId()
+  if (currentRunId) {
+    deps.latchStop?.(currentRunId)
+    deps.endRun(currentRunId)
+    deps.settleStreamingMessages(currentRunId, 'cancelled')
+    deps.setActiveRunId(null)
+    deps.setIsRunning(false)
+    deps.setIsStopping(false)
+    deps.cancelRun?.(currentRunId)
+    return currentRunId
+  }
+
+  if (deps.getIsRunning?.() || deps.getIsStopping?.()) {
+    deps.setIsRunning(false)
+    deps.setIsStopping(false)
+  }
+  return null
+}
+
 export interface StreamFlushScheduler {
   schedule: () => void
   flushNow: () => void

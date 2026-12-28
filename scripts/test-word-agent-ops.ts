@@ -8,6 +8,7 @@ import {
   endWordBatchTracking,
   formatWordTextEnhanced,
   insertWordContentEnhanced,
+  readWordDocument,
   replaceWordTextEnhanced,
   rollbackWordBatch,
 } from '../src/lightweight-office/agent/word-document-ops'
@@ -1478,6 +1479,304 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.equal(crossRes.success, true, 'cross-block multiline replace across adjacent paragraphs must still succeed')
   assert.equal(crossRes.replaced, 1)
   assert.deepEqual(crossCalls, [['BetaGamma', blocks[0].runs[2].from, blocks[1].runs[0].to]])
+}
+
+// 15. Atom node (crossReference) truncation prevents out-of-bounds runs and cross-paragraph swallowing.
+{
+  const makeAtomWithInnerText = (name: string, innerText: string, nodeSize = 1) => ({
+    type: { name, spec: { atom: true } },
+    isAtom: true,
+    nodeSize,
+    childCount: 1,
+    forEach(fn: (child: MockTextNode, offset: number, idx: number) => void) {
+      fn(makeText(innerText), 0, 0)
+    },
+  })
+
+  const refNode = makeAtomWithInnerText('crossReference', 'Target Bookmark Heading', 1)
+  const refPara = makeContainer(
+    'paragraph',
+    [makeText('See '), refNode as unknown as MockBlockNode, makeText(' for details.')],
+    {},
+    true,
+  )
+  const nextBookmarkStart = {
+    type: { name: 'bookmarkStart' },
+    attrs: { id: '1', name: 'sec_target' },
+    nodeSize: 2,
+    childCount: 0,
+    forEach() {},
+  }
+  const nextBookmarkEnd = {
+    type: { name: 'bookmarkEnd', spec: { atom: true } },
+    isAtom: true,
+    attrs: { id: '1' },
+    nodeSize: 1,
+    childCount: 0,
+    forEach() {},
+  }
+  const nextPara = makeContainer(
+    'paragraph',
+    [
+      nextBookmarkStart as unknown as MockBlockNode,
+      makeText('Next paragraph text'),
+      nextBookmarkEnd as unknown as MockBlockNode,
+    ],
+    {},
+    true,
+  )
+  const refDoc = makeDoc([refPara, nextPara])
+  const blocks = collectWordBlocks(refDoc)
+  assert.equal(blocks.length, 2)
+  assert.equal(blocks[0].text, 'See  for details.')
+  assert.equal(blocks[0].runs.length, 2)
+  assert.equal(blocks[0].obstacles?.length, 1)
+  assert.equal(blocks[0].obstacles?.[0].kind, 'crossReference')
+  assert.equal(blocks[0].obstacles?.[0].isAtom, true)
+  for (const run of blocks[0].runs) {
+    assert.ok(run.from >= blocks[0].contentFrom && run.to <= blocks[0].contentTo, 'run must stay within paragraph bounds')
+  }
+  assert.equal(blocks[1].text, 'Next paragraph text')
+
+  let dispatchCount = 0
+  const refEditor = {
+    state: {
+      doc: refDoc,
+      tr: {
+        setMeta() { return this },
+        insertText() { return this },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+  }
+  // Searching the internal REF text must NOT match an out-of-bounds run or swallow nextPara.
+  const refSearchRes = replaceWordTextEnhanced(refEditor, {
+    action: 'replaceText',
+    search: 'Target Bookmark Heading',
+    replace: 'CORRUPTED',
+  }) as { success: boolean; error?: string; replaced?: number }
+  assert.equal(refSearchRes.success, false)
+  assert.equal(refSearchRes.error, 'MATCH_NOT_FOUND')
+  assert.equal(refSearchRes.replaced, 0)
+  assert.equal(dispatchCount, 0)
+}
+
+// 16. Inline obstacles (image, bookmarkStart/End, crossReference) reject cross-node edits
+//     while preserving single-side trimmed edits and single-run mark-preserving edits.
+{
+  const makeInlineNode = (name: string, nodeSize: number, isAtom = false) => ({
+    type: { name, spec: { atom: isAtom } },
+    isAtom,
+    isLeaf: !isAtom && nodeSize === 1,
+    nodeSize,
+    childCount: 0,
+    forEach() {},
+  })
+
+  const linkMark = { type: { name: 'link' } } as unknown as { type: string }
+  const rStyleMark = { type: { name: 'runProperties' } } as unknown as { type: string }
+  const compositePara = makeContainer(
+    'paragraph',
+    [
+      makeText('Left ', [rStyleMark]),
+      makeInlineNode('image', 1, false) as unknown as MockBlockNode,
+      makeText(' Middle '),
+      makeInlineNode('bookmarkStart', 2, false) as unknown as MockBlockNode,
+      makeText('Bookmarked', [linkMark]),
+      makeInlineNode('bookmarkEnd', 1, true) as unknown as MockBlockNode,
+      makeText(' Right'),
+    ],
+    {},
+    true,
+  )
+  const compositeDoc = makeDoc([compositePara])
+  const blocks = collectWordBlocks(compositeDoc)
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].obstacles?.length, 3)
+
+  const replaceWithCalls: Array<[number, number, string, readonly unknown[]]> = []
+  const insertTextCalls: Array<[string, number, number]> = []
+  let dispatchCount = 0
+  const compositeEditor = {
+    state: {
+      doc: compositeDoc,
+      selection: { from: 1, to: 1 },
+      schema: {
+        text(text: string, marks: readonly unknown[]) {
+          return { text, marks }
+        },
+      },
+      tr: {
+        setMeta() { return this },
+        replaceWith(from: number, to: number, node: { text: string; marks: readonly unknown[] }) {
+          replaceWithCalls.push([from, to, node.text, node.marks])
+          return this
+        },
+        insertText(text: string, from: number, to: number) {
+          insertTextCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+    commands: {
+      setTextSelection() { return true },
+      setBold() { return true },
+    },
+  }
+
+  // 16a. Both-side edit crossing inline image must be explicitly rejected without dispatching.
+  const crossImageRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Left  Middle',
+    replace: 'ChangedLeft  ChangedMiddle',
+  }) as { success: boolean; changed?: boolean; replaced?: number; error?: string; obstacles?: Array<{ kind: string }> }
+  assert.equal(crossImageRes.success, false)
+  assert.equal(crossImageRes.changed, false)
+  assert.equal(crossImageRes.replaced, 0)
+  assert.match(crossImageRes.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(crossImageRes.obstacles?.[0]?.kind, 'image')
+  assert.equal(dispatchCount, 0)
+
+  // 16b. Both-side edit crossing bookmarkStart must be explicitly rejected (no orphan bookmarkEnd).
+  const crossBookmarkRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Middle Bookmarked',
+    replace: 'NewMiddle ChangedItem',
+  }) as { success: boolean; error?: string; obstacles?: Array<{ kind: string }> }
+  assert.equal(crossBookmarkRes.success, false)
+  assert.match(crossBookmarkRes.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(crossBookmarkRes.obstacles?.[0]?.kind, 'bookmarkStart')
+  assert.equal(dispatchCount, 0)
+
+  // 16c. Single-side edit whose search spans the image but only modifies the left side trims and succeeds.
+  const singleSideRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Left  Middle',
+    replace: 'UpdatedLeft  Middle',
+  }) as { success: boolean; replaced?: number }
+  assert.equal(singleSideRes.success, true)
+  assert.equal(singleSideRes.replaced, 1)
+  assert.equal(dispatchCount, 1)
+  assert.equal(replaceWithCalls.length, 1)
+  assert.equal(replaceWithCalls[0][0], 1)
+  assert.equal(replaceWithCalls[0][1], 6)
+  assert.equal(replaceWithCalls[0][2], 'UpdatedLeft ')
+  assert.deepEqual(replaceWithCalls[0][3], [rStyleMark])
+
+  // 16d. Single-run edit inside bookmark + link mark succeeds and preserves link mark.
+  replaceWithCalls.length = 0
+  const linkEditRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Bookmarked',
+    replace: 'UpdatedBookmark',
+  }) as { success: boolean; replaced?: number }
+  assert.equal(linkEditRes.success, true)
+  assert.equal(linkEditRes.replaced, 1)
+  assert.equal(replaceWithCalls.length, 1)
+  assert.equal(replaceWithCalls[0][2], 'UpdatedBookmark')
+  assert.deepEqual(replaceWithCalls[0][3], [linkMark])
+
+  // 16e. formatWordTextEnhanced spanning inline obstacle must be explicitly rejected.
+  const fmtObstacleRes = formatWordTextEnhanced(compositeEditor, {
+    action: 'formatText',
+    search: 'Left  Middle',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; error?: string; obstacles?: Array<{ kind: string }> }
+  assert.equal(fmtObstacleRes.success, false)
+  assert.equal(fmtObstacleRes.changed, false)
+  assert.match(fmtObstacleRes.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(fmtObstacleRes.obstacles?.[0]?.kind, 'image')
+}
+
+// 17. SuperDoc 1.44.0 paragraphProperties.styleId, numberingProperties, and listRendering.markerText detection.
+{
+  const sdHeading1 = makeContainer(
+    'paragraph',
+    [makeText('Chapter 1')],
+    { paragraphProperties: { styleId: 'Heading1' }, listRendering: null },
+    true,
+  )
+  const sdHeading3 = makeContainer(
+    'paragraph',
+    [makeText('Subsection 1.1.1')],
+    { paragraphProperties: { styleId: 'heading 3' }, listRendering: null },
+    true,
+  )
+  const sdDirectList = makeContainer(
+    'paragraph',
+    [makeText('Direct numPr item')],
+    {
+      paragraphProperties: { numberingProperties: { numId: 1, ilvl: 0 } },
+      listRendering: { markerText: '1.', path: [1], numberingType: 'decimal' },
+    },
+    true,
+  )
+  const sdDirectListNoRendering = makeContainer(
+    'paragraph',
+    [makeText('Direct numPr without listRendering')],
+    {
+      paragraphProperties: { numberingProperties: { numId: '2', ilvl: 0 } },
+      listRendering: null,
+    },
+    true,
+  )
+  const sdStyleList = makeContainer(
+    'paragraph',
+    [makeText('Style-inherited list item')],
+    {
+      paragraphProperties: { styleId: 'ListStyled' },
+      listRendering: { markerText: 'a)', path: [1], numberingType: 'lowerLetter' },
+    },
+    true,
+  )
+  const sdDisabledNumPr = makeContainer(
+    'paragraph',
+    [makeText('Explicitly unnumbered paragraph')],
+    {
+      paragraphProperties: { numberingProperties: { numId: 0, ilvl: 0 } },
+      listRendering: null,
+    },
+    true,
+  )
+
+  const sdDoc = makeDoc([
+    sdHeading1,
+    sdHeading3,
+    sdDirectList,
+    sdDirectListNoRendering,
+    sdStyleList,
+    sdDisabledNumPr,
+  ])
+  const readRes = readWordDocument({ state: { doc: sdDoc } }) as {
+    success: boolean
+    content?: string
+    outline?: Array<{ blockIndex: number; level: number; text: string }>
+    blocks?: Array<{ blockIndex: number; kind: string; headingLevel?: number; listMarker?: string }>
+  }
+  assert.equal(readRes.success, true)
+  assert.deepEqual(readRes.outline, [
+    { blockIndex: 1, level: 1, text: 'Chapter 1' },
+    { blockIndex: 2, level: 3, text: 'Subsection 1.1.1' },
+  ])
+  assert.equal(readRes.blocks?.[2]?.kind, 'listItem')
+  assert.equal(readRes.blocks?.[2]?.listMarker, '1.')
+  assert.equal(readRes.blocks?.[3]?.kind, 'listItem')
+  assert.equal(readRes.blocks?.[3]?.listMarker, '-')
+  assert.equal(readRes.blocks?.[4]?.kind, 'listItem')
+  assert.equal(readRes.blocks?.[4]?.listMarker, 'a)')
+  assert.equal(readRes.blocks?.[5]?.kind, 'paragraph')
+  assert.match(readRes.content ?? '', /\[P1 \| H1\] Chapter 1/)
+  assert.match(readRes.content ?? '', /\[P3 \| list:1\.\] Direct numPr item/)
+  assert.match(readRes.content ?? '', /\[P5 \| list:a\)\] Style-inherited list item/)
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')
