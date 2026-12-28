@@ -3,7 +3,7 @@ import { useEditorStore } from '@/stores/editor.store'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { Key, PanelRightClose, Users } from 'lucide-react'
+import { Key, PanelRightClose, ShieldCheck, Users, Zap } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { resolveMessagesForConversationSave, useAgentStore } from '@/stores/agent.store'
@@ -16,6 +16,7 @@ import {
   invalidateProviderCatalog,
   loadProviderById,
   loadProviderCatalog,
+  subscribeProviderCatalogCleared,
 } from '@/lib/provider-catalog-cache'
 import {
   DEFAULT_AGENT_REASONING,
@@ -31,13 +32,30 @@ import { AgentList } from './AgentList'
 import { AgentChat } from './AgentChat'
 import { TaskStatus } from './TaskStatus'
 import {
+  canApplyConversationDeleteClear,
+  canApplyConversationLoad,
   createStopIntentLatch,
   parseStreamOperationKey,
   persistedMessages,
+  prepareRetryHistory,
   resolveAgentError,
+  restoreFailedDraftToStore,
   routeAgentEventTarget,
   settleSingleAgentTurn,
 } from '@/lib/agent-turn-settlement'
+import {
+  type ActiveAgentRunMeta,
+  clearLastConversationId,
+  clearLastConversationIdIfMatches,
+  flushActiveAgentRun,
+  readLastActiveAgentId,
+  registerAgentLifecycleFlusher,
+  restoreLastAgentConversation,
+  setLastConversationId,
+  STREAM_FLUSH_FALLBACK_MS,
+  writeLastActiveAgentId,
+} from '@/lib/agent-session-lifecycle'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
 
@@ -62,23 +80,27 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   collaborationModeRef.current = collaborationMode
   const {
     setAgents, setActiveAgentId, addMessage, appendAssistantStreamBatch, completeAssistantStream, settleStreamingMessages,
-    setIsRunning, setActiveRunId, setIsStopping, setTaskStatus,
+    replaceAgentMessages, setIsRunning, setActiveRunId, setIsStopping, setTaskStatus,
+    setLastRetryableRequest, clearLastRetryableRequest, markRetryableDraftRestored,
+    setDraft, clearDraftAttachments,
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
-    addCollaborationEvent, addCollaborationEventBatch, clearCollaborationEvents,
+    addCollaborationEvent, addCollaborationEventBatch, markCollaborationRunId, clearCollaborationEvents,
+    setEditPolicy, clearDocumentProposals,
   } = useAgentStore.getState()
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
     codexImportResult, isImportingCodex, isRunning, taskStatus, taskStatusTone, taskStatusRetryable,
-    activeRunId, isStopping,
+    lastRetryableRequest, activeRunId, isStopping, editPolicy,
   } = useAgentStore(useShallow((state) => ({
     agents: state.agents, activeAgentId: state.activeAgentId,
     activeConversationId: state.activeAgentId ? state.conversationIds[state.activeAgentId] : undefined,
     conversationSummaries: state.conversationSummaries, codexImportResult: state.codexImportResult,
     isImportingCodex: state.isImportingCodex, isRunning: state.isRunning, taskStatus: state.taskStatus,
     taskStatusTone: state.taskStatusTone, taskStatusRetryable: state.taskStatusRetryable,
-    activeRunId: state.activeRunId, isStopping: state.isStopping,
+    lastRetryableRequest: state.lastRetryableRequest,
+    activeRunId: state.activeRunId, isStopping: state.isStopping, editPolicy: state.editPolicy,
   })))
   const collaborationEvents = useAgentStore((state) => collaborationMode ? state.collaborationEvents : emptyEvents)
   const [editingAgent, setEditingAgent] = useState<AgentConfig | null>(null)
@@ -86,6 +108,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const [showProviderSettings, setShowProviderSettings] = useState(false)
   const [resumeAgentConfig, setResumeAgentConfig] = useState(false)
   const [showCollaborationConfig, setShowCollaborationConfig] = useState(false)
+  const showCollaborationConfigRef = useRef(false)
+  showCollaborationConfigRef.current = showCollaborationConfig
+  const agentListOpenRef = useRef(false)
+  const isMountedRef = useRef(true)
+  const catalogSyncSeqRef = useRef(0)
   const [providers, setProviders] = useState<ProviderDefinition[]>(() => getCachedProviderCatalog() ?? [])
   const pendingStreamDeltasRef = useRef<Map<string, {
     agentId: string
@@ -94,12 +121,19 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     content: string
   }>>(new Map())
   const streamFlushRafRef = useRef<number | null>(null)
+  const streamFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pendingCollaborationEventsRef = useRef<AgentCollaborationEvent[]>([])
   const collaborationFlushRafRef = useRef<number | null>(null)
   const conversationsLoadedRef = useRef(false)
+  const [agentsLoaded, setAgentsLoaded] = useState(false)
+  const [conversationsLoaded, setConversationsLoaded] = useState(false)
   const loadRequestSeqRef = useRef(0)
   const isDeletingConversationRef = useRef(false)
   const pendingCancelRef = useRef<{ runId: string; promise: Promise<void> } | null>(null)
+  const activeRunMetaRef = useRef<ActiveAgentRunMeta | null>(null)
+  const inFlightPersistRef = useRef<Promise<unknown> | null>(null)
+  const userInteractedAgentsRef = useRef<Set<string>>(new Set())
+  const restoredAgentsRef = useRef<Set<string>>(new Set())
   const stopLatchRef = useRef(createStopIntentLatch())
 
   const flushPendingStreamDeltas = useCallback(() => {
@@ -107,6 +141,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       cancelAnimationFrame(streamFlushRafRef.current)
     }
     streamFlushRafRef.current = null
+    if (streamFlushTimerRef.current !== null) {
+      clearTimeout(streamFlushTimerRef.current)
+      streamFlushTimerRef.current = null
+    }
     if (pendingStreamDeltasRef.current.size === 0) return
     const batch = [...pendingStreamDeltasRef.current.values()]
     pendingStreamDeltasRef.current.clear()
@@ -129,11 +167,18 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       cancelAnimationFrame(streamFlushRafRef.current)
       streamFlushRafRef.current = null
     }
+    if (streamFlushTimerRef.current !== null) {
+      clearTimeout(streamFlushTimerRef.current)
+      streamFlushTimerRef.current = null
+    }
     pendingStreamDeltasRef.current.clear()
     flushPendingCollaborationEvents()
     const currentRunId = useAgentStore.getState().activeRunId
     if (currentRunId) {
+      stopLatchRef.current.latch(currentRunId)
       documentBridge.endRun(currentRunId)
+      useAgentStore.getState().settleStreamingMessages(currentRunId, 'cancelled')
+      useAgentStore.getState().setActiveRunId(null)
       if (isTauriAvailable()) {
         void desktopApi.agents.cancel(currentRunId).catch((error) => {
           console.warn('[AgentSidebar] Failed to cancel active run on unmount:', error)
@@ -142,19 +187,62 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
   }, [flushPendingCollaborationEvents])
 
+  useEffect(() => {
+    const flushOnVisibilityOrOcclusion = () => {
+      flushPendingStreamDeltas()
+      flushPendingCollaborationEvents()
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', flushOnVisibilityOrOcclusion)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      flushOnVisibilityOrOcclusion()
+    })
+    return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', flushOnVisibilityOrOcclusion)
+      }
+      unsubscribeOccluded()
+    }
+  }, [flushPendingCollaborationEvents, flushPendingStreamDeltas])
+
   const ensureProvidersLoaded = useCallback((force = false) => {
     if (!isTauriAvailable()) return
+    const reqSeq = ++catalogSyncSeqRef.current
     void loadProviderCatalog({ force }).then((list) => {
+      if (!isMountedRef.current || catalogSyncSeqRef.current !== reqSeq) return
       setProviders(list)
     }).catch(() => {
       // Keep previously loaded providers on transient IPC failures.
     })
   }, [])
 
+  const hasActiveCatalogConsumer = useCallback(
+    () => Boolean(collaborationModeRef.current || showCollaborationConfigRef.current || agentListOpenRef.current),
+    [],
+  )
+
+  const releaseProvidersIfCacheEmpty = useCallback(() => {
+    if (!hasActiveCatalogConsumer() && !getCachedProviderCatalog()) {
+      catalogSyncSeqRef.current += 1
+      setProviders((prev) => (prev.length === 0 ? prev : []))
+    }
+  }, [hasActiveCatalogConsumer])
+
+  const handleAgentListOpenChange = useCallback((open: boolean) => {
+    agentListOpenRef.current = open
+    if (open) {
+      ensureProvidersLoaded()
+    } else {
+      releaseProvidersIfCacheEmpty()
+    }
+  }, [ensureProvidersLoaded, releaseProvidersIfCacheEmpty])
+
   const refreshConversations = useCallback(async () => {
     conversationsLoadedRef.current = true
     const summaries = await desktopApi.agents.conversations.list()
     setConversationSummaries(summaries)
+    setConversationsLoaded(true)
     return summaries
   }, [setConversationSummaries])
 
@@ -192,32 +280,100 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     conversationId: string,
     history: ChatMessage[],
   ) => {
-    const messagesToSave = await resolveMessagesForConversationSave(
-      conversationId,
-      persistedMessages(history),
-      {
-        isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
-        getConversation: (id) => desktopApi.agents.conversations.get(id),
-      },
-    )
-    const record = await desktopApi.agents.conversations.save({
-      id: conversationId,
-      messages: messagesToSave,
-    })
-    upsertConversationSummary(record.summary)
-    return record
+    const task = (async () => {
+      const messagesToSave = await resolveMessagesForConversationSave(
+        conversationId,
+        persistedMessages(history),
+        {
+          isTruncated: (id) => useAgentStore.getState().isConversationTruncated(id),
+          getConversation: (id) => desktopApi.agents.conversations.get(id),
+        },
+      )
+      const record = await desktopApi.agents.conversations.save({
+        id: conversationId,
+        messages: messagesToSave,
+      })
+      upsertConversationSummary(record.summary)
+      return record
+    })()
+    inFlightPersistRef.current = task
+    try {
+      return await task
+    } finally {
+      if (inFlightPersistRef.current === task) {
+        inFlightPersistRef.current = null
+      }
+    }
   }, [upsertConversationSummary])
+
+  useEffect(() => registerAgentLifecycleFlusher(async () => {
+    await flushActiveAgentRun({
+      getActiveRunId: () => useAgentStore.getState().activeRunId,
+      setActiveRunId,
+      latchStop: (runId) => stopLatchRef.current.latch(runId),
+      setIsStopping,
+      endRun: (runId) => documentBridge.endRun(runId),
+      cancelRun: async (runId) => {
+        if (pendingCancelRef.current?.runId === runId) {
+          await pendingCancelRef.current.promise
+          return
+        }
+        if (!isTauriAvailable()) return
+        const result = await desktopApi.agents.cancel(runId)
+        if (result?.alreadyFinished) {
+          stopLatchRef.current.markAlreadyFinished(runId)
+        }
+      },
+      flushPendingStreamDeltas,
+      flushPendingCollaborationEvents,
+      settleStreamingMessages,
+      getActiveRunMeta: () => activeRunMetaRef.current,
+      getAgentMessages: (agentId) => useAgentStore.getState().messages[agentId] || [],
+      persistConversation,
+      awaitInFlightPersist: async () => {
+        if (inFlightPersistRef.current) {
+          await inFlightPersistRef.current
+        }
+      },
+      onCancelError: (error) => {
+        console.warn('[AgentSidebar] Failed to cancel active run during lifecycle flush:', error)
+      },
+      onPersistError: (error) => {
+        console.warn('[AgentSidebar] Failed to persist conversation during lifecycle flush:', error)
+      },
+    })
+  }), [
+    flushPendingCollaborationEvents,
+    flushPendingStreamDeltas,
+    persistConversation,
+    setActiveRunId,
+    setIsStopping,
+    settleStreamingMessages,
+  ])
 
   useEffect(() => {
     if (!isTauriAvailable()) return
     let cancelled = false
     void desktopApi.agents.list().then((list) => {
-      if (!cancelled) setAgents(list.map((agent) => localizeAgentDefaults(agent, language)))
+      if (cancelled) return
+      const localized = list.map((agent) => localizeAgentDefaults(agent, language))
+      setAgents(localized)
+      if (!useAgentStore.getState().activeAgentId) {
+        const savedAgentId = readLastActiveAgentId()
+        if (savedAgentId) {
+          if (localized.some((agent) => agent.id === savedAgentId)) {
+            setActiveAgentId(savedAgentId)
+          } else {
+            writeLastActiveAgentId(null)
+          }
+        }
+      }
+      setAgentsLoaded(true)
     }).catch((error: unknown) => {
       if (!cancelled) console.error('[AgentSidebar] Failed to load agents:', error)
     })
     return () => { cancelled = true }
-  }, [language, setAgents])
+  }, [language, setActiveAgentId, setAgents])
 
   // Defer conversation list until after initial shell paint (or immediately when
   // the user opens Chat History). Codex disk import runs strictly on demand when
@@ -251,51 +407,82 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
   }, [refreshConversations])
 
-  // Defer the full 5,485-model provider catalog IPC off the cold-start critical
-  // path; load lazily on idle or immediately when collaboration/dialogs need it.
+  // Restore the last active conversation after agents and summaries load on mount,
+  // unless the user already started a new chat or active run.
   useEffect(() => {
-    if (!isTauriAvailable()) return
+    if (!isTauriAvailable() || !agentsLoaded || !conversationsLoaded || !activeAgentId) return
+    if (restoredAgentsRef.current.has(activeAgentId)) return
+    restoredAgentsRef.current.add(activeAgentId)
     let cancelled = false
-    const idleWindow = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
-      cancelIdleCallback?: (id: number) => void
-    }
-    const load = () => {
-      if (cancelled) return
-      void loadProviderCatalog().then((list) => {
-        if (!cancelled) setProviders(list)
-      }).catch(() => {
-        if (!cancelled) setProviders([])
-      })
-    }
-    if (typeof idleWindow.requestIdleCallback === 'function') {
-      const id = idleWindow.requestIdleCallback(load, { timeout: 3500 })
-      return () => {
-        cancelled = true
-        idleWindow.cancelIdleCallback?.(id)
+    let settled = false
+    const targetAgentId = activeAgentId
+    void restoreLastAgentConversation({
+      agentId: targetAgentId,
+      summaries: useAgentStore.getState().conversationSummaries,
+      hasUserInteracted: () => userInteractedAgentsRef.current.has(targetAgentId),
+      isRunning: () => {
+        const s = useAgentStore.getState()
+        return s.isRunning || s.activeRunId !== null
+      },
+      hasExistingMessages: () => (useAgentStore.getState().messages[targetAgentId]?.length ?? 0) > 0,
+      isStillActiveAgent: () => !cancelled && useAgentStore.getState().activeAgentId === targetAgentId,
+      beginLoadRequest: () => ++loadRequestSeqRef.current,
+      isCurrentLoadRequest: (seq) => loadRequestSeqRef.current === seq,
+      getConversation: (conversationId) => desktopApi.agents.conversations.get(conversationId),
+      applyConversation: (agentId, conversation) => {
+        loadConversation(agentId, conversation)
+        clearCollaborationEvents()
+      },
+      onError: (error) => {
+        console.warn('[AgentSidebar] Failed to restore last conversation:', error)
+      },
+    }).then((outcome) => {
+      if (!cancelled && outcome !== 'skipped-stale') {
+        settled = true
       }
-    }
-    const timer = window.setTimeout(load, 2500)
+    }).catch(() => {
+      // Keep settled false if an unexpected rejection escapes.
+    })
     return () => {
       cancelled = true
-      window.clearTimeout(timer)
+      if (!settled) {
+        restoredAgentsRef.current.delete(targetAgentId)
+      }
     }
-  }, [])
+  }, [activeAgentId, agentsLoaded, clearCollaborationEvents, conversationsLoaded, loadConversation])
+
+  // Release React's strong reference to the 5,485-model catalog when the global
+  // cache is idle-evicted or invalidated, while keeping/refreshing active views.
+  useEffect(() => {
+    isMountedRef.current = true
+    const unsubscribe = subscribeProviderCatalogCleared((reason) => {
+      if (!hasActiveCatalogConsumer()) {
+        catalogSyncSeqRef.current += 1
+        setProviders((prev) => (prev.length === 0 ? prev : []))
+        return
+      }
+      if (reason === 'invalidate') {
+        ensureProvidersLoaded()
+      }
+    })
+    return () => {
+      isMountedRef.current = false
+      unsubscribe()
+    }
+  }, [ensureProvidersLoaded, hasActiveCatalogConsumer])
 
   useEffect(() => {
     if (showCollaborationConfig || collaborationMode) {
       ensureProvidersLoaded()
+    } else {
+      releaseProvidersIfCacheEmpty()
     }
-  }, [collaborationMode, ensureProvidersLoaded, showCollaborationConfig])
+  }, [collaborationMode, ensureProvidersLoaded, releaseProvidersIfCacheEmpty, showCollaborationConfig])
 
   const handleSingleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
     if (collaborationModeRef.current !== null) return
     if (routeAgentEventTarget('single', event) !== 'single-stream') return
     if (!event.agentId || !event.content) return
-    // wps_06 E1: key per invocation so concurrent delegations to the same
-    // peer do not interleave into one bubble. operationId form:
-    // `stream:{agentId}:{invocationToken}:{round}` (right-aligned so colons
-    // inside `agentId` remain intact).
     const streamKey = parseStreamOperationKey(event.operationId, event.runId)
     const bucketKey = `${event.agentId}\0${streamKey}\0${event.runId}`
     const existing = pendingStreamDeltasRef.current.get(bucketKey)
@@ -310,8 +497,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       })
     }
     if (typeof requestAnimationFrame === 'function') {
-      if (streamFlushRafRef.current === null) {
+      if (!isWindowEffectivelyHidden() && streamFlushRafRef.current === null) {
         streamFlushRafRef.current = requestAnimationFrame(flushPendingStreamDeltas)
+      }
+      if (streamFlushTimerRef.current === null) {
+        streamFlushTimerRef.current = setTimeout(flushPendingStreamDeltas, STREAM_FLUSH_FALLBACK_MS)
       }
     } else {
       flushPendingStreamDeltas()
@@ -333,38 +523,82 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
-  const handleSend = useCallback(async (content: string, attachments: AgentAttachment[]) => {
-    if (!activeAgentId || useAgentStore.getState().isRunning || (!content.trim() && !attachments.length)) return
+  const executeSingleAgentTurn = useCallback(async (
+    content: string,
+    attachments: AgentAttachment[],
+    options?: { reuseUserMessageId?: string; clearDraftOnStart?: boolean },
+  ) => {
+    if (!activeAgentId || useAgentStore.getState().isRunning || isDeletingConversationRef.current) return
+    const reuseUserMessageId = options?.reuseUserMessageId
+    if (!reuseUserMessageId && !content.trim() && !attachments.length) return
+    loadRequestSeqRef.current += 1
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
-    const userMessage: ChatMessage = {
-      id: crypto.randomUUID(),
-      role: 'user',
-      content,
-      attachments,
-      timestamp: Date.now(),
+    const conversationId = ensureConversationId(activeAgentId)
+    const currentMessages = useAgentStore.getState().messages[activeAgentId] || []
+    const reuseTarget = reuseUserMessageId
+      ? currentMessages.find((m) => m.role === 'user' && m.id === reuseUserMessageId)
+      : undefined
+    const overrideChanged = Boolean(
+      reuseTarget && (
+        reuseTarget.content !== content
+        || (reuseTarget.attachments?.length ?? 0) !== attachments.length
+        || attachments.some((att, idx) => reuseTarget.attachments?.[idx]?.path !== att.path)
+      ),
+    )
+    const reuseResult = reuseUserMessageId
+      ? prepareRetryHistory(
+        currentMessages,
+        reuseUserMessageId,
+        overrideChanged ? { content, attachments } : undefined,
+      )
+      : { reused: false, history: currentMessages, removedCount: 0 }
+
+    let history: ChatMessage[]
+    let userMessageId: string
+    let initialPersist: Promise<unknown>
+    if (reuseResult.reused && reuseResult.userMessageId) {
+      history = reuseResult.history
+      userMessageId = reuseResult.userMessageId
+      if (reuseResult.removedCount > 0 || overrideChanged) {
+        replaceAgentMessages(activeAgentId, history)
+      }
+      initialPersist = overrideChanged
+        ? persistConversation(conversationId, history).catch((persistError) => {
+          console.error('[AgentSidebar] Failed to persist updated retry turn:', persistError)
+        })
+        : Promise.resolve()
+    } else {
+      const userMessage: ChatMessage = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content,
+        attachments,
+        timestamp: Date.now(),
+      }
+      history = [...currentMessages, userMessage]
+      userMessageId = userMessage.id!
+      addMessage(activeAgentId, userMessage)
+      initialPersist = persistConversation(conversationId, history).catch((persistError) => {
+        console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
+      })
     }
-    // Review §01-9: snapshot the conversation history synchronously from the
-    // store instead of the subscribed `messages` closure, which can be stale if
-    // a stream event landed between render and send. Snapshot BEFORE addMessage
-    // so the just-created userMessage is appended to history exactly once.
-    const history = [...(useAgentStore.getState().messages[activeAgentId] || []), userMessage]
-    addMessage(activeAgentId, userMessage)
+    if (options?.clearDraftOnStart) {
+      setDraft(activeAgentId, '')
+      clearDraftAttachments(activeAgentId)
+    }
+    clearLastRetryableRequest()
     clearCollaborationEvents()
     setIsRunning(true)
     setActiveRunId(runId, 'single')
     setIsStopping(false)
     setTaskStatus(t('agentUi.processing'), 'running')
-
-    const conversationId = ensureConversationId(activeAgentId)
-
+    userInteractedAgentsRef.current.add(activeAgentId)
+    setLastConversationId(activeAgentId, conversationId)
+    writeLastActiveAgentId(activeAgentId)
     try {
-      // Overlap initial user-turn disk write with the model request to cut TTFT,
-      // awaiting it before writing the completed turn so disk ordering holds.
-      const initialPersist = persistConversation(conversationId, history).catch((persistError) => {
-        console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
-      })
-      await settleSingleAgentTurn({
+      activeRunMetaRef.current = { runId, agentId: activeAgentId, conversationId, initialPersist }
+      const outcome = await settleSingleAgentTurn({
         agentId: activeAgentId,
         conversationId,
         runId,
@@ -407,16 +641,41 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           console.warn(`[AgentSidebar] Failed to persist ${context} conversation turn:`, persistError)
         },
       })
+      if (outcome.kind === 'failed' && outcome.retryable) {
+        setLastRetryableRequest({
+          kind: 'single',
+          agentId: activeAgentId,
+          conversationId,
+          userMessageId,
+          content,
+          attachments: [...attachments],
+        })
+      } else {
+        clearLastRetryableRequest()
+      }
     } catch (err) {
       console.error('[AgentSidebar] chat send failed:', err)
       if (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+        clearLastRetryableRequest()
       } else {
         const resolved = resolveAgentError(err, 'agents_chat')
         const statusText = resolved.message
           ? t('agentUi.requestFailed', { error: resolved.message })
           : t('agentUi.requestFailedGeneric')
         setTaskStatus(statusText, 'error', { retryable: resolved.retryable })
+        if (resolved.retryable) {
+          setLastRetryableRequest({
+            kind: 'single',
+            agentId: activeAgentId,
+            conversationId,
+            userMessageId,
+            content,
+            attachments: [...attachments],
+          })
+        } else {
+          clearLastRetryableRequest()
+        }
       }
     } finally {
       flushPendingStreamDeltas()
@@ -426,37 +685,93 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const wasStopped = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
       settleStreamingMessages(runId, wasStopped ? 'cancelled' : 'error')
       stopLatchRef.current.clear(runId)
+      if (activeRunMetaRef.current?.runId === runId) {
+        activeRunMetaRef.current = null
+      }
       setIsRunning(false)
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleSingleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [activeAgentId, addMessage, clearCollaborationEvents, clearDraftAttachments, clearLastRetryableRequest, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleSingleAgentEvent, persistConversation, replaceAgentMessages, settleStreamingMessages, setActiveRunId, setDraft, setIsRunning, setIsStopping, setLastRetryableRequest, setTaskStatus, t])
+
+  const handleSend = useCallback((content: string, attachments: AgentAttachment[]) => {
+    void executeSingleAgentTurn(content, attachments)
+  }, [executeSingleAgentTurn])
+
+  const handleRetryLastRequest = useCallback(() => {
+    const state = useAgentStore.getState()
+    const snapshot = state.lastRetryableRequest
+    if (!snapshot || snapshot.kind !== 'single' || state.isRunning) return
+    if (snapshot.agentId !== activeAgentId || snapshot.conversationId !== activeConversationId) return
+    if (snapshot.draftRestored) {
+      const composerText = state.drafts[activeAgentId] ?? ''
+      const composerAttachments = state.attachmentDrafts[activeAgentId] ?? []
+      const hasComposerContent = Boolean(composerText.trim() || composerAttachments.length > 0)
+      void executeSingleAgentTurn(
+        hasComposerContent ? composerText : snapshot.content,
+        hasComposerContent ? composerAttachments : snapshot.attachments,
+        { reuseUserMessageId: snapshot.userMessageId, clearDraftOnStart: true },
+      )
+      return
+    }
+    void executeSingleAgentTurn(snapshot.content, snapshot.attachments, {
+      reuseUserMessageId: snapshot.userMessageId,
+    })
+  }, [activeAgentId, activeConversationId, executeSingleAgentTurn])
+
+  const handleRestoreFailedDraft = useCallback(() => {
+    const state = useAgentStore.getState()
+    const snapshot = state.lastRetryableRequest
+    if (!snapshot || snapshot.kind !== 'single' || state.isRunning) return
+    if (snapshot.agentId !== activeAgentId || snapshot.conversationId !== activeConversationId) return
+    restoreFailedDraftToStore(state, snapshot.agentId, snapshot.content, snapshot.attachments)
+    markRetryableDraftRestored()
+  }, [activeAgentId, activeConversationId, markRetryableDraftRestored])
 
   const handleLoadConversation = useCallback(async (conversationId: string) => {
-    if (!activeAgentId || isRunning || useAgentStore.getState().isRunning) return
+    if (
+      !activeAgentId
+      || isRunning
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+    ) return
     const requestSeq = ++loadRequestSeqRef.current
     const targetAgentId = activeAgentId
+    userInteractedAgentsRef.current.add(targetAgentId)
     const conversation = await desktopApi.agents.conversations.get(conversationId)
     const state = useAgentStore.getState()
-    if (
-      loadRequestSeqRef.current !== requestSeq
-      || state.activeAgentId !== targetAgentId
-      || state.isRunning
-    ) {
+    if (!canApplyConversationLoad({
+      currentSeq: loadRequestSeqRef.current,
+      expectedSeq: requestSeq,
+      activeAgentId: state.activeAgentId,
+      targetAgentId,
+      isRunning: state.isRunning,
+    })) {
       return
     }
     loadConversation(targetAgentId, conversation)
+    setLastConversationId(targetAgentId, conversation.summary.id)
+    writeLastActiveAgentId(targetAgentId)
     clearCollaborationEvents()
+    clearDocumentProposals()
     setTaskStatus(t('agentUi.conversationLoaded', { title: conversation.summary.title }), 'success')
-  }, [activeAgentId, clearCollaborationEvents, isRunning, loadConversation, setTaskStatus, t])
+  }, [activeAgentId, clearCollaborationEvents, clearDocumentProposals, isRunning, loadConversation, setTaskStatus, t])
 
   const handleNewConversation = useCallback(() => {
-    if (!activeAgentId || isRunning) return
+    if (
+      !activeAgentId
+      || isRunning
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+    ) return
     loadRequestSeqRef.current += 1
+    userInteractedAgentsRef.current.add(activeAgentId)
+    clearLastConversationId(activeAgentId)
     clearMessages(activeAgentId)
     clearCollaborationEvents()
+    clearDocumentProposals()
     setTaskStatus('')
-  }, [activeAgentId, clearCollaborationEvents, clearMessages, isRunning, setTaskStatus])
+  }, [activeAgentId, clearCollaborationEvents, clearDocumentProposals, clearMessages, isRunning, setTaskStatus])
 
   const handleDeleteConversation = useCallback(async () => {
     if (
@@ -473,7 +788,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const targetAgentId = activeAgentId
       const targetConversationId = activeConversationId
       const deleteSeq = ++loadRequestSeqRef.current
+      userInteractedAgentsRef.current.add(targetAgentId)
       await desktopApi.agents.conversations.delete(targetConversationId)
+      clearLastConversationId(targetAgentId)
+      clearLastConversationIdIfMatches(targetConversationId)
       setConversationSummaries(
         useAgentStore.getState().conversationSummaries.filter((item) => item.id !== targetConversationId),
       )
@@ -482,18 +800,25 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       } catch (error) {
         console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
       }
-      if (
-        loadRequestSeqRef.current === deleteSeq
-        && useAgentStore.getState().activeAgentId === targetAgentId
-      ) {
+      const state = useAgentStore.getState()
+      if (canApplyConversationDeleteClear({
+        currentSeq: loadRequestSeqRef.current,
+        expectedSeq: deleteSeq,
+        activeAgentId: state.activeAgentId,
+        targetAgentId,
+        isRunning: state.isRunning,
+        activeConversationId: state.conversationIds[targetAgentId],
+        targetConversationId,
+      })) {
         clearMessages(targetAgentId)
         clearCollaborationEvents()
+        clearDocumentProposals()
         setTaskStatus('')
       }
     } finally {
       isDeletingConversationRef.current = false
     }
-  }, [activeAgentId, activeConversationId, clearCollaborationEvents, clearMessages, isRunning, refreshConversations, setConversationSummaries, setTaskStatus])
+  }, [activeAgentId, activeConversationId, clearCollaborationEvents, clearDocumentProposals, clearMessages, isRunning, refreshConversations, setConversationSummaries, setTaskStatus])
 
   const handleMultiAgent = useCallback(async (
     task: string,
@@ -501,22 +826,47 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     rootAgentId: string,
     mode: CollaborationMode,
   ) => {
-    if (!AGENT_COLLABORATION_ENABLED || useAgentStore.getState().isRunning || !task.trim()) return
+    if (
+      !AGENT_COLLABORATION_ENABLED
+      || useAgentStore.getState().isRunning
+      || isDeletingConversationRef.current
+      || !task.trim()
+    ) return
     if (agentIds.length < 2) {
       setTaskStatus(t('agentUi.enableAtLeastTwo'), 'error')
       return
     }
 
+    loadRequestSeqRef.current += 1
     setIsRunning(true)
     const runId = crypto.randomUUID()
+    markCollaborationRunId(runId)
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     setActiveRunId(runId, 'collaboration')
     setIsStopping(false)
+    clearLastRetryableRequest()
     flushPendingCollaborationEvents()
     clearCollaborationEvents()
     collaborationModeRef.current = mode
     setCollaborationMode(mode)
     setTaskStatus(t('agentUi.collaborating'), 'running')
+
+    const ensureRunCancelledEvent = () => {
+      flushPendingCollaborationEvents()
+      const currentEvents = useAgentStore.getState().collaborationEvents
+      const hasRecordedCancel = currentEvents.some(
+        (event) => event.runId === runId && event.type === 'run-cancelled',
+      )
+      if (!hasRecordedCancel) {
+        const existingRunEvent = currentEvents.find((event) => event.runId === runId)
+        addCollaborationEvent({
+          runId,
+          windowLabel: existingRunEvent?.windowLabel ?? 'main',
+          type: 'run-cancelled',
+          timestamp: Date.now(),
+        })
+      }
+    }
 
     try {
       const { result: results } = await desktopApi.agents.runTask({
@@ -535,6 +885,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         && !stopLatchRef.current.isAlreadyFinished(runId)
       if (stoppedBeforeCompletion) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+        ensureRunCancelledEvent()
       } else {
         setTaskStatus(t('agentUi.collaborationCompleted', { count: results.length }), 'success')
       }
@@ -544,6 +895,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       const wasStopping = stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping
       if (wasStopping) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+        ensureRunCancelledEvent()
       } else {
         const resolved = resolveAgentError(err, 'agents_run_task')
         const detail = resolved.message || t('agentUi.requestFailedGeneric')
@@ -552,6 +904,17 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           'error',
           { retryable: resolved.retryable },
         )
+        if (resolved.retryable) {
+          setLastRetryableRequest({
+            kind: 'collaboration',
+            task,
+            agentIds: [...agentIds],
+            rootAgentId,
+            mode,
+          })
+        } else {
+          clearLastRetryableRequest()
+        }
         const currentEvents = useAgentStore.getState().collaborationEvents
         const hasRecordedError = currentEvents.some(
           (event) => event.runId === runId && event.type === 'error',
@@ -571,19 +934,31 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       flushPendingCollaborationEvents()
       documentBridge.endRun(runId)
       stopLatchRef.current.clear(runId)
+      if (activeRunMetaRef.current?.runId === runId) {
+        activeRunMetaRef.current = null
+      }
       setIsRunning(false)
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [addCollaborationEvent, clearCollaborationEvents, flushPendingCollaborationEvents, handleCollaborationEvent, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [addCollaborationEvent, clearCollaborationEvents, clearLastRetryableRequest, flushPendingCollaborationEvents, handleCollaborationEvent, markCollaborationRunId, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setLastRetryableRequest, setTaskStatus, t])
+
+  const handleRetryCollaboration = useCallback(() => {
+    const state = useAgentStore.getState()
+    const snapshot = state.lastRetryableRequest
+    if (!snapshot || snapshot.kind !== 'collaboration' || state.isRunning) return
+    void handleMultiAgent(snapshot.task, snapshot.agentIds, snapshot.rootAgentId, snapshot.mode)
+  }, [handleMultiAgent])
 
   const handleCloseCollaboration = useCallback(() => {
     flushPendingCollaborationEvents()
     collaborationModeRef.current = null
     setCollaborationMode(null)
     clearCollaborationEvents()
+    clearDocumentProposals()
+    clearLastRetryableRequest()
     setTaskStatus('')
-  }, [clearCollaborationEvents, flushPendingCollaborationEvents, setTaskStatus])
+  }, [clearCollaborationEvents, clearDocumentProposals, clearLastRetryableRequest, flushPendingCollaborationEvents, setTaskStatus])
 
   const handleStop = useCallback(() => {
     if (!activeRunId || isStopping || stopLatchRef.current.isLatched(activeRunId)) return
@@ -646,13 +1021,17 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const handleSaveAgent = useCallback(async (agent: AgentConfig) => {
     const updated = await desktopApi.agents.save(agent)
     setAgents(updated.map((item) => localizeAgentDefaults(item, language)))
-    if (!activeAgentId) setActiveAgentId(agent.id)
+    if (!activeAgentId) {
+      setActiveAgentId(agent.id)
+      writeLastActiveAgentId(agent.id)
+    }
     openAgentAssistant()
   }, [activeAgentId, language, setActiveAgentId, setAgents])
 
   const handleSelectAgent = useCallback((agentId: string) => {
     if (isRunning || useAgentStore.getState().isRunning) return
     setActiveAgentId(agentId)
+    writeLastActiveAgentId(agentId)
   }, [isRunning, setActiveAgentId])
 
   const handleSelectModel = useCallback(async (providerId: string, model: string) => {
@@ -676,21 +1055,41 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     await handleSaveAgent({ ...activeAgent, reasoning })
   }, [activeAgent, handleSaveAgent])
 
+  const canRecoverSingleRequest = Boolean(
+    lastRetryableRequest?.kind === 'single'
+    && activeAgentId
+    && lastRetryableRequest.agentId === activeAgentId
+    && lastRetryableRequest.conversationId === activeConversationId,
+  )
+  const canRetryCollaboration = lastRetryableRequest?.kind === 'collaboration'
+
   return (
     <aside className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-sidebar">
       {collaborationMode ? (
-        <Suspense fallback={<div className="flex flex-1" />}>
-          <CollaborationChat
-            events={collaborationEvents}
-            agents={agents}
-            providers={providers}
-            mode={collaborationMode}
+        <>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <Suspense fallback={<div className="flex h-full flex-1" />}>
+              <CollaborationChat
+                events={collaborationEvents}
+                agents={agents}
+                providers={providers}
+                mode={collaborationMode}
+                isRunning={isRunning}
+                isStopping={isStopping}
+                onStop={handleStop}
+                onClose={handleCloseCollaboration}
+              />
+            </Suspense>
+          </div>
+          <TaskStatus
+            status={taskStatus}
             isRunning={isRunning}
-            isStopping={isStopping}
-            onStop={handleStop}
-            onClose={handleCloseCollaboration}
+            tone={taskStatusTone}
+            retryable={taskStatusRetryable}
+            disabled={isRunning}
+            onRetry={canRetryCollaboration ? handleRetryCollaboration : undefined}
           />
-        </Suspense>
+        </>
       ) : (
         <>
         {/* Top Header Bar */}
@@ -721,6 +1120,40 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant={editPolicy === 'confirm' ? 'secondary' : 'ghost'}
+                  size="icon"
+                  className={
+                    editPolicy === 'confirm'
+                      ? 'h-6 w-6 rounded-md border border-amber-500/40 bg-amber-500/15 text-amber-700 hover:bg-amber-500/25 dark:text-amber-300'
+                      : 'h-6 w-6 rounded-md text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }
+                  onClick={() => setEditPolicy(editPolicy === 'confirm' ? 'auto-apply' : 'confirm')}
+                  aria-pressed={editPolicy === 'confirm'}
+                  aria-label={editPolicy === 'confirm' ? t('agentUi.editPolicyConfirm') : t('agentUi.editPolicyAuto')}
+                  data-testid="agent-edit-policy-toggle"
+                  data-edit-policy={editPolicy}
+                >
+                  {editPolicy === 'confirm' ? (
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Zap className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-[220px] rounded-xl border bg-popover px-3 py-1.5 text-center text-[11px] font-medium text-popover-foreground shadow-md">
+                <div className="font-semibold">
+                  {editPolicy === 'confirm' ? t('agentUi.editPolicyConfirm') : t('agentUi.editPolicyAuto')}
+                </div>
+                <div className="mt-0.5 text-[10px] font-normal text-muted-foreground">
+                  {editPolicy === 'confirm' ? t('agentUi.editPolicyTooltipConfirm') : t('agentUi.editPolicyTooltipAuto')}
+                </div>
+              </TooltipContent>
+            </Tooltip>
+
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -762,6 +1195,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           onSelect={handleSelectAgent}
           onNew={handleNewAgent}
           onEdit={(agent) => { setEditingAgent(agent); setShowConfig(true) }}
+          onOpenChange={handleAgentListOpenChange}
           providers={providers}
         />
 
@@ -771,7 +1205,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           agentName={activeAgent?.name ?? ''}
           providerId={activeAgent?.providerId ?? ''}
           model={activeAgent?.model ?? ''}
-          reasoning={activeAgent?.reasoning}
+          reasoning={activeAgent?.reasoning ?? undefined}
           conversations={conversationSummaries}
           activeConversationId={activeConversationId}
           isImportingCodex={isImportingCodex}
@@ -802,6 +1236,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
               isRunning={isRunning}
               tone={taskStatusTone}
               retryable={taskStatusRetryable}
+              disabled={isRunning}
+              onRetry={canRecoverSingleRequest ? handleRetryLastRequest : undefined}
+              onRestoreDraft={canRecoverSingleRequest ? handleRestoreFailedDraft : undefined}
             />
           )}
         />
@@ -826,7 +1263,6 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           <ProviderSettings onClose={() => {
             setShowProviderSettings(false)
             invalidateProviderCatalog()
-            ensureProvidersLoaded(true)
             if (resumeAgentConfig) {
               setResumeAgentConfig(false)
               setShowConfig(true)

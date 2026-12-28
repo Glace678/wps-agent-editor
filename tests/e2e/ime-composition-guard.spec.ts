@@ -8,10 +8,13 @@ async function installDesktopMock(
     extension: string
     content: string
     recentFiles?: Array<{ path: string; name: string; lastOpened: number }>
+    agents?: Array<Record<string, unknown>>
+    providers?: Array<Record<string, unknown>>
+    authStatus?: Record<string, { configured: boolean; type: string }>
   },
 ): Promise<void> {
   await page.addInitScript(
-    ({ filePath, extension, content, recentFiles }) => {
+    ({ filePath, extension, content, recentFiles, agents, providers, authStatus }) => {
       const encoded = Array.from(new TextEncoder().encode(content))
       const renameCalls: Array<{ path: string; newName: string }> = []
       Object.assign(window, { __IME_E2E_RENAME_CALLS__: renameCalls })
@@ -48,7 +51,9 @@ async function installDesktopMock(
           })
           return { success: true, recent: recentFiles ?? [] }
         }
-        if (command === 'providers_auth_status') return {}
+        if (command === 'providers_auth_status') return authStatus ?? {}
+        if (command === 'providers_list') return providers ?? []
+        if (command === 'agents_list') return agents ?? []
         if (command === 'agents_conversations_import_codex') {
           return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
         }
@@ -56,9 +61,7 @@ async function installDesktopMock(
           [
             'files_list',
             'files_search',
-            'agents_list',
             'agents_conversations_list',
-            'providers_list',
             'documents_list_fonts',
             'app_take_startup_files',
             'app_take_recovery_notices',
@@ -225,4 +228,211 @@ test('guards CodeEditor inline chat textarea Enter and Escape during IME composi
   await page.waitForTimeout(80)
   await inlineTextarea.press('Escape')
   await expect(inlineChat).toBeHidden()
+})
+
+test('guards TextEditor GoToLineDialog Enter during IME composition and Safari grace window', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-goto.txt',
+    extension: 'txt',
+    content: '第一行\n第二行\n第三行\n第四行\n',
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const editorTextarea = page.locator('textarea').first()
+  await editorTextarea.waitFor({ state: 'visible', timeout: 30_000 })
+  await editorTextarea.click()
+  await page.keyboard.press('Control+g')
+
+  const goToInput = page.locator('#notepad-go-to-line')
+  await goToInput.waitFor({ state: 'visible', timeout: 10_000 })
+  await goToInput.fill('3')
+
+  // Composing Enter (isComposing, keyCode 229, compositionstart) and Safari trailing Enter
+  // inside the post-compositionend grace window must NOT confirm or close the dialog.
+  await goToInput.evaluate((input) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      input.dispatchEvent(ev)
+    }
+
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: '3' }))
+    dispatchKey('Enter', { isComposing: true, keyCode: 13 })
+    dispatchKey('Enter', { isComposing: false, keyCode: 229 })
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '3' }))
+    dispatchKey('Enter', { isComposing: false, keyCode: 13 })
+  })
+
+  await expect(goToInput).toBeVisible()
+
+  // Wait past the 50ms post-compositionend grace window; normal Enter confirms and closes the dialog.
+  await page.waitForTimeout(80)
+  await goToInput.press('Enter')
+  await expect(goToInput).toBeHidden()
+})
+
+test('guards AgentModelPicker Escape and ArrowDown and AgentProviderPicker ArrowDown during IME composition', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const providers = [
+    {
+      id: 'ollama',
+      name: 'Ollama',
+      api: 'http://127.0.0.1:11434/v1',
+      npm: '',
+      env: [],
+      protocol: 'openaiCompatible',
+      defaultModel: 'llama3.2',
+      models: [
+        { id: 'llama3.2', name: 'Llama 3.2' },
+        { id: 'qwen2.5', name: 'Qwen 2.5' },
+      ],
+      isCustom: false,
+      isLocal: true,
+    },
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      api: 'https://api.deepseek.com/v1',
+      npm: '',
+      env: [],
+      protocol: 'openaiCompatible',
+      defaultModel: 'deepseek-chat',
+      models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      isCustom: false,
+      isLocal: false,
+    },
+  ]
+  const agents = [
+    {
+      id: 'writer',
+      name: 'Writer',
+      role: 'Assistant',
+      systemPrompt: 'Help edit documents.',
+      providerId: 'ollama',
+      model: 'llama3.2',
+      reasoning: null,
+      color: '#2563eb',
+      enabled: true,
+      description: null,
+    },
+  ]
+
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-agent.txt',
+    extension: 'txt',
+    content: 'Agent IME test\n',
+    providers,
+    agents,
+    authStatus: { deepseek: { configured: true, type: 'api' } },
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  // 1. Open AgentModelPicker by selecting the mocked agent.
+  const agentTrigger = page.getByTestId('agent-selector-trigger')
+  await expect(agentTrigger).toBeVisible({ timeout: 30_000 })
+  await agentTrigger.click()
+  await page.getByTestId('agent-option-writer').click()
+
+  const modelTrigger = page.getByTestId('agent-model-picker-trigger')
+  await expect(modelTrigger).toBeVisible()
+  await modelTrigger.click()
+
+  const modelPicker = page.getByTestId('agent-model-picker')
+  const modelSearch = page.getByTestId('agent-model-search')
+  await expect(modelPicker).toBeVisible()
+  await expect(modelSearch).toBeFocused()
+  await expect(modelPicker.locator('[role="option"]').first()).toBeVisible()
+
+  await modelSearch.evaluate((input) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      input.dispatchEvent(ev)
+    }
+
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'qianwen' }))
+    dispatchKey('ArrowDown', { isComposing: true, keyCode: 40 })
+    dispatchKey('ArrowDown', { isComposing: false, keyCode: 229 })
+    dispatchKey('Escape', { isComposing: true, keyCode: 27 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 229 })
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '千问' }))
+    // Safari trailing Escape inside grace window must not close the picker
+    dispatchKey('Escape', { isComposing: false, keyCode: 27 })
+  })
+
+  await expect(modelPicker).toBeVisible()
+  await expect(modelSearch).toBeFocused()
+
+  if (process.env.WAE_IME_PICKER_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_IME_PICKER_SCREENSHOT })
+  }
+
+  // Wait past grace window; normal ArrowDown moves focus to option 0 and normal Escape closes picker.
+  await page.waitForTimeout(80)
+  await modelSearch.press('ArrowDown')
+  await expect(modelPicker.locator('[role="option"]').first()).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(modelPicker).toBeHidden()
+  await expect(modelTrigger).toBeFocused()
+
+  // 2. Open AgentProviderPicker inside New Agent dialog and verify keyboard.onSearchKeyDown IME guard.
+  await page.evaluate(() => {
+    window.dispatchEvent(new CustomEvent('app-menu:new-agent'))
+  })
+  const providerTrigger = page.getByTestId('agent-provider-select')
+  await expect(providerTrigger).toBeVisible()
+  await providerTrigger.click()
+
+  const providerMenu = page.getByTestId('agent-provider-menu')
+  const providerSearch = page.getByTestId('agent-provider-search')
+  await expect(providerMenu).toBeVisible()
+  await expect(providerSearch).toBeFocused()
+
+  await providerSearch.evaluate((input) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      input.dispatchEvent(ev)
+    }
+
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'shendu' }))
+    dispatchKey('ArrowDown', { isComposing: true, keyCode: 40 })
+    dispatchKey('ArrowDown', { isComposing: false, keyCode: 229 })
+    dispatchKey('Escape', { isComposing: true, keyCode: 27 })
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '深度' }))
+    dispatchKey('Escape', { isComposing: false, keyCode: 27 })
+  })
+
+  await expect(providerMenu).toBeVisible()
+  await expect(providerSearch).toBeFocused()
+
+  await page.waitForTimeout(80)
+  await providerSearch.press('ArrowDown')
+  await expect(providerMenu.locator('[role="option"]').first()).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(providerMenu).toBeHidden()
 })

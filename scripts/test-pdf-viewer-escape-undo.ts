@@ -91,6 +91,10 @@ class MockPdfWorker extends EventTarget {
         case 'loadTextLayer':
           result = { pageIndex: req.pageIndex, lines: [], paragraphs: [], images: [] }
           break
+        case 'loadOutline':
+        case 'loadPageLinks':
+          result = []
+          break
         case 'upsertText': {
           const current = cloneAnnotations(this.history[this.historyIndex]!)
           const idx = current.findIndex((item) => item.id === req.annotation.id)
