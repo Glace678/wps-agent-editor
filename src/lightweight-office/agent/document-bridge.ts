@@ -13,46 +13,92 @@ import type {
   PdfDocumentBridgeAdapter,
   PdfReplaceTextOptions,
 } from '@/types/document'
-import { generateDocumentPreview } from './document-preview'
 import { LiveOperationQueue } from './live-operation-queue'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
 import { isSamePath } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
-import { fingerprintExcelSheets } from '../utils/excel-dirty'
-import {
-  beginWordBatchTracking,
-  deleteWordBlockEnhanced,
-  editWordTableEnhanced,
-  endWordBatchTracking,
-  formatWordTextEnhanced,
-  insertWordContentEnhanced,
-  readWordDocument,
-  replaceWordTextEnhanced,
-  rollbackWordBatch,
-  type WordBatchRollbackTracker,
-} from './word-document-ops'
-import {
-  captureExcelCommandRollbackEntries,
-  EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
-  formatA1Ref,
-  getExcelUndoDepth,
-  isExcelWorkbookEditingCell,
-  parseA1Ref,
-  readExcelDocument,
-  rollbackExcelBatch,
-  setExcelCellsBatch,
-  setExcelCellValue,
-  type ExcelCellRollbackEntry,
-} from './excel-document-ops'
-import {
-  createVirtualExcelSheetOverlay,
-  createVirtualWordBlocks,
-  stepVirtualExcelBatch,
-  stepVirtualWordBatch,
-  type VirtualExcelSheetOverlay,
-  type VirtualWordBlocks,
-} from './virtual-batch-state'
+import type { WordBatchRollbackTracker } from './word-document-ops'
+import type { ExcelCellRollbackEntry } from './excel-document-ops'
+import type { VirtualExcelSheetOverlay, VirtualWordBlocks } from './virtual-batch-state'
+
+type DocumentPreviewModule = typeof import('./document-preview')
+type WordDocumentOpsModule = typeof import('./word-document-ops')
+type ExcelDocumentOpsModule = typeof import('./excel-document-ops')
+type VirtualBatchStateModule = typeof import('./virtual-batch-state')
+type ExcelDirtyModule = typeof import('../utils/excel-dirty')
+
+export interface DocumentBridgeModuleLoaders {
+  documentPreview: () => Promise<DocumentPreviewModule>
+  wordDocumentOps: () => Promise<WordDocumentOpsModule>
+  excelDocumentOps: () => Promise<ExcelDocumentOpsModule>
+  virtualBatchState: () => Promise<VirtualBatchStateModule>
+  excelDirty: () => Promise<ExcelDirtyModule>
+}
+
+const defaultModuleLoaders: DocumentBridgeModuleLoaders = {
+  documentPreview: () => import('./document-preview'),
+  wordDocumentOps: () => import('./word-document-ops'),
+  excelDocumentOps: () => import('./excel-document-ops'),
+  virtualBatchState: () => import('./virtual-batch-state'),
+  excelDirty: () => import('../utils/excel-dirty'),
+}
+
+let activeModuleLoaders: DocumentBridgeModuleLoaders = defaultModuleLoaders
+
+function createCachedLoader<T>(getLoader: () => Promise<T>): {
+  load: () => Promise<T>
+  reset: () => void
+} {
+  let pending: Promise<T> | null = null
+  return {
+    load(): Promise<T> {
+      if (pending === null) {
+        pending = getLoader().catch((error: unknown) => {
+          pending = null
+          throw error
+        })
+      }
+      return pending
+    },
+    reset(): void {
+      pending = null
+    },
+  }
+}
+
+const documentPreviewLoader = createCachedLoader(() => activeModuleLoaders.documentPreview())
+const wordDocumentOpsLoader = createCachedLoader(() => activeModuleLoaders.wordDocumentOps())
+const excelDocumentOpsLoader = createCachedLoader(() => activeModuleLoaders.excelDocumentOps())
+const virtualBatchStateLoader = createCachedLoader(() => activeModuleLoaders.virtualBatchState())
+const excelDirtyLoader = createCachedLoader(() => activeModuleLoaders.excelDirty())
+
+let cachedFingerprintExcelSheets: ExcelDirtyModule['fingerprintExcelSheets'] | null = null
+
+async function loadFingerprintExcelSheets(): Promise<ExcelDirtyModule['fingerprintExcelSheets']> {
+  if (cachedFingerprintExcelSheets !== null) {
+    return cachedFingerprintExcelSheets
+  }
+  const excelDirtyModule = await excelDirtyLoader.load()
+  cachedFingerprintExcelSheets = excelDirtyModule.fingerprintExcelSheets
+  return cachedFingerprintExcelSheets
+}
+
+export function setDocumentBridgeModuleLoadersForTesting(
+  overrides: Partial<DocumentBridgeModuleLoaders> | null,
+): void {
+  if (overrides === null) {
+    activeModuleLoaders = defaultModuleLoaders
+  } else {
+    activeModuleLoaders = { ...defaultModuleLoaders, ...overrides }
+  }
+  documentPreviewLoader.reset()
+  wordDocumentOpsLoader.reset()
+  excelDocumentOpsLoader.reset()
+  virtualBatchStateLoader.reset()
+  excelDirtyLoader.reset()
+  cachedFingerprintExcelSheets = null
+}
 
 export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
 
@@ -218,10 +264,14 @@ let plainTextNotificationPending = false
 let lastAgentWorkbookFingerprint: string | null = null
 
 function computeCurrentWorkbookFingerprint(): string | null {
-  if (state.kind !== 'excel' || !state.workbook) return null
+  if (state.kind !== 'excel' || !state.workbook || cachedFingerprintExcelSheets === null) {
+    return null
+  }
   const sheets = state.workbook.getAllSheets?.()
-  if (!Array.isArray(sheets)) return null
-  return fingerprintExcelSheets(sheets)
+  if (!Array.isArray(sheets)) {
+    return null
+  }
+  return cachedFingerprintExcelSheets(sheets)
 }
 
 function invokeWithSyncSuppression<T>(fn: () => T): T {
@@ -290,8 +340,11 @@ function engineForKind(kind: DocKind): DocumentEngine | undefined {
 function excelPositionFromTarget(
   target: { sheet?: unknown; row?: unknown; col?: unknown; ref?: unknown },
   fallbackSheet?: string,
+  excelOps?: ExcelDocumentOpsModule,
 ): DocumentPosition | undefined {
-  const parsed = typeof target.ref === 'string' ? parseA1Ref(target.ref) : null
+  const parsed = typeof target.ref === 'string' && excelOps
+    ? excelOps.parseA1Ref(target.ref)
+    : null
   const sheet = parsed?.sheet
     ?? (typeof target.sheet === 'string' && target.sheet.trim().length > 0 ? target.sheet.trim() : undefined)
     ?? (typeof fallbackSheet === 'string' && fallbackSheet.trim().length > 0 ? fallbackSheet.trim() : undefined)
@@ -300,7 +353,7 @@ function excelPositionFromTarget(
   const col = parsed?.col
     ?? (typeof target.col === 'number' && Number.isInteger(target.col) && target.col >= 0 ? target.col : undefined)
   const ref = parsed?.ref
-    ?? (row !== undefined && col !== undefined ? formatA1Ref(row, col) : undefined)
+    ?? (row !== undefined && col !== undefined && excelOps ? excelOps.formatA1Ref(row, col) : undefined)
   if (sheet === undefined && row === undefined && col === undefined && ref === undefined) {
     return undefined
   }
@@ -312,31 +365,43 @@ function excelPositionFromTarget(
   }
 }
 
-function positionForCommand(command: AgentEditCommand): DocumentPosition | undefined {
-  if (command.action === 'readDocument') return undefined
+function positionForCommand(
+  command: AgentEditCommand,
+  excelOps?: ExcelDocumentOpsModule,
+): DocumentPosition | undefined {
+  if (command.action === 'readDocument') {
+    return undefined
+  }
   if (typeof command.line === 'number' && typeof command.column === 'number') {
     return { line: command.line, column: command.column }
   }
   if (command.action === 'setCellValue') {
-    return excelPositionFromTarget(command)
+    return excelPositionFromTarget(command, undefined, excelOps)
   }
   if (command.action === 'setCells' && Array.isArray(command.cells) && command.cells.length > 0) {
-    return excelPositionFromTarget(command.cells[0], command.sheet)
+    return excelPositionFromTarget(command.cells[0], command.sheet, excelOps)
   }
   return undefined
 }
 
-function positionFromResult(result: Record<string, unknown>): DocumentPosition | undefined {
+function positionFromResult(
+  result: Record<string, unknown>,
+  excelOps?: ExcelDocumentOpsModule,
+): DocumentPosition | undefined {
   if (typeof result.offset === 'number' && Number.isFinite(result.offset)) {
     return { offset: result.offset }
   }
-  const directExcel = excelPositionFromTarget(result)
-  if (directExcel) return directExcel
+  const directExcel = excelPositionFromTarget(result, undefined, excelOps)
+  if (directExcel) {
+    return directExcel
+  }
   if (Array.isArray(result.updated) && result.updated.length > 0) {
     const first = result.updated[0]
     if (first && typeof first === 'object') {
-      const updatedExcel = excelPositionFromTarget(first as Record<string, unknown>)
-      if (updatedExcel) return updatedExcel
+      const updatedExcel = excelPositionFromTarget(first as Record<string, unknown>, undefined, excelOps)
+      if (updatedExcel) {
+        return updatedExcel
+      }
     }
   }
   if (typeof result.page === 'number' && Number.isFinite(result.page)) {
@@ -353,20 +418,29 @@ function positionFromResult(result: Record<string, unknown>): DocumentPosition |
     for (let i = result.results.length - 1; i >= 0; i--) {
       const entry = result.results[i]
       if (entry && typeof entry === 'object') {
-        const subPos = positionFromResult(entry as Record<string, unknown>)
-        if (subPos) return subPos
+        const subPos = positionFromResult(entry as Record<string, unknown>, excelOps)
+        if (subPos) {
+          return subPos
+        }
       }
     }
   }
   return undefined
 }
 
-function rangeFromResult(result: Record<string, unknown>): DocumentRange | undefined {
-  if (Array.isArray(result.updated) && result.updated.length > 1) {
+function rangeFromResult(
+  result: Record<string, unknown>,
+  excelOps?: ExcelDocumentOpsModule,
+): DocumentRange | undefined {
+  if (excelOps && Array.isArray(result.updated) && result.updated.length > 1) {
     const first = result.updated[0]
-    if (!first || typeof first !== 'object') return undefined
-    const anchor = excelPositionFromTarget(first as Record<string, unknown>)
-    if (!anchor || anchor.row === undefined || anchor.col === undefined) return undefined
+    if (!first || typeof first !== 'object') {
+      return undefined
+    }
+    const anchor = excelPositionFromTarget(first as Record<string, unknown>, undefined, excelOps)
+    if (!anchor || anchor.row === undefined || anchor.col === undefined) {
+      return undefined
+    }
     const targetSheet = anchor.sheet
     let minRow = anchor.row
     let maxRow = anchor.row
@@ -374,14 +448,28 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
     let maxCol = anchor.col
     for (let i = 1; i < result.updated.length; i++) {
       const item = result.updated[i]
-      if (!item || typeof item !== 'object') continue
-      const pos = excelPositionFromTarget(item as Record<string, unknown>)
-      if (!pos || pos.row === undefined || pos.col === undefined) continue
-      if (targetSheet !== undefined && pos.sheet !== undefined && pos.sheet !== targetSheet) continue
-      if (pos.row < minRow) minRow = pos.row
-      if (pos.row > maxRow) maxRow = pos.row
-      if (pos.col < minCol) minCol = pos.col
-      if (pos.col > maxCol) maxCol = pos.col
+      if (!item || typeof item !== 'object') {
+        continue
+      }
+      const pos = excelPositionFromTarget(item as Record<string, unknown>, undefined, excelOps)
+      if (!pos || pos.row === undefined || pos.col === undefined) {
+        continue
+      }
+      if (targetSheet !== undefined && pos.sheet !== undefined && pos.sheet !== targetSheet) {
+        continue
+      }
+      if (pos.row < minRow) {
+        minRow = pos.row
+      }
+      if (pos.row > maxRow) {
+        maxRow = pos.row
+      }
+      if (pos.col < minCol) {
+        minCol = pos.col
+      }
+      if (pos.col > maxCol) {
+        maxCol = pos.col
+      }
     }
     if (maxRow > minRow || maxCol > minCol) {
       return {
@@ -389,13 +477,13 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
           ...(targetSheet !== undefined ? { sheet: targetSheet } : {}),
           row: minRow,
           col: minCol,
-          ref: formatA1Ref(minRow, minCol),
+          ref: excelOps.formatA1Ref(minRow, minCol),
         },
         end: {
           ...(targetSheet !== undefined ? { sheet: targetSheet } : {}),
           row: maxRow,
           col: maxCol,
-          ref: formatA1Ref(maxRow, maxCol),
+          ref: excelOps.formatA1Ref(maxRow, maxCol),
         },
       }
     }
@@ -404,8 +492,10 @@ function rangeFromResult(result: Record<string, unknown>): DocumentRange | undef
     for (let i = result.results.length - 1; i >= 0; i--) {
       const entry = result.results[i]
       if (entry && typeof entry === 'object') {
-        const subRange = rangeFromResult(entry as Record<string, unknown>)
-        if (subRange) return subRange
+        const subRange = rangeFromResult(entry as Record<string, unknown>, excelOps)
+        if (subRange) {
+          return subRange
+        }
       }
     }
   }
@@ -633,6 +723,7 @@ export const documentBridge = {
   },
 
   async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
+    const { generateDocumentPreview } = await documentPreviewLoader.load()
     return generateDocumentPreview(
       {
         kind: state.kind,
@@ -677,8 +768,13 @@ export const documentBridge = {
     }
 
     if (state.kind === 'excel') {
+      const expectedGeneration = documentGeneration
+      const excelOps = await excelDocumentOpsLoader.load()
+      if (documentGeneration !== expectedGeneration || state.kind !== 'excel') {
+        return false
+      }
       const parsedRef = typeof target.position?.ref === 'string'
-        ? parseA1Ref(target.position.ref)
+        ? excelOps.parseA1Ref(target.position.ref)
         : null
       const sheetName = target.position?.sheet ?? target.range?.start.sheet ?? parsedRef?.sheet
       const startRow = target.range?.start.row ?? target.position?.row ?? parsedRef?.row
@@ -689,15 +785,18 @@ export const documentBridge = {
         return false
       }
 
+      let resolvedRef: string | undefined
+      if (startRow !== undefined && startCol !== undefined) {
+        resolvedRef = target.position?.ref ?? excelOps.formatA1Ref(startRow, startCol)
+      } else if (target.position?.ref) {
+        resolvedRef = target.position.ref
+      }
+
       const position: DocumentPosition = {
         ...(sheetName !== undefined ? { sheet: sheetName } : {}),
         ...(startRow !== undefined ? { row: startRow } : {}),
         ...(startCol !== undefined ? { col: startCol } : {}),
-        ...(startRow !== undefined && startCol !== undefined
-          ? { ref: target.position?.ref ?? formatA1Ref(startRow, startCol) }
-          : target.position?.ref
-            ? { ref: target.position.ref }
-            : {}),
+        ...(resolvedRef !== undefined ? { ref: resolvedRef } : {}),
       }
 
       if (state.workbook) {
@@ -935,12 +1034,44 @@ export const documentBridge = {
           })
           return { success: false, operationId, revision: state.revision, error: message }
         }
+        const needsExcelOps = state.kind === 'excel'
+          || operation.action === 'setCellValue'
+          || operation.action === 'setCells'
+        const needsExcelFingerprint = state.kind === 'excel' && operation.action !== 'readDocument'
+        let excelOps: ExcelDocumentOpsModule | undefined
+        if (needsExcelOps) {
+          if (needsExcelFingerprint) {
+            const [loadedExcelOps] = await Promise.all([
+              excelDocumentOpsLoader.load(),
+              loadFingerprintExcelSheets(),
+            ])
+            excelOps = loadedExcelOps
+          } else {
+            excelOps = await excelDocumentOpsLoader.load()
+          }
+          if (!stillCurrent()) {
+            return stale()
+          }
+          if (
+            operation.action !== 'readDocument'
+            && expectedRevision !== undefined
+            && expectedRevision !== state.revision
+          ) {
+            const message = `Document revision conflict: expected ${expectedRevision}, current ${state.revision}`
+            emitDocumentEvent('conflict', operation, {
+              baseRevision: expectedRevision,
+              message,
+            })
+            return { success: false, operationId, revision: state.revision, error: message }
+          }
+        }
         if (
           operation.action !== 'readDocument'
           && state.kind === 'excel'
-          && isExcelWorkbookEditingCell(state.workbook)
+          && excelOps
+          && excelOps.isExcelWorkbookEditingCell(state.workbook)
         ) {
-          const message = EXCEL_CELL_EDIT_IN_PROGRESS_ERROR
+          const message = excelOps.EXCEL_CELL_EDIT_IN_PROGRESS_ERROR
           emitDocumentEvent('conflict', operation, {
             baseRevision: expectedRevision ?? state.revision,
             message,
@@ -958,7 +1089,7 @@ export const documentBridge = {
         }
         emitDocumentEvent('operation-prepared', operation, {
           baseRevision: state.revision,
-          position: positionForCommand(operation),
+          position: positionForCommand(operation, excelOps),
         })
         let appliedMutation = false
         let excelMutatedOrRolledBack = false
@@ -1021,9 +1152,9 @@ export const documentBridge = {
             state.revision += 1
           }
           const appliedPosition = appliedMutation
-            ? (positionFromResult(normalized) ?? positionForCommand(operation))
+            ? (positionFromResult(normalized, excelOps) ?? positionForCommand(operation, excelOps))
             : undefined
-          const appliedRange = appliedMutation ? rangeFromResult(normalized) : undefined
+          const appliedRange = appliedMutation ? rangeFromResult(normalized, excelOps) : undefined
           emitDocumentEvent('operation-applied', operation, {
             revision: state.revision,
             position: appliedPosition,
@@ -1144,6 +1275,7 @@ interface BatchValidationVirtualState {
 function validateBatchSubCommand(
   sub: AgentEditCommand,
   virtualState?: BatchValidationVirtualState,
+  virtualBatchModule?: VirtualBatchStateModule,
 ): string | null {
   if (sub.action === 'replaceText') {
     if (typeof sub.search !== 'string' || sub.search.length === 0) {
@@ -1197,10 +1329,17 @@ function validateBatchSubCommand(
     return 'Use set_cell_value or set_cells to edit spreadsheets'
   }
   if ((sub.action === 'setCellValue' || sub.action === 'setCells') && state.workbook) {
-    const overlay = virtualState?.excel ?? createVirtualExcelSheetOverlay()
-    const step = stepVirtualExcelBatch(state.workbook, overlay, sub)
-    if (!step.ok) return step.error
-    if (virtualState) virtualState.excel = step.nextOverlay
+    if (!virtualBatchModule) {
+      return 'Excel batch validator not loaded'
+    }
+    const overlay = virtualState?.excel ?? virtualBatchModule.createVirtualExcelSheetOverlay()
+    const step = virtualBatchModule.stepVirtualExcelBatch(state.workbook, overlay, sub)
+    if (!step.ok) {
+      return step.error
+    }
+    if (virtualState) {
+      virtualState.excel = step.nextOverlay
+    }
     return null
   }
   if (
@@ -1214,10 +1353,17 @@ function validateBatchSubCommand(
       || sub.action === 'deleteBlock'
     )
   ) {
-    const wordState = virtualState?.word ?? createVirtualWordBlocks(state.superdoc?.activeEditor)
-    const step = stepVirtualWordBatch(state.superdoc?.activeEditor, wordState, sub)
-    if (!step.ok) return step.error
-    if (virtualState) virtualState.word = step.nextState
+    if (!virtualBatchModule) {
+      return 'Word batch validator not loaded'
+    }
+    const wordState = virtualState?.word ?? virtualBatchModule.createVirtualWordBlocks(state.superdoc?.activeEditor)
+    const step = virtualBatchModule.stepVirtualWordBatch(state.superdoc?.activeEditor, wordState, sub)
+    if (!step.ok) {
+      return step.error
+    }
+    if (virtualState) {
+      virtualState.word = step.nextState
+    }
     return null
   }
   if (
@@ -1278,9 +1424,18 @@ async function executeBatchEdits(
   }
 
   // Pre-validate every sub-command against a pure sequential virtual state before mutating edit #1.
+  const needsVirtualBatchState = state.kind === 'word' || state.kind === 'excel' || Boolean(state.workbook)
+  const virtualBatchModule = needsVirtualBatchState ? await virtualBatchStateLoader.load() : undefined
+  if (!isStillCurrent()) {
+    return staleResult()
+  }
   const virtualBatchState: BatchValidationVirtualState = {
-    word: state.kind === 'word' ? createVirtualWordBlocks(state.superdoc?.activeEditor) : undefined,
-    excel: state.kind === 'excel' ? createVirtualExcelSheetOverlay() : undefined,
+    word: state.kind === 'word' && virtualBatchModule
+      ? virtualBatchModule.createVirtualWordBlocks(state.superdoc?.activeEditor)
+      : undefined,
+    excel: state.kind === 'excel' && virtualBatchModule
+      ? virtualBatchModule.createVirtualExcelSheetOverlay()
+      : undefined,
   }
   const subCommands: AgentEditCommand[] = []
   for (let i = 0; i < items.length; i++) {
@@ -1306,7 +1461,7 @@ async function executeBatchEdits(
         results: [],
       }
     }
-    const validationError = validateBatchSubCommand(sub, virtualBatchState)
+    const validationError = validateBatchSubCommand(sub, virtualBatchState, virtualBatchModule)
     if (validationError) {
       return {
         success: false,
@@ -1323,6 +1478,11 @@ async function executeBatchEdits(
   const batchKind = state.kind
   const batchFilePath = state.filePath
   const batchGeneration = documentGeneration
+  const batchExcelOps = batchKind === 'excel' ? await excelDocumentOpsLoader.load() : null
+  const batchWordOps = batchKind === 'word' ? await wordDocumentOpsLoader.load() : null
+  if (!isStillCurrent()) {
+    return staleResult()
+  }
   const codeEditorSnapshot = batchKind === 'text' ? state.codeEditor : null
   const plainTextSnapshot = batchKind === 'text' ? state.plainText : null
   if (codeEditorSnapshot) {
@@ -1336,15 +1496,17 @@ async function executeBatchEdits(
   const bufferPlainTextNotifications = batchKind === 'text'
 
   const excelRollbackEntries: ExcelCellRollbackEntry[] = []
-  const excelUndoDepthBefore = batchKind === 'excel' ? getExcelUndoDepth(state.workbook) : null
+  const excelUndoDepthBefore = batchKind === 'excel' && batchExcelOps
+    ? batchExcelOps.getExcelUndoDepth(state.workbook)
+    : null
   let excelAppliedSteps = 0
   let excelRollbackSupported = Boolean(
     batchKind === 'excel' && state.workbook && typeof state.workbook.setCellValue === 'function',
   )
 
   const wordEditorSnapshot = batchKind === 'word' ? (state.superdoc?.activeEditor ?? null) : null
-  const wordTracker: WordBatchRollbackTracker | null = wordEditorSnapshot
-    ? beginWordBatchTracking(wordEditorSnapshot)
+  const wordTracker: WordBatchRollbackTracker | null = wordEditorSnapshot && batchWordOps
+    ? batchWordOps.beginWordBatchTracking(wordEditorSnapshot)
     : null
 
   const pdfAdapterSnapshot = batchKind === 'pdf' ? state.pdfAdapter : null
@@ -1438,6 +1600,7 @@ async function executeBatchEdits(
       const liveWorkbook = state.workbook
       if (
         !excelRollbackSupported
+        || !batchExcelOps
         || documentGeneration !== batchGeneration
         || state.kind !== 'excel'
         || !liveWorkbook
@@ -1445,17 +1608,17 @@ async function executeBatchEdits(
       ) {
         return false
       }
-      return rollbackExcelBatch(liveWorkbook, excelRollbackEntries, {
+      return batchExcelOps.rollbackExcelBatch(liveWorkbook, excelRollbackEntries, {
         undoDepthBefore: excelUndoDepthBefore,
         appliedSteps: excelAppliedSteps,
       })
     }
 
     if (batchKind === 'word') {
-      if (!wordEditorSnapshot || !wordTracker || state.superdoc?.activeEditor !== wordEditorSnapshot) {
+      if (!wordEditorSnapshot || !wordTracker || !batchWordOps || state.superdoc?.activeEditor !== wordEditorSnapshot) {
         return false
       }
-      return rollbackWordBatch(wordEditorSnapshot, wordTracker)
+      return batchWordOps.rollbackWordBatch(wordEditorSnapshot, wordTracker)
     }
 
     if (batchKind === 'pdf') {
@@ -1534,10 +1697,10 @@ async function executeBatchEdits(
         const liveWorkbook = documentGeneration === batchGeneration && state.kind === 'excel'
           ? state.workbook
           : null
-        if (!liveWorkbook || typeof liveWorkbook.setCellValue !== 'function') {
+        if (!liveWorkbook || !batchExcelOps || typeof liveWorkbook.setCellValue !== 'function') {
           excelRollbackSupported = false
         } else {
-          stepExcelEntries = captureExcelCommandRollbackEntries(liveWorkbook, sub)
+          stepExcelEntries = batchExcelOps.captureExcelCommandRollbackEntries(liveWorkbook, sub)
           if (stepExcelEntries === null) {
             excelRollbackSupported = false
           }
@@ -1685,8 +1848,8 @@ async function executeBatchEdits(
         // Best-effort deferred checkpoint release; must not mask batch result or rollback outcome.
       }
     }
-    if (wordTracker) {
-      endWordBatchTracking(wordTracker)
+    if (wordTracker && batchWordOps) {
+      batchWordOps.endWordBatchTracking(wordTracker)
     }
     if (codeEditorSnapshot && isSameGeneration()) {
       codeEditorSnapshot.pushUndoStop?.()
@@ -1924,8 +2087,12 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
     return { success: false, changed: false, error: 'Use set_cell_value or set_cells to edit spreadsheets' }
   }
 
-  const editor = state.superdoc?.activeEditor as any
-  return insertWordContentEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { insertWordContentEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return insertWordContentEnhanced(state.superdoc?.activeEditor, command)
 }
 
 async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> {
@@ -1969,32 +2136,48 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
     return { success: false, changed: false, error: 'Use set_cell_value or set_cells to edit spreadsheets' }
   }
 
-  const editor = state.superdoc?.activeEditor as any
-  return replaceWordTextEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { replaceWordTextEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return replaceWordTextEnhanced(state.superdoc?.activeEditor, command)
 }
 
-function formatDocumentText(command: AgentEditCommand): unknown {
+async function formatDocumentText(command: AgentEditCommand): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'format_text is only supported for Word documents' }
   }
-  const editor = state.superdoc?.activeEditor as any
-  return formatWordTextEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { formatWordTextEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return formatWordTextEnhanced(state.superdoc?.activeEditor, command)
 }
 
-function editDocumentTable(command: AgentEditCommand): unknown {
+async function editDocumentTable(command: AgentEditCommand): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'edit_table is only supported for Word documents' }
   }
-  const editor = state.superdoc?.activeEditor as any
-  return editWordTableEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { editWordTableEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return editWordTableEnhanced(state.superdoc?.activeEditor, command)
 }
 
-function deleteDocumentBlock(command: AgentEditCommand): unknown {
+async function deleteDocumentBlock(command: AgentEditCommand): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'delete_block is only supported for Word documents' }
   }
-  const editor = state.superdoc?.activeEditor as any
-  return deleteWordBlockEnhanced(editor, command)
+  const expectedGeneration = documentGeneration
+  const { deleteWordBlockEnhanced } = await wordDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  return deleteWordBlockEnhanced(state.superdoc?.activeEditor, command)
 }
 
 async function readDocument(command: AgentEditCommand = { action: 'readDocument' }): Promise<unknown> {
@@ -2021,9 +2204,13 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.revision !== snapshot.revision
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
-    const editor = snapshot.superdoc?.activeEditor as any
+    const editor = snapshot.superdoc?.activeEditor
     // Live content is authoritative, even when empty or the disk file moved.
     if (editor?.state?.doc) {
+      const { readWordDocument } = await wordDocumentOpsLoader.load()
+      if (identityStale()) {
+        return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+      }
       return readWordDocument(editor, {
         startBlock: command.startBlock,
         endBlock: command.endBlock,
@@ -2038,8 +2225,12 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     }
     return { success: true, content: result.value }
   }
-  if (state.kind === 'excel' && state.workbook) {
-    return readExcelDocument(state.workbook, {
+  if (snapshot.kind === 'excel' && snapshot.workbook) {
+    const { readExcelDocument } = await excelDocumentOpsLoader.load()
+    if (identityStale()) {
+      return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+    }
+    return readExcelDocument(snapshot.workbook, {
       sheet: command.sheet,
       maxRows: command.maxRows,
       search: command.search,
@@ -2073,12 +2264,26 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
   return { success: false, error: 'No document open' }
 }
 
-function setCell(command: AgentEditCommand): unknown {
-  if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
+async function setCell(command: AgentEditCommand): Promise<unknown> {
+  if (!state.workbook) {
+    return { success: false, error: 'Excel editor not ready' }
+  }
+  const expectedGeneration = documentGeneration
+  const { setExcelCellValue } = await excelDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || !state.workbook) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
   return setExcelCellValue(state.workbook, command)
 }
 
-function setCells(command: AgentEditCommand): unknown {
-  if (!state.workbook) return { success: false, error: 'Excel editor not ready' }
+async function setCells(command: AgentEditCommand): Promise<unknown> {
+  if (!state.workbook) {
+    return { success: false, error: 'Excel editor not ready' }
+  }
+  const expectedGeneration = documentGeneration
+  const { setExcelCellsBatch } = await excelDocumentOpsLoader.load()
+  if (documentGeneration !== expectedGeneration || !state.workbook) {
+    return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
   return setExcelCellsBatch(state.workbook, command)
 }
