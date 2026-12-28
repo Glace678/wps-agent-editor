@@ -81,6 +81,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-frame-scroll.mjs',
   'test-excel-live-resize.mjs',
   'test-excel-paste-and-ctrl-r.mjs',
+  'test-excel-paste-type-roundtrip.ts',
   'test-excel-pdf-save-as-sync.ts',
   'test-excel-perf-hotpaths.ts',
   'test-excel-print-controller.ts',
