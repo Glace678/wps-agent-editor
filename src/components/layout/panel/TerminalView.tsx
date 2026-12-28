@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import type { TerminalEvent } from '@/types/desktop-api'
 import type { IDisposable, Terminal as XTermTerminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
@@ -302,8 +303,8 @@ function readWindowFocused(): boolean {
 }
 
 function readDocumentHidden(): boolean {
-  if (typeof document === 'undefined') return false
-  return Boolean(document.hidden)
+  const docHidden = typeof document !== 'undefined' && Boolean(document.hidden)
+  return docHidden || isWindowEffectivelyHidden()
 }
 
 function readPrefersReducedMotion(): boolean {
@@ -650,6 +651,9 @@ export function TerminalView({ active }: { active: boolean }) {
     if (hasDocListener) {
       document.addEventListener('visibilitychange', handleVisibilityChange)
     }
+    const unsubscribeWindowOccluded = subscribeWindowOccluded(() => {
+      handleVisibilityChange()
+    })
 
     let mediaQuery: MediaQueryList | null = null
     const handleMotionChange = (event: MediaQueryListEvent) => {
@@ -672,6 +676,7 @@ export function TerminalView({ active }: { active: boolean }) {
       if (hasDocListener && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }
+      unsubscribeWindowOccluded()
       if (mediaQuery) {
         if (typeof mediaQuery.removeEventListener === 'function') {
           mediaQuery.removeEventListener('change', handleMotionChange)
@@ -883,7 +888,7 @@ export function TerminalView({ active }: { active: boolean }) {
 
   // Synchronize cursor blinking, hidden output flushing, and single-context
   // WebGL/Canvas renderer lifecycle across tab switches, panel toggles, window
-  // focus/blur, document visibility, and reduced motion preference.
+  // focus/blur, document visibility, window occlusion, and reduced motion preference.
   useEffect(() => {
     for (const [sessionId, runtime] of runtimesRef.current.entries()) {
       const isActiveSession = sessionId === activeSessionId
