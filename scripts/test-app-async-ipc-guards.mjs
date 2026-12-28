@@ -139,11 +139,18 @@ Module._load = function stubbedLoad(request, parent, isMain) {
   if (request === '@/components/layout/AppLayout') {
     return { __esModule: true, AppLayout: () => null }
   }
+  if (request === '@/lib/file-session-persistence') {
+    const actual = origLoad.call(this, request, parent, isMain)
+    return {
+      ...actual,
+      __esModule: true,
+      installFileSessionPersistence: () => () => undefined,
+    }
+  }
   if (
     request === '@/lightweight-office'
     || request === '@/components/layout/modules/DocumentZoom'
     || request === '@/lib/use-native-close-guard'
-    || request === '@/lib/file-session-persistence'
     || request === '@/lib/cache-lifecycle'
     || request === '@/lib/window-events'
     || request === '@/lightweight-office/utils/system-fonts'

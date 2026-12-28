@@ -436,3 +436,243 @@ test('guards AgentModelPicker Escape and ArrowDown and AgentProviderPicker Arrow
   await page.keyboard.press('Escape')
   await expect(providerMenu).toBeHidden()
 })
+
+test('recovers global shortcuts after composing input unmounts or window blurs without compositionend', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-self-heal.txt',
+    extension: 'txt',
+    content: '第一行\n第二行\n第三行\n',
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const editorTextarea = page.locator('textarea').first()
+  await editorTextarea.waitFor({ state: 'visible', timeout: 30_000 })
+  await editorTextarea.click()
+
+  // 1. Start IME composition inside a transient input and remove it without firing compositionend.
+  await page.evaluate(() => {
+    const tempInput = document.createElement('input')
+    tempInput.id = 'ime-transient-unmount-input'
+    document.body.appendChild(tempInput)
+    tempInput.focus()
+    tempInput.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'ceshi' }))
+    tempInput.remove()
+  })
+
+  // Global shortcut Ctrl+F must immediately work again (no permanent IME deadlock).
+  await editorTextarea.click()
+  await page.keyboard.press('Control+f')
+  const findInput = page.getByTestId('text-find-input')
+  await expect(findInput).toBeVisible({ timeout: 10_000 })
+
+  // 2. Start IME composition inside FindBar input, then simulate window blur dropping compositionend.
+  await findInput.evaluate((input) => {
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'diyi' }))
+    window.dispatchEvent(new Event('blur'))
+  })
+
+  // Normal Escape must immediately close FindBar because window blur reset tracker.composing.
+  await findInput.press('Escape')
+  await expect(findInput).toBeHidden()
+
+  // Global shortcut Ctrl+G must also open GoToLineDialog immediately.
+  await editorTextarea.click()
+  await page.keyboard.press('Control+g')
+  await expect(page.locator('#notepad-go-to-line')).toBeVisible({ timeout: 10_000 })
+})
+
+test('guards PdfToolbar page input Enter and Escape during IME composition and WKWebView grace window', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+
+  // Build a minimal 2-page PDF so PdfToolbar renders page 1 / 2 and allows page navigation.
+  const twoPagePdfBytes = (() => {
+    const objects = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>',
+    ]
+    let pdf = '%PDF-1.4\n'
+    const offsets: number[] = []
+    objects.forEach((body, idx) => {
+      offsets[idx] = pdf.length
+      pdf += `${idx + 1} 0 obj\n${body}\nendobj\n`
+    })
+    const xref = pdf.length
+    pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+    for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+    pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+    return Array.from(new TextEncoder().encode(pdf))
+  })()
+
+  await page.addInitScript((pdfBytes) => {
+    const invoke = async (command: string): Promise<unknown> => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/ime-pages.pdf', grantId: 'pdf-grant' }],
+          activeFile: '/mock/ime-pages.pdf',
+        }
+      }
+      if (command === 'files_stat') {
+        return {
+          exists: true,
+          size: pdfBytes.length,
+          modifiedAt: 1_788_825_600_000,
+          createdAt: 1_788_825_600_000,
+          extension: 'pdf',
+        }
+      }
+      if (command === 'documents_read_file') return Uint8Array.from(pdfBytes)
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if (
+        [
+          'files_list',
+          'files_search',
+          'files_get_recent',
+          'providers_list',
+          'agents_list',
+          'agents_conversations_list',
+          'documents_list_fonts',
+          'app_take_startup_files',
+          'app_take_recovery_notices',
+        ].includes(command)
+      ) {
+        return []
+      }
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, twoPagePdfBytes)
+
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const pageInput = page.getByTestId('pdf-page-input')
+  await pageInput.waitFor({ state: 'visible', timeout: 45_000 })
+  await expect(page.getByTestId('pdf-page-total')).toContainText('2', { timeout: 30_000 })
+
+  await pageInput.click()
+  await pageInput.fill('2')
+  await expect(pageInput).toHaveValue('2')
+  await expect(pageInput).toBeFocused()
+
+  // Composing Enter/Escape and WKWebView trailing Enter/Escape within 50ms of compositionend
+  // must neither blur the page input nor revert the draft back to '1'.
+  await pageInput.evaluate((input) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      input.dispatchEvent(ev)
+    }
+
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: '2' }))
+    dispatchKey('Enter', { isComposing: true, keyCode: 13 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 229 })
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '2' }))
+    // WKWebView trailing Enter and Escape inside 50ms grace window
+    dispatchKey('Enter', { isComposing: false, keyCode: 13 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 27 })
+  })
+
+  await expect(pageInput).toBeFocused()
+  await expect(pageInput).toHaveValue('2')
+
+  if (process.env.WAE_IME_PDF_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_IME_PDF_SCREENSHOT })
+  }
+
+  // Wait past the 50ms grace window; normal Escape restores '1' and blurs the input.
+  await page.waitForTimeout(80)
+  await pageInput.press('Escape')
+  await expect(pageInput).not.toBeFocused()
+  await expect(pageInput).toHaveValue('1')
+})
+
+test('TextEditor commits >600ms Chinese IME composition as a single undo step and leaves no dirty state on cancel', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installDesktopMock(page, {
+    filePath: '/mock/ime-history.txt',
+    extension: 'txt',
+    content: '初始文本 ',
+  })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const editorTextarea = page.getByTestId('text-editor-input')
+  await editorTextarea.waitFor({ state: 'visible', timeout: 30_000 })
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+  await editorTextarea.click()
+
+  // 1. Cancel IME composition after >600ms: no ghost history entry and document must not become dirty.
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: '' }))
+    setter.call(textarea, '初始文本 pinyin')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: 'pinyin' }))
+  })
+  await page.waitForTimeout(700)
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    setter.call(textarea, '初始文本 ')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '' }))
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false, data: '' }))
+  })
+
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+  await expect(page.locator('[data-testid="document-tab-dirty-dot"]')).toHaveCount(0)
+  await page.keyboard.press('Control+z')
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+
+  // 2. Commit Chinese IME word spanning >600ms: single Ctrl+Z must undo the whole word.
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    textarea.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: '' }))
+    setter.call(textarea, '初始文本 zhong')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: 'zhong' }))
+  })
+  await page.waitForTimeout(700)
+  await editorTextarea.evaluate((el) => {
+    const textarea = el as HTMLTextAreaElement
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    setter.call(textarea, '初始文本 中文')
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true, data: '中文' }))
+    textarea.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '中文' }))
+    textarea.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: false, data: '中文' }))
+  })
+
+  await expect(editorTextarea).toHaveValue('初始文本 中文')
+  if (process.env.WAE_TEXT_IME_HISTORY_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_TEXT_IME_HISTORY_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Control+z')
+  await expect(editorTextarea).toHaveValue('初始文本 ')
+})
