@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
-index 5c9820b..a58d5aa 100644
+index 5c9820b..daa414c 100644
 --- a/node_modules/@fortune-sheet/core/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
 @@ -54175,7 +54175,7 @@ var make_ssf = function make_ssf(SSF) {
@@ -1495,6 +1495,15 @@ index 5c9820b..a58d5aa 100644
    if (((_ctx$hooks$beforeUpda = (_ctx$hooks = ctx.hooks).beforeUpdateCell) === null || _ctx$hooks$beforeUpda === void 0 ? void 0 : _ctx$hooks$beforeUpda.call(_ctx$hooks, r, c, value)) === false) {
      cancelNormalSelected(ctx);
      return;
+@@ -60889,7 +61832,7 @@ function updateCell(ctx, r, c, $input, value, canvas) {
+         return;
+       }
+     } else if (curv && curv.qp !== 1) {
+-      if (_.isPlainObject(curv) && (value === curv.f || value === curv.v || value === curv.m)) {
++      if (_.isPlainObject(curv) && (curv.f ? value === curv.f : value === curv.v || value === curv.m)) {
+         cancelNormalSelected(ctx);
+         return;
+       }
 @@ -65100,10 +66043,12 @@ function insertRowCol(ctx, op) {
        }
      }
@@ -4145,7 +4154,7 @@ index 5c9820b..a58d5aa 100644
        handleFormulaStringPaste(ctx, clipboardData);
      } else {
 diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
-index 04113a1..127b184 100644
+index 04113a1..0a35f69 100644
 --- a/node_modules/@fortune-sheet/core/dist/index.js
 +++ b/node_modules/@fortune-sheet/core/dist/index.js
 @@ -54185,7 +54185,7 @@ var make_ssf = function make_ssf(SSF) {
@@ -5641,6 +5650,15 @@ index 04113a1..127b184 100644
    if (((_ctx$hooks$beforeUpda = (_ctx$hooks = ctx.hooks).beforeUpdateCell) === null || _ctx$hooks$beforeUpda === void 0 ? void 0 : _ctx$hooks$beforeUpda.call(_ctx$hooks, r, c, value)) === false) {
      cancelNormalSelected(ctx);
      return;
+@@ -60899,7 +61842,7 @@ function updateCell(ctx, r, c, $input, value, canvas) {
+         return;
+       }
+     } else if (curv && curv.qp !== 1) {
+-      if (___default['default'].isPlainObject(curv) && (value === curv.f || value === curv.v || value === curv.m)) {
++      if (___default['default'].isPlainObject(curv) && (curv.f ? value === curv.f : value === curv.v || value === curv.m)) {
+         cancelNormalSelected(ctx);
+         return;
+       }
 @@ -65110,10 +66053,12 @@ function insertRowCol(ctx, op) {
        }
      }
@@ -8291,7 +8309,7 @@ index 04113a1..127b184 100644
        handleFormulaStringPaste(ctx, clipboardData);
      } else {
 diff --git a/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts b/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts
-index 1dda1a5..1acaa75 100644
+index 0ae1644..a80b487 100644
 --- a/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts
 +++ b/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts
 @@ -50,7 +50,7 @@ export declare function rangeHightlightselected(ctx: Context, $editor: HTMLDivEl
@@ -8304,7 +8322,7 @@ index 1dda1a5..1acaa75 100644
  export declare function onFormulaRangeDragEnd(ctx: Context): void;
  export declare function rangeDrag(ctx: Context, e: MouseEvent, cellInput: HTMLDivElement, scrollLeft: number, scrollTop: number, container: HTMLDivElement, fxInput?: HTMLDivElement | null): void;
 diff --git a/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts b/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts
-index ce92c6c..c2df1b4 100644
+index 2e4772a..ea92718 100644
 --- a/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts
 +++ b/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts
 @@ -4,4 +4,4 @@ export declare function orderbydata(isAsc: boolean, index: number, data: (Cell |

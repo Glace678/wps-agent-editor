@@ -97,6 +97,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-toolbar-shortcuts.mjs',
   'test-excel-unicode-sheet-refs.ts',
   'test-excel-unsupported-charts.ts',
+  'test-excel-update-cell-formula-literal.mjs',
   'test-excel-validation-dropdown-roundtrip.ts',
   'test-excel-viewport-lifecycle.ts',
   'test-file-cache-toctou-and-invalidation.ts',

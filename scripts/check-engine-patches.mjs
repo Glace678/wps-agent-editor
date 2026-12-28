@@ -301,6 +301,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function shiftFormulaRows(formula, rowOffset)')
       && content.includes('function shiftFormulaColumns(formula, colOffset)')
       && content.includes('value = value === undefined ? $input === null || $input === void 0 ? void 0 : $input.innerText : value;')
+      && content.includes('(curv.f ? value === curv.f : value === curv.v || value === curv.m)')
       && content.includes('function formatDropCellFormulaValue(cell)')
       && content.includes('j - (copy_str_r + (j - apply_str_r) % csLen)')
       && content.includes('var br = td.style.borderRight;')
