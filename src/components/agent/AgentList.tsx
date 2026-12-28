@@ -1,9 +1,10 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Bot, ChevronDown, Plus, Settings } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { modelDisplayName } from '@/lib/agent-model'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AgentConfig } from '@/types/agent'
 import type { ProviderDefinition } from '@/types/provider'
@@ -15,6 +16,7 @@ interface AgentListProps {
   onSelect: (id: string) => void
   onNew: () => void
   onEdit: (agent: AgentConfig) => void
+  onOpenChange?: (open: boolean) => void
   providers?: ProviderDefinition[]
 }
 
@@ -25,15 +27,97 @@ export function AgentList({
   onSelect,
   onNew,
   onEdit,
+  onOpenChange,
   providers = [],
 }: AgentListProps) {
   const { t } = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const listboxRef = useRef<HTMLDivElement>(null)
+  const restoreFocusRafRef = useRef<number | null>(null)
+  const onOpenChangeRef = useRef(onOpenChange)
+  onOpenChangeRef.current = onOpenChange
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
     if (disabled) setIsOpen(false)
   }, [disabled])
+
+  useEffect(() => {
+    const effectiveOpen = isOpen && !disabled
+    if (effectiveOpen === wasOpenRef.current) return
+    wasOpenRef.current = effectiveOpen
+    onOpenChangeRef.current?.(effectiveOpen)
+  }, [isOpen, disabled])
+
+  useEffect(() => () => {
+    if (restoreFocusRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(restoreFocusRafRef.current)
+      restoreFocusRafRef.current = null
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false
+      onOpenChangeRef.current?.(false)
+    }
+  }, [])
+
+  const getOptionButtons = useCallback((): HTMLButtonElement[] => [
+    ...(listboxRef.current?.querySelectorAll<HTMLButtonElement>('button[data-testid^="agent-option-"]:not(:disabled)') ?? []),
+  ], [])
+
+  const focusOption = useCallback((index: number) => {
+    const options = getOptionButtons()
+    if (options.length === 0) return
+    const target = options[(index + options.length) % options.length]
+    target?.focus()
+    target?.scrollIntoView?.({ block: 'nearest' })
+  }, [getOptionButtons])
+
+  const cancelRestoreTriggerFocus = useCallback(() => {
+    if (restoreFocusRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(restoreFocusRafRef.current)
+      restoreFocusRafRef.current = null
+    }
+  }, [])
+
+  const restoreTriggerFocus = useCallback(() => {
+    cancelRestoreTriggerFocus()
+    restoreFocusRafRef.current = requestAnimationFrame(() => {
+      restoreFocusRafRef.current = null
+      triggerRef.current?.focus()
+    })
+  }, [cancelRestoreTriggerFocus])
+
+  const handleListboxKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event)) return
+    const options = getOptionButtons()
+    if (options.length === 0) return
+    const activeEl = document.activeElement as HTMLElement | null
+    let currentIndex = activeEl ? options.indexOf(activeEl as HTMLButtonElement) : -1
+    if (currentIndex === -1 && activeEl) {
+      const rowOptionButton = activeEl
+        .closest('[role="option"]')
+        ?.querySelector<HTMLButtonElement>('button[data-testid^="agent-option-"]:not(:disabled)')
+      if (rowOptionButton) {
+        currentIndex = options.indexOf(rowOptionButton)
+      }
+    }
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      focusOption(currentIndex + 1)
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      focusOption(currentIndex <= 0 ? options.length - 1 : currentIndex - 1)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      focusOption(0)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      focusOption(options.length - 1)
+    }
+  }, [focusOption, getOptionButtons])
 
   const modelLabel = (agent: AgentConfig) =>
     modelDisplayName(agent.providerId, agent.model, providers) || 'Default'
@@ -45,9 +129,10 @@ export function AgentList({
 
   const activeAgent = agents.find((a) => a.id === activeId)
 
-  // Close dropdown when clicking outside
+  // Close dropdown when clicking outside or pressing Escape; transfer focus into listbox on open
   useEffect(() => {
-    if (!isOpen) return
+    if (!isOpen || disabled) return
+    cancelRestoreTriggerFocus()
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target
       // Narrow at runtime: event.target is EventTarget|null, and only a Node
@@ -55,15 +140,29 @@ export function AgentList({
       if (target instanceof Node && !rootRef.current?.contains(target)) setIsOpen(false)
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setIsOpen(false)
+      if (isImeComposing(event)) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setIsOpen(false)
+        restoreTriggerFocus()
+      }
     }
     document.addEventListener('pointerdown', handlePointerDown)
     document.addEventListener('keydown', handleKeyDown)
+    const rafId = requestAnimationFrame(() => {
+      const activeOption = listboxRef.current?.querySelector<HTMLButtonElement>(
+        '[role="option"][aria-selected="true"] button[data-testid^="agent-option-"]:not(:disabled)',
+      )
+      const target = activeOption ?? getOptionButtons()[0]
+      target?.focus()
+      target?.scrollIntoView?.({ block: 'nearest' })
+    })
     return () => {
+      cancelAnimationFrame(rafId)
       document.removeEventListener('pointerdown', handlePointerDown)
       document.removeEventListener('keydown', handleKeyDown)
     }
-  }, [isOpen])
+  }, [cancelRestoreTriggerFocus, disabled, getOptionButtons, isOpen, restoreTriggerFocus])
 
   return (
     <TooltipProvider delayDuration={350}>
@@ -72,6 +171,7 @@ export function AgentList({
         <div className="flex items-center gap-1 px-2 py-1.5">
           {/* Agent Selector Button */}
           <button
+            ref={triggerRef}
             type="button"
             className={cn(
               'flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60',
@@ -82,6 +182,13 @@ export function AgentList({
             onClick={() => {
               if (disabled) return
               setIsOpen((prev) => !prev)
+            }}
+            onKeyDown={(event) => {
+              if (disabled || isOpen || isImeComposing(event)) return
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault()
+                setIsOpen(true)
+              }
             }}
             disabled={disabled}
             aria-haspopup="listbox"
@@ -160,6 +267,8 @@ export function AgentList({
         {/* Dropdown Agent List Panel */}
         {isOpen && !disabled && (
           <div
+            ref={listboxRef}
+            onKeyDown={handleListboxKeyDown}
             className="absolute left-1.5 right-1.5 top-full z-50 mt-0.5 flex max-h-[min(20rem,60vh)] flex-col overflow-hidden rounded-xl border border-border bg-popover shadow-2xl"
             role="listbox"
             aria-label={t('agentUi.agents')}
@@ -194,6 +303,7 @@ export function AgentList({
                         if (disabled) return
                         onSelect(agent.id)
                         setIsOpen(false)
+                        restoreTriggerFocus()
                       }}
                       title={`${agent.name} · ${readableModel} · ${readableProvider}`}
                       data-testid={`agent-option-${agent.id}`}

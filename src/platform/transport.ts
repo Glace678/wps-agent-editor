@@ -40,6 +40,22 @@ function hasCurrentWebviewWindowMetadata(internals: TauriInternals | undefined):
     && typeof internals?.metadata?.currentWebview?.label === 'string'
 }
 
+const NOOP_CHANNEL_HANDLER = (): void => undefined
+
+class SafeTauriChannel<T> extends TauriChannel<T> {
+  constructor(handler?: (message: T) => void) {
+    super(typeof handler === 'function' ? handler : NOOP_CHANNEL_HANDLER)
+  }
+
+  override get onmessage(): (response: T) => void {
+    return super.onmessage
+  }
+
+  override set onmessage(handler: ((response: T) => void) | null | undefined) {
+    super.onmessage = typeof handler === 'function' ? handler : NOOP_CHANNEL_HANDLER
+  }
+}
+
 let configuredBindings: TauriBindings | undefined
 
 function desktopGlobal(): DesktopGlobal | undefined {
@@ -64,7 +80,7 @@ function bindings(): TauriBindings | undefined {
       hasCurrentWebviewWindowMetadata(internals)
         ? getCurrentWebviewWindow().listen<T>(event, handler)
         : tauriListen<T>(event, handler),
-    channel: TauriChannel as unknown as TauriBindings['channel'],
+    channel: SafeTauriChannel as unknown as TauriBindings['channel'],
   }
 }
 
@@ -83,7 +99,7 @@ export function detectDesktopRuntime(): DesktopRuntime {
 function createChannel<T>(handler?: (message: T) => void): DesktopChannel<T> {
   const Channel = bindings()?.channel
   if (!Channel) throw unavailableError('Tauri channel transport')
-  return new Channel(handler)
+  return new Channel(typeof handler === 'function' ? handler : NOOP_CHANNEL_HANDLER)
 }
 
 async function invoke<T>(command: string, args?: InvokeBody, options?: InvokeOptions): Promise<T> {

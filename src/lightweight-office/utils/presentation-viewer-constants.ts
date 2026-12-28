@@ -12,6 +12,7 @@ export const THUMBNAIL_RENDER_WIDTH = 372
 export const THUMBNAIL_ROW_CHROME_WIDTH = 40
 export const THUMBNAIL_OBSERVER_ROOT_MARGIN = '300px 0px'
 export const THUMBNAIL_LRU_CAPACITY = 28
+export const PRESENTATION_MEDIA_CACHE_BUDGET_BYTES = 64 * 1024 * 1024
 export const THUMBNAIL_PANE_STORAGE_KEY = 'presentation-thumbnail-pane-width'
 export const WHEEL_NAVIGATION_THRESHOLD = 32
 export const WHEEL_NAVIGATION_IDLE_MS = 160
@@ -24,6 +25,7 @@ export const presentationMenuItemClass =
 
 export const NON_EDITABLE_PLACEHOLDER_TYPES = new Set(['dt', 'ftr', 'sldNum'])
 
+import { safeStorage } from '@/lib/safe-storage'
 import { getExtension } from './file-io'
 
 export function clamp(value: number, min: number, max: number): number {
@@ -38,7 +40,7 @@ export function resolvePresentationSavePath(filePath: string): string {
 
 export function readStoredThumbnailPaneWidth(): number {
   if (typeof window === 'undefined') return DEFAULT_THUMBNAIL_PANE_WIDTH
-  const stored = Number.parseFloat(window.localStorage.getItem(THUMBNAIL_PANE_STORAGE_KEY) ?? '')
+  const stored = Number.parseFloat(safeStorage.get(THUMBNAIL_PANE_STORAGE_KEY) ?? '')
   return Number.isFinite(stored)
     ? clamp(stored, MIN_THUMBNAIL_PANE_WIDTH, MAX_THUMBNAIL_PANE_WIDTH)
     : DEFAULT_THUMBNAIL_PANE_WIDTH
