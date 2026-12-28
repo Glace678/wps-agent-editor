@@ -378,3 +378,95 @@ test('PdfPageImageLayer avoids nested interactive elements, supports Enter/Space
   expect(activeAfterDelete.tag).not.toBe('BODY')
   expect(activeAfterDelete.isPanel).toBe(true)
 })
+
+test('PdfViewer layers Escape priority (toolbar dropdown > find bar > selection) and restores focus after closing find bar or page input', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfMock(page, await buildMultiPageImagePdf(3, false))
+  await page.setViewportSize({ width: 1360, height: 820 })
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] > canvas')).toBeVisible({ timeout: 30_000 })
+
+  // Enter edit mode and create a committed text annotation so we have an active annotation selection.
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-text').click()
+  await page.locator('[data-edit-page="0"]').click({ position: { x: 140, y: 180 } })
+  const activeEditor = page.locator('.pdf-annot-text[contenteditable="true"]')
+  await expect(activeEditor).toBeVisible({ timeout: 10_000 })
+  await page.keyboard.type('Layered Escape test')
+  await activeEditor.blur()
+
+  const annotBox = page.locator('[data-annot-id]').first()
+  await expect(annotBox).toBeVisible()
+  await annotBox.click()
+  const deleteBtn = page.getByTestId('pdf-edit-delete')
+  await expect(deleteBtn).not.toHaveAttribute('aria-disabled', 'true')
+
+  // Scenario 1: Selected annotation + open color dropdown -> Escape closes ONLY dropdown, annotation remains selected.
+  await page.getByTestId('pdf-font-color').click()
+  const colorMenu = page.getByTestId('pdf-font-color-menu')
+  await expect(colorMenu).toBeVisible()
+  await expect(colorMenu).toHaveAttribute('data-pdf-toolbar-popup', 'true')
+  await page.keyboard.press('Escape')
+  await expect(colorMenu).toHaveCount(0)
+  await expect(deleteBtn).not.toHaveAttribute('aria-disabled', 'true')
+  await expect(page.getByTestId('pdf-font-color')).toBeFocused()
+
+  // Scenario 2: Selected annotation + open FindBar + open color dropdown ->
+  // 1st Escape closes dropdown only; 2nd Escape closes FindBar and restores focus; 3rd Escape clears selection.
+  const scrollContainer = page.locator('[data-pdf-scroll-container]')
+  await scrollContainer.focus()
+  await expect(scrollContainer).toBeFocused()
+
+  await page.keyboard.press('Control+f')
+  const findBar = page.getByTestId('pdf-find-bar')
+  await expect(findBar).toBeVisible()
+  await expect(page.getByTestId('pdf-find-input')).toBeFocused()
+
+  await page.getByTestId('pdf-font-color').click()
+  await expect(colorMenu).toBeVisible()
+  if (process.env.WAE_E2E_SCREENSHOTS === '1') {
+    await page.screenshot({ path: '/tmp/pdf-escape-layered-dropdown-and-find.png' })
+  }
+
+  // 1st Escape: closes dropdown only; FindBar stays open and annotation stays selected.
+  await page.keyboard.press('Escape')
+  await expect(colorMenu).toHaveCount(0)
+  await expect(findBar).toBeVisible()
+  await expect(deleteBtn).not.toHaveAttribute('aria-disabled', 'true')
+
+  // 2nd Escape: closes FindBar and restores focus to scroll container; annotation stays selected.
+  await page.keyboard.press('Escape')
+  await expect(findBar).toHaveCount(0)
+  await expect(scrollContainer).toBeFocused()
+  await expect(deleteBtn).not.toHaveAttribute('aria-disabled', 'true')
+
+  // 3rd Escape: clears annotation selection.
+  await page.keyboard.press('Escape')
+  await expect(deleteBtn).toHaveAttribute('aria-disabled', 'true')
+
+  // Scenario 3: Page input Escape cancels input and restores focus to previously focused control.
+  const organizerBtn = page.getByTestId('pdf-toggle-organizer')
+  await organizerBtn.focus()
+  await expect(organizerBtn).toBeFocused()
+  await page.keyboard.press('Control+g')
+  const pageInput = page.getByTestId('pdf-page-input')
+  await expect(pageInput).toBeFocused()
+  await page.keyboard.type('2')
+  await page.keyboard.press('Escape')
+  await expect(pageInput).toHaveValue('1')
+  await expect(organizerBtn).toBeFocused()
+
+  // Scenario 4: Disconnected previous focus target falls back to scrollRef when closing FindBar.
+  const editBoldBtn = page.getByTestId('pdf-edit-bold')
+  await editBoldBtn.focus()
+  await expect(editBoldBtn).toBeFocused()
+  await page.keyboard.press('Control+f')
+  await expect(findBar).toBeVisible()
+  // Exit edit mode while FindBar is open so pdf-edit-bold unmounts (!isConnected).
+  await page.getByTestId('pdf-edit-mode').click()
+  await expect(editBoldBtn).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(findBar).toHaveCount(0)
+  await expect(scrollContainer).toBeFocused()
+})
+
