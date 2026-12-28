@@ -65,6 +65,11 @@ import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { useExcelFontPickers } from './use-excel-font-pickers'
 import { createExcelPrintController } from '../excel-print'
 import { isEditable, showPasteHint } from '@/lib/clipboard-paste'
+import {
+  EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT,
+  isImageOnlyClipboardData,
+  readExcelClipboardForPaste,
+} from '../utils/excel-clipboard-paste'
 import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
@@ -435,67 +440,6 @@ function dispatchExcelOverlayKeyChord(
     }))
   })
   return true
-}
-
-async function readExcelClipboardForPaste(
-  options?: { textOnly?: boolean },
-): Promise<{ html: string; text: string } | null> {
-  const textOnly = Boolean(options?.textOnly)
-  let html = ''
-  let text = ''
-  let readable = false
-  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
-  if (textOnly && clipboard && typeof clipboard.readText === 'function') {
-    try {
-      text = await clipboard.readText()
-      readable = true
-    } catch {
-      // Fall back to clipboard.read() or internal copy text below.
-    }
-  }
-  if (!readable && clipboard && typeof clipboard.read === 'function') {
-    try {
-      const items = await clipboard.read()
-      readable = true
-      for (const item of items) {
-        for (const type of item.types) {
-          try {
-            if (!textOnly && type === 'text/html') {
-              html += await (await item.getType(type)).text()
-            } else if (type === 'text/plain') {
-              text += await (await item.getType(type)).text()
-            }
-          } catch {
-            // Ignore unreadable MIME entry and keep other representations.
-          }
-        }
-      }
-    } catch {
-      // Fall back to readText() when read() is unavailable or rejected.
-    }
-  }
-  if (!readable && !textOnly && clipboard && typeof clipboard.readText === 'function') {
-    try {
-      text = await clipboard.readText()
-      readable = true
-    } catch {
-      // Permission denied / unavailable; check Fortune's internal copy buffer below.
-    }
-  }
-  const internalCopy = document.getElementById('fortune-copy-content')
-  const internalHtml = internalCopy?.innerHTML ?? ''
-  const internalText = internalCopy?.textContent ?? ''
-  if (!html && internalHtml.includes('fortune-copy-action-table')) {
-    const normalizedText = text.replace(/\s+/g, ' ').trim()
-    const normalizedInternal = internalText.replace(/\s+/g, ' ').trim()
-    if (!readable || !normalizedText || normalizedText === normalizedInternal) {
-      if (!textOnly) html = internalHtml
-      if (!text) text = internalText
-      readable = true
-    }
-  }
-  if (!readable) return null
-  return { html: textOnly ? '' : html, text }
 }
 
 function dispatchExcelSyntheticPaste(
@@ -1169,7 +1113,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
           return
         }
-        if (!payload.html && !payload.text) return
+        if (!payload.html && !payload.text) {
+          if (payload.hasImage) {
+            showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
+          }
+          return
+        }
         if (!dispatchExcelSyntheticPaste(overlay, payload, false)) {
           showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
         }
@@ -1187,7 +1136,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
           return
         }
-        if (!payload.text) return
+        if (!payload.text) {
+          if (payload.hasImage) {
+            showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
+          }
+          return
+        }
         if (!dispatchExcelSyntheticPaste(overlay, payload, true)) {
           showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
         }
@@ -1281,6 +1235,32 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     shell.addEventListener('keydown', handleExcelShortcutKeyDown, true)
     return () => {
       shell.removeEventListener('keydown', handleExcelShortcutKeyDown, true)
+    }
+  }, [sheets, fontLibraryReady])
+
+  useEffect(() => {
+    const shell = shellRef.current
+    if (!shell || !sheets || !fontLibraryReady) {
+      return
+    }
+
+    const handleExcelPaste = (event: ClipboardEvent) => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) {
+        return
+      }
+      if (isNonCanvasExcelEditableFocused(shell, api)) {
+        return
+      }
+      if (isImageOnlyClipboardData(event.clipboardData)) {
+        event.preventDefault()
+        showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
+      }
+    }
+
+    shell.addEventListener('paste', handleExcelPaste, true)
+    return () => {
+      shell.removeEventListener('paste', handleExcelPaste, true)
     }
   }, [sheets, fontLibraryReady])
 
