@@ -34,6 +34,8 @@ pub(crate) const MAX_CONVERSATION_RECORD_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_MESSAGES_PER_CONVERSATION: usize = 10_000;
 pub(crate) const MAX_MESSAGE_CONTENT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
+pub(crate) const MAX_TOOL_CALLS_PER_MESSAGE: usize = 64;
+pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
 pub(crate) const MAX_STORED_CONVERSATIONS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -55,6 +57,19 @@ pub struct ConversationAttachment {
     pub path: String,
 }
 
+/// Lightweight summary of a tool executed during an assistant turn.
+/// Never persist raw tool arguments or document payloads here.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationToolCall {
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub action: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
@@ -65,6 +80,9 @@ pub struct ConversationMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub attachments: Option<Vec<ConversationAttachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tool_calls: Option<Vec<ConversationToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub timestamp: Option<u64>,
@@ -682,19 +700,18 @@ impl ConversationStore {
         };
         self.write_record(&record)?;
         self.write_epoch.fetch_add(1, Ordering::AcqRel);
-        // Build the candidate index outside `summaries.write()` so concurrent
-        // `list()` readers never block on `fsync`, and write `index.json` before
-        // mutating in-memory summaries so an I/O error leaves memory unchanged.
+        // The primary `{id}.json` record is now committed on disk. Build the
+        // next summary snapshot outside `summaries.write()` so concurrent
+        // `list()` readers never block on I/O, publish it to memory
+        // unconditionally, and best-effort persist the derived `index.json`.
         let mut candidate: Vec<Arc<ConversationSummary>> = current.iter().cloned().collect();
         upsert_summary_into(&mut candidate, Arc::new(summary));
-        atomic_write_json(
-            &self.index_path,
-            &ConversationIndexRef {
-                version: DATA_SCHEMA_VERSION,
-                conversations: &candidate,
-            },
-        )?;
-        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
+        let next = Arc::new(candidate);
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
+        self.persist_index_best_effort(
+            next.as_slice(),
+            &format!("save conversation {}", record.summary.id),
+        );
         Ok(record)
     }
 
@@ -734,25 +751,20 @@ impl ConversationStore {
             return Ok(true);
         }
 
-        // The record files are already unlinked from disk; update in-memory
-        // summaries and advance `write_epoch` before propagating any index
-        // write error so memory never retains a ghost summary and background
-        // reconciliation detects the disk mutation.
-        let candidate: Vec<Arc<ConversationSummary>> = current
-            .iter()
-            .filter(|summary| summary.id != id)
-            .cloned()
-            .collect();
-        let write_result = atomic_write_json(
-            &self.index_path,
-            &ConversationIndexRef {
-                version: DATA_SCHEMA_VERSION,
-                conversations: &candidate,
-            },
+        // The record files are already unlinked from disk (commit point);
+        // update in-memory summaries and advance `write_epoch` unconditionally,
+        // then best-effort persist the derived `index.json` without failing the
+        // delete so callers always evict caches and clean up UI state.
+        let next = Arc::new(
+            current
+                .iter()
+                .filter(|summary| summary.id != id)
+                .cloned()
+                .collect::<Vec<_>>(),
         );
-        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
         self.write_epoch.fetch_add(1, Ordering::AcqRel);
-        write_result?;
+        self.persist_index_best_effort(next.as_slice(), &format!("delete conversation {id}"));
         Ok(true)
     }
 
@@ -920,17 +932,33 @@ impl ConversationStore {
                     upsert_summary_into(&mut next_summaries, Arc::new(summary));
                 }
             }
-            atomic_write_json(
-                &self.index_path,
-                &ConversationIndexRef {
-                    version: DATA_SCHEMA_VERSION,
-                    conversations: &next_summaries,
-                },
-            )?;
-            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(next_summaries));
+            let next = Arc::new(next_summaries);
+            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
             self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.persist_index_best_effort(
+                next.as_slice(),
+                &format!(
+                    "import_codex (imported={}, updated={})",
+                    result.imported, result.updated
+                ),
+            );
         }
         Ok(result)
+    }
+
+    fn persist_index_best_effort(&self, summaries: &[Arc<ConversationSummary>], context: &str) {
+        if let Err(error) = atomic_write_json(
+            &self.index_path,
+            &ConversationIndexRef {
+                version: DATA_SCHEMA_VERSION,
+                conversations: summaries,
+            },
+        ) {
+            log::warn!(
+                "Conversation index write failed after {context} (path={}): {error}",
+                self.index_path.display()
+            );
+        }
     }
 
     fn write_record(&self, record: &ConversationRecord) -> AppResult<()> {
@@ -1042,6 +1070,54 @@ fn validate_messages_within_caps(messages: &[ConversationMessage]) -> AppResult<
                     "actualCount": attachments.len(),
                     "limitCount": MAX_ATTACHMENTS_PER_MESSAGE,
                 })));
+            }
+        }
+        if let Some(tool_calls) = &message.tool_calls {
+            if tool_calls.len() > MAX_TOOL_CALLS_PER_MESSAGE {
+                return Err(AppError::new(
+                    crate::error::codes::REQUEST_TOO_LARGE,
+                    format!("Message exceeds maximum of {MAX_TOOL_CALLS_PER_MESSAGE} tool calls"),
+                )
+                .with_details(serde_json::json!({
+                    "kind": "message-tool-calls",
+                    "messageIndex": index,
+                    "actualCount": tool_calls.len(),
+                    "limitCount": MAX_TOOL_CALLS_PER_MESSAGE,
+                })));
+            }
+            for (tool_index, call) in tool_calls.iter().enumerate() {
+                if call.tool.len() > MAX_TOOL_NAME_BYTES {
+                    return Err(AppError::new(
+                        crate::error::codes::REQUEST_TOO_LARGE,
+                        format!(
+                            "Tool call name exceeds maximum size of {MAX_TOOL_NAME_BYTES} bytes"
+                        ),
+                    )
+                    .with_details(serde_json::json!({
+                        "kind": "message-tool-name",
+                        "messageIndex": index,
+                        "toolIndex": tool_index,
+                        "actualBytes": call.tool.len(),
+                        "limitBytes": MAX_TOOL_NAME_BYTES,
+                    })));
+                }
+                if let Some(action) = &call.action {
+                    if action.len() > MAX_TOOL_NAME_BYTES {
+                        return Err(AppError::new(
+                            crate::error::codes::REQUEST_TOO_LARGE,
+                            format!(
+                                "Tool call action exceeds maximum size of {MAX_TOOL_NAME_BYTES} bytes"
+                            ),
+                        )
+                        .with_details(serde_json::json!({
+                            "kind": "message-tool-action",
+                            "messageIndex": index,
+                            "toolIndex": tool_index,
+                            "actualBytes": action.len(),
+                            "limitBytes": MAX_TOOL_NAME_BYTES,
+                        })));
+                    }
+                }
             }
         }
     }
@@ -1195,6 +1271,7 @@ mod concurrency_tests {
                         role: ChatRole::User,
                         content: format!("hello {index}"),
                         attachments: None,
+                        tool_calls: None,
                         timestamp: Some(1_700_000_000_000 + index as u64),
                         cache_usage: None,
                         provider_id: None,
@@ -1257,6 +1334,7 @@ mod concurrency_tests {
                     role: ChatRole::User,
                     content: "interleaved save".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -1311,6 +1389,7 @@ mod concurrency_tests {
             role: ChatRole::User,
             content: "Local continuation message".into(),
             attachments: None,
+            tool_calls: None,
             timestamp: Some(1_700_000_000_999),
             cache_usage: None,
             provider_id: None,
@@ -1371,6 +1450,7 @@ mod concurrency_tests {
                         name: "doc.docx".into(),
                         path: "doc.docx".into(),
                     }]),
+                    tool_calls: None,
                     timestamp: Some(1_700_000_000_100),
                     cache_usage: None,
                     provider_id: None,
@@ -1380,6 +1460,10 @@ mod concurrency_tests {
                     role: ChatRole::Assistant,
                     content: "World".into(),
                     attachments: None,
+                    tool_calls: Some(vec![ConversationToolCall {
+                        tool: "read_document".into(),
+                        action: None,
+                    }]),
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
