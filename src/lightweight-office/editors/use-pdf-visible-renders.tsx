@@ -8,6 +8,8 @@ export interface InFlightRender {
   rotation: PdfRotation
   sequence: number
   priority?: 'high' | 'low'
+  forcedTick?: number
+  epoch?: number
 }
 
 export type PdfRenderClient = Pick<MuPdfWorkerClient, 'render'>
@@ -142,6 +144,21 @@ export function evictRenderedLru(
   return changed
 }
 
+export function evictNonVisibleRenderedPages(
+  renderedPages: Map<number, RenderedPage>,
+  visiblePages: ReadonlySet<number>,
+  onEvict: (rendered: RenderedPage) => void = releaseRenderedPage,
+): number {
+  let evicted = 0
+  for (const [index, rendered] of [...renderedPages.entries()]) {
+    if (visiblePages.has(index)) continue
+    onEvict(rendered)
+    renderedPages.delete(index)
+    evicted += 1
+  }
+  return evicted
+}
+
 export interface ConsumeForcedRerendersResult {
   staleWidths: Map<number, number>
   evictedCachedBitmap: boolean
@@ -158,7 +175,7 @@ export function consumeForcedRerenders(
   const staleWidths = new Map<number, number>()
   let evictedCachedBitmap = false
   if (forcedRerenders.size > 0) {
-    for (const pageIndex of forcedRerenders) {
+    for (const pageIndex of [...forcedRerenders]) {
       if (targets.has(pageIndex)) {
         staleWidths.set(pageIndex, targetWidthAll)
         continue
@@ -170,14 +187,15 @@ export function consumeForcedRerenders(
         evictedCachedBitmap = true
       }
       inFlightRenders.delete(pageIndex)
+      forcedRerenders.delete(pageIndex)
     }
-    forcedRerenders.clear()
   }
   return { staleWidths, evictedCachedBitmap }
 }
 
 export function dispatchPdfVisibleRenders(
   options: Omit<PdfVisibleRendersOptions, 'renderDispatchTick'> & {
+    renderDispatchTick?: number
     visiblePagesRef?: React.MutableRefObject<Set<number>>
   },
   client: PdfRenderClient,
@@ -198,6 +216,7 @@ export function dispatchPdfVisibleRenders(
     devicePixelRatio,
     forcedRerenderRef,
     renderSequenceRef,
+    renderDispatchTick = 0,
     maxRenderedBytes = DEFAULT_MAX_RENDERED_RGBA_BYTES,
     visiblePagesRef,
   } = options
@@ -269,6 +288,8 @@ export function dispatchPdfVisibleRenders(
     setRenderRevision((value) => value + 1)
   }
 
+  const perPageMaxRenderedBytes = Math.max(1, Math.floor(maxRenderedBytes / Math.max(1, visibleSet.size)))
+
   for (const pageIndex of renderTargets) {
     const forced = staleWidths.has(pageIndex)
     const pageInfo = pages[pageIndex]
@@ -276,7 +297,7 @@ export function dispatchPdfVisibleRenders(
     const pageDisplayHeight = pageInfo && pageInfo.width > 0 && pageInfo.height > 0
       ? Math.max(64, Math.round(displayWidth * (swapped ? pageInfo.width / pageInfo.height : pageInfo.height / pageInfo.width)))
       : displayWidth
-    const deviceScale = computePdfDeviceScale(devicePixelRatio, displayWidth, pageDisplayHeight, maxRenderedBytes)
+    const deviceScale = computePdfDeviceScale(devicePixelRatio, displayWidth, pageDisplayHeight, perPageMaxRenderedBytes)
     const requiredWidth = Math.max(64, Math.round(displayWidth * deviceScale))
     const currentRendered = renderedPagesRef.current.get(pageIndex)
     if (
@@ -295,8 +316,9 @@ export function dispatchPdfVisibleRenders(
     // bitmap. Allow upgrading a queued low-priority lookahead to high.
     const inFlight = inFlightRendersRef.current.get(pageIndex)
     if (
-      !forced
-      && inFlight
+      inFlight
+      && (inFlight.epoch === undefined || inFlight.epoch === epoch)
+      && (!forced || inFlight.forcedTick === renderDispatchTick)
       && inFlight.width === requiredWidth
       && inFlight.rotation === rotation
       && !(priority === 'high' && inFlight.priority === 'low')
@@ -310,6 +332,8 @@ export function dispatchPdfVisibleRenders(
       rotation,
       sequence,
       priority,
+      epoch,
+      ...(forced ? { forcedTick: renderDispatchTick } : {}),
     })
     // The success and failure paths must agree on ownership. In particular
     // an unmounted worker cannot report an error for the replacement view.
@@ -346,6 +370,7 @@ export function dispatchPdfVisibleRenders(
           height: renderedHeight,
           decodedBytes,
         })
+        forcedRerenderRef.current.delete(pageIndex)
         if (previous) releaseRenderedPage(previous)
         evictRenderedLru(renderedPagesRef.current, renderTargetsRef.current, {
           maxBytes: maxRenderedBytes,
@@ -419,6 +444,7 @@ export function usePdfVisibleRenders({
         devicePixelRatio,
         forcedRerenderRef,
         renderSequenceRef,
+        renderDispatchTick,
         maxRenderedBytes,
         visiblePagesRef,
       }, client)
