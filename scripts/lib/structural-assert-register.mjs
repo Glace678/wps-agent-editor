@@ -1,11 +1,17 @@
 // Registers the structural-test assertion counter loader. Invoked through
 // `node --import` by scripts/run-structural-tests.mjs (wps_07 B5).
-import { register } from 'node:module'
-import { createRequire } from 'node:module'
+import * as nodeModule from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { load as syncLoad, resolve as syncResolve } from './structural-assert-loader.mjs'
 
-register(new URL('./structural-assert-loader.mjs', import.meta.url))
+const { createRequire, register, registerHooks: maybeRegisterHooks } = nodeModule
+
+if (typeof maybeRegisterHooks === 'function') {
+  maybeRegisterHooks({ resolve: syncResolve, load: syncLoad })
+} else {
+  register(new URL('./structural-assert-loader.mjs', import.meta.url))
+}
 
 // tsx loads .ts files as CommonJS when the nearest package.json has no
 // `"type": "module"`. CJS `require('node:assert/strict')` bypasses ESM loader

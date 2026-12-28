@@ -4,9 +4,17 @@ use url::Url;
 /// Keep the document webview on application-owned origins. External links are
 /// opened by an explicit opener command and must never replace the renderer.
 pub fn navigation_allowed(url: &Url, dev_url: Option<&Url>) -> bool {
+    navigation_allowed_for_platform(url, dev_url, cfg!(windows))
+}
+
+fn navigation_allowed_for_platform(url: &Url, dev_url: Option<&Url>, is_windows: bool) -> bool {
     match url.scheme() {
         "tauri" | "asset" => matches!(url.host_str(), None | Some("localhost")),
-        "http" | "https" if url.host_str() == Some("tauri.localhost") => true,
+        "http" | "https"
+            if is_windows && url.host_str() == Some("tauri.localhost") && url.port().is_none() =>
+        {
+            true
+        }
         "about" => url.as_str() == "about:blank",
         "http" if cfg!(debug_assertions) => {
             matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
@@ -30,7 +38,7 @@ pub fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::navigation_allowed;
+    use super::{navigation_allowed, navigation_allowed_for_platform};
     use url::Url;
 
     #[test]
@@ -39,10 +47,13 @@ mod tests {
             &Url::parse("tauri://localhost/").unwrap(),
             None,
         ));
-        assert!(navigation_allowed(
-            &Url::parse("http://tauri.localhost/index.html").unwrap(),
-            None,
-        ));
+        assert_eq!(
+            navigation_allowed(
+                &Url::parse("http://tauri.localhost/index.html").unwrap(),
+                None,
+            ),
+            cfg!(windows),
+        );
         assert!(navigation_allowed(
             &Url::parse("about:blank").unwrap(),
             None
@@ -58,6 +69,74 @@ mod tests {
         assert!(!navigation_allowed(
             &Url::parse("file:///etc/passwd").unwrap(),
             None,
+        ));
+    }
+
+    #[test]
+    fn windows_tauri_localhost_rejects_explicit_ports() {
+        assert!(navigation_allowed_for_platform(
+            &Url::parse("http://tauri.localhost/index.html").unwrap(),
+            None,
+            true,
+        ));
+        assert!(navigation_allowed_for_platform(
+            &Url::parse("https://tauri.localhost/index.html").unwrap(),
+            None,
+            true,
+        ));
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("http://tauri.localhost:8080/").unwrap(),
+            None,
+            true,
+        ));
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("https://tauri.localhost:8443/").unwrap(),
+            None,
+            true,
+        ));
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("http://evil.tauri.localhost/index.html").unwrap(),
+            None,
+            true,
+        ));
+    }
+
+    #[test]
+    fn non_windows_rejects_http_tauri_localhost() {
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("http://tauri.localhost/index.html").unwrap(),
+            None,
+            false,
+        ));
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("https://tauri.localhost/index.html").unwrap(),
+            None,
+            false,
+        ));
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("http://tauri.localhost:8080/").unwrap(),
+            None,
+            false,
+        ));
+        assert!(!navigation_allowed_for_platform(
+            &Url::parse("https://tauri.localhost:8443/").unwrap(),
+            None,
+            false,
+        ));
+        assert!(navigation_allowed_for_platform(
+            &Url::parse("tauri://localhost/").unwrap(),
+            None,
+            false,
+        ));
+        assert!(navigation_allowed_for_platform(
+            &Url::parse("asset://localhost/app.js").unwrap(),
+            None,
+            false,
+        ));
+        assert!(navigation_allowed_for_platform(
+            &Url::parse("about:blank").unwrap(),
+            None,
+            false,
         ));
     }
 

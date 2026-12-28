@@ -85,7 +85,7 @@ async function runExcelSaveFlow(opts: {
   selectSaveFile: (defaultName: string) => Promise<{ path: string } | null>
   confirm?: (message: string) => boolean
   writeFile?: (target: string, content: string) => Promise<void>
-  onSaveSuccess: () => void
+  onSaveSuccess: (savedPath?: string) => void
   onDirty: () => void
   setCurrentFile: (target: string) => void
   onReload?: () => void
@@ -107,7 +107,13 @@ async function runExcelSaveFlow(opts: {
   }
 
   let target = opts.savePathRef.current
-  if (decision === 'save-as' || !opts.getGrantId(target)) {
+  const sourceExt = path.extname(opts.filePath).slice(1).toLowerCase()
+  const isLegacySource = sourceExt === 'xls' || sourceExt === 'ods'
+  if (
+    decision === 'save-as'
+    || !opts.getGrantId(target)
+    || (isLegacySource && target === deriveInitialSavePath(opts.filePath))
+  ) {
     const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
     const selected = await opts.selectSaveFile(defaultName)
     if (!selected || !isCurrent()) throw new Error('cancelled')
@@ -152,7 +158,7 @@ async function runExcelSaveFlow(opts: {
   if (target !== opts.filePath) {
     opts.savePathRef.current = target
   }
-  opts.onSaveSuccess()
+  opts.onSaveSuccess(target)
   if (target !== opts.filePath) opts.setCurrentFile(target)
 }
 
@@ -187,10 +193,26 @@ try {
       'checkSaveConflict must stat opened filePath',
     )
 
-    // Keep Save As picker route when derived .xlsx lacks a grant
+    // Keep Save As picker route when derived .xlsx lacks a grant or on first legacy promotion
     assert.match(
       excelSrc,
-      /if \(decision === 'save-as' \|\| !desktopApi\.files\.getGrantId\(target\)\)/,
+      /decision === 'save-as'\s*\|\|\s*!desktopApi\.files\.getGrantId\(target\)\s*\|\|\s*\(isLegacySource && target === resolveSavePathForSpreadsheet\(filePath\)\)/,
+      'legacy .xls/.ods first promotion must route through Save As even when a folder grant exists',
+    )
+    assert.match(
+      excelSrc,
+      /onSaveSuccess:\s*\(savedPath\?:\s*string\)\s*=>\s*void/,
+      'ExcelEditorProps.onSaveSuccess must accept optional savedPath',
+    )
+    assert.match(
+      excelSrc,
+      /onSaveSuccess\(target\)/,
+      'ExcelEditor must propagate target to onSaveSuccess(target)',
+    )
+    assert.match(
+      excelSrc,
+      /await desktopApi\.process\.probeDependencies\(\)/,
+      'ExcelEditor Retry button must refresh converter dependencies via probeDependencies()',
     )
 
     // Post-save stat clears baselineStatRef when !stat.exists or stat throws
@@ -315,6 +337,58 @@ try {
       assert.equal(confirmCalls, 1, 'external modification to source file must prompt user')
       assert.equal(reloaded, true)
       assert.equal(saveSuccessCalls, 1)
+    })
+
+    await test(`legacy .${ext} file in granted folder with existing sibling .xlsx routes through Save As without overwriting and passes target to onSaveSuccess`, async () => {
+      const sourcePath = path.join(tmpDir, `budget-${ext}.${ext}`)
+      const siblingXlsx = deriveInitialSavePath(sourcePath)
+      const pickedTarget = path.join(tmpDir, `budget-${ext}-promoted.xlsx`)
+      fs.writeFileSync(sourcePath, `synthetic ${ext} workbook`, 'utf8')
+      fs.writeFileSync(siblingXlsx, 'EXISTING-SIBLING-XLSX-DATA', 'utf8')
+
+      const openStat = statRealFile(sourcePath)
+      let pickerCalled = 0
+      let pickerDefaultName = ''
+      const savedPaths: Array<string | undefined> = []
+      const switchedTo: string[] = []
+
+      const savePathRef = { current: siblingXlsx }
+      const baselineStatRef: { current: FileBaselineStat | null } = { current: openStat }
+      const baselineFingerprintRef = { current: '' }
+      const dirtyReportedRef = { current: true }
+      const sheetsRef = { current: makeSheet(`promoted-${ext}`) }
+
+      await runExcelSaveFlow({
+        filePath: sourcePath,
+        currentFileRef: { current: sourcePath },
+        savePathRef,
+        baselineStatRef,
+        baselineFingerprintRef,
+        dirtyReportedRef,
+        sheetsRef,
+        getGrantId: () => 'folder-grant-1',
+        selectSaveFile: async (defaultName) => {
+          pickerCalled += 1
+          pickerDefaultName = defaultName
+          return { path: pickedTarget }
+        },
+        confirm: () => { throw new Error('unexpected external conflict confirm') },
+        onSaveSuccess: (savedPath) => { savedPaths.push(savedPath) },
+        onDirty: () => { throw new Error('unexpected onDirty') },
+        setCurrentFile: (target) => { switchedTo.push(target) },
+      })
+
+      assert.equal(pickerCalled, 1, `legacy .${ext} save must open Save As even with a folder grant`)
+      assert.equal(pickerDefaultName, path.basename(siblingXlsx))
+      assert.equal(
+        fs.readFileSync(siblingXlsx, 'utf8'),
+        'EXISTING-SIBLING-XLSX-DATA',
+        'existing sibling .xlsx must not be silently overwritten',
+      )
+      assert.equal(fs.existsSync(pickedTarget), true, 'chosen Save As target must be written')
+      assert.deepEqual(savedPaths, [pickedTarget], 'onSaveSuccess must receive the saved target path')
+      assert.deepEqual(switchedTo, [pickedTarget])
+      assert.equal(savePathRef.current, pickedTarget)
     })
   }
 

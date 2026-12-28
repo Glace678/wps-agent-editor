@@ -10,7 +10,13 @@ const VIRTUAL_ASSERT_STRICT = 'structural-virtual:assert/strict'
 // the virtual module so it doesn't depend on the caller's cwd.
 const rootUrl = new URL('../../', import.meta.url)
 
-export async function resolve(specifier, context, nextResolve) {
+export function resolve(specifier, context, nextResolve) {
+  if (
+    context.parentURL?.startsWith('structural-virtual:')
+    || context.conditions?.includes('require')
+  ) {
+    return nextResolve(specifier, context)
+  }
   if (specifier === 'node:assert' || specifier === 'assert') {
     return { url: VIRTUAL_ASSERT, shortCircuit: true }
   }
@@ -20,7 +26,7 @@ export async function resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context)
 }
 
-export async function load(url, context, nextLoad) {
+export function load(url, context, nextLoad) {
   if (url === VIRTUAL_ASSERT || url === VIRTUAL_ASSERT_STRICT) {
     return { format: 'module', shortCircuit: true, source: buildSource(url) }
   }
