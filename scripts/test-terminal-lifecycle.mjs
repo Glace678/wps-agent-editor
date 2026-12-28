@@ -12,6 +12,7 @@ function createLifecycleHarness(options = {}) {
     webglMode = 'ok', // 'ok' | 'throw-construct' | 'throw-load' | 'import-fail'
     canvasMode = 'ok', // 'ok' | 'throw-construct' | 'throw-load' | 'import-fail'
     initialDocumentHidden = false,
+    initialWindowOccluded = false,
     initialWindowFocused = true,
     initialReducedMotion = false,
   } = options
@@ -28,6 +29,7 @@ function createLifecycleHarness(options = {}) {
   let uuidCounter = 0
   const state = {
     documentHidden: initialDocumentHidden,
+    windowOccluded: initialWindowOccluded,
     windowFocused: initialWindowFocused,
     reducedMotion: initialReducedMotion,
     terminals: [],
@@ -35,6 +37,9 @@ function createLifecycleHarness(options = {}) {
     eventHandlers: new Map(),
     windowListeners: new Map(),
     documentListeners: new Map(),
+    windowOccludedListeners: new Set(),
+    windowOccludedSubscribeCount: 0,
+    windowOccludedUnsubscribeCount: 0,
     mediaListeners: new Set(),
     activeWebglInstances: new Set(),
     peakActiveWebglContexts: 0,
@@ -294,6 +299,22 @@ function createLifecycleHarness(options = {}) {
     if (specifier === 'lucide-react') return { Plus: () => null, X: () => null }
     if (specifier === '@/components/ui/button') return { Button: (props) => ({ type: 'button', props, children: [] }) }
     if (specifier === '@/lib/i18n/runtime') return { useTranslation: () => ({ t: (k) => k }) }
+    if (specifier === '@/lib/window-events') {
+      return {
+        isWindowEffectivelyHidden: () => state.windowOccluded,
+        subscribeWindowOccluded: (listener) => {
+          state.windowOccludedSubscribeCount += 1
+          state.windowOccludedListeners.add(listener)
+          let active = true
+          return () => {
+            if (!active) return
+            active = false
+            state.windowOccludedUnsubscribeCount += 1
+            state.windowOccludedListeners.delete(listener)
+          }
+        },
+      }
+    }
     throw new Error(`Unexpected require: ${specifier}`)
   }
 
@@ -418,6 +439,14 @@ function createLifecycleHarness(options = {}) {
     async setDocumentHidden(hidden) {
       state.documentHidden = hidden
       for (const fn of [...(state.documentListeners.get('visibilitychange') ?? [])]) fn()
+      await flushMicrotasks()
+    },
+    async setWindowOccluded(occluded) {
+      const changed = state.windowOccluded !== occluded
+      state.windowOccluded = occluded
+      if (changed) {
+        for (const fn of [...state.windowOccludedListeners]) fn(occluded)
+      }
       await flushMicrotasks()
     },
     async setReducedMotion(reduced) {
@@ -644,4 +673,135 @@ test('falls back from WebGL to Canvas on construction error, onContextLoss, and 
   h3.emitOutput('00000000-0000-4000-8000-000000000001', 'still works on DOM\r\n')
   assert.deepEqual(h3.state.terminals[0].writes, ['still works on DOM\r\n'])
   h3.unmount()
+})
+
+test('disposes WebGL, pauses cursorBlink, and buffers PTY output on window occlusion even when document.hidden is false', async () => {
+  const h = createLifecycleHarness({ webglMode: 'ok', canvasMode: 'ok' })
+  await h.mount(true)
+
+  const id1 = '00000000-0000-4000-8000-000000000001'
+  const term1 = h.state.terminals[0]
+  const host1 = h.state.hosts.get(id1)
+
+  assert.equal(h.state.documentHidden, false)
+  assert.equal(h.state.activeWebglInstances.size, 1)
+  assert.equal(host1.dataset.terminalRenderer, 'webgl')
+  assert.equal(term1.options.cursorBlink, true)
+
+  // Window becomes occluded while document.hidden remains false
+  await h.setWindowOccluded(true)
+  assert.equal(h.state.documentHidden, false)
+  assert.equal(h.state.activeWebglInstances.size, 0, 'occluded window must immediately release WebGL renderer')
+  assert.equal(h.state.webglDisposeCount, 1)
+  assert.equal(host1.dataset.terminalRenderer, 'dom')
+  assert.equal(term1.options.cursorBlink, false)
+  assert.equal(host1.dataset.terminalCursorBlink, 'false')
+
+  // PTY output received while occluded is buffered instead of written directly
+  h.emitOutput(id1, 'occluded-line-1\r\n')
+  h.emitOutput(id1, 'occluded-line-2\r\n')
+  h.emitOutput(id1, '$ ')
+  assert.equal(term1.writes.length, 0, 'occluded terminal must buffer PTY output without calling terminal.write')
+
+  // Window becomes visible again -> coalesced flush in FIFO order + single WebGL restored
+  await h.setWindowOccluded(false)
+  assert.deepEqual(term1.writes, ['occluded-line-1\r\noccluded-line-2\r\n$ '])
+  assert.equal(h.state.activeWebglInstances.size, 1)
+  assert.equal(h.state.peakActiveWebglContexts, 1)
+  assert.equal(host1.dataset.terminalRenderer, 'webgl')
+  assert.equal(term1.options.cursorBlink, true)
+  assert.equal(host1.dataset.terminalCursorBlink, 'true')
+
+  h.unmount()
+  assert.equal(h.state.activeWebglInstances.size, 0)
+})
+
+test('does not eagerly create WebGL context when initially mounted while window is occluded', async () => {
+  const h = createLifecycleHarness({
+    webglMode: 'ok',
+    canvasMode: 'ok',
+    initialDocumentHidden: false,
+    initialWindowOccluded: true,
+  })
+  await h.mount(true)
+
+  const id1 = '00000000-0000-4000-8000-000000000001'
+  const term1 = h.state.terminals[0]
+  const host1 = h.state.hosts.get(id1)
+
+  assert.equal(h.state.webglConstructCount, 0, 'must not construct WebGL context while initially occluded')
+  assert.equal(h.state.activeWebglInstances.size, 0)
+  assert.equal(host1.dataset.terminalRenderer, 'dom')
+  assert.equal(term1.options.cursorBlink, false)
+
+  h.emitOutput(id1, 'early-output\r\n')
+  assert.equal(term1.writes.length, 0)
+
+  await h.setWindowOccluded(false)
+  assert.deepEqual(term1.writes, ['early-output\r\n'])
+  assert.equal(h.state.webglConstructCount, 1)
+  assert.equal(h.state.activeWebglInstances.size, 1)
+  assert.equal(h.state.peakActiveWebglContexts, 1)
+  assert.equal(host1.dataset.terminalRenderer, 'webgl')
+  assert.equal(term1.options.cursorBlink, true)
+
+  h.unmount()
+})
+
+test('combines document.hidden and windowOccluded overlaps and unsubscribes on unmount', async () => {
+  const h = createLifecycleHarness({ webglMode: 'ok', canvasMode: 'ok' })
+  await h.mount(true)
+
+  const id1 = '00000000-0000-4000-8000-000000000001'
+  const term1 = h.state.terminals[0]
+  const host1 = h.state.hosts.get(id1)
+
+  assert.equal(h.state.windowOccludedSubscribeCount, 1)
+  assert.equal(h.state.windowOccludedUnsubscribeCount, 0)
+  assert.equal(h.state.windowOccludedListeners.size, 1)
+
+  // Overlap order A: documentHidden -> windowOccluded -> !documentHidden (still hidden) -> !windowOccluded (visible)
+  await h.setDocumentHidden(true)
+  await h.setWindowOccluded(true)
+  h.emitOutput(id1, 'overlap-a-1\r\n')
+  assert.equal(h.state.activeWebglInstances.size, 0)
+  assert.equal(term1.options.cursorBlink, false)
+
+  await h.setDocumentHidden(false)
+  h.emitOutput(id1, 'overlap-a-2\r\n')
+  assert.equal(h.state.activeWebglInstances.size, 0, 'must stay hidden while windowOccluded is still true')
+  assert.equal(term1.options.cursorBlink, false)
+  assert.equal(term1.writes.length, 0)
+
+  await h.setWindowOccluded(false)
+  assert.deepEqual(term1.writes, ['overlap-a-1\r\noverlap-a-2\r\n'])
+  assert.equal(h.state.activeWebglInstances.size, 1)
+  assert.equal(host1.dataset.terminalRenderer, 'webgl')
+  assert.equal(term1.options.cursorBlink, true)
+
+  // Overlap order B: windowOccluded -> documentHidden -> !windowOccluded (still hidden) -> !documentHidden (visible)
+  await h.setWindowOccluded(true)
+  await h.setDocumentHidden(true)
+  h.emitOutput(id1, 'overlap-b-1\r\n')
+
+  await h.setWindowOccluded(false)
+  h.emitOutput(id1, 'overlap-b-2\r\n')
+  assert.equal(h.state.activeWebglInstances.size, 0, 'must stay hidden while document.hidden is still true')
+  assert.equal(term1.options.cursorBlink, false)
+  assert.equal(term1.writes.length, 1)
+
+  await h.setDocumentHidden(false)
+  assert.deepEqual(term1.writes, [
+    'overlap-a-1\r\noverlap-a-2\r\n',
+    'overlap-b-1\r\noverlap-b-2\r\n',
+  ])
+  assert.equal(h.state.activeWebglInstances.size, 1)
+  assert.equal(h.state.peakActiveWebglContexts, 1)
+  assert.equal(term1.options.cursorBlink, true)
+
+  // Unmount cleanly removes window occlusion subscription
+  h.unmount()
+  assert.equal(h.state.windowOccludedSubscribeCount, 1)
+  assert.equal(h.state.windowOccludedUnsubscribeCount, 1)
+  assert.equal(h.state.windowOccludedListeners.size, 0)
 })

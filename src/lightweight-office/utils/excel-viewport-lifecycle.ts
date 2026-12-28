@@ -193,3 +193,68 @@ export function createExcelZoomWheelCoalescer({
     },
   }
 }
+
+export interface LatestFrameCoalescerOptions<T> {
+  commit: (value: T) => void
+  requestFrame?: (cb: FrameRequestCallback) => number
+  cancelFrame?: (id: number) => void
+}
+
+export interface LatestFrameCoalescer<T> {
+  schedule: (value: T) => void
+  flush: () => boolean
+  cancel: () => void
+  hasPendingFrame: () => boolean
+}
+
+export function createLatestFrameCoalescer<T>({
+  commit,
+  requestFrame = (cb) => requestAnimationFrame(cb),
+  cancelFrame = (id) => cancelAnimationFrame(id),
+}: LatestFrameCoalescerOptions<T>): LatestFrameCoalescer<T> {
+  let frameId: number | null = null
+  let hasPendingValue = false
+  let pendingValue: T | undefined
+
+  const runCommit = (): boolean => {
+    if (!hasPendingValue) return false
+    const next = pendingValue as T
+    hasPendingValue = false
+    pendingValue = undefined
+    commit(next)
+    return true
+  }
+
+  const onFrame = () => {
+    frameId = null
+    runCommit()
+  }
+
+  return {
+    schedule(value) {
+      pendingValue = value
+      hasPendingValue = true
+      if (frameId === null) {
+        frameId = requestFrame(onFrame)
+      }
+    },
+    flush() {
+      if (frameId !== null) {
+        cancelFrame(frameId)
+        frameId = null
+      }
+      return runCommit()
+    },
+    cancel() {
+      if (frameId !== null) {
+        cancelFrame(frameId)
+        frameId = null
+      }
+      hasPendingValue = false
+      pendingValue = undefined
+    },
+    hasPendingFrame() {
+      return frameId !== null
+    },
+  }
+}
