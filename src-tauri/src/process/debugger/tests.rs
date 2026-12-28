@@ -1134,6 +1134,22 @@ fn python_write_failure_rolls_back_pending_eval_and_last_command() {
     let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
     let _ = child.wait();
 
+    // Under parallel `cargo test`, another thread's concurrent `fork()` + `pre_exec`
+    // can momentarily inherit the stdin pipe's read end until that sibling child
+    // calls `exec()` (closing `O_CLOEXEC` fds). Wait until writes to `stdin`
+    // actually observe a broken pipe before asserting rollback behavior.
+    let broken_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if write_line(&stdin, "").is_err() {
+            break;
+        }
+        assert!(
+            Instant::now() < broken_deadline,
+            "exited child's stdin pipe did not break within timeout"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
     let (channel, _events) = capturing_channel();
     let mut parser = PdbParser::new(Vec::new());
     parser.last_command = PdbLastCommand::None;
