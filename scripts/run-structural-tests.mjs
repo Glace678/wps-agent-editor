@@ -197,6 +197,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-zoom-scroll-anchor.ts',
   'test-pointer-drag-raf.mjs',
   'test-popover-modal-coordination.ts',
+  'test-pptx-echarts-lazy-load.mjs',
   'test-pptx-renderer-tab-indent.mjs',
   'test-presentation-animation.ts',
   'test-presentation-inline-commit-lockout.mjs',

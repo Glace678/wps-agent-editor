@@ -85,6 +85,54 @@ for (const file of [
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
+const pptxEsmSource = existsSync(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
+  ? readText(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
+  : ''
+const pptxCjsSource = existsSync(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
+  ? readText(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
+  : ''
+const pptxEchartsLoaderSource = existsSync(path.join(pptxDist, 'echarts-loader.es.js'))
+  ? readText(path.join(pptxDist, 'echarts-loader.es.js'))
+  : ''
+const pptxEchartsRuntimeSource = existsSync(path.join(pptxDist, 'echarts-runtime.es.js'))
+  ? readText(path.join(pptxDist, 'echarts-runtime.es.js'))
+  : ''
+check(
+  pptxEsmSource.includes('import { loadEchartsRuntime } from "./echarts-loader.es.js";')
+    && !pptxEsmSource.includes('from "echarts/core"')
+    && pptxEsmSource.includes('const wo = await loadEchartsRuntime();'),
+  'pptx-renderer ESM ECharts lazy-load markers missing from dist/aiden0z-pptx-renderer.es.js',
+)
+check(
+  !pptxCjsSource.includes('aa=require("echarts/core")')
+    && pptxCjsSource.includes('const Ro=await loadEchartsRuntime();'),
+  'pptx-renderer CJS ECharts lazy-load markers missing from dist/aiden0z-pptx-renderer.cjs',
+)
+check(
+  pptxEchartsLoaderSource.includes('export function createEchartsRuntimeLoader(')
+    && pptxEchartsLoaderSource.includes('import("./echarts-runtime.es.js")'),
+  'pptx-renderer ECharts loader missing from dist/echarts-loader.es.js',
+)
+check(
+  pptxEchartsRuntimeSource.includes('export function getEchartsRuntime()')
+    && pptxEchartsRuntimeSource.includes('BarChart')
+    && pptxEchartsRuntimeSource.includes('CandlestickChart')
+    && pptxEchartsRuntimeSource.includes('CustomChart')
+    && pptxEchartsRuntimeSource.includes('LineChart')
+    && pptxEchartsRuntimeSource.includes('PieChart')
+    && pptxEchartsRuntimeSource.includes('RadarChart')
+    && pptxEchartsRuntimeSource.includes('ScatterChart')
+    && pptxEchartsRuntimeSource.includes('AxisPointerComponent')
+    && pptxEchartsRuntimeSource.includes('GraphicComponent')
+    && pptxEchartsRuntimeSource.includes('GridComponent')
+    && pptxEchartsRuntimeSource.includes('LegendComponent')
+    && pptxEchartsRuntimeSource.includes('RadarComponent')
+    && pptxEchartsRuntimeSource.includes('TitleComponent')
+    && pptxEchartsRuntimeSource.includes('TooltipComponent')
+    && pptxEchartsRuntimeSource.includes('LabelLayout')
+    && pptxEchartsRuntimeSource.includes('CanvasRenderer'),
+  'pptx-renderer ECharts runtime registration missing from dist/echarts-runtime.es.js',
+)
 
 const chunksDir = path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks')
 const layoutChunks = existsSync(chunksDir)
