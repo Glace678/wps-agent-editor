@@ -52,10 +52,11 @@ export function PdfSelectableTextLayer({ pageIndex, lines, editMode, canonicalHe
   )
 }
 
-export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
+export function PdfPageImageLayer({ pageIndex, images, selectedIndex, interactive = true, deleteLabel, replaceLabel, onSelect, onDelete, onReplace }: {
   pageIndex: number
   images: PdfPageImage[]
   selectedIndex: number | null
+  interactive?: boolean
   deleteLabel: string
   replaceLabel?: string
   onSelect: (index: number, rect: PdfPageImage) => void
@@ -69,16 +70,17 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabe
       style={{ pointerEvents: 'none' }}
     >
       {images.map((imgRect, imgIndex) => {
-        const isSelectedImg = selectedIndex === imgIndex
+        const isSelectedImg = interactive && selectedIndex === imgIndex
         return (
           <div
             key={`img-${imgIndex}`}
             data-pdf-page-image={`${pageIndex}-${imgIndex}`}
             role="button"
-            tabIndex={0}
+            tabIndex={interactive ? 0 : -1}
             aria-label={deleteLabel}
             className={cn(
-              'absolute rounded-[2px] border border-transparent transition-colors hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5',
+              'absolute rounded-[2px] border border-transparent transition-colors',
+              interactive && 'hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/5',
               isSelectedImg && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
             )}
             style={{
@@ -86,10 +88,11 @@ export function PdfPageImageLayer({ pageIndex, images, selectedIndex, deleteLabe
               top: `${imgRect.y * 100}%`,
               width: `${imgRect.width * 100}%`,
               height: `${imgRect.height * 100}%`,
-              pointerEvents: 'auto',
-              cursor: 'pointer',
+              pointerEvents: interactive ? 'auto' : 'none',
+              cursor: interactive ? 'pointer' : 'default',
             }}
             onPointerDown={(event) => {
+              if (!interactive) return
               event.preventDefault()
               event.stopPropagation()
               onSelect(imgIndex, imgRect)
@@ -188,10 +191,11 @@ export function PdfMatchHighlightLayer({
   )
 }
 
-export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, hint, onStart }: {
+export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, interactive = true, hint, onStart }: {
   pageIndex: number
   paragraphs: PdfTextParagraph[]
   textEntryVisible: InViewport
+  interactive?: boolean
   hint: string
   onStart: (pageIndex: number, paragraph: PdfTextParagraph, x: number, y: number) => void
 }) {
@@ -209,22 +213,28 @@ export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, hint
           type="button"
           key={`body-${paragraphIndex}`}
           data-pdf-body-paragraph
-          title={hint}
-          className="absolute whitespace-nowrap rounded-[2px] border border-transparent text-transparent outline-none transition-colors hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/10 focus:border-[#0f6cbd]/60 focus:bg-[#0f6cbd]/10 dark:hover:border-[#60a5fa]/70"
+          tabIndex={interactive ? 0 : -1}
+          title={interactive ? hint : undefined}
+          className={cn(
+            'absolute whitespace-nowrap rounded-[2px] border border-transparent text-transparent outline-none transition-colors',
+            interactive && 'hover:border-[#0f6cbd]/60 hover:bg-[#0f6cbd]/10 focus:border-[#0f6cbd]/60 focus:bg-[#0f6cbd]/10 dark:hover:border-[#60a5fa]/70',
+          )}
           style={{
             left: `${paragraph.x * 100}%`,
             top: `${paragraph.y * 100}%`,
             width: `${paragraph.width * 100}%`,
             height: `${paragraph.height * 100}%`,
-            pointerEvents: 'auto',
-            cursor: 'text',
+            pointerEvents: interactive ? 'auto' : 'none',
+            cursor: interactive ? 'text' : 'default',
             padding: 0,
           }}
           onPointerDown={(event) => {
+            if (!interactive) return
             event.preventDefault()
             event.stopPropagation()
           }}
           onClick={(event) => {
+            if (!interactive) return
             event.preventDefault()
             event.stopPropagation()
             onStart(pageIndex, paragraph, event.clientX, event.clientY)

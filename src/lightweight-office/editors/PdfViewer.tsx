@@ -2537,6 +2537,7 @@ export function PdfViewer({
             discardFreshAnnotations()
             blurActiveTextEditor()
             flushBodyDrafts()
+            selectPageImage(null)
             setCurrentTool(tool)
           }}
           onSetFontFamily={(family) => {
@@ -2766,7 +2767,10 @@ export function PdfViewer({
                           pointerEvents: editMode ? 'auto' : 'none',
                         }}
                         onPointerDown={(event) => {
-                          if (!editMode || (event.target as HTMLElement).closest('[data-annot-id], [data-pdf-page-image]')) return
+                          if (!editMode) return
+                          const target = event.target as HTMLElement
+                          if (target.closest('[data-annot-id]')) return
+                          if (currentTool !== 'text' && target.closest('[data-pdf-page-image]')) return
                           if (currentTool !== 'text') {
                             // 切回选择态：丢弃暂存的空文本框，并将已修改的非聚焦正文草稿落盘
                             discardFreshAnnotations()
@@ -2802,6 +2806,7 @@ export function PdfViewer({
                           {editMode && textLayer && textLayer.images?.length > 0 && (
                             <PdfPageImageLayer pageIndex={pageIndex} images={textLayer.images}
                               selectedIndex={selectedPageImage?.pageIndex === pageIndex ? selectedPageImage.index : null}
+                              interactive={currentTool !== 'text'}
                               deleteLabel={t('notepad.delete')} replaceLabel={t('pdfViewer.toolbarReplaceImage')}
                               onDelete={removeSelectedAnnotation} onReplace={handleTriggerReplaceImage}
                               onSelect={(index, rect) => {
@@ -2815,7 +2820,8 @@ export function PdfViewer({
                           {/* 编辑模式：每个正文段落只有一个编辑入口，可跨行修改。 */}
                           {editMode && textLayer && (
                             <PdfBodyEditLayer pageIndex={pageIndex} paragraphs={textLayer.paragraphs}
-                              textEntryVisible={textEntryVisible} hint={t('pdfViewer.bodyEditHint')} onStart={startBodyParagraphEdit}
+                              textEntryVisible={textEntryVisible} interactive={currentTool !== 'text'}
+                              hint={t('pdfViewer.bodyEditHint')} onStart={startBodyParagraphEdit}
                             />
                           )}
                           {pageAnnotations.map((annotation) => {

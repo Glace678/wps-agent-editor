@@ -117,6 +117,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-save-undo.ts',
   'test-pdf-text-alignment-batching.ts',
   'test-pdf-text-paragraphs.ts',
+  'test-pdf-text-tool-layer-passthrough.ts',
   'test-pdf-two-page-navigation.ts',
   'test-pdf-update-geometry-ap.ts',
   'test-pdf-view-state-lru.mjs',
