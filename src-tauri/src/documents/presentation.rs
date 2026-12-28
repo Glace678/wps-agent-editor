@@ -83,6 +83,20 @@ enum OoxmlConformance {
 }
 
 impl OoxmlConformance {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Transitional => "transitional",
+            Self::Strict => "strict",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Transitional => "Transitional OOXML",
+            Self::Strict => "Strict OOXML",
+        }
+    }
+
     fn presentation_ns(self) -> &'static str {
         match self {
             Self::Transitional => PRESENTATION_NS,
@@ -514,6 +528,22 @@ pub fn edit_bytes(
                     format!("PRESENTATION_REUSE_INSERT_FAILED: {error}"),
                 )
             })?;
+            let conformance = detect_presentation_conformance(&package)?;
+            let source_conformance = detect_presentation_conformance(&source)?;
+            if source_conformance != conformance {
+                return Err(AppError::new(
+                    crate::error::codes::PRESENTATION_REUSE_CONFORMANCE_MISMATCH,
+                    format!(
+                        "Cannot reuse slides across incompatible OOXML conformance formats: source is {} while destination is {}. Save both presentations in the same OOXML format before importing.",
+                        source_conformance.display_name(),
+                        conformance.display_name(),
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "sourceConformance": source_conformance.as_str(),
+                    "destinationConformance": conformance.as_str(),
+                })));
+            }
             let source_order = slide_order(&source)?;
             if source_order.is_empty() {
                 return Err(AppError::new(
@@ -547,7 +577,6 @@ pub fn edit_bytes(
                 reserved_lower.insert(destination_slide.to_ascii_lowercase());
                 mapping.insert(source_slide.clone(), destination_slide);
             }
-            let conformance = detect_presentation_conformance(&package)?;
             let mut import_state = ReuseImportState::new(&package, mapping)?;
             for source_slide in &source_order {
                 let new_index = import_slide(

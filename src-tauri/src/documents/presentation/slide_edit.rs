@@ -4223,12 +4223,52 @@ mod tests {
         assert!(!pres_rels.contains(SLIDE_MASTER_RELATIONSHIP_TYPE));
         assert!(!pres_rels.contains(NOTES_MASTER_RELATIONSHIP_TYPE));
         assert_no_dangling_internal_relationships(&reused_strict);
+    }
 
-        // Cross-conformance: Transitional source with notesSlide + notesMaster -> Strict destination
-        let trans_source = build_deck(1, true, true, false, true, false);
-        let reused_cross = edit(
+    #[test]
+    fn reuse_slides_rejects_strict_into_transitional_without_mutating_destination() {
+        let trans_dest = build_deck(1, true, false, false, false, false);
+        let strict_source = build_strict_deck(true, true, true);
+        let err = edit(
             PresentationEditRequest {
-                data: strict_dest,
+                data: trans_dest.clone(),
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "strict-source.pptx".to_owned(),
+                },
+            },
+            Some(&strict_source),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::error::codes::PRESENTATION_REUSE_CONFORMANCE_MISMATCH
+        );
+        assert!(err.message.contains("Strict OOXML"));
+        assert!(err.message.contains("Transitional OOXML"));
+        let details = err
+            .details
+            .as_ref()
+            .expect("mismatch error should include structured details");
+        assert_eq!(details["sourceConformance"], "strict");
+        assert_eq!(details["destinationConformance"], "transitional");
+
+        // Destination bytes remain untouched and still Transitional.
+        let pkg = Package::open(&trans_dest).unwrap();
+        assert_eq!(
+            detect_presentation_conformance(&pkg).unwrap(),
+            OoxmlConformance::Transitional
+        );
+        assert_eq!(slide_order(&pkg).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reuse_slides_rejects_transitional_into_strict_without_mutating_destination() {
+        let strict_dest = build_strict_deck(true, false, true);
+        let trans_source = build_deck(1, true, true, false, true, false);
+        let err = edit(
+            PresentationEditRequest {
+                data: strict_dest.clone(),
                 operation: PresentationEditOperation::ReuseSlides {
                     after_slide_index: 0,
                     source_path: "trans-source.pptx".to_owned(),
@@ -4236,23 +4276,27 @@ mod tests {
             },
             Some(&trans_source),
         )
-        .unwrap()
-        .data
-        .unwrap();
-        let cross_pkg = Package::open(&reused_cross).unwrap();
-        let cross_pres = std::str::from_utf8(cross_pkg.part(PRESENTATION_PART).unwrap()).unwrap();
-        let cross_rels =
-            std::str::from_utf8(cross_pkg.part(PRESENTATION_RELS_PART).unwrap()).unwrap();
-        assert!(!cross_pres.contains(OFFICE_RELATIONSHIPS_NS));
-        assert!(cross_rels.contains(STRICT_SLIDE_RELATIONSHIP_TYPE));
-        assert!(cross_rels.contains(STRICT_NOTES_MASTER_RELATIONSHIP_TYPE));
-        assert!(!cross_rels.contains(SLIDE_RELATIONSHIP_TYPE));
-        assert!(!cross_rels.contains(NOTES_MASTER_RELATIONSHIP_TYPE));
-        // Copied source slide part retains its original Transitional namespaces
-        let imported_slide =
-            std::str::from_utf8(cross_pkg.part("ppt/slides/slide2.xml").unwrap()).unwrap();
-        assert!(imported_slide.contains(PRESENTATION_NS));
-        assert_no_dangling_internal_relationships(&reused_cross);
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::error::codes::PRESENTATION_REUSE_CONFORMANCE_MISMATCH
+        );
+        assert!(err.message.contains("Transitional OOXML"));
+        assert!(err.message.contains("Strict OOXML"));
+        let details = err
+            .details
+            .as_ref()
+            .expect("mismatch error should include structured details");
+        assert_eq!(details["sourceConformance"], "transitional");
+        assert_eq!(details["destinationConformance"], "strict");
+
+        // Destination bytes remain untouched and still Strict.
+        let pkg = Package::open(&strict_dest).unwrap();
+        assert_eq!(
+            detect_presentation_conformance(&pkg).unwrap(),
+            OoxmlConformance::Strict
+        );
+        assert_eq!(slide_order(&pkg).unwrap().len(), 1);
     }
     fn section_slide_ids(xml: &[u8]) -> Vec<Vec<u32>> {
         let mut reader = NsReader::from_reader(xml);
