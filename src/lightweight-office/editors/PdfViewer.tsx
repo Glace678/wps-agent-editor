@@ -1,5 +1,5 @@
 import { placeCaretAtPoint } from '../pdf/pdf-caret'
-import { usePdfViewport } from './use-pdf-viewport'
+import { usePdfViewport, type PdfGoToPageEvent } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
@@ -10,7 +10,7 @@ import { subscribeWindowScaleFactor } from '@/lib/window-events'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import { PdfFindBar } from '../components/PdfFindBar'
-import { PdfToolbar, type PdfEditTool } from '../components/PdfToolbar'
+import { PdfToolbar, type PdfEditTool, type PdfPageLayout } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, getCachedSystemFontFaces, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
@@ -20,7 +20,17 @@ import { canonicalLayerStyle, errorMessage, fontDescriptor, isEditableTarget, is
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewSize, pdfViewToCanonicalRect } from '../pdf/pdf-coordinates'
 import { computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
 import type { PdfAnnotationRecord, PdfFontDescriptor, PdfImageAnnotationRecord, PdfMutationResult, PdfNormalizedRect, PdfPageImage, PdfPageInfo, PdfRotation, PdfSearchMatch, PdfTextAnnotationRecord, PdfTextLayer, PdfTextParagraph, PdfTextSpan, PdfWorkerRequest } from '../pdf/mupdf-protocol'
-import { PAGE_GAP, isPdfTextInVisibleBand, stepPdfPage } from './pdf-view-layout'
+import {
+  PAGE_GAP,
+  capturePdfScrollAnchor,
+  computePdfPageBands,
+  isPdfTextInVisibleBand,
+  resolvePdfScrollLeft,
+  resolvePdfScrollTop,
+  stepPdfPage,
+  type PdfLayoutPageBand,
+  type PdfScrollAnchor,
+} from './pdf-view-layout'
 import {
   MAX_STAMP_PREVIEW_URLS,
   evictStampPreviewLru,
@@ -32,7 +42,7 @@ import {
   pdfViewStateCache,
   type PdfViewStateSnapshot,
 } from './pdf-view-state-cache'
-import { usePdfPageVisibility } from './use-pdf-page-visibility'
+import { usePdfPageVisibility, type PdfAnchoredPageLock } from './use-pdf-page-visibility'
 import { releaseRenderedPage, usePdfVisibleRenders } from './use-pdf-visible-renders'
 import { usePdfAnnotationDrag } from './use-pdf-annotation-drag'
 import { PdfAnnotationText } from './PdfAnnotationText'
@@ -359,7 +369,7 @@ export function PdfViewer({
   const findInputRef = useRef<HTMLInputElement>(null)
   const findOpenRef = useRef(false)
   const findEpochRef = useRef(0)
-  const pageBandsRef = useRef<Array<{ top: number; height: number }>>([])
+  const pageBandsRef = useRef<PdfLayoutPageBand[]>([])
   const printControllerRef = useRef<PdfPrintController | null>(null)
   const clientRef = useRef<MuPdfWorkerClient | null>(null)
 
@@ -407,7 +417,22 @@ export function PdfViewer({
   const editEpochRef = useRef(0)
 
   const [workerWarning, setWorkerWarning] = useState<PdfWorkerWarning>(null)
-  const previousDisplayWidthRef = useRef(0)
+  const previousGeometryRef = useRef<{
+    displayWidth: number
+    layout: PdfPageLayout
+    rotation: PdfRotation
+    pages: PdfPageInfo[]
+    pageBands: PdfLayoutPageBand[]
+  } | null>(null)
+  const pendingZoomSnapshotRef = useRef<{
+    scrollTop: number
+    scrollLeft: number
+    clientHeight: number
+    clientWidth: number
+  } | null>(null)
+  const pendingJumpAnchorRef = useRef<PdfScrollAnchor | null>(null)
+  const anchoredPageRef = useRef<PdfAnchoredPageLock | null>(null)
+  const justRestoredScrollRef = useRef(false)
   const pendingReloadViewRef = useRef<{
     filePath: string
     snapshot: PdfViewStateSnapshot
@@ -729,6 +754,24 @@ export function PdfViewer({
     setRenderDispatchTick((value) => value + 1)
   }, [invalidatePagesAfterStructureChange])
 
+  const handleGoToPage = useCallback(({
+    pageNumber,
+    previousPage,
+    fitMode: activeFitMode,
+    targetScrollTop,
+  }: PdfGoToPageEvent) => {
+    anchoredPageRef.current = { pageNumber, scrollTop: targetScrollTop }
+    if (activeFitMode === 'page' && pageNumber !== previousPage) {
+      pendingJumpAnchorRef.current = {
+        pageIndex: pageNumber - 1,
+        offsetRatio: 0,
+        align: 'top',
+      }
+    } else {
+      pendingJumpAnchorRef.current = null
+    }
+  }, [])
+
   const {
     layout,
     setLayoutMode,
@@ -751,6 +794,7 @@ export function PdfViewer({
     setCurrentPage,
     rotation,
     initialViewport: pdfViewStateCache.peek(filePath),
+    onGoToPage: handleGoToPage,
   })
 
   useEffect(() => {
@@ -779,6 +823,9 @@ export function PdfViewer({
       return
     }
     pendingScrollRestoreRef.current = null
+    justRestoredScrollRef.current = true
+    pendingJumpAnchorRef.current = null
+    anchoredPageRef.current = null
     scroller.scrollTop = pending.scrollTop
     scroller.scrollLeft = pending.scrollLeft
     scrollPosRef.current = { top: pending.scrollTop, left: pending.scrollLeft }
@@ -868,7 +915,11 @@ export function PdfViewer({
       }
       queuedEditsRef.current = 0
       editEpochRef.current++
-      previousDisplayWidthRef.current = 0
+      previousGeometryRef.current = null
+      pendingZoomSnapshotRef.current = null
+      pendingJumpAnchorRef.current = null
+      anchoredPageRef.current = null
+      justRestoredScrollRef.current = false
       pendingScrollRestoreRef.current = null
       scrollPosRef.current = { top: 0, left: 0 }
       setWorkerWarning(null)
@@ -976,37 +1027,15 @@ export function PdfViewer({
 
   usePdfPageVisibility({
     scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
-    viewportHeight, layout, rotation
+    viewportHeight, layout, rotation, anchoredPageRef,
   })
 
-  // F10: content-relative page bands (px) for text-layer line virtualization.
-  // Derived from the same geometry the JSX renders (no forced sync layout).
-  // Scroller is p-4; both flex-col and grid gaps are PAGE_GAP; grid rows take
-  // the taller page's height (items-start).
-  const pageBands = useMemo(() => {
-    const heights = pages.map((page) => {
-      const view = pdfViewSize(page, rotation)
-      return Math.max(64, Math.round(displayWidth * view.height / view.width))
-    })
-    const bands: { top: number; height: number }[] = []
-    let cursor = 16
-    if (layout === 'two') {
-      for (let index = 0; index < heights.length; index += 2) {
-        const rowHeight = Math.max(heights[index], heights[index + 1] ?? 0)
-        bands[index] = { top: cursor, height: heights[index] }
-        if (index + 1 < heights.length) {
-          bands[index + 1] = { top: cursor, height: heights[index + 1] }
-        }
-        cursor += rowHeight + PAGE_GAP
-      }
-    } else {
-      heights.forEach((height, index) => {
-        bands[index] = { top: cursor, height }
-        cursor += height + PAGE_GAP
-      })
-    }
-    return bands
-  }, [displayWidth, layout, pages, rotation])
+  // F10: content-relative page bands (px) for text-layer line virtualization and
+  // O(log N) zoom scroll anchoring (shared analytical geometry, no forced sync layout).
+  const pageBands = useMemo(
+    () => computePdfPageBands(pages, rotation, displayWidth, layout),
+    [displayWidth, layout, pages, rotation],
+  )
   pageBandsRef.current = pageBands
 
   // Extra px kept above/below the viewport when virtualizing text lines, so
@@ -2468,17 +2497,80 @@ export function PdfViewer({
     alignPdfTextLines(root)
   }, [displayWidth, rotation, textLayerVersion, pages.length, textViewport])
 
+  // Capture pre-commit scroll coordinates before DOM height shrinks on zoom-out,
+  // so browser scrollTop clamping cannot corrupt the pre-zoom page anchor.
+  if (
+    previousGeometryRef.current
+    && previousGeometryRef.current.displayWidth > 0
+    && previousGeometryRef.current.displayWidth !== displayWidth
+    && scrollRef.current
+  ) {
+    const scroller = scrollRef.current
+    pendingZoomSnapshotRef.current = {
+      scrollTop: scroller.scrollTop,
+      scrollLeft: scroller.scrollLeft,
+      clientHeight: scroller.clientHeight,
+      clientWidth: scroller.clientWidth,
+    }
+  }
+
   useLayoutEffect(() => {
     const element = scrollRef.current
-    const previous = previousDisplayWidthRef.current
-    previousDisplayWidthRef.current = displayWidth
-    if (!element || previous <= 0 || previous === displayWidth || pages.length === 0) return
-    const ratio = displayWidth / previous
-    const centerY = element.scrollTop + element.clientHeight / 2
-    element.scrollTop = centerY * ratio - element.clientHeight / 2
-    const centerX = element.scrollLeft + element.clientWidth / 2
-    element.scrollLeft = centerX * ratio - element.clientWidth / 2
-  }, [displayWidth, pages.length])
+    const justRestored = justRestoredScrollRef.current
+    justRestoredScrollRef.current = false
+    const snapshot = pendingZoomSnapshotRef.current
+    pendingZoomSnapshotRef.current = null
+    const jumpAnchor = pendingJumpAnchorRef.current
+    pendingJumpAnchorRef.current = null
+    const previous = previousGeometryRef.current
+    previousGeometryRef.current = pages.length > 0
+      ? { displayWidth, layout, rotation, pages, pageBands }
+      : null
+    if (!element || !previous || pages.length === 0 || justRestored) return
+    if (previous.displayWidth <= 0 || previous.displayWidth === displayWidth) return
+    // Do not mis-anchor across document/structure changes or page rotation.
+    if (previous.rotation !== rotation || previous.pages !== pages) return
+
+    const scrollTopBefore = snapshot ? snapshot.scrollTop : element.scrollTop
+    const scrollLeftBefore = snapshot ? snapshot.scrollLeft : element.scrollLeft
+    const clientHeightBefore = snapshot && snapshot.clientHeight > 0 ? snapshot.clientHeight : element.clientHeight
+    const clientWidthBefore = snapshot && snapshot.clientWidth > 0 ? snapshot.clientWidth : element.clientWidth
+
+    const anchor = jumpAnchor ?? capturePdfScrollAnchor(
+      previous.pageBands,
+      scrollTopBefore,
+      clientHeightBefore,
+      currentPageRef.current - 1,
+    )
+    if (anchor) {
+      const nextScrollTop = resolvePdfScrollTop(
+        pageBands,
+        anchor,
+        element.clientHeight,
+        element.scrollHeight,
+      )
+      element.scrollTop = nextScrollTop
+      anchoredPageRef.current = {
+        pageNumber: Math.min(Math.max(anchor.pageIndex + 1, 1), pages.length),
+        scrollTop: element.scrollTop,
+      }
+    }
+    element.scrollLeft = resolvePdfScrollLeft(
+      scrollLeftBefore,
+      clientWidthBefore,
+      previous.displayWidth,
+      displayWidth,
+      previous.layout,
+      layout,
+    )
+    scrollPosRef.current = { top: element.scrollTop, left: element.scrollLeft }
+  }, [displayWidth, layout, pageBands, pages, rotation])
+
+  // Clear any unconsumed jump anchor when goToPage did not alter displayWidth
+  // (e.g. same-orientation page jump in fit-page mode).
+  useEffect(() => {
+    pendingJumpAnchorRef.current = null
+  }, [currentPage])
 
   const selectedText = selectedAnnotId
     ? annotations.find((record): record is PdfTextAnnotationRecord => (

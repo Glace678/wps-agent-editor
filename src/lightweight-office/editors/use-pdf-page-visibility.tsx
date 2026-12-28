@@ -169,6 +169,11 @@ export function shouldUpdateTextViewport(
   return Math.abs(nextTop - previous.top) >= hysteresis
 }
 
+export interface PdfAnchoredPageLock {
+  pageNumber: number
+  scrollTop: number
+}
+
 interface PdfPageVisibilityOptions {
   scrollRef: React.RefObject<HTMLDivElement>
   pages: PdfPageInfo[]
@@ -181,11 +186,12 @@ interface PdfPageVisibilityOptions {
   viewportHeight: number
   layout: string
   rotation: number
+  anchoredPageRef?: React.MutableRefObject<PdfAnchoredPageLock | null>
 }
 
 export function usePdfPageVisibility({
     scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
-    viewportHeight, layout, rotation
+    viewportHeight, layout, rotation, anchoredPageRef
 }: PdfPageVisibilityOptions) {
   useEffect(() => {
     const element = scrollRef.current
@@ -207,7 +213,15 @@ export function usePdfPageVisibility({
         currentPageRef.current - 1,
         pages.length,
       )
-      const pageNumber = nearest + 1
+      let pageNumber = nearest + 1
+      const anchored = anchoredPageRef?.current ?? null
+      if (anchored) {
+        if (Math.abs(viewTop - anchored.scrollTop) <= 2) {
+          pageNumber = Math.min(Math.max(anchored.pageNumber, 1), pages.length)
+        } else if (anchoredPageRef) {
+          anchoredPageRef.current = null
+        }
+      }
       if (pageNumber !== currentPageRef.current) {
         currentPageRef.current = pageNumber
         setCurrentPage(pageNumber)

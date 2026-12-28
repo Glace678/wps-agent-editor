@@ -15,6 +15,13 @@ const PDF_ZOOM_STEP = 0.1
 
 export type PdfViewportState = Pick<PdfViewStateSnapshot, 'zoom' | 'layout' | 'fitMode'>
 
+export interface PdfGoToPageEvent {
+  pageNumber: number
+  previousPage: number
+  fitMode: PdfFitMode
+  targetScrollTop: number
+}
+
 interface Viewport {
   scrollRef: RefObject<HTMLDivElement>
   pages: PdfPageInfo[]
@@ -23,6 +30,7 @@ interface Viewport {
   setCurrentPage: (page: number) => void
   rotation: PdfRotation
   initialViewport?: PdfViewportState | null
+  onGoToPage?: (event: PdfGoToPageEvent) => void
 }
 
 function normalizePdfZoom(value: number): number {
@@ -37,6 +45,7 @@ export function usePdfViewport({
   setCurrentPage,
   rotation,
   initialViewport,
+  onGoToPage,
 }: Viewport) {
   const [zoom, setZoom] = useState<number>(() =>
     normalizePdfZoom(initialViewport?.zoom ?? DEFAULT_PDF_ZOOM),
@@ -171,10 +180,18 @@ export function usePdfViewport({
     const page = el.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
     if (!page) return
     const top = page.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
+    const targetScrollTop = Math.max(0, top - PAGE_GAP)
+    const previousPage = currentPageRef.current
     currentPageRef.current = pageNumber
-    el.scrollTo({ top: Math.max(0, top - PAGE_GAP) })
+    onGoToPage?.({
+      pageNumber,
+      previousPage,
+      fitMode: fitModeRef.current,
+      targetScrollTop,
+    })
+    el.scrollTo({ top: targetScrollTop })
     setCurrentPage(pageNumber)
-  }, [currentPageRef, pages.length, scrollRef, setCurrentPage])
+  }, [currentPageRef, onGoToPage, pages.length, scrollRef, setCurrentPage])
 
   return {
     zoom,
