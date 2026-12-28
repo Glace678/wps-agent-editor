@@ -261,6 +261,12 @@ function createTerminalHarness() {
     if (specifier === 'lucide-react') return { Plus: () => null, X: () => null }
     if (specifier === '@/components/ui/button') return { Button: () => null }
     if (specifier === '@/lib/i18n/runtime') return { useTranslation: () => ({ t: (k) => k }) }
+    if (specifier === '@/lib/window-events') {
+      return {
+        isWindowEffectivelyHidden: () => false,
+        subscribeWindowOccluded: () => () => {},
+      }
+    }
     throw new Error(`Unexpected require: ${specifier}`)
   }
 
