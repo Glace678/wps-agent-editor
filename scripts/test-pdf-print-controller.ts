@@ -16,6 +16,7 @@ import {
   type PdfPrintProgress,
 } from '../src/lightweight-office/pdf-print'
 import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -432,7 +433,63 @@ async function main() {
     }
   }
 
-  // 6b. Page limit guard rejects documents exceeding maxPages without rendering or mounting DOM
+  // 6b. Listener-leak guard (cherry-picked from PR #403): focus & visibilitychange listeners detach on cleanup/dispose
+  {
+    let activeFocusListeners = 0
+    let activeVisibilityListeners = 0
+    const origWinAdd = dom.window.addEventListener.bind(dom.window)
+    const origWinRemove = dom.window.removeEventListener.bind(dom.window)
+    const origDocAdd = dom.window.document.addEventListener.bind(dom.window.document)
+    const origDocRemove = dom.window.document.removeEventListener.bind(dom.window.document)
+    dom.window.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'focus') activeFocusListeners += 1
+      return origWinAdd(type, listener, opts)
+    }) as typeof dom.window.addEventListener
+    dom.window.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+      if (type === 'focus') activeFocusListeners -= 1
+      return origWinRemove(type, listener, opts)
+    }) as typeof dom.window.removeEventListener
+    dom.window.document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'visibilitychange') activeVisibilityListeners += 1
+      return origDocAdd(type, listener, opts)
+    }) as typeof dom.window.document.addEventListener
+    dom.window.document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+      if (type === 'visibilitychange') activeVisibilityListeners -= 1
+      return origDocRemove(type, listener, opts)
+    }) as typeof dom.window.document.removeEventListener
+    const leakController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.3),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => [{ index: 0, width: 612, height: 792 }],
+      getRotation: () => 0,
+      createObjectURL: () => 'blob:leak-check',
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+    try {
+      assert.equal(await leakController.prepareAndPrint(), true)
+      leakController.cleanupAfterPrint()
+      assert.equal(activeFocusListeners, 0, 'focus listener must be removed after cleanup')
+      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must be removed after cleanup')
+    } finally {
+      leakController.dispose()
+      dom.window.addEventListener = origWinAdd
+      dom.window.removeEventListener = origWinRemove
+      dom.window.document.addEventListener = origDocAdd
+      dom.window.document.removeEventListener = origDocRemove
+    }
+    assert.equal(activeFocusListeners, 0)
+    assert.equal(activeVisibilityListeners, 0)
+  }
+
+  // 6c. Page limit guard rejects documents exceeding maxPages without rendering or mounting DOM
   {
     assert.equal(MAX_PRINT_PAGES, 450)
     const pages: PdfPageInfo[] = [
@@ -482,7 +539,6 @@ async function main() {
     } finally {
       controller.dispose()
     }
-
     // Invalid maxPages (<= 0 or non-finite) must fall back to default MAX_PRINT_PAGES
     for (const invalidMaxPages of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
       let fallbackPrintCalls = 0
@@ -516,7 +572,7 @@ async function main() {
     }
   }
 
-  // 6c. Batched image decoding bounds concurrency and aborts cleanly on cancellation between batches
+  // 6d. Batched image decoding bounds concurrency and aborts cleanly on cancellation between batches
   {
     const pages: PdfPageInfo[] = Array.from({ length: 12 }, (_, index) => ({
       index,
@@ -608,6 +664,54 @@ async function main() {
       assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
     } finally {
       cancelController.dispose()
+    }
+  }
+
+  // 6e. canPrint() returning false blocks print before rendering and reports print-not-permitted
+  {
+    const pages: PdfPageInfo[] = [{ index: 0, width: 612, height: 792 }]
+    let renderCalls = 0
+    let printCalls = 0
+    const receivedErrors: unknown[] = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => {
+          renderCalls += 1
+          return {
+            pageIndex,
+            width: targetWidth,
+            height: Math.round(targetWidth * 1.29),
+            png: new Uint8Array([pageIndex]).buffer,
+          }
+        },
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      canPrint: () => false,
+      onError: (err) => receivedErrors.push(err),
+      createObjectURL: () => 'blob:no-print',
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => {
+        printCalls += 1
+      },
+    })
+
+    try {
+      const ok = await controller.prepareAndPrint()
+      assert.equal(ok, false, 'prepareAndPrint must return false when canPrint() is false')
+      assert.equal(renderCalls, 0, 'client.render must not be called when printing is forbidden')
+      assert.equal(printCalls, 0, 'window.print must not be called when printing is forbidden')
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(controller.isPrinting(), false)
+      assert.equal(receivedErrors.length, 1, 'onError must be invoked once when printing is forbidden')
+      assert.ok(
+        receivedErrors[0] instanceof MuPdfClientError && receivedErrors[0].code === 'print-not-permitted',
+        'onError must receive MuPdfClientError with code print-not-permitted',
+      )
+    } finally {
+      controller.dispose()
     }
   }
 
