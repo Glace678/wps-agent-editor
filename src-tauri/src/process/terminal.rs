@@ -324,6 +324,7 @@ pub fn start(
     cwd: PathBuf,
     cols: u16,
     rows: u16,
+    captured_epoch: u64,
 ) -> AppResult<TerminalStartResult> {
     let id = normalize_session_id(&requested_id)?;
     let label = window.label().to_owned();
@@ -429,39 +430,14 @@ pub fn start(
         events,
     });
 
-    // One critical section: duplicate check, quota check and the insert all
-    // happen under the same lock. The loser of a same-key race never reaches
-    // the registry, so it cannot occupy the 16-session quota until the 8 h
-    // reaper comes along.
-    let inserted = {
-        let mut active = sessions().lock();
-        if active.contains_key(&session_key) {
-            Err(AppError::new(
-                codes::SESSION_ALREADY_ACTIVE,
-                "A terminal session with this id is already active",
-            ))
-        } else if active.len() >= MAX_SESSIONS_GLOBAL
-            || active
-                .values()
-                .filter(|existing| existing.window_label == label)
-                .count()
-                >= MAX_SESSIONS_PER_WINDOW
-        {
-            Err(AppError::new(
-                codes::SESSION_LIMIT,
-                "Too many terminal sessions are active",
-            ))
-        } else {
-            active.insert(session_key, session.clone());
-            reaper_condvar().notify_one();
-            Ok(())
-        }
-    };
-    if let Err(error) = inserted {
-        // Roll back the spawned child; the reader thread was never started and
-        // nothing was registered, so no quota is leaked.
-        stop_session(&session);
-        return Err(error);
+    // One critical section: lifecycle epoch fence, duplicate check, quota check
+    // and the insert all happen under the same lock. A stale/revoked window or
+    // loser of a same-key race never reaches the registry, so no child or quota
+    // slot is leaked.
+    {
+        use tauri::Manager;
+        let state = window.state::<crate::state::AppState>();
+        register_session_or_rollback(session_key, &session, state.inner(), captured_epoch)?;
     }
     // Parent-death binding (wps_02 D-3). Windows: assign into the kill-on-close
     // job. Unix: record the group leader so a crashed instance is reaped next startup.
@@ -493,6 +469,50 @@ pub fn start(
     }
     ensure_reaper();
     Ok(start_result(&session))
+}
+
+fn register_session_or_rollback(
+    session_key: String,
+    session: &Arc<TerminalSession>,
+    state: &crate::state::AppState,
+    captured_epoch: u64,
+) -> AppResult<()> {
+    let inserted = {
+        let mut active = sessions().lock();
+        if !state.is_window_epoch_current(&session.window_label, captured_epoch) {
+            Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed during terminal startup",
+            ))
+        } else if active.contains_key(&session_key) {
+            Err(AppError::new(
+                codes::SESSION_ALREADY_ACTIVE,
+                "A terminal session with this id is already active",
+            ))
+        } else if active.len() >= MAX_SESSIONS_GLOBAL
+            || active
+                .values()
+                .filter(|existing| existing.window_label == session.window_label)
+                .count()
+                >= MAX_SESSIONS_PER_WINDOW
+        {
+            Err(AppError::new(
+                codes::SESSION_LIMIT,
+                "Too many terminal sessions are active",
+            ))
+        } else {
+            active.insert(session_key, session.clone());
+            reaper_condvar().notify_one();
+            Ok(())
+        }
+    };
+    if let Err(error) = inserted {
+        // Roll back the spawned child; the reader thread was never started and
+        // nothing was registered, so no quota is leaked.
+        stop_session(session);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn write(window: &WebviewWindow, session_id: &str, data: String) -> AppResult<()> {
@@ -596,7 +616,7 @@ pub fn kill_window(window_label: &str) -> usize {
 }
 
 #[cfg(test)]
-pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
+fn build_test_session(window_label: &str, session_id: &str) -> Arc<TerminalSession> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -624,7 +644,7 @@ pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
     drop(pair.slave);
     let pid = child.process_id();
     let (write_requests, _write_rx) = mpsc::sync_channel(1);
-    let session = Arc::new(TerminalSession {
+    Arc::new(TerminalSession {
         id: session_id.to_owned(),
         window_label: window_label.to_owned(),
         cwd: std::env::temp_dir(),
@@ -641,7 +661,12 @@ pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
         reader_wake: Mutex::new(None),
         started: Instant::now(),
         events: Channel::new(|_| Ok(())),
-    });
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
+    let session = build_test_session(window_label, session_id);
     sessions()
         .lock()
         .insert(key(window_label, session_id), session);
@@ -1553,6 +1578,115 @@ mod tests {
                 "expected no -l flag on non-macOS for {non_posix}"
             );
         }
+    }
+
+    #[test]
+    fn start_fenced_by_cleanup_window_runtime_rolls_back_child_and_leaves_registry_empty() {
+        use std::sync::Barrier;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            crate::state::AppState::for_test(
+                temp.path().join("app-data"),
+                temp.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        let label = "term-fence-reload-race";
+        let session_id = "term-reload-1";
+        let captured_epoch = state.current_window_epoch(label).unwrap();
+        assert_eq!(captured_epoch, 0);
+
+        let spawned_barrier = Arc::new(Barrier::new(2));
+        let release_barrier = Arc::new(Barrier::new(2));
+
+        let worker_state = Arc::clone(&state);
+        let worker_spawned = Arc::clone(&spawned_barrier);
+        let worker_release = Arc::clone(&release_barrier);
+        let worker = std::thread::spawn(move || {
+            let session = build_test_session(label, session_id);
+            worker_spawned.wait();
+            worker_release.wait();
+            let result = register_session_or_rollback(
+                key(label, session_id),
+                &session,
+                &worker_state,
+                captured_epoch,
+            );
+            (result, session)
+        });
+
+        spawned_barrier.wait();
+        state.cleanup_window_runtime(label);
+        release_barrier.wait();
+
+        let (result, session) = worker.join().unwrap();
+        let err = result.expect_err("stale terminal startup must be rejected after reload");
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(
+            err.message,
+            "window reloaded or closed during terminal startup"
+        );
+        assert_eq!(active_session_count_for_window(label), 0);
+        assert!(session.stopping.load(Ordering::SeqCst));
+        assert!(
+            session.child.lock().try_wait().unwrap().is_some(),
+            "fenced terminal child process must be terminated and reaped"
+        );
+    }
+
+    #[test]
+    fn start_fenced_by_revoke_window_rolls_back_child_and_preserves_quota() {
+        use std::sync::Barrier;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            crate::state::AppState::for_test(
+                temp.path().join("app-data"),
+                temp.path().to_path_buf(),
+            )
+            .unwrap(),
+        );
+        let label = "term-fence-revoke-race";
+        let session_id = "term-revoke-1";
+        let captured_epoch = state.current_window_epoch(label).unwrap();
+
+        let spawned_barrier = Arc::new(Barrier::new(2));
+        let release_barrier = Arc::new(Barrier::new(2));
+
+        let worker_state = Arc::clone(&state);
+        let worker_spawned = Arc::clone(&spawned_barrier);
+        let worker_release = Arc::clone(&release_barrier);
+        let worker = std::thread::spawn(move || {
+            let session = build_test_session(label, session_id);
+            worker_spawned.wait();
+            worker_release.wait();
+            let result = register_session_or_rollback(
+                key(label, session_id),
+                &session,
+                &worker_state,
+                captured_epoch,
+            );
+            (result, session)
+        });
+
+        spawned_barrier.wait();
+        state.revoke_window(label);
+        release_barrier.wait();
+
+        let (result, session) = worker.join().unwrap();
+        let err = result.expect_err("terminal startup must be rejected after window destruction");
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(active_session_count_for_window(label), 0);
+        assert!(session.stopping.load(Ordering::SeqCst));
+        assert!(
+            session.child.lock().try_wait().unwrap().is_some(),
+            "fenced terminal child process must be terminated and reaped"
+        );
+        assert_eq!(
+            state.current_window_epoch(label).unwrap_err().code,
+            codes::CANCELLED
+        );
     }
 }
 

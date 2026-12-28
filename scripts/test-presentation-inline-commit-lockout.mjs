@@ -266,7 +266,8 @@ async function testCrossSlideBusyAndPresentingFailureCleansUpHiddenDraft() {
       },
     })
 
-    // 1. Switch slide while editBusy is true -> commit returns false early, hidden draft must be cleared
+    // 1. Switch slide while editBusy is true -> commit enqueues executeEditOperation (no editBusy early bailout),
+    //    and because executeEditOperation returns null here, the failed hidden draft is still cleaned up.
     await harness.clickSlideAt(100, 80)
     await harness.act(async () => {
       harness.getField().change('Dirty while busy')
@@ -274,7 +275,8 @@ async function testCrossSlideBusyAndPresentingFailureCleansUpHiddenDraft() {
     await harness.render({ currentSlide: 1, editBusy: true })
     await harness.render({ editBusy: false })
 
-    assert.equal(harness.getField().hasDraft(), false, 'hidden draft after busy slide switch must be cleared')
+    assert.equal(ops.length, 1, 'switching slides while editBusy is true must enqueue commit instead of dropping early')
+    assert.equal(harness.getField().hasDraft(), false, 'hidden draft after busy slide switch failure must be cleared')
     await harness.clickSlideAt(100, 80)
     const slide1Textarea = harness.getContainer().querySelector('textarea')
     assert.ok(slide1Textarea, 'new slide shape must be editable after busy slide switch')
@@ -285,7 +287,7 @@ async function testCrossSlideBusyAndPresentingFailureCleansUpHiddenDraft() {
       harness.getField().change('Dirty before presenting')
     })
     await harness.render({ isPresenting: true })
-    assert.equal(ops.length, 1, 'starting presentation should attempt commit once')
+    assert.equal(ops.length, 2, 'starting presentation should attempt commit once')
     assert.equal(harness.getField().hasDraft(), false, 'hidden draft after failed presentation commit must be cleared')
 
     await harness.render({ isPresenting: false })

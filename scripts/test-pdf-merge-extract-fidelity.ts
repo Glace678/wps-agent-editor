@@ -7,7 +7,7 @@ import {
   type OpenDocumentState,
 } from '../src/lightweight-office/pdf/mupdf-engine'
 import { listAnnotations, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { extractPages, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractPages, extractPagesFromBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import {
   createImageAnnotation,
   deleteAnnotation,
@@ -631,12 +631,123 @@ function testEncryptedExtractPagesFidelity(): void {
   }
 }
 
+function testEphemeralExtractPagesFidelity(): void {
+  // 1. Unencrypted PDF with unsaved edits: deferred snapshot + extractPagesFromBuffer matches in-worker fidelity.
+  {
+    const source = buildRichAnnotatedSourcePdf()
+    const state = openState(source.pdfBytes, 'extract-ephemeral-unencrypted')
+    state.documentByteLength = source.pdfBytes.byteLength
+    try {
+      // Below threshold stays in-worker.
+      const inlineExport = extractPages(state, [0], { ephemeralThresholdBytes: source.pdfBytes.byteLength + 1024 })
+      assert.equal(inlineExport.needsEphemeralExtract, undefined, 'below-threshold extractPages must stay in-worker')
+
+      // Above threshold defers snapshot without mutating live journal.
+      const journalBefore = state.document.getJournal()
+      const deferred = extractPages(state, [0], { ephemeralThresholdBytes: source.pdfBytes.byteLength })
+      assert.equal(deferred.needsEphemeralExtract, true, 'at/above-threshold extractPages must defer to ephemeral worker')
+      assert.equal(deferred.encrypted, undefined)
+      assert.deepEqual(state.document.getJournal(), journalBefore, 'deferred extractPages must not mutate live journal')
+
+      const exported = extractPagesFromBuffer(deferred.data, [0])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(exported.data)))
+        assert.equal(reopened.needsPassword(), false)
+        assert.equal(reopened.countPages(), 1)
+        const page0Info = inspectPageAnnotations(reopened, 0)
+        assert.equal(page0Info.annotCount, 4, 'ephemeral extracted page must retain all 4 annotations')
+        assert.ok(page0Info.contents.includes('WAE FreeText Note'))
+        assert.ok(page0Info.contents.includes('中文正文替换内容'))
+        assert.ok(page0Info.contents.includes('Standard Sticky Note'))
+        assert.equal(
+          pageHasDarkPixelsInRect(reopened, 0, source.bodyReplaceRect),
+          true,
+          'ephemeral extracted page must render CJK body-text replacement',
+        )
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // 2. Encrypted AES-256 user-password PDF with unsaved edits: fail-closed on wrong password, preserves encryption on right password.
+  {
+    const userPwd = crypto.randomUUID()
+    const ownerPwd = crypto.randomUUID()
+    const encryptedBytes = createMultiPagePdf(
+      ['Eph Secret 0', 'Eph Secret 1', 'Eph Secret 2'],
+      `encrypt=aes-256,user-password=${userPwd},owner-password=${ownerPwd},permissions=52`,
+    )
+    const state = openState(encryptedBytes, 'extract-ephemeral-aes256', { userPwd })
+    state.documentByteLength = encryptedBytes.byteLength
+    try {
+      withOperation(state, 'Annotate encrypted pages for ephemeral extract', () => {
+        upsertTextAnnotation(state, makeTextRecord(2, 'Ephemeral Encrypted Note P2'))
+      })
+      const deferred = extractPages(state, [2, 0], { ephemeralThresholdBytes: 0 })
+      assert.equal(deferred.needsEphemeralExtract, true)
+      assert.equal(deferred.encrypted, true)
+
+      assert.throws(
+        () => extractPagesFromBuffer(deferred.data, [2, 0], { encrypted: true, password: crypto.randomUUID() }),
+        (err: unknown) => err instanceof PdfWorkerError && err.code === 'password-required',
+        'wrong password on ephemeral encrypted extract must fail closed',
+      )
+
+      const exported = extractPagesFromBuffer(deferred.data, [2, 0], { encrypted: true, password: userPwd })
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(exported.data)))
+        assert.equal(reopened.needsPassword(), true, 'ephemeral AES-256 export must still require user password')
+        assert.ok(reopened.authenticatePassword(userPwd) > 0)
+        assert.equal(reopened.countPages(), 2)
+        const p0Text = own(own(reopened.loadPage(0)).toStructuredText('')).asText()
+        const p1Text = own(own(reopened.loadPage(1)).toStructuredText('')).asText()
+        assert.ok(p0Text.includes('Eph Secret 2'))
+        assert.ok(p1Text.includes('Eph Secret 0'))
+        const p0Annots = inspectPageAnnotations(reopened, 0)
+        assert.ok(p0Annots.contents.includes('Ephemeral Encrypted Note P2'))
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // 3. Owner-password-only encrypted PDF works via ephemeral path without a user password.
+  {
+    const ownerPwd = crypto.randomUUID()
+    const ownerOnlyBytes = createMultiPagePdf(
+      ['Eph Owner 0', 'Eph Owner 1'],
+      `encrypt=aes-256,owner-password=${ownerPwd},permissions=52`,
+    )
+    const state = openState(ownerOnlyBytes, 'extract-ephemeral-owner-only', { ownerPasswordOnly: true })
+    state.documentByteLength = ownerOnlyBytes.byteLength
+    try {
+      const deferred = extractPages(state, [1], { ephemeralThresholdBytes: 0 })
+      assert.equal(deferred.needsEphemeralExtract, true)
+      assert.equal(deferred.encrypted, true)
+      const exported = extractPagesFromBuffer(deferred.data, [1], { encrypted: true })
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(exported.data)))
+        assert.equal(reopened.needsPassword(), false)
+        const enc = reopened.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+        assert.ok(enc && enc !== 'none', 'owner-only ephemeral export must preserve encryption')
+        assert.equal(reopened.countPages(), 1)
+        const p0Text = own(own(reopened.loadPage(0)).toStructuredText('')).asText()
+        assert.ok(p0Text.includes('Eph Owner 1'))
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
   testSelfMergeUuidDeduplication()
   testUnencryptedExtractPagesFidelity()
   testEncryptedExtractPagesFidelity()
+  testEphemeralExtractPagesFidelity()
   console.log('PDF merge/extract annotation & encryption fidelity tests passed.')
 }
 
