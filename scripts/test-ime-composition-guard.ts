@@ -27,8 +27,11 @@ function stripJsComments(source: string): string {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-// All 17 directly guarded keyboard handler modules and their minimum required `isImeComposing(` call counts.
-// (`PresentationEditDialog.tsx` delegates Escape handling to `useModalDialog`, audited below.)
+// All 19 directly guarded keyboard handler modules and their minimum required `isImeComposing(` call counts.
+// (`PresentationEditDialog.tsx` delegates Escape handling to `useModalDialog`,
+// `AgentProviderPicker.tsx` / `CollaborationConfigDialog.tsx` delegate search ArrowDown to
+// `usePopover().keyboard.onSearchKeyDown`, and `DocumentZoom.tsx` no longer attaches a keydown
+// listener because zoom chords route through `useGlobalOfficeShortcutListener.ts`, all audited below.)
 const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
   // 8 previously unprotected text-input handler modules
   { file: 'src/lightweight-office/editors/CodeEditor.tsx', minCalls: 2 },
@@ -40,25 +43,29 @@ const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
   { file: 'src/lightweight-office/editors/PresentationInlineField.tsx', minCalls: 1 },
   { file: 'src/components/layout/panel/DebugConsoleView.tsx', minCalls: 1 },
 
-  // 5 previously unprotected shared dialog, popover, status-bar, and shortcut handler modules
+  // 4 previously unprotected shared dialog, popover, status-bar, and shortcut handler modules
   { file: 'src/lib/use-modal-dialog.ts', minCalls: 1 },
-  { file: 'src/hooks/use-popover.ts', minCalls: 2 },
+  { file: 'src/hooks/use-popover.ts', minCalls: 3 },
   { file: 'src/lightweight-office/editors/use-pdf-shortcuts.ts', minCalls: 2 },
   { file: 'src/lightweight-office/components/WordViewStatusBar.tsx', minCalls: 3 },
-  { file: 'src/components/layout/modules/DocumentZoom.tsx', minCalls: 1 },
 
   // 4 already-guarded baseline modules aligned to shared isImeComposing
   { file: 'src/lib/office-shortcuts/useGlobalOfficeShortcutListener.ts', minCalls: 1 },
   { file: 'src/lightweight-office/editors/WordEditor.tsx', minCalls: 1 },
   { file: 'src/lightweight-office/components/SaveConfirmDialog.tsx', minCalls: 1 },
   { file: 'src/components/agent/AgentChat.tsx', minCalls: 1 },
+
+  // 3 Round-2 audited local input and picker modules
+  { file: 'src/lightweight-office/word-font-size-input.ts', minCalls: 1 },
+  { file: 'src/components/agent/AgentModelPicker.tsx', minCalls: 2 },
+  { file: 'src/lightweight-office/editors/text-editor/dialogs/GoToLineDialog.tsx', minCalls: 1 },
 ]
 
 // --- 1. Structural assertions across all audited modules ---
 const IME_IMPORT_PATTERN = /import\s*\{[^}]*\bisImeComposing\b[^}]*\}\s*from\s*['"](?:@\/lib\/ime|\.\.?\/ime)['"]/
 const IME_CALL_PATTERN = /\bisImeComposing\s*\(/g
 
-assert.equal(AUDITED_MODULES.length, 17, 'Expected all 17 directly guarded keyboard handler modules to be tracked')
+assert.equal(AUDITED_MODULES.length, 19, 'Expected all 19 directly guarded keyboard handler modules to be tracked')
 
 // PresentationEditDialog delegates Escape handling to useModalDialog (which guards Escape via isImeComposing).
 const presentationEditDialogSource = stripJsComments(
@@ -69,6 +76,19 @@ assert.match(
   /\buseModalDialog\b|\bisImeComposing\s*\(/,
   'PresentationEditDialog.tsx must guard Escape via useModalDialog or isImeComposing',
 )
+
+// AgentProviderPicker and CollaborationConfigDialog delegate search ArrowDown to usePopover().keyboard.onSearchKeyDown.
+for (const delegatedFile of [
+  'src/components/agent/AgentProviderPicker.tsx',
+  'src/components/agent/CollaborationConfigDialog.tsx',
+]) {
+  const source = stripJsComments(fs.readFileSync(path.join(root, delegatedFile), 'utf8'))
+  assert.match(
+    source,
+    /onKeyDown=\{keyboard\.onSearchKeyDown\}/,
+    `${delegatedFile} must wire search input onKeyDown to keyboard.onSearchKeyDown`,
+  )
+}
 
 for (const { file, minCalls } of AUDITED_MODULES) {
   const fullPath = path.join(root, file)
@@ -162,9 +182,17 @@ try {
   assert.equal(isImeComposing(makeKeyEvent({ key: 'Tab', isComposing: false, keyCode: 9 })), true)
   assert.equal(isImeComposing(makeKeyEvent({ key: 'Backspace', isComposing: false, keyCode: 8 })), true)
 
-  // End IME composition and capture timestamp.
-  input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
-  const endAt = Date.now()
+  // End IME composition at a deterministic timestamp so exact grace-window
+  // boundary assertions cannot flake if Date.now() ticks by 1ms between
+  // compositionend and the next line.
+  const endAt = 1_700_000_000_000
+  const originalDateNow = Date.now
+  Date.now = () => endAt
+  try {
+    input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
+  } finally {
+    Date.now = originalDateNow
+  }
 
   // Within Safari / WKWebView grace window: trailing Enter / Escape are guarded.
   assert.equal(IME_COMPOSITION_END_GRACE_MS >= 30 && IME_COMPOSITION_END_GRACE_MS <= 50, true)
@@ -197,4 +225,4 @@ try {
   dom.window.close()
 }
 
-console.log('PASS test-ime-composition-guard (18/18 audited modules + unit tests)')
+console.log('PASS test-ime-composition-guard (22/22 audited modules + unit tests)')

@@ -410,10 +410,10 @@ index 6e2a78c..af75d25 100644
  
    return result;
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
-index 9f98237..bfa1210 100644
+index 9f98237..1ef081b 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
-@@ -74,13 +74,13 @@
+@@ -74,14 +74,15 @@
  */
  
  /* addresses */
@@ -430,9 +430,11 @@ index 9f98237..bfa1210 100644
 +var MIXED_CELL_ROW = new RegExp("^(?:".concat(sheetNameRegexp, ")?(?:[A-Za-z]*[$][0-9]+)"), "u");
 +var RELATIVE_CELL = new RegExp("^(?:".concat(sheetNameRegexp, ")?(?:(?:[A-Za-z]+[0-9]*)|(?:[A-Za-z]*[0-9]+))(?!\\d)(?!\\.)"), "u");
  var NUMONLY = /^(?:[0-9]+$)/;
++var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;
  var stackCache;
  
-@@ -275,21 +275,33 @@ var parser = {
+ var o = function o(k, v, _o, l) {
+@@ -275,21 +276,33 @@ var parser = {
          break;
  
        case 19:
@@ -459,21 +461,32 @@ index 9f98237..bfa1210 100644
 -        var n1 = yy.toNumber($$[$0]);
 -        this.$ = n1;
 +        var err20 = yy.toFormulaError ? yy.toFormulaError($$[$0]) : $$[$0] instanceof Error ? $$[$0] : null;
- 
--        if (isNaN(this.$)) {
--          this.$ = 0;
++
 +        if (err20) {
 +          this.$ = err20;
 +        } else {
 +          var n1 = yy.toNumber($$[$0]);
 +          this.$ = n1;
-+
+ 
+-        if (isNaN(this.$)) {
+-          this.$ = 0;
 +          if (isNaN(this.$)) {
 +            this.$ = 0;
 +          }
          }
  
          break;
+@@ -1529,6 +1542,10 @@ var lexer = function () {
+           break;
+ 
+         case 8:
++          if (BUILTIN_LITERAL.test(yy_.yytext)) {
++            return 31;
++          }
++
+           return 25;
+           break;
+ 
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/helper/cell.js b/node_modules/@fortune-sheet/formula-parser/es/helper/cell.js
 index cf6c632..53e1a97 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/helper/cell.js
@@ -518,7 +531,7 @@ index cf6c632..53e1a97 100644
      index: rowLabelToIndex(row),
      label: row,
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/parser.js b/node_modules/@fortune-sheet/formula-parser/es/parser.js
-index 132fba5..99ac650 100644
+index 132fba5..1322aa0 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/parser.js
 @@ -37,7 +37,7 @@ import evaluateByOperator from "./evaluate-by-operator/evaluate-by-operator";
@@ -538,7 +551,46 @@ index 132fba5..99ac650 100644
        throwError: function throwError(errorName) {
          return _this._throwError(errorName);
        },
-@@ -338,7 +339,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -165,6 +166,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_callVariable",
+     value: function _callVariable(name) {
+       var value = this.getVariable(name);
++
++      if (value === void 0 && typeof name === "string") {
++        var upperName = name.toUpperCase();
++
++        if (upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL") {
++          value = this.getVariable(upperName);
++        }
++      }
++
+       this.emit("callVariable", name, function (newValue) {
+         if (newValue !== void 0) {
+           value = newValue;
+@@ -254,6 +264,22 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+ 
+         return row.index + 1;
+       } else if ((row === null || row === void 0 ? void 0 : row.index) === -1) {
++        if (sheetName == null && !(column && column.isAbsolute) && !(row && row.isAbsolute)) {
++          var variableValue = this.getVariable(label);
++
++          if (variableValue === void 0 && typeof label === "string") {
++            var upperLabel = label.toUpperCase();
++
++            if (upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL") {
++              variableValue = this.getVariable(upperLabel);
++            }
++          }
++
++          if (variableValue !== void 0) {
++            return variableValue;
++          }
++        }
++
+         throw Error(ERROR_NAME);
+       }
+ 
+@@ -338,7 +364,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_throwError",
      value: function _throwError(errorName) {
        if (isErrorValid(errorName)) {
@@ -1003,10 +1055,10 @@ index 51fae85..32f28e7 100644
  
    return result;
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
-index 3b3c220..a9499b9 100644
+index 3b3c220..0afe470 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
-@@ -81,13 +81,13 @@ exports.Parser = Parser;
+@@ -81,14 +81,15 @@ exports.Parser = Parser;
  */
  
  /* addresses */
@@ -1023,9 +1075,11 @@ index 3b3c220..a9499b9 100644
 +var MIXED_CELL_ROW = new RegExp("^(?:".concat(sheetNameRegexp, ")?(?:[A-Za-z]*[$][0-9]+)"), "u");
 +var RELATIVE_CELL = new RegExp("^(?:".concat(sheetNameRegexp, ")?(?:(?:[A-Za-z]+[0-9]*)|(?:[A-Za-z]*[0-9]+))(?!\\d)(?!\\.)"), "u");
  var NUMONLY = /^(?:[0-9]+$)/;
++var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;
  var stackCache;
  
-@@ -282,21 +282,33 @@ var parser = {
+ var o = function o(k, v, _o, l) {
+@@ -282,21 +283,33 @@ var parser = {
          break;
  
        case 19:
@@ -1052,21 +1106,32 @@ index 3b3c220..a9499b9 100644
 -        var n1 = yy.toNumber($$[$0]);
 -        this.$ = n1;
 +        var err20 = yy.toFormulaError ? yy.toFormulaError($$[$0]) : $$[$0] instanceof Error ? $$[$0] : null;
- 
--        if (isNaN(this.$)) {
--          this.$ = 0;
++
 +        if (err20) {
 +          this.$ = err20;
 +        } else {
 +          var n1 = yy.toNumber($$[$0]);
 +          this.$ = n1;
-+
+ 
+-        if (isNaN(this.$)) {
+-          this.$ = 0;
 +          if (isNaN(this.$)) {
 +            this.$ = 0;
 +          }
          }
  
          break;
+@@ -1536,6 +1549,10 @@ var lexer = function () {
+           break;
+ 
+         case 8:
++          if (BUILTIN_LITERAL.test(yy_.yytext)) {
++            return 31;
++          }
++
+           return 25;
+           break;
+ 
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/helper/cell.js b/node_modules/@fortune-sheet/formula-parser/lib/helper/cell.js
 index a36ebdc..33c17ca 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/helper/cell.js
@@ -1111,7 +1176,7 @@ index a36ebdc..33c17ca 100644
      index: rowLabelToIndex(row),
      label: row,
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/parser.js b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
-index a028739..6466253 100644
+index a028739..51c1f52 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
 @@ -78,6 +78,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
@@ -1122,7 +1187,46 @@ index a028739..6466253 100644
        throwError: function throwError(errorName) {
          return _this._throwError(errorName);
        },
-@@ -357,7 +358,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -184,6 +185,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_callVariable",
+     value: function _callVariable(name) {
+       var value = this.getVariable(name);
++
++      if (value === void 0 && typeof name === "string") {
++        var upperName = name.toUpperCase();
++
++        if (upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL") {
++          value = this.getVariable(upperName);
++        }
++      }
++
+       this.emit("callVariable", name, function (newValue) {
+         if (newValue !== void 0) {
+           value = newValue;
+@@ -273,6 +283,22 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+ 
+         return row.index + 1;
+       } else if ((row === null || row === void 0 ? void 0 : row.index) === -1) {
++        if (sheetName == null && !(column && column.isAbsolute) && !(row && row.isAbsolute)) {
++          var variableValue = this.getVariable(label);
++
++          if (variableValue === void 0 && typeof label === "string") {
++            var upperLabel = label.toUpperCase();
++
++            if (upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL") {
++              variableValue = this.getVariable(upperLabel);
++            }
++          }
++
++          if (variableValue !== void 0) {
++            return variableValue;
++          }
++        }
++
+         throw Error(_error.ERROR_NAME);
+       }
+ 
+@@ -357,7 +383,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_throwError",
      value: function _throwError(errorName) {
        if ((0, _error.isValidStrict)(errorName)) {
