@@ -37,10 +37,10 @@ import {
   DEFAULT_SPREADSHEET_FONT_SIZE,
   csvBufferToSheets,
   sheetsToCsvBuffer,
-  sheetsToXlsxBuffer,
   xlsxBufferToSheetsWithMetadata,
   type XlsxWorkbookMetadata,
 } from '../utils/xlsx-convert'
+import { exportSheetsToXlsxBuffer } from '../utils/xlsx-export-worker-client'
 import {
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
@@ -1047,7 +1047,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       const writtenFingerprint = fingerprintExcelSheets(snapshot)
       let buffer: ArrayBuffer | null = isCsvTarget
         ? sheetsToCsvBuffer(snapshot)
-        : await sheetsToXlsxBuffer(
+        : await exportSheetsToXlsxBuffer(
             snapshot,
             workbookMetadataRef.current
               ? { workbookMetadata: workbookMetadataRef.current }
