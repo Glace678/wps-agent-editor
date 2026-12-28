@@ -32,6 +32,7 @@ import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraph
 import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
 import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
 import { createPdfWorkerTextFontHelpers } from '../src/lightweight-office/editors/use-pdf-worker-fonts'
+import { PDF_FONT_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import {
   createPdfBridgeAdapter,
   replacePdfBridgeText,
@@ -978,6 +979,128 @@ async function productionWorkerRoundTrip(): Promise<void> {
       client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
     ]), 'same-epoch FIFO render order')
     assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
+
+    // 5. Concurrent deletePages during chunked extractText must shrink page bounds and never repeat the last page.
+    const twentyFivePagePdf = withPdfHandles((own) => {
+      const outBuf = own(new module.Buffer())
+      const writer = own(new module.DocumentWriter(outBuf, 'pdf', 'compress'))
+      const helv = own(new module.Font('Helvetica'))
+      for (let i = 0; i < 25; i += 1) {
+        const dev = writer.beginPage([0, 0, 400, 500])
+        const txt = own(new module.Text())
+        txt.showString(helv, [12, 0, 0, -12, 40, 60], `UniquePageMarker${i + 1} End`)
+        dev.fillText(txt, module.Matrix.identity, module.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+        writer.endPage()
+      }
+      writer.close()
+      return Uint8Array.from(outBuf.asUint8Array())
+    })
+    const deleteTailIndices = Array.from({ length: 15 }, (_, idx) => idx + 10)
+    const countOccurrences = (haystack: string, needle: string): number => haystack.split(needle).length - 1
+
+    // 5a. Structured mode: concurrent extractText + deletePages(10..24) must include page 10 exactly once.
+    await deadline(client.open(twentyFivePagePdf.slice().buffer), 'open 25-page PDF for concurrent deletePages structured extractText')
+    const [concurrentStructured, deletedStructured] = await deadline(
+      Promise.all([client.extractText(), client.deletePages(deleteTailIndices)]),
+      'concurrent structured extractText + deletePages',
+    )
+    assert.equal(deletedStructured.pages?.length, 10)
+    assert.equal(
+      countOccurrences(concurrentStructured, 'UniquePageMarker10 End'),
+      1,
+      `expected page 10 exactly once in structured extractText, got:\n${concurrentStructured}`,
+    )
+    assert.ok(concurrentStructured.startsWith('[PDF Document: 10 pages]'), `expected 10-page header, got:\n${concurrentStructured.slice(0, 120)}`)
+    assert.equal(countOccurrences(concurrentStructured, 'UniquePageMarker11 End'), 0)
+
+    // 5b. Plain mode: concurrent extractText({ plain: true }) + deletePages(10..24) must include page 10 exactly once.
+    await deadline(client.open(twentyFivePagePdf.slice().buffer), 'open 25-page PDF for concurrent deletePages plain extractText')
+    const [concurrentPlain, deletedPlain] = await deadline(
+      Promise.all([client.extractText({ plain: true }), client.deletePages(deleteTailIndices)]),
+      'concurrent plain extractText + deletePages',
+    )
+    assert.equal(deletedPlain.pages?.length, 10)
+    assert.equal(
+      countOccurrences(concurrentPlain, 'UniquePageMarker10 End'),
+      1,
+      `expected page 10 exactly once in plain extractText, got:\n${concurrentPlain}`,
+    )
+    assert.equal(countOccurrences(concurrentPlain, 'UniquePageMarker11 End'), 0)
+
+    // 5c. Search mode: concurrent extractText({ search }) + deletePages(10..24) must not duplicate last-page match count.
+    await deadline(client.open(twentyFivePagePdf.slice().buffer), 'open 25-page PDF for concurrent deletePages search extractText')
+    const [concurrentSearch, deletedSearch] = await deadline(
+      Promise.all([client.extractText({ search: 'UniquePageMarker10' }), client.deletePages(deleteTailIndices)]),
+      'concurrent search extractText + deletePages',
+    )
+    assert.equal(deletedSearch.pages?.length, 10)
+    assert.ok(
+      concurrentSearch.startsWith('[PDF Search "UniquePageMarker10": 1 matching page(s) in pages 1-10 of 10]'),
+      `expected 1 matching page in 1-10 of 10, got:\n${concurrentSearch}`,
+    )
+    assert.equal(countOccurrences(concurrentSearch, 'UniquePageMarker10 End'), 1)
+
+    // 5d. Explicit out-of-bounds startPage > totalPages returns empty without re-scanning the last page.
+    const oobPlain = await deadline(client.extractText({ startPage: 15, plain: true }), 'out-of-bounds plain extractText')
+    assert.equal(oobPlain, '')
+    const oobStructured = await deadline(client.extractText({ startPage: 15 }), 'out-of-bounds structured extractText')
+    assert.equal(oobStructured, '[PDF Document: 0 pages of 10]')
+    const oobSearch = await deadline(client.extractText({ startPage: 15, search: 'UniquePageMarker10' }), 'out-of-bounds search extractText')
+    assert.equal(oobSearch, '[PDF Search "UniquePageMarker10": 0 matching page(s) in 0 pages of 10]')
+
+    // 6. cancelPageLinks evicts queued loadPageLinks outside keepPages, worker deduplicates
+    // same-page loadPageLinks, and loadTextLayer('high') runs ahead of backlogged loadPageLinks('high').
+    client.invalidateAllTextLayers()
+    const staleLinks0 = client.loadPageLinks(0, 'high')
+    const staleLinks1 = client.loadPageLinks(1, 'high')
+    const keptLinks2 = client.loadPageLinks(2, 'high')
+    client.cancelPageLinks({ keepPages: [2] })
+    await assert.rejects(staleLinks0, matchesCode('page-links-cancelled'))
+    await assert.rejects(staleLinks1, matchesCode('page-links-cancelled'))
+    assert.ok(Array.isArray(await deadline(keptLinks2, 'kept page 2 links')))
+    // Retrying a cancelled page must succeed without cache poisoning or worker degradation.
+    assert.ok(Array.isArray(await deadline(client.loadPageLinks(1, 'high'), 'retry cancelled page 1 links')))
+    assert.equal(client.isDegraded, false, 'cancelPageLinks must never degrade the worker')
+
+    // 5b. Worker-side deduplication for same (documentId, pageIndex) loadPageLinks in onmessage.
+    const dedupReq1Id = crypto.randomUUID()
+    const dedupReq2Id = crypto.randomUUID()
+    const dedupReplies = new Map<string, PdfWorkerResponse>()
+    let resolveDedupDone: (() => void) | undefined
+    const dedupDone = new Promise<void>((resolve) => { resolveDedupDone = resolve })
+    const dedupPort = {
+      respond(data: unknown) {
+        const msg = data as PdfWorkerResponse
+        if (msg.requestId === dedupReq1Id || msg.requestId === dedupReq2Id) {
+          dedupReplies.set(msg.requestId, msg)
+          if (dedupReplies.size === 2) resolveDedupDone?.()
+        }
+      },
+    } as unknown as WorkerPort
+    WorkerPort.receive?.({ type: 'loadPageLinks', requestId: dedupReq1Id, documentId: client.documentId, pageIndex: 0, priority: 'low' }, dedupPort)
+    WorkerPort.receive?.({ type: 'loadPageLinks', requestId: dedupReq2Id, documentId: client.documentId, pageIndex: 0, priority: 'high' }, dedupPort)
+    await deadline(dedupDone, 'worker loadPageLinks dedup')
+    const firstDedupReply = dedupReplies.get(dedupReq1Id)
+    const secondDedupReply = dedupReplies.get(dedupReq2Id)
+    assert.ok(firstDedupReply && !firstDedupReply.ok && firstDedupReply.error.code === 'page-links-cancelled',
+      `expected first duplicate loadPageLinks to be cancelled, got ${JSON.stringify(firstDedupReply)}`)
+    assert.ok(secondDedupReply && secondDedupReply.ok && Array.isArray(secondDedupReply.result),
+      `expected latest duplicate loadPageLinks to succeed, got ${JSON.stringify(secondDedupReply)}`)
+
+    // 5c. loadTextLayer('high') executes ahead of backlogged loadPageLinks('high').
+    client.invalidateAllTextLayers()
+    const linkVsTextOrder: string[] = []
+    await deadline(Promise.all([
+      client.loadPageLinks(0, 'high').then(() => { linkVsTextOrder.push('links-0') }),
+      client.loadPageLinks(1, 'high').then(() => { linkVsTextOrder.push('links-1') }),
+      client.loadPageLinks(2, 'high').then(() => { linkVsTextOrder.push('links-2') }),
+      client.loadTextLayer(2, 'high').then(() => { linkVsTextOrder.push('textLayer-2') }),
+    ]), 'loadTextLayer high ahead of loadPageLinks high')
+    assert.equal(
+      linkVsTextOrder[0],
+      'textLayer-2',
+      `expected loadTextLayer('high') ahead of backlogged loadPageLinks('high'), got ${linkVsTextOrder.join(' -> ')}`,
+    )
   } finally {
     // The actual worker owns one WASM document; close the protocol before
     // dropping the simulated ports so the live PDF handle is destroyed.
@@ -1090,6 +1213,43 @@ async function warmWorkerPoolAndFontLru(): Promise<void> {
   await assert.rejects(readFont('flaky'), /transient/)
   const recovered = await readFont('flaky')
   assert.equal(recovered.byteLength, 6, 'failed font read must not be cached')
+
+  // 5. Low/medium tier batch font preparation avoids LRU self-thrashing and post-eviction IPC reads.
+  const mib = 1024 * 1024
+  for (const tier of [
+    { name: 'low', budget: PDF_FONT_CACHE_BUDGETS.low, byteLen: 4 * mib },
+    { name: 'medium', budget: PDF_FONT_CACHE_BUDGETS.medium, byteLen: 18 * mib },
+  ] as const) {
+    let tierReads = 0
+    const tierReader = createCachedFontReader(async (fontId) => {
+      tierReads += 1
+      const buf = new Uint8Array(tier.byteLen)
+      buf[0] = fontId.charCodeAt(fontId.length - 1)
+      return buf
+    }, tier.budget)
+    const tierTransfer = createWorkerFontTransfer(tierReader)
+    const auxDesc = { fontId: `sys:tierAux-${tier.name}`, familyName: 'TierAux', faceIndex: 0, weight: 700, style: 'normal' as const }
+    const { withWorkerBatchTextFonts } = createPdfWorkerTextFontHelpers(tierTransfer, () => [auxDesc])
+    const owner = {}
+    const batchRecord: PdfTextAnnotationRecord = {
+      ...annotation,
+      id: `tier-batch-${tier.name}`,
+      font: { fontId: `sys:tierPrimary-${tier.name}`, familyName: 'TierPrimary', faceIndex: 0, weight: 400, style: 'normal' },
+    }
+    await withWorkerBatchTextFonts(owner, [batchRecord], async (bytesByFontId) => {
+      assert.equal(bytesByFontId.size, 2)
+    })
+    assert.equal(tierReads, 2, `${tier.name}: cold batch edit must read each custom font once`)
+
+    // Evict all idle frontend cache entries and repeat batch edit on same worker owner -> 0 IPC reads.
+    const evicted = tierReader.evictIdle(0, Date.now() + 1)
+    assert.ok(evicted >= 1)
+    assert.equal(tierReader.size, 0)
+    await withWorkerBatchTextFonts(owner, [batchRecord], async (bytesByFontId) => {
+      assert.equal(bytesByFontId.size, 0)
+    })
+    assert.equal(tierReads, 2, `${tier.name}: post-idle-eviction batch edit must not re-read installed fonts`)
+  }
 }
 
 async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
@@ -1104,13 +1264,21 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
     worker.reply(resolvedReq, { pageIndex: 0, lines: [{ text: 'page 0', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
     await resolvedPromise
 
+    const resolvedLinksPromise = client.loadPageLinks(0, 'high')
+    const resolvedLinksReq = worker.requests.at(-1)!
+    worker.reply(resolvedLinksReq, [{ kind: 'internal', rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 }, pageIndex: 1 }])
+    await resolvedLinksPromise
+
     const canceledRender = client.render(5, 300, 0, { priority: 'high', epoch: 1 })
     const canceledLayer = client.loadTextLayer(5, 'high')
+    const canceledLinks = client.loadPageLinks(5, 'high')
     client.cancelRenders({ keepPages: [20], minEpoch: 1 })
     client.cancelTextLayers({ pages: [0, 5] })
+    client.cancelPageLinks({ pages: [0, 5] })
 
     await assert.rejects(canceledRender, (err: unknown) => (err as { code?: string })?.code === 'render-superseded')
     await assert.rejects(canceledLayer, (err: unknown) => (err as { code?: string })?.code === 'text-layer-cancelled')
+    await assert.rejects(canceledLinks, (err: unknown) => (err as { code?: string })?.code === 'page-links-cancelled')
 
     mock.timers.tick(150_000)
     assert.equal(degradedEvents, 0, 'canceled requests must never degrade the worker')
@@ -1118,7 +1286,8 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
 
     const requestCountBefore = worker.requests.length
     assert.equal((await client.loadTextLayer(0)).lines[0]?.text, 'page 0')
-    assert.equal(worker.requests.length, requestCountBefore, 'already-resolved text layer should remain cached')
+    assert.equal((await client.loadPageLinks(0)).length, 1)
+    assert.equal(worker.requests.length, requestCountBefore, 'already-resolved text layer and page links should remain cached')
 
     const retryLayer = client.loadTextLayer(5, 'high')
     assert.equal(worker.requests.length, requestCountBefore + 1)
@@ -1126,6 +1295,13 @@ async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
     assert.equal(retryReq.type, 'loadTextLayer')
     worker.reply(retryReq, { pageIndex: 5, lines: [{ text: 'page 5 retry', x: 0, y: 0, width: 0.5, height: 0.1 }], paragraphs: [], images: [] })
     assert.equal((await retryLayer).lines[0]?.text, 'page 5 retry')
+
+    const retryLinks = client.loadPageLinks(5, 'high')
+    assert.equal(worker.requests.length, requestCountBefore + 2)
+    const retryLinksReq = worker.requests.at(-1)!
+    assert.equal(retryLinksReq.type, 'loadPageLinks')
+    worker.reply(retryLinksReq, [])
+    assert.deepEqual(await retryLinks, [])
   } finally {
     client.dispose()
     mock.timers.reset()
@@ -2047,6 +2223,169 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
   }
 }
 
+async function ephemeralExtractPagesWorkerLifecycleAndDispose(): Promise<void> {
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+  MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+  const originalWorker = globalThis.Worker
+  try {
+    // 1. Small/in-worker path: when live worker does not set needsEphemeralExtract, no ephemeral worker spawns.
+    const smallClient = new MuPdfWorkerClient('ephemeral-extract-small')
+    const smallLive = WorkerPort.latest!
+    try {
+      const smallPromise = smallClient.extractPages([0])
+      const smallReq = smallLive.requestAt(0)
+      assert.equal(smallReq.type, 'extractPages')
+      assert.deepEqual(smallReq.pageIndices, [0])
+      assert.equal(smallReq.ephemeralThresholdBytes, 0)
+      const directData = new TextEncoder().encode('%PDF-1.7\ndirect-extract').buffer
+      smallLive.reply(smallReq, { data: directData })
+      const smallRes = await deadline(smallPromise, 'small in-worker extractPages')
+      assert.equal(new TextDecoder().decode(smallRes.data), '%PDF-1.7\ndirect-extract')
+      assert.equal(WorkerPort.latest, smallLive, 'small extractPages must not spawn an ephemeral worker')
+    } finally {
+      smallClient.dispose()
+    }
+
+    // 2. Large document happy path: spawns ephemeral worker with extractPagesFromBuffer and terminates immediately.
+    const happyClient = new MuPdfWorkerClient('ephemeral-extract-happy')
+    const happyLive = WorkerPort.latest!
+    try {
+      const snapshotData = new TextEncoder().encode('%PDF-1.7\nfull-snapshot').buffer
+      const extractedData = new TextEncoder().encode('%PDF-1.7\nextracted-subset').buffer
+      const extractPromise = happyClient.extractPages([0, 2])
+      const extractReq = happyLive.requestAt(0)
+      assert.equal(extractReq.type, 'extractPages')
+      assert.deepEqual(extractReq.pageIndices, [0, 2])
+      happyLive.reply(extractReq, { data: snapshotData, needsEphemeralExtract: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const ephemeralWorker = WorkerPort.latest!
+      assert.notEqual(ephemeralWorker, happyLive, 'large extractPages must spawn an ephemeral worker')
+      const ephReq = ephemeralWorker.requestAt(0)
+      assert.equal(ephReq.type, 'extractPagesFromBuffer')
+      assert.deepEqual(ephReq.pageIndices, [0, 2])
+      assert.equal(ephReq.encrypted, undefined)
+      assert.equal(ephReq.password, undefined)
+      ephemeralWorker.reply(ephReq, { data: extractedData })
+      const result = await deadline(extractPromise, 'ephemeral happy-path extractPages')
+      assert.equal(new TextDecoder().decode(result.data), '%PDF-1.7\nextracted-subset')
+      assert.equal(result.needsEphemeralExtract, undefined)
+      assert.equal(ephemeralWorker.terminated, true, 'ephemeral extract worker must terminate immediately on success')
+      assert.equal(happyLive.terminated, false, 'resident worker must stay alive after ephemeral extract')
+    } finally {
+      happyClient.dispose()
+    }
+
+    // 3. Encrypted document forwards encrypted=true and unlocked password to ephemeral worker.
+    const encClient = new MuPdfWorkerClient('ephemeral-extract-encrypted')
+    const encLive = WorkerPort.latest!
+    const secretToken = crypto.randomUUID()
+    try {
+      const openPromise = encClient.open(pdfBytes())
+      encLive.reply(encLive.requestAt(0), {
+        ...openedResult(),
+        encrypted: true,
+        needsPassword: true,
+        canAnnotate: false,
+        pages: [],
+      })
+      await deadline(openPromise, 'open encrypted doc for extract')
+      const authPromise = encClient.authenticate(secretToken)
+      encLive.reply(encLive.requestAt(1), {
+        authenticated: true,
+        document: { ...openedResult(), encrypted: true, needsPassword: false },
+      })
+      await deadline(authPromise, 'authenticate encrypted doc for extract')
+
+      const encExtractPromise = encClient.extractPages([0])
+      const encReq = encLive.requestAt(2)
+      assert.equal(encReq.type, 'extractPages')
+      encLive.reply(encReq, { data: pdfBytes(), needsEphemeralExtract: true, encrypted: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const encEphemeral = WorkerPort.latest!
+      assert.notEqual(encEphemeral, encLive)
+      const encEphReq = encEphemeral.requestAt(0)
+      assert.equal(encEphReq.type, 'extractPagesFromBuffer')
+      assert.equal(encEphReq.encrypted, true)
+      assert.equal(encEphReq.password, secretToken)
+      const encOut = new TextEncoder().encode('%PDF-1.7\nencrypted-extracted').buffer
+      encEphemeral.reply(encEphReq, { data: encOut })
+      const encResult = await deadline(encExtractPromise, 'encrypted ephemeral extractPages')
+      assert.equal(new TextDecoder().decode(encResult.data), '%PDF-1.7\nencrypted-extracted')
+      assert.equal(encEphemeral.terminated, true, 'encrypted ephemeral extract worker must terminate immediately')
+    } finally {
+      encClient.dispose()
+    }
+
+    // 4. Ephemeral worker crash falls back to in-worker extractPages without threshold.
+    const crashClient = new MuPdfWorkerClient('ephemeral-extract-crash-fallback')
+    const crashLive = WorkerPort.latest!
+    try {
+      const crashExtract = crashClient.extractPages([1])
+      crashLive.reply(crashLive.requestAt(0), { data: pdfBytes(), needsEphemeralExtract: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const doomedEphemeral = WorkerPort.latest!
+      assert.notEqual(doomedEphemeral, crashLive)
+      doomedEphemeral.dispatchEvent(new Event('error'))
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(doomedEphemeral.terminated, true, 'crashed ephemeral extract worker must terminate')
+      const fallbackReq = crashLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'extractPages')
+      assert.deepEqual(fallbackReq.pageIndices, [1])
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback extract must omit threshold')
+      const fallbackData = new TextEncoder().encode('%PDF-1.7\nfallback-extract').buffer
+      crashLive.reply(fallbackReq, { data: fallbackData })
+      const res = await deadline(crashExtract, 'ephemeral extract crash fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nfallback-extract')
+    } finally {
+      crashClient.dispose()
+    }
+
+    // 5. Deterministic PDF errors propagate without fallback retry and terminate ephemeral worker.
+    for (const code of ['pdf-too-large', 'copy-not-permitted', 'password-required'] as const) {
+      const errClient = new MuPdfWorkerClient(`ephemeral-extract-err-${code}`)
+      const errLive = workerFor(errClient)
+      try {
+        const errExtract = assert.rejects(errClient.extractPages([0]), matchesCode(code))
+        errLive.reply(errLive.requestAt(0), { data: pdfBytes(), needsEphemeralExtract: true })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const errEphemeral: WorkerPort = WorkerPort.latest!
+        const ephReq = errEphemeral.requestAt(0)
+        errEphemeral.respond({
+          requestId: ephReq.requestId,
+          documentId: ephReq.documentId,
+          ok: false,
+          error: { code, message: `simulated ${code}` },
+        })
+        await deadline(errExtract, `ephemeral extract ${code} propagation`)
+        assert.equal(errEphemeral.terminated, true, `ephemeral extract worker must terminate on ${code}`)
+        assert.equal(errLive.requests.length, 1, `${code} must not trigger fallback retry`)
+      } finally {
+        errClient.dispose()
+      }
+    }
+
+    // 6. Disposing client mid-ephemeral-extract synchronously aborts and terminates ephemeral worker.
+    const disposeClient = new MuPdfWorkerClient('ephemeral-extract-dispose')
+    const disposeLive = WorkerPort.latest!
+    const disposeExtract = assert.rejects(disposeClient.extractPages([0, 1]), matchesCode('pdf-worker-closed'))
+    disposeLive.reply(disposeLive.requestAt(0), { data: pdfBytes(), needsEphemeralExtract: true })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const inFlightEphemeral = WorkerPort.latest!
+    assert.notEqual(inFlightEphemeral, disposeLive)
+    assert.equal(inFlightEphemeral.terminated, false)
+    disposeClient.dispose()
+    assert.equal(inFlightEphemeral.terminated, true, 'dispose() must synchronously terminate in-flight ephemeral extract worker')
+    await deadline(disposeExtract, 'dispose mid-ephemeral-extract')
+    assert.equal(disposeLive.requests.length, 1, 'disposed client must not issue fallback extractPages')
+  } finally {
+    Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.clearWarmPool()
+  }
+}
+
 async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promise<void> {
   // Case B: cancelRenders + immediate dispose() parks healthy worker; warm pool must drain late ImageBitmap
   // responses and detach the idle listener once the worker is re-acquired.
@@ -2067,8 +2406,11 @@ async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promi
     const canceledRender = assert.rejects(firstClient.render(0, 120, 0), matchesCode('render-superseded'))
     const canceledReq = sharedWorker.requestAt(0)
     assert.equal(canceledReq.type, 'render')
+    const canceledLinks = assert.rejects(firstClient.loadPageLinks(0, 'high'), matchesCode('page-links-cancelled'))
     firstClient.cancelRenders({ keepPages: [5] })
+    firstClient.cancelPageLinks()
     await canceledRender
+    await canceledLinks
     firstClient.dispose()
     assert.equal(sharedWorker.terminated, false, 'pooled healthy worker should enter warm pool')
     assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'warm pool should hold the recycled worker')
@@ -2517,6 +2859,7 @@ async function main(): Promise<void> {
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
     await ephemeralSaveWorkerFallbackAndTelemetry()
+    await ephemeralExtractPagesWorkerLifecycleAndDispose()
     await warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache()
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
