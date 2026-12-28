@@ -1,5 +1,40 @@
 import type { ProviderReasoningEffort } from './provider'
-import type { DocumentEngine, DocumentPosition, DocumentRange } from './document'
+import type {
+  AgentEditCommand,
+  DocumentEngine,
+  DocumentLocateTarget,
+  DocumentOperationPreview,
+  DocumentPosition,
+  DocumentRange,
+} from './document'
+
+export type AgentEditPolicy = 'auto-apply' | 'confirm'
+
+export type DocumentProposalStatus =
+  | 'pending'
+  | 'applying'
+  | 'applied'
+  | 'rejected'
+  | 'cancelled'
+  | 'stale'
+  | 'conflict'
+  | 'failed'
+
+export interface DocumentEditProposal {
+  operationId: string
+  requestId?: string
+  runId?: string
+  agentId?: string
+  agentName?: string
+  action: AgentEditCommand['action']
+  policy: AgentEditPolicy
+  status: DocumentProposalStatus
+  preview: DocumentOperationPreview
+  target?: DocumentLocateTarget
+  error?: string
+  createdAt: number
+  updatedAt: number
+}
 
 export type AgentReasoningSelection =
   | { kind: 'auto' }
@@ -17,9 +52,10 @@ export interface AgentConfig {
   /** Explicit model used by this Agent. Saved Agent requests never infer a default. */
   model: string
   /** Provider/model-specific reasoning selection. */
-  reasoning?: AgentReasoningSelection
+  reasoning?: AgentReasoningSelection | null
   color: string
   enabled: boolean
+  description?: string | null
 }
 
 export type AgentAttachmentSource = 'browse' | 'recent' | 'tab' | 'picker'

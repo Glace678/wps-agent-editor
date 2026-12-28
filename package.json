@@ -57,6 +57,7 @@
     "test:word-image-resize": "node scripts/test-superdoc-image-resize.mjs",
     "test:word-table-borders": "node scripts/test-superdoc-table-borders.mjs",
     "test:file-session": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-file-session-persistence.ts",
+    "test:presentation-session-history": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-presentation-session-history.ts",
     "test:open-tab-mutation-guard": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-open-tab-mutation-guard.ts",
     "test:desktop-channel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-desktop-channel-contract.ts",
     "test:provider-contract": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-desktop-contract.ts",
@@ -132,12 +133,12 @@
     },
     "glob": {
       "minimatch": {
-        "brace-expansion": "1.1.18"
+        "brace-expansion": "1.1.21"
       }
     },
     "readdir-glob": {
       "minimatch": {
-        "brace-expansion": "2.1.4"
+        "brace-expansion": "2.1.7"
       }
     },
     "nanoid": "3.3.18",

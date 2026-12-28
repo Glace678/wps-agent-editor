@@ -417,6 +417,8 @@ async function testCodeEditorSaveConflict(tmpDir) {
   const { act, createElement } = await import('react')
   const { createRoot } = await import('react-dom/client')
   const { CodeEditor } = await import('../src/lightweight-office/editors/CodeEditor.tsx')
+  const { useEditorStore } = await import('../src/stores/editor.store.ts')
+  const { t: translate } = await import('../src/lib/i18n/translate.ts')
 
   const origFiles = { ...desktopApi.files }
   const origDocs = { ...desktopApi.documents }
@@ -563,6 +565,167 @@ async function testCodeEditorSaveConflict(tmpDir) {
     assert.deepEqual(fs.readFileSync(nonUtf8File), Buffer.from([0xff, 0xfe, 0x80, 0x81]))
 
     await act(async () => { root.unmount() })
+
+    // Fresh mount for Cases 6-9 so status banner starts clean.
+    const freshRoot = createRoot(container)
+    const mountFreshCode = async (filePath) => {
+      await act(async () => {
+        freshRoot.render(createElement(CodeEditor, {
+          filePath,
+          onReady: () => { codeReadyCount += 1 },
+          onDirty: () => { dirtyCount += 1 },
+          onSaveSuccess: (savedPath) => {
+            saveSuccessCount += 1
+            lastSavedPath = savedPath
+          },
+          onRegisterSave: (fn) => { registeredSave = fn },
+        }))
+        await flushTicks()
+      })
+    }
+
+    const serialFile = path.join(tmpDir, 'serial.ts')
+    const otherFile = path.join(tmpDir, 'other.ts')
+    const midWriteCopy = path.join(tmpDir, 'serial-midwrite-copy.ts')
+    const afterCancelCopy = path.join(tmpDir, 'serial-after-cancel.ts')
+    fs.writeFileSync(serialFile, 'export const s = 1\n', 'utf8')
+    fs.writeFileSync(otherFile, 'export const other = 1\n', 'utf8')
+    useEditorStore.getState().setCurrentFile(serialFile, path.basename(serialFile))
+    await mountFreshCode(serialFile)
+    const serialModel = mockModels.get(`file://${serialFile}`)
+    assert.ok(serialModel, 'Monaco model should be created for serialFile')
+
+    // Case 6: Overlapping concurrent saves are serialized so older writes cannot overwrite newer content.
+    let activeWrites = 0
+    let maxConcurrentWrites = 0
+    const writeHistory = []
+    let releaseFirstWrite = null
+    let firstWriteStarted = null
+    const firstWriteStartedPromise = new Promise((resolve) => { firstWriteStarted = resolve })
+    let holdNextWrite = true
+
+    desktopApi.documents.saveText = async (p, content) => {
+      activeWrites += 1
+      maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites)
+      writeHistory.push({ path: p, content })
+      if (holdNextWrite) {
+        holdNextWrite = false
+        firstWriteStarted()
+        await new Promise((resolve) => { releaseFirstWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      activeWrites -= 1
+      return { success: true }
+    }
+
+    const confirmsBeforeSerial = confirmCalls.length
+    const saveSuccessBeforeSerial = saveSuccessCount
+    serialModel.setValue('export const s = 2 // first\n')
+    const save1 = registeredSave()
+    await firstWriteStartedPromise
+    serialModel.setValue('export const s = 3 // second\n')
+    const save2 = registeredSave()
+    await flushTicks()
+    assert.equal(writeHistory.length, 1, 'Second save must wait in saveChainRef until first write finishes')
+    releaseFirstWrite()
+    await act(async () => { await Promise.all([save1, save2]) })
+
+    assert.equal(maxConcurrentWrites, 1, 'CodeEditor saves must never overlap')
+    assert.equal(writeHistory.length, 2, 'Both queued saves should execute in order')
+    assert.equal(fs.readFileSync(serialFile, 'utf8'), 'export const s = 3 // second\n', 'Final disk content must be the newer save')
+    assert.equal(confirmCalls.length, confirmsBeforeSerial, 'Serialized consecutive saves must not trigger false conflict prompts')
+    assert.equal(saveSuccessCount, saveSuccessBeforeSerial + 1, 'Only the final non-superseded save should report onSaveSuccess')
+
+    // Case 7: Mid-write edits during conflict Save As stay dirty, do not switch file, and preserve original baseline.
+    writeExternalFile(serialFile, 'export const s = 99 // external-conflict\n', 20_000)
+    serialModel.setValue('export const s = 200 // before-save-as-write\n')
+    confirmResponse = false
+    nextSaveAsPath = midWriteCopy
+    useEditorStore.getState().setCurrentFile(serialFile, path.basename(serialFile))
+
+    let releaseMidWrite = null
+    let midWriteStarted = null
+    const midWriteStartedPromise = new Promise((resolve) => { midWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      if (p === midWriteCopy) {
+        midWriteStarted()
+        await new Promise((resolve) => { releaseMidWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+
+    const saveSuccessBeforeMidWrite = saveSuccessCount
+    const dirtyBeforeMidWrite = dirtyCount
+    const midWriteSavePromise = registeredSave()
+    await midWriteStartedPromise
+    // Edit the model while Save As write is still in flight.
+    serialModel.setValue('export const s = 201 // mid-write-edit\n')
+    releaseMidWrite()
+    await act(async () => { await midWriteSavePromise })
+
+    assert.equal(fs.readFileSync(midWriteCopy, 'utf8'), 'export const s = 200 // before-save-as-write\n')
+    assert.equal(fs.readFileSync(serialFile, 'utf8'), 'export const s = 99 // external-conflict\n')
+    assert.equal(saveSuccessCount, saveSuccessBeforeMidWrite, 'Mid-write edit during Save As must not call onSaveSuccess')
+    assert.equal(useEditorStore.getState().currentFile, serialFile, 'Mid-write edit during Save As must not switch currentFile')
+    assert.ok(dirtyCount > dirtyBeforeMidWrite, 'Mid-write edit during Save As must report dirty')
+    assert.equal(serialModel.getValue(), 'export const s = 201 // mid-write-edit\n', 'Mid-write edit must remain in the Monaco model')
+
+    // Case 8: Cancelling Save As rejects without flashing error status banner, and does not block subsequent saves.
+    // Note: original baseline was preserved in Case 7, so saving again must still detect the conflict on serialFile.
+    desktopApi.documents.saveText = async (p, content) => {
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    const confirmsBeforeCancel = confirmCalls.length
+    const errorBannerText = translate('recentFiles.errorOperationFailed')
+    assert.ok(!container.textContent.includes(errorBannerText), 'Status bar should start without error banner')
+    confirmResponse = false
+    nextSaveAsPath = null
+    await assert.rejects(
+      async () => { await act(async () => { await registeredSave() }) },
+      new RegExp(translate('errors.cancelled').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      'Cancelled Save As must reject so close-save guard keeps dirty tab open',
+    )
+    assert.equal(confirmCalls.length, confirmsBeforeCancel + 1, 'Preserved baseline must still detect external conflict on original file')
+    assert.ok(!container.textContent.includes(errorBannerText), 'Cancelled Save As must not flash error status banner')
+
+    // Subsequent save after cancellation must still run through saveChainRef.
+    nextSaveAsPath = afterCancelCopy
+    await act(async () => { await registeredSave() })
+    assert.equal(fs.readFileSync(afterCancelCopy, 'utf8'), 'export const s = 201 // mid-write-edit\n')
+    assert.equal(lastSavedPath, afterCancelCopy)
+    assert.equal(useEditorStore.getState().currentFile, afterCancelCopy)
+
+    // Case 9: A queued save exits cleanly without writing if the editor switches files before it runs.
+    await mountFreshCode(serialFile)
+    const switchModel = mockModels.get(`file://${serialFile}`)
+    let switchWrites = 0
+    let releaseSwitchWrite = null
+    let switchWriteStarted = null
+    const switchWriteStartedPromise = new Promise((resolve) => { switchWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      switchWrites += 1
+      if (switchWrites === 1) {
+        switchWriteStarted()
+        await new Promise((resolve) => { releaseSwitchWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    switchModel.setValue('export const s = 300 // before-switch\n')
+    const switchSave1 = registeredSave()
+    await switchWriteStartedPromise
+    const switchSave2 = registeredSave()
+    await mountFreshCode(otherFile)
+    const saveSuccessBeforeRelease = saveSuccessCount
+    releaseSwitchWrite()
+    await act(async () => { await Promise.all([switchSave1, switchSave2]) })
+    assert.equal(switchWrites, 1, 'Queued save must skip writing after switching to another file')
+    assert.equal(saveSuccessCount, saveSuccessBeforeRelease, 'Stale saves must not call onSaveSuccess for the new file')
+    assert.equal(fs.readFileSync(otherFile, 'utf8'), 'export const other = 1\n')
+
+    await act(async () => { freshRoot.unmount() })
   } finally {
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)
