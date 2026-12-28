@@ -243,6 +243,7 @@ function buildSyntheticFiles({
   paragraphPPrChildrenXml = '',
   runsXml = '<a:r><a:rPr sz="1200"/><a:t>A&#x9;B&#x9;C</a:t></a:r>',
   phType = 'body',
+  themeXml = '',
 }) {
   const presentationXml = `<?xml version="1.0" encoding="UTF-8"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -312,6 +313,13 @@ function buildSyntheticFiles({
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
 </Relationships>`
 
+  const masterRelsXml = themeXml
+    ? `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>`
+    : ''
+
   return {
     contentTypes: '',
     presentation: presentationXml,
@@ -321,8 +329,10 @@ function buildSyntheticFiles({
     slideLayouts: new Map([['ppt/slideLayouts/slideLayout1.xml', layoutXml]]),
     slideLayoutRels: new Map([['ppt/slideLayouts/_rels/slideLayout1.xml.rels', layoutRelsXml]]),
     slideMasters: new Map([['ppt/slideMasters/slideMaster1.xml', masterXml]]),
-    slideMasterRels: new Map(),
-    themes: new Map(),
+    slideMasterRels: masterRelsXml
+      ? new Map([['ppt/slideMasters/_rels/slideMaster1.xml.rels', masterRelsXml]])
+      : new Map(),
+    themes: themeXml ? new Map([['ppt/theme/theme1.xml', themeXml]]) : new Map(),
     themeOverrides: new Map(),
     media: new Map(),
     charts: new Map(),
@@ -508,6 +518,173 @@ for (const [label, mod] of bundles) {
   }
 }
 
+function findStyledSpans(rootEl) {
+  const spans = []
+  function walk(node) {
+    if (!node || node.nodeType !== 1) {
+      return
+    }
+    if (node.tagName === 'SPAN' && node.style && typeof node.style.fontFamily === 'string') {
+      spans.push(node)
+    }
+    for (const child of node.children || []) {
+      walk(child)
+    }
+  }
+  walk(rootEl)
+  return spans
+}
+
+function renderRunSpans(mod, spec) {
+  const files = buildSyntheticFiles(spec)
+  const pres = mod.buildPresentation(files)
+  const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+  return findStyledSpans(slideEl)
+}
+
+function parseFontStack(fontFamily) {
+  return fontFamily
+    .split(',')
+    .map((entry) => entry.trim().replace(/^["']|["']$/g, ''))
+    .filter(Boolean)
+}
+
+function assertNamedBeforeGenerics(stack, namedFont, contextLabel) {
+  const namedIdx = stack.indexOf(namedFont)
+  assert.ok(
+    namedIdx >= 0,
+    `${contextLabel}: expected "${namedFont}" in fontFamily stack [${stack.join(', ')}]`,
+  )
+  for (const generic of ['system-ui', 'sans-serif', 'serif', 'monospace']) {
+    const genericIdx = stack.indexOf(generic)
+    if (genericIdx >= 0) {
+      assert.ok(
+        namedIdx < genericIdx,
+        `${contextLabel}: expected "${namedFont}" (idx ${namedIdx}) before generic "${generic}" (idx ${genericIdx}) in [${stack.join(', ')}]`,
+      )
+    }
+  }
+}
+
+const directEaThemeXml = `<?xml version="1.0" encoding="UTF-8"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="DirectEA">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:srgbClr val="000000"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+    </a:clrScheme>
+    <a:fontScheme name="Office">
+      <a:majorFont>
+        <a:latin typeface="Calibri Light"/>
+        <a:ea typeface="等线 Light"/>
+        <a:cs typeface=""/>
+      </a:majorFont>
+      <a:minorFont>
+        <a:latin typeface="Calibri"/>
+        <a:ea typeface="等线"/>
+        <a:cs typeface=""/>
+      </a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Office"><a:fillStyleLst/><a:lnStyleLst/><a:effectStyleLst/><a:bgFillStyleLst/></a:fmtScheme>
+  </a:themeElements>
+</a:theme>`
+
+const scriptEaThemeXml = `<?xml version="1.0" encoding="UTF-8"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="ScriptEA">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:srgbClr val="000000"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+    </a:clrScheme>
+    <a:fontScheme name="Office">
+      <a:majorFont>
+        <a:latin typeface="Calibri Light"/>
+        <a:ea typeface=""/>
+        <a:cs typeface=""/>
+        <a:font script="Hans" typeface="DengXian"/>
+      </a:majorFont>
+      <a:minorFont>
+        <a:latin typeface="Calibri"/>
+        <a:ea typeface=""/>
+        <a:cs typeface=""/>
+        <a:font script="Hans" typeface="DengXian"/>
+      </a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Office"><a:fillStyleLst/><a:lnStyleLst/><a:effectStyleLst/><a:bgFillStyleLst/></a:fmtScheme>
+  </a:themeElements>
+</a:theme>`
+
+for (const [label, mod] of bundles) {
+  // EA Font Case 1: Explicit +mn-lt and +mn-ea must place named East Asian font before system-ui/sans-serif
+  {
+    const spans = renderRunSpans(mod, {
+      themeXml: directEaThemeXml,
+      runsXml: '<a:r><a:rPr lang="zh-CN" sz="1800"><a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/></a:rPr><a:t>主题字体测试</a:t></a:r>',
+    })
+    assert.equal(spans.length, 1, `${label}: expected one run span for +mn-lt/+mn-ea`)
+    const stack = parseFontStack(spans[0].style.fontFamily)
+    assertNamedBeforeGenerics(stack, '等线', `${label} (+mn-lt/+mn-ea)`)
+    assertNamedBeforeGenerics(stack, 'DengXian', `${label} (+mn-lt/+mn-ea alias)`)
+  }
+
+  // EA Font Case 2a: No explicit font run must fall back to theme minorFont latin + ea (direct ea)
+  {
+    const spans = renderRunSpans(mod, {
+      themeXml: directEaThemeXml,
+      runsXml: '<a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>无显式字体直接东亚回退</a:t></a:r>',
+    })
+    assert.equal(spans.length, 1, `${label}: expected one run span for direct theme minorFont fallback`)
+    const stack = parseFontStack(spans[0].style.fontFamily)
+    assertNamedBeforeGenerics(stack, 'Calibri', `${label} (no-font direct theme latin)`)
+    assertNamedBeforeGenerics(stack, '等线', `${label} (no-font direct theme ea)`)
+  }
+
+  // EA Font Case 2b: No explicit font run must fall back to theme minorFont.scripts (Hans -> DengXian)
+  {
+    const spans = renderRunSpans(mod, {
+      themeXml: scriptEaThemeXml,
+      runsXml: '<a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>无显式字体脚本回退</a:t></a:r>',
+    })
+    assert.equal(spans.length, 1, `${label}: expected one run span for script theme minorFont fallback`)
+    const stack = parseFontStack(spans[0].style.fontFamily)
+    assertNamedBeforeGenerics(stack, 'Calibri', `${label} (no-font script theme latin)`)
+    assertNamedBeforeGenerics(stack, 'DengXian', `${label} (no-font script theme Hans)`)
+  }
+
+  // EA Font Case 3: Child run overriding only a:latin must inherit a:ea from lstStyle without mutating siblings
+  {
+    const spans = renderRunSpans(mod, {
+      themeXml: directEaThemeXml,
+      shapeLstStyleXml: '<a:lstStyle><a:lvl1pPr><a:defRPr sz="1800"><a:latin typeface="Arial"/><a:ea typeface="Microsoft YaHei"/></a:defRPr></a:lvl1pPr></a:lstStyle>',
+      runsXml: '<a:r><a:rPr lang="zh-CN"><a:latin typeface="Calibri"/></a:rPr><a:t>局部覆写西文保留东亚</a:t></a:r>'
+        + '<a:r><a:rPr lang="zh-CN"><a:latin typeface=""/></a:rPr><a:t>空typeface不清空继承</a:t></a:r>',
+    })
+    assert.equal(spans.length, 2, `${label}: expected two run spans for slot inheritance check`)
+    const firstStack = parseFontStack(spans[0].style.fontFamily)
+    assertNamedBeforeGenerics(firstStack, 'Calibri', `${label} (slot override latin)`)
+    assertNamedBeforeGenerics(firstStack, 'Microsoft YaHei', `${label} (slot inherited ea)`)
+
+    const secondStack = parseFontStack(spans[1].style.fontFamily)
+    assertNamedBeforeGenerics(secondStack, 'Arial', `${label} (empty typeface keeps inherited latin)`)
+    assertNamedBeforeGenerics(secondStack, 'Microsoft YaHei', `${label} (empty typeface keeps inherited ea)`)
+  }
+
+  // EA Font Case 4: Latin-only PPTX still ends with system-ui and sans-serif fallbacks
+  {
+    const spans = renderRunSpans(mod, {
+      runsXml: '<a:r><a:rPr lang="en-US" sz="1800"><a:latin typeface="Calibri"/></a:rPr><a:t>Latin Only</a:t></a:r>',
+    })
+    assert.equal(spans.length, 1, `${label}: expected one run span for Latin-only check`)
+    const stack = parseFontStack(spans[0].style.fontFamily)
+    assert.equal(stack[0], 'Calibri', `${label}: Latin-only stack must start with Calibri`)
+    assert.equal(stack[stack.length - 2], 'system-ui', `${label}: Latin-only stack must retain system-ui near tail`)
+    assert.equal(stack[stack.length - 1], 'sans-serif', `${label}: Latin-only stack must end with sans-serif`)
+  }
+}
+
+console.log('pptx-renderer tab-indent and EA font regression tests passed across node-esm, browser-esm, and cjs')
+
+{
 // ---------------------------------------------------------------------------
 // Layered clrMapOvr & incremental themeOverride regression tests (3 bundles)
 // ---------------------------------------------------------------------------
@@ -875,3 +1052,5 @@ for (const [label, mod] of bundles) {
 }
 
 console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm, browser-esm, and cjs')
+
+}

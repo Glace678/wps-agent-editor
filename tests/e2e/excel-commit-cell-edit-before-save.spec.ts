@@ -1,5 +1,6 @@
 import { expect, test, type Page } from './support/browser-acceptance'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import { e2eTestTimeout } from './support/timeouts'
 
 const MOCK_XLSX_PATH = '/mock/commit-cell-edit.xlsx'
@@ -28,7 +29,13 @@ async function installExcelSaveMock(page: Page, initialBytes: Uint8Array): Promi
     let currentBytes = Uint8Array.from(bytes)
     let modifiedAt = 1_788_825_600_000
     const savedPayloads: number[][] = []
-    Object.assign(window, { __EXCEL_E2E_SAVED_PAYLOADS__: savedPayloads })
+    const confirmMessages: string[] = []
+    Object.assign(window, {
+      __EXCEL_E2E_SAVED_PAYLOADS__: savedPayloads,
+      __EXCEL_E2E_CONFIRM_MESSAGES__: confirmMessages,
+      __EXCEL_E2E_CONFIRM_RESULT__: true,
+      __EXCEL_E2E_SAVE_AS_PATH__: '/mock/saved-copy.xlsx',
+    })
 
     const invoke = async (command: string, args?: unknown): Promise<unknown> => {
       if (command === 'plugin:event|listen') return 1
@@ -105,6 +112,22 @@ async function installExcelSaveMock(page: Page, initialBytes: Uint8Array): Promi
       }
       if (command === 'documents_prepare_spreadsheet') {
         return Uint8Array.from(currentBytes)
+      }
+      if (command === 'files_select_save_file') {
+        const win = window as unknown as { __EXCEL_E2E_SAVE_AS_PATH__?: string | null }
+        const selectedPath = win.__EXCEL_E2E_SAVE_AS_PATH__
+        if (!selectedPath) {
+          return null
+        }
+        return { path: selectedPath, grantId: 'save-as-grant' }
+      }
+      if (command === 'app_dialog_confirm') {
+        const msg = typeof (args as { message?: unknown } | undefined)?.message === 'string'
+          ? (args as { message: string }).message
+          : ''
+        confirmMessages.push(msg)
+        const win = window as unknown as { __EXCEL_E2E_CONFIRM_RESULT__?: boolean }
+        return win.__EXCEL_E2E_CONFIRM_RESULT__ !== false
       }
       if (command === 'documents_save_binary') {
         const payload = args instanceof Uint8Array
@@ -305,5 +328,130 @@ test.describe('Excel commit active cell edit before save and dirty probe', () =>
 
     await expect.poll(async () => (await getSavedPayloads(page)).length, { timeout: 15_000 }).toBe(3)
     expect(await readSavedCellValue((await getSavedPayloads(page))[2], 'A1')).toBe('中文测试')
+  })
+
+  test('preserves unmodeled OOXML parts across Ctrl+S and Save As, and prompts on degraded CSV Save As', async ({ page }) => {
+    test.setTimeout(e2eTestTimeout(60_000))
+    const baseBytes = await buildInitialWorkbook()
+    const zip = await JSZip.loadAsync(baseBytes)
+    zip.file(
+      'xl/tables/table1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="SalesTable" displayName="SalesTable" ref="A1:B1">'
+      + '<tableColumns count="2"><tableColumn id="1" name="Col1"/><tableColumn id="2" name="Col2"/></tableColumns></table>',
+    )
+    zip.file(
+      'xl/metadata.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><metadataTypes count="1"><metadataType name="XLDAPR"/></metadataTypes></metadata>',
+    )
+    zip.file(
+      'xl/charts/chart1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart/></c:chartSpace>',
+    )
+    zip.file(
+      'xl/drawings/drawing1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+      + '<xdr:twoCellAnchor><xdr:graphicFrame><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor></xdr:wsDr>',
+    )
+    zip.file(
+      'xl/drawings/_rels/drawing1.xml.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>'
+      + '</Relationships>',
+    )
+    zip.file(
+      'xl/chartsheets/sheet1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews></chartsheet>',
+    )
+    zip.file(
+      'xl/worksheets/_rels/sheet1.xml.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>'
+      + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+      + '</Relationships>',
+    )
+    let sheet1Xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+    if (!sheet1Xml.includes('xmlns:r=')) {
+      sheet1Xml = sheet1Xml.replace('<worksheet ', '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ')
+    }
+    sheet1Xml = sheet1Xml.replace(
+      '</worksheet>',
+      '<drawing r:id="rId2"/><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>',
+    )
+    zip.file('xl/worksheets/sheet1.xml', sheet1Xml)
+    let wbRels = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+    wbRels = wbRels.replace(
+      '</Relationships>',
+      '<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>'
+      + '<Relationship Id="rId91" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/>'
+      + '</Relationships>',
+    )
+    zip.file('xl/_rels/workbook.xml.rels', wbRels)
+    let wbXml = await zip.file('xl/workbook.xml')!.async('string')
+    wbXml = wbXml.replace('</sheets>', '<sheet name="ChartTab" sheetId="99" r:id="rId91"/></sheets>')
+    zip.file('xl/workbook.xml', wbXml)
+    let contentTypes = await zip.file('[Content_Types].xml')!.async('string')
+    contentTypes = contentTypes.replace(
+      '</Types>',
+      '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>'
+      + '<Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>'
+      + '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+      + '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+      + '<Override PartName="/xl/chartsheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/>'
+      + '</Types>',
+    )
+    zip.file('[Content_Types].xml', contentTypes)
+    const complexBytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }))
+
+    await installExcelSaveMock(page, complexBytes)
+    await page.goto('/')
+
+    const cellArea = await waitForExcelReady(page)
+
+    // 1. Unified lossless preservation banner is visible with preserved mode.
+    const banner = page.getByTestId('excel-unsupported-charts-banner')
+    await expect(banner).toBeVisible({ timeout: 10_000 })
+    await expect(banner).toHaveAttribute('data-preservation-mode', 'preserved')
+
+    if (process.env.WAE_EXCEL_COMMIT_SCREENSHOT_DIR) {
+      await page.screenshot({
+        path: `${process.env.WAE_EXCEL_COMMIT_SCREENSHOT_DIR}/excel-preserved-ooxml-banner.png`,
+      })
+    }
+
+    // 2. Edit an unrelated cell and press Ctrl+S -> lossless save without loss confirm.
+    await enterCellEditAndType(page, cellArea, 40, 10, 'PreservedEdit')
+    await page.keyboard.press('Control+s')
+
+    await expect.poll(async () => (await getSavedPayloads(page)).length, { timeout: 15_000 }).toBe(1)
+    const savedZip1 = await JSZip.loadAsync(Uint8Array.from((await getSavedPayloads(page))[0]))
+    expect(savedZip1.file('xl/tables/table1.xml')).not.toBeNull()
+    expect(savedZip1.file('xl/metadata.xml')).not.toBeNull()
+    expect(savedZip1.file('xl/charts/chart1.xml')).not.toBeNull()
+    expect(savedZip1.file('xl/chartsheets/sheet1.xml')).not.toBeNull()
+    expect(await readSavedCellValue((await getSavedPayloads(page))[0], 'A1')).toBe('PreservedEdit')
+
+    // 3. Save As to CSV (degraded format dropping OOXML) MUST trigger confirmation; cancelling must NOT write.
+    await page.evaluate(() => {
+      Object.assign(window, {
+        __EXCEL_E2E_SAVE_AS_PATH__: '/mock/export-lossy.csv',
+        __EXCEL_E2E_CONFIRM_RESULT__: false,
+      })
+    })
+    await page.keyboard.press('Control+Shift+s')
+    await expect.poll(async () => {
+      return page.evaluate(() => {
+        const win = window as unknown as { __EXCEL_E2E_CONFIRM_MESSAGES__?: string[] }
+        return (win.__EXCEL_E2E_CONFIRM_MESSAGES__ ?? []).length
+      })
+    }, { timeout: 10_000 }).toBe(1)
+    // Cancelled confirm must NOT write a second payload.
+    expect((await getSavedPayloads(page)).length).toBe(1)
   })
 })
