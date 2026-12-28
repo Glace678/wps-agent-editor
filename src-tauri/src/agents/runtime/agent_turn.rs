@@ -191,8 +191,8 @@ pub async fn run_agent_chat(
             ));
         }
 
-        let mut tool_results = Vec::with_capacity(calls.len());
-        for call in calls {
+        let mut tool_entries = Vec::with_capacity(calls.len());
+        for (call_idx, call) in calls.into_iter().enumerate() {
             if cancellation.is_cancelled() {
                 return Err(provider::cancelled_error());
             }
@@ -250,6 +250,7 @@ pub async fn run_agent_chat(
             tool_event.args = Some(safe_args.clone());
             tool_event.result = Some(result.clone());
             runtime.emit_event(window, &tool_event)?;
+            let args_summary = summarize_tool_args(&safe_args, MAX_TOOL_ARGS_SUMMARY_CHARS);
             if is_document_tool(&call.tool) {
                 executed_tools.push(ExecutedToolCall {
                     tool: call.tool.clone(),
@@ -257,16 +258,14 @@ pub async fn run_agent_chat(
                     result: result.clone(),
                 });
             }
-            tool_results.push(json!({
-                "tool": call.tool,
-                "args": call.args,
-                "result": result
-            }));
+            tool_entries.push(ToolContextEntry {
+                index: call_idx + 1,
+                tool: call.tool,
+                args_summary,
+                result,
+            });
         }
-        let tool_context = truncate_chars(
-            &serde_json::to_string(&tool_results)?,
-            MAX_TOOL_ARGUMENT_CHARS,
-        );
+        let tool_context = build_tool_context(&tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
         provider_messages.push(ProviderMessage {
             role: "assistant".to_owned(),
             content: response_text.clone(),
@@ -295,6 +294,348 @@ pub async fn run_agent_chat(
     complete.cache_usage = Some(total_usage);
     runtime.emit_terminal_event(window, &complete).await?;
     Ok(result)
+}
+
+struct ToolContextEntry {
+    index: usize,
+    tool: String,
+    args_summary: Option<Value>,
+    result: Value,
+}
+
+const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
+    "agentId",
+    "sheet",
+    "startBlock",
+    "endBlock",
+    "startPage",
+    "endPage",
+    "blockIndex",
+    "tableIndex",
+    "row",
+    "col",
+    "ref",
+    "position",
+    "afterBlock",
+    "beforeBlock",
+    "operation",
+    "search",
+];
+
+const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
+    "success",
+    "error",
+    "agentId",
+    "agentName",
+    "providerId",
+    "model",
+    "revision",
+    "blockCount",
+    "totalBlocks",
+    "totalPages",
+    "sheet",
+];
+
+const PREFERRED_RESULT_PAYLOAD_KEYS: &[&str] = &["content", "text", "blocks", "rows", "response"];
+
+fn json_serialized_chars<T: serde::Serialize>(value: &T) -> AppResult<usize> {
+    Ok(serde_json::to_string(value)?.chars().count())
+}
+
+fn truncate_string_for_json_budget(value: &str, max_json_chars: usize) -> String {
+    if max_json_chars < 2 {
+        return String::new();
+    }
+    if serde_json::to_string(value)
+        .map(|serialized| serialized.chars().count() <= max_json_chars)
+        .unwrap_or(false)
+    {
+        return value.to_owned();
+    }
+    let boundaries: Vec<usize> = value
+        .char_indices()
+        .map(|(byte_idx, _)| byte_idx)
+        .chain(std::iter::once(value.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = &value[..boundaries[mid]];
+        let serialized_chars = serde_json::to_string(candidate)
+            .map(|serialized| serialized.chars().count())
+            .unwrap_or(usize::MAX);
+        if serialized_chars <= max_json_chars {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    value[..boundaries[lo]].to_owned()
+}
+
+fn summarize_tool_args(args: &Map<String, Value>, max_chars: usize) -> Option<Value> {
+    if args.is_empty() || max_chars < 2 {
+        return None;
+    }
+    let per_field_string_cap = (max_chars / 2).clamp(16, 96);
+    let mut summary = Map::new();
+    for &key in TOOL_ARGS_SUMMARY_KEYS {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
+        let compact = match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+            Value::String(text) => {
+                Value::String(truncate_string_for_json_budget(text, per_field_string_cap))
+            }
+            _ => continue,
+        };
+        summary.insert(key.to_owned(), compact);
+    }
+    if summary.is_empty() {
+        return None;
+    }
+    let serialized = serde_json::to_string(&summary).ok()?;
+    if serialized.chars().count() <= max_chars {
+        return Some(Value::Object(summary));
+    }
+    Some(Value::String(truncate_string_for_json_budget(
+        &serialized,
+        max_chars,
+    )))
+}
+
+fn build_tool_context_entry_object(
+    entry: &ToolContextEntry,
+    include_args_summary: bool,
+    result: Value,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("callIndex".to_owned(), json!(entry.index));
+    obj.insert("tool".to_owned(), Value::String(entry.tool.clone()));
+    if include_args_summary {
+        if let Some(summary) = &entry.args_summary {
+            obj.insert("argsSummary".to_owned(), summary.clone());
+        }
+    }
+    obj.insert("result".to_owned(), result);
+    Value::Object(obj)
+}
+
+fn entry_shell_chars(entry: &ToolContextEntry, include_args_summary: bool) -> AppResult<usize> {
+    let shell = build_tool_context_entry_object(entry, include_args_summary, Value::Null);
+    // Subtract 4 chars for `"null"` placeholder in `"result":null`.
+    Ok(json_serialized_chars(&shell)?.saturating_sub(4))
+}
+
+fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResult<String> {
+    if entries.is_empty() {
+        return Ok("[]".to_owned());
+    }
+
+    let array_overhead = 2usize.saturating_add(entries.len().saturating_sub(1));
+    let mut include_args_summary = true;
+    let mut shell_chars: Vec<usize> = entries
+        .iter()
+        .map(|entry| entry_shell_chars(entry, true))
+        .collect::<AppResult<Vec<_>>>()?;
+    let mut total_overhead = array_overhead.saturating_add(shell_chars.iter().sum::<usize>());
+    let mut available = max_chars.saturating_sub(total_overhead);
+
+    let min_result_total = entries.len().saturating_mul(MIN_TOOL_RESULT_BUDGET_CHARS);
+    if available < min_result_total {
+        let stripped_shells: Vec<usize> = entries
+            .iter()
+            .map(|entry| entry_shell_chars(entry, false))
+            .collect::<AppResult<Vec<_>>>()?;
+        let stripped_overhead =
+            array_overhead.saturating_add(stripped_shells.iter().sum::<usize>());
+        let stripped_available = max_chars.saturating_sub(stripped_overhead);
+        if stripped_available > available {
+            include_args_summary = false;
+            shell_chars = stripped_shells;
+            total_overhead = stripped_overhead;
+            available = stripped_available;
+        }
+    }
+    let _ = shell_chars;
+
+    let orig_result_chars: Vec<usize> = entries
+        .iter()
+        .map(|entry| json_serialized_chars(&entry.result))
+        .collect::<AppResult<Vec<_>>>()?;
+    let total_orig_chars: usize = orig_result_chars.iter().sum();
+
+    if total_overhead.saturating_add(total_orig_chars) <= max_chars {
+        let items: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                build_tool_context_entry_object(entry, include_args_summary, entry.result.clone())
+            })
+            .collect();
+        return Ok(serde_json::to_string(&items)?);
+    }
+
+    // Max-Min Fair Share: satisfy smaller tool results in full first and roll
+    // their unused quota into larger results.
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_key(|&idx| orig_result_chars[idx]);
+    let mut quotas = vec![0usize; entries.len()];
+    let mut remaining = available;
+    let mut remaining_count = entries.len();
+    for idx in order {
+        let fair_share = remaining / remaining_count;
+        if orig_result_chars[idx] <= fair_share {
+            quotas[idx] = orig_result_chars[idx];
+            remaining = remaining.saturating_sub(orig_result_chars[idx]);
+        } else {
+            quotas[idx] = fair_share;
+            remaining = remaining.saturating_sub(fair_share);
+        }
+        remaining_count -= 1;
+    }
+
+    let mut items = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let bounded_result = if orig_result_chars[idx] <= quotas[idx] {
+            entry.result.clone()
+        } else {
+            truncate_tool_result_value(&entry.result, quotas[idx])?
+        };
+        items.push(build_tool_context_entry_object(
+            entry,
+            include_args_summary,
+            bounded_result,
+        ));
+    }
+
+    let serialized = serde_json::to_string(&items)?;
+    Ok(serialized)
+}
+
+fn truncate_array_for_json_budget(arr: &[Value], max_json_chars: usize) -> AppResult<Vec<Value>> {
+    if max_json_chars < 2 || arr.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut lo = 0usize;
+    let mut hi = arr.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let serialized_chars = json_serialized_chars(&&arr[..mid])?;
+        if serialized_chars <= max_json_chars {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(arr[..lo].to_vec())
+}
+
+fn build_degraded_tool_result_summary(
+    value: &Value,
+    original_serialized: &str,
+    original_chars: usize,
+    max_chars: usize,
+) -> AppResult<Value> {
+    let mut summary = Map::new();
+    let success_val = match value.get("success") {
+        Some(Value::Bool(flag)) => Value::Bool(*flag),
+        _ => Value::Null,
+    };
+    summary.insert("success".to_owned(), success_val);
+    if let Some(error_val) = value.get("error") {
+        if !error_val.is_null() {
+            summary.insert("error".to_owned(), error_val.clone());
+        }
+    }
+    summary.insert("truncated".to_owned(), Value::Bool(true));
+    summary.insert("originalChars".to_owned(), json!(original_chars));
+
+    // If `error` itself is huge, trim it first so metadata + preview fit.
+    if json_serialized_chars(&summary)? > max_chars {
+        if let Some(Value::String(err_text)) = summary.get("error").cloned() {
+            summary.insert("error".to_owned(), Value::String(String::new()));
+            let base = json_serialized_chars(&summary)?;
+            let err_budget = max_chars.saturating_sub(base).saturating_add(2);
+            summary.insert(
+                "error".to_owned(),
+                Value::String(truncate_string_for_json_budget(&err_text, err_budget)),
+            );
+        }
+    }
+
+    summary.insert("preview".to_owned(), Value::String(String::new()));
+    let base_chars = json_serialized_chars(&summary)?;
+    if base_chars <= max_chars {
+        let preview_budget = (max_chars - base_chars).saturating_add(2);
+        let preview = truncate_string_for_json_budget(original_serialized, preview_budget);
+        summary.insert("preview".to_owned(), Value::String(preview));
+    } else {
+        summary.remove("preview");
+    }
+
+    Ok(Value::Object(summary))
+}
+
+fn truncate_tool_result_value(value: &Value, max_chars: usize) -> AppResult<Value> {
+    let original_serialized = serde_json::to_string(value)?;
+    let original_chars = original_serialized.chars().count();
+    if original_chars <= max_chars {
+        return Ok(value.clone());
+    }
+
+    if let Value::Object(map) = value {
+        let mut obj = map.clone();
+        obj.insert("truncated".to_owned(), Value::Bool(true));
+        obj.insert("originalChars".to_owned(), json!(original_chars));
+
+        let mut candidates: Vec<(String, usize, bool)> = Vec::new();
+        for (key, val) in &obj {
+            if key == "truncated"
+                || key == "originalChars"
+                || PRESERVED_RESULT_CONTROL_KEYS.contains(&key.as_str())
+            {
+                continue;
+            }
+            let size = json_serialized_chars(val)?;
+            let is_preferred = PREFERRED_RESULT_PAYLOAD_KEYS.contains(&key.as_str());
+            candidates.push((key.clone(), size, is_preferred));
+        }
+        candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)));
+
+        for (key, _, _) in candidates {
+            let current_chars = json_serialized_chars(&obj)?;
+            if current_chars <= max_chars {
+                break;
+            }
+            let excess = current_chars - max_chars;
+            let Some(current_val) = obj.get(&key) else {
+                continue;
+            };
+            let field_chars = json_serialized_chars(current_val)?;
+            let target_field_chars = field_chars.saturating_sub(excess);
+            match obj.get_mut(&key) {
+                Some(Value::String(text)) => {
+                    *text = truncate_string_for_json_budget(text, target_field_chars);
+                }
+                Some(Value::Array(items)) => {
+                    *items = truncate_array_for_json_budget(items, target_field_chars)?;
+                }
+                _ => {
+                    // Unknown nested objects fall through to the controlled
+                    // degraded summary if trimming payload strings/arrays is
+                    // not enough to meet the quota.
+                }
+            }
+        }
+
+        if json_serialized_chars(&obj)? <= max_chars {
+            return Ok(Value::Object(obj));
+        }
+    }
+
+    build_degraded_tool_result_summary(value, &original_serialized, original_chars, max_chars)
 }
 
 fn resolve_disabled_tools_response(response_text: &str) -> AppResult<String> {
@@ -741,5 +1082,311 @@ mod tests {
         assert_eq!(messages[3].content, latest_assistant);
         assert_eq!(messages[4].role, "user");
         assert_eq!(messages[4].content, latest_user);
+    }
+
+    #[test]
+    fn tool_context_large_insert_text_omits_full_args_and_preserves_success() {
+        let mut args = Map::new();
+        args.insert("text".to_owned(), Value::String("a".repeat(65_518)));
+        args.insert("position".to_owned(), Value::String("end".to_owned()));
+
+        let entries = vec![ToolContextEntry {
+            index: 1,
+            tool: "insert_text".to_owned(),
+            args_summary: summarize_tool_args(&args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+            result: json!({ "success": true }),
+        }];
+
+        let context = build_tool_context(&entries, MAX_TOOL_CONTEXT_CHARS)
+            .expect("build_tool_context should succeed");
+        assert!(
+            context.chars().count() < 512,
+            "expected compact tool context without echoed 64 KiB args, got {} chars",
+            context.chars().count()
+        );
+        assert!(!context.contains(&"a".repeat(128)));
+
+        let parsed: Vec<Value> =
+            serde_json::from_str(&context).expect("tool_context must be valid JSON array");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["callIndex"], 1);
+        assert_eq!(parsed[0]["tool"], "insert_text");
+        assert_eq!(parsed[0]["argsSummary"]["position"], "end");
+        assert_eq!(parsed[0]["result"]["success"], true);
+    }
+
+    #[test]
+    fn tool_context_large_read_document_and_replace_text_preserves_both_with_fair_share() {
+        // Case 1: 80 KiB read_document + replace_text fits completely under 128 KiB.
+        let mut read_args = Map::new();
+        read_args.insert("startBlock".to_owned(), json!(1));
+        read_args.insert("endBlock".to_owned(), json!(200));
+        let mut replace_args = Map::new();
+        replace_args.insert("blockIndex".to_owned(), json!(12));
+        replace_args.insert("search".to_owned(), json!("old paragraph"));
+        replace_args.insert("replace".to_owned(), json!("new paragraph"));
+
+        let entries_80k = vec![
+            ToolContextEntry {
+                index: 1,
+                tool: "read_document".to_owned(),
+                args_summary: summarize_tool_args(&read_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: json!({
+                    "success": true,
+                    "revision": 7,
+                    "totalBlocks": 200,
+                    "content": "r".repeat(80 * 1024),
+                }),
+            },
+            ToolContextEntry {
+                index: 2,
+                tool: "replace_text".to_owned(),
+                args_summary: summarize_tool_args(&replace_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: json!({ "success": true }),
+            },
+        ];
+
+        let context_80k = build_tool_context(&entries_80k, MAX_TOOL_CONTEXT_CHARS)
+            .expect("80 KiB read_document + replace_text should succeed");
+        assert!(context_80k.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
+        let parsed_80k: Vec<Value> =
+            serde_json::from_str(&context_80k).expect("80 KiB context must be valid JSON");
+        assert_eq!(parsed_80k.len(), 2);
+        assert_eq!(parsed_80k[0]["tool"], "read_document");
+        assert_eq!(parsed_80k[0]["result"]["success"], true);
+        assert_eq!(parsed_80k[1]["tool"], "replace_text");
+        assert_eq!(parsed_80k[1]["result"]["success"], true);
+
+        // Case 2: 256 KiB read_document + replace_text triggers fair-share truncation
+        // only on read_document while keeping replace_text intact.
+        let entries_256k = vec![
+            ToolContextEntry {
+                index: 1,
+                tool: "read_document".to_owned(),
+                args_summary: summarize_tool_args(&read_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: json!({
+                    "success": true,
+                    "revision": 42,
+                    "totalBlocks": 500,
+                    "content": "d".repeat(256 * 1024),
+                }),
+            },
+            ToolContextEntry {
+                index: 2,
+                tool: "replace_text".to_owned(),
+                args_summary: summarize_tool_args(&replace_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: json!({ "success": true }),
+            },
+        ];
+
+        let context_256k = build_tool_context(&entries_256k, MAX_TOOL_CONTEXT_CHARS)
+            .expect("256 KiB read_document + replace_text should succeed");
+        assert!(
+            context_256k.chars().count() <= MAX_TOOL_CONTEXT_CHARS,
+            "context length {} exceeded MAX_TOOL_CONTEXT_CHARS {}",
+            context_256k.chars().count(),
+            MAX_TOOL_CONTEXT_CHARS
+        );
+        let parsed_256k: Vec<Value> =
+            serde_json::from_str(&context_256k).expect("256 KiB context must be valid JSON");
+        assert_eq!(parsed_256k.len(), 2);
+        assert_eq!(parsed_256k[0]["tool"], "read_document");
+        assert_eq!(parsed_256k[0]["result"]["success"], true);
+        assert_eq!(parsed_256k[0]["result"]["revision"], 42);
+        assert_eq!(parsed_256k[0]["result"]["totalBlocks"], 500);
+        assert_eq!(parsed_256k[0]["result"]["truncated"], true);
+        assert!(
+            parsed_256k[0]["result"]["originalChars"]
+                .as_u64()
+                .unwrap_or(0)
+                > MAX_TOOL_CONTEXT_CHARS as u64
+        );
+        assert_eq!(parsed_256k[1]["tool"], "replace_text");
+        assert_eq!(parsed_256k[1]["result"]["success"], true);
+        assert!(parsed_256k[1]["result"].get("truncated").is_none());
+
+        // Case 3: large blocks array in read_document is trimmed by element boundary.
+        let blocks: Vec<Value> = (1..=400)
+            .map(|idx| json!({ "index": idx, "text": format!("block-{idx}-{}", "b".repeat(500)) }))
+            .collect();
+        let entries_blocks = vec![
+            ToolContextEntry {
+                index: 1,
+                tool: "read_document".to_owned(),
+                args_summary: summarize_tool_args(&read_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: json!({
+                    "success": true,
+                    "blockCount": 400,
+                    "blocks": blocks,
+                }),
+            },
+            ToolContextEntry {
+                index: 2,
+                tool: "replace_text".to_owned(),
+                args_summary: None,
+                result: json!({ "success": true }),
+            },
+        ];
+        let context_blocks = build_tool_context(&entries_blocks, MAX_TOOL_CONTEXT_CHARS)
+            .expect("blocks read_document should succeed");
+        assert!(context_blocks.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
+        let parsed_blocks: Vec<Value> =
+            serde_json::from_str(&context_blocks).expect("blocks context must be valid JSON");
+        assert_eq!(parsed_blocks.len(), 2);
+        assert_eq!(parsed_blocks[0]["result"]["truncated"], true);
+        assert_eq!(parsed_blocks[0]["result"]["blockCount"], 400);
+        let kept_blocks = parsed_blocks[0]["result"]["blocks"]
+            .as_array()
+            .expect("blocks should remain a valid JSON array");
+        assert!(!kept_blocks.is_empty() && kept_blocks.len() < 400);
+        assert_eq!(parsed_blocks[1]["tool"], "replace_text");
+        assert_eq!(parsed_blocks[1]["result"]["success"], true);
+    }
+
+    #[test]
+    fn tool_context_five_and_eight_delegate_tasks_preserve_all_peers_fairly() {
+        let make_delegation_entries =
+            |count: usize, response_chars: usize| -> Vec<ToolContextEntry> {
+                (1..=count)
+                    .map(|idx| {
+                        let peer_id = format!("peer-{idx}");
+                        let mut args = Map::new();
+                        args.insert("agentId".to_owned(), Value::String(peer_id.clone()));
+                        args.insert("task".to_owned(), Value::String("t".repeat(2 * 1024)));
+                        ToolContextEntry {
+                            index: idx,
+                            tool: "delegate_task".to_owned(),
+                            args_summary: summarize_tool_args(&args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                            result: json!({
+                                "success": true,
+                                "agentId": peer_id,
+                                "agentName": format!("Peer {idx}"),
+                                "providerId": "openai",
+                                "model": "gpt-4o",
+                                "response": format!("reply-{idx}:{}", "x".repeat(response_chars)),
+                            }),
+                        }
+                    })
+                    .collect()
+            };
+
+        // 5 delegate_task calls (2 KiB task + 14 KiB response each) fit within 128 KiB.
+        let five_entries = make_delegation_entries(5, 14 * 1024);
+        let five_context = build_tool_context(&five_entries, MAX_TOOL_CONTEXT_CHARS)
+            .expect("5 delegate_task context should succeed");
+        assert!(five_context.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
+        let five_parsed: Vec<Value> =
+            serde_json::from_str(&five_context).expect("5 delegate_task must be valid JSON");
+        assert_eq!(five_parsed.len(), 5);
+        for (idx, item) in five_parsed.iter().enumerate() {
+            let expected_peer = format!("peer-{}", idx + 1);
+            assert_eq!(item["callIndex"], idx + 1);
+            assert_eq!(item["tool"], "delegate_task");
+            assert_eq!(item["argsSummary"]["agentId"], expected_peer);
+            assert_eq!(item["result"]["agentId"], expected_peer);
+            assert_eq!(item["result"]["success"], true);
+            assert!(item["result"].get("truncated").is_none());
+        }
+
+        // 8 delegate_task calls (MAX_TOOLS_PER_ROUND) with 24 KiB responses each
+        // exceed 128 KiB and must be fairly truncated per peer without dropping any peer.
+        let eight_entries = make_delegation_entries(MAX_TOOLS_PER_ROUND, 24 * 1024);
+        let eight_context = build_tool_context(&eight_entries, MAX_TOOL_CONTEXT_CHARS)
+            .expect("8 delegate_task context should succeed");
+        assert!(eight_context.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
+        let eight_parsed: Vec<Value> =
+            serde_json::from_str(&eight_context).expect("8 delegate_task must be valid JSON");
+        assert_eq!(eight_parsed.len(), MAX_TOOLS_PER_ROUND);
+        for (idx, item) in eight_parsed.iter().enumerate() {
+            let expected_peer = format!("peer-{}", idx + 1);
+            assert_eq!(item["callIndex"], idx + 1);
+            assert_eq!(item["tool"], "delegate_task");
+            assert_eq!(item["result"]["agentId"], expected_peer);
+            assert_eq!(item["result"]["agentName"], format!("Peer {}", idx + 1));
+            assert_eq!(item["result"]["success"], true);
+            assert_eq!(item["result"]["truncated"], true);
+            assert!(item["result"]["originalChars"].as_u64().unwrap_or(0) > 24 * 1024);
+            let resp = item["result"]["response"]
+                .as_str()
+                .expect("response should remain a string");
+            assert!(resp.starts_with(&format!("reply-{}:", idx + 1)));
+            assert!(resp.chars().count() > 10 * 1024);
+        }
+    }
+
+    #[test]
+    fn tool_context_handles_multibyte_chinese_and_deeply_nested_objects_without_panic() {
+        // Multi-byte Chinese + JSON-escaped characters in payload.
+        let chinese_payload = "第一段中文内容\n包含\"引号\"与\\反斜杠；".repeat(500);
+        let entries_utf8 = vec![ToolContextEntry {
+            index: 1,
+            tool: "read_document".to_owned(),
+            args_summary: None,
+            result: json!({
+                "success": true,
+                "sheet": "财务报表",
+                "content": chinese_payload,
+            }),
+        }];
+        let utf8_context =
+            build_tool_context(&entries_utf8, 1024).expect("UTF-8 truncation should succeed");
+        assert!(
+            utf8_context.chars().count() <= 1024,
+            "UTF-8 context {} exceeded 1024 chars",
+            utf8_context.chars().count()
+        );
+        let utf8_parsed: Vec<Value> =
+            serde_json::from_str(&utf8_context).expect("UTF-8 context must be valid JSON");
+        assert_eq!(utf8_parsed.len(), 1);
+        assert_eq!(utf8_parsed[0]["result"]["success"], true);
+        assert_eq!(utf8_parsed[0]["result"]["sheet"], "财务报表");
+        assert_eq!(utf8_parsed[0]["result"]["truncated"], true);
+        assert!(utf8_parsed[0]["result"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("第一段中文内容"));
+
+        // Unknown deeply nested object triggers controlled degraded summary.
+        let nested_entries = vec![ToolContextEntry {
+            index: 1,
+            tool: "read_document".to_owned(),
+            args_summary: None,
+            result: json!({
+                "success": false,
+                "error": "解析失败：结构超出限制",
+                "deep": {
+                    "level1": {
+                        "level2": {
+                            "blob": "嵌套中文数据".repeat(2000)
+                        }
+                    }
+                }
+            }),
+        }];
+        let nested_context =
+            build_tool_context(&nested_entries, 512).expect("nested fallback should succeed");
+        assert!(
+            nested_context.chars().count() <= 512,
+            "nested fallback {} exceeded 512 chars",
+            nested_context.chars().count()
+        );
+        let nested_parsed: Vec<Value> =
+            serde_json::from_str(&nested_context).expect("nested fallback must be valid JSON");
+        assert_eq!(nested_parsed.len(), 1);
+        assert_eq!(nested_parsed[0]["result"]["success"], false);
+        assert_eq!(
+            nested_parsed[0]["result"]["error"],
+            "解析失败：结构超出限制"
+        );
+        assert_eq!(nested_parsed[0]["result"]["truncated"], true);
+        assert!(
+            nested_parsed[0]["result"]["originalChars"]
+                .as_u64()
+                .unwrap_or(0)
+                > 10_000
+        );
+        assert!(nested_parsed[0]["result"]["preview"]
+            .as_str()
+            .is_some_and(|preview| !preview.is_empty()));
     }
 }
