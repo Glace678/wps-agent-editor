@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
+import * as coreEsm from '@fortune-sheet/core'
+
+const {
   FormulaCache,
   defaultContext,
   groupValuesRefresh,
@@ -12,7 +15,10 @@ import {
   jfrefreshgrid,
   selectionCache,
   updateCell,
-} from '@fortune-sheet/core'
+} = coreEsm
+
+const require = createRequire(import.meta.url)
+const coreCjs = require('@fortune-sheet/core')
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -355,6 +361,168 @@ test('@fortune-sheet/react Workbook.onPaste parses HTML once and expands both ro
     assert.match(src, /handlePaste\(draftCtx,\s*e,\s*parsedEle\)/)
   }
 })
+
+function makeMockHtmlTableEle(rows) {
+  const trs = rows.map((cells) => ({
+    getAttribute() {
+      return null
+    },
+    querySelectorAll(sel) {
+      if (sel !== 'td') return []
+      return cells.map((text) => ({
+        className: '',
+        innerText: text,
+        innerHTML: text,
+        colSpan: 1,
+        rowSpan: 1,
+        getAttribute() {
+          return null
+        },
+        style: {
+          backgroundColor: '',
+          fontWeight: '400',
+          fontStyle: 'normal',
+          fontFamily: '',
+          fontSize: '',
+          color: '',
+          textAlign: '',
+          verticalAlign: '',
+          borderTop: '',
+          borderBottom: '',
+          borderLeft: '',
+          borderRight: '',
+        },
+      }))
+    },
+  }))
+  return {
+    removed: false,
+    querySelectorAll(sel) {
+      if (sel === 'table tr') return trs
+      return []
+    },
+    remove() {
+      this.removed = true
+    },
+  }
+}
+
+for (const [label, core] of [
+  ['ESM', coreEsm],
+  ['CJS', coreCjs],
+]) {
+  test(`${label}: internal copy-paste preserves formulas, @ leading zeros, HTML special chars, missing-m 0/false, newlines, inlineStr, and empty cells`, () => {
+    const ctx = makeContext(12, 12)
+    ctx.formulaCache = new core.FormulaCache()
+    const sheet = ctx.luckysheetfile[0]
+    const data = sheet.data
+
+    // Row 0: formula =1+1, @ leading zero "00123", HTML special chars "a < b & c > d", missing-m { v: 0 }
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    core.jfrefreshgrid(ctx, null, undefined)
+    core.groupValuesRefresh(ctx)
+    data[0][1] = { v: '00123', m: '00123', ct: { fa: '@', t: 's' } }
+    data[0][2] = { v: 'a < b & c > d', m: 'a < b & c > d', ct: { fa: 'General', t: 'g' } }
+    data[0][3] = { v: 0 }
+
+    // Row 1: missing-m { v: false }, multiline text, rich text inlineStr, empty {} and null
+    data[1][0] = { v: false }
+    data[1][1] = { v: 'line1\nline2', m: 'line1\nline2', ct: { fa: 'General', t: 'g' } }
+    data[1][2] = {
+      ct: {
+        fa: 'General',
+        t: 'inlineStr',
+        s: [
+          { v: 'Rich <' },
+          { v: 'Text>' },
+        ],
+      },
+    }
+    data[1][3] = {}
+    data[1][4] = null
+
+    const copyRange = [{ row: [0, 1], column: [0, 4] }]
+    const generatedHtml = core.rangeValueToHtml(ctx, 'sheet-1', copyRange)
+    assert.ok(generatedHtml.includes('fortune-copy-action-table'))
+    assert.ok(generatedHtml.includes('a &lt; b & c &gt; d'))
+
+    // 1. Direct rangeValueToHtml output pasted to Row 4
+    ctx.luckysheet_copy_save = {
+      dataSheetId: 'sheet-1',
+      copyRange,
+      RowlChange: false,
+      HasMC: false,
+    }
+    ctx.luckysheet_select_save = [{ row: [4, 4], column: [0, 0], row_focus: 4, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html: generatedHtml }))
+
+    assert.equal(data[4][0].f, '=1+1', `${label}: formula preserved on internal paste`)
+    assert.equal(data[4][0].v, 2, `${label}: formula value preserved`)
+    assert.equal(data[4][1].v, '00123', `${label}: @ leading-zero string preserved`)
+    assert.equal(data[4][1].m, '00123', `${label}: @ leading-zero display preserved`)
+    assert.equal(data[4][1].ct.fa, '@', `${label}: @ format preserved`)
+    assert.equal(data[4][2].v, 'a < b & c > d', `${label}: special HTML chars preserved`)
+    assert.equal(data[4][3].v, 0, `${label}: missing-m numeric 0 preserved`)
+    assert.equal(data[5][0].v, false, `${label}: missing-m boolean false preserved`)
+    assert.equal(data[5][1].v, 'line1\nline2', `${label}: multiline text preserved`)
+    assert.equal(data[5][2].ct.t, 'inlineStr', `${label}: inlineStr rich text preserved`)
+    assert.equal(data[5][2].ct.s.map((run) => run.v).join(''), 'Rich <Text>')
+    assert.equal(data[5][4], null, `${label}: null empty cell preserved`)
+
+    // 2. Browser-serialized clipboard HTML (& -> &amp;, \n -> <br>) pasted to Row 7
+    const browserSerializedHtml = generatedHtml
+      .replace('a &lt; b & c &gt; d', 'a &lt; b &amp; c &gt; d')
+      .replace('line1\nline2', 'line1<br>line2')
+    ctx.luckysheet_copy_save = {
+      dataSheetId: 'sheet-1',
+      copyRange,
+      RowlChange: false,
+      HasMC: false,
+    }
+    ctx.luckysheet_select_save = [{ row: [7, 7], column: [0, 0], row_focus: 7, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html: browserSerializedHtml }))
+
+    assert.equal(data[7][0].f, '=1+1', `${label}: formula preserved with browser-serialized HTML`)
+    assert.equal(data[7][1].v, '00123', `${label}: leading zeros preserved with browser-serialized HTML`)
+    assert.equal(data[7][2].v, 'a < b & c > d', `${label}: browser-escaped &amp; matched lossless path`)
+    assert.equal(data[8][1].v, 'line1\nline2', `${label}: <br> matched lossless path`)
+  })
+
+  test(`${label}: externally modified clipboard HTML still falls back to external HTML parsing`, () => {
+    const ctx = makeContext(10, 10)
+    ctx.formulaCache = new core.FormulaCache()
+    const data = ctx.luckysheetfile[0].data
+
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    core.jfrefreshgrid(ctx, null, undefined)
+    core.groupValuesRefresh(ctx)
+    data[0][1] = { v: '00123', m: '00123', ct: { fa: '@', t: 's' } }
+    data[0][2] = { v: 'a < b & c > d', m: 'a < b & c > d', ct: { fa: 'General', t: 'g' } }
+
+    const copyRange = [{ row: [0, 0], column: [0, 2] }]
+    const tamperedHtml = core
+      .rangeValueToHtml(ctx, 'sheet-1', copyRange)
+      .replace('a &lt; b & c &gt; d', 'externally modified')
+
+    ctx.luckysheet_copy_save = {
+      dataSheetId: 'sheet-1',
+      copyRange,
+      RowlChange: false,
+      HasMC: false,
+    }
+    ctx.luckysheet_select_save = [{ row: [3, 3], column: [0, 0], row_focus: 3, column_focus: 0 }]
+    const mockEle = makeMockHtmlTableEle([['2', '00123', 'externally modified']])
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ html: tamperedHtml }), mockEle)
+
+    assert.equal(mockEle.removed, true, `${label}: external HTML parser consumed preParsedEle`)
+    assert.equal(data[3][0].f, undefined, `${label}: external paste does not copy internal formula`)
+    assert.equal(data[3][0].v, 2, `${label}: external paste writes parsed value`)
+    assert.equal(data[3][2].v, 'externally modified', `${label}: external paste writes modified text`)
+  })
+}
 
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)

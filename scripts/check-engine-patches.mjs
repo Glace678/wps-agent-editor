@@ -358,7 +358,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var frozenRowFocus = frozen.range && frozen.range.row_focus != null ? frozen.range.row_focus : 0;')
       && content.includes('var nextRowFocus = frozenRowFocus - (Math.min(end, frozenRowFocus) - start + 1);')
       && content.includes('var nextColFocus = frozenColFocus - (Math.min(end, frozenColFocus) - start + 1);')
-      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content),
+      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content)
+      && content.includes('function decodePasteHtmlText(raw)')
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
