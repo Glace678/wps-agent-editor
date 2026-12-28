@@ -657,7 +657,8 @@ where
     let resolved = files
         .access
         .resolve(owner, path, grant_id, true, Some(false))?;
-    let _guard = lock_paths_ordered_cancellable(&[resolved.clone()], cancellation).await?;
+    let _guard =
+        lock_paths_ordered_cancellable(std::slice::from_ref(&resolved), cancellation).await?;
     files
         .access
         .ensure_grant_active(owner, grant_id, &resolved, true, Some(false))?;

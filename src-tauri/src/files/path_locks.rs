@@ -116,6 +116,7 @@ pub(crate) fn path_locks_ordered_many(paths: &[PathBuf]) -> Vec<Arc<tokio::sync:
 
 /// RAII guard holding N ordered `PATH_LOCKS` mutex guards. Dropping this guard
 /// (including on cancellation or early error) releases all acquired locks.
+#[derive(Debug)]
 pub(crate) struct OrderedPathsGuard {
     _guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }

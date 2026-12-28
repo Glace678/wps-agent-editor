@@ -239,6 +239,9 @@ pub async fn run_agent_chat(
                 runtime
                     .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
                     .await
+            } else if is_reference_tool(&call.tool) {
+                reference_tools::execute_reference_tool(runtime, files, window, &call, cancellation)
+                    .await
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
                     Some(capability) => {
@@ -430,7 +433,7 @@ pub async fn run_agent_chat(
 
 fn is_recoverable_doc_tool_error(error: &AppError) -> bool {
     matches!(
-        error.code,
+        error.code.as_str(),
         codes::ACCESS_DENIED
             | codes::PERMISSION_DENIED
             | codes::DOCUMENT_REQUEST_EXPIRED
@@ -440,7 +443,7 @@ fn is_recoverable_doc_tool_error(error: &AppError) -> bool {
 }
 
 fn map_app_error_to_ledger_code(error: &AppError) -> &'static str {
-    match error.code {
+    match error.code.as_str() {
         codes::ACCESS_DENIED | codes::PERMISSION_DENIED => coordinated_edit::ERR_ACCESS_DENIED,
         codes::CANCELLED => coordinated_edit::ERR_CANCELLED,
         codes::UNSUPPORTED => coordinated_edit::ERR_UNSUPPORTED_INACTIVE_FORMAT,
@@ -540,12 +543,19 @@ struct ToolContextEntry {
 
 const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "agentId",
+    "grantId",
+    "parentGrantId",
+    "relativePath",
     "targetPath",
     "sheet",
+    "startRow",
+    "maxRows",
     "startBlock",
     "endBlock",
     "startPage",
     "endPage",
+    "startSlide",
+    "endSlide",
     "blockIndex",
     "tableIndex",
     "row",
@@ -561,6 +571,7 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
 const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "success",
     "error",
+    "code",
     "errorCode",
     "partialSuccess",
     "rollbackToken",
@@ -570,9 +581,16 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "providerId",
     "model",
     "revision",
+    "source",
+    "dirty",
+    "dirtyWarning",
+    "truncated",
+    "cacheHit",
     "blockCount",
     "totalBlocks",
     "totalPages",
+    "totalSheets",
+    "totalSlides",
     "sheet",
 ];
 

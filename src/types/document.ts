@@ -256,6 +256,25 @@ export interface PdfReplaceTextOptions {
   blockIndex?: number
 }
 
+export interface PdfVirtualAnnotationBlock {
+  readonly id: string
+  readonly pageIndex: number
+  readonly text: string
+}
+
+export interface PdfVirtualBodyParagraphBlock {
+  readonly pageIndex: number
+  readonly text: string
+  readonly overlapsActiveDraft: boolean
+}
+
+export interface PdfVirtualSnapshot {
+  readonly pageCount: number
+  readonly currentPage: number
+  readonly annotations: readonly PdfVirtualAnnotationBlock[]
+  readonly bodyParagraphs: readonly PdfVirtualBodyParagraphBlock[]
+}
+
 export interface PdfDocumentBridgeAdapter {
   readDocument: (options?: {
     startPage?: number
@@ -272,6 +291,7 @@ export interface PdfDocumentBridgeAdapter {
     text: string,
     position?: 'cursor' | 'start' | 'end',
   ) => Promise<DocumentEditResult> | DocumentEditResult
+  captureVirtualSnapshot?: () => Promise<PdfVirtualSnapshot> | PdfVirtualSnapshot
   isReady?: () => boolean
   canEdit?: () => boolean
   undoSteps?: (
