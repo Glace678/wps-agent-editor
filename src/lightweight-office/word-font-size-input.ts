@@ -6,6 +6,7 @@
  * loses focus with a changed, valid size so click-away applies too.
  */
 import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { parseChineseOrNumericFontSize, resolveChineseFontSizePt } from './utils/chinese-font-sizes'
 
 const SIZE_INPUT_CLASS = 'button-text-input--font-size'
@@ -25,6 +26,26 @@ function setInputValue(input: HTMLInputElement, next: string): void {
 
 function setInputNumericValue(input: HTMLInputElement, pt: number): void {
   setInputValue(input, String(pt))
+}
+
+function scheduleProseMirrorFocus(input: HTMLInputElement, blurBeforeFocus = false): void {
+  const restore = () => {
+    if (blurBeforeFocus && input.isConnected && document.activeElement === input) {
+      input.blur()
+    }
+    if (hasOpenModalDialog()) return
+    const editor = input.closest('.word-editor-panel')?.querySelector<HTMLElement>('.ProseMirror')
+      ?? document.querySelector<HTMLElement>('.word-editor-panel .ProseMirror')
+      ?? document.querySelector<HTMLElement>('.ProseMirror')
+    if (editor?.isConnected) {
+      editor.focus({ preventScroll: true })
+    }
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(restore)
+  } else {
+    queueMicrotask(restore)
+  }
 }
 
 let installed = false
@@ -55,13 +76,20 @@ export function installWordFontSizeApplyOnBlur(): () => void {
     if (!isFontSizeInput(event.target)) return
     if (isImeComposing(event)) return
     if (event.key === 'Escape') {
-      if (valueAtFocus !== null) setInputValue(event.target, valueAtFocus)
+      event.preventDefault()
+      const input = event.target
+      if (valueAtFocus !== null) setInputValue(input, valueAtFocus)
+      keyboardSubmitted = true
+      input.blur()
+      scheduleProseMirrorFocus(input)
       return
     }
     if (event.key === 'Enter' || event.key === 'Tab') {
-      const chinesePt = resolveChineseFontSizePt(event.target.value)
-      if (chinesePt !== null) setInputNumericValue(event.target, chinesePt)
+      const input = event.target
+      const chinesePt = resolveChineseFontSizePt(input.value)
+      if (chinesePt !== null) setInputNumericValue(input, chinesePt)
       keyboardSubmitted = true
+      scheduleProseMirrorFocus(input, true)
     }
   }
 

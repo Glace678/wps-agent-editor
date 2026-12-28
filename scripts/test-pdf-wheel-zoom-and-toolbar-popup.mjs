@@ -638,6 +638,148 @@ await runTest('isBlockedShortcutTarget, usePdfEditShortcuts, and usePdfViewShort
   }
 })
 
+await runTest('useFixedToolbarPopup ignores IME composing Escape, stops Escape propagation, and yields layered Escape priority (popup > find bar > selection)', async () => {
+  const { dom, raf, restore } = createDomEnv('<div id="host"></div>')
+  const { createRoot } = await import('react-dom/client')
+  const host = dom.window.document.getElementById('host')
+  const root = createRoot(host)
+
+  const calls = []
+  let findOpen = true
+  let popupApi = null
+  let pdfRootNode = null
+  let childEscapeCount = 0
+
+  function LayeredEscapeHarness() {
+    const rootRef = useRef(null)
+    const popup = useFixedToolbarPopup(192)
+    popupApi = popup
+
+    usePdfEditShortcuts({
+      rootRef,
+      enabled: () => true,
+      isFindOpen: () => findOpen,
+      hasSelection: () => true,
+      clearSelection: () => { calls.push('clearSelection') },
+      removeSelectedAnnotation: () => {},
+      toggleBold: () => {},
+      toggleItalic: () => {},
+      toggleUnderline: () => {},
+      undoEdit: () => {},
+      redoEdit: () => {},
+    })
+
+    usePdfViewShortcuts({
+      rootRef,
+      setLayoutMode: () => {},
+      toggleFit: () => {},
+      rotateBy: () => {},
+      focusPageInput: () => {},
+      isFindOpen: () => findOpen,
+      closeFind: () => {
+        findOpen = false
+        calls.push('closeFind')
+      },
+      zoomInPdf: () => {},
+      zoomOutPdf: () => {},
+    })
+
+    return createElement(
+      'div',
+      {
+        id: 'pdf-root',
+        ref: (node) => {
+          rootRef.current = node
+          pdfRootNode = node
+        },
+        onKeyDown: (event) => {
+          if (event.key === 'Escape') childEscapeCount += 1
+        },
+      },
+      createElement('button', {
+        id: 'color-trigger',
+        type: 'button',
+        ref: (node) => {
+          popup.triggerRef.current = node
+          if (node) {
+            node.getBoundingClientRect = () => ({ left: 100, top: 40, bottom: 72, width: 32, height: 32, right: 132 })
+          }
+        },
+      }, 'Color'),
+      popup.open && createElement(
+        'div',
+        {
+          id: 'color-popup',
+          role: 'listbox',
+          'data-pdf-toolbar-popup': 'true',
+          ref: (node) => {
+            popup.popupRef.current = node
+            if (node) {
+              node.getBoundingClientRect = () => ({ left: 100, top: 76, bottom: 200, width: 192, height: 124, right: 292 })
+            }
+          },
+        },
+        createElement('button', { type: 'button', role: 'option', 'aria-selected': 'true' }, '#ff0000'),
+      ),
+    )
+  }
+
+  try {
+    await act(async () => {
+      root.render(createElement(LayeredEscapeHarness))
+    })
+    assert.ok(pdfRootNode && popupApi, 'layered Escape harness should mount')
+
+    await act(async () => {
+      popupApi.toggle()
+      raf.flush()
+    })
+    assert.equal(popupApi.open, true, 'toolbar popup should be open')
+
+    // IME composing Escape must be ignored by toolbar popup, find bar, and edit shortcuts.
+    const imeEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(imeEsc)
+    })
+    assert.equal(popupApi.open, true, 'IME composing Escape must not close toolbar popup')
+    assert.equal(findOpen, true, 'IME composing Escape must not close find bar')
+    assert.deepEqual(calls, [], 'IME composing Escape must not fire closeFind or clearSelection')
+
+    // 1st Escape: closes ONLY toolbar popup, stops propagation to React children, keeps find bar open and selection intact.
+    childEscapeCount = 0
+    const firstEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(firstEsc)
+      raf.flush()
+    })
+    assert.equal(popupApi.open, false, '1st Escape must close toolbar popup')
+    assert.equal(firstEsc.defaultPrevented, true, '1st Escape must be defaultPrevented')
+    assert.equal(childEscapeCount, 0, '1st Escape must stopPropagation before reaching target/bubble handlers')
+    assert.equal(findOpen, true, '1st Escape must keep find bar open')
+    assert.deepEqual(calls, [], '1st Escape must not close find bar or clear selection')
+
+    // 2nd Escape: closes ONLY find bar, does not clear annotation selection.
+    const secondEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(secondEsc)
+    })
+    assert.equal(findOpen, false, '2nd Escape must close find bar')
+    assert.deepEqual(calls, ['closeFind'], '2nd Escape must only call closeFind without clearSelection')
+
+    // 3rd Escape: clears annotation selection.
+    const thirdEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(thirdEsc)
+    })
+    assert.deepEqual(calls, ['closeFind', 'clearSelection'], '3rd Escape must clear annotation selection')
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    restore()
+  }
+})
+
 if (failed > 0 || process.exitCode) {
   console.error(`\n${passed} passed, ${failed} failed`)
   process.exit(1)
