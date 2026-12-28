@@ -175,6 +175,9 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
         pendingEffects.push({ index: idx, effect, deps })
       }
     },
+    useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+      reactShim.useEffect(effect, deps)
+    },
   }
 
   const jsxRuntime = {
@@ -244,8 +247,9 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
     name: 'agent-model-picker-test-mocks',
     setup(build) {
       const shims: Record<string, string> = {
-        react: `const m = globalThis.${globalRegistryKey}.react; export const { useState, useMemo, useCallback, useRef, useEffect } = m; export default m;`,
+        react: `const m = globalThis.${globalRegistryKey}.react; export const { useState, useMemo, useCallback, useRef, useEffect, useLayoutEffect } = m; export default m;`,
         'react/jsx-runtime': `const m = globalThis.${globalRegistryKey}.jsxRuntime; export const { jsx, jsxs, Fragment } = m;`,
+        'react-dom': `export const createPortal = (node) => node;`,
         'lucide-react': `
           const Icon = (props) => ({ type: 'svg', props });
           export const Check = Icon;
@@ -256,7 +260,14 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
           export const SlidersHorizontal = Icon;
         `,
         '@/platform': `export const { desktopApi } = globalThis.${globalRegistryKey}.platform;`,
+        '@/hooks/use-popover': `
+          export const computePopoverPosition = () => ({ left: 12, top: 40, width: 280 });
+          export const isTriggerVisibleInViewport = () => true;
+        `,
+        '@/platform/desktop': `export const onProviderCatalogMutated = () => () => {};`,
         '@/lib/agent-model': `export const { modelDisplayName, stripCustomPrefix } = globalThis.${globalRegistryKey}.agentModel;`,
+        '@/lib/cache-lifecycle': `export const registerCacheEvictionParticipant = () => () => {};`,
+        '@/lib/ime': `export const isImeComposing = () => false; export const ensureImeCompositionTracking = () => null;`,
         '@/lib/provider-catalog-cache': `export const { loadProviderCatalog } = globalThis.${globalRegistryKey}.catalogCache;`,
         '@/lib/provider-search': `export const { createProviderSearchIndex, searchProviderIndex, searchProviders } = globalThis.${globalRegistryKey}.providerSearch;`,
         '@/lib/i18n/runtime': `export const { useTranslation } = globalThis.${globalRegistryKey}.i18n;`,
@@ -299,7 +310,9 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
   // Provide minimal browser globals used inside AgentModelPicker effects.
   const prevDocument = (globalThis as Record<string, unknown>).document
   const prevRaf = (globalThis as Record<string, unknown>).requestAnimationFrame
+  const prevCancelRaf = (globalThis as Record<string, unknown>).cancelAnimationFrame
   ;(globalThis as Record<string, unknown>).document = {
+    body: {},
     addEventListener: () => {},
     removeEventListener: () => {},
   }
@@ -307,6 +320,7 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
     cb()
     return 0
   }
+  ;(globalThis as Record<string, unknown>).cancelAnimationFrame = () => {}
 
   let currentProps: Record<string, unknown> = {}
   let tree: unknown = null
@@ -350,6 +364,7 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
     hookStates = []
     ;(globalThis as Record<string, unknown>).document = prevDocument
     ;(globalThis as Record<string, unknown>).requestAnimationFrame = prevRaf
+    ;(globalThis as Record<string, unknown>).cancelAnimationFrame = prevCancelRaf
   }
 
   return {
@@ -473,11 +488,12 @@ async function runRegressionTests(benchmarkCatalog: ProviderDefinition[]) {
     assert.equal(customOption.props.title, customModelId, 'option must preserve title={item.id}')
     assert.equal(customOption.props.disabled, false, 'option must preserve disabled={Boolean(savingModel)}')
 
-    // Verify incremental load-on-scroll increases rendered buttons when scrolled near bottom.
+    // Verify virtualized scroll shifts rendered window while keeping button count bounded.
     const initialCount = initialOptionButtons.length
+    const initialFirstTestId = initialOptionButtons[0]?.props['data-testid']
     if (typeof listbox.props.onScroll === 'function') {
       ;(listbox.props.onScroll as (event: unknown) => void)({
-        currentTarget: { scrollHeight: 2000, scrollTop: 1700, clientHeight: 300 },
+        currentTarget: { scrollHeight: 20000, scrollTop: 3000, clientHeight: 300 },
       })
       harness.render()
       const afterScrollButtons = collectNodes(
@@ -485,8 +501,13 @@ async function runRegressionTests(benchmarkCatalog: ProviderDefinition[]) {
         (n) => n.type === 'button' && n.props.role === 'option',
       )
       assert.ok(
-        afterScrollButtons.length > initialCount,
-        `scrolling near bottom should incrementally load more options (${afterScrollButtons.length} > ${initialCount})`,
+        afterScrollButtons.length > 0 && afterScrollButtons.length <= 60,
+        `scrolling virtualized listbox must keep rendered option count bounded (got ${afterScrollButtons.length})`,
+      )
+      assert.notEqual(
+        afterScrollButtons[0]?.props['data-testid'],
+        initialFirstTestId,
+        'scrolling down must shift the virtualized window to later options',
       )
     }
 
