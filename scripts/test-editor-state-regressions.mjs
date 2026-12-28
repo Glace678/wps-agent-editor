@@ -654,9 +654,10 @@ async function pdfConflictAndCopyStayInTheirOriginalDocument() {
   current = true
   const direct=resolvePdfSaveTarget(options);released(file);assert.deepEqual(await direct,{action:'write',path:'a.pdf'})
   const reload=resolvePdfSaveTarget(options);released({...file,size:50});assert.deepEqual(await reload,{action:'reload'})
-  let releasePicker
-  const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>new Promise(r=>{releasePicker=r})})
-  current=false;releasePicker('outdated.pdf');assert.deepEqual(await lateDialog,{action:'stale'})
+  let releasePicker, pickerStarted
+  const pickerReady = new Promise(r => { pickerStarted = r })
+  const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>{pickerStarted();return new Promise(r=>{releasePicker=r})}})
+  await pickerReady; current=false; releasePicker('outdated.pdf'); assert.deepEqual(await lateDialog,{action:'stale'})
   current=true
   assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true}), {action:'write',path:'copy.pdf'})
   assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true,chooseCopy:async()=>null}), {action:'cancelled'})

@@ -1,15 +1,19 @@
 use crate::{
     error::{codes, AppError, AppResult},
-    process::reaper::{self, OUTPUT_LIMIT_BYTES},
+    process::{
+        join_capped_output, read_capped_stream,
+        reaper::{self, OUTPUT_LIMIT_BYTES},
+    },
 };
 use serde::Serialize;
 use std::{
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 
 /// Time budget for a compile step. Cold `kotlinc` / large `javac` / first
 /// `go build` / `swift` runs routinely exceed 30 s, so compilation gets its
@@ -79,33 +83,31 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
         .parent()
         .ok_or_else(|| AppError::invalid("Code file has no parent directory"))?;
     let mut display = Vec::new();
-    let mut stdout = String::new();
-    let mut stderr = String::new();
+    let mut stdout = BoundedOutput::new(OUTPUT_LIMIT_BYTES);
+    let mut stderr = BoundedOutput::new(OUTPUT_LIMIT_BYTES);
 
     if let Some(spec) = plan.compile {
         display.push(display_command(&spec));
         // Compilation uses the longer COMPILE_TIMEOUT budget; run steps below
         // use RUN_TIMEOUT.
         let result = execute(&spec, cwd, COMPILE_TIMEOUT).await;
-        stdout.push_str(&result.stdout);
-        stderr.push_str(&result.stderr);
         if !result.success {
             // P9 note: this early return does NOT route stdout/stderr through
             // truncate_output(). Each stream was already capped individually by
-            // read_capped (per-stream drain limit), so the *merged* strings
-            // below share a single OUTPUT_LIMIT_BYTES truncation budget rather
-            // than the per-stream one. This is intentional: compile output is
-            // normally small, and merging keeps the error display complete.
+            // read_capped_stream (per-stream drain limit), so moving the owned strings
+            // directly avoids an extra copy while keeping error display intact.
             return Ok(CodeRunResult {
                 success: false,
                 exit_code: result.exit_code,
-                stdout,
-                stderr,
+                stdout: result.stdout,
+                stderr: result.stderr,
                 command: display.join("\n"),
                 duration_ms: started.elapsed().as_millis() as u64,
                 error_code: result.error_code,
             });
         }
+        stdout.append(result.stdout);
+        stderr.append(result.stderr);
     }
 
     let mut last_missing = None;
@@ -116,13 +118,13 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
             last_missing = Some(result);
             continue;
         }
-        stdout.push_str(&result.stdout);
-        stderr.push_str(&result.stderr);
+        stdout.append(result.stdout);
+        stderr.append(result.stderr);
         return Ok(CodeRunResult {
             success: result.success,
             exit_code: result.exit_code,
-            stdout: truncate_output(stdout),
-            stderr: truncate_output(stderr),
+            stdout: stdout.into_string(),
+            stderr: stderr.into_string(),
             command: display.join("\n"),
             duration_ms: started.elapsed().as_millis() as u64,
             error_code: result.error_code,
@@ -136,13 +138,14 @@ pub async fn run_file(file_path: &Path) -> AppResult<CodeRunResult> {
         stderr: "No runtime is configured for this file".into(),
         error_code: Some("runtime-missing"),
     });
-    // Same truncation policy as the success path (wps_09 C-2): the merged
-    // stderr may have accumulated one missing-runtime message per run spec.
+    // Same truncation policy as the success path (wps_09 C-2): append directly
+    // into the bounded buffer without allocating a temporary `format!` copy.
+    stderr.append(result.stderr);
     Ok(CodeRunResult {
         success: false,
         exit_code: None,
-        stdout: truncate_output(stdout),
-        stderr: truncate_output(format!("{stderr}{}", result.stderr)),
+        stdout: stdout.into_string(),
+        stderr: stderr.into_string(),
         command: display.join("\n"),
         duration_ms: started.elapsed().as_millis() as u64,
         error_code: Some("runtime-missing"),
@@ -329,9 +332,38 @@ async fn build_plan(file: &Path, temp: &TempDir) -> AppResult<Option<RunPlan>> {
     Ok(Some(plan))
 }
 
+fn is_bare_command(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn resolve_command_executable(command: &str) -> PathBuf {
+    let path = Path::new(command);
+    if is_bare_command(path) {
+        super::dependencies::resolve_executable(command).unwrap_or_else(|| PathBuf::from(command))
+    } else {
+        PathBuf::from(command)
+    }
+}
+
+#[cfg(test)]
+fn resolve_command_executable_in(
+    command: &str,
+    search_path: Option<&OsStr>,
+    cwd: &Path,
+) -> PathBuf {
+    let path = Path::new(command);
+    if is_bare_command(path) {
+        super::dependencies::resolve_executable_in(command, search_path, cwd)
+            .unwrap_or_else(|| PathBuf::from(command))
+    } else {
+        PathBuf::from(command)
+    }
+}
+
 fn spec<'a>(command: &str, args: impl IntoIterator<Item = &'a str>) -> CommandSpec {
     CommandSpec {
-        executable: PathBuf::from(command),
+        executable: resolve_command_executable(command),
         args: args.into_iter().map(str::to_owned).collect(),
     }
 }
@@ -411,6 +443,15 @@ fn esbuild_override_is_contained(candidate: &Path) -> std::io::Result<bool> {
 }
 
 async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOutput {
+    execute_with_path(spec, cwd, timeout, super::env::enriched_path()).await
+}
+
+async fn execute_with_path(
+    spec: &CommandSpec,
+    cwd: &Path,
+    timeout: Duration,
+    path_env: &OsStr,
+) -> CommandOutput {
     let mut command = Command::new(&spec.executable);
     command
         .args(&spec.args)
@@ -419,6 +460,9 @@ async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if !path_env.is_empty() {
+        command.env("PATH", path_env);
+    }
     reaper::configure_process_group(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -446,11 +490,11 @@ async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOu
     let stdout_task = child
         .stdout
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, OUTPUT_LIMIT_BYTES)));
     let stderr_task = child
         .stderr
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, OUTPUT_LIMIT_BYTES)));
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => Some(status),
         Ok(Err(error)) => {
@@ -494,23 +538,6 @@ async fn execute(spec: &CommandSpec, cwd: &Path, timeout: Duration) -> CommandOu
     .await
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = OUTPUT_LIMIT_BYTES.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..count.min(remaining)]);
-                truncated |= count > remaining;
-            }
-        }
-    }
-    (kept, truncated)
-}
-
 async fn output_from_tasks(
     stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
     stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
@@ -518,8 +545,8 @@ async fn output_from_tasks(
     extra_error: Option<String>,
     failure_code: &'static str,
 ) -> CommandOutput {
-    let (stdout, stdout_truncated) = join_output(stdout_task).await;
-    let (stderr, stderr_truncated) = join_output(stderr_task).await;
+    let (stdout, stdout_truncated) = join_capped_output(stdout_task, OUTPUT_DRAIN_TIMEOUT).await;
+    let (stderr, stderr_truncated) = join_capped_output(stderr_task, OUTPUT_DRAIN_TIMEOUT).await;
     let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
     let has_extra_error = extra_error.is_some();
     if let Some(extra) = extra_error {
@@ -529,10 +556,7 @@ async fn output_from_tasks(
         stderr.push_str(&extra);
     }
     if stdout_truncated || stderr_truncated {
-        stderr.push_str(&format!(
-            "\n[output truncated at {} MiB]",
-            OUTPUT_LIMIT_BYTES / (1024 * 1024)
-        ));
+        append_truncation_notice(&mut stderr);
     }
     let success = exit_code == Some(0) && !has_extra_error;
     CommandOutput {
@@ -541,23 +565,6 @@ async fn output_from_tasks(
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr,
         error_code: (!success).then_some(failure_code),
-    }
-}
-
-async fn join_output(task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    let Some(mut task) = task else {
-        return (Vec::new(), false);
-    };
-    match tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            // The child exited but a descendant still holds the pipe. Abort the
-            // read task and return whatever was captured, flagged truncated so
-            // the result message explains the missing tail.
-            task.abort();
-            (Vec::new(), true)
-        }
     }
 }
 
@@ -663,14 +670,66 @@ fn java_package(source: &str) -> Option<&str> {
     is_valid_java_package(candidate).then_some(candidate)
 }
 
-/// Truncate merged output to OUTPUT_LIMIT_BYTES. `String::truncate` panics
+struct BoundedOutput {
+    buffer: String,
+    truncated: bool,
+    limit: usize,
+}
+
+impl BoundedOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            buffer: String::new(),
+            truncated: false,
+            limit,
+        }
+    }
+
+    fn append(&mut self, incoming: String) {
+        if incoming.is_empty() || self.truncated {
+            return;
+        }
+        if self.buffer.is_empty() {
+            if incoming.len() <= self.limit {
+                self.buffer = incoming;
+            } else {
+                self.buffer = truncate_to_limit(incoming, self.limit);
+                self.truncated = true;
+            }
+            return;
+        }
+        let remaining = self.limit.saturating_sub(self.buffer.len());
+        if incoming.len() <= remaining {
+            self.buffer.push_str(&incoming);
+        } else {
+            let mut kept = remaining;
+            while !incoming.is_char_boundary(kept) {
+                kept -= 1;
+            }
+            self.buffer.push_str(&incoming[..kept]);
+            append_truncation_notice(&mut self.buffer);
+            self.truncated = true;
+        }
+    }
+
+    fn into_string(self) -> String {
+        self.buffer
+    }
+}
+
+fn append_truncation_notice(target: &mut String) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        target,
+        "\n[output truncated at {} MiB]",
+        OUTPUT_LIMIT_BYTES / (1024 * 1024)
+    );
+}
+
+/// Truncate merged output to `limit` bytes. `String::truncate` panics
 /// when the cut lands inside a multi-byte UTF-8 sequence (Chinese output hits
 /// 4 MiB constantly), so walk back to the nearest char boundary first
 /// (review report P5).
-fn truncate_output(value: String) -> String {
-    truncate_to_limit(value, OUTPUT_LIMIT_BYTES)
-}
-
 fn truncate_to_limit(mut value: String, limit: usize) -> String {
     if value.len() <= limit {
         return value;
@@ -680,10 +739,7 @@ fn truncate_to_limit(mut value: String, limit: usize) -> String {
         kept -= 1;
     }
     value.truncate(kept);
-    value.push_str(&format!(
-        "\n[output truncated at {} MiB]",
-        OUTPUT_LIMIT_BYTES / (1024 * 1024)
-    ));
+    append_truncation_notice(&mut value);
     value
 }
 
@@ -852,5 +908,144 @@ mod tests {
             let out = truncate_to_limit(input.clone(), limit);
             assert!(std::str::from_utf8(out.as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn bounded_output_moves_first_chunk_and_caps_merged_output() {
+        let first = "hello ".to_owned();
+        let first_ptr = first.as_ptr();
+        let mut out = BoundedOutput::new(10);
+        out.append(first);
+        // First chunk within limit is moved directly without reallocating/copying.
+        assert_eq!(out.buffer.as_ptr(), first_ptr);
+
+        // Appending a second chunk that crosses the limit inside a 3-byte UTF-8
+        // character ('中') must walk back to a valid char boundary and append
+        // the truncation notice once.
+        out.append("中中中".to_owned());
+        out.append("ignored-after-truncation".to_owned());
+        let merged = out.into_string();
+        assert!(merged.starts_with("hello 中\n[output truncated at "));
+        assert!(!merged.contains("ignored-after-truncation"));
+        assert!(std::str::from_utf8(merged.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn bounded_output_enforces_output_limit_bytes_across_compile_and_run() {
+        let half = OUTPUT_LIMIT_BYTES / 2 + 1024;
+        let mut out = BoundedOutput::new(OUTPUT_LIMIT_BYTES);
+        out.append("a".repeat(half));
+        out.append("b".repeat(half));
+        let merged = out.into_string();
+        let notice = format!(
+            "\n[output truncated at {} MiB]",
+            OUTPUT_LIMIT_BYTES / (1024 * 1024)
+        );
+        assert!(merged.ends_with(&notice));
+        assert_eq!(merged.len() - notice.len(), OUTPUT_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn resolve_command_executable_only_resolves_bare_commands() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+
+        let tool_name = if cfg!(windows) {
+            "wae-runner-tool.exe"
+        } else {
+            "wae-runner-tool"
+        };
+        let tool_path = bin_dir.join(tool_name);
+        std::fs::write(&tool_path, b"#!/bin/sh\necho ok\n").expect("write mock tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755))
+                .expect("mark executable");
+        }
+
+        let search_path = std::env::join_paths([&bin_dir]).expect("join search path");
+        assert_eq!(
+            resolve_command_executable_in(
+                "wae-runner-tool",
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            tool_path
+        );
+
+        let absolute = temp.path().join("program");
+        assert_eq!(
+            resolve_command_executable_in(
+                &absolute.to_string_lossy(),
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            absolute
+        );
+
+        let relative_with_sep = if cfg!(windows) {
+            r".\wae-runner-tool"
+        } else {
+            "./wae-runner-tool"
+        };
+        assert_eq!(
+            resolve_command_executable_in(
+                relative_with_sep,
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            PathBuf::from(relative_with_sep)
+        );
+
+        assert_eq!(
+            resolve_command_executable_in(
+                "wae-nonexistent-runtime-xyz",
+                Some(search_path.as_os_str()),
+                temp.path()
+            ),
+            PathBuf::from("wae-nonexistent-runtime-xyz")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_with_path_propagates_enriched_path_to_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let bin_dir = temp.path().join("extra-bin");
+        std::fs::create_dir_all(&bin_dir).expect("create extra bin dir");
+
+        let helper = bin_dir.join("wae-child-helper");
+        std::fs::write(&helper, b"#!/bin/sh\necho child-helper-ok\n").expect("write helper script");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+
+        let enriched_path = std::env::join_paths([
+            bin_dir.clone(),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .expect("join enriched path");
+
+        let command_spec = CommandSpec {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "wae-child-helper".to_owned()],
+        };
+        let output = execute_with_path(
+            &command_spec,
+            temp.path(),
+            Duration::from_secs(5),
+            enriched_path.as_os_str(),
+        )
+        .await;
+        assert!(
+            output.success,
+            "expected child to find helper via injected PATH, stderr: {}",
+            output.stderr
+        );
+        assert_eq!(output.stdout.trim(), "child-helper-ok");
     }
 }

@@ -28,6 +28,7 @@ async function installDesktopMock(
     let callbackId = 0
     let workbookModifiedAt = 1_788_825_600_000
     let workbookReadCount = 0
+    let confirmCount = 0
     let savedWorkbookBytes: number[] = []
     let startupDrained = false
     let saveAttempts = 0
@@ -61,8 +62,14 @@ async function installDesktopMock(
       if (command === 'app_i18n_set_language'
         || command === 'app_theme_set'
         || command === 'app_startup_healthy'
-        || command === 'documents_set_current_file') {
+        || command === 'app_dialog_alert'
+        || command === 'documents_set_current_file'
+        || command === 'documents_set_open_files') {
         return { success: true }
+      }
+      if (command === 'app_dialog_confirm') {
+        confirmCount += 1
+        return true
       }
       if (command === 'agents_conversations_list') return []
       if (command === 'agents_conversations_import_codex') {
@@ -199,6 +206,7 @@ async function installDesktopMock(
       },
       __WAE_TOUCH_TEST_WORKBOOK__: () => { workbookModifiedAt++ },
       __WAE_WORKBOOK_READ_COUNT__: () => workbookReadCount,
+      __WAE_CONFIRM_COUNT__: () => confirmCount,
       __WAE_SAVED_WORKBOOK_BYTES__: () => savedWorkbookBytes,
       __WAE_TEST_COMMANDS__: invokedCommands,
       __WAE_TEST_MENU_ACTIONS__: invokedMenuActions,
@@ -270,6 +278,12 @@ test('streamed chat follows the bottom without stealing a reader’s place or dr
   await viewport.hover()
   await page.mouse.wheel(0, -1200)
   await expect.poll(gap).toBeGreaterThan(100)
+  // Wait for smooth-wheel deceleration to settle before capturing the reader's scroll position.
+  await expect.poll(async () => viewport.evaluate(async (el) => {
+    const a = el.scrollTop
+    await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))
+    return el.scrollTop === a
+  })).toBe(true)
   await composer.focus()
   const before = await viewport.evaluate((el) => el.scrollTop)
   const append = (suffix: string) => page.evaluate(async ({ url, suffix }) => {
@@ -585,6 +599,14 @@ test('restores persisted folders and all document tabs through granted session p
   await expect(tabBar).toContainText('notes.txt')
   await expect(page.getByTestId('text-editor-input')).toHaveValue('typed desktop bridge\n')
   await expect(page.getByRole('button', { name: '/mock/workspace', exact: true })).toBeVisible()
+  // Initial hydration must not immediately write back to disk before any user mutation.
+  const commandsAfterHydration = await page.evaluate(() => (
+    (window as unknown as { __WAE_TEST_COMMANDS__: string[] }).__WAE_TEST_COMMANDS__.slice()
+  ))
+  expect(commandsAfterHydration).not.toContain('files_session_save')
+
+  // Switching tabs after hydration mutates the session and triggers persistence.
+  await tabBar.getByText('first.txt').click()
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_TEST_COMMANDS__: string[] }).__WAE_TEST_COMMANDS__
       .includes('files_session_save')
@@ -842,13 +864,12 @@ test('Control+S saves the actual XLSX after accepting an external reload', async
   const overlay = page.locator('.fortune-sheet-overlay').first()
   await expect(overlay).toBeVisible()
   const reads = await page.evaluate(() => window.__WAE_WORKBOOK_READ_COUNT__())
+  const confirmsBefore = await page.evaluate(() => Reflect.get(window, '__WAE_CONFIRM_COUNT__')())
   await page.evaluate(() => window.__WAE_TOUCH_TEST_WORKBOOK__())
   const save = process.platform === 'darwin' ? 'Meta+s' : 'Control+s'
   await overlay.click({ position: { x: 65, y: 35 } })
-  await Promise.all([
-    page.waitForEvent('dialog').then((dialog) => dialog.accept()),
-    page.keyboard.press(save),
-  ])
+  await page.keyboard.press(save)
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, '__WAE_CONFIRM_COUNT__')())).toBeGreaterThan(confirmsBefore)
   await expect.poll(() => page.evaluate(() => window.__WAE_WORKBOOK_READ_COUNT__())).toBeGreaterThan(reads)
   await expect(overlay).toBeVisible()
   await overlay.click({ position: { x: 65, y: 35 } })

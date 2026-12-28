@@ -1,12 +1,13 @@
 import { useEffect, useRef, type MutableRefObject } from 'react'
 import type { LanguageCode } from '@/lib/i18n'
 import { desktopApi } from '@/platform'
+import { errorMessage } from '@/platform/app-error'
 import type { FileStatInfo } from '@/types/file'
 import { documentBridge } from '../agent/document-bridge'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfMutationResult, PdfOpenResult, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { pdfMessage } from '../pdf/pdf-messages'
-import { errorMessage, standaloneBuffer } from '../pdf/pdf-viewer-utils'
+import { standaloneBuffer } from '../pdf/pdf-viewer-utils'
 import { readFileBytes } from '../utils/file-io'
 
 export type PdfWorkerWarning = 'waiting' | 'fatal' | null

@@ -31,9 +31,24 @@ export function getLastWindowScaleFactor(): number | null {
   return lastScaleFactor
 }
 
+function isDocumentHidden(): boolean {
+  if (typeof document === 'undefined') return false
+  if (typeof document.visibilityState === 'string') {
+    return document.visibilityState === 'hidden'
+  }
+  return document.hidden === true
+}
+
 export function isWindowEffectivelyHidden(): boolean {
   if (currentOccluded) return true
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  return isDocumentHidden()
+}
+
+export function syncWindowHiddenAttribute(): boolean {
+  if (typeof document === 'undefined' || !document.documentElement) return false
+  const hidden = isDocumentHidden()
+  document.documentElement.dataset.windowHidden = hidden ? 'true' : 'false'
+  return hidden
 }
 
 export function subscribeWindowScaleFactor(listener: ScaleFactorListener): () => void {
@@ -111,7 +126,24 @@ export function handleWindowOccludedEvent(payload: unknown): boolean {
  * the current window label. Safe to mount once at the application root.
  */
 export function installNativeWindowEvents(): () => void {
-  if (!isTauriAvailable()) return () => undefined
+  const onVisibilityChange = () => {
+    syncWindowHiddenAttribute()
+  }
+
+  syncWindowHiddenAttribute()
+  const hasDocumentListeners =
+    typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+  if (hasDocumentListeners) {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+
+  if (!isTauriAvailable()) {
+    return () => {
+      if (hasDocumentListeners && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
+  }
 
   const disposeScale = subscribeDesktopEvent<WindowScaleFactorChangedPayload>(
     WINDOW_SCALE_FACTOR_CHANGED_EVENT,
@@ -127,6 +159,9 @@ export function installNativeWindowEvents(): () => void {
   )
 
   return () => {
+    if (hasDocumentListeners && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
     disposeScale()
     disposeOccluded()
   }
@@ -139,5 +174,6 @@ export function resetWindowEventStateForTest(): void {
   occludedListeners.clear()
   if (typeof document !== 'undefined' && document.documentElement) {
     delete document.documentElement.dataset.windowOccluded
+    delete document.documentElement.dataset.windowHidden
   }
 }

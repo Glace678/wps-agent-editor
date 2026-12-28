@@ -49,8 +49,8 @@
     --muted-foreground: 220 10% 60%;
     --accent: 220 13% 22%;
     --accent-foreground: 220 14% 95%;
-    --destructive: 0 62% 45%;
-    --destructive-foreground: 220 14% 90%;
+    --destructive: 0 90% 72%;
+    --destructive-foreground: 220 30% 10%;
     --border: 220 13% 22%;
     --input: 220 13% 22%;
     --ring: 212 92% 68%;
@@ -104,7 +104,8 @@
 .notepad-print-document,
 .notepad-print-header,
 .notepad-print-footer,
-.excel-print-document {
+.excel-print-document,
+.code-print-document {
   display: none;
 }
 
@@ -891,6 +892,12 @@
     color: #000;
   }
 
+  .excel-print-sheet-stage {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+  }
+
   .excel-print-table {
     border-collapse: collapse;
     border-spacing: 0;
@@ -898,6 +905,10 @@
     max-width: 100%;
     background: #fff;
     color: #000;
+  }
+
+  .excel-print-table thead {
+    display: table-header-group;
   }
 
   .excel-print-table tr {
@@ -917,12 +928,122 @@
     border: 1px solid #d1d5db;
   }
 
+  .excel-print-images {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .excel-print-image {
+    position: absolute;
+    display: block;
+    max-width: none;
+    object-fit: fill;
+  }
+
   .excel-print-truncation-notice {
     margin-top: 8pt;
     padding: 4pt 6pt;
     border: 1px solid #d1d5db;
     background: #f9fafb;
     color: #374151;
+    font-size: 9pt;
+  }
+
+  html:has(.code-print-document),
+  body:has(.code-print-document) {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  body:has(.code-print-document) #root {
+    display: none !important;
+  }
+
+  .code-print-document,
+  .code-print-document * {
+    visibility: visible !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .code-print-document {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    color: #000;
+    background: #fff;
+    font: 9.5pt/1.45 'Cascadia Code', Consolas, 'Courier New', monospace;
+  }
+
+  .code-print-title {
+    margin: 0 0 8pt;
+    padding-bottom: 4pt;
+    border-bottom: 1px solid #d1d5db;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 11pt;
+    font-weight: 600;
+    color: #000;
+  }
+
+  .code-print-table {
+    width: 100%;
+    border-collapse: collapse;
+    border-spacing: 0;
+    table-layout: fixed;
+    background: #fff;
+    color: #000;
+  }
+
+  .code-print-line {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .code-print-line-number {
+    width: 3.5em;
+    padding: 0 8pt 0 0;
+    border-right: 1px solid #e5e7eb;
+    color: #6b7280;
+    text-align: right;
+    vertical-align: top;
+    white-space: nowrap;
+    user-select: none;
+    box-sizing: border-box;
+  }
+
+  .code-print-line-code {
+    padding: 0 0 0 8pt;
+    color: #000;
+    vertical-align: top;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    tab-size: 2;
+    box-sizing: border-box;
+  }
+
+  .code-print-line-code:empty::after {
+    content: '\00a0';
+  }
+
+  .code-print-empty,
+  .code-print-truncation-notice {
+    margin-top: 8pt;
+    padding: 4pt 6pt;
+    border: 1px solid #d1d5db;
+    background: #f9fafb;
+    color: #374151;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
     font-size: 9pt;
   }
 }
@@ -987,10 +1108,32 @@
 @media (prefers-reduced-motion: reduce) {
   .animate-ellipsis-dot-1,
   .animate-ellipsis-dot-2,
-  .animate-ellipsis-dot-3 {
+  .animate-ellipsis-dot-3,
+  .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after {
     animation: none;
     opacity: 1;
   }
+
+  .animate-ping,
+  .animate-pulse,
+  .animate-spin {
+    animation: none;
+  }
+}
+
+:root[data-window-occluded="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after,
+:root[data-window-hidden="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after,
+:root[data-window-occluded="true"] .animate-ping,
+:root[data-window-hidden="true"] .animate-ping,
+:root[data-window-occluded="true"] .pause-when-window-hidden,
+:root[data-window-hidden="true"] .pause-when-window-hidden,
+:root[data-window-occluded="true"] .animate-ellipsis-dot-1,
+:root[data-window-hidden="true"] .animate-ellipsis-dot-1,
+:root[data-window-occluded="true"] .animate-ellipsis-dot-2,
+:root[data-window-hidden="true"] .animate-ellipsis-dot-2,
+:root[data-window-occluded="true"] .animate-ellipsis-dot-3,
+:root[data-window-hidden="true"] .animate-ellipsis-dot-3 {
+  animation-play-state: paused;
 }
 
 @media (forced-colors: active) {
@@ -1025,10 +1168,22 @@
     border: 1px solid CanvasText;
   }
 
+  [role='menu'],
+  [role='listbox'] {
+    background-color: Canvas;
+    color: CanvasText;
+  }
+
   [aria-selected='true'],
   [aria-pressed='true'],
   [aria-checked='true'],
-  [data-state='open'],
+  button[data-state='open'],
+  [role='button'][data-state='open'],
+  [aria-haspopup][data-state='open'],
+  [aria-haspopup][aria-expanded='true'],
+  [role='menuitem'][data-highlighted],
+  [role='menuitemradio'][data-highlighted],
+  [role='menuitemcheckbox'][data-highlighted],
   [data-active='true'],
   .notepad-settings-toggle.is-checked,
   .notepad-settings-radio:checked,
@@ -1037,6 +1192,18 @@
     background-color: Highlight !important;
     color: HighlightText !important;
     border-color: Highlight !important;
+  }
+
+  button[data-state='open'] *,
+  [role='button'][data-state='open'] *,
+  [aria-haspopup][data-state='open'] *,
+  [aria-haspopup][aria-expanded='true'] *,
+  [role='menuitem'][data-highlighted] *,
+  [role='menuitemradio'][data-highlighted] *,
+  [role='menuitemcheckbox'][data-highlighted] *,
+  [role='menuitemradio'][aria-checked='true'] *,
+  [role='menuitemcheckbox'][aria-checked='true'] * {
+    color: HighlightText !important;
   }
 
   a:focus-visible,
@@ -1048,6 +1215,7 @@
   [role='button']:focus-visible,
   [role='tab']:focus-visible,
   [role='menuitem']:focus-visible,
+  [role='menuitemradio']:focus-visible,
   [role='menuitemcheckbox']:focus-visible,
   [role='option']:focus-visible,
   [role='separator']:focus-visible {

@@ -1,10 +1,13 @@
 import { applyLineEnding, type LineEnding } from '../text-editor-utils'
+import { bindPrintMediaLifecycle } from '../../utils/print-media-lifecycle'
 import {
   expandPrintTemplate,
   type NotepadOrientation,
   type NotepadPageSetup,
   type NotepadPageSize,
 } from './print'
+
+const MAX_MARGIN_MM = 100
 
 export interface NotepadPrintSnapshotData {
   text: string
@@ -39,9 +42,10 @@ function sanitizeOrientation(orientation: NotepadOrientation | string | undefine
 }
 
 function sanitizeMarginMm(value: number | undefined): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? value
-    : DEFAULT_MARGIN_MM
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return DEFAULT_MARGIN_MM
+  }
+  return Math.min(value, MAX_MARGIN_MM)
 }
 
 export function buildNotepadPageRuleCss(pageSetup: NotepadPageSetup): string {
@@ -233,50 +237,17 @@ export function createNotepadPrintController(
     })
   }
 
-  const onBeforePrint = () => {
-    prepareForPrint()
-  }
-
-  const onAfterPrint = () => {
-    restoreAfterPrint()
-  }
-
-  const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('print')
-    : null
-
-  const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (event.matches) {
-      prepareForPrint()
-    } else {
-      restoreAfterPrint()
-    }
-  }
-
-  window.addEventListener('beforeprint', onBeforePrint)
-  window.addEventListener('afterprint', onAfterPrint)
-  if (typeof printMediaQuery?.addEventListener === 'function') {
-    printMediaQuery.addEventListener('change', onPrintMediaChange)
-  } else if (typeof printMediaQuery?.addListener === 'function') {
-    printMediaQuery.addListener(onPrintMediaChange)
-  }
-
-  if (printMediaQuery?.matches) {
-    prepareForPrint()
-  }
+  const unbindMedia = bindPrintMediaLifecycle({
+    onEnterPrint: prepareForPrint,
+    onExitPrint: restoreAfterPrint,
+  })
 
   const dispose = () => {
     if (disposed) return
     disposed = true
     clearPendingRaf()
     clearFallbackTimer()
-    window.removeEventListener('beforeprint', onBeforePrint)
-    window.removeEventListener('afterprint', onAfterPrint)
-    if (typeof printMediaQuery?.removeEventListener === 'function') {
-      printMediaQuery.removeEventListener('change', onPrintMediaChange)
-    } else if (typeof printMediaQuery?.removeListener === 'function') {
-      printMediaQuery.removeListener(onPrintMediaChange)
-    }
+    unbindMedia()
     restoreAfterPrint()
   }
 
