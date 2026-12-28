@@ -160,7 +160,9 @@ pub async fn process_debug_start(
     request: DebugStartRequest,
     on_event: Channel<Value>,
     window: WebviewWindow,
+    state: State<'_, AppState>,
 ) -> AppResult<DebugStartResult> {
+    let captured_epoch = state.current_window_epoch(window.label())?;
     run_blocking_debug_task("Debug start task", move || {
         let path = {
             let state = window.state::<AppState>();
@@ -177,6 +179,7 @@ pub async fn process_debug_start(
             request.session_id,
             path,
             request.breakpoints,
+            captured_epoch,
         )
     })
     .await
@@ -260,11 +263,20 @@ pub async fn process_terminal_start(
         request.cwd.as_deref(),
         request.grant_id.as_deref(),
     )?;
+    let captured_epoch = state.current_window_epoch(window.label())?;
     let cols = request.cols.unwrap_or(120);
     let rows = request.rows.unwrap_or(30);
     let session_id = request.session_id;
     tokio::task::spawn_blocking(move || {
-        crate::process::terminal::start(window, on_event, session_id, cwd, cols, rows)
+        crate::process::terminal::start(
+            window,
+            on_event,
+            session_id,
+            cwd,
+            cols,
+            rows,
+            captured_epoch,
+        )
     })
     .await
     .map_err(|error| AppError::internal(format!("Terminal start task failed: {error}")))?
