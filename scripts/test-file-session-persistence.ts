@@ -4,7 +4,11 @@ import {
   flushFileSession,
   installFileSessionPersistence,
 } from '../src/lib/file-session-persistence'
-import { runNativeCloseFlow } from '../src/lib/use-native-close-guard'
+import { parentDirectory } from '../src/lib/path'
+import {
+  createNativeCloseFlowCoordinator,
+  runNativeCloseFlow,
+} from '../src/lib/use-native-close-guard'
 import {
   hasUnreportedDraft,
   registerDocumentDirtyProbe,
@@ -17,55 +21,70 @@ import {
 } from '../src/stores/file-session.store'
 import type { FileSessionState } from '../src/types/desktop-api'
 
-useFileSessionStore.getState().hydrate({
-  mainDirectory: 'C:\\workspace',
-  currentDirectory: 'C:\\workspace\\docs',
-  recentDirectories: [
+function withNavigatorPlatform(platform: string, fn: () => void): void {
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: { platform }, configurable: true })
+    fn()
+  } finally {
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+  }
+}
+
+let session: FileSessionState
+
+withNavigatorPlatform('Win32', () => {
+  useFileSessionStore.getState().hydrate({
+    mainDirectory: 'C:\\workspace',
+    currentDirectory: 'C:\\workspace\\docs',
+    recentDirectories: [
+      'C:\\workspace\\docs',
+      'c:/workspace/docs',
+      'C:\\workspace',
+    ],
+    openFiles: [
+      'C:\\workspace\\one.txt',
+      'c:/workspace/one.txt',
+      'C:\\workspace\\two.docx',
+    ],
+    activeFile: 'C:\\workspace\\two.docx',
+  })
+
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.deepEqual(session.recentDirectories, [
     'C:\\workspace\\docs',
-    'c:/workspace/docs',
     'C:\\workspace',
-  ],
-  openFiles: [
+  ])
+  assert.deepEqual(session.openFiles, [
     'C:\\workspace\\one.txt',
-    'c:/workspace/one.txt',
     'C:\\workspace\\two.docx',
-  ],
-  activeFile: 'C:\\workspace\\two.docx',
+  ])
+  assert.equal(session.activeFile, 'C:\\workspace\\two.docx')
+
+  useFileSessionStore.getState().visitDirectory('C:\\workspace\\src')
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.equal(session.currentDirectory, 'C:\\workspace\\src')
+  assert.deepEqual(session.recentDirectories.slice(0, 3), [
+    'C:\\workspace\\src',
+    'C:\\workspace\\docs',
+    'C:\\workspace',
+  ])
+
+  useFileSessionStore.getState().setDocuments([
+    'C:\\workspace\\two.docx',
+    'C:\\workspace\\one.txt',
+  ], 'C:\\workspace\\one.txt')
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.deepEqual(session.openFiles, [
+    'C:\\workspace\\two.docx',
+    'C:\\workspace\\one.txt',
+  ])
+  assert.equal(session.activeFile, 'C:\\workspace\\one.txt')
+
+  useFileSessionStore.getState().setDocuments(session.openFiles, 'C:\\missing.txt')
+  assert.equal(useFileSessionStore.getState().activeFile, null)
 })
-
-let session = selectFileSession(useFileSessionStore.getState())
-assert.deepEqual(session.recentDirectories, [
-  'C:\\workspace\\docs',
-  'C:\\workspace',
-])
-assert.deepEqual(session.openFiles, [
-  'C:\\workspace\\one.txt',
-  'C:\\workspace\\two.docx',
-])
-assert.equal(session.activeFile, 'C:\\workspace\\two.docx')
-
-useFileSessionStore.getState().visitDirectory('C:\\workspace\\src')
-session = selectFileSession(useFileSessionStore.getState())
-assert.equal(session.currentDirectory, 'C:\\workspace\\src')
-assert.deepEqual(session.recentDirectories.slice(0, 3), [
-  'C:\\workspace\\src',
-  'C:\\workspace\\docs',
-  'C:\\workspace',
-])
-
-useFileSessionStore.getState().setDocuments([
-  'C:\\workspace\\two.docx',
-  'C:\\workspace\\one.txt',
-], 'C:\\workspace\\one.txt')
-session = selectFileSession(useFileSessionStore.getState())
-assert.deepEqual(session.openFiles, [
-  'C:\\workspace\\two.docx',
-  'C:\\workspace\\one.txt',
-])
-assert.equal(session.activeFile, 'C:\\workspace\\one.txt')
-
-useFileSessionStore.getState().setDocuments(session.openFiles, 'C:\\missing.txt')
-assert.equal(useFileSessionStore.getState().activeFile, null)
 
 const first = '/workspace/first.txt'
 const second = '/workspace/second.txt'
@@ -119,32 +138,69 @@ try {
 
 // UNC paths must preserve their leading // identity so they never collide with
 // POSIX paths, while still deduplicating mixed-case / mixed-slash UNC variants.
-useFileSessionStore.getState().hydrate({
-  mainDirectory: '\\\\fileserver\\shared',
-  currentDirectory: '\\\\fileserver\\shared\\docs',
-  recentDirectories: [
+withNavigatorPlatform('Win32', () => {
+  useFileSessionStore.getState().hydrate({
+    mainDirectory: '\\\\fileserver\\shared',
+    currentDirectory: '\\\\fileserver\\shared\\docs',
+    recentDirectories: [
+      '\\\\FILESERVER\\Shared\\docs',
+      '//fileserver/shared//docs',
+      '/fileserver/shared/docs',
+    ],
+    openFiles: [
+      '\\\\fileserver\\shared\\budget.xlsx',
+      '\\\\FILESERVER\\Shared\\Budget.xlsx',
+      '//fileserver/shared//budget.xlsx',
+      '/fileserver/shared/budget.xlsx',
+    ],
+    activeFile: '//FILESERVER/Shared/Budget.xlsx',
+  })
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.deepEqual(session.recentDirectories, [
     '\\\\FILESERVER\\Shared\\docs',
-    '//fileserver/shared//docs',
     '/fileserver/shared/docs',
-  ],
-  openFiles: [
+  ])
+  assert.deepEqual(session.openFiles, [
     '\\\\fileserver\\shared\\budget.xlsx',
-    '\\\\FILESERVER\\Shared\\Budget.xlsx',
-    '//fileserver/shared//budget.xlsx',
     '/fileserver/shared/budget.xlsx',
-  ],
-  activeFile: '//FILESERVER/Shared/Budget.xlsx',
+  ])
+  assert.equal(session.activeFile, '\\\\fileserver\\shared\\budget.xlsx')
 })
-session = selectFileSession(useFileSessionStore.getState())
-assert.deepEqual(session.recentDirectories, [
-  '\\\\FILESERVER\\Shared\\docs',
-  '/fileserver/shared/docs',
-])
-assert.deepEqual(session.openFiles, [
-  '\\\\fileserver\\shared\\budget.xlsx',
-  '/fileserver/shared/budget.xlsx',
-])
-assert.equal(session.activeFile, '\\\\fileserver\\shared\\budget.xlsx')
+
+// Pre-hydration directory and document mutations must be merged rather than
+// clobbered when initial hydrate() resolves.
+{
+  useFileSessionStore.setState({
+    mainDirectory: null,
+    currentDirectory: null,
+    recentDirectories: [],
+    openFiles: [],
+    activeFile: null,
+    hydrated: false,
+  })
+  useFileSessionStore.getState().visitDirectory('/project-b')
+  useFileSessionStore.getState().setDocuments(['/project-b/draft.md'], '/project-b/draft.md')
+  useFileSessionStore.getState().hydrate({
+    mainDirectory: '/project-a',
+    currentDirectory: '/project-a',
+    recentDirectories: ['/project-a'],
+    openFiles: ['/project-a/readme.md', '/project-b/draft.md'],
+    activeFile: '/project-a/readme.md',
+  })
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.equal(session.mainDirectory, '/project-a')
+  assert.equal(session.currentDirectory, '/project-b')
+  assert.deepEqual(session.recentDirectories, ['/project-b', '/project-a'])
+  assert.deepEqual(session.openFiles, ['/project-b/draft.md', '/project-a/readme.md'])
+  assert.equal(session.activeFile, '/project-b/draft.md')
+}
+
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share', true), null)
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share\\', true), null)
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share\\docs', true), '\\\\?\\UNC\\server\\share\\')
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share\\docs\\q4', true), '\\\\?\\UNC\\server\\share\\docs')
+assert.equal(parentDirectory('\\\\?\\C:\\', true), null)
+assert.equal(parentDirectory('\\\\?\\C:\\Users\\docs', true), '\\\\?\\C:\\Users')
 
 interface Deferred<T> {
   promise: Promise<T>
@@ -353,7 +409,112 @@ async function runCloseFlushTests(): Promise<void> {
 // 7. flushFileSession resolves cleanly when no persistence subscriber is installed.
 await flushFileSession()
 
-console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, deferred navigation, and draft-probe identity')
+// 8. Initial hydrate() (hydrated: false -> true) must not trigger saveSession.
+{
+  const saved: FileSessionState[] = []
+  useFileSessionStore.setState({
+    mainDirectory: null,
+    currentDirectory: null,
+    recentDirectories: [],
+    openFiles: [],
+    activeFile: null,
+    hydrated: false,
+  })
+  const dispose = installFileSessionPersistence(async (snapshot) => {
+    saved.push(snapshot)
+  })
+  try {
+    useFileSessionStore.getState().hydrate({
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    })
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(saved.length, 0, 'Hydration transition must not overwrite disk session')
+
+    useFileSessionStore.getState().visitDirectory('/workspace/after-hydrate')
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(saved.length, 1, 'Post-hydration visitDirectory must trigger saveSession')
+    assert.equal(saved[0]?.currentDirectory, '/workspace/after-hydrate')
+
+    useFileSessionStore.getState().setDocuments(
+      ['/workspace/after-hydrate/doc.md'],
+      '/workspace/after-hydrate/doc.md',
+    )
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(saved.length, 2, 'Post-hydration setDocuments must trigger saveSession')
+    assert.equal(saved[1]?.activeFile, '/workspace/after-hydrate/doc.md')
+  } finally {
+    dispose()
+  }
+}
+
+// 9. Active quit flow superseded by reload/close emits cancelQuit once so WindowGuard unlocks.
+{
+  let quitArmed = false
+  let cancelQuitCalls = 0
+  let confirmQuitCalls = 0
+  let confirmReloadCalls = 0
+  let confirmCloseCalls = 0
+  const promptDeferreds: Array<{ deferred: Deferred<boolean>; signal: AbortSignal }> = []
+
+  const unregisterGuard = registerCloseGuardHandler((signal) => {
+    const deferred = createDeferred<boolean>()
+    promptDeferreds.push({ deferred, signal })
+    signal.addEventListener('abort', () => deferred.resolve(false), { once: true })
+    return deferred.promise
+  })
+
+  try {
+    const coordinator = createNativeCloseFlowCoordinator({
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+      flushTimeoutMs: 50,
+    })
+
+    quitArmed = true
+    const quitFlow = coordinator.beginFlow(
+      'quit',
+      () => { confirmQuitCalls += 1; quitArmed = false },
+      () => { cancelQuitCalls += 1; quitArmed = false },
+    )
+    const reloadFlow = coordinator.beginFlow('reload', () => { confirmReloadCalls += 1 })
+    assert.equal(promptDeferreds[0].signal.aborted, true)
+    assert.equal(cancelQuitCalls, 1)
+    assert.equal(quitArmed, false)
+    promptDeferreds[1].deferred.resolve(true)
+    await Promise.all([quitFlow, reloadFlow])
+    assert.equal(confirmQuitCalls, 0)
+    assert.equal(confirmReloadCalls, 1)
+    assert.equal(cancelQuitCalls, 1)
+
+    quitArmed = true
+    const quitFlow2 = coordinator.beginFlow(
+      'quit',
+      () => { confirmQuitCalls += 1; quitArmed = false },
+      () => { cancelQuitCalls += 1; quitArmed = false },
+    )
+    const closeFlow = coordinator.beginFlow('close', () => { confirmCloseCalls += 1 })
+    assert.equal(promptDeferreds[2].signal.aborted, true)
+    assert.equal(cancelQuitCalls, 2)
+    assert.equal(quitArmed, false)
+    promptDeferreds[3].deferred.resolve(true)
+    await Promise.all([quitFlow2, closeFlow])
+    assert.equal(confirmCloseCalls, 1)
+    assert.equal(cancelQuitCalls, 2)
+  } finally {
+    unregisterGuard()
+  }
+}
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, and draft-probe identity')
 }
 
 runCloseFlushTests().catch((error: unknown) => {

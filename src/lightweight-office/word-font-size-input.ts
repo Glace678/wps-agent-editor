@@ -5,6 +5,7 @@
  * next selection update. Re-run SuperDoc's own submit path when the field
  * loses focus with a changed, valid size so click-away applies too.
  */
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { parseChineseOrNumericFontSize, resolveChineseFontSizePt } from './utils/chinese-font-sizes'
 
 const SIZE_INPUT_CLASS = 'button-text-input--font-size'
@@ -33,6 +34,7 @@ export function installWordFontSizeApplyOnBlur(): () => void {
   // Idempotent: repeated install calls must not stack duplicate listeners.
   if (installed) return () => {}
   installed = true
+  ensureImeCompositionTracking(document)
 
   let valueAtFocus: string | null = null
   // When SuperDoc itself handles Enter/Tab, focus still moves and our blur
@@ -51,6 +53,7 @@ export function installWordFontSizeApplyOnBlur(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (dispatchingSyntheticEnter) return
     if (!isFontSizeInput(event.target)) return
+    if (isImeComposing(event)) return
     if (event.key === 'Escape') {
       if (valueAtFocus !== null) setInputValue(event.target, valueAtFocus)
       return

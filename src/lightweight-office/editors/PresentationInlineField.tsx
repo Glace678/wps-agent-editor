@@ -45,6 +45,10 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
   const draft = useRef('')
   const activeFileRef = useRef(file)
   activeFileRef.current = file
+  const currentSlideRef = useRef(currentSlide)
+  currentSlideRef.current = currentSlide
+  const isPresentingRef = useRef(isPresenting)
+  isPresentingRef.current = isPresenting
   const inFlightCommitRef = useRef<{ file: PresentationFileSession; promise: Promise<boolean> } | null>(null)
   const suppressStageClickFocusRef = useRef(false)
 
@@ -132,33 +136,58 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
 
   const commitRef = useRef(commit)
   commitRef.current = commit
+  const commitAndClearIfHidden = useCallback((item: InlineSelection | null) => {
+    void commitRef.current().then((ok) => {
+      if (
+        !ok
+        && item
+        && activeFileRef.current === file
+        && selection.current === item
+        && (currentSlideRef.current !== item.slideIndex || isPresentingRef.current)
+      ) {
+        close()
+      }
+    })
+  }, [close, file])
   const prevFileRef = useRef(file)
   const prevSlideRef = useRef(currentSlide)
   const prevPresentingRef = useRef(isPresenting)
+  const prevLoadingRef = useRef(loading)
+  const prevViewerRef = useRef(viewer)
 
   useEffect(() => {
     const fileChanged = prevFileRef.current !== file
     const slideChanged = prevSlideRef.current !== currentSlide
     const startedPresenting = !prevPresentingRef.current && isPresenting
+    const reloadStarted = (!prevLoadingRef.current && loading)
+      || (prevViewerRef.current !== null && viewer !== prevViewerRef.current)
 
     prevFileRef.current = file
     prevSlideRef.current = currentSlide
     prevPresentingRef.current = isPresenting
+    prevLoadingRef.current = loading
+    prevViewerRef.current = viewer
 
     if (fileChanged) {
       setSaving(false)
       close()
       return
     }
+    if (reloadStarted && inFlightCommitRef.current?.file !== file) {
+      if (selection.current) {
+        close()
+      }
+      return
+    }
     if (slideChanged || startedPresenting) {
       const item = selection.current
       if (item && draft.current !== item.entry.text) {
-        void commitRef.current()
+        commitAndClearIfHidden(item)
       } else if (item) {
         close()
       }
     }
-  }, [close, currentSlide, file, isPresenting])
+  }, [close, commitAndClearIfHidden, currentSlide, editBusy, file, isPresenting, loading, viewer])
 
   const isOverlayActive = Boolean(edit && edit.slideIndex === currentSlide && !isPresenting)
 
@@ -171,7 +200,11 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     if (!host) return
 
     let observedSlide: HTMLElement | null = null
+    let rafId: number | null = null
+    let disposed = false
+
     const measure = () => {
+      if (disposed) return
       const slide = mainSlideElement(host)
       const rect = slide?.getBoundingClientRect()
       if (!rect || rect.width <= 0 || rect.height <= 0) return
@@ -182,22 +215,39 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
       ))
     }
 
+    const scheduleMeasure = () => {
+      if (disposed) return
+      if (typeof requestAnimationFrame !== 'function') {
+        measure()
+        return
+      }
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        measure()
+      })
+    }
+
     const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => measure())
+      ? new ResizeObserver(() => scheduleMeasure())
       : null
 
-    const syncObservedSlide = () => {
+    const syncObservedSlide = (immediate = false) => {
       const nextSlide = mainSlideElement(host)
       if (resizeObserver && nextSlide !== observedSlide) {
         if (observedSlide) resizeObserver.unobserve(observedSlide)
         if (nextSlide) resizeObserver.observe(nextSlide)
         observedSlide = nextSlide
       }
-      measure()
+      if (immediate) {
+        measure()
+      } else {
+        scheduleMeasure()
+      }
     }
 
     resizeObserver?.observe(host)
-    syncObservedSlide()
+    syncObservedSlide(true)
 
     const mutationObserver = typeof MutationObserver !== 'undefined'
       ? new MutationObserver(() => syncObservedSlide())
@@ -205,14 +255,21 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     mutationObserver?.observe(host, { childList: true, subtree: true })
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('resize', measure)
+      window.addEventListener('resize', scheduleMeasure)
     }
 
     return () => {
+      disposed = true
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+        }
+        rafId = null
+      }
       resizeObserver?.disconnect()
       mutationObserver?.disconnect()
       if (typeof window !== 'undefined') {
-        window.removeEventListener('resize', measure)
+        window.removeEventListener('resize', scheduleMeasure)
       }
     }
   }, [isOverlayActive, slideHostRef, viewer])
@@ -227,13 +284,16 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     const x = (event.clientX - rect.left) * current.slideWidth / rect.width
     const y = (event.clientY - rect.top) * current.slideHeight / rect.height
     const hit = findTopmostEditableShape(editable(), x, y)
-    if (!hit) { void commit(); return }
-    if (selection.current && selection.current.entry.nodeId !== hit.nodeId) {
+    if (!hit) { commitAndClearIfHidden(selection.current); return }
+    if (
+      selection.current
+      && (selection.current.slideIndex !== currentSlide || selection.current.entry.nodeId !== hit.nodeId)
+    ) {
       if (draft.current !== selection.current.entry.text) {
         // Commit the modified shape first instead of opening a second box on top
         // of an in-flight reload that would silently drop the second edit.
         event.preventDefault()
-        void commit()
+        commitAndClearIfHidden(selection.current)
         return
       }
       close()
@@ -245,8 +305,9 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
     setSlideRect({ width: rect.width, height: rect.height })
     setEdit(item)
     change(hit.text)
-  }, [change, close, commit, currentSlide, editBusy, editable, file, isPresenting, loading, slideHostRef, viewerRef])
+  }, [change, close, commitAndClearIfHidden, currentSlide, editBusy, editable, file, isPresenting, loading, slideHostRef, viewerRef])
 
+  const editKey = edit ? `${edit.slideIndex}:${edit.entry.nodeId}` : null
   let metrics = null
   if (edit && edit.slideIndex === currentSlide && !isPresenting) {
     const data = viewer?.presentationData
@@ -257,12 +318,12 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, fi
       metrics = { left: x * sx, top: y * sy, width: Math.max(1, w * sx), height: Math.max(1, h * sy) }
     }
   }
-  return { text, metrics, saving, change, close, commit, hasDraft, onSlideHostMouseDown, suppressStageClickFocusRef }
+  return { editKey, text, metrics, saving, change, close, commit, hasDraft, onSlideHostMouseDown, suppressStageClickFocusRef }
 }
 
 export function isMenuFocusTransition(relatedTarget: EventTarget | null): boolean {
   return relatedTarget instanceof Element
-    && Boolean(relatedTarget.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+    && Boolean(relatedTarget.closest('[data-preserve-inline-focus="true"]'))
 }
 
 export function PresentationInlineField({ field }: { field: ReturnType<typeof usePresentationInlineField> }) {
@@ -270,7 +331,7 @@ export function PresentationInlineField({ field }: { field: ReturnType<typeof us
   if (!field.metrics) return null
   return (
     <div className="presentation-inline-edit" data-testid="presentation-inline-edit" data-presentation-inline-edit style={field.metrics}>
-      <textarea autoFocus aria-label={t('presentationViewer.editSlideText')} value={field.text} spellCheck={false}
+      <textarea key={field.editKey} autoFocus aria-label={t('presentationViewer.editSlideText')} value={field.text} spellCheck={false}
         readOnly={field.saving}
         aria-busy={field.saving || undefined}
         onChange={event => { if (!field.saving) field.change(event.target.value) }}
@@ -279,10 +340,10 @@ export function PresentationInlineField({ field }: { field: ReturnType<typeof us
           void field.commit()
         }}
         onKeyDown={event => {
+          event.stopPropagation()
           if (isImeComposing(event)) return
           if (event.key === 'Escape') { event.preventDefault(); if (!field.saving) field.close(); return }
           if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void field.commit(); return }
-          event.stopPropagation()
         }}
       />
     </div>

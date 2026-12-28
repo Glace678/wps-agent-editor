@@ -246,7 +246,9 @@ async fn run_checks(report: &mut SmokeReport) -> AppResult<()> {
     let provider_directory = temporary.path().join("provider");
     fs::create_dir_all(&provider_directory)?;
     let provider_store = ProviderStore::new(provider_directory)?;
-    provider_store.set_base_url("ollama", &format!("http://{address}/v1"))?;
+    provider_store
+        .set_base_url("ollama", &format!("http://{address}/v1"))
+        .await?;
     let agent = AgentConfig {
         id: "runtime-smoke".to_owned(),
         name: "Runtime smoke".to_owned(),

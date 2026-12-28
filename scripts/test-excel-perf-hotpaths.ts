@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -7,7 +8,11 @@ import {
   excelSelectionUsesFontColor,
   getExcelSheet,
 } from '../src/lightweight-office/utils/excel-color'
-import { handleGlobalWheel } from '@fortune-sheet/core'
+import * as coreEsm from '@fortune-sheet/core'
+
+const { handleGlobalWheel } = coreEsm
+const require = createRequire(import.meta.url)
+const coreCjs = require('@fortune-sheet/core')
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -165,6 +170,112 @@ test('@fortune-sheet/react Sheet effect tracks dimensions and sheet.id rather th
     assert.match(src, /hasSheetData, dataRowCount, dataColCount, sheet\.id, context\.zoomRatio, setContext/)
   }
 })
+
+for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
+  test(`@fortune-sheet/core (${label}) jfrefreshgrid short-circuits formula-free workbooks without scanning cells`, () => {
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = 'sheet-1'
+    ctx.allowEdit = true
+    let cellReads = 0
+    const rawData = Array.from({ length: 10 }, (_, r) =>
+      Array.from({ length: 5 }, (_, c) => ({ v: r * 5 + c, m: String(r * 5 + c) })),
+    )
+    const guardedData = new Proxy(rawData, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          cellReads += 1
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    ctx.luckysheetfile = [
+      {
+        id: 'sheet-1',
+        name: 'Sheet1',
+        status: 1,
+        order: 0,
+        data: guardedData,
+        calcChain: [],
+        config: {},
+      },
+    ]
+    ctx.formulaCache.execFunctionExist = [{ r: 0, c: 0, i: 'sheet-1' }]
+    ctx.formulaCache.execFunctionGlobalData = { stale: true }
+
+    core.jfrefreshgrid(ctx, guardedData, [{ row: [0, 9], column: [0, 4] }])
+
+    assert.equal(cellReads, 0, `${label}: formula-free jfrefreshgrid must not scan cells`)
+    assert.equal(ctx.formulaCache.execFunctionExist, undefined)
+    assert.equal(ctx.formulaCache.execFunctionGlobalData, null)
+  })
+
+  test(`@fortune-sheet/core (${label}) jfrefreshgrid cleans up stale formulaCellInfoMap entries and still recalculates active formulas`, () => {
+    // 1. Stale formulaCellInfoMap entry after last formula is deleted falls through and gets removed
+    const staleCtx = core.defaultContext()
+    staleCtx.formulaCache = new core.FormulaCache()
+    staleCtx.currentSheetId = 'sheet-1'
+    staleCtx.allowEdit = true
+    const staleData = [[{ v: 42, m: '42' }]]
+    staleCtx.luckysheetfile = [
+      {
+        id: 'sheet-1',
+        name: 'Sheet1',
+        status: 1,
+        order: 0,
+        data: staleData,
+        calcChain: [],
+        config: {},
+      },
+    ]
+    staleCtx.formulaCache.formulaCellInfoMap = {
+      'r0c0isheet-1': {
+        r: 0,
+        c: 0,
+        id: 'sheet-1',
+        func: '=1+1',
+        formulaDependency: [],
+        parents: {},
+        chidren: {},
+      },
+    }
+    core.jfrefreshgrid(staleCtx, staleData, [{ row: [0, 0], column: [0, 0] }])
+    assert.equal(
+      'r0c0isheet-1' in staleCtx.formulaCache.formulaCellInfoMap,
+      false,
+      `${label}: stale formulaCellInfoMap entry must be cleaned up`,
+    )
+
+    // 2. Sheet with active calcChain recalculates dependent formulas on jfrefreshgrid
+    const formulaCtx = core.defaultContext()
+    formulaCtx.formulaCache = new core.FormulaCache()
+    formulaCtx.currentSheetId = 'sheet-1'
+    formulaCtx.allowEdit = true
+    const formulaData: any[][] = [
+      [{ v: 25, m: '25' }, { v: 10, m: '10', f: '=A1*2' }],
+    ]
+    formulaCtx.luckysheetfile = [
+      {
+        id: 'sheet-1',
+        name: 'Sheet1',
+        status: 1,
+        order: 0,
+        data: formulaData,
+        calcChain: [{ r: 0, c: 1, id: 'sheet-1' }],
+        config: {},
+      },
+    ]
+    core.setFormulaCellInfoMap(formulaCtx, formulaCtx.luckysheetfile[0].calcChain, formulaData)
+    core.jfrefreshgrid(formulaCtx, formulaData, [{ row: [0, 0], column: [0, 0] }])
+    assert.equal(
+      formulaCtx.groupValuesRefreshData.length,
+      1,
+      `${label}: jfrefreshgrid must queue dependent formula recalculation`,
+    )
+    core.groupValuesRefresh(formulaCtx)
+    assert.equal(formulaData[0][1].v, 50, `${label}: formula-bearing sheet must recalculate on jfrefreshgrid`)
+  })
+}
 
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
