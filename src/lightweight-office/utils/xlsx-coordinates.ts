@@ -1,4 +1,6 @@
 
+import { unescapeXmlText } from './xlsx-xml'
+
 // Excel hard limits (rows/cols are 0-based here, inclusive max).
 export const EXCEL_MAX_ROW = 1_048_575
 
@@ -88,7 +90,12 @@ export function asArrayBuffer(value: ArrayBuffer | Uint8Array): ArrayBuffer {
   ) {
     return value.buffer
   }
-  return value.slice().buffer
+  if (value.buffer instanceof ArrayBuffer) {
+    return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+  }
+  const copy = new Uint8Array(value.byteLength)
+  copy.set(value)
+  return copy.buffer
 }
 
 // Excel character-width → pixel conversion assumes Calibri 11 (max digit width
@@ -140,6 +147,91 @@ export function indexToColumnLetters(index: number): string {
 }
 
 export type CellAddressRange = { r1: number; r2: number; c1: number; c2: number }
+
+const OPC_ATTR_REL_ID_PATTERN = /(?:^|\s)(?:[A-Za-z_][\w.-]*:)?id\s*=\s*(?:"([^"]*)"|'([^']*)')/
+const OPC_ATTR_ID_PATTERN = /(?:^|\s)Id\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const OPC_ATTR_TARGET_PATTERN = /(?:^|\s)Target\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const OPC_ATTR_TYPE_PATTERN = /(?:^|\s)Type\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+const OPC_ATTR_TARGET_MODE_PATTERN = /(?:^|\s)TargetMode\s*=\s*(?:"([^"]*)"|'([^']*)')/i
+
+function extractRawOpcAttr(attrs: string, pattern: RegExp): string | undefined {
+  const match = pattern.exec(attrs)
+  if (!match) return undefined
+  return unescapeXmlText(match[1] ?? match[2] ?? '')
+}
+
+/** Resolve an OPC relationship Target relative to a base package part path. */
+export function resolveOpcPath(baseFile: string, target: string): string {
+  const normalizedTarget = target.trim().replace(/\\/g, '/')
+  const rawSegments = normalizedTarget.startsWith('/')
+    ? normalizedTarget.slice(1).split('/')
+    : [...baseFile.replace(/\\/g, '/').split('/').slice(0, -1), ...normalizedTarget.split('/')]
+  const resolved: string[] = []
+  for (const segment of rawSegments) {
+    if (!segment || segment === '.') continue
+    if (segment === '..') {
+      resolved.pop()
+    } else {
+      resolved.push(segment)
+    }
+  }
+  return resolved.join('/')
+}
+
+/**
+ * Return true when a workbook relationship targets a regular worksheet rather
+ * than a chartsheet, dialogsheet, or macrosheet. Falls back to normalized path
+ * matching when `Type` is omitted.
+ */
+export function isWorkbookWorksheetRelationship(type: string, resolvedTarget: string): boolean {
+  const trimmedType = type.trim()
+  if (trimmedType) {
+    return /\/worksheet$/i.test(trimmedType)
+  }
+  const normalized = resolvedTarget.replace(/\\/g, '/').replace(/^\/+/, '')
+  if (/^xl\/chartsheets\//i.test(normalized)) return false
+  return /^xl\/worksheets\//i.test(normalized)
+}
+
+/**
+ * Extract resolved package paths for regular worksheets in `xl/workbook.xml`
+ * order, skipping chartsheets and non-worksheet sheet entries so 0-based
+ * indices align with `ExcelJS` `workbook.worksheets`.
+ */
+export function extractWorkbookWorksheetPaths(
+  workbookXml: string,
+  workbookRelsXml: string,
+): string[] {
+  const relById = new Map<string, { target: string; type: string; external: boolean }>()
+  const relPattern = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*)\/?>/gi
+  let relMatch: RegExpExecArray | null
+  while ((relMatch = relPattern.exec(workbookRelsXml)) !== null) {
+    const attrs = relMatch[1] ?? ''
+    const id = extractRawOpcAttr(attrs, OPC_ATTR_ID_PATTERN)
+    const target = extractRawOpcAttr(attrs, OPC_ATTR_TARGET_PATTERN)
+    if (!id || !target) continue
+    const type = extractRawOpcAttr(attrs, OPC_ATTR_TYPE_PATTERN) ?? ''
+    const targetMode = extractRawOpcAttr(attrs, OPC_ATTR_TARGET_MODE_PATTERN) ?? ''
+    relById.set(id, {
+      target: resolveOpcPath('xl/workbook.xml', target),
+      type,
+      external: targetMode.trim().toLowerCase() === 'external',
+    })
+  }
+
+  const worksheetPaths: string[] = []
+  const sheetPattern = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*)\/?>/gi
+  let sheetMatch: RegExpExecArray | null
+  while ((sheetMatch = sheetPattern.exec(workbookXml)) !== null) {
+    const relId = extractRawOpcAttr(sheetMatch[1] ?? '', OPC_ATTR_REL_ID_PATTERN)
+    if (!relId) continue
+    const rel = relById.get(relId)
+    if (!rel || rel.external) continue
+    if (!isWorkbookWorksheetRelationship(rel.type, rel.target)) continue
+    worksheetPaths.push(rel.target)
+  }
+  return worksheetPaths
+}
 
 /** Parse a plain Excel address or range (`A1`, `$A$1:$B$2`, `A1:B2`). */
 export function parseCellAddress(address: string): CellAddressRange | null {

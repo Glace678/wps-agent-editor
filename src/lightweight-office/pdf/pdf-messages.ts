@@ -30,7 +30,7 @@ export const PDF_BASE_FONTS = [
 
 export const PDF_BASE_FONT = PDF_BASE_FONTS[0]!
 
-export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded' | 'noSearchableText' | 'preparingPrint' | 'cancelPrint' | 'printFailed' | 'cannotDeleteLastPage' | 'exportCancelled'
+export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded' | 'noSearchableText' | 'preparingPrint' | 'cancelPrint' | 'printFailed' | 'cannotDeleteLastPage' | 'exportCancelled' | 'exportTooLarge'
 type PdfLanguage = 'en' | 'zh' | 'de' | 'es' | 'fr' | 'ja' | 'pt' | 'ru' | 'ar'
 
 export const PDF_MESSAGES = {
@@ -53,6 +53,7 @@ export const PDF_MESSAGES = {
     printFailed: 'Could not prepare the PDF for printing.',
     cannotDeleteLastPage: 'Cannot delete the last remaining page of a PDF document.',
     exportCancelled: 'Export was cancelled.',
+    exportTooLarge: 'The exported PNG images exceed the maximum export size limit.',
   },
   zh: {
     encryptedPrompt: '此 PDF 已加密。请输入密码以继续。',
@@ -73,6 +74,7 @@ export const PDF_MESSAGES = {
     printFailed: '无法准备 PDF 打印内容。',
     cannotDeleteLastPage: '无法删除 PDF 文档中仅剩的最后一页。',
     exportCancelled: '已取消导出。',
+    exportTooLarge: '导出的 PNG 图片总大小超过导出上限。',
   },
   de: {
     encryptedPrompt: "Diese PDF ist verschlüsselt. Geben Sie das Passwort ein.",
@@ -93,6 +95,7 @@ export const PDF_MESSAGES = {
     printFailed: "Die PDF-Datei konnte nicht für den Druck vorbereitet werden.",
     cannotDeleteLastPage: "Die letzte verbleibende Seite einer PDF-Datei kann nicht gelöscht werden.",
     exportCancelled: "Der Export wurde abgebrochen.",
+    exportTooLarge: "Die exportierten PNG-Bilder überschreiten das maximale Exportlimit.",
   },
   fr: {
     encryptedPrompt: "Ce PDF est chiffré. Saisissez son mot de passe.",
@@ -113,6 +116,7 @@ export const PDF_MESSAGES = {
     printFailed: "Impossible de préparer le PDF pour l’impression.",
     cannotDeleteLastPage: "Impossible de supprimer la dernière page restante d’un document PDF.",
     exportCancelled: "L’exportation a été annulée.",
+    exportTooLarge: "Les images PNG exportées dépassent la taille maximale autorisée.",
   },
   es: {
     encryptedPrompt: "Este PDF está cifrado. Introduce su contraseña.",
@@ -133,6 +137,7 @@ export const PDF_MESSAGES = {
     printFailed: "No se pudo preparar el PDF para imprimir.",
     cannotDeleteLastPage: "No se puede eliminar la última página restante de un documento PDF.",
     exportCancelled: "Se canceló la exportación.",
+    exportTooLarge: "Las imágenes PNG exportadas superan el límite máximo de exportación.",
   },
   pt: {
     encryptedPrompt: "Este PDF está criptografado. Digite a senha.",
@@ -153,6 +158,7 @@ export const PDF_MESSAGES = {
     printFailed: "Não foi possível preparar o PDF para impressão.",
     cannotDeleteLastPage: "Não é possível excluir a última página restante de um documento PDF.",
     exportCancelled: "A exportação foi cancelada.",
+    exportTooLarge: "As imagens PNG exportadas excedem o limite máximo de exportação.",
   },
   ja: {
     encryptedPrompt: "この PDF は暗号化されています。パスワードを入力してください。",
@@ -173,6 +179,7 @@ export const PDF_MESSAGES = {
     printFailed: "PDF の印刷準備に失敗しました。",
     cannotDeleteLastPage: "PDF 文書の最後の 1 ページは削除できません。",
     exportCancelled: "エクスポートをキャンセルしました。",
+    exportTooLarge: "エクスポートされた PNG 画像が上限サイズを超えています。",
   },
   ru: {
     encryptedPrompt: "Этот PDF зашифрован. Введите пароль.",
@@ -193,6 +200,7 @@ export const PDF_MESSAGES = {
     printFailed: "Не удалось подготовить PDF к печати.",
     cannotDeleteLastPage: "Нельзя удалить последнюю оставшуюся страницу PDF-документа.",
     exportCancelled: "Экспорт отменён.",
+    exportTooLarge: "Размер экспортированных PNG-изображений превышает допустимый предел.",
   },
   ar: {
     encryptedPrompt: "ملف PDF هذا مشفّر. أدخل كلمة المرور للمتابعة.",
@@ -213,6 +221,7 @@ export const PDF_MESSAGES = {
     printFailed: "تعذّر تجهيز ملف PDF للطباعة.",
     cannotDeleteLastPage: "لا يمكن حذف آخر صفحة متبقية في مستند PDF.",
     exportCancelled: "أُلغيت عملية التصدير.",
+    exportTooLarge: "تتجاوز صور PNG المصدّرة الحد الأقصى لحجم التصدير.",
   },
 } as const satisfies Record<PdfLanguage, Record<PdfMessageKey, string>>
 

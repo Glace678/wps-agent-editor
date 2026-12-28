@@ -5,6 +5,72 @@ import { columnLettersToIndex, indexToColumnLetters } from '../utils/xlsx-coordi
 const MAX_EXCEL_ROWS = 1_048_576
 const MAX_EXCEL_COLS = 16_384
 
+export const EXCEL_CELL_EDIT_IN_PROGRESS_ERROR =
+  'EXCEL_CELL_EDIT_IN_PROGRESS: User is currently editing a cell. Wait for the active inline edit to finish before writing.'
+
+type EditableWorkbookHandle = WorkbookInstance & {
+  isEditingCell?: () => boolean
+  handleUndo?: () => void
+  handleRedo?: () => void
+  getHistoryDepth?: () => { undo: number; redo: number }
+  clearRedoHistory?: () => void
+  trimUndoHistory?: (targetLength: number) => void
+}
+
+export function getExcelUndoDepth(workbook: WorkbookInstance | null | undefined): number | null {
+  if (!workbook) return null
+  const fn = (workbook as EditableWorkbookHandle).getHistoryDepth
+  if (typeof fn !== 'function') return null
+  try {
+    const depth = fn.call(workbook)
+    if (depth && typeof depth.undo === 'number' && Number.isFinite(depth.undo) && depth.undo >= 0) {
+      return depth.undo
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+export function isExcelWorkbookEditingCell(workbook: WorkbookInstance | null | undefined): boolean {
+  if (!workbook) return false
+  const check = (workbook as EditableWorkbookHandle).isEditingCell
+  if (typeof check !== 'function') return false
+  try {
+    return Boolean(check.call(workbook))
+  } catch {
+    return false
+  }
+}
+
+export interface ClassifiedExcelWriteValue {
+  isFormula: boolean
+  normalizedFormula?: string
+  writeValue: unknown
+}
+
+/**
+ * Match FortuneSheet's formula semantics: a string is a formula only when it
+ * begins with '=' with no leading whitespace and has non-empty content after '='.
+ * Trailing whitespace on a valid formula is normalized away; strings with leading
+ * whitespace (e.g. " =SUM(A1:A2)") are preserved verbatim as text literals.
+ */
+export function classifyExcelWriteValue(value: unknown): ClassifiedExcelWriteValue {
+  if (typeof value === 'string' && value.startsWith('=')) {
+    const normalizedFormula = value.trimEnd()
+    if (normalizedFormula.length > 1) {
+      return {
+        isFormula: true,
+        normalizedFormula,
+        writeValue: normalizedFormula,
+      }
+    }
+  }
+  return {
+    isFormula: false,
+    writeValue: value,
+  }
+}
 export function formatA1Ref(row: number, col: number): string {
   return `${indexToColumnLetters(col)}${row + 1}`
 }
@@ -349,40 +415,107 @@ function readExistingFormula(workbook: WorkbookInstance, sheetObj: any, sheetId:
   return null
 }
 
+export type CellRollbackSnapshot =
+  | { kind: 'cellObject'; cell: Record<string, unknown> }
+  | { kind: 'scalar'; value: unknown }
+  | { kind: 'absent' }
+
+function cloneCellObject(rawCell: Record<string, unknown>): Record<string, unknown> | null {
+  try {
+    return structuredClone(rawCell)
+  } catch {
+    try {
+      const parsed: unknown = JSON.parse(JSON.stringify(rawCell))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      // fall back to scalar extraction so snapshotting never aborts a valid batch write
+    }
+    return null
+  }
+}
+
+function extractPlainScalarIfUnstyled(
+  rawCell: Record<string, unknown>,
+): { ok: true; value: unknown } | { ok: false } {
+  const keys = Object.keys(rawCell)
+  if (keys.length === 0) return { ok: false }
+  for (const key of keys) {
+    if (key !== 'v' && key !== 'm' && key !== 'f') return { ok: false }
+  }
+  if (typeof rawCell.f === 'string' && rawCell.f.trim().length > 0) {
+    const trimmed = rawCell.f.trim()
+    return { ok: true, value: trimmed.startsWith('=') ? trimmed : `=${trimmed}` }
+  }
+  if ('f' in rawCell && rawCell.f !== undefined && rawCell.f !== null) return { ok: false }
+  if (rawCell.v !== undefined && rawCell.v !== null && typeof rawCell.v !== 'object') {
+    if (rawCell.m === undefined || rawCell.m === null || String(rawCell.m) === String(rawCell.v)) {
+      return { ok: true, value: rawCell.v }
+    }
+  }
+  return { ok: false }
+}
+
+function readRawCellFromSheet(sheetObj: any, row: number, col: number): unknown {
+  const hasMatrixData = Array.isArray(sheetObj?.data) && sheetObj.data.length > 0
+  if (hasMatrixData) {
+    const fromData = sheetObj.data[row]?.[col]
+    if (fromData != null) return fromData
+  } else if (Array.isArray(sheetObj?.celldata)) {
+    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
+    if (entry?.v != null) return entry.v
+  }
+  return null
+}
+
+function needsPreClearBeforeObjectRestore(value: unknown): boolean {
+  return value !== null
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && (value as { v?: unknown }).v == null
+}
 function snapshotCellValue(
   workbook: WorkbookInstance,
   sheetObj: any,
   sheetId: string | undefined,
   row: number,
   col: number,
-): unknown {
+): CellRollbackSnapshot {
+  const rawCell = readRawCellFromSheet(sheetObj, row, col)
+  if (rawCell != null) {
+    if (typeof rawCell === 'object' && !Array.isArray(rawCell)) {
+      const record = rawCell as Record<string, unknown>
+      const plainScalar = extractPlainScalarIfUnstyled(record)
+      if (plainScalar.ok) return { kind: 'scalar', value: plainScalar.value }
+      const cloned = cloneCellObject(record)
+      if (cloned !== null) return { kind: 'cellObject', cell: cloned }
+    } else {
+      return { kind: 'scalar', value: rawCell }
+    }
+  }
   const existingFormula = readExistingFormula(workbook, sheetObj, sheetId, row, col)
   if (existingFormula) {
-    return existingFormula.startsWith('=') ? existingFormula : `=${existingFormula}`
+    return {
+      kind: 'scalar',
+      value: existingFormula.startsWith('=') ? existingFormula : `=${existingFormula}`,
+    }
   }
   if (typeof workbook.getCellValue === 'function') {
     try {
       const v = workbook.getCellValue(row, col, sheetId ? { id: sheetId, type: 'v' } : { type: 'v' })
-      if (v !== undefined && v !== null) return v
+      if (v !== undefined && v !== null) return { kind: 'scalar', value: v }
     } catch {
       // fall back to matrix inspection
     }
   }
-  const fromData = sheetObj?.data?.[row]?.[col]
-  if (fromData != null) {
-    const inlineStr = extractInlineStringText(fromData)
-    if (inlineStr !== null) return inlineStr
-    if (fromData.v !== undefined && fromData.v !== null) return fromData.v
+  if (rawCell != null && typeof rawCell === 'object') {
+    const inlineStr = extractInlineStringText(rawCell)
+    if (inlineStr !== null) return { kind: 'scalar', value: inlineStr }
+    const cellVal = (rawCell as Record<string, unknown>).v
+    if (cellVal !== undefined && cellVal !== null) return { kind: 'scalar', value: cellVal }
   }
-  if (Array.isArray(sheetObj?.celldata)) {
-    const entry = sheetObj.celldata.find((c: any) => c?.r === row && c?.c === col)
-    if (entry?.v != null) {
-      const inlineStr = extractInlineStringText(entry.v)
-      if (inlineStr !== null) return inlineStr
-      if (entry.v.v !== undefined && entry.v.v !== null) return entry.v.v
-    }
-  }
-  return null
+  return { kind: 'absent' }
 }
 
 function applyCellWrite(
@@ -393,6 +526,16 @@ function applyCellWrite(
   sheetId?: string,
 ): void {
   const opts = sheetId ? { id: sheetId } : undefined
+  if (needsPreClearBeforeObjectRestore(value)) {
+    if (typeof workbook.clearCell === 'function') {
+      if (opts) workbook.clearCell(row, col, opts)
+      else workbook.clearCell(row, col)
+    } else if (opts) {
+      workbook.setCellValue(row, col, null, opts)
+    } else {
+      workbook.setCellValue(row, col, null)
+    }
+  }
   if (value === null && typeof workbook.clearCell === 'function') {
     if (opts) workbook.clearCell(row, col, opts)
     else workbook.clearCell(row, col)
@@ -401,6 +544,85 @@ function applyCellWrite(
   } else {
     workbook.setCellValue(row, col, value)
   }
+}
+
+function restoreCellSnapshot(
+  workbook: WorkbookInstance,
+  row: number,
+  col: number,
+  snapshot: CellRollbackSnapshot,
+  sheetId?: string,
+): void {
+  const opts = sheetId ? { id: sheetId } : undefined
+  if (snapshot.kind === 'absent') {
+    if (typeof workbook.clearCell === 'function') {
+      if (opts) workbook.clearCell(row, col, opts)
+      else workbook.clearCell(row, col)
+    } else if (opts) {
+      workbook.setCellValue(row, col, null, opts)
+    } else {
+      workbook.setCellValue(row, col, null)
+    }
+    return
+  }
+
+  const valueToRestore = snapshot.kind === 'cellObject'
+    ? (cloneCellObject(snapshot.cell) ?? snapshot.cell)
+    : snapshot.value
+
+  if (needsPreClearBeforeObjectRestore(valueToRestore)) {
+    if (typeof workbook.clearCell === 'function') {
+      if (opts) workbook.clearCell(row, col, opts)
+      else workbook.clearCell(row, col)
+    } else if (opts) {
+      workbook.setCellValue(row, col, null, opts)
+    } else {
+      workbook.setCellValue(row, col, null)
+    }
+  }
+  if (opts) {
+    workbook.setCellValue(row, col, valueToRestore, opts)
+  } else {
+    workbook.setCellValue(row, col, valueToRestore)
+  }
+}
+
+function recalculateSheets(
+  workbook: WorkbookInstance,
+  sheetIds: Iterable<string | undefined>,
+): void {
+  if (typeof workbook.calculateFormula !== 'function') return
+  const uniqueSheetIds = new Set(sheetIds)
+  for (const id of uniqueSheetIds) {
+    try {
+      workbook.calculateFormula(id)
+    } catch {
+      /* ignore recalculation errors on mock instances */
+    }
+  }
+}
+
+export interface ExcelVirtualCellStateLike {
+  readonly isFormula: boolean
+  readonly formula?: string
+  readonly value: unknown
+}
+
+export type ExcelVirtualCellLookup = (
+  sheetName: string,
+  row: number,
+  col: number,
+) => ExcelVirtualCellStateLike | undefined
+
+export interface ResolvedExcelWriteSummary {
+  sheetName: string
+  sheetId?: string
+  row: number
+  col: number
+  ref: string
+  value: unknown
+  isFormula: boolean
+  normalizedFormula?: string
 }
 
 function resolveSingleWrite(
@@ -415,6 +637,7 @@ function resolveSingleWrite(
     allowOverwriteFormula?: boolean
   },
   defaultSheet?: string,
+  lookupVirtualCell?: ExcelVirtualCellLookup,
 ): ResolvedCellWrite | { error: string; existingFormula?: string; ref?: string; anchorRef?: string } {
   let row: number
   let col: number
@@ -459,10 +682,13 @@ function resolveSingleWrite(
   }
 
   const allowOverwriteFormula = Boolean(item.allowOverwriteFormula)
-  const isNewFormula = typeof value === 'string' && value.trimStart().startsWith('=')
+  const classifiedValue = classifyExcelWriteValue(value)
 
-  if (!allowOverwriteFormula && !isNewFormula) {
-    const existingFormula = readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
+  if (!allowOverwriteFormula && !classifiedValue.isFormula) {
+    const virtualCell = lookupVirtualCell?.(sheetRes.name, row, col)
+    const existingFormula = virtualCell !== undefined
+      ? (virtualCell.isFormula ? (virtualCell.formula ?? String(virtualCell.value ?? '')) : null)
+      : readExistingFormula(workbook, sheetRes.sheetObj, sheetRes.id, row, col)
     if (existingFormula) {
       return {
         error: `FORMULA_OVERWRITE_BLOCKED: ${sheetRes.name}!${ref} contains formula "${existingFormula}". Pass allowOverwriteFormula: true to overwrite it.`,
@@ -479,7 +705,7 @@ function resolveSingleWrite(
     row,
     col,
     ref,
-    value,
+    value: classifiedValue.writeValue,
     allowOverwriteFormula,
   }
 }
@@ -489,24 +715,46 @@ function normalizeFormulaString(formula: string): string {
   return trimmed.startsWith('=') ? trimmed : `=${trimmed}`
 }
 
-function buildCellWriteApiCall(
+function buildClearCellApiCall(
   workbook: WorkbookInstance,
-  write: ResolvedCellWrite,
+  row: number,
+  col: number,
+  sheetId?: string,
 ): { name: string; args: unknown[] } {
-  return write.value === null && typeof workbook.clearCell === 'function'
-    ? { name: 'clearCell', args: write.sheetId ? [write.row, write.col, { id: write.sheetId }] : [write.row, write.col] }
-    : { name: 'setCellValue', args: write.sheetId ? [write.row, write.col, write.value, { id: write.sheetId }] : [write.row, write.col, write.value] }
+  return typeof workbook.clearCell === 'function'
+    ? { name: 'clearCell', args: sheetId ? [row, col, { id: sheetId }] : [row, col] }
+    : { name: 'setCellValue', args: sheetId ? [row, col, null, { id: sheetId }] : [row, col, null] }
+}
+
+function buildCellWriteApiCalls(
+  workbook: WorkbookInstance,
+  write: Pick<ResolvedCellWrite, 'row' | 'col' | 'value' | 'sheetId'>,
+): Array<{ name: string; args: unknown[] }> {
+  const { writeValue } = classifyExcelWriteValue(write.value)
+  if (writeValue === null && typeof workbook.clearCell === 'function') {
+    return [{ name: 'clearCell', args: write.sheetId ? [write.row, write.col, { id: write.sheetId }] : [write.row, write.col] }]
+  }
+  const calls: Array<{ name: string; args: unknown[] }> = []
+  if (needsPreClearBeforeObjectRestore(writeValue)) {
+    calls.push(buildClearCellApiCall(workbook, write.row, write.col, write.sheetId))
+  }
+  calls.push({
+    name: 'setCellValue',
+    args: write.sheetId ? [write.row, write.col, writeValue, { id: write.sheetId }] : [write.row, write.col, writeValue],
+  })
+  return calls
 }
 
 function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
-  const fallbackDisplay: unknown = write.value === null ? '' : write.value
-  const trimmedWrite = typeof write.value === 'string' ? write.value.trim() : null
-  const expectedFormula = trimmedWrite && trimmedWrite.startsWith('=') ? trimmedWrite : undefined
+  const classified = classifyExcelWriteValue(write.value)
+  const writeValue = classified.writeValue
+  const fallbackDisplay: unknown = writeValue === null ? '' : writeValue
+  const expectedFormula = classified.normalizedFormula
 
   let display: unknown = fallbackDisplay
   let formula: string | undefined = expectedFormula
 
-  if (write.value !== null && typeof workbook.getCellValue === 'function') {
+  if (writeValue !== null && typeof workbook.getCellValue === 'function') {
     try {
       const m = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'm' } : { type: 'm' })
       const v = workbook.getCellValue(write.row, write.col, write.sheetId ? { id: write.sheetId, type: 'v' } : { type: 'v' })
@@ -519,9 +767,9 @@ function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
           formula = postFormula
         }
       } else if (!postFormula) {
-        const committedLiteral = v === write.value
-          || (m !== undefined && m !== null && String(m) === String(write.value))
-          || (write.value === '' && (v === undefined || v === null || v === '') && (m === undefined || m === null || m === ''))
+        const committedLiteral = v === writeValue
+          || (m !== undefined && m !== null && String(m) === String(writeValue))
+          || (writeValue === '' && (v === undefined || v === null || v === '') && (m === undefined || m === null || m === ''))
         if (committedLiteral) {
           display = m ?? v ?? fallbackDisplay
         }
@@ -535,7 +783,7 @@ function readCellReceipt(workbook: WorkbookInstance, write: ResolvedCellWrite) {
     sheet: write.sheetName,
     row: write.row,
     col: write.col,
-    value: write.value,
+    value: writeValue,
     display,
     ...(formula ? { formula } : {}),
   }
@@ -545,22 +793,48 @@ export interface ExcelCellRollbackEntry {
   row: number
   col: number
   sheetId?: string
-  previousValue: unknown
+  previousValue: CellRollbackSnapshot
 }
 
-export function validateExcelBatchCommand(
+function makeLocalOverlayKey(sheetName: string, row: number, col: number): string {
+  return `${sheetName.toLowerCase()}:${row}:${col}`
+}
+
+export function resolveExcelBatchWrites(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
-): string | null {
+  lookupVirtualCell?: ExcelVirtualCellLookup,
+): { ok: true; writes: ResolvedExcelWriteSummary[] } | { ok: false; error: string } {
   if (command.action === 'setCellValue') {
-    const resolved = resolveSingleWrite(workbook, command)
-    return 'error' in resolved ? resolved.error : null
+    const resolved = resolveSingleWrite(workbook, command, undefined, lookupVirtualCell)
+    if ('error' in resolved) return { ok: false, error: resolved.error }
+    const classified = classifyExcelWriteValue(resolved.value)
+    return {
+      ok: true,
+      writes: [{
+        sheetName: resolved.sheetName,
+        sheetId: resolved.sheetId,
+        row: resolved.row,
+        col: resolved.col,
+        ref: resolved.ref,
+        value: resolved.value,
+        isFormula: classified.isFormula,
+        normalizedFormula: classified.normalizedFormula,
+      }],
+    }
   }
   if (command.action === 'setCells') {
     const items = Array.isArray(command.cells) ? command.cells : []
     if (items.length === 0) {
-      return 'set_cells requires a non-empty cells array'
+      return { ok: false, error: 'set_cells requires a non-empty cells array' }
     }
+    const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+    const combinedLookup: ExcelVirtualCellLookup = (sheetName, row, col) => {
+      const local = localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
+      if (local !== undefined) return local
+      return lookupVirtualCell?.(sheetName, row, col)
+    }
+    const writes: ResolvedExcelWriteSummary[] = []
     for (let i = 0; i < items.length; i++) {
       const resolved = resolveSingleWrite(
         workbook,
@@ -569,14 +843,40 @@ export function validateExcelBatchCommand(
           allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
         },
         command.sheet,
+        combinedLookup,
       )
       if ('error' in resolved) {
-        return `Cell #${i + 1}: ${resolved.error}`
+        return { ok: false, error: `Cell #${i + 1}: ${resolved.error}` }
       }
+      const classified = classifyExcelWriteValue(resolved.value)
+      localOverlay.set(makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col), {
+        isFormula: classified.isFormula,
+        formula: classified.normalizedFormula,
+        value: classified.writeValue,
+      })
+      writes.push({
+        sheetName: resolved.sheetName,
+        sheetId: resolved.sheetId,
+        row: resolved.row,
+        col: resolved.col,
+        ref: resolved.ref,
+        value: resolved.value,
+        isFormula: classified.isFormula,
+        normalizedFormula: classified.normalizedFormula,
+      })
     }
-    return null
+    return { ok: true, writes }
   }
-  return null
+  return { ok: true, writes: [] }
+}
+
+export function validateExcelBatchCommand(
+  workbook: WorkbookInstance,
+  command: AgentEditCommand,
+  lookupVirtualCell?: ExcelVirtualCellLookup,
+): string | null {
+  const res = resolveExcelBatchWrites(workbook, command, lookupVirtualCell)
+  return res.ok ? null : res.error
 }
 
 export function captureExcelCommandRollbackEntries(
@@ -620,30 +920,127 @@ export function captureExcelCommandRollbackEntries(
   return []
 }
 
+export interface ExcelBatchRollbackOptions {
+  undoDepthBefore?: number | null
+  appliedSteps?: number
+}
+
+export function rollbackExcelBatch(
+  workbook: WorkbookInstance,
+  entries: ExcelCellRollbackEntry[],
+  options: ExcelBatchRollbackOptions = {},
+): boolean {
+  const handle = workbook as EditableWorkbookHandle
+  const undoDepthBefore = typeof options.undoDepthBefore === 'number' && Number.isFinite(options.undoDepthBefore)
+    ? options.undoDepthBefore
+    : null
+  const appliedSteps = typeof options.appliedSteps === 'number' && Number.isInteger(options.appliedSteps) && options.appliedSteps > 0
+    ? options.appliedSteps
+    : 0
+
+  if (typeof handle.handleUndo === 'function') {
+    const currentDepth = getExcelUndoDepth(workbook)
+    const stepsToUndo = undoDepthBefore !== null && currentDepth !== null
+      ? Math.max(0, currentDepth - undoDepthBefore)
+      : appliedSteps
+    if (stepsToUndo > 0) {
+      let undoProgressed = true
+      let undoneCount = 0
+      try {
+        for (let i = 0; i < stepsToUndo; i++) {
+          const depthBeforeStep = getExcelUndoDepth(workbook)
+          handle.handleUndo()
+          undoneCount += 1
+          const depthAfterStep = getExcelUndoDepth(workbook)
+          if (depthBeforeStep !== null && depthAfterStep !== null && depthAfterStep >= depthBeforeStep) {
+            undoProgressed = false
+            break
+          }
+        }
+        if (typeof handle.clearRedoHistory === 'function') {
+          handle.clearRedoHistory()
+        }
+        const finalDepth = getExcelUndoDepth(workbook)
+        const depthRestored = undoDepthBefore === null || finalDepth === null || finalDepth === undoDepthBefore
+        if (undoProgressed && undoneCount === stepsToUndo && depthRestored) {
+          return true
+        }
+        console.warn('[ExcelOps] Native handleUndo rollback was incomplete; falling back to inverse cell writes')
+      } catch (error) {
+        console.warn('[ExcelOps] Native handleUndo rollback threw; falling back to inverse cell writes:', error)
+      }
+    } else if (entries.length === 0) {
+      if (typeof handle.clearRedoHistory === 'function') {
+        handle.clearRedoHistory()
+      }
+      return true
+    }
+  }
+
+  const restored = rollbackExcelCellWrites(workbook, entries)
+  if (restored) {
+    if (undoDepthBefore !== null && typeof handle.trimUndoHistory === 'function') {
+      handle.trimUndoHistory(undoDepthBefore)
+    }
+    if (typeof handle.clearRedoHistory === 'function') {
+      handle.clearRedoHistory()
+    }
+  }
+  return restored
+}
+
 export function rollbackExcelCellWrites(
   workbook: WorkbookInstance,
   entries: ExcelCellRollbackEntry[],
 ): boolean {
   if (entries.length === 0) return true
   if (typeof workbook.setCellValue !== 'function') return false
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]
+
+  if (typeof workbook.batchCallApis === 'function') {
+    const apiCalls: Array<{ name: string; args: unknown[] }> = []
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i]
+      const snapshot = entry.previousValue
+      if (snapshot.kind === 'absent') {
+        apiCalls.push(buildClearCellApiCall(workbook, entry.row, entry.col, entry.sheetId))
+        continue
+      }
+      const valueToRestore = snapshot.kind === 'cellObject'
+        ? (cloneCellObject(snapshot.cell) ?? snapshot.cell)
+        : snapshot.value
+      if (needsPreClearBeforeObjectRestore(valueToRestore)) {
+        apiCalls.push(buildClearCellApiCall(workbook, entry.row, entry.col, entry.sheetId))
+      }
+      apiCalls.push({
+        name: 'setCellValue',
+        args: entry.sheetId
+          ? [entry.row, entry.col, valueToRestore, { id: entry.sheetId }]
+          : [entry.row, entry.col, valueToRestore],
+      })
+    }
+    if (typeof workbook.calculateFormula === 'function') {
+      const sheetIds = new Set(entries.map((e) => e.sheetId))
+      for (const id of sheetIds) {
+        apiCalls.push({ name: 'calculateFormula', args: id ? [id] : [] })
+      }
+    }
     try {
-      applyCellWrite(workbook, entry.row, entry.col, entry.previousValue, entry.sheetId)
+      workbook.batchCallApis(apiCalls)
+      return true
     } catch {
       return false
     }
   }
-  if (typeof workbook.calculateFormula === 'function') {
-    const sheetIds = new Set(entries.map((e) => e.sheetId))
-    for (const id of sheetIds) {
-      try {
-        workbook.calculateFormula(id)
-      } catch {
-        /* ignore recalculation errors on mock instances */
-      }
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    try {
+      restoreCellSnapshot(workbook, entry.row, entry.col, entry.previousValue, entry.sheetId)
+    } catch {
+      return false
     }
   }
+  recalculateSheets(workbook, entries.map((e) => e.sheetId))
   return true
 }
 
@@ -651,6 +1048,13 @@ export function setExcelCellValue(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
 ): DocumentOperationResult {
+  if (isExcelWorkbookEditingCell(workbook)) {
+    return {
+      success: false,
+      changed: false,
+      error: EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
+    }
+  }
   const resolved = resolveSingleWrite(workbook, command)
   if ('error' in resolved) {
     return {
@@ -665,7 +1069,7 @@ export function setExcelCellValue(
 
   if (typeof workbook.batchCallApis === 'function') {
     const apiCalls: Array<{ name: string; args: unknown[] }> = [
-      buildCellWriteApiCall(workbook, resolved),
+      ...buildCellWriteApiCalls(workbook, resolved),
     ]
     if (typeof workbook.calculateFormula === 'function') {
       apiCalls.push({
@@ -698,12 +1102,24 @@ export function setExcelCellsBatch(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
 ): DocumentOperationResult {
+  if (isExcelWorkbookEditingCell(workbook)) {
+    return {
+      success: false,
+      changed: false,
+      error: EXCEL_CELL_EDIT_IN_PROGRESS_ERROR,
+    }
+  }
   const items = Array.isArray(command.cells) ? command.cells : []
   if (items.length === 0) {
     return { success: false, changed: false, error: 'set_cells requires a non-empty cells array' }
   }
 
   // Validate all writes before mutating so a single bad ref or formula guard fails atomically.
+  // Track touched cells in a lightweight local overlay so chained writes on the same cell
+  // (e.g. clearing a formula with allowOverwriteFormula: true, then updating the value) succeed.
+  const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+  const lookupLocal: ExcelVirtualCellLookup = (sheetName, row, col) =>
+    localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
   const resolvedWrites: ResolvedCellWrite[] = []
   for (let i = 0; i < items.length; i++) {
     const resolved = resolveSingleWrite(
@@ -713,6 +1129,7 @@ export function setExcelCellsBatch(
         allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
       },
       command.sheet,
+      lookupLocal,
     )
     if ('error' in resolved) {
       return {
@@ -725,12 +1142,18 @@ export function setExcelCellsBatch(
         ...(resolved.anchorRef ? { anchorRef: resolved.anchorRef } : {}),
       }
     }
+    const classified = classifyExcelWriteValue(resolved.value)
+    localOverlay.set(makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col), {
+      isFormula: classified.isFormula,
+      formula: classified.normalizedFormula,
+      value: classified.writeValue,
+    })
     resolvedWrites.push(resolved)
   }
 
   if (typeof workbook.batchCallApis === 'function') {
-    const apiCalls: Array<{ name: string; args: unknown[] }> = resolvedWrites.map((w) =>
-      buildCellWriteApiCall(workbook, w),
+    const apiCalls: Array<{ name: string; args: unknown[] }> = resolvedWrites.flatMap((w) =>
+      buildCellWriteApiCalls(workbook, w),
     )
     if (typeof workbook.calculateFormula === 'function') {
       const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
@@ -740,27 +1163,30 @@ export function setExcelCellsBatch(
     }
     workbook.batchCallApis(apiCalls)
   } else {
-    const applied: Array<{ write: ResolvedCellWrite; previousValue: unknown }> = []
+    const applied: Array<{ write: ResolvedCellWrite; previousSnapshot: CellRollbackSnapshot }> = []
     for (let i = 0; i < resolvedWrites.length; i++) {
       const w = resolvedWrites[i]
-      const previousValue = snapshotCellValue(workbook, w.sheetObj, w.sheetId, w.row, w.col)
+      const previousSnapshot = snapshotCellValue(workbook, w.sheetObj, w.sheetId, w.row, w.col)
       try {
         applyCellWrite(workbook, w.row, w.col, w.value, w.sheetId)
-        applied.push({ write: w, previousValue })
+        applied.push({ write: w, previousSnapshot })
       } catch (err) {
         for (let j = applied.length - 1; j >= 0; j--) {
           const entry = applied[j]
           try {
-            applyCellWrite(
+            restoreCellSnapshot(
               workbook,
               entry.write.row,
               entry.write.col,
-              entry.previousValue,
+              entry.previousSnapshot,
               entry.write.sheetId,
             )
           } catch {
             // best-effort rollback for remaining cells
           }
+        }
+        if (applied.length > 0) {
+          recalculateSheets(workbook, applied.map((entry) => entry.write.sheetId))
         }
         const reason = err instanceof Error ? err.message : String(err)
         return {
@@ -772,16 +1198,7 @@ export function setExcelCellsBatch(
       }
     }
 
-    if (typeof workbook.calculateFormula === 'function') {
-      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
-      for (const id of sheetIds) {
-        try {
-          workbook.calculateFormula(id)
-        } catch {
-          /* ignore recalculation errors on mock instances */
-        }
-      }
-    }
+    recalculateSheets(workbook, resolvedWrites.map((w) => w.sheetId))
   }
 
   const updated = resolvedWrites.map((w) => readCellReceipt(workbook, w))

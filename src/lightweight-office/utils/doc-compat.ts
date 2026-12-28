@@ -107,27 +107,3 @@ export function resolveSavePathForWord(filePath: string): string {
     ? filePath.replace(/\.(?:doc|odt)$/i, '.docx')
     : filePath
 }
-
-/**
- * When saving a converted .doc/.odt as .docx, the derived target may collide
- * with an existing DOCX. Never silently overwrite it: if the candidate exists,
- * append " (1)", " (2)"… before the extension until a free name is found.
- * `exists` lets the caller inject its own existence check (no I/O lives here).
- */
-export async function resolveUniqueWordSavePath(
-  target: string,
-  exists: (path: string) => Promise<boolean>,
-): Promise<string> {
-  if (!(await exists(target))) return target
-  const lastSep = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'))
-  const dir = lastSep >= 0 ? target.slice(0, lastSep + 1) : ''
-  const file = lastSep >= 0 ? target.slice(lastSep + 1) : target
-  const match = file.match(/^(.*?)(\.[^.]+)$/)
-  const stem = match?.[1] ?? file
-  const ext = match?.[2] ?? ''
-  for (let i = 1; i < 1000; i++) {
-    const candidate = `${dir}${stem} (${i})${ext}`
-    if (!(await exists(candidate))) return candidate
-  }
-  return target
-}

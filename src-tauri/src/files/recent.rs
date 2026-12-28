@@ -72,12 +72,16 @@ impl RecentStore {
 
     pub async fn list(&self) -> AppResult<Vec<StoredRecentFile>> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut cache = this.state.lock();
-            this.read_unlocked(&mut cache)
-        })
-        .await
-        .map_err(|error| AppError::internal(format!("Recent files list task failed: {error}")))?
+        tokio::task::spawn_blocking(move || this.list_sync())
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("Recent files list task failed: {error}"))
+            })?
+    }
+
+    pub(crate) fn list_sync(&self) -> AppResult<Vec<StoredRecentFile>> {
+        let mut cache = self.state.lock();
+        self.read_unlocked(&mut cache)
     }
 
     pub async fn add(&self, path: &Path, writable: bool) -> AppResult<Vec<StoredRecentFile>> {

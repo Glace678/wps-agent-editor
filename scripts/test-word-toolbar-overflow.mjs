@@ -165,7 +165,7 @@ test('btn-zoom fits 100% without ellipsis truncation and table picker closes on 
     path.join(root, 'src/lightweight-office/components/WordInsertTableDialog.tsx'),
     'utf8',
   )
-  assert.match(tableDialog, /useModalDialog<HTMLDivElement>\(\{\s*open,\s*onClose\s*\}\)/)
+  assert.match(tableDialog, /useModalDialog<HTMLDivElement>\(\{\s*open,\s*onClose\b/)
   assert.match(css, /\.overflow-menu_items\s*\{[\s\S]*?left:\s*auto\s*!important[\s\S]*?right:\s*0\s*!important[\s\S]*?transform:\s*none\s*!important/)
   assert.match(overflowPolicy, /--word-toolbar-width/)
 })
