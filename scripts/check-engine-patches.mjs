@@ -298,7 +298,14 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
       && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1')
       && content.includes('getHistoryDepth: function getHistoryDepth()')
-      && content.includes('clearRedoHistory: function clearRedoHistory()'),
+      && content.includes('clearRedoHistory: function clearRedoHistory()')
+      && content.includes('shouldEmitOp = _ref.shouldEmitOp')
+      && content.includes('if (onOp && (!shouldEmitOp || shouldEmitOp()))')
+      && content.includes('var MAX_UNDO_STEPS = 100;')
+      && content.includes('var MAX_UNDO_PATCHES = 200000;')
+      && content.includes('function trimBoundedUndoList(undoList)')
+      && content.includes('shouldProcessMouseMoveInContext')
+      && content.includes('pendingMouseMoveRef'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

@@ -141,6 +141,7 @@ export interface FortuneLiveContextLike {
 }
 
 const liveContextByElement = new WeakMap<Element, FortuneLiveContextLike>()
+const shellByCanvas = new WeakMap<HTMLCanvasElement, HTMLElement>()
 
 export function getFortuneLiveContext(element: Element | null | undefined): FortuneLiveContextLike | null {
   if (!element) return null
@@ -154,22 +155,44 @@ function syncResizeGuideLineWithCanvas(
   canvas: HTMLCanvasElement,
   sheetCtx: FortuneLiveContextLike | null | undefined,
 ) {
-  if (!sheetCtx) return
-  const shell = canvas.closest<HTMLElement>('.excel-editor-shell')
-  if (!shell) return
-  liveContextByElement.set(canvas, sheetCtx)
-  liveContextByElement.set(shell, sheetCtx)
+  if (!sheetCtx) {
+    return
+  }
+  let shell = shellByCanvas.get(canvas)
+  if (!shell || !shell.isConnected) {
+    const resolvedShell = canvas.closest<HTMLElement>('.excel-editor-shell')
+    if (!resolvedShell) {
+      return
+    }
+    shell = resolvedShell
+    shellByCanvas.set(canvas, shell)
+  }
+  if (liveContextByElement.get(canvas) !== sheetCtx) {
+    liveContextByElement.set(canvas, sheetCtx)
+    liveContextByElement.set(shell, sheetCtx)
+  }
+
+  const isResizingCols = Boolean(
+    sheetCtx.luckysheet_cols_change_size && Array.isArray(sheetCtx.luckysheet_cols_change_size_start),
+  )
+  const isResizingRows = Boolean(
+    sheetCtx.luckysheet_rows_change_size && Array.isArray(sheetCtx.luckysheet_rows_change_size_start),
+  )
+  if (!isResizingCols && !isResizingRows) {
+    return
+  }
 
   const activeSheet = sheetCtx.luckysheetfile?.find((s) => s.id === sheetCtx.currentSheetId)
     ?? sheetCtx.luckysheetfile?.[0]
   const frozen = activeSheet?.frozen
   const liveTag = shell.dataset.excelLiveResize ?? ''
 
-  if (sheetCtx.luckysheet_cols_change_size && Array.isArray(sheetCtx.luckysheet_cols_change_size_start)) {
+  if (isResizingCols) {
+    const colStart = sheetCtx.luckysheet_cols_change_size_start!
     const parsedFromTag = liveTag.startsWith('col:') ? Number.parseInt(liveTag.slice(4), 10) : Number.NaN
     const colIndex = Number.isInteger(parsedFromTag) && parsedFromTag >= 0
       ? parsedFromTag
-      : Number(sheetCtx.luckysheet_cols_change_size_start[1])
+      : Number(colStart[1])
     const edge = sheetCtx.visibledatacolumn?.[colIndex]
     if (typeof edge === 'number' && Number.isFinite(edge)) {
       const hasColFreeze = frozen?.type === 'column'
@@ -182,16 +205,21 @@ function syncResizeGuideLineWithCanvas(
       const domEdge = edge + (inVerticalFreeze ? (sheetCtx.scrollLeft ?? 0) : 0)
       const line = shell.querySelector<HTMLElement>('.fortune-change-size-line')
       const handle = shell.querySelector<HTMLElement>('.fortune-cols-change-size')
-      if (line) line.style.left = `${domEdge - 3}px`
-      if (handle) handle.style.left = `${domEdge - 4}px`
+      if (line) {
+        line.style.left = `${domEdge - 3}px`
+      }
+      if (handle) {
+        handle.style.left = `${domEdge - 4}px`
+      }
     }
   }
 
-  if (sheetCtx.luckysheet_rows_change_size && Array.isArray(sheetCtx.luckysheet_rows_change_size_start)) {
+  if (isResizingRows) {
+    const rowStart = sheetCtx.luckysheet_rows_change_size_start!
     const parsedFromTag = liveTag.startsWith('row:') ? Number.parseInt(liveTag.slice(4), 10) : Number.NaN
     const rowIndex = Number.isInteger(parsedFromTag) && parsedFromTag >= 0
       ? parsedFromTag
-      : Number(sheetCtx.luckysheet_rows_change_size_start[1])
+      : Number(rowStart[1])
     const edge = sheetCtx.visibledatarow?.[rowIndex]
     if (typeof edge === 'number' && Number.isFinite(edge)) {
       const hasRowFreeze = frozen?.type === 'row'
@@ -204,8 +232,12 @@ function syncResizeGuideLineWithCanvas(
       const domEdge = edge + (inHorizontalFreeze ? (sheetCtx.scrollTop ?? 0) : 0)
       const line = shell.querySelector<HTMLElement>('.fortune-change-size-line')
       const handle = shell.querySelector<HTMLElement>('.fortune-rows-change-size')
-      if (line) line.style.top = `${domEdge - 3}px`
-      if (handle) handle.style.top = `${domEdge - 4}px`
+      if (line) {
+        line.style.top = `${domEdge - 3}px`
+      }
+      if (handle) {
+        handle.style.top = `${domEdge - 4}px`
+      }
     }
   }
 }
@@ -216,12 +248,23 @@ const frameDarkModeByCanvas = new WeakMap<Canvas, boolean>()
 function isWorksheetCanvas(canvas: HTMLCanvasElement) {
   if (canvas.isConnected) {
     const cached = worksheetCanvasCache.get(canvas)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      return cached
+    }
   }
-  const result = canvas.classList.contains('fortune-sheet-canvas')
-    && canvas.closest('.excel-editor-shell') !== null
+  if (!canvas.classList.contains('fortune-sheet-canvas')) {
+    if (canvas.isConnected) {
+      worksheetCanvasCache.set(canvas, false)
+    }
+    return false
+  }
+  const shell = canvas.closest<HTMLElement>('.excel-editor-shell')
+  const result = shell !== null
   if (canvas.isConnected) {
     worksheetCanvasCache.set(canvas, result)
+    if (shell) {
+      shellByCanvas.set(canvas, shell)
+    }
   }
   return result
 }

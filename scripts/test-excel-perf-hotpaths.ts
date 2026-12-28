@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import {
   applyExcelFontColorToSelection,
   excelSelectionUsesFontColor,
@@ -40,6 +41,115 @@ test('ExcelEditor keeps onOp stable via watchInitialEditsRef instead of state to
   assert.match(src, /watchInitialEditsRef\.current = false/)
   assert.match(src, /if \(!watchInitialEditsRef\.current \|\| !suppressDirtyRef\.current\) return/)
   assert.match(src, /onOp=\{handleInitialOperations\}/)
+  assert.match(src, /const shouldWatchInitialOperations = useCallback\(\s*\(\) => watchInitialEditsRef\.current && suppressDirtyRef\.current,\s*\[\],?\s*\)/)
+  assert.match(src, /shouldEmitOp=\{shouldWatchInitialOperations\}/)
+})
+
+test('@fortune-sheet/react ESM and CJS gate patchToOp via shouldEmitOp, bound undoList FIFO, and rAF-coalesce mousemove', () => {
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    assert.match(src, /var _excluded = \["onChange", "onOp", "shouldEmitOp", "data"\];/)
+    assert.match(src, /if \(onOp && \(!shouldEmitOp \|\| shouldEmitOp\(\)\)\)/)
+    assert.match(src, /shouldProcessMouseMoveInContext/)
+    assert.match(src, /pendingMouseMoveRef\.current = \{/)
+    assert.match(src, /cancelAnimationFrame\(mouseMoveRafRef\.current\)/)
+    assert.match(src, /trimBoundedUndoList\(globalCache\.current\.undoList\)/)
+
+    // Extract and run the real trimBoundedUndoList implementation from the bundle
+    const trimBlockMatch = src.match(
+      /var MAX_UNDO_STEPS = \d+;[\s\S]*?function trimBoundedUndoList\(undoList\) \{[\s\S]*?\n\}/,
+    )
+    assert.ok(trimBlockMatch, `${rel}: trimBoundedUndoList block not found`)
+    const sandbox: Record<string, unknown> = {}
+    vm.runInNewContext(
+      `${trimBlockMatch[0]}\nthis.trimBoundedUndoList = trimBoundedUndoList;\nthis.MAX_UNDO_STEPS = MAX_UNDO_STEPS;\nthis.MAX_UNDO_PATCHES = MAX_UNDO_PATCHES;`,
+      sandbox,
+    )
+    const trimBoundedUndoList = sandbox.trimBoundedUndoList as (
+      list: Array<{ id: number; patches: unknown[]; inversePatches: unknown[] }>,
+    ) => void
+    const maxSteps = sandbox.MAX_UNDO_STEPS as number
+    const maxPatches = sandbox.MAX_UNDO_PATCHES as number
+    assert.equal(maxSteps, 100)
+    assert.equal(maxPatches, 200000)
+
+    // 1. Step count cap: 150 steps -> FIFO trim to 100, keeping steps 50..149
+    const stepList: Array<{ id: number; patches: unknown[]; inversePatches: unknown[] }> = []
+    for (let i = 0; i < 150; i += 1) {
+      stepList.push({ id: i, patches: [i], inversePatches: [i] })
+      trimBoundedUndoList(stepList)
+    }
+    assert.equal(stepList.length, 100, `${rel}: undoList must cap at MAX_UNDO_STEPS`)
+    assert.equal(stepList[0].id, 50, `${rel}: oldest steps must be evicted FIFO`)
+    assert.equal(stepList[stepList.length - 1].id, 149, `${rel}: newest step must be retained`)
+
+    // 2. Patch count cap: 25 steps of 20,000 patches each -> capped at <= 200,000 patches (10 steps)
+    const patchList: Array<{ id: number; patches: unknown[]; inversePatches: unknown[] }> = []
+    const bigPatches = new Array(10000)
+    for (let i = 0; i < 25; i += 1) {
+      patchList.push({ id: i, patches: bigPatches, inversePatches: bigPatches })
+      trimBoundedUndoList(patchList)
+    }
+    assert.equal(patchList.length, 10, `${rel}: undoList must cap total patches at MAX_UNDO_PATCHES`)
+    assert.equal(patchList[0].id, 15)
+    assert.equal(patchList[patchList.length - 1].id, 24)
+
+    // 3. Single oversized paste (> MAX_UNDO_PATCHES) still retains latest 1 step
+    const hugeList: Array<{ id: number; patches: unknown[]; inversePatches: unknown[] }> = [
+      { id: 1, patches: [1], inversePatches: [1] },
+      { id: 2, patches: new Array(150000), inversePatches: new Array(150000) },
+    ]
+    trimBoundedUndoList(hugeList)
+    assert.equal(hugeList.length, 1, `${rel}: must always keep at least the latest 1 undo step`)
+    assert.equal(hugeList[0].id, 2)
+
+    // 4. Runtime check of emitOp gating extracted from the bundle
+    const emitBlockMatch = src.match(
+      /var emitOp = (?:React\.)?useCallback\((function \(ctx, patches, options\) \{[\s\S]*?\}), \[onOp, shouldEmitOp\]\);/,
+    )
+    assert.ok(emitBlockMatch, `${rel}: emitOp block not found`)
+    let patchToOpCalls = 0
+    let onOpCalls = 0
+    let gateEnabled = false
+    const emitSandbox: Record<string, unknown> = {
+      onOp: () => {
+        onOpCalls += 1
+      },
+      shouldEmitOp: () => gateEnabled,
+      patchToOp: () => {
+        patchToOpCalls += 1
+        return [{ op: 'replace', id: 's1', path: ['data', 0, 0], value: 1 }]
+      },
+      core: {
+        patchToOp: () => {
+          patchToOpCalls += 1
+          return [{ op: 'replace', id: 's1', path: ['data', 0, 0], value: 1 }]
+        },
+      },
+    }
+    const emitFn = vm.runInNewContext(`(${emitBlockMatch[1]})`, emitSandbox) as (
+      ctx: unknown,
+      patches: unknown[],
+      options: unknown,
+    ) => void
+
+    emitFn({}, [{ op: 'replace' }], {})
+    assert.equal(patchToOpCalls, 0, `${rel}: shouldEmitOp() === false must skip patchToOp completely`)
+    assert.equal(onOpCalls, 0, `${rel}: shouldEmitOp() === false must skip onOp completely`)
+
+    gateEnabled = true
+    emitFn({}, [{ op: 'replace' }], {})
+    assert.equal(patchToOpCalls, 1, `${rel}: shouldEmitOp() === true must invoke patchToOp`)
+    assert.equal(onOpCalls, 1, `${rel}: shouldEmitOp() === true must invoke onOp`)
+
+    emitSandbox.shouldEmitOp = undefined
+    emitFn({}, [{ op: 'replace' }], {})
+    assert.equal(patchToOpCalls, 2, `${rel}: omitted shouldEmitOp must preserve backward compatibility`)
+    assert.equal(onOpCalls, 2)
+  }
 })
 
 test('excel-color hoists api.getSheet() to 1 call across check + apply and preserves inlineStr runs', () => {

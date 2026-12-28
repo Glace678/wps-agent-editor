@@ -1348,6 +1348,11 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     scheduleDirtyCheck()
   }, [applyGuardState, cancelPendingAgentEcho, filePath, readGuardState, reloadToken, scheduleDirtyCheck])
 
+  const shouldWatchInitialOperations = useCallback(
+    () => watchInitialEditsRef.current && suppressDirtyRef.current,
+    [],
+  )
+
   const handleInitialOperations = useCallback((operations: Op[]) => {
     if (!watchInitialEditsRef.current || !suppressDirtyRef.current) return
     if (!isLoadedExcelWorkbookCurrent(
@@ -1700,6 +1705,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           devicePixelRatio={devicePixelRatio}
           cellContextMenu={EXCEL_CELL_CONTEXT_MENU}
           onChange={handleChange}
+          shouldEmitOp={shouldWatchInitialOperations}
           onOp={handleInitialOperations}
           lang={workbookLanguage}
           defaultFontSize={DEFAULT_SPREADSHEET_FONT_SIZE}
