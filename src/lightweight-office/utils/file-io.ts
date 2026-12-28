@@ -423,40 +423,99 @@ export async function prepareCurrentPresentation(
   return buffer
 }
 
+/**
+ * Default file-size threshold above which spreadsheet Worker transfers bypass
+ * `preparedFileCache` (`{ skipCache: true }`) to avoid holding two large copies
+ * in memory at once.
+ */
+export const DEFAULT_LARGE_SPREADSHEET_TRANSFER_BYTES = 2 * 1024 * 1024
+
+export interface ReadSpreadsheetTransferableOptions {
+  knownSizeBytes?: number
+  largeFileThresholdBytes?: number
+}
+
+function getPreparedEntryBackingBuffer(value: unknown): ArrayBufferLike | null {
+  if (value instanceof ArrayBuffer) {
+    return value
+  }
+  if (value instanceof Uint8Array) {
+    return value.buffer
+  }
+  if (typeof value === 'object' && value !== null && 'bytes' in value) {
+    const entryBytes = (value as { bytes: unknown }).bytes
+    if (entryBytes instanceof Uint8Array) {
+      return entryBytes.buffer
+    }
+  }
+  return null
+}
+
+/**
+ * Returns true if `buffer` is currently the backing ArrayBuffer of any entry in
+ * `preparedFileCache`. Transferring such a buffer to a Web Worker would detach
+ * the cached entry (`byteLength === 0`).
+ */
+export function isPreparedFileCacheBuffer(buffer: ArrayBuffer): boolean {
+  for (const entry of preparedFileCache.values()) {
+    if (getPreparedEntryBackingBuffer(entry.value) === buffer) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Runtime ownership guard: refuses to transfer an `ArrayBuffer` that is still
+ * shared with `preparedFileCache`.
+ */
+export function assertTransferableBufferNotCached(buffer: ArrayBuffer): void {
+  if (isPreparedFileCacheBuffer(buffer)) {
+    throw new Error('Refusing to transfer a shared ArrayBuffer owned by preparedFileCache')
+  }
+}
+
 /** 零拷贝读取电子表格字节视图；CSV 走原始文件读取，其余经由 prepareSpreadsheet 并以 Uint8Array 视图缓存 */
 export async function readSpreadsheetBytes(
   filePath: string,
   options?: ReadFileOptions,
 ): Promise<Uint8Array> {
   const extension = getExtension(filePath)
-  if (extension === 'csv') return readFileBytes(filePath, options)
+  if (extension === 'csv') {
+    return readFileBytes(filePath, options)
+  }
   const clone = options?.clone === true
+  const skipCache = options?.skipCache === true
   const key = preparedCacheKey('spreadsheet', filePath)
-  if (preparedFileCache.has(key)) {
+  if (!skipCache && preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<Uint8Array>(key, stat)
     if (cached) {
-      return clone
-        ? cached.slice()
-        : new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength)
+      if (clone) {
+        return cached.slice()
+      }
+      return new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength)
     }
   }
   const epoch = invalidationEpoch
-  const statBefore = await tryStatFile(filePath)
+  const statBefore = skipCache ? null : await tryStatFile(filePath)
   const bytes = toUint8Array(await desktopApi.documents.prepareSpreadsheet(filePath))
-  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
-  const budget = currentPreparedCacheBudget()
-  if (
-    epoch === invalidationEpoch
-    && hasConsistentStat(statBefore, statAfter)
-    && bytes.byteLength > 0
-    && bytes.byteLength <= budget.maxEntryBytes
-  ) {
-    putPreparedEntry(key, filePath, statAfter, bytes.byteLength, bytes)
+  if (!skipCache) {
+    const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
+    const budget = currentPreparedCacheBudget()
+    if (
+      epoch === invalidationEpoch
+      && hasConsistentStat(statBefore, statAfter)
+      && bytes.byteLength > 0
+      && bytes.byteLength <= budget.maxEntryBytes
+    ) {
+      putPreparedEntry(key, filePath, statAfter, bytes.byteLength, bytes)
+    }
   }
-  return clone
-    ? bytes.slice()
-    : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (clone) {
+    return bytes.slice()
+  }
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
 /** Read XLSX directly or convert XLS/ODS through an available system Office suite. */
@@ -466,6 +525,30 @@ export async function readSpreadsheetBuffer(
 ): Promise<ArrayBuffer> {
   const bytes = await readSpreadsheetBytes(filePath, options)
   return toArrayBuffer(bytes)
+}
+
+/**
+ * Read a spreadsheet into an exclusively owned `ArrayBuffer` safe for
+ * `Worker.postMessage(..., [buffer])` transfer:
+ * - Small/medium files reuse `preparedFileCache` and clone a fresh transferable copy (`{ clone: true }`).
+ * - Large files bypass `preparedFileCache` (`{ skipCache: true }`) to avoid double residency.
+ */
+export async function readSpreadsheetTransferableBuffer(
+  filePath: string,
+  options?: ReadSpreadsheetTransferableOptions,
+): Promise<ArrayBuffer> {
+  const budget = currentPreparedCacheBudget()
+  const configuredThreshold = options?.largeFileThresholdBytes ?? DEFAULT_LARGE_SPREADSHEET_TRANSFER_BYTES
+  const effectiveThreshold = Math.min(Math.max(0, configuredThreshold), budget.maxEntryBytes)
+  const knownSize = options?.knownSizeBytes
+  const shouldSkipCache = typeof knownSize === 'number'
+    && Number.isFinite(knownSize)
+    && knownSize > effectiveThreshold
+  const buffer = shouldSkipCache
+    ? await readSpreadsheetBuffer(filePath, { skipCache: true })
+    : await readSpreadsheetBuffer(filePath, { clone: true })
+  assertTransferableBufferNotCached(buffer)
+  return buffer
 }
 
 /** 读取文件为 ArrayBuffer（主进程已改为二进制传输，不再走 base64） */
@@ -483,33 +566,38 @@ export async function readFileBytes(
   options?: ReadFileOptions,
 ): Promise<Uint8Array> {
   const clone = options?.clone === true
+  const skipCache = options?.skipCache === true
   const key = preparedCacheKey('binary', filePath)
-  if (preparedFileCache.has(key)) {
+  if (!skipCache && preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<Uint8Array>(key, stat)
     if (cached) {
-      return clone
-        ? cached.slice()
-        : new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength)
+      if (clone) {
+        return cached.slice()
+      }
+      return new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength)
     }
   }
   const epoch = invalidationEpoch
-  const statBefore = await tryStatFile(filePath)
+  const statBefore = skipCache ? null : await tryStatFile(filePath)
   const bytes = toUint8Array(await desktopApi.documents.readFile(filePath))
-  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
-  const budget = currentPreparedCacheBudget()
-  if (
-    epoch === invalidationEpoch
-    && hasConsistentStat(statBefore, statAfter)
-    && bytes.byteLength === statAfter.size
-    && bytes.byteLength > 0
-    && bytes.byteLength <= budget.maxEntryBytes
-  ) {
-    putPreparedEntry(key, filePath, statAfter, bytes.byteLength, bytes)
+  if (!skipCache) {
+    const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
+    const budget = currentPreparedCacheBudget()
+    if (
+      epoch === invalidationEpoch
+      && hasConsistentStat(statBefore, statAfter)
+      && bytes.byteLength === statAfter.size
+      && bytes.byteLength > 0
+      && bytes.byteLength <= budget.maxEntryBytes
+    ) {
+      putPreparedEntry(key, filePath, statAfter, bytes.byteLength, bytes)
+    }
   }
-  return clone
-    ? bytes.slice()
-    : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (clone) {
+    return bytes.slice()
+  }
+  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
 export async function saveFileBuffer(

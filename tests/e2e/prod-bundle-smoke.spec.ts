@@ -442,8 +442,35 @@ test('lazy-loads Word, Excel, and PowerPoint editors from production chunks', as
   })
 
   await test.step('Excel (.xlsx)', async () => {
-    await page.goto('/?session=excel')
-    await expect(page.locator('.fortune-sheet-overlay').first()).toBeVisible({ timeout: 30_000 })
+    const xlsxWorkerResponses: Array<{ url: string; status: number }> = []
+    const pageErrors: string[] = []
+    const onResponse = (response: { url: () => string; status: () => number }) => {
+      if (/\/assets\/xlsx[.-]worker-[^/]+\.js(?:$|\?)/.test(response.url())) {
+        xlsxWorkerResponses.push({ url: response.url(), status: response.status() })
+      }
+    }
+    const onPageError = (error: Error) => {
+      pageErrors.push(error.message)
+    }
+    page.on('response', onResponse)
+    page.on('pageerror', onPageError)
+    try {
+      await page.goto('/?session=excel')
+      await expect(page.locator('.fortune-sheet-overlay').first()).toBeVisible({ timeout: 30_000 })
+      if (isProdServer) {
+        expect(
+          xlsxWorkerResponses.length,
+          'Excel editor must load its dedicated XLSX worker chunk under production CSP',
+        ).toBeGreaterThan(0)
+        for (const workerResponse of xlsxWorkerResponses) {
+          expect(workerResponse.status).toBe(200)
+        }
+      }
+      expect(pageErrors, `unexpected page errors during Excel worker load: ${pageErrors.join('; ')}`).toEqual([])
+    } finally {
+      page.off('response', onResponse)
+      page.off('pageerror', onPageError)
+    }
   })
 
   await test.step('PowerPoint (.pptx)', async () => {

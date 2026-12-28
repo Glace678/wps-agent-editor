@@ -1,7 +1,7 @@
 import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, RichText as ExcelRichText, Style as ExcelStyle } from 'exceljs'
 import { locale } from '@fortune-sheet/core'
 import type { Cell, Context } from '@fortune-sheet/core'
-import { DEFAULT_OFFICE_FONT_FAMILY } from './system-fonts'
+import { DEFAULT_OFFICE_FONT_FAMILY } from './office-font-defaults'
 
 export type ExtendedExcelColor = Partial<ExcelColor> & {
   auto?: boolean

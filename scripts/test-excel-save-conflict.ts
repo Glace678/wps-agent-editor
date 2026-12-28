@@ -15,6 +15,12 @@ import {
   excelSheetsShareContentReferences,
   fingerprintExcelSheets,
 } from '../src/lightweight-office/utils/excel-dirty'
+import {
+  isXlsxWorkerCancelledError,
+  XlsxWorkerClient,
+  type XlsxWorkerLike,
+} from '../src/lightweight-office/utils/xlsx-worker-client'
+import type { XlsxWorkerRequest, XlsxWorkerResponse } from '../src/lightweight-office/utils/xlsx-worker-protocol'
 import type { FileStatInfo } from '../src/types/generated/FileStatInfo'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -600,6 +606,125 @@ try {
     )
     assert.equal(savePathRef2.current, initialSavePath, 'mid-save tab switch must not mutate savePathRef')
     assert.deepEqual(baselineStatRef2.current, openStat, 'mid-save tab switch must not mutate baselineStatRef')
+  })
+
+  await test('source contract: ExcelEditor uses transferable buffer read, worker import/export, and AbortController cancellation', () => {
+    assert.match(
+      excelSrc,
+      /readSpreadsheetTransferableBuffer\(filePath,\s*\{[\s\S]*?knownSizeBytes:/,
+      'ExcelEditor load must use readSpreadsheetTransferableBuffer with knownSizeBytes',
+    )
+    assert.match(
+      excelSrc,
+      /importXlsxInWorker\(buffer,\s*\{\s*signal:\s*loadAbortController\.signal/,
+      'ExcelEditor load must pass loadAbortController.signal to importXlsxInWorker',
+    )
+    assert.match(
+      excelSrc,
+      /loadAbortController\.abort\(\)[\s\S]*?activeSaveAbortRef\.current\?\.abort\(\)/,
+      'ExcelEditor load cleanup must abort both in-flight load and in-flight save workers',
+    )
+    assert.match(
+      excelSrc,
+      /exportXlsxInWorker\(snapshot,\s*\{[\s\S]*?signal:\s*saveAbortController\.signal/,
+      'ExcelEditor save must pass saveAbortController.signal to exportXlsxInWorker',
+    )
+  })
+
+  await test('aborting worker export mid-serialization terminates worker, blocks disk write, and keeps saveChain reusable', async () => {
+    interface SaveMockWorker {
+      worker: XlsxWorkerLike
+      terminated: boolean
+      requests: XlsxWorkerRequest[]
+      emitResponse: (response: XlsxWorkerResponse) => void
+    }
+    const spawned: SaveMockWorker[] = []
+    const client = new XlsxWorkerClient({
+      createWorker: () => {
+        const messageListeners = new Set<(event: MessageEvent<unknown>) => void>()
+        const record: SaveMockWorker = {
+          terminated: false,
+          requests: [],
+          emitResponse(response) {
+            for (const listener of [...messageListeners]) {
+              listener({ data: response } as MessageEvent<unknown>)
+            }
+          },
+          worker: {
+            postMessage(message: unknown) {
+              record.requests.push(message as XlsxWorkerRequest)
+            },
+            terminate() {
+              record.terminated = true
+            },
+            addEventListener(type: string, listener: unknown) {
+              if (type === 'message') {
+                messageListeners.add(listener as (event: MessageEvent<unknown>) => void)
+              }
+            },
+            removeEventListener(type: string, listener: unknown) {
+              if (type === 'message') {
+                messageListeners.delete(listener as (event: MessageEvent<unknown>) => void)
+              }
+            },
+          },
+        }
+        spawned.push(record)
+        return record.worker
+      },
+      idleTtlMs: 60_000,
+      defaultTimeoutMs: 5_000,
+    })
+
+    const targetPath = path.join(tmpDir, 'aborted-save.xlsx')
+    let writeCalls = 0
+    let saveChain = Promise.resolve()
+
+    const enqueueSave = (signal: AbortSignal, sheets: FakeSheet[]): Promise<void> => {
+      const save = saveChain.then(async () => {
+        const buffer = await client.exportXlsx(sheets as unknown as never[], { signal })
+        if (signal.aborted) {
+          throw new Error('cancelled')
+        }
+        writeCalls += 1
+        fs.writeFileSync(targetPath, Buffer.from(buffer))
+      })
+      saveChain = save.catch(() => undefined)
+      return save
+    }
+
+    // First save aborted mid-serialization (e.g. tab switch or conflict reload).
+    const abort1 = new AbortController()
+    const save1 = enqueueSave(abort1.signal, makeSheet('stale-snapshot'))
+    await Promise.resolve()
+    assert.equal(spawned.length, 1)
+    assert.equal(spawned[0].requests.length, 1)
+
+    abort1.abort()
+    await assert.rejects(
+      save1,
+      (err: unknown) => isXlsxWorkerCancelledError(err),
+    )
+    assert.equal(spawned[0].terminated, true, 'aborting export must terminate the worker immediately')
+    assert.equal(writeCalls, 0, 'aborted export must never reach saveFileBuffer / disk write')
+    assert.equal(fs.existsSync(targetPath), false, 'target file must not be created on cancelled save')
+
+    // Subsequent save on reset saveChain must spawn a clean worker and succeed.
+    const abort2 = new AbortController()
+    const save2 = enqueueSave(abort2.signal, makeSheet('fresh-snapshot'))
+    await Promise.resolve()
+    assert.equal(spawned.length, 2, 'follow-up save must spawn a fresh worker')
+    const exportedBytes = new TextEncoder().encode('PK-fresh-xlsx').buffer
+    spawned[1].emitResponse({
+      requestId: spawned[1].requests[0].requestId,
+      ok: true,
+      type: 'exportXlsx',
+      result: exportedBytes,
+    })
+    await save2
+    assert.equal(writeCalls, 1)
+    assert.equal(fs.readFileSync(targetPath, 'utf8'), 'PK-fresh-xlsx')
+    client.dispose()
   })
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })

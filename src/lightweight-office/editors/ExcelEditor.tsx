@@ -13,7 +13,7 @@ import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.stor
 import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
 import { isExcelWorkbookEditingCell, parseA1Ref } from '../agent/excel-document-ops'
-import { getExtension, readSpreadsheetBuffer, saveFileBuffer } from '../utils/file-io'
+import { getExtension, readSpreadsheetBuffer, readSpreadsheetTransferableBuffer, saveFileBuffer } from '../utils/file-io'
 import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
@@ -33,14 +33,14 @@ import {
   type LoadedExcelWorkbook,
 } from '../utils/excel-workbook-identity'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
+import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-cell-formats'
+import { csvBufferToSheets, sheetsToCsvBuffer } from '../utils/xlsx-csv'
+import type { XlsxWorkbookMetadata } from '../utils/xlsx-defined-names'
 import {
-  DEFAULT_SPREADSHEET_FONT_SIZE,
-  csvBufferToSheets,
-  sheetsToCsvBuffer,
-  sheetsToXlsxBuffer,
-  xlsxBufferToSheetsWithMetadata,
-  type XlsxWorkbookMetadata,
-} from '../utils/xlsx-convert'
+  exportXlsxInWorker,
+  importXlsxInWorker,
+  isXlsxWorkerCancelledError,
+} from '../utils/xlsx-worker-client'
 import {
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
@@ -544,6 +544,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const readyRef = useRef(false)
   const loadGenerationRef = useRef(0)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
+  const activeSaveAbortRef = useRef<AbortController | null>(null)
   /** Ignore Fortune churn until the workbook has settled after open. */
   const suppressDirtyRef = useRef(true)
   /** Content fingerprint of the last saved / loaded workbook (not UI selection). */
@@ -734,6 +735,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
 
   useEffect(() => {
     let cancelled = false
+    const loadAbortController = new AbortController()
     loadedWorkbookRef.current = null
     setLoadedWorkbook(null)
     setLoadError(null)
@@ -768,25 +770,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
 
     async function load() {
       try {
-        // On a cold miss, overlap `stat` and `readSpreadsheetBuffer` IPCs in
-        // parallel. When a cached workbook exists, `stat` first so a valid hit
-        // skips reading and parsing the file completely.
         const mayHitCache = reloadToken === 0 && hasCachedWorkbookSheets(filePath)
-        let openStat
-        let prefetchedBuffer: ArrayBuffer | null = null
-        if (mayHitCache) {
-          openStat = await desktopApi.files.stat(filePath)
-        } else {
-          ;[openStat, prefetchedBuffer] = await Promise.all([
-            desktopApi.files.stat(filePath),
-            readSpreadsheetBuffer(filePath),
-          ])
-        }
-        if (cancelled) {
-          prefetchedBuffer = null
+        const openStat = await desktopApi.files.stat(filePath)
+        if (cancelled || loadAbortController.signal.aborted) {
           return
         }
-        if (openStat.exists) baselineStatRef.current = openStat
+        if (openStat.exists) {
+          baselineStatRef.current = openStat
+        }
 
         const cachedHit = mayHitCache && openStat.exists
           ? getCachedWorkbookEntry(filePath, openStat)
@@ -796,15 +787,17 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         let chartCount = 0
         let loadedWorkbookMetadata: XlsxWorkbookMetadata | undefined
         if (cachedHit) {
-          prefetchedBuffer = null
           loaded = cachedHit.sheets
           provisionalFingerprint = cachedHit.fingerprint ?? fingerprintExcelSheets(loaded)
           chartCount = cachedHit.unsupportedChartCount ?? (cachedHit.hasUnsupportedCharts ? 1 : 0)
           loadedWorkbookMetadata = cachedHit.workbookMetadata
         } else {
-          let buffer: ArrayBuffer | null = prefetchedBuffer ?? await readSpreadsheetBuffer(filePath)
-          prefetchedBuffer = null
-          if (cancelled) {
+          let buffer: ArrayBuffer | null = sourceExtension === 'csv'
+            ? await readSpreadsheetBuffer(filePath)
+            : await readSpreadsheetTransferableBuffer(filePath, {
+                knownSizeBytes: openStat.exists ? openStat.size : undefined,
+              })
+          if (cancelled || loadAbortController.signal.aborted) {
             buffer = null
             return
           }
@@ -812,7 +805,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
             if (sourceExtension === 'csv') {
               loaded = csvBufferToSheets(buffer)
             } else {
-              const imported = await xlsxBufferToSheetsWithMetadata(buffer)
+              const imported = await importXlsxInWorker(buffer, {
+                signal: loadAbortController.signal,
+              })
               loaded = imported.sheets
               chartCount = imported.unsupportedChartCount
               loadedWorkbookMetadata = imported.workbookMetadata
@@ -822,7 +817,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           }
           // The parse await can span a file switch; discard a stale result so it
           // cannot overwrite the newly requested workbook / baseline / state.
-          if (cancelled) return
+          if (cancelled || loadAbortController.signal.aborted) {
+            return
+          }
           provisionalFingerprint = fingerprintExcelSheets(loaded)
           if (openStat.exists) {
             setCachedWorkbookSheets(filePath, openStat, loaded, provisionalFingerprint, {
@@ -847,17 +844,21 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         loadedWorkbookRef.current = nextWorkbook
         setLoadedWorkbook(nextWorkbook)
       } catch (err) {
-        console.error('[ExcelEditor] 加载错误:', err)
-        if (!cancelled) {
-          rejectPendingConflictReload(pendingConflictReloadRef, filePath, err)
-          setLoadError(AppError.from(err))
+        if (cancelled || loadAbortController.signal.aborted || isXlsxWorkerCancelledError(err)) {
+          return
         }
+        console.error('[ExcelEditor] 加载错误:', err)
+        rejectPendingConflictReload(pendingConflictReloadRef, filePath, err)
+        setLoadError(AppError.from(err))
       }
     }
 
     load()
     return () => {
       cancelled = true
+      loadAbortController.abort()
+      activeSaveAbortRef.current?.abort()
+      activeSaveAbortRef.current = null
       loadGenerationRef.current += 1
       loadedWorkbookRef.current = null
       sheetsRef.current = []
@@ -1000,6 +1001,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       }
       if (!isCurrent()) throw new Error(t('errors.cancelled'))
       if (decision === 'reload') {
+        activeSaveAbortRef.current?.abort()
+        activeSaveAbortRef.current = null
         const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
         cancelPendingDirtyCheck()
         setReloadToken((value) => value + 1)
@@ -1045,15 +1048,29 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (!confirmed || !isCurrent()) throw new Error(t('errors.cancelled'))
       }
       const writtenFingerprint = fingerprintExcelSheets(snapshot)
-      let buffer: ArrayBuffer | null = isCsvTarget
-        ? sheetsToCsvBuffer(snapshot)
-        : await sheetsToXlsxBuffer(
-            snapshot,
-            workbookMetadataRef.current
-              ? { workbookMetadata: workbookMetadataRef.current }
-              : undefined,
-          )
-      if (!isCurrent()) {
+      const saveAbortController = new AbortController()
+      activeSaveAbortRef.current = saveAbortController
+      let buffer: ArrayBuffer | null = null
+      try {
+        if (isCsvTarget) {
+          buffer = sheetsToCsvBuffer(snapshot)
+        } else {
+          buffer = await exportXlsxInWorker(snapshot, {
+            ...(workbookMetadataRef.current ? { workbookMetadata: workbookMetadataRef.current } : {}),
+            signal: saveAbortController.signal,
+          })
+        }
+      } catch (serializeError) {
+        if (isXlsxWorkerCancelledError(serializeError)) {
+          throw new Error(t('errors.cancelled'))
+        }
+        throw serializeError
+      } finally {
+        if (activeSaveAbortRef.current === saveAbortController) {
+          activeSaveAbortRef.current = null
+        }
+      }
+      if (saveAbortController.signal.aborted || !isCurrent() || !buffer) {
         buffer = null
         throw new Error(t('errors.cancelled'))
       }
