@@ -343,6 +343,10 @@ async function testPdfViewerSearchRefreshOnRotationAndReorder(): Promise<void> {
               encrypted: false,
               hasSignatures: false,
               canAnnotate: true,
+              canEdit: true,
+              canAssemble: true,
+              canPrint: true,
+              canCopy: true,
               needsPassword: false,
               pages: currentPages.map((p) => ({ ...p })),
             }
