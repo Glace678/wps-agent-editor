@@ -18,7 +18,7 @@ import type {
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { batchReplaceText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
-import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
@@ -28,7 +28,8 @@ import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
 import { rotateResizeCorner } from '../src/lightweight-office/pdf/pdf-coordinates'
 import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraphs'
 import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
-import { createCachedFontReader } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
+import { createPdfWorkerTextFontHelpers } from '../src/lightweight-office/editors/use-pdf-worker-fonts'
 import {
   createPdfBridgeAdapter,
   replacePdfBridgeText,
@@ -1673,6 +1674,411 @@ async function verifyPdfBatchReplaceAndSaveQueue(): Promise<void> {
   assert.deepEqual(order, ['save:start', 'save:end', 'ai:insert'])
 }
 
+async function verifyPdfBatchFontRetryAndEmptyDelete(): Promise<void> {
+  const customFaceA: SystemFontFace = {
+    ...PDF_BASE_FONT,
+    fontId: 'sys:CustomA',
+    familyName: 'CustomA',
+    displayName: 'CustomA',
+    faceName: 'CustomA',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+  }
+  const customFaceB: SystemFontFace = {
+    ...PDF_BASE_FONT,
+    fontId: 'sys:CustomB',
+    familyName: 'CustomB',
+    displayName: 'CustomB',
+    faceName: 'CustomB',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+  }
+  const auxFaceBold: SystemFontFace = {
+    ...PDF_BASE_FONT,
+    fontId: 'sys:CustomAuxBold',
+    familyName: 'CustomAuxBold',
+    displayName: 'CustomAuxBold',
+    faceName: 'CustomAuxBold',
+    faceIndex: 0,
+    weight: 700,
+    style: 'normal',
+  }
+
+  const transferBatchSteps = (steps: PdfBatchReplaceStep[]): PdfBatchReplaceStep[] => {
+    const seen = new Set<ArrayBuffer>()
+    const transfer: Transferable[] = []
+    for (const step of steps) {
+      if (step.kind === 'delete') continue
+      if (step.fontData && !seen.has(step.fontData)) {
+        seen.add(step.fontData)
+        transfer.push(step.fontData)
+      }
+      if (step.auxFonts) {
+        for (const aux of step.auxFonts) {
+          if (aux.data && !seen.has(aux.data)) {
+            seen.add(aux.data)
+            transfer.push(aux.data)
+          }
+        }
+      }
+    }
+    return structuredClone(steps, { transfer })
+  }
+
+  // Case A: Empty-string body deletion must NOT mark the custom font as installed,
+  // so a subsequent non-empty replacement with the same font sends valid fontData on first attempt.
+  {
+    const workerInstalled = new Set<string>()
+    const dispatchedBatches: PdfBatchReplaceStep[][] = []
+    const fontTransfer = createWorkerFontTransfer(async (fontId) => Uint8Array.from([fontId.length, 1, 2, 3]))
+    const fontHelpers = createPdfWorkerTextFontHelpers(fontTransfer, () => [])
+    const pageLayers = new Map<number, PdfTextLayer>([
+      [0, {
+        pageIndex: 0,
+        lines: [],
+        images: [],
+        paragraphs: [
+          {
+            text: 'DELETE_ME',
+            x: 0.1,
+            y: 0.2,
+            width: 0.4,
+            height: 0.05,
+            fontSize: 12,
+            fontFamily: 'CustomA',
+            lines: [{ text: 'DELETE_ME', x: 0.1, y: 0.2, width: 0.4, height: 0.05 }],
+          },
+          {
+            text: 'KEEP_AND_REPLACE',
+            x: 0.1,
+            y: 0.4,
+            width: 0.5,
+            height: 0.05,
+            fontSize: 12,
+            fontFamily: 'CustomA',
+            lines: [{ text: 'KEEP_AND_REPLACE', x: 0.1, y: 0.4, width: 0.5, height: 0.05 }],
+          },
+        ],
+      }],
+    ])
+    const mockClient = {
+      async extractText() { return 'DELETE_ME\nKEEP_AND_REPLACE' },
+      async loadTextLayer(pageIndex: number) {
+        return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] }
+      },
+      invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+        const cloned = transferBatchSteps(steps)
+        dispatchedBatches.push(cloned)
+        for (const step of cloned) {
+          if (step.kind === 'delete') continue
+          if (step.kind === 'body' && step.annotation.text.length === 0) continue
+          const fontId = step.annotation.font.fontId
+          if (!fontId.startsWith('builtin:')) {
+            if (step.fontData) {
+              workerInstalled.add(fontId)
+            } else if (!workerInstalled.has(fontId)) {
+              throw new PdfWorkerError('font-data-required', `Font ${fontId} not installed`)
+            }
+          }
+        }
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+      },
+      async undo(): Promise<PdfMutationResult> {
+        return { annotations: [], canUndo: false, canRedo: true, dirty: false }
+      },
+    }
+    const pages = [{ index: 0, width: 300, height: 400 }]
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: '/mock/empty-delete.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef: { current: mockClient as never },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef: { current: 0 },
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set<number>() },
+      forcedRerenderRef: { current: new Set<number>() },
+      textLayersRef: { current: new Map<number, PdfTextLayer>() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [customFaceA, PDF_BASE_FONT],
+      selectFontFace: () => customFaceA,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: fontHelpers.withWorkerTextFonts,
+      withWorkerBatchTextFonts: fontHelpers.withWorkerBatchTextFonts,
+    }))
+
+    const deleteRes = await adapter.replaceText!('DELETE_ME', '', false)
+    assert.equal(deleteRes.success, true)
+    assert.equal(workerInstalled.has('sys:CustomA'), false, 'worker must not install font on empty-string body deletion')
+    assert.equal(dispatchedBatches.length, 1)
+    assert.equal(dispatchedBatches[0]![0]!.kind, 'body')
+    if (dispatchedBatches[0]![0]!.kind === 'body') {
+      assert.equal(dispatchedBatches[0]![0]!.fontData, undefined, 'empty-string body deletion must not send fontData')
+    }
+
+    const replaceRes = await adapter.replaceText!('KEEP_AND_REPLACE', 'UPDATED_TEXT', false)
+    assert.equal(replaceRes.success, true)
+    assert.equal(dispatchedBatches.length, 2, 'follow-up same-font replacement must succeed on first attempt without retry')
+    const secondStep = dispatchedBatches[1]![0]!
+    assert.equal(secondStep.kind, 'body')
+    if (secondStep.kind === 'body') {
+      assert.ok(secondStep.fontData instanceof ArrayBuffer && secondStep.fontData.byteLength > 0, 'follow-up replacement must carry fontData on first attempt')
+    }
+    assert.equal(workerInstalled.has('sys:CustomA'), true)
+  }
+
+  // Case B: Primary batch path (withWorkerBatchTextFonts) with multi-step font-data-required retry,
+  // detached ArrayBuffers on first attempt, aux font attachment, and single editEpochRef increment.
+  {
+    const workerInstalled = new Set<string>()
+    const dispatchedBatches: PdfBatchReplaceStep[][] = []
+    let fontReadCount = 0
+    const fontTransfer = createWorkerFontTransfer(async (fontId) => {
+      fontReadCount += 1
+      return Uint8Array.from([fontId.length, fontReadCount, 5, 6])
+    })
+    const fontHelpers = createPdfWorkerTextFontHelpers(fontTransfer, (record) => (
+      record.id === 'annot-batch-retry'
+        ? [{ fontId: auxFaceBold.fontId, familyName: auxFaceBold.familyName, faceIndex: 0, weight: 700, style: 'normal' }]
+        : []
+    ))
+    const existingAnnot: PdfTextAnnotationRecord = {
+      id: 'annot-batch-retry',
+      type: 'text',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.08 },
+      text: 'BatchTarget note',
+      font: { fontId: 'sys:CustomA', familyName: 'CustomA', faceIndex: 0, weight: 400, style: 'normal' },
+      fontSize: 12,
+      underline: false,
+      color: '#000000',
+    }
+    const pageLayers = new Map<number, PdfTextLayer>([
+      [0, {
+        pageIndex: 0,
+        lines: [],
+        images: [],
+        paragraphs: [
+          {
+            text: 'BatchTarget body 1',
+            x: 0.1,
+            y: 0.3,
+            width: 0.5,
+            height: 0.06,
+            fontSize: 12,
+            fontFamily: 'CustomB',
+            lines: [{ text: 'BatchTarget body 1', x: 0.1, y: 0.3, width: 0.5, height: 0.06 }],
+          },
+          {
+            text: 'BatchTarget body 2',
+            x: 0.1,
+            y: 0.5,
+            width: 0.5,
+            height: 0.06,
+            fontSize: 12,
+            fontFamily: 'CustomA',
+            lines: [{ text: 'BatchTarget body 2', x: 0.1, y: 0.5, width: 0.5, height: 0.06 }],
+          },
+        ],
+      }],
+    ])
+    const mockClient = {
+      async extractText() { return 'BatchTarget note\nBatchTarget body 1\nBatchTarget body 2' },
+      async loadTextLayer(pageIndex: number) {
+        return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] }
+      },
+      invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+        const cloned = transferBatchSteps(steps)
+        dispatchedBatches.push(cloned)
+        for (const step of cloned) {
+          if (step.kind === 'delete') continue
+          if (step.kind === 'body' && step.annotation.text.length === 0) continue
+          const fontId = step.annotation.font.fontId
+          if (!fontId.startsWith('builtin:')) {
+            if (step.fontData) {
+              assert.ok(step.fontData.byteLength > 0, 'transferred primary fontData must be non-empty')
+              workerInstalled.add(fontId)
+            } else if (!workerInstalled.has(fontId)) {
+              throw new PdfWorkerError('font-data-required', `Font ${fontId} evicted`)
+            }
+          }
+          if (step.auxFonts) {
+            for (const aux of step.auxFonts) {
+              if (!aux.descriptor.fontId.startsWith('builtin:')) {
+                if (aux.data) {
+                  assert.ok(aux.data.byteLength > 0, 'transferred aux font data must be non-empty')
+                  workerInstalled.add(aux.descriptor.fontId)
+                } else if (!workerInstalled.has(aux.descriptor.fontId)) {
+                  throw new PdfWorkerError('font-data-required', `Aux font ${aux.descriptor.fontId} evicted`)
+                }
+              }
+            }
+          }
+        }
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+      },
+      async undo(): Promise<PdfMutationResult> {
+        return { annotations: [], canUndo: false, canRedo: true, dirty: false }
+      },
+    }
+    // Prime sys:CustomA as installed on client, then simulate worker LRU eviction before the batch.
+    await fontTransfer.withFonts(mockClient, ['sys:CustomA'], async () => {})
+    workerInstalled.clear()
+
+    const editEpochRef = { current: 5 }
+    const pages = [{ index: 0, width: 300, height: 400 }]
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: '/mock/batch-retry.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef: { current: mockClient as never },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [existingAnnot] },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set<number>() },
+      forcedRerenderRef: { current: new Set<number>() },
+      textLayersRef: { current: new Map<number, PdfTextLayer>() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [customFaceB, customFaceA, auxFaceBold, PDF_BASE_FONT],
+      selectFontFace: () => customFaceB,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: fontHelpers.withWorkerTextFonts,
+      withWorkerBatchTextFonts: fontHelpers.withWorkerBatchTextFonts,
+    }))
+
+    const retryRes = await adapter.replaceText!('BatchTarget', 'UpdatedBatch', true)
+    assert.equal(retryRes.success, true, `batch retry must succeed, got error: ${retryRes.error}`)
+    assert.equal(editEpochRef.current, 6, 'editEpochRef must increment once per logical batch even on retry')
+    assert.equal(dispatchedBatches.length, 2, 'must dispatch initial attempt + 1 clean retry')
+    assert.equal(dispatchedBatches[0]!.length, 3)
+    assert.equal(dispatchedBatches[1]!.length, 3, 'retry must send exact step count with no duplicates')
+    // On retry, sys:CustomA is attached once (step 0) and deduplicated on step 2; sys:CustomB on step 1.
+    const retryStep0 = dispatchedBatches[1]![0]!
+    const retryStep1 = dispatchedBatches[1]![1]!
+    const retryStep2 = dispatchedBatches[1]![2]!
+    assert.ok(retryStep0.kind === 'annotation' && retryStep0.fontData instanceof ArrayBuffer && retryStep0.fontData.byteLength > 0)
+    assert.ok(retryStep0.auxFonts?.[0]?.data instanceof ArrayBuffer && retryStep0.auxFonts[0].data.byteLength > 0)
+    assert.ok(retryStep1.kind === 'body' && retryStep1.fontData instanceof ArrayBuffer && retryStep1.fontData.byteLength > 0)
+    assert.ok(retryStep2.kind === 'body' && retryStep2.fontData === undefined, 'shared sys:CustomA must be attached once per retry batch')
+  }
+
+  // Case C (Legacy fallback path with only withWorkerTextFonts):
+  // Multi-step batch retry on font-data-required must not duplicate steps, reuse detached buffers, or drift editEpochRef.
+  {
+    const workerInstalled = new Set<string>()
+    const dispatchedBatches: PdfBatchReplaceStep[][] = []
+    const fontTransfer = createWorkerFontTransfer(async (fontId) => Uint8Array.from([fontId.length, 9, 8, 7]))
+    const existingAnnot: PdfTextAnnotationRecord = {
+      id: 'annot-legacy-retry',
+      type: 'text',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.08 },
+      text: 'Target note',
+      font: { fontId: 'sys:CustomA', familyName: 'CustomA', faceIndex: 0, weight: 400, style: 'normal' },
+      fontSize: 12,
+      underline: false,
+      color: '#000000',
+    }
+    const pageLayers = new Map<number, PdfTextLayer>([
+      [0, {
+        pageIndex: 0,
+        lines: [],
+        images: [],
+        paragraphs: [{
+          text: 'Target body',
+          x: 0.1,
+          y: 0.3,
+          width: 0.5,
+          height: 0.06,
+          fontSize: 12,
+          fontFamily: 'CustomB',
+          lines: [{ text: 'Target body', x: 0.1, y: 0.3, width: 0.5, height: 0.06 }],
+        }],
+      }],
+    ])
+    const mockClient = {
+      async extractText() { return 'Target note\nTarget body' },
+      async loadTextLayer(pageIndex: number) {
+        return pageLayers.get(pageIndex) ?? { pageIndex, lines: [], paragraphs: [], images: [] }
+      },
+      invalidateTextLayer() {},
+      async batchReplaceText(steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> {
+        const cloned = transferBatchSteps(steps)
+        dispatchedBatches.push(cloned)
+        for (const step of cloned) {
+          if (step.kind === 'delete') continue
+          if (step.kind === 'body' && step.annotation.text.length === 0) continue
+          const fontId = step.annotation.font.fontId
+          if (!fontId.startsWith('builtin:')) {
+            if (step.fontData) {
+              workerInstalled.add(fontId)
+            } else if (!workerInstalled.has(fontId)) {
+              throw new PdfWorkerError('font-data-required', `Font ${fontId} evicted`)
+            }
+          }
+        }
+        return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+      },
+      async undo(): Promise<PdfMutationResult> {
+        return { annotations: [], canUndo: false, canRedo: true, dirty: false }
+      },
+    }
+    // Prime sys:CustomA as installed on client, then simulate worker LRU eviction before the batch.
+    await fontTransfer.withFonts(mockClient, ['sys:CustomA'], async () => {})
+    workerInstalled.clear()
+
+    const editEpochRef = { current: 10 }
+    const pages = [{ index: 0, width: 300, height: 400 }]
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: '/mock/legacy-retry.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef: { current: mockClient as never },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [existingAnnot] },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set<number>() },
+      forcedRerenderRef: { current: new Set<number>() },
+      textLayersRef: { current: new Map<number, PdfTextLayer>() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [customFaceB, customFaceA, PDF_BASE_FONT],
+      selectFontFace: () => customFaceB,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: (owner, record, apply) => (
+        fontTransfer.withFonts(owner, [record.font.fontId], (bytesByFontId) => (
+          apply(bytesByFontId.get(record.font.fontId), undefined)
+        ))
+      ),
+    }))
+
+    const retryRes = await adapter.replaceText!('Target', 'Updated', true)
+    assert.equal(retryRes.success, true, `legacy fallback retry must succeed, got error: ${retryRes.error}`)
+    assert.equal(editEpochRef.current, 11, 'editEpochRef must increment once per logical batch even on retry')
+    assert.equal(dispatchedBatches.length, 2, 'must dispatch initial attempt + 1 retry')
+    assert.equal(dispatchedBatches[0]!.length, 2)
+    assert.equal(dispatchedBatches[1]!.length, 2, 'retry must not duplicate steps')
+  }
+}
+
 async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
   MuPdfWorkerClient.clearWarmPool()
   MuPdfWorkerClient.configureWarmPoolLimits(null)
@@ -1853,6 +2259,7 @@ async function main(): Promise<void> {
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await verifyPdfBatchReplaceAndSaveQueue()
+    await verifyPdfBatchFontRetryAndEmptyDelete()
     await xssSanitizationGeometryAndHeaders()
     await textLayersRespectRecentUsageAndDocumentChanges()
     ownedHandlesReleaseInReverseOnAllPaths()

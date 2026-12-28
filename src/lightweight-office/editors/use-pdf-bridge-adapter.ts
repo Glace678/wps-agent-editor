@@ -11,6 +11,7 @@ import type {
   PdfAuxFontPayload,
   PdfBatchReplaceStep,
   PdfExtractTextOptions,
+  PdfFontDescriptor,
   PdfImageAnnotationRecord,
   PdfMutationResult,
   PdfNormalizedRect,
@@ -52,6 +53,14 @@ export interface UsePdfBridgeAdapterOptions {
     owner: object,
     record: PdfTextAnnotationRecord,
     apply: (primaryBytes?: ArrayBuffer, auxFonts?: PdfAuxFontPayload[]) => Promise<T>,
+  ) => Promise<T>
+  withWorkerBatchTextFonts?: <T>(
+    owner: object,
+    records: readonly PdfTextAnnotationRecord[],
+    apply: (
+      bytesByFontId: ReadonlyMap<string, ArrayBuffer>,
+      auxDescriptorsByRecord: ReadonlyMap<PdfTextAnnotationRecord, readonly PdfFontDescriptor[]>,
+    ) => Promise<T>,
   ) => Promise<T>
 }
 
@@ -777,66 +786,169 @@ export function createPdfBridgeAdapter(
             }
           }
 
-          const attachedFontIds = new Set<string>()
-          const resolveAndDispatch = (
-            index: number,
-            steps: PdfBatchReplaceStep[],
-          ): Promise<PdfMutationResult> => {
-            if (index >= prepared.length) {
-              if (ctx.clientRef.current !== client) {
-                return Promise.reject(new Error('PDF changed during edit'))
-              }
+          let epochBumped = false
+          const dispatchBatchSteps = (steps: PdfBatchReplaceStep[]): Promise<PdfMutationResult> => {
+            if (ctx.clientRef.current !== client) {
+              return Promise.reject(new Error('PDF changed during edit'))
+            }
+            if (!epochBumped) {
+              epochBumped = true
               ctx.editEpochRef.current += 1
-              return client.batchReplaceText(steps)
             }
-            const item = prepared[index]
-            if (item.kind === 'delete') {
-              steps.push({ kind: 'delete', annotationId: item.annotationId })
-              return resolveAndDispatch(index + 1, steps)
-            }
-            const installsFonts = item.kind === 'annotation' || item.record.text.length > 0
-            return ctx.withWorkerTextFonts(client, item.record, (primaryBytes, rawAuxFonts) => {
-              let fontData = primaryBytes
-              if (fontData && installsFonts) {
-                if (attachedFontIds.has(item.record.font.fontId)) {
-                  fontData = undefined
-                } else {
-                  attachedFontIds.add(item.record.font.fontId)
+            return client.batchReplaceText(steps)
+          }
+
+          const executeBatch = (): Promise<PdfMutationResult> => {
+            if (ctx.withWorkerBatchTextFonts) {
+              const fontRecords: PdfTextAnnotationRecord[] = []
+              for (const item of prepared) {
+                if (item.kind === 'annotation' || (item.kind === 'body' && item.record.text.length > 0)) {
+                  fontRecords.push(item.record)
                 }
               }
-              const auxFonts = rawAuxFonts?.map((aux) => {
-                if (aux.data && installsFonts) {
-                  if (attachedFontIds.has(aux.descriptor.fontId)) {
-                    return { descriptor: aux.descriptor }
+              return ctx.withWorkerBatchTextFonts(client, fontRecords, (bytesByFontId, auxDescriptorsByRecord) => {
+                const steps: PdfBatchReplaceStep[] = []
+                const attachedFontIds = new Set<string>()
+                for (const item of prepared) {
+                  if (item.kind === 'delete') {
+                    steps.push({ kind: 'delete', annotationId: item.annotationId })
+                    continue
                   }
-                  attachedFontIds.add(aux.descriptor.fontId)
+                  if (item.kind === 'body' && item.record.text.length === 0) {
+                    steps.push({
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData: undefined,
+                      auxFonts: undefined,
+                    })
+                    continue
+                  }
+                  let fontData = bytesByFontId.get(item.record.font.fontId)
+                  if (fontData) {
+                    if (attachedFontIds.has(item.record.font.fontId)) {
+                      fontData = undefined
+                    } else {
+                      attachedFontIds.add(item.record.font.fontId)
+                    }
+                  }
+                  const auxDescriptors = auxDescriptorsByRecord.get(item.record)
+                  const auxFonts: PdfAuxFontPayload[] | undefined = auxDescriptors && auxDescriptors.length > 0
+                    ? auxDescriptors.map((descriptor) => {
+                        const bytes = bytesByFontId.get(descriptor.fontId)
+                        if (bytes) {
+                          if (attachedFontIds.has(descriptor.fontId)) {
+                            return { descriptor }
+                          }
+                          attachedFontIds.add(descriptor.fontId)
+                          return { descriptor, data: bytes }
+                        }
+                        return { descriptor }
+                      })
+                    : undefined
+                  if (item.kind === 'annotation') {
+                    steps.push({
+                      kind: 'annotation',
+                      annotation: item.record,
+                      fontData,
+                      auxFonts,
+                    })
+                  } else {
+                    steps.push({
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData,
+                      auxFonts,
+                    })
+                  }
                 }
-                return aux
+                return dispatchBatchSteps(steps)
               })
-              if (item.kind === 'annotation') {
-                steps.push({
-                  kind: 'annotation',
-                  annotation: item.record,
-                  fontData,
-                  auxFonts,
-                })
-              } else {
-                steps.push({
-                  kind: 'body',
-                  pageIndex: item.pageIndex,
-                  redactionRect: item.redactionRect,
-                  redactionRects: item.redactionRects,
-                  annotation: item.record,
-                  fontData,
-                  auxFonts,
-                })
+            }
+
+            const resolveAndDispatch = (
+              index: number,
+              steps: readonly PdfBatchReplaceStep[],
+              attachedFontIds: ReadonlySet<string>,
+            ): Promise<PdfMutationResult> => {
+              if (index >= prepared.length) {
+                return dispatchBatchSteps([...steps])
               }
-              return resolveAndDispatch(index + 1, steps)
-            })
+              const item = prepared[index]
+              if (item.kind === 'delete') {
+                return resolveAndDispatch(
+                  index + 1,
+                  [...steps, { kind: 'delete', annotationId: item.annotationId }],
+                  attachedFontIds,
+                )
+              }
+              if (item.kind === 'body' && item.record.text.length === 0) {
+                return resolveAndDispatch(
+                  index + 1,
+                  [
+                    ...steps,
+                    {
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData: undefined,
+                      auxFonts: undefined,
+                    },
+                  ],
+                  attachedFontIds,
+                )
+              }
+              return ctx.withWorkerTextFonts(client, item.record, (primaryBytes, rawAuxFonts) => {
+                const nextAttachedFontIds = new Set(attachedFontIds)
+                let fontData = primaryBytes
+                if (fontData) {
+                  if (nextAttachedFontIds.has(item.record.font.fontId)) {
+                    fontData = undefined
+                  } else {
+                    nextAttachedFontIds.add(item.record.font.fontId)
+                  }
+                }
+                const auxFonts = rawAuxFonts?.map((aux) => {
+                  if (aux.data) {
+                    if (nextAttachedFontIds.has(aux.descriptor.fontId)) {
+                      return { descriptor: aux.descriptor }
+                    }
+                    nextAttachedFontIds.add(aux.descriptor.fontId)
+                  }
+                  return aux
+                })
+                const nextStep: PdfBatchReplaceStep = item.kind === 'annotation'
+                  ? {
+                      kind: 'annotation',
+                      annotation: item.record,
+                      fontData,
+                      auxFonts,
+                    }
+                  : {
+                      kind: 'body',
+                      pageIndex: item.pageIndex,
+                      redactionRect: item.redactionRect,
+                      redactionRects: item.redactionRects,
+                      annotation: item.record,
+                      fontData,
+                      auxFonts,
+                    }
+                return resolveAndDispatch(index + 1, [...steps, nextStep], nextAttachedFontIds)
+              })
+            }
+
+            return resolveAndDispatch(0, [], new Set())
           }
 
           try {
-            const result = await resolveAndDispatch(0, [])
+            const result = await executeBatch()
             if (ctx.clientRef.current !== client) {
               let rolledBack = false
               try {

@@ -504,7 +504,7 @@ export function PdfViewer({
     () => [...PDF_BASE_FONTS, ...systemFontFaces.filter(isPdfEmbeddableFont)],
     [systemFontFaces],
   )
-  const { selectFontFace, withWorkerTextFonts } = usePdfWorkerFonts(eligibleFontFaces)
+  const { selectFontFace, withWorkerTextFonts, withWorkerBatchTextFonts } = usePdfWorkerFonts(eligibleFontFaces)
 
   const syncTextEditState = useCallback((record: PdfTextAnnotationRecord) => {
     const bold = record.font.weight >= 700
@@ -2432,7 +2432,7 @@ export function PdfViewer({
     filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, eligibleFontFaces,
-    selectFontFace, upsertText, withWorkerTextFonts,
+    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts,
   })
 
   useEffect(() => {
