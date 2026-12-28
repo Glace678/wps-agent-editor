@@ -139,11 +139,17 @@ test('inline edit selects topmost overlapping shape, tracks resize/zoom, preserv
       if (command === 'documents_edit_presentation') {
         const meta = decodeWae1Meta(args)
         const op = (meta.operation ?? {}) as Record<string, unknown>
+        const slideIndex = typeof op.slideIndex === 'number' ? op.slideIndex : 0
+        if (op.type === 'inspect') {
+          return encodeWae1(
+            { slideCount: 2, currentSlideIndex: slideIndex, hasData: false, slide: { title: '', paragraphs: [], notes: '' } },
+            new Uint8Array(0),
+          )
+        }
         editOps.push(op)
         if (failNextEdit) {
           throw { code: 'edit-failed', message: 'Simulated backend write failure' }
         }
-        const slideIndex = typeof op.slideIndex === 'number' ? op.slideIndex : 0
         return encodeWae1(
           { slideCount: 2, currentSlideIndex: slideIndex, hasData: true },
           Uint8Array.from(bytes),
@@ -232,14 +238,15 @@ test('inline edit selects topmost overlapping shape, tracks resize/zoom, preserv
       (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
         .__INLINE_EDIT_TEST__.getOps()
     ))
-    return ops.length
+    return ops.filter((op) => op.type !== 'inspect').length
   }).toBeGreaterThanOrEqual(2)
 
   const ops = await page.evaluate(() => (
     (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
       .__INLINE_EDIT_TEST__.getOps()
   ))
-  const lastOp = ops[ops.length - 1]
+  const editOps = ops.filter((op) => op.type !== 'inspect')
+  const lastOp = editOps[editOps.length - 1]
   expect(lastOp).toMatchObject({
     type: 'updateNodeText',
     slideIndex: 0,
@@ -247,4 +254,415 @@ test('inline edit selects topmost overlapping shape, tracks resize/zoom, preserv
     text: 'Draft surviving backend failure',
   })
   await expect(textarea).toHaveCount(0)
+  // After the background updateNodeText reload completes, the viewer must remain on slide 1 (page 2) without snapping back to slide 0.
+  await expect(id('presentation-viewer')).toHaveAttribute('data-presentation-state', 'ready')
+  await expect(id('presentation-page-input')).toHaveValue('2')
+  await expect(id('presentation-slide-host').locator('[data-presentation-node-id="5"]')).toBeVisible()
+
+  // 5. Toolbar dropdown item while editing inline: commits dirty draft before executing the dropdown command and leaves no stale overlay.
+  const slide2Node = id('presentation-slide-host').locator('[data-presentation-node-id="5"]')
+  const slide2Box = await slide2Node.boundingBox()
+  expect(slide2Box).not.toBeNull()
+  await page.mouse.click(
+    slide2Box!.x + slide2Box!.width / 2,
+    slide2Box!.y + slide2Box!.height / 2,
+  )
+  await expect(textarea).toBeVisible()
+  await textarea.fill('Edited before opening outline importer')
+
+  const opsCountBeforeDropdown = await page.evaluate(() => (
+    (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+      .__INLINE_EDIT_TEST__.getOps().length
+  ))
+  await id('presentation-new-slide-menu').click()
+  await expect(id('presentation-import-outline')).toBeVisible()
+  await id('presentation-import-outline').click()
+
+  await expect.poll(async () => (
+    await page.evaluate(() => (
+      (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+        .__INLINE_EDIT_TEST__.getOps().length
+    ))
+  )).toBeGreaterThan(opsCountBeforeDropdown)
+
+  const opsAfterDropdown = await page.evaluate(() => (
+    (window as unknown as { __INLINE_EDIT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+      .__INLINE_EDIT_TEST__.getOps()
+  ))
+  expect(opsAfterDropdown[opsAfterDropdown.length - 1]).toMatchObject({
+    type: 'updateNodeText',
+    slideIndex: 1,
+    nodeId: '5',
+    text: 'Edited before opening outline importer',
+  })
+  await expect(textarea).toHaveCount(0)
+})
+
+test('inline edit yields Ctrl+Z while focused and supports Ctrl+Z/Ctrl+Y after commit', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const deckBytes = await makeOverlappingDeck()
+
+  await page.exposeFunction('mockInlineEditWithXml', async (rawBytes: number[]) => {
+    const buf = Uint8Array.from(rawBytes)
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+    const metaLen = view.getUint32(4, true)
+    const meta = JSON.parse(new TextDecoder().decode(buf.slice(8, 8 + metaLen))) as {
+      operation: { type: string; slideIndex?: number; nodeId?: string; text?: string }
+    }
+    const payload = buf.slice(8 + metaLen)
+    const zip = await JSZip.loadAsync(payload)
+    const op = meta.operation
+    const slideIndex = op.slideIndex ?? 0
+    if (op.type === 'inspect') {
+      const encodedMeta = new TextEncoder().encode(JSON.stringify({
+        slideCount: 2,
+        currentSlideIndex: slideIndex,
+        converter: 'powerpoint',
+        normalizedWmfCount: 0,
+        hasData: false,
+        slide: { title: '', paragraphs: [], notes: '' },
+      }))
+      const out = new Uint8Array(8 + encodedMeta.length)
+      out.set([87, 65, 69, 49])
+      new DataView(out.buffer).setUint32(4, encodedMeta.length, true)
+      out.set(encodedMeta, 8)
+      return Array.from(out)
+    }
+    const slidePath = `ppt/slides/slide${slideIndex + 1}.xml`
+    const xml = (await zip.file(slidePath)?.async('string')) ?? ''
+    const escaped = (op.text ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+    const updatedXml = xml.replace('Foreground callout', escaped)
+    zip.file(slidePath, updatedXml)
+    const nextBytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+    const encodedMeta = new TextEncoder().encode(JSON.stringify({
+      slideCount: 2,
+      currentSlideIndex: slideIndex,
+      converter: 'powerpoint',
+      normalizedWmfCount: 0,
+      hasData: true,
+    }))
+    const out = new Uint8Array(8 + encodedMeta.length + nextBytes.length)
+    out.set([87, 65, 69, 49])
+    new DataView(out.buffer).setUint32(4, encodedMeta.length, true)
+    out.set(encodedMeta, 8)
+    out.set(nextBytes, 8 + encodedMeta.length)
+    return Array.from(out)
+  })
+
+  await page.addInitScript((bytes) => {
+    const path = '/mock/inline-undo.pptx'
+    const grantId = 'test-inline-undo'
+    const invoke = async (command: string, args?: unknown) => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock', grantId: 'test-home' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [{ path, grantId }], activeFile: path }
+      }
+      if (command === 'files_stat') {
+        return { exists: true, size: bytes.length, modifiedAt: 1, createdAt: 1, extension: 'pptx' }
+      }
+      if (command === 'documents_prepare_presentation') {
+        const meta = new TextEncoder().encode(JSON.stringify({ convertedFromLegacy: false, converter: null, normalizedWmfCount: 0 }))
+        const out = new Uint8Array(8 + meta.length + bytes.length)
+        out.set([87, 65, 69, 49])
+        new DataView(out.buffer).setUint32(4, meta.length, true)
+        out.set(meta, 8)
+        out.set(bytes, 8 + meta.length)
+        return out
+      }
+      if (command === 'documents_read_file') return Uint8Array.from(bytes)
+      if (command === 'documents_edit_presentation') {
+        const raw = args instanceof Uint8Array
+          ? Array.from(args)
+          : ArrayBuffer.isView(args)
+            ? Array.from(new Uint8Array(args.buffer, args.byteOffset, args.byteLength))
+            : args instanceof ArrayBuffer
+              ? Array.from(new Uint8Array(args))
+              : []
+        const editFn = Reflect.get(window, 'mockInlineEditWithXml') as (payload: number[]) => Promise<number[]>
+        return Uint8Array.from(await editFn(raw))
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, deckBytes)
+
+  await page.goto('/')
+  const id = (name: string) => page.getByTestId(name)
+  await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
+
+  const fgNode = id('presentation-slide-host').locator('[data-presentation-node-id="4"]')
+  await expect(fgNode).toBeVisible()
+  const fgBox = await fgNode.boundingBox()
+  expect(fgBox).not.toBeNull()
+  await page.mouse.click(fgBox!.x + fgBox!.width / 2, fgBox!.y + fgBox!.height / 2)
+
+  const textarea = id('presentation-inline-edit').getByRole('textbox')
+  await expect(textarea).toBeVisible()
+  await expect(textarea).toBeFocused()
+  await textarea.press('End')
+  await textarea.type(' edited')
+  await expect(textarea).toHaveValue('Foreground callout edited')
+
+  // While focus is inside the editable textarea, Ctrl+Z yields to native text undo
+  // and does not close the inline editor.
+  await page.keyboard.press('Control+z')
+  await expect(textarea).toBeVisible()
+  await expect(textarea).toBeFocused()
+
+  // Commit updated text
+  await textarea.fill('Committed inline text')
+  await textarea.press('Control+Enter')
+  await expect(textarea).toHaveCount(0)
+  await expect(id('presentation-slide-host')).toContainText('Committed inline text')
+
+  // After commit, Ctrl+Z undoes the committed slide mutation
+  await page.keyboard.press('Control+z')
+  await expect(id('presentation-slide-host')).toContainText('Foreground callout', { timeout: 15_000 })
+
+  // Ctrl+Y reapplies the committed slide mutation
+  await page.keyboard.press('Control+y')
+  await expect(id('presentation-slide-host')).toContainText('Committed inline text', { timeout: 15_000 })
+})
+
+test('inline edit queues safely behind in-flight speaker notes commit on slide change and Ctrl+S', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const deckBytes = await makeOverlappingDeck()
+
+  await page.addInitScript((bytes) => {
+    const path = '/mock/concurrent-notes-inline.pptx'
+    const grantId = 'test-concurrent-deck'
+    const editOps: Array<Record<string, unknown>> = []
+    const saveCalls: number[] = []
+    let releasePendingNotes: (() => void) | null = null
+    let holdNotesCommit = false
+
+    const encodeWae1 = (metaObj: Record<string, unknown>, payload: Uint8Array) => {
+      const meta = new TextEncoder().encode(JSON.stringify(metaObj))
+      const out = new Uint8Array(8 + meta.length + payload.length)
+      out.set([87, 65, 69, 49])
+      new DataView(out.buffer).setUint32(4, meta.length, true)
+      out.set(meta, 8)
+      out.set(payload, 8 + meta.length)
+      return out
+    }
+
+    const decodeWae1Meta = (raw: unknown): Record<string, unknown> => {
+      const buf = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer)
+      const metaLen = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(4, true)
+      return JSON.parse(new TextDecoder().decode(buf.subarray(8, 8 + metaLen))) as Record<string, unknown>
+    }
+
+    const invoke = async (command: string, args?: unknown) => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock', grantId: 'test-home' }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path, grantId }],
+          activeFile: path,
+        }
+      }
+      if (command === 'files_stat') {
+        return { exists: true, size: bytes.length, modifiedAt: 1, createdAt: 1, extension: 'pptx' }
+      }
+      if (command === 'documents_prepare_presentation') {
+        return encodeWae1(
+          { convertedFromLegacy: false, converter: null, normalizedWmfCount: 0 },
+          Uint8Array.from(bytes),
+        )
+      }
+      if (command === 'documents_read_file') return Uint8Array.from(bytes)
+      if (command === 'documents_save_binary') {
+        saveCalls.push(Date.now())
+        return { success: true }
+      }
+      if (command === 'documents_edit_presentation') {
+        const meta = decodeWae1Meta(args)
+        const op = (meta.operation ?? {}) as Record<string, unknown>
+        const slideIndex = typeof op.slideIndex === 'number' ? op.slideIndex : 0
+        if (op.type === 'inspect') {
+          return encodeWae1(
+            { slideCount: 2, currentSlideIndex: slideIndex, hasData: false, slide: { title: '', paragraphs: [], notes: '' } },
+            new Uint8Array(0),
+          )
+        }
+        editOps.push(op)
+        if (op.type === 'updateNotes' && holdNotesCommit) {
+          holdNotesCommit = false
+          await new Promise<void>((resolve) => { releasePendingNotes = resolve })
+        }
+        return encodeWae1(
+          { slideCount: 2, currentSlideIndex: slideIndex, hasData: true },
+          Uint8Array.from(bytes),
+        )
+      }
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+
+    Object.assign(window, {
+      __CONCURRENT_PPT_TEST__: {
+        getOps: () => editOps,
+        getSaveCount: () => saveCalls.length,
+        setHoldNotesCommit: (hold: boolean) => { holdNotesCommit = hold },
+        isNotesHeld: () => releasePendingNotes !== null,
+        releaseNotes: () => {
+          const fn = releasePendingNotes
+          releasePendingNotes = null
+          fn?.()
+        },
+      },
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, deckBytes)
+
+  await page.goto('/')
+  const id = (name: string) => page.getByTestId(name)
+  await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
+
+  // Open speaker notes pane.
+  await id('presentation-notes-toggle').click()
+  const notesTextarea = id('presentation-notes-textarea')
+  await expect(notesTextarea).toBeVisible()
+
+  // 1. Slide change while speaker notes commit is in flight (editBusy=true):
+  //    Type in notes (keep focus), click slide shape (opens inline editor while blur starts held updateNotes),
+  //    edit inline text, then switch to slide 2.
+  await page.evaluate(() => {
+    (window as unknown as { __CONCURRENT_PPT_TEST__: { setHoldNotesCommit: (v: boolean) => void } })
+      .__CONCURRENT_PPT_TEST__.setHoldNotesCommit(true)
+  })
+  await notesTextarea.fill('Slide 1 notes in flight')
+
+  const fgNode = id('presentation-slide-host').locator('[data-presentation-node-id="4"]')
+  await expect(fgNode).toBeVisible()
+  const fgBox = await fgNode.boundingBox()
+  expect(fgBox).not.toBeNull()
+  await page.mouse.click(fgBox!.x + fgBox!.width / 2, fgBox!.y + fgBox!.height / 2)
+
+  const inlineTextarea = id('presentation-inline-edit').getByRole('textbox')
+  await expect(inlineTextarea).toBeVisible()
+  // Confirm notes commit is currently held in flight (editBusy === true)
+  await expect.poll(async () => (
+    await page.evaluate(() => (
+      (window as unknown as { __CONCURRENT_PPT_TEST__: { isNotesHeld: () => boolean } })
+        .__CONCURRENT_PPT_TEST__.isNotesHeld()
+    ))
+  )).toBe(true)
+
+  await inlineTextarea.fill('Slide 1 inline queued behind notes')
+  await id('presentation-next-slide').click()
+
+  // Release held notes commit; queued inline commit must run right after and succeed.
+  await page.evaluate(() => {
+    (window as unknown as { __CONCURRENT_PPT_TEST__: { releaseNotes: () => void } })
+      .__CONCURRENT_PPT_TEST__.releaseNotes()
+  })
+
+  await expect.poll(async () => {
+    const ops = await page.evaluate(() => (
+      (window as unknown as { __CONCURRENT_PPT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+        .__CONCURRENT_PPT_TEST__.getOps()
+    ))
+    return ops.some((op) => op.type === 'updateNodeText' && op.text === 'Slide 1 inline queued behind notes')
+  }).toBe(true)
+
+  const opsAfterSlideSwitch = await page.evaluate(() => (
+    (window as unknown as { __CONCURRENT_PPT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+      .__CONCURRENT_PPT_TEST__.getOps()
+  ))
+  expect(opsAfterSlideSwitch[0]).toMatchObject({
+    type: 'updateNotes',
+    slideIndex: 0,
+    notes: 'Slide 1 notes in flight',
+  })
+  expect(opsAfterSlideSwitch.find((op) => op.type === 'updateNodeText')).toMatchObject({
+    type: 'updateNodeText',
+    slideIndex: 0,
+    nodeId: '4',
+    text: 'Slide 1 inline queued behind notes',
+  })
+
+  await expect(inlineTextarea).toHaveCount(0)
+  await expect(id('presentation-edit-error')).toHaveCount(0)
+  await expect(id('presentation-page-input')).toHaveValue('2')
+
+  // 2. Ctrl+S while speaker notes commit is in flight (editBusy=true):
+  //    Type in slide 2 notes, click slide 2 shape (holds updateNotes), edit inline text, press Ctrl+S.
+  await page.evaluate(() => {
+    (window as unknown as { __CONCURRENT_PPT_TEST__: { setHoldNotesCommit: (v: boolean) => void } })
+      .__CONCURRENT_PPT_TEST__.setHoldNotesCommit(true)
+  })
+  await notesTextarea.fill('Slide 2 notes before save')
+  const slide2Node = id('presentation-slide-host').locator('[data-presentation-node-id="5"]')
+  await expect(slide2Node).toBeVisible()
+  const slide2Box = await slide2Node.boundingBox()
+  expect(slide2Box).not.toBeNull()
+  await page.mouse.click(slide2Box!.x + slide2Box!.width / 2, slide2Box!.y + slide2Box!.height / 2)
+
+  await expect(inlineTextarea).toBeVisible()
+  await expect.poll(async () => (
+    await page.evaluate(() => (
+      (window as unknown as { __CONCURRENT_PPT_TEST__: { isNotesHeld: () => boolean } })
+        .__CONCURRENT_PPT_TEST__.isNotesHeld()
+    ))
+  )).toBe(true)
+
+  await inlineTextarea.fill('Slide 2 inline before Ctrl+S')
+  if (process.env.WAE_PPT_CONCURRENT_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_PPT_CONCURRENT_SCREENSHOT })
+  }
+  await page.keyboard.press('Control+s')
+
+  // Release held notes commit; queued inline commit and file save must both complete cleanly.
+  await page.evaluate(() => {
+    (window as unknown as { __CONCURRENT_PPT_TEST__: { releaseNotes: () => void } })
+      .__CONCURRENT_PPT_TEST__.releaseNotes()
+  })
+
+  await expect.poll(async () => (
+    await page.evaluate(() => (
+      (window as unknown as { __CONCURRENT_PPT_TEST__: { getSaveCount: () => number } })
+        .__CONCURRENT_PPT_TEST__.getSaveCount()
+    ))
+  )).toBe(1)
+
+  const finalOps = await page.evaluate(() => (
+    (window as unknown as { __CONCURRENT_PPT_TEST__: { getOps: () => Array<Record<string, unknown>> } })
+      .__CONCURRENT_PPT_TEST__.getOps()
+  ))
+  expect(finalOps.some((op) => op.type === 'updateNotes' && op.slideIndex === 1 && op.notes === 'Slide 2 notes before save')).toBe(true)
+  expect(finalOps.some((op) => op.type === 'updateNodeText' && op.slideIndex === 1 && op.nodeId === '5' && op.text === 'Slide 2 inline before Ctrl+S')).toBe(true)
+  await expect(id('presentation-edit-error')).toHaveCount(0)
 })
