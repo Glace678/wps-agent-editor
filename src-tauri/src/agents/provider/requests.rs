@@ -459,7 +459,7 @@ pub(super) async fn complete_openai(
             let usage = openai_usage(value.get("usage"));
             (text, reasoning_content, usage)
         }
-        ProviderPayload::Events(events) => parse_openai_events(events)?,
+        ProviderPayload::Events { events, saw_done } => parse_openai_events(events, saw_done)?,
     };
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
@@ -771,7 +771,7 @@ pub(super) async fn complete_anthropic(
             let usage = anthropic_usage(value.get("usage"));
             (text, usage)
         }
-        ProviderPayload::Events(events) => parse_anthropic_events(events)?,
+        ProviderPayload::Events { events, .. } => parse_anthropic_events(events)?,
     };
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
@@ -949,7 +949,7 @@ pub(super) async fn complete_google(
             }
             (text, usage)
         }
-        ProviderPayload::Events(events) => parse_google_events(events)?,
+        ProviderPayload::Events { events, .. } => parse_google_events(events)?,
     };
     validate_response_text(&text)?;
     Ok(ProviderCompletion {

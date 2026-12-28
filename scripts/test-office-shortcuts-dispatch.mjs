@@ -159,11 +159,13 @@ test('captureShortcutChord rejects bare Tab and Shift+Tab while keeping modified
     complete: true,
     modifiers: ['Ctrl', 'Shift'],
   })
-  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true })), {
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true }), [], { isMac: true }), {
     chord: 'Ctrl+Tab',
     complete: true,
     modifiers: ['Ctrl'],
   })
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true }), [], { isMac: false }), null)
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', ctrlKey: true }), [], { isMac: true }), null)
   assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', altKey: true })), {
     chord: 'Alt+Tab',
     complete: true,

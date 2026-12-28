@@ -27,6 +27,12 @@ interface WordDocumentLayoutProps {
 
 /** Word 的多页视图会同时参考缩放和可用宽度；本应用从 60% 起允许自动双页。 */
 const BOOK_MODE_MAX_ZOOM = 0.6
+/** SuperDoc 底层 book 模式会禁用虚拟分页并全量挂载页面，超过该页数时保持 vertical 虚拟分页。 */
+const BOOK_MODE_MAX_AUTO_PAGES = 30
+
+function isAutoBookModeEligible(pageCount: number): boolean {
+  return pageCount >= 2 && pageCount <= BOOK_MODE_MAX_AUTO_PAGES
+}
 /** SuperDoc 默认 A4 页宽约 816px；真实页面尚未绘制时用于首轮测量。 */
 const DEFAULT_PAGE_WIDTH = 816
 const BOOK_PAGE_GAP = 24
@@ -386,9 +392,9 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
     effectiveContainerWidth > 0 && effectiveContainerWidth >= effectiveBaseWidth * zoom
   fitsTwoPagesRef.current = fitsTwoPages
 
-  // 页数未知（事件未到）时使用 effect 追踪的已挂载页数，少于 2 页时保持 vertical。
+  // 页数未知（事件未到）时使用 effect 追踪的已挂载页数；少于 2 页或超过自动双页上限时保持 vertical。
   const effectivePageCount = totalPages ?? mountedPageCount
-  const bookEligible = effectivePageCount >= 2
+  const bookEligible = isAutoBookModeEligible(effectivePageCount)
   const mode: WordPageLayoutMode =
     zoom <= BOOK_MODE_MAX_ZOOM && fitsTwoPages && bookEligible ? 'book' : 'vertical'
   modeRef.current = mode
@@ -543,7 +549,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         container.clientWidth > 0 &&
         container.clientWidth >= twoPageBaseWidthRef.current * nextZoom
       const pageCount = totalPagesRef.current ?? getOrderedPages(container).length
-      const nextEligible = pageCount >= 2
+      const nextEligible = isAutoBookModeEligible(pageCount)
       const nextMode: WordPageLayoutMode =
         nextZoom <= BOOK_MODE_MAX_ZOOM && nextFits && nextEligible ? 'book' : 'vertical'
 
