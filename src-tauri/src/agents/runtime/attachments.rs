@@ -18,6 +18,12 @@ fn check_extraction_cancelled(cancel: &AtomicBool) -> AppResult<()> {
     Ok(())
 }
 
+fn attachment_display_name<'a>(path: &'a std::path::Path, fallback: &'a str) -> &'a str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(fallback)
+}
+
 async fn render_attachment_at_path(
     path: &std::path::Path,
     attachment: &super::super::models::AgentAttachment,
@@ -27,17 +33,8 @@ async fn render_attachment_at_path(
     if cancellation.is_cancelled() {
         return Err(provider::cancelled_error());
     }
-    if !matches!(
-        attachment.source.as_str(),
-        "browse" | "recent" | "tab" | "picker"
-    ) {
-        return Err(AppError::invalid("Unknown attachment source"));
-    }
     let metadata = tokio::fs::metadata(path).await?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&attachment.name);
+    let name = attachment_display_name(path, &attachment.name);
     let escaped_name = escape_xml(name);
     if metadata.len() > MAX_ATTACHMENT_FILE_BYTES {
         return Ok(format!(
@@ -75,17 +72,13 @@ async fn render_attachment_at_path(
     if extension == "pdf" {
         let (extracted, truncated) =
             pdf_worker::extract_pdf_text_via_worker(path, cancellation).await?;
-        return Ok(if truncated {
-            format_attachment_body(
-                &escaped_name,
-                metadata.len(),
-                &extracted,
-                true,
-                maximum_chars,
-            )
-        } else {
-            format_extracted_attachment(&escaped_name, metadata.len(), &extracted, maximum_chars)
-        });
+        return Ok(format_attachment_body(
+            &escaped_name,
+            metadata.len(),
+            &extracted,
+            truncated,
+            maximum_chars,
+        ));
     }
     if matches!(extension.as_str(), "doc" | "odt" | "ppt" | "odp" | "xls") {
         let (converted, target_extension) = match extension.as_str() {
@@ -1768,11 +1761,7 @@ impl AgentRuntime {
             )?;
             ensure_file_can_be_opened(&path)?;
             let fingerprint = file_fingerprint(&path).await?;
-            let display_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(&attachment.name)
-                .to_owned();
+            let display_name = attachment_display_name(&path, &attachment.name).to_owned();
             resolved_paths.push(path);
             display_names.push(display_name);
             file_fingerprints.push(fingerprint);
@@ -2065,6 +2054,52 @@ mod tests {
     #[test]
     fn attachment_xml_attributes_are_escaped() {
         assert_eq!(escape_xml("a&\"<b>"), "a&amp;&quot;&lt;b&gt;");
+    }
+
+    #[test]
+    fn attachment_display_name_extracts_utf8_filename_and_falls_back_otherwise() {
+        assert_eq!(
+            attachment_display_name(std::path::Path::new("/tmp/docs/report.pdf"), "fallback.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            attachment_display_name(std::path::Path::new("/"), "fallback.pdf"),
+            "fallback.pdf"
+        );
+        assert_eq!(
+            attachment_display_name(std::path::Path::new(".."), "fallback.pdf"),
+            "fallback.pdf"
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = std::path::Path::new(OsStr::from_bytes(b"/tmp/bad-\xff-name.pdf"));
+            assert_eq!(
+                attachment_display_name(non_utf8, "fallback.pdf"),
+                "fallback.pdf"
+            );
+        }
+    }
+
+    #[test]
+    fn format_attachment_body_matches_extracted_and_truncated_contract() {
+        let escaped_name = escape_xml("a&b.pdf");
+        let full = format_attachment_body(&escaped_name, 42, "hello <world>", false, 1024);
+        assert_eq!(
+            full,
+            format_extracted_attachment(&escaped_name, 42, "hello <world>", 1024)
+        );
+        assert_eq!(
+            full,
+            "<attachment name=\"a&amp;b.pdf\" size=\"42\">\nhello &lt;world&gt;\n</attachment>"
+        );
+
+        let truncated = format_attachment_body(&escaped_name, 42, "hello <world>", true, 1024);
+        assert_eq!(
+            truncated,
+            "<attachment name=\"a&amp;b.pdf\" size=\"42\" status=\"truncated\">\nhello &lt;world&gt;\n</attachment>"
+        );
     }
 
     #[test]
