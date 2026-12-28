@@ -3,7 +3,7 @@ import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
 import { getJournalStepCount, markDocumentSaved, mutationResult, mutationTransfer, openResult, renderStampPreview } from './mupdf-annotations'
-import { extractPages, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
+import { extractPages, extractPagesFromBuffer, extractText, loadOutline, loadPageLinks, optimizeSavedPdfBuffer, renderPage, saveDocument, searchDocumentText, textLayerForPage } from './mupdf-content'
 import { batchReplaceText, beginJournalBatch, createImageAnnotation, createMarkupAnnotation, deleteAnnotation, deletePageImage, deletePages, endJournalBatch, insertBlankPage, mergePdf, reorderPages, replaceBodyText, replaceImageAnnotation, replacePageImage, rotatePages, updateAnnotationGeometry, updateReviewAnnotation, upsertTextAnnotation, withOperation } from './mupdf-edits'
 
 let current: OpenDocumentState | null = null
@@ -114,6 +114,21 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
       }
     }
   }
+  if (request.type === 'extractPagesFromBuffer') {
+    let secret = request.password
+    try {
+      const result = extractPagesFromBuffer(request.data, request.pageIndices, {
+        encrypted: request.encrypted,
+        ...(secret !== undefined ? { password: secret } : {}),
+      })
+      return { result, transfer: [result.data] }
+    } finally {
+      secret = undefined
+      if ('password' in request) {
+        ;(request as { password?: string }).password = undefined
+      }
+    }
+  }
   if (request.type === 'open') {
     // Construct the new document BEFORE disposing the current one: if opening
     // fails we must not have already destroyed the (possibly dirty) previous doc.
@@ -144,6 +159,7 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
         fontDescriptors: new Map(),
         annotationsByPage: new Map(),
         annotationPageById: new Map(),
+        documentByteLength: request.data.byteLength,
         hasSelectableText: 'unknown',
         selectableTextProbedThroughPage: 0,
       }
@@ -311,9 +327,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
   }
   if (request.type === 'createImage') {
+    const addedBytes = request.imageData.byteLength
     withOperation(state, 'Insert PDF image', () => {
       createImageAnnotation(state, request.annotation, request.imageData)
     })
+    state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, {
       dirtyPages: [request.annotation.pageIndex],
       previewImageIds: new Set([request.annotation.id]),
@@ -386,9 +404,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
   }
   if (request.type === 'replacePageImage') {
+    const addedBytes = request.imageData.byteLength
     withOperation(state, 'Replace PDF image', () => {
       replacePageImage(state, request.pageIndex, request.rect, request.annotation, request.imageData)
     })
+    state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, {
       dirtyPages: [request.pageIndex],
       previewImageIds: new Set([request.annotation.id]),
@@ -399,10 +419,12 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
   }
   if (request.type === 'replaceImageAnnotation') {
+    const addedBytes = request.imageData.byteLength
     let affectedPage = request.annotation.pageIndex
     withOperation(state, 'Replace PDF image annotation', () => {
       affectedPage = replaceImageAnnotation(state, request.annotation, request.imageData)
     })
+    state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, {
       dirtyPages: [affectedPage],
       previewImageIds: new Set([request.annotation.id]),
@@ -453,9 +475,11 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
   }
   if (request.type === 'mergePdf') {
+    const addedBytes = request.data.byteLength
     withOperation(state, 'Merge PDF pages', () => {
       mergePdf(state, request.data, request.insertAt)
     })
+    state.documentByteLength = (state.documentByteLength ?? 0) + addedBytes
     const result = mutationResult(state, { includePages: true, fullRebuild: true })
     return {
       result,
@@ -463,7 +487,9 @@ async function handleRequest(request: PdfWorkerRequest): Promise<WorkerResult> {
     }
   }
   if (request.type === 'extractPages') {
-    const result = extractPages(state, request.pageIndices)
+    const result = extractPages(state, request.pageIndices, {
+      ephemeralThresholdBytes: request.ephemeralThresholdBytes,
+    })
     return { result, transfer: [result.data] }
   }
   if (request.type === 'undo' || request.type === 'redo') {

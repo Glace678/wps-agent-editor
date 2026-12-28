@@ -501,6 +501,16 @@ export type PdfWorkerRequest =
       requestId: string
       documentId: string
       pageIndices: number[]
+      ephemeralThresholdBytes?: number
+    }
+  | {
+      type: 'extractPagesFromBuffer'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
+      pageIndices: number[]
+      encrypted?: boolean
+      password?: string
     }
   | {
       type: 'save'
@@ -547,6 +557,7 @@ export interface PdfStampPreviewResult {
 export interface PdfSaveResult {
   data: ArrayBuffer
   needsOptimization?: boolean
+  needsEphemeralExtract?: boolean
   encrypted?: boolean
   canUndo?: boolean
   canRedo?: boolean
@@ -800,8 +811,12 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
       && (value.checkpointed === undefined || typeof value.checkpointed === 'boolean')
       && (value.journalPosition === undefined || Number.isInteger(value.journalPosition))
       && (value.journalEpoch === undefined || Number.isInteger(value.journalEpoch))
-    case 'optimizeSavedPdf':
     case 'extractPages':
+      return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+        && (value.needsEphemeralExtract === undefined || typeof value.needsEphemeralExtract === 'boolean')
+        && (value.encrypted === undefined || typeof value.encrypted === 'boolean')
+    case 'optimizeSavedPdf':
+    case 'extractPagesFromBuffer':
       return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'searchText': return record(value)

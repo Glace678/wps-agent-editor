@@ -29,6 +29,8 @@ export interface OpenDocumentState {
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>
   annotationPageById?: Map<string, number>
+  /** Approximate byte length of the opened document plus merged/imported payloads. */
+  documentByteLength?: number
   /** Cached document-wide selectable text probe state; invalidated on document mutations. */
   hasSelectableText?: 'unknown' | boolean
   /** Count of contiguous pages from index 0 already probed with no selectable text. */

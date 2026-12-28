@@ -2031,6 +2031,169 @@ async function ephemeralSaveWorkerFallbackAndTelemetry(): Promise<void> {
   }
 }
 
+async function ephemeralExtractPagesWorkerLifecycleAndDispose(): Promise<void> {
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+  MuPdfWorkerClient.configureEphemeralSaveThreshold(0)
+  const originalWorker = globalThis.Worker
+  try {
+    // 1. Small/in-worker path: when live worker does not set needsEphemeralExtract, no ephemeral worker spawns.
+    const smallClient = new MuPdfWorkerClient('ephemeral-extract-small')
+    const smallLive = WorkerPort.latest!
+    try {
+      const smallPromise = smallClient.extractPages([0])
+      const smallReq = smallLive.requestAt(0)
+      assert.equal(smallReq.type, 'extractPages')
+      assert.deepEqual(smallReq.pageIndices, [0])
+      assert.equal(smallReq.ephemeralThresholdBytes, 0)
+      const directData = new TextEncoder().encode('%PDF-1.7\ndirect-extract').buffer
+      smallLive.reply(smallReq, { data: directData })
+      const smallRes = await deadline(smallPromise, 'small in-worker extractPages')
+      assert.equal(new TextDecoder().decode(smallRes.data), '%PDF-1.7\ndirect-extract')
+      assert.equal(WorkerPort.latest, smallLive, 'small extractPages must not spawn an ephemeral worker')
+    } finally {
+      smallClient.dispose()
+    }
+
+    // 2. Large document happy path: spawns ephemeral worker with extractPagesFromBuffer and terminates immediately.
+    const happyClient = new MuPdfWorkerClient('ephemeral-extract-happy')
+    const happyLive = WorkerPort.latest!
+    try {
+      const snapshotData = new TextEncoder().encode('%PDF-1.7\nfull-snapshot').buffer
+      const extractedData = new TextEncoder().encode('%PDF-1.7\nextracted-subset').buffer
+      const extractPromise = happyClient.extractPages([0, 2])
+      const extractReq = happyLive.requestAt(0)
+      assert.equal(extractReq.type, 'extractPages')
+      assert.deepEqual(extractReq.pageIndices, [0, 2])
+      happyLive.reply(extractReq, { data: snapshotData, needsEphemeralExtract: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const ephemeralWorker = WorkerPort.latest!
+      assert.notEqual(ephemeralWorker, happyLive, 'large extractPages must spawn an ephemeral worker')
+      const ephReq = ephemeralWorker.requestAt(0)
+      assert.equal(ephReq.type, 'extractPagesFromBuffer')
+      assert.deepEqual(ephReq.pageIndices, [0, 2])
+      assert.equal(ephReq.encrypted, undefined)
+      assert.equal(ephReq.password, undefined)
+      ephemeralWorker.reply(ephReq, { data: extractedData })
+      const result = await deadline(extractPromise, 'ephemeral happy-path extractPages')
+      assert.equal(new TextDecoder().decode(result.data), '%PDF-1.7\nextracted-subset')
+      assert.equal(result.needsEphemeralExtract, undefined)
+      assert.equal(ephemeralWorker.terminated, true, 'ephemeral extract worker must terminate immediately on success')
+      assert.equal(happyLive.terminated, false, 'resident worker must stay alive after ephemeral extract')
+    } finally {
+      happyClient.dispose()
+    }
+
+    // 3. Encrypted document forwards encrypted=true and unlocked password to ephemeral worker.
+    const encClient = new MuPdfWorkerClient('ephemeral-extract-encrypted')
+    const encLive = WorkerPort.latest!
+    const secretToken = crypto.randomUUID()
+    try {
+      const openPromise = encClient.open(pdfBytes())
+      encLive.reply(encLive.requestAt(0), {
+        ...openedResult(),
+        encrypted: true,
+        needsPassword: true,
+        canAnnotate: false,
+        pages: [],
+      })
+      await deadline(openPromise, 'open encrypted doc for extract')
+      const authPromise = encClient.authenticate(secretToken)
+      encLive.reply(encLive.requestAt(1), {
+        authenticated: true,
+        document: { ...openedResult(), encrypted: true, needsPassword: false },
+      })
+      await deadline(authPromise, 'authenticate encrypted doc for extract')
+
+      const encExtractPromise = encClient.extractPages([0])
+      const encReq = encLive.requestAt(2)
+      assert.equal(encReq.type, 'extractPages')
+      encLive.reply(encReq, { data: pdfBytes(), needsEphemeralExtract: true, encrypted: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const encEphemeral = WorkerPort.latest!
+      assert.notEqual(encEphemeral, encLive)
+      const encEphReq = encEphemeral.requestAt(0)
+      assert.equal(encEphReq.type, 'extractPagesFromBuffer')
+      assert.equal(encEphReq.encrypted, true)
+      assert.equal(encEphReq.password, secretToken)
+      const encOut = new TextEncoder().encode('%PDF-1.7\nencrypted-extracted').buffer
+      encEphemeral.reply(encEphReq, { data: encOut })
+      const encResult = await deadline(encExtractPromise, 'encrypted ephemeral extractPages')
+      assert.equal(new TextDecoder().decode(encResult.data), '%PDF-1.7\nencrypted-extracted')
+      assert.equal(encEphemeral.terminated, true, 'encrypted ephemeral extract worker must terminate immediately')
+    } finally {
+      encClient.dispose()
+    }
+
+    // 4. Ephemeral worker crash falls back to in-worker extractPages without threshold.
+    const crashClient = new MuPdfWorkerClient('ephemeral-extract-crash-fallback')
+    const crashLive = WorkerPort.latest!
+    try {
+      const crashExtract = crashClient.extractPages([1])
+      crashLive.reply(crashLive.requestAt(0), { data: pdfBytes(), needsEphemeralExtract: true })
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      const doomedEphemeral = WorkerPort.latest!
+      assert.notEqual(doomedEphemeral, crashLive)
+      doomedEphemeral.dispatchEvent(new Event('error'))
+      await new Promise((resolve) => realTimeout(resolve, 0))
+      assert.equal(doomedEphemeral.terminated, true, 'crashed ephemeral extract worker must terminate')
+      const fallbackReq = crashLive.requestAt(1)
+      assert.equal(fallbackReq.type, 'extractPages')
+      assert.deepEqual(fallbackReq.pageIndices, [1])
+      assert.equal(fallbackReq.ephemeralThresholdBytes, undefined, 'fallback extract must omit threshold')
+      const fallbackData = new TextEncoder().encode('%PDF-1.7\nfallback-extract').buffer
+      crashLive.reply(fallbackReq, { data: fallbackData })
+      const res = await deadline(crashExtract, 'ephemeral extract crash fallback')
+      assert.equal(new TextDecoder().decode(res.data), '%PDF-1.7\nfallback-extract')
+    } finally {
+      crashClient.dispose()
+    }
+
+    // 5. Deterministic PDF errors propagate without fallback retry and terminate ephemeral worker.
+    for (const code of ['pdf-too-large', 'copy-not-permitted', 'password-required'] as const) {
+      const errClient = new MuPdfWorkerClient(`ephemeral-extract-err-${code}`)
+      const errLive = workerFor(errClient)
+      try {
+        const errExtract = assert.rejects(errClient.extractPages([0]), matchesCode(code))
+        errLive.reply(errLive.requestAt(0), { data: pdfBytes(), needsEphemeralExtract: true })
+        await new Promise((resolve) => realTimeout(resolve, 0))
+        const errEphemeral: WorkerPort = WorkerPort.latest!
+        const ephReq = errEphemeral.requestAt(0)
+        errEphemeral.respond({
+          requestId: ephReq.requestId,
+          documentId: ephReq.documentId,
+          ok: false,
+          error: { code, message: `simulated ${code}` },
+        })
+        await deadline(errExtract, `ephemeral extract ${code} propagation`)
+        assert.equal(errEphemeral.terminated, true, `ephemeral extract worker must terminate on ${code}`)
+        assert.equal(errLive.requests.length, 1, `${code} must not trigger fallback retry`)
+      } finally {
+        errClient.dispose()
+      }
+    }
+
+    // 6. Disposing client mid-ephemeral-extract synchronously aborts and terminates ephemeral worker.
+    const disposeClient = new MuPdfWorkerClient('ephemeral-extract-dispose')
+    const disposeLive = WorkerPort.latest!
+    const disposeExtract = assert.rejects(disposeClient.extractPages([0, 1]), matchesCode('pdf-worker-closed'))
+    disposeLive.reply(disposeLive.requestAt(0), { data: pdfBytes(), needsEphemeralExtract: true })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const inFlightEphemeral = WorkerPort.latest!
+    assert.notEqual(inFlightEphemeral, disposeLive)
+    assert.equal(inFlightEphemeral.terminated, false)
+    disposeClient.dispose()
+    assert.equal(inFlightEphemeral.terminated, true, 'dispose() must synchronously terminate in-flight ephemeral extract worker')
+    await deadline(disposeExtract, 'dispose mid-ephemeral-extract')
+    assert.equal(disposeLive.requests.length, 1, 'disposed client must not issue fallback extractPages')
+  } finally {
+    Object.defineProperty(globalThis, 'Worker', { value: originalWorker, configurable: true })
+    MuPdfWorkerClient.configureEphemeralSaveThreshold(null)
+    MuPdfWorkerClient.configureWarmPoolLimits(null)
+    MuPdfWorkerClient.clearWarmPool()
+  }
+}
+
 async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promise<void> {
   // Case B: cancelRenders + immediate dispose() parks healthy worker; warm pool must drain late ImageBitmap
   // responses and detach the idle listener once the worker is re-acquired.
@@ -2134,6 +2297,7 @@ async function main(): Promise<void> {
     await workerCrashAndEscalationAreFatal()
     await warmWorkerPoolAndFontLru()
     await ephemeralSaveWorkerFallbackAndTelemetry()
+    await ephemeralExtractPagesWorkerLifecycleAndDispose()
     await warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache()
     await cancelRendersAndTextLayersClearTimersAndCache()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
