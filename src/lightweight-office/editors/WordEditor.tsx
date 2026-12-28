@@ -646,6 +646,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   })
   const modulesLanguageRef = useRef<LanguageCode>(language)
   const dirtyStateRef = useRef(createWordDirtyState())
+  const lastDocFingerprintRef = useRef<{ doc: unknown; fingerprint: string | null }>({
+    doc: null,
+    fingerprint: null,
+  })
   const onDirtyRef = useRef(onDirty)
   onDirtyRef.current = onDirty
   const onDirtyChangeRef = useRef(onDirtyChange)
@@ -1142,6 +1146,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         reason: 'Conflict reload cancelled due to file switch',
       })
       dirtyStateRef.current.reset()
+      lastDocFingerprintRef.current = { doc: null, fingerprint: null }
     }
     savePathRef.current = resolveSavePathForWord(filePath)
     baselineStatRef.current = null
@@ -1201,6 +1206,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       isInitializedRef.current = false
       if (pendingConflictReloadRef.current?.filePath !== filePath) {
         dirtyStateRef.current.reset()
+        lastDocFingerprintRef.current = { doc: null, fingerprint: null }
       }
       if (initGateTimerRef.current !== null) {
         window.clearTimeout(initGateTimerRef.current)
@@ -1677,7 +1683,12 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const readWordDocFingerprint = useCallback((): string | null => {
     const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
     const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
-    return fingerprintWordDoc(doc)
+    if (doc !== null && doc !== undefined && lastDocFingerprintRef.current.doc === doc) {
+      return lastDocFingerprintRef.current.fingerprint
+    }
+    const fingerprint = fingerprintWordDoc(doc)
+    lastDocFingerprintRef.current = { doc: doc ?? null, fingerprint }
+    return fingerprint
   }, [])
 
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
@@ -2278,6 +2289,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             isReadyRef.current = true
             resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
               dirtyStateRef.current.reset()
+              lastDocFingerprintRef.current = { doc: null, fingerprint: null }
               onSaveSuccess()
             })
             dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
@@ -2391,11 +2403,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           onEditorUpdate={() => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
+            const isAgentMutating = documentBridge.isAgentMutating()
+            const shouldComputeFingerprint =
+              isInitializedRef.current || (isReadyRef.current && isAgentMutating)
             const result = dirtyStateRef.current.consumeEditorUpdate({
               isReady: isReadyRef.current,
               isArmed: isInitializedRef.current,
-              isAgentMutating: documentBridge.isAgentMutating(),
-              docFingerprint: readWordDocFingerprint(),
+              isAgentMutating,
+              docFingerprint: shouldComputeFingerprint ? readWordDocFingerprint() : undefined,
             })
             if (result.armed && !isInitializedRef.current) {
               armDirtyTracking()
