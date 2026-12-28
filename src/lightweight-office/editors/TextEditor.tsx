@@ -1981,7 +1981,6 @@ export function TextEditor({
       else if (pageSetupOpen) setPageSetupOpen(false)
       else if (saveAsOpen) setSaveAsOpen(false)
       else if (linkDialogOpen) setLinkDialogOpen(false)
-      else if (settingsOpen) closeSettings()
       return
     }
   }
