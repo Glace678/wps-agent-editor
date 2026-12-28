@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/core/dist/index.esm.js b/node_modules/@fortune-sheet/core/dist/index.esm.js
-index 5c9820b..a58d5aa 100644
+index 5c9820b..d342152 100644
 --- a/node_modules/@fortune-sheet/core/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/core/dist/index.esm.js
 @@ -54175,7 +54175,7 @@ var make_ssf = function make_ssf(SSF) {
@@ -220,12 +220,12 @@ index 5c9820b..a58d5aa 100644
 +      normalNode.isCircular = false;
 +      filteredNormalRunList.push(normalNode);
 +    }
++  }
++  for (var m = 0; m < cycleNodes.length; m += 1) {
++    cycleNodes[m].isCircular = true;
    }
 -  formulaRunList.reverse();
 -  return formulaRunList;
-+  for (var m = 0; m < cycleNodes.length; m += 1) {
-+    cycleNodes[m].isCircular = true;
-+  }
 +  return cycleNodes.concat(filteredNormalRunList);
 +}
 +var ARRAY_MATCH_CELL_KEY_RE = /^r(-?\d+)c(-?\d+)i(.*)$/;
@@ -1202,7 +1202,7 @@ index 5c9820b..a58d5aa 100644
 +      var _val4 = _slicedToArray(val, 1);
 +      rangetxt = _val4[0];
 +    }
-+  }
+   }
 +  if (editedSheetName != null || isSameSheet !== undefined) {
 +    if (rawSheetName != null) {
 +      if (typeof editedSheetName === "string" && unquoteSheetNameForFormula(rawSheetName).toLowerCase() !== editedSheetName.toLowerCase()) {
@@ -1211,7 +1211,7 @@ index 5c9820b..a58d5aa 100644
 +    } else if (isSameSheet === false) {
 +      return txt;
 +    }
-   }
++  }
 +  var rightPrefix = "";
    var r1;
    var r2;
@@ -1347,7 +1347,7 @@ index 5c9820b..a58d5aa 100644
            str = "";
          } else {
            function_str += s;
-@@ -57816,14 +58659,105 @@ function functionStrChange(txt, type, rc, orient, stindex, step) {
+@@ -57816,7 +58659,7 @@ function functionStrChange(txt, type, rc, orient, stindex, step) {
      }
      if (i === funcstack.length - 1) {
        if (iscelldata(_.trim(str))) {
@@ -1356,12 +1356,10 @@ index 5c9820b..a58d5aa 100644
        } else {
          function_str += _.trim(str);
        }
-     }
-     i += 1;
+@@ -57825,6 +58668,97 @@ function functionStrChange(txt, type, rc, orient, stindex, step) {
    }
--  return function_str;
-+  return function_str;
-+}
+   return function_str;
+ }
 +function shouldRecalcUnchangedFormula(calcFuncStr, isSameSheet, editedSheetName, posShifted) {
 +  if (!calcFuncStr) {
 +    return false;
@@ -1452,9 +1450,10 @@ index 5c9820b..a58d5aa 100644
 +  } finally {
 +    ctx.formulaCache.execFunctionGlobalData = null;
 +  }
- }
++}
  function rangeSetValue(ctx, cellInput, selected, fxInput) {
    var _document$activeEleme;
+   var $editor = cellInput;
 @@ -58089,12 +59023,21 @@ function updateparam(orient, txt, step) {
        _row3 += step;
      }
@@ -2686,19 +2685,21 @@ index 5c9820b..a58d5aa 100644
  function updateDropCell(ctx) {
    var _file$config, _file$config2;
    var d = getFlowdata(ctx);
-@@ -72054,7 +73722,7 @@ function updateDropCell(ctx) {
+@@ -72052,49 +73720,18 @@ function updateDropCell(ctx) {
+       if (direction === "down") {
+         for (var j = apply_str_r; j <= apply_end_r; j += 1) {
            if (hiddenRows.has("".concat(j))) continue;
-           var cell = applyData[j - apply_str_r];
-           if ((cell === null || cell === void 0 ? void 0 : cell.f) != null) {
+-          var cell = applyData[j - apply_str_r];
+-          if ((cell === null || cell === void 0 ? void 0 : cell.f) != null) {
 -            var f = "=".concat(functionCopy(ctx, cell.f, "down", j - apply_str_r + 1));
-+            var f = "=".concat(functionCopy(ctx, cell.f, "down", j - (copy_str_r + (j - apply_str_r) % csLen)));
-             var v = execfunction(ctx, f, j, i);
-             execFunctionGroup(ctx, j, i, v[1], undefined, d);
-             var _v = _slicedToArray(v, 3);
-@@ -72063,38 +73731,7 @@ function updateDropCell(ctx) {
-             if (cell.spl != null) {
-               cell.spl = v[3].data;
-             } else if (cell.v != null) {
+-            var v = execfunction(ctx, f, j, i);
+-            execFunctionGroup(ctx, j, i, v[1], undefined, d);
+-            var _v = _slicedToArray(v, 3);
+-            cell.v = _v[1];
+-            cell.f = _v[2];
+-            if (cell.spl != null) {
+-              cell.spl = v[3].data;
+-            } else if (cell.v != null) {
 -              if (isRealNum(cell.v) && !/^\d{6}(18|19|20)?\d{2}(0[1-9]|1[12])(0[1-9]|[12]\d|3[01])\d{3}(\d|X)$/i.test("".concat(cell.v))) {
 -                if (cell.v === Infinity || cell.v === -Infinity) {
 -                  cell.m = cell.v.toString();
@@ -2731,6 +2732,17 @@ index 5c9820b..a58d5aa 100644
 -                var _mask2 = _slicedToArray(_mask, 2);
 -                cell.ct = _mask2[1];
 -              }
++          var cell = applyData[j - apply_str_r];
++          if ((cell === null || cell === void 0 ? void 0 : cell.f) != null) {
++            var f = "=".concat(functionCopy(ctx, cell.f, "down", j - (copy_str_r + (j - apply_str_r) % csLen)));
++            var v = execfunction(ctx, f, j, i);
++            execFunctionGroup(ctx, j, i, v[1], undefined, d);
++            var _v = _slicedToArray(v, 3);
++            cell.v = _v[1];
++            cell.f = _v[2];
++            if (cell.spl != null) {
++              cell.spl = v[3].data;
++            } else if (cell.v != null) {
 +              formatDropCellFormulaValue(cell);
              }
            }
@@ -4057,7 +4069,7 @@ index 5c9820b..a58d5aa 100644
    }
  }
  function setCellHyperlink(ctx, id, r, c, link) {
-@@ -79975,18 +82122,39 @@ function pasteHandlerOfCopyPaste(ctx, copyRange) {
+@@ -79975,24 +82122,49 @@ function pasteHandlerOfCopyPaste(ctx, copyRange) {
    }
  }
  function handleFormulaStringPaste(ctx, formulaStr) {
@@ -4103,21 +4115,94 @@ index 5c9820b..a58d5aa 100644
 +function handlePaste(ctx, e, preParsedEle) {
    var allowEdit = isAllowEdit(ctx);
    if (!allowEdit) return;
-   if (selectionCache.isPasteAction) {
-@@ -80087,8 +82255,10 @@ function handlePaste(ctx, e) {
+-  if (selectionCache.isPasteAction) {
++  var hasSelection = Array.isArray(ctx.luckysheet_select_save) && ctx.luckysheet_select_save.length > 0;
++  var isEditingCell = Array.isArray(ctx.luckysheetCellUpdate) && ctx.luckysheetCellUpdate.length > 0;
++  var canPasteToSheet = selectionCache.isPasteAction || !isEditingCell && hasSelection && ctx.luckysheet_select_save.length === 1;
++  if (canPasteToSheet) {
+     var _ctx$luckysheet_copy_9, _ctx$hooks$beforePast, _ctx$hooks, _ctx$luckysheet_copy_0;
+-    ctx.luckysheetCellUpdate = [];
+     selectionCache.isPasteAction = false;
++    if (!hasSelection) return;
++    ctx.luckysheetCellUpdate = [];
+     var clipboardData = e.clipboardData;
+     if (!clipboardData) {
+       clipboardData = window.clipboardData;
+@@ -80085,24 +82257,50 @@ function handlePaste(ctx, e) {
+         pasteHandlerOfCopyPaste(ctx, ctx.luckysheet_copy_save);
+       }
      } else if (txtdata.indexOf("fortune-copy-action-image") > -1) ; else {
-       if (txtdata.indexOf("table") > -1) {
-         var _ele$querySelectorAll;
+-      if (txtdata.indexOf("table") > -1) {
+-        var _ele$querySelectorAll;
 -        var ele = document.createElement("div");
--        ele.innerHTML = txtdata;
-+        var ele = preParsedEle || document.createElement("div");
-+        if (!preParsedEle) {
-+          ele.innerHTML = txtdata;
++      var ele = preParsedEle || null;
++      var trList = null;
++      if (ele) {
++        trList = ele.querySelectorAll("table tr");
++      } else if (/<table\b/i.test(txtdata || "") && typeof document !== "undefined") {
++        ele = document.createElement("div");
+         ele.innerHTML = txtdata;
+-        var trList = ele.querySelectorAll("table tr");
+-        if (trList.length === 0) {
+-          ele.remove();
+-          return;
+-        }
++        trList = ele.querySelectorAll("table tr");
++      }
++      if (ele && (!trList || trList.length === 0)) {
++        ele.remove();
++        ele = null;
++        trList = null;
++      }
++      if (trList && trList.length > 0) {
++        var _ele$querySelectorAll;
+         var data = new Array(trList.length);
+         var colLen = 0;
+-        _.forEach(trList[0].querySelectorAll("td"), function (td) {
+-          var colspan = td.colSpan;
+-          if (Number.isNaN(colspan)) {
+-            colspan = 1;
++        var occupied = [];
++        for (var _ri = 0; _ri < trList.length; _ri += 1) {
++          var rowOccupied = occupied[_ri] || (occupied[_ri] = []);
++          var colCursor = 0;
++          var rowCells = trList[_ri].querySelectorAll("td, th");
++          for (var _ci = 0; _ci < rowCells.length; _ci += 1) {
++            var cellEl = rowCells[_ci];
++            while (rowOccupied[colCursor]) {
++              colCursor += 1;
++            }
++            var rawColSpan = parseInt(cellEl.getAttribute("colspan"), 10);
++            var cellColSpan = !Number.isNaN(rawColSpan) && rawColSpan > 0 ? rawColSpan : Number.isFinite(cellEl.colSpan) && cellEl.colSpan > 0 ? cellEl.colSpan : 1;
++            var rawRowSpan = parseInt(cellEl.getAttribute("rowspan"), 10);
++            var cellRowSpan = !Number.isNaN(rawRowSpan) && rawRowSpan > 0 ? rawRowSpan : Number.isFinite(cellEl.rowSpan) && cellEl.rowSpan > 0 ? cellEl.rowSpan : 1;
++            for (var _rp = 0; _rp < cellRowSpan && _ri + _rp < trList.length; _rp += 1) {
++              var occRow = occupied[_ri + _rp] || (occupied[_ri + _rp] = []);
++              for (var _cp = 0; _cp < cellColSpan; _cp += 1) {
++                occRow[colCursor + _cp] = true;
++              }
++            }
++            colCursor += cellColSpan;
+           }
+-          colLen += colspan;
+-        });
++          if (colCursor > colLen) {
++            colLen = colCursor;
++          }
 +        }
-         var trList = ele.querySelectorAll("table tr");
-         if (trList.length === 0) {
-           ele.remove();
-@@ -80266,7 +82436,7 @@ function handlePaste(ctx, e) {
+         for (var _i8 = 0; _i8 < data.length; _i8 += 1) {
+           data[_i8] = new Array(colLen);
+         }
+@@ -80130,7 +82328,7 @@ function handlePaste(ctx, e) {
+             if (_.has(ctx.luckysheetfile[_index].config.rowlen, targetR) && ctx.luckysheetfile[_index].config.rowlen[targetR] !== targetRowHeight || !_.has(ctx.luckysheetfile[_index].config.rowlen, targetR) && ctx.luckysheetfile[_index].defaultRowHeight !== targetRowHeight) {
+               rowHeightList[targetR] = targetRowHeight;
+             }
+-            _.forEach(tr.querySelectorAll("td"), function (td) {
++            _.forEach(tr.querySelectorAll("td, th"), function (td) {
+               var className = td.className;
+               var cell = {};
+               var txt = td.innerText || td.innerHTML;
+@@ -80266,7 +82464,7 @@ function handlePaste(ctx, e) {
                        }
                      }
                      if (cp === colspan - 1) {
@@ -4126,7 +4211,7 @@ index 5c9820b..a58d5aa 100644
                        if (!_.isEmpty(br) && br.substring(0, 3).toLowerCase() !== "0px") {
                          var _width3 = td.style.borderRightWidth;
                          var _type3 = td.style.borderRightStyle;
-@@ -80317,7 +82487,7 @@ function handlePaste(ctx, e) {
+@@ -80317,7 +82515,7 @@ function handlePaste(ctx, e) {
          ele.remove();
        } else if (clipboardData.files.length === 1 && clipboardData.files[0].type.indexOf("image") > -1) ; else {
          txtdata = clipboardData.getData("text/plain");
@@ -4135,7 +4220,7 @@ index 5c9820b..a58d5aa 100644
          if (isExcelFormula) {
            handleFormulaStringPaste(ctx, txtdata);
          } else {
-@@ -80357,7 +82527,7 @@ function handlePasteByClick(ctx, clipboardData, triggerType) {
+@@ -80357,7 +82555,7 @@ function handlePasteByClick(ctx, clipboardData, triggerType) {
        pasteHandlerOfCopyPaste(ctx, ctx.luckysheet_copy_save);
      }
    } else if (data.indexOf("fortune-copy-action-image") > -1) ; else if (triggerType !== "btn") {
@@ -4145,7 +4230,7 @@ index 5c9820b..a58d5aa 100644
        handleFormulaStringPaste(ctx, clipboardData);
      } else {
 diff --git a/node_modules/@fortune-sheet/core/dist/index.js b/node_modules/@fortune-sheet/core/dist/index.js
-index 04113a1..127b184 100644
+index 04113a1..e3831a4 100644
 --- a/node_modules/@fortune-sheet/core/dist/index.js
 +++ b/node_modules/@fortune-sheet/core/dist/index.js
 @@ -54185,7 +54185,7 @@ var make_ssf = function make_ssf(SSF) {
@@ -4366,12 +4451,12 @@ index 04113a1..127b184 100644
 +      normalNode.isCircular = false;
 +      filteredNormalRunList.push(normalNode);
 +    }
++  }
++  for (var m = 0; m < cycleNodes.length; m += 1) {
++    cycleNodes[m].isCircular = true;
    }
 -  formulaRunList.reverse();
 -  return formulaRunList;
-+  for (var m = 0; m < cycleNodes.length; m += 1) {
-+    cycleNodes[m].isCircular = true;
-+  }
 +  return cycleNodes.concat(filteredNormalRunList);
 +}
 +var ARRAY_MATCH_CELL_KEY_RE = /^r(-?\d+)c(-?\d+)i(.*)$/;
@@ -5348,7 +5433,7 @@ index 04113a1..127b184 100644
 +      var _val4 = _slicedToArray(val, 1);
 +      rangetxt = _val4[0];
 +    }
-+  }
+   }
 +  if (editedSheetName != null || isSameSheet !== undefined) {
 +    if (rawSheetName != null) {
 +      if (typeof editedSheetName === "string" && unquoteSheetNameForFormula(rawSheetName).toLowerCase() !== editedSheetName.toLowerCase()) {
@@ -5357,7 +5442,7 @@ index 04113a1..127b184 100644
 +    } else if (isSameSheet === false) {
 +      return txt;
 +    }
-   }
++  }
 +  var rightPrefix = "";
    var r1;
    var r2;
@@ -5493,7 +5578,7 @@ index 04113a1..127b184 100644
            str = "";
          } else {
            function_str += s;
-@@ -57826,14 +58669,105 @@ function functionStrChange(txt, type, rc, orient, stindex, step) {
+@@ -57826,7 +58669,7 @@ function functionStrChange(txt, type, rc, orient, stindex, step) {
      }
      if (i === funcstack.length - 1) {
        if (iscelldata(___default['default'].trim(str))) {
@@ -5502,12 +5587,10 @@ index 04113a1..127b184 100644
        } else {
          function_str += ___default['default'].trim(str);
        }
-     }
-     i += 1;
+@@ -57835,6 +58678,97 @@ function functionStrChange(txt, type, rc, orient, stindex, step) {
    }
--  return function_str;
-+  return function_str;
-+}
+   return function_str;
+ }
 +function shouldRecalcUnchangedFormula(calcFuncStr, isSameSheet, editedSheetName, posShifted) {
 +  if (!calcFuncStr) {
 +    return false;
@@ -5598,9 +5681,10 @@ index 04113a1..127b184 100644
 +  } finally {
 +    ctx.formulaCache.execFunctionGlobalData = null;
 +  }
- }
++}
  function rangeSetValue(ctx, cellInput, selected, fxInput) {
    var _document$activeEleme;
+   var $editor = cellInput;
 @@ -58099,12 +59033,21 @@ function updateparam(orient, txt, step) {
        _row3 += step;
      }
@@ -6832,19 +6916,21 @@ index 04113a1..127b184 100644
  function updateDropCell(ctx) {
    var _file$config, _file$config2;
    var d = getFlowdata(ctx);
-@@ -72064,7 +73732,7 @@ function updateDropCell(ctx) {
+@@ -72062,49 +73730,18 @@ function updateDropCell(ctx) {
+       if (direction === "down") {
+         for (var j = apply_str_r; j <= apply_end_r; j += 1) {
            if (hiddenRows.has("".concat(j))) continue;
-           var cell = applyData[j - apply_str_r];
-           if ((cell === null || cell === void 0 ? void 0 : cell.f) != null) {
+-          var cell = applyData[j - apply_str_r];
+-          if ((cell === null || cell === void 0 ? void 0 : cell.f) != null) {
 -            var f = "=".concat(functionCopy(ctx, cell.f, "down", j - apply_str_r + 1));
-+            var f = "=".concat(functionCopy(ctx, cell.f, "down", j - (copy_str_r + (j - apply_str_r) % csLen)));
-             var v = execfunction(ctx, f, j, i);
-             execFunctionGroup(ctx, j, i, v[1], undefined, d);
-             var _v = _slicedToArray(v, 3);
-@@ -72073,38 +73741,7 @@ function updateDropCell(ctx) {
-             if (cell.spl != null) {
-               cell.spl = v[3].data;
-             } else if (cell.v != null) {
+-            var v = execfunction(ctx, f, j, i);
+-            execFunctionGroup(ctx, j, i, v[1], undefined, d);
+-            var _v = _slicedToArray(v, 3);
+-            cell.v = _v[1];
+-            cell.f = _v[2];
+-            if (cell.spl != null) {
+-              cell.spl = v[3].data;
+-            } else if (cell.v != null) {
 -              if (isRealNum(cell.v) && !/^\d{6}(18|19|20)?\d{2}(0[1-9]|1[12])(0[1-9]|[12]\d|3[01])\d{3}(\d|X)$/i.test("".concat(cell.v))) {
 -                if (cell.v === Infinity || cell.v === -Infinity) {
 -                  cell.m = cell.v.toString();
@@ -6877,6 +6963,17 @@ index 04113a1..127b184 100644
 -                var _mask2 = _slicedToArray(_mask, 2);
 -                cell.ct = _mask2[1];
 -              }
++          var cell = applyData[j - apply_str_r];
++          if ((cell === null || cell === void 0 ? void 0 : cell.f) != null) {
++            var f = "=".concat(functionCopy(ctx, cell.f, "down", j - (copy_str_r + (j - apply_str_r) % csLen)));
++            var v = execfunction(ctx, f, j, i);
++            execFunctionGroup(ctx, j, i, v[1], undefined, d);
++            var _v = _slicedToArray(v, 3);
++            cell.v = _v[1];
++            cell.f = _v[2];
++            if (cell.spl != null) {
++              cell.spl = v[3].data;
++            } else if (cell.v != null) {
 +              formatDropCellFormulaValue(cell);
              }
            }
@@ -8203,7 +8300,7 @@ index 04113a1..127b184 100644
    }
  }
  function setCellHyperlink(ctx, id, r, c, link) {
-@@ -79985,18 +82132,39 @@ function pasteHandlerOfCopyPaste(ctx, copyRange) {
+@@ -79985,24 +82132,49 @@ function pasteHandlerOfCopyPaste(ctx, copyRange) {
    }
  }
  function handleFormulaStringPaste(ctx, formulaStr) {
@@ -8249,21 +8346,94 @@ index 04113a1..127b184 100644
 +function handlePaste(ctx, e, preParsedEle) {
    var allowEdit = isAllowEdit(ctx);
    if (!allowEdit) return;
-   if (selectionCache.isPasteAction) {
-@@ -80097,8 +82265,10 @@ function handlePaste(ctx, e) {
+-  if (selectionCache.isPasteAction) {
++  var hasSelection = Array.isArray(ctx.luckysheet_select_save) && ctx.luckysheet_select_save.length > 0;
++  var isEditingCell = Array.isArray(ctx.luckysheetCellUpdate) && ctx.luckysheetCellUpdate.length > 0;
++  var canPasteToSheet = selectionCache.isPasteAction || !isEditingCell && hasSelection && ctx.luckysheet_select_save.length === 1;
++  if (canPasteToSheet) {
+     var _ctx$luckysheet_copy_9, _ctx$hooks$beforePast, _ctx$hooks, _ctx$luckysheet_copy_0;
+-    ctx.luckysheetCellUpdate = [];
+     selectionCache.isPasteAction = false;
++    if (!hasSelection) return;
++    ctx.luckysheetCellUpdate = [];
+     var clipboardData = e.clipboardData;
+     if (!clipboardData) {
+       clipboardData = window.clipboardData;
+@@ -80095,24 +82267,50 @@ function handlePaste(ctx, e) {
+         pasteHandlerOfCopyPaste(ctx, ctx.luckysheet_copy_save);
+       }
      } else if (txtdata.indexOf("fortune-copy-action-image") > -1) ; else {
-       if (txtdata.indexOf("table") > -1) {
-         var _ele$querySelectorAll;
+-      if (txtdata.indexOf("table") > -1) {
+-        var _ele$querySelectorAll;
 -        var ele = document.createElement("div");
--        ele.innerHTML = txtdata;
-+        var ele = preParsedEle || document.createElement("div");
-+        if (!preParsedEle) {
-+          ele.innerHTML = txtdata;
++      var ele = preParsedEle || null;
++      var trList = null;
++      if (ele) {
++        trList = ele.querySelectorAll("table tr");
++      } else if (/<table\b/i.test(txtdata || "") && typeof document !== "undefined") {
++        ele = document.createElement("div");
+         ele.innerHTML = txtdata;
+-        var trList = ele.querySelectorAll("table tr");
+-        if (trList.length === 0) {
+-          ele.remove();
+-          return;
+-        }
++        trList = ele.querySelectorAll("table tr");
++      }
++      if (ele && (!trList || trList.length === 0)) {
++        ele.remove();
++        ele = null;
++        trList = null;
++      }
++      if (trList && trList.length > 0) {
++        var _ele$querySelectorAll;
+         var data = new Array(trList.length);
+         var colLen = 0;
+-        ___default['default'].forEach(trList[0].querySelectorAll("td"), function (td) {
+-          var colspan = td.colSpan;
+-          if (Number.isNaN(colspan)) {
+-            colspan = 1;
++        var occupied = [];
++        for (var _ri = 0; _ri < trList.length; _ri += 1) {
++          var rowOccupied = occupied[_ri] || (occupied[_ri] = []);
++          var colCursor = 0;
++          var rowCells = trList[_ri].querySelectorAll("td, th");
++          for (var _ci = 0; _ci < rowCells.length; _ci += 1) {
++            var cellEl = rowCells[_ci];
++            while (rowOccupied[colCursor]) {
++              colCursor += 1;
++            }
++            var rawColSpan = parseInt(cellEl.getAttribute("colspan"), 10);
++            var cellColSpan = !Number.isNaN(rawColSpan) && rawColSpan > 0 ? rawColSpan : Number.isFinite(cellEl.colSpan) && cellEl.colSpan > 0 ? cellEl.colSpan : 1;
++            var rawRowSpan = parseInt(cellEl.getAttribute("rowspan"), 10);
++            var cellRowSpan = !Number.isNaN(rawRowSpan) && rawRowSpan > 0 ? rawRowSpan : Number.isFinite(cellEl.rowSpan) && cellEl.rowSpan > 0 ? cellEl.rowSpan : 1;
++            for (var _rp = 0; _rp < cellRowSpan && _ri + _rp < trList.length; _rp += 1) {
++              var occRow = occupied[_ri + _rp] || (occupied[_ri + _rp] = []);
++              for (var _cp = 0; _cp < cellColSpan; _cp += 1) {
++                occRow[colCursor + _cp] = true;
++              }
++            }
++            colCursor += cellColSpan;
+           }
+-          colLen += colspan;
+-        });
++          if (colCursor > colLen) {
++            colLen = colCursor;
++          }
 +        }
-         var trList = ele.querySelectorAll("table tr");
-         if (trList.length === 0) {
-           ele.remove();
-@@ -80276,7 +82446,7 @@ function handlePaste(ctx, e) {
+         for (var _i8 = 0; _i8 < data.length; _i8 += 1) {
+           data[_i8] = new Array(colLen);
+         }
+@@ -80140,7 +82338,7 @@ function handlePaste(ctx, e) {
+             if (___default['default'].has(ctx.luckysheetfile[_index].config.rowlen, targetR) && ctx.luckysheetfile[_index].config.rowlen[targetR] !== targetRowHeight || !___default['default'].has(ctx.luckysheetfile[_index].config.rowlen, targetR) && ctx.luckysheetfile[_index].defaultRowHeight !== targetRowHeight) {
+               rowHeightList[targetR] = targetRowHeight;
+             }
+-            ___default['default'].forEach(tr.querySelectorAll("td"), function (td) {
++            ___default['default'].forEach(tr.querySelectorAll("td, th"), function (td) {
+               var className = td.className;
+               var cell = {};
+               var txt = td.innerText || td.innerHTML;
+@@ -80276,7 +82474,7 @@ function handlePaste(ctx, e) {
                        }
                      }
                      if (cp === colspan - 1) {
@@ -8272,7 +8442,7 @@ index 04113a1..127b184 100644
                        if (!___default['default'].isEmpty(br) && br.substring(0, 3).toLowerCase() !== "0px") {
                          var _width3 = td.style.borderRightWidth;
                          var _type3 = td.style.borderRightStyle;
-@@ -80327,7 +82497,7 @@ function handlePaste(ctx, e) {
+@@ -80327,7 +82525,7 @@ function handlePaste(ctx, e) {
          ele.remove();
        } else if (clipboardData.files.length === 1 && clipboardData.files[0].type.indexOf("image") > -1) ; else {
          txtdata = clipboardData.getData("text/plain");
@@ -8281,7 +8451,7 @@ index 04113a1..127b184 100644
          if (isExcelFormula) {
            handleFormulaStringPaste(ctx, txtdata);
          } else {
-@@ -80367,7 +82537,7 @@ function handlePasteByClick(ctx, clipboardData, triggerType) {
+@@ -80367,7 +82565,7 @@ function handlePasteByClick(ctx, clipboardData, triggerType) {
        pasteHandlerOfCopyPaste(ctx, ctx.luckysheet_copy_save);
      }
    } else if (data.indexOf("fortune-copy-action-image") > -1) ; else if (triggerType !== "btn") {
@@ -8291,7 +8461,7 @@ index 04113a1..127b184 100644
        handleFormulaStringPaste(ctx, clipboardData);
      } else {
 diff --git a/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts b/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts
-index 1dda1a5..1acaa75 100644
+index 0ae1644..a80b487 100644
 --- a/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts
 +++ b/node_modules/@fortune-sheet/core/dist/modules/formula.d.ts
 @@ -50,7 +50,7 @@ export declare function rangeHightlightselected(ctx: Context, $editor: HTMLDivEl
@@ -8304,7 +8474,7 @@ index 1dda1a5..1acaa75 100644
  export declare function onFormulaRangeDragEnd(ctx: Context): void;
  export declare function rangeDrag(ctx: Context, e: MouseEvent, cellInput: HTMLDivElement, scrollLeft: number, scrollTop: number, container: HTMLDivElement, fxInput?: HTMLDivElement | null): void;
 diff --git a/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts b/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts
-index ce92c6c..c2df1b4 100644
+index 2e4772a..ea92718 100644
 --- a/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts
 +++ b/node_modules/@fortune-sheet/core/dist/modules/sort.d.ts
 @@ -4,4 +4,4 @@ export declare function orderbydata(isAsc: boolean, index: number, data: (Cell |

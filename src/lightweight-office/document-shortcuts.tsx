@@ -76,6 +76,7 @@ export type ActiveEditorEditAction =
   | 'cut'
   | 'copy'
   | 'paste'
+  | 'pasteTextOnly'
   | 'selectAll'
 
 export type ActiveEditorCommandAction = ActiveEditorEditAction | 'saveAs'
@@ -86,6 +87,7 @@ export interface ActiveEditorCommandHandlers {
   cut?: (invocation?: OfficeActionInvocation) => boolean | void
   copy?: (invocation?: OfficeActionInvocation) => boolean | void
   paste?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
+  pasteTextOnly?: (invocation?: OfficeActionInvocation) => boolean | void | Promise<void>
   selectAll?: (invocation?: OfficeActionInvocation) => boolean | void
   saveAs?: () => Promise<void> | void
   /**
@@ -340,6 +342,10 @@ export function useBinaryDocShortcuts(
         return kind === 'pdf' ? (copyRef?.current?.() ?? false) : false
       },
       paste: (invocation) => runEditMenuCommand('paste', invocation),
+      pasteTextOnly: (invocation) => {
+        if (kind === 'word') return delegated.pasteTextOnly ? delegated.pasteTextOnly(invocation) : false
+        return executeActiveEditorEditAction('pasteTextOnly', invocation)
+      },
       selectAll: (invocation) => {
         if (runEditMenuCommand('selectAll', invocation)) return true
         return kind === 'pdf' ? (selectAllRef?.current?.() ?? false) : false

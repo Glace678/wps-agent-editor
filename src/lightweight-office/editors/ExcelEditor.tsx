@@ -5,7 +5,7 @@ import '../../../node_modules/@fortune-sheet/react/dist/index.css'
 import '../fortune-sheet-theme.css'
 import { Workbook } from '@fortune-sheet/react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
-import { defaultSettings, type Op, type Sheet } from '@fortune-sheet/core'
+import { defaultSettings, selectionCache, type Op, type Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
@@ -285,19 +285,30 @@ function dispatchExcelOverlayKeyChord(
   return true
 }
 
-async function readExcelClipboardForPaste(): Promise<{ html: string; text: string } | null> {
+async function readExcelClipboardForPaste(
+  options?: { textOnly?: boolean },
+): Promise<{ html: string; text: string } | null> {
+  const textOnly = Boolean(options?.textOnly)
   let html = ''
   let text = ''
   let readable = false
   const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
-  if (clipboard && typeof clipboard.read === 'function') {
+  if (textOnly && clipboard && typeof clipboard.readText === 'function') {
+    try {
+      text = await clipboard.readText()
+      readable = true
+    } catch {
+      // Fall back to clipboard.read() or internal copy text below.
+    }
+  }
+  if (!readable && clipboard && typeof clipboard.read === 'function') {
     try {
       const items = await clipboard.read()
       readable = true
       for (const item of items) {
         for (const type of item.types) {
           try {
-            if (type === 'text/html') {
+            if (!textOnly && type === 'text/html') {
               html += await (await item.getType(type)).text()
             } else if (type === 'text/plain') {
               text += await (await item.getType(type)).text()
@@ -311,7 +322,7 @@ async function readExcelClipboardForPaste(): Promise<{ html: string; text: strin
       // Fall back to readText() when read() is unavailable or rejected.
     }
   }
-  if (!readable && clipboard && typeof clipboard.readText === 'function') {
+  if (!readable && !textOnly && clipboard && typeof clipboard.readText === 'function') {
     try {
       text = await clipboard.readText()
       readable = true
@@ -326,13 +337,42 @@ async function readExcelClipboardForPaste(): Promise<{ html: string; text: strin
     const normalizedText = text.replace(/\s+/g, ' ').trim()
     const normalizedInternal = internalText.replace(/\s+/g, ' ').trim()
     if (!readable || !normalizedText || normalizedText === normalizedInternal) {
-      html = internalHtml
+      if (!textOnly) html = internalHtml
       if (!text) text = internalText
       readable = true
     }
   }
   if (!readable) return null
-  return { html, text }
+  return { html: textOnly ? '' : html, text }
+}
+
+function dispatchExcelSyntheticPaste(
+  overlay: HTMLElement,
+  payload: { html: string; text: string },
+  textOnly: boolean,
+): boolean {
+  if (typeof DataTransfer === 'undefined' || typeof ClipboardEvent === 'undefined') {
+    return false
+  }
+  try {
+    overlay.focus({ preventScroll: true })
+  } catch {
+    overlay.focus()
+  }
+  const dataTransfer = new DataTransfer()
+  if (!textOnly && payload.html) dataTransfer.setData('text/html', payload.html)
+  if (payload.text) dataTransfer.setData('text/plain', payload.text)
+  selectionCache.isPasteAction = true
+  try {
+    overlay.dispatchEvent(new ClipboardEvent('paste', {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dataTransfer,
+    }))
+  } finally {
+    selectionCache.isPasteAction = false
+  }
+  return true
 }
 
 // --- color logic moved to utils/excel-color.ts ---
@@ -844,19 +884,27 @@ export function ExcelEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegis
           return
         }
         if (!payload.html && !payload.text) return
-        if (typeof DataTransfer === 'undefined' || typeof ClipboardEvent === 'undefined') {
+        if (!dispatchExcelSyntheticPaste(overlay, payload, false)) {
+          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+        }
+      })()
+    },
+    pasteTextOnly: (invocation) => {
+      const api = workbookRef.current
+      if (!api || !readyRef.current) return false
+      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+      const overlay = shellRef.current?.querySelector<HTMLElement>('.fortune-sheet-overlay')
+      if (!overlay) return false
+      return (async () => {
+        const payload = await readExcelClipboardForPaste({ textOnly: true })
+        if (!payload) {
           showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
           return
         }
-        overlay.focus({ preventScroll: true })
-        const dataTransfer = new DataTransfer()
-        if (payload.html) dataTransfer.setData('text/html', payload.html)
-        if (payload.text) dataTransfer.setData('text/plain', payload.text)
-        overlay.dispatchEvent(new ClipboardEvent('paste', {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: dataTransfer,
-        }))
+        if (!payload.text) return
+        if (!dispatchExcelSyntheticPaste(overlay, payload, true)) {
+          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+        }
       })()
     },
   }), [saveWorkbook])
