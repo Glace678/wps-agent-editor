@@ -344,6 +344,8 @@ export const ar = {
   taskStatus: {
     processing: 'جارٍ المعالجة...',
     retryable: 'قابل لإعادة المحاولة',
+    retry: 'إعادة المحاولة',
+    restoreDraft: 'استعادة المسودة',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama (محلي)',

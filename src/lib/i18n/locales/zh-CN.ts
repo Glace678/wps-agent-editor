@@ -344,6 +344,8 @@ export const zhCN = {
   taskStatus: {
     processing: '正在处理...',
     retryable: '可重试',
+    retry: '重试',
+    restoreDraft: '恢复草稿',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama（本地）',

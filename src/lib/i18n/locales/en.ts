@@ -342,6 +342,8 @@ export const en = {
   taskStatus: {
     processing: 'Processing...',
     retryable: 'Retryable',
+    retry: 'Retry',
+    restoreDraft: 'Restore draft',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama (Local)',

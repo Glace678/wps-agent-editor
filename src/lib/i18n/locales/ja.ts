@@ -344,6 +344,8 @@ export const ja = {
   taskStatus: {
     processing: '処理しています...',
     retryable: '再試行可能',
+    retry: '再試行',
+    restoreDraft: '下書きを復元',
   },
   providerRegistry: {
     ollamaLocal: 'Ollama（ローカル）',

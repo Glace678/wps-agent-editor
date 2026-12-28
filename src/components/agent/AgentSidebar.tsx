@@ -35,7 +35,9 @@ import {
   formatInvocationStreamKey,
   parseStreamOperationKey,
   persistedMessages,
+  prepareRetryHistory,
   resolveAgentError,
+  restoreFailedDraftToStore,
   settleSingleAgentTurn,
 } from '@/lib/agent-turn-settlement'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
@@ -63,6 +65,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const {
     setAgents, setActiveAgentId, addMessage, appendAssistantStreamBatch, completeAssistantStream, settleStreamingMessages,
     setIsRunning, setActiveRunId, setIsStopping, setTaskStatus,
+    setLastRetryableRequest, clearLastRetryableRequest,
     ensureConversationId, clearMessages, loadConversation,
     setConversationSummaries, upsertConversationSummary,
     setCodexImportResult, setIsImportingCodex,
@@ -71,13 +74,14 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const {
     agents, activeAgentId, activeConversationId, conversationSummaries,
     codexImportResult, isImportingCodex, isRunning, taskStatus, taskStatusTone, taskStatusRetryable,
-    activeRunId, isStopping,
+    lastRetryableRequest, activeRunId, isStopping,
   } = useAgentStore(useShallow((state) => ({
     agents: state.agents, activeAgentId: state.activeAgentId,
     activeConversationId: state.activeAgentId ? state.conversationIds[state.activeAgentId] : undefined,
     conversationSummaries: state.conversationSummaries, codexImportResult: state.codexImportResult,
     isImportingCodex: state.isImportingCodex, isRunning: state.isRunning, taskStatus: state.taskStatus,
     taskStatusTone: state.taskStatusTone, taskStatusRetryable: state.taskStatusRetryable,
+    lastRetryableRequest: state.lastRetryableRequest,
     activeRunId: state.activeRunId, isStopping: state.isStopping,
   })))
   const collaborationEvents = useAgentStore((state) => collaborationMode ? state.collaborationEvents : emptyEvents)
@@ -330,38 +334,62 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const activeAgent = agents.find((a) => a.id === activeAgentId)
 
-  const handleSend = useCallback(async (content: string, attachments: AgentAttachment[]) => {
-    if (!activeAgentId || useAgentStore.getState().isRunning || (!content.trim() && !attachments.length)) return
+  const executeSingleAgentTurn = useCallback(async (
+    content: string,
+    attachments: AgentAttachment[],
+    options?: { reuseUserMessageId?: string },
+  ) => {
+    if (!activeAgentId || useAgentStore.getState().isRunning) return
+    const reuseUserMessageId = options?.reuseUserMessageId
+    if (!reuseUserMessageId && !content.trim() && !attachments.length) return
+
     const runId = crypto.randomUUID()
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
-    const userMessage: ChatMessage = {
-      id: crypto.randomUUID(),
-      role: 'user',
-      content,
-      attachments,
-      timestamp: Date.now(),
-    }
+    const conversationId = ensureConversationId(activeAgentId)
     // Review §01-9: snapshot the conversation history synchronously from the
     // store instead of the subscribed `messages` closure, which can be stale if
     // a stream event landed between render and send. Snapshot BEFORE addMessage
     // so the just-created userMessage is appended to history exactly once.
-    const history = [...(useAgentStore.getState().messages[activeAgentId] || []), userMessage]
-    addMessage(activeAgentId, userMessage)
+    const currentMessages = useAgentStore.getState().messages[activeAgentId] || []
+    const reuseResult = reuseUserMessageId
+      ? prepareRetryHistory(currentMessages, reuseUserMessageId)
+      : { reused: false, history: currentMessages }
+
+    let history: ChatMessage[]
+    let userMessageId: string
+    let initialPersist: Promise<unknown>
+
+    if (reuseResult.reused && reuseResult.userMessageId) {
+      history = reuseResult.history
+      userMessageId = reuseResult.userMessageId
+      initialPersist = Promise.resolve()
+    } else {
+      const userMessage: ChatMessage = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content,
+        attachments,
+        timestamp: Date.now(),
+      }
+      history = [...currentMessages, userMessage]
+      userMessageId = userMessage.id!
+      addMessage(activeAgentId, userMessage)
+      // Overlap initial user-turn disk write with the model request to cut TTFT,
+      // awaiting it before writing the completed turn so disk ordering holds.
+      initialPersist = persistConversation(conversationId, history).catch((persistError) => {
+        console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
+      })
+    }
+
+    clearLastRetryableRequest()
     clearCollaborationEvents()
     setIsRunning(true)
     setActiveRunId(runId)
     setIsStopping(false)
     setTaskStatus(t('agentUi.processing'), 'running')
 
-    const conversationId = ensureConversationId(activeAgentId)
-
     try {
-      // Overlap initial user-turn disk write with the model request to cut TTFT,
-      // awaiting it before writing the completed turn so disk ordering holds.
-      const initialPersist = persistConversation(conversationId, history).catch((persistError) => {
-        console.error('[AgentSidebar] Failed to persist initial conversation turn:', persistError)
-      })
-      await settleSingleAgentTurn({
+      const outcome = await settleSingleAgentTurn({
         agentId: activeAgentId,
         conversationId,
         runId,
@@ -404,16 +432,41 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           console.warn(`[AgentSidebar] Failed to persist ${context} conversation turn:`, persistError)
         },
       })
+      if (outcome.kind === 'failed' && outcome.retryable) {
+        setLastRetryableRequest({
+          kind: 'single',
+          agentId: activeAgentId,
+          conversationId,
+          userMessageId,
+          content,
+          attachments: [...attachments],
+        })
+      } else {
+        clearLastRetryableRequest()
+      }
     } catch (err) {
       console.error('[AgentSidebar] chat send failed:', err)
       if (stopLatchRef.current.isLatched(runId) || useAgentStore.getState().isStopping) {
         setTaskStatus(t('codeEditor.stopDebug'), 'stopped')
+        clearLastRetryableRequest()
       } else {
         const resolved = resolveAgentError(err, 'agents_chat')
         const statusText = resolved.message
           ? t('agentUi.requestFailed', { error: resolved.message })
           : t('agentUi.requestFailedGeneric')
         setTaskStatus(statusText, 'error', { retryable: resolved.retryable })
+        if (resolved.retryable) {
+          setLastRetryableRequest({
+            kind: 'single',
+            agentId: activeAgentId,
+            conversationId,
+            userMessageId,
+            content,
+            attachments: [...attachments],
+          })
+        } else {
+          clearLastRetryableRequest()
+        }
       }
     } finally {
       flushPendingStreamDeltas()
@@ -427,7 +480,29 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [activeAgentId, addMessage, clearCollaborationEvents, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [activeAgentId, addMessage, clearCollaborationEvents, clearLastRetryableRequest, completeAssistantStream, ensureConversationId, flushPendingStreamDeltas, handleAgentEvent, persistConversation, settleStreamingMessages, setActiveRunId, setIsRunning, setIsStopping, setLastRetryableRequest, setTaskStatus, t])
+
+  const handleSend = useCallback((content: string, attachments: AgentAttachment[]) => {
+    void executeSingleAgentTurn(content, attachments)
+  }, [executeSingleAgentTurn])
+
+  const handleRetryLastRequest = useCallback(() => {
+    const state = useAgentStore.getState()
+    const snapshot = state.lastRetryableRequest
+    if (!snapshot || snapshot.kind !== 'single' || state.isRunning) return
+    if (snapshot.agentId !== activeAgentId || snapshot.conversationId !== activeConversationId) return
+    void executeSingleAgentTurn(snapshot.content, snapshot.attachments, {
+      reuseUserMessageId: snapshot.userMessageId,
+    })
+  }, [activeAgentId, activeConversationId, executeSingleAgentTurn])
+
+  const handleRestoreFailedDraft = useCallback(() => {
+    const state = useAgentStore.getState()
+    const snapshot = state.lastRetryableRequest
+    if (!snapshot || snapshot.kind !== 'single' || state.isRunning) return
+    if (snapshot.agentId !== activeAgentId || snapshot.conversationId !== activeConversationId) return
+    restoreFailedDraftToStore(state, snapshot.agentId, snapshot.content, snapshot.attachments)
+  }, [activeAgentId, activeConversationId])
 
   const handleLoadConversation = useCallback(async (conversationId: string) => {
     if (!activeAgentId || isRunning || useAgentStore.getState().isRunning) return
@@ -509,6 +584,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
     setActiveRunId(runId)
     setIsStopping(false)
+    clearLastRetryableRequest()
     flushPendingCollaborationEvents()
     clearCollaborationEvents()
     collaborationModeRef.current = mode
@@ -565,6 +641,17 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           'error',
           { retryable: resolved.retryable },
         )
+        if (resolved.retryable) {
+          setLastRetryableRequest({
+            kind: 'collaboration',
+            task,
+            agentIds: [...agentIds],
+            rootAgentId,
+            mode,
+          })
+        } else {
+          clearLastRetryableRequest()
+        }
         const currentEvents = useAgentStore.getState().collaborationEvents
         const hasRecordedError = currentEvents.some(
           (event) => event.runId === runId && event.type === 'error',
@@ -593,15 +680,23 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       setActiveRunId(null)
       setIsStopping(false)
     }
-  }, [addCollaborationEvent, clearCollaborationEvents, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setTaskStatus, t])
+  }, [addCollaborationEvent, clearCollaborationEvents, clearLastRetryableRequest, completeAssistantStream, flushPendingCollaborationEvents, flushPendingStreamDeltas, handleAgentEvent, settleStreamingMessages, setActiveRunId, setCollaborationMode, setIsRunning, setIsStopping, setLastRetryableRequest, setTaskStatus, t])
+
+  const handleRetryCollaboration = useCallback(() => {
+    const state = useAgentStore.getState()
+    const snapshot = state.lastRetryableRequest
+    if (!snapshot || snapshot.kind !== 'collaboration' || state.isRunning) return
+    void handleMultiAgent(snapshot.task, snapshot.agentIds, snapshot.rootAgentId, snapshot.mode)
+  }, [handleMultiAgent])
 
   const handleCloseCollaboration = useCallback(() => {
     flushPendingCollaborationEvents()
     collaborationModeRef.current = null
     setCollaborationMode(null)
     clearCollaborationEvents()
+    clearLastRetryableRequest()
     setTaskStatus('')
-  }, [clearCollaborationEvents, flushPendingCollaborationEvents, setTaskStatus])
+  }, [clearCollaborationEvents, clearLastRetryableRequest, flushPendingCollaborationEvents, setTaskStatus])
 
   const handleStop = useCallback(() => {
     if (!activeRunId || isStopping || stopLatchRef.current.isLatched(activeRunId)) return
@@ -691,21 +786,41 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     await handleSaveAgent({ ...activeAgent, reasoning })
   }, [activeAgent, handleSaveAgent])
 
+  const canRecoverSingleRequest = Boolean(
+    lastRetryableRequest?.kind === 'single'
+    && activeAgentId
+    && lastRetryableRequest.agentId === activeAgentId
+    && lastRetryableRequest.conversationId === activeConversationId,
+  )
+  const canRetryCollaboration = lastRetryableRequest?.kind === 'collaboration'
+
   return (
     <aside className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-sidebar">
       {collaborationMode ? (
-        <Suspense fallback={<div className="flex flex-1" />}>
-          <CollaborationChat
-            events={collaborationEvents}
-            agents={agents}
-            providers={providers}
-            mode={collaborationMode}
+        <>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <Suspense fallback={<div className="flex h-full flex-1" />}>
+              <CollaborationChat
+                events={collaborationEvents}
+                agents={agents}
+                providers={providers}
+                mode={collaborationMode}
+                isRunning={isRunning}
+                isStopping={isStopping}
+                onStop={handleStop}
+                onClose={handleCloseCollaboration}
+              />
+            </Suspense>
+          </div>
+          <TaskStatus
+            status={taskStatus}
             isRunning={isRunning}
-            isStopping={isStopping}
-            onStop={handleStop}
-            onClose={handleCloseCollaboration}
+            tone={taskStatusTone}
+            retryable={taskStatusRetryable}
+            disabled={isRunning}
+            onRetry={canRetryCollaboration ? handleRetryCollaboration : undefined}
           />
-        </Suspense>
+        </>
       ) : (
         <>
         {/* Top Header Bar */}
@@ -817,6 +932,9 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
               isRunning={isRunning}
               tone={taskStatusTone}
               retryable={taskStatusRetryable}
+              disabled={isRunning}
+              onRetry={canRecoverSingleRequest ? handleRetryLastRequest : undefined}
+              onRestoreDraft={canRecoverSingleRequest ? handleRestoreFailedDraft : undefined}
             />
           )}
         />

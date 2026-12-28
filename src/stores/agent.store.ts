@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, ChatMessage } from '@/types/agent'
+import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, ChatMessage, CollaborationMode } from '@/types/agent'
 import type {
   CodexImportResult,
   ConversationMessage,
@@ -230,6 +230,23 @@ function isStaleStreamRun(activeRunId: string | null, runId: string): boolean {
   return (activeRunId !== null && runId !== activeRunId) || closedRunIds.has(runId)
 }
 
+export type RetryableRequestSnapshot =
+  | {
+      kind: 'single'
+      agentId: string
+      conversationId: string
+      userMessageId: string
+      content: string
+      attachments: AgentAttachment[]
+    }
+  | {
+      kind: 'collaboration'
+      task: string
+      agentIds: string[]
+      rootAgentId: string
+      mode: CollaborationMode
+    }
+
 interface AgentState {
   agents: AgentConfig[]
   activeAgentId: string | null
@@ -248,6 +265,7 @@ interface AgentState {
   taskStatus: string
   taskStatusTone: TaskStatusTone
   taskStatusRetryable: boolean
+  lastRetryableRequest: RetryableRequestSnapshot | null
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
@@ -278,6 +296,8 @@ interface AgentState {
   setActiveRunId: (runId: string | null) => void
   setIsStopping: (v: boolean) => void
   setTaskStatus: (status: string, tone?: TaskStatusTone, options?: { retryable?: boolean }) => void
+  setLastRetryableRequest: (snapshot: RetryableRequestSnapshot | null) => void
+  clearLastRetryableRequest: () => void
   setDraft: (agentId: string, value: string) => void
   appendDraft: (agentId: string, value: string) => void
   addDraftAttachments: (agentId: string, attachments: AgentAttachment[]) => void
@@ -421,6 +441,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   taskStatus: '',
   taskStatusTone: 'idle',
   taskStatusRetryable: false,
+  lastRetryableRequest: null,
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
@@ -441,6 +462,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       : state.activeAgentId
     const nextConversationIds = pruneRecordByKeys(state.conversationIds, validIds)
     const validConversationIds = new Set(Object.values(nextConversationIds))
+    const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
+      && !validIds.has(state.lastRetryableRequest.agentId)
+      ? null
+      : state.lastRetryableRequest
     return {
       agents,
       activeAgentId: nextActiveAgentId,
@@ -450,6 +475,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       truncatedConversationIds: pruneRecordByKeys(state.truncatedConversationIds, validConversationIds),
       drafts: pruneRecordByKeys(state.drafts, validIds),
       attachmentDrafts: pruneRecordByKeys(state.attachmentDrafts, validIds),
+      lastRetryableRequest: nextLastRetryableRequest,
     }
   }),
   setActiveAgentId: (id) => set({ activeAgentId: id }),
@@ -614,11 +640,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
         ? omitRecordKey(state.truncatedConversationIds, prevConversationId)
         : state.truncatedConversationIds
+      const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
+        && state.lastRetryableRequest.agentId === agentId
+        ? null
+        : state.lastRetryableRequest
       return {
         messages: { ...state.messages, [agentId]: [] },
         conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
         archivedMessageCounts: omitRecordKey(state.archivedMessageCounts, agentId),
         truncatedConversationIds: nextTruncated,
+        lastRetryableRequest: nextLastRetryableRequest,
       }
     }),
   // wps_09 A-2: the fast path stays outside set(), but the mint is a
@@ -684,6 +715,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     } else {
       nextTruncated = omitRecordKey(nextTruncated, convId)
     }
+    const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
+      && state.lastRetryableRequest.agentId === agentId
+      ? null
+      : state.lastRetryableRequest
     return {
       messages: {
         ...state.messages,
@@ -697,6 +732,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ? { ...state.archivedMessageCounts, [agentId]: droppedPersistedCount }
         : omitRecordKey(state.archivedMessageCounts, agentId),
       truncatedConversationIds: nextTruncated,
+      lastRetryableRequest: nextLastRetryableRequest,
     }
   }),
   setConversationSummaries: (conversationSummaries) => set({ conversationSummaries }),
@@ -719,11 +755,20 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return { activeRunId: runId }
   }),
   setIsStopping: (v) => set({ isStopping: v }),
-  setTaskStatus: (status, tone, options) => set({
-    taskStatus: status,
-    taskStatusTone: status ? (tone ?? 'idle') : 'idle',
-    taskStatusRetryable: status && tone === 'error' ? Boolean(options?.retryable) : false,
+  setTaskStatus: (status, tone, options) => set((state) => {
+    const nextTone = status ? (tone ?? 'idle') : 'idle'
+    const nextRetryable = Boolean(status && nextTone === 'error' && options?.retryable)
+    return {
+      taskStatus: status,
+      taskStatusTone: nextTone,
+      taskStatusRetryable: nextRetryable,
+      ...(nextRetryable ? {} : (state.lastRetryableRequest === null ? {} : { lastRetryableRequest: null })),
+    }
   }),
+  setLastRetryableRequest: (snapshot) => set({ lastRetryableRequest: snapshot }),
+  clearLastRetryableRequest: () => set((state) => (
+    state.lastRetryableRequest === null ? state : { lastRetryableRequest: null }
+  )),
   setDraft: (agentId, value) => set((state) => ({
     drafts: { ...state.drafts, [agentId]: value },
   })),

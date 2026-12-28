@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
@@ -6,14 +8,16 @@ import {
   formatInvocationStreamKey,
   parseStreamOperationKey,
   persistedMessages,
+  prepareRetryHistory,
   resolveAgentError,
   resolveTaskStatusTone,
+  restoreFailedDraftToStore,
   settleSingleAgentTurn,
   type TaskStatusTone,
 } from '../src/lib/agent-turn-settlement'
 import { t } from '../src/lib/i18n/translate'
 import { useAgentStore } from '../src/stores/agent.store'
-import type { ChatMessage } from '../src/types/agent'
+import type { AgentAttachment, ChatMessage } from '../src/types/agent'
 import type { ConversationMessage } from '../src/types/generated'
 
 const labels = {
@@ -30,9 +34,16 @@ function resetStore(): void {
   state.setIsStopping(false)
   state.setActiveRunId(null)
   state.setTaskStatus('')
+  state.clearLastRetryableRequest()
   state.clearCollaborationEvents()
   for (const agentId of Object.keys(state.messages)) {
     state.clearMessages(agentId)
+  }
+  for (const agentId of Object.keys(state.drafts)) {
+    state.setDraft(agentId, '')
+  }
+  for (const agentId of Object.keys(state.attachmentDrafts)) {
+    state.clearDraftAttachments(agentId)
   }
 }
 
@@ -362,6 +373,9 @@ async function testTaskStatusToneRendering(): Promise<void> {
       isRunning: boolean
       tone?: TaskStatusTone
       retryable?: boolean
+      onRetry?: () => void
+      onRestoreDraft?: () => void
+      disabled?: boolean
     }>
   }
 
@@ -401,8 +415,38 @@ async function testTaskStatusToneRendering(): Promise<void> {
   )
   assert.match(retryableErrorHtml, /data-status-tone="error"/)
   assert.match(retryableErrorHtml, /text-destructive/)
-  assert.match(retryableErrorHtml, /data-testid="task-status-retryable"/)
+  assert.match(retryableErrorHtml, /<span[^>]*data-testid="task-status-retryable"/)
+  assert.doesNotMatch(retryableErrorHtml, /<button[^>]*data-testid="task-status-retryable"/)
+  assert.doesNotMatch(retryableErrorHtml, /data-testid="task-status-restore-draft"/)
   assert.doesNotMatch(retryableErrorHtml, /text-emerald-500/)
+
+  const interactiveRetryHtml = renderToStaticMarkup(
+    React.createElement(TaskStatus, {
+      status: 'Request failed: timed out',
+      isRunning: false,
+      tone: 'error',
+      retryable: true,
+      onRetry: () => {},
+      onRestoreDraft: () => {},
+    }),
+  )
+  assert.match(interactiveRetryHtml, /<button[^>]*type="button"[^>]*data-testid="task-status-retryable"/)
+  assert.match(interactiveRetryHtml, /<button[^>]*type="button"[^>]*data-testid="task-status-restore-draft"/)
+  assert.match(interactiveRetryHtml, /aria-label=/)
+
+  const disabledRetryHtml = renderToStaticMarkup(
+    React.createElement(TaskStatus, {
+      status: 'Request failed: timed out',
+      isRunning: false,
+      tone: 'error',
+      retryable: true,
+      disabled: true,
+      onRetry: () => {},
+      onRestoreDraft: () => {},
+    }),
+  )
+  assert.match(disabledRetryHtml, /<button[^>]*disabled=""[^>]*data-testid="task-status-retryable"/)
+  assert.match(disabledRetryHtml, /<button[^>]*disabled=""[^>]*data-testid="task-status-restore-draft"/)
 
   const nonRetryableErrorHtml = renderToStaticMarkup(
     React.createElement(TaskStatus, {
@@ -502,6 +546,236 @@ function testColonAgentIdStreamKeyParsingAndConcurrentBubbles(): void {
   )
 }
 
+async function testRetryableSnapshotRetryWithoutDuplicateAndDraftRestore(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'writer'
+  const conversationId = store.ensureConversationId(agentId)
+  const attachments: AgentAttachment[] = [
+    {
+      path: '/tmp/wae-fixture-brief.docx',
+      grantId: 'grant-brief-1',
+      name: 'wae-fixture-brief.docx',
+      source: 'picker',
+    },
+  ]
+  const content = 'Summarize Q4 revenue trends and highlight risks.'
+  const userMessage: ChatMessage = {
+    id: 'user-retry-1',
+    role: 'user',
+    content,
+    attachments,
+    timestamp: 4_000,
+  }
+  store.addMessage(agentId, userMessage)
+  // Simulate AgentChat clearing composer draft & attachments synchronously on send.
+  store.setDraft(agentId, '')
+  store.clearDraftAttachments(agentId)
+
+  const runId1 = 'run-retry-fail-1'
+  store.setIsRunning(true)
+  store.setActiveRunId(runId1)
+  store.setTaskStatus(t('agentUi.processing'), 'running')
+
+  const initialHistory = [...(useAgentStore.getState().messages[agentId] || [])]
+  const failedOutcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId,
+    runId: runId1,
+    history: initialHistory,
+    initialPersist: Promise.resolve(),
+    executeChat: async () => {
+      throw new Error(JSON.stringify({
+        code: 'provider-timeout',
+        messageKey: 'errors.provider-timeout',
+        message: '429 Too Many Requests',
+        retryable: true,
+      }))
+    },
+    isStopLatched: () => false,
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: store.completeAssistantStream,
+    settleStreamingMessages: store.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: async () => {},
+    setTaskStatus: store.setTaskStatus,
+    labels,
+  })
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+
+  assert.equal(failedOutcome.kind, 'failed')
+  assert.equal(failedOutcome.retryable, true)
+  store.setLastRetryableRequest({
+    kind: 'single',
+    agentId,
+    conversationId,
+    userMessageId: userMessage.id!,
+    content,
+    attachments: [...attachments],
+  })
+
+  const snapshot = useAgentStore.getState().lastRetryableRequest
+  assert.ok(snapshot && snapshot.kind === 'single', 'retryable failure must store single-agent snapshot')
+  assert.equal(snapshot.content, content)
+  assert.equal(snapshot.userMessageId, userMessage.id)
+  assert.deepEqual(snapshot.attachments, attachments)
+
+  // Restore draft when composer is empty.
+  restoreFailedDraftToStore(useAgentStore.getState(), snapshot.agentId, snapshot.content, snapshot.attachments)
+  assert.equal(useAgentStore.getState().drafts[agentId], content)
+  assert.deepEqual(useAgentStore.getState().attachmentDrafts[agentId], attachments)
+
+  // Controlled restore when user already typed new text must not overwrite user input.
+  store.setDraft(agentId, 'Add executive summary first.')
+  store.clearDraftAttachments(agentId)
+  restoreFailedDraftToStore(useAgentStore.getState(), snapshot.agentId, snapshot.content, snapshot.attachments)
+  assert.equal(
+    useAgentStore.getState().drafts[agentId],
+    `Add executive summary first.\n\n${content}`,
+  )
+  assert.deepEqual(useAgentStore.getState().attachmentDrafts[agentId], attachments)
+
+  // Inject a lingering empty/streaming placeholder after the user message to verify cleanup on retry.
+  const currentWithPlaceholder: ChatMessage[] = [
+    ...(useAgentStore.getState().messages[agentId] || []),
+    {
+      id: 'stale-stream-placeholder',
+      role: 'assistant',
+      content: '   ',
+      streamingRunId: 'stale-key',
+      streamingOwnerRunId: runId1,
+    },
+  ]
+  const prepared = prepareRetryHistory(currentWithPlaceholder, snapshot.userMessageId)
+  assert.equal(prepared.reused, true)
+  assert.equal(prepared.userMessageId, userMessage.id)
+  assert.equal(prepared.history.length, 1, 'lingering empty streaming placeholder must be stripped')
+  assert.equal(prepared.history[0].role, 'user')
+
+  // Execute retry turn without calling addMessage again.
+  const runId2 = 'run-retry-succeed-2'
+  store.setIsRunning(true)
+  store.setActiveRunId(runId2)
+  store.setTaskStatus(t('agentUi.processing'), 'running')
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null, 'starting retry must clear previous snapshot')
+
+  const persistedSnapshots: ConversationMessage[][] = []
+  const retryOutcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId,
+    runId: runId2,
+    history: prepared.history,
+    initialPersist: Promise.resolve(),
+    executeChat: async () => ({
+      response: 'Q4 revenue rose 18% YoY.',
+      toolCalls: [],
+    }),
+    isStopLatched: () => false,
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: store.completeAssistantStream,
+    settleStreamingMessages: store.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: async (_cid, msgs) => {
+      persistedSnapshots.push(persistedMessages(msgs))
+    },
+    setTaskStatus: store.setTaskStatus,
+    labels,
+  })
+  store.setIsRunning(false)
+  store.setActiveRunId(null)
+
+  assert.equal(retryOutcome.kind, 'succeeded')
+  const finalMessages = useAgentStore.getState().messages[agentId] || []
+  const userCount = finalMessages.filter((m) => m.role === 'user').length
+  assert.equal(userCount, 1, 'retry must not create duplicate user messages in memory')
+  assert.equal(persistedSnapshots.length, 1)
+  assert.equal(
+    persistedSnapshots[0].filter((m) => m.role === 'user').length,
+    1,
+    'retry must not create duplicate user messages in persisted history',
+  )
+}
+
+function testRetryableSnapshotCleanupTriggers(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'writer'
+  const convId = store.ensureConversationId(agentId)
+
+  const seedSnapshot = () => {
+    store.setTaskStatus('Request failed: timed out', 'error', { retryable: true })
+    store.setLastRetryableRequest({
+      kind: 'single',
+      agentId,
+      conversationId: convId,
+      userMessageId: 'u-cleanup-1',
+      content: 'Retry me',
+      attachments: [],
+    })
+    assert.ok(useAgentStore.getState().lastRetryableRequest !== null)
+  }
+
+  // 1. Non-retryable error clears lastRetryableRequest
+  seedSnapshot()
+  store.setTaskStatus('Request failed: invalid path', 'error', { retryable: false })
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null)
+
+  // 2. clearMessages for target agent clears lastRetryableRequest
+  seedSnapshot()
+  store.clearMessages(agentId)
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null)
+
+  // 3. loadConversation for target agent clears lastRetryableRequest
+  seedSnapshot()
+  store.loadConversation(agentId, {
+    summary: {
+      id: 'conv-other',
+      title: 'Other conversation',
+      source: 'native',
+      createdAt: 1_000,
+      updatedAt: Date.now(),
+      messageCount: 1,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+    },
+    messages: [{ role: 'user', content: 'Old message', timestamp: 1_000 }],
+  })
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null)
+
+  // 4. Collaboration snapshot is preserved across unrelated single-agent clearMessages
+  //    but cleared when taskStatus is cleared.
+  store.setTaskStatus('Collaboration failed: timeout', 'error', { retryable: true })
+  store.setLastRetryableRequest({
+    kind: 'collaboration',
+    task: 'Draft launch plan',
+    agentIds: ['writer', 'reviewer'],
+    rootAgentId: 'writer',
+    mode: 'directed',
+  })
+  store.clearMessages(agentId)
+  assert.equal(useAgentStore.getState().lastRetryableRequest?.kind, 'collaboration')
+  store.setTaskStatus('')
+  assert.equal(useAgentStore.getState().lastRetryableRequest, null)
+}
+
+function testCollaborationSidebarMountsTaskStatus(): void {
+  const sidebarPath = path.resolve(process.cwd(), 'src/components/agent/AgentSidebar.tsx')
+  const source = readFileSync(sidebarPath, 'utf8')
+  const collabBranchStart = source.indexOf('{collaborationMode ? (')
+  const collabBranchEnd = source.indexOf(') : (', collabBranchStart)
+  assert.ok(collabBranchStart > 0 && collabBranchEnd > collabBranchStart, 'AgentSidebar must have collaborationMode branch')
+  const collabBranch = source.slice(collabBranchStart, collabBranchEnd)
+  assert.match(collabBranch, /<CollaborationChat\b/, 'collaboration branch must render CollaborationChat')
+  assert.match(collabBranch, /<TaskStatus\b/, 'collaboration branch must mount TaskStatus')
+  assert.match(collabBranch, /retryable=\{taskStatusRetryable\}/, 'collaboration TaskStatus must receive taskStatusRetryable')
+  assert.match(collabBranch, /onRetry=\{canRetryCollaboration \? handleRetryCollaboration : undefined\}/, 'collaboration TaskStatus must wire handleRetryCollaboration')
+  assert.match(source, /kind:\s*'collaboration'/, 'handleMultiAgent must record collaboration retry snapshot')
+  assert.match(source, /handleCloseCollaboration[\s\S]*?clearLastRetryableRequest\(\)/, 'handleCloseCollaboration must clear retry snapshot')
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
@@ -509,6 +783,9 @@ async function main(): Promise<void> {
   await testAlreadyFinishedCancelCommitsAndPersistsCompletedTurn()
   await testTaskStatusToneRendering()
   testColonAgentIdStreamKeyParsingAndConcurrentBubbles()
+  await testRetryableSnapshotRetryWithoutDuplicateAndDraftRestore()
+  testRetryableSnapshotCleanupTriggers()
+  testCollaborationSidebarMountsTaskStatus()
   console.log('PASS agent turn settlement & stream key parsing tests')
 }
 

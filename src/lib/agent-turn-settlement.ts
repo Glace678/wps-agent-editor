@@ -1,5 +1,5 @@
 import { AppError, errorMessage } from '@/platform/app-error'
-import type { ChatMessage } from '@/types/agent'
+import type { AgentAttachment, ChatMessage } from '@/types/agent'
 import type { ConversationMessage } from '@/types/generated'
 
 export type TaskStatusTone = 'idle' | 'running' | 'success' | 'stopped' | 'error'
@@ -111,6 +111,78 @@ export function resolveTaskStatusTone(
     return tone
   }
   return 'idle'
+}
+
+export interface RetryHistoryPreparation {
+  reused: boolean
+  history: ChatMessage[]
+  userMessageId?: string
+}
+
+/**
+ * Reuses an already-persisted user message for a single-agent retry without
+ * duplicating the user bubble. Any trailing empty or still-streaming
+ * placeholders after that user message are stripped while preserving valid
+ * persisted content.
+ */
+export function prepareRetryHistory(
+  messages: readonly ChatMessage[],
+  reuseUserMessageId: string,
+): RetryHistoryPreparation {
+  let userIndex = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role === 'user' && message.id === reuseUserMessageId) {
+      userIndex = i
+      break
+    }
+  }
+  if (userIndex < 0) {
+    return { reused: false, history: [...messages] }
+  }
+  const prefix = messages.slice(0, userIndex + 1)
+  const trailing = messages.slice(userIndex + 1).filter((message) => {
+    if (message.streamingRunId !== undefined || message.streamingOwnerRunId !== undefined) {
+      return false
+    }
+    const previews = message.attachments ?? message.attachmentPreviews
+    return Boolean(message.content.trim() || previews?.length)
+  })
+  return {
+    reused: true,
+    history: [...prefix, ...trailing],
+    userMessageId: reuseUserMessageId,
+  }
+}
+
+export interface DraftRestoreStoreLike {
+  drafts: Record<string, string>
+  setDraft: (agentId: string, value: string) => void
+  appendDraft: (agentId: string, value: string) => void
+  addDraftAttachments: (agentId: string, attachments: AgentAttachment[]) => void
+}
+
+/**
+ * Restores a failed request's text and attachments into the composer without
+ * silently overwriting text the user may have typed after the failure.
+ */
+export function restoreFailedDraftToStore(
+  store: DraftRestoreStoreLike,
+  agentId: string,
+  content: string,
+  attachments: readonly AgentAttachment[],
+): void {
+  if (content) {
+    const currentDraft = store.drafts[agentId] ?? ''
+    if (!currentDraft.trim()) {
+      store.setDraft(agentId, content)
+    } else if (currentDraft !== content && !currentDraft.includes(content)) {
+      store.appendDraft(agentId, content)
+    }
+  }
+  if (attachments.length > 0) {
+    store.addDraftAttachments(agentId, [...attachments])
+  }
 }
 
 export function persistedMessages(messages: ChatMessage[]): ConversationMessage[] {
