@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { isImeComposing } from '@/lib/ime'
 import {
   Bold,
   ChevronDown,
@@ -1034,6 +1035,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 onFocus={(e) => e.currentTarget.select()}
                 onBlur={() => setPageInput(String(currentPage))}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return
                   if (e.key === 'Enter') {
                     e.preventDefault()
                     commitPageInput()

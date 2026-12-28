@@ -344,6 +344,48 @@ async function runRegressionTests() {
     }
   }
 
+  // 4. WKWebView trailing Enter / Escape / Tab within the 50ms post-compositionend
+  //    grace window must NOT commit or close the font picker; normal Enter works after.
+  {
+    const fontFaces = [
+      makeFontFace('Arial'),
+      makeFontFace('SimSun', '宋体'),
+    ]
+    const h = createHarness(['Arial', 'SimSun'], fontFaces)
+    try {
+      await h.flushMutations()
+      const input = h.popup.querySelector<HTMLInputElement>('.word-font-picker-search-input')!
+      assert.ok(input, 'font search input should be mounted')
+
+      let caretClicked = 0
+      h.document.querySelector('.sd-font-combobox__caret')?.addEventListener('click', () => {
+        caretClicked += 1
+      })
+
+      input.dispatchEvent(new h.document.defaultView!.Event('compositionstart', { bubbles: true }))
+      h.pressKey('Enter')
+      h.pressKey('Tab')
+      h.pressKey('Escape')
+      assert.deepEqual(h.selectedFonts, [], 'keys during composition must not select a font')
+      assert.equal(caretClicked, 0, 'Escape during composition must not close font picker')
+
+      input.dispatchEvent(new h.document.defaultView!.Event('compositionend', { bubbles: true }))
+      // Immediate WKWebView trailing Enter / Tab / Escape inside the 50ms grace window
+      h.pressKey('Enter')
+      h.pressKey('Tab')
+      h.pressKey('Escape')
+      assert.deepEqual(h.selectedFonts, [], 'trailing Enter/Tab inside grace window must not select a font')
+      assert.equal(caretClicked, 0, 'trailing Escape inside grace window must not close font picker')
+
+      // After the 50ms grace window expires, normal Enter selects the active font.
+      await new Promise((resolve) => setTimeout(resolve, 65))
+      h.pressKey('Enter')
+      assert.deepEqual(h.selectedFonts, ['Arial'], 'normal Enter after grace window must select active font')
+    } finally {
+      h.cleanup()
+    }
+  }
+
   console.log('word font search async sync & cached normalization: ok')
 }
 

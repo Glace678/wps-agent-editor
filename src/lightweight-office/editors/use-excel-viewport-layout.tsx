@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 import { decorateExcelToolbarShortcuts } from '../utils/excel-toolbar-shortcuts'
 import {
   createExcelLayoutSyncScheduler,
@@ -436,7 +437,7 @@ export function useExcelViewportLayout({
         return
       }
 
-      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+      if (event.key !== 'Escape' || isImeComposing(event)) return
       const closeControl = findTopmostCloseControl()
       if (!closeControl) return
 

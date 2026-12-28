@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { PDF_MARKUP_COLORS } from '../components/PdfToolbar'
 import type {
   PdfAnnotationRecord,
@@ -433,6 +434,7 @@ export function PdfAnnotationSidebar({
                         )}
                         onChange={(event) => setCommentDraft(event.target.value)}
                         onKeyDown={(event) => {
+                          if (isImeComposing(event)) return
                           if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
                             event.preventDefault()
                             commitComment(record)

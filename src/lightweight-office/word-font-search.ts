@@ -1,4 +1,5 @@
 import type { LanguageCode } from '../lib/i18n'
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { isSymbolFontFamily, type SystemFontFace } from './utils/system-fonts'
 import {
   buildFontSearchTerms,
@@ -227,6 +228,7 @@ function decorateFontPicker(
   }
 
   const stopInputEvent = (event: Event) => event.stopPropagation()
+  ensureImeCompositionTracking(popup.ownerDocument)
   input.addEventListener('input', (event) => {
     event.stopPropagation()
     filterOptions()
@@ -238,7 +240,7 @@ function decorateFontPicker(
   input.addEventListener('compositionend', stopInputEvent)
   input.addEventListener('keydown', (event) => {
     event.stopPropagation()
-    if (event.isComposing || event.keyCode === 229) return
+    if (isImeComposing(event, { includeTab: true })) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       moveActive(event.key === 'ArrowDown' ? 1 : -1)

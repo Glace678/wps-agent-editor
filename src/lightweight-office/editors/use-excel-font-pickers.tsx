@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 import { normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { buildFontSearchTerms, normalizeFontSearchText } from '../utils/font-search'
 import { mountExcelCircularColorPicker, unmountExcelCircularColorPicker } from '../components/ExcelCircularColorPicker'
@@ -439,7 +440,7 @@ export function useExcelFontPickers({
         // Keep normal typing inside the editable picker instead of letting the
         // worksheet consume the key and steal focus from the input.
         event.stopPropagation()
-        if (event.isComposing || event.keyCode === 229) return
+        if (isImeComposing(event, { includeTab: true })) return
 
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault()
@@ -587,7 +588,7 @@ export function useExcelFontPickers({
 
       const onKeyDown = (e: KeyboardEvent) => {
         e.stopPropagation()
-        if (e.isComposing || e.keyCode === 229) return
+        if (isImeComposing(e, { includeTab: true })) return
 
         if (e.key === 'Enter') {
           e.preventDefault()

@@ -10,6 +10,7 @@ import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { PresentationFileSession } from '../utils/presentation-file-session'
 import { invalidatePreparedFileCache } from '../utils/file-io'
 import { createPresentationPrintController } from '../presentation-print'
@@ -719,6 +720,7 @@ export function PresentationViewer({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (editDialogMode !== null) return
+      if (isImeComposing(event)) return
       const root = rootRef.current
       if (!root) return
       const target = event.target
@@ -799,6 +801,7 @@ export function PresentationViewer({
   }
 
   const onPageInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(event)) return
     if (event.key === 'Enter') {
       event.preventDefault()
       commitPageInput()

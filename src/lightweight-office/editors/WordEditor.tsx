@@ -15,7 +15,7 @@ import {
   normalizeWheelZoomDelta,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isImeComposing } from '@/lib/ime'
+import { isImeComposing, isImeCompositionActive } from '@/lib/ime'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isSamePath } from '@/lib/path'
 import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
@@ -609,7 +609,6 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
   const [totalPages, setTotalPages] = useState<number | null>(null)
   const savePathRef = useRef(filePath)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
-  const isComposingRef = useRef(false)
   // Stat of the file as last loaded/saved; compared before overwriting to
   // detect an external modification (wps_04 F5).
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
@@ -1049,18 +1048,9 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const onDirectEdit = (event: Event) => {
       if (isEditorDomTarget(event.target)) armDirtyTracking()
     }
-    const onCompositionStart = (event: Event) => {
-      if (isEditorDomTarget(event.target)) isComposingRef.current = true
-    }
-    const onCompositionEnd = () => {
-      isComposingRef.current = false
-    }
-    const onBlur = (event: Event) => {
-      if (isEditorDomTarget(event.target)) isComposingRef.current = false
-    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (!isEditorDomTarget(event.target)) return
-      if (isComposingRef.current || isImeComposingKeyEvent(event)) return
+      if (isImeComposingKeyEvent(event)) return
       if (NON_EDIT_KEYS.has(event.key)) return
       if ((event.ctrlKey || event.metaKey) && !event.altKey) {
         const key = event.key.toLowerCase()
@@ -1077,20 +1067,13 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     globalThis.document.addEventListener('paste', onDirectEdit, true)
     globalThis.document.addEventListener('cut', onDirectEdit, true)
     globalThis.document.addEventListener('drop', onDirectEdit, true)
-    globalThis.document.addEventListener('compositionstart', onCompositionStart, true)
-    globalThis.document.addEventListener('compositionend', onCompositionEnd, true)
-    globalThis.document.addEventListener('blur', onBlur, true)
     globalThis.document.addEventListener('keydown', onKeyDown, true)
     globalThis.document.addEventListener('pointerdown', onToolbarAction, true)
     return () => {
-      isComposingRef.current = false
       globalThis.document.removeEventListener('beforeinput', onDirectEdit, true)
       globalThis.document.removeEventListener('paste', onDirectEdit, true)
       globalThis.document.removeEventListener('cut', onDirectEdit, true)
       globalThis.document.removeEventListener('drop', onDirectEdit, true)
-      globalThis.document.removeEventListener('compositionstart', onCompositionStart, true)
-      globalThis.document.removeEventListener('compositionend', onCompositionEnd, true)
-      globalThis.document.removeEventListener('blur', onBlur, true)
       globalThis.document.removeEventListener('keydown', onKeyDown, true)
       globalThis.document.removeEventListener('pointerdown', onToolbarAction, true)
     }
@@ -1438,7 +1421,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isComposingRef.current || isImeComposingKeyEvent(e)) return
+      if (isImeComposingKeyEvent(e)) return
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return
       if (viewModeRef.current !== 'page' || hasOpenModalDialog()) return
       if (!isInsideWordCanvas(e.target)) return
@@ -1563,7 +1546,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
       const cmds = activeEditor.commands
 
       if (action === 'undo' || action === 'redo') {
-        if (isComposingRef.current || activeEditor.view?.composing) return false
+        if (isImeCompositionActive() || activeEditor.view?.composing) return false
         focusWordEditor(activeEditor)
         armDirtyTracking()
         const fn = cmds?.[action]
@@ -1936,7 +1919,7 @@ export function WordEditor({ filePath, onReady, onDirty, onSaveSuccess, onRegist
     const canRunEditingCommand = (): boolean => canMutateDocument()
 
     const canRunZoomShortcut = (): boolean => {
-      if (hasOpenModalDialog() || isComposingRef.current) return false
+      if (hasOpenModalDialog() || isImeCompositionActive()) return false
       const activeEl = globalThis.document.activeElement
       if (isUnrelatedPanelTarget(activeEl) || isEditableFormControl(activeEl)) return false
       return true
