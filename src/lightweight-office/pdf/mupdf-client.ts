@@ -25,6 +25,8 @@ import type {
   PdfTextLayer,
   PdfWorkerRequest,
 } from './mupdf-protocol'
+import { registerCacheEvictionParticipant } from '../../lib/cache-lifecycle'
+import { PDF_WARM_WORKER_BUDGETS, resolveCacheBudget } from '../../lib/memory-tier'
 import { isPdfMutationResult, isPdfWorkerResponse, resolvePdfRenderScope, validPdfResult } from './mupdf-protocol'
 import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS } from './pdf-search'
 import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
@@ -152,13 +154,22 @@ export interface WorkerMemoryStats {
 }
 
 const DEFAULT_WARM_WORKER_LIMITS: WarmWorkerLimits = {
-  maxWasmBytes: 128 * 1024 * 1024,
+  maxWasmBytes: PDF_WARM_WORKER_BUDGETS.high.maxBytes,
   maxCumulativeDocumentBytes: 32 * 1024 * 1024,
   maxCumulativePages: 100,
-  maxRecycles: 8,
+  maxRecycles: PDF_WARM_WORKER_BUDGETS.high.maxEntries,
 }
 
-let warmWorkerLimits: WarmWorkerLimits = { ...DEFAULT_WARM_WORKER_LIMITS }
+export function resolveDefaultWarmWorkerLimits(deviceMemoryGb?: number | null): WarmWorkerLimits {
+  const budget = resolveCacheBudget(PDF_WARM_WORKER_BUDGETS, deviceMemoryGb)
+  return {
+    ...DEFAULT_WARM_WORKER_LIMITS,
+    maxWasmBytes: budget.maxBytes,
+    maxRecycles: budget.maxEntries,
+  }
+}
+
+let warmWorkerLimits: WarmWorkerLimits = resolveDefaultWarmWorkerLimits()
 let ephemeralSaveThresholdBytes = DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES
 
 const workerStatsMap = new WeakMap<Worker, WorkerMemoryStats>()
@@ -193,6 +204,7 @@ function exceedsWarmWorkerCap(stats: WorkerMemoryStats): boolean {
 interface WarmWorkerEntry {
   worker: Worker
   idleTimer: ReturnType<typeof setTimeout>
+  parkedAt: number
   onMessage: (event: MessageEvent<unknown>) => void
   onError: () => void
 }
@@ -245,7 +257,19 @@ function parkWarmWorker(worker: Worker): void {
     if (warmWorker?.worker === worker) clearWarmWorker(true)
   }, WARM_WORKER_IDLE_TTL_MS)
   ;(idleTimer as { unref?: () => void }).unref?.()
-  warmWorker = { worker, idleTimer, onMessage, onError }
+  warmWorker = { worker, idleTimer, parkedAt: Date.now(), onMessage, onError }
+}
+
+function evictIdleWarmWorker(maxAgeMs: number, now: number = Date.now()): number {
+  if (!warmWorker) {
+    return 0
+  }
+  const safeMaxAgeMs = Number.isFinite(maxAgeMs) ? Math.max(0, maxAgeMs) : 0
+  if (now - warmWorker.parkedAt >= safeMaxAgeMs) {
+    clearWarmWorker(true)
+    return 1
+  }
+  return 0
 }
 
 type PdfWorkerRequestInput = PdfWorkerRequest extends infer Request
@@ -356,9 +380,12 @@ export class MuPdfWorkerClient {
   }
 
   static configureWarmPoolLimits(overrides: Partial<WarmWorkerLimits> | null): void {
-    warmWorkerLimits = overrides
-      ? { ...DEFAULT_WARM_WORKER_LIMITS, ...overrides }
-      : { ...DEFAULT_WARM_WORKER_LIMITS }
+    const defaults = resolveDefaultWarmWorkerLimits()
+    if (overrides) {
+      warmWorkerLimits = { ...defaults, ...overrides }
+    } else {
+      warmWorkerLimits = defaults
+    }
   }
 
   static get ephemeralSaveThresholdBytes(): number {
@@ -1746,3 +1773,13 @@ export class MuPdfWorkerClient {
     this.worker.terminate()
   }
 }
+
+MuPdfWorkerClient.configureWarmPoolLimits(null)
+
+registerCacheEvictionParticipant({
+  id: 'mupdfWarmPool',
+  evictIdle: (maxAgeMs, now) => evictIdleWarmWorker(maxAgeMs, now),
+  clear: () => {
+    MuPdfWorkerClient.clearWarmPool()
+  },
+})

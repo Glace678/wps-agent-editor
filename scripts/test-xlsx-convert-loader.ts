@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createEmptyUnmodeledPartCounts } from '../src/lightweight-office/utils/xlsx-charts'
 import {
   createXlsxConvertLoader,
   type XlsxConvertModule,
@@ -15,6 +16,9 @@ function createStubModule(): XlsxConvertModule {
       sheets: [],
       hasUnsupportedCharts: false,
       unsupportedChartCount: 0,
+      hasUnmodeledParts: false,
+      unmodeledPartCount: 0,
+      counts: createEmptyUnmodeledPartCounts(),
       workbookMetadata: undefined,
     }),
     sheetsToXlsxBuffer: async () => new ArrayBuffer(0),
@@ -150,10 +154,33 @@ async function run(): Promise<void> {
       [],
       'ExcelEditor.tsx must only use type-only imports from ../excel-print',
     )
+    const importClientSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/utils/xlsx-import-client.ts'),
+      'utf8',
+    )
+    const exportClientSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/utils/xlsx-export-worker-client.ts'),
+      'utf8',
+    )
+    assert.deepEqual(
+      runtimeImportsOf(importClientSrc, './xlsx-convert'),
+      [],
+      'xlsx-import-client.ts must only use type-only imports from ./xlsx-convert',
+    )
+    assert.deepEqual(
+      runtimeImportsOf(exportClientSrc, './xlsx-convert'),
+      [],
+      'xlsx-export-worker-client.ts must only use type-only imports from ./xlsx-convert',
+    )
     assert.match(
-      excelEditorSrc,
+      importClientSrc,
       /loadXlsxConvert\(\)/,
-      'ExcelEditor.tsx must load xlsx-convert via loadXlsxConvert()',
+      'xlsx-import-client.ts must load xlsx-convert via loadXlsxConvert() on main-thread fallback',
+    )
+    assert.match(
+      exportClientSrc,
+      /loadXlsxConvert\(\)/,
+      'xlsx-export-worker-client.ts must load xlsx-convert via loadXlsxConvert() on main-thread fallback',
     )
     assert.match(
       excelEditorSrc,

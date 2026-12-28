@@ -32,7 +32,8 @@ interface PdfPageOrganizerProps {
   pages: PdfPageInfo[]
   currentPage: number
   selectedPages: number[]
-  canEdit: boolean
+  canAssemble: boolean
+  canExport?: boolean
   busy: boolean
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   thumbnailVersion: number
@@ -121,7 +122,8 @@ export function PdfPageOrganizer({
   pages,
   currentPage,
   selectedPages,
-  canEdit,
+  canAssemble,
+  canExport = true,
   busy,
   clientRef,
   thumbnailVersion,
@@ -514,7 +516,7 @@ export function PdfPageOrganizer({
   const insertAnchor = activeTargets.length > 0
     ? Math.min(Math.max(...activeTargets) + 1, pages.length)
     : pages.length
-  const canDeleteActive = canEdit && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
+  const canDeleteActive = canAssemble && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
 
   const rovingIndex = pages.length > 0 ? Math.min(Math.max(focusedIndex, 0), pages.length - 1) : 0
 
@@ -610,7 +612,9 @@ export function PdfPageOrganizer({
   }
 
   const movePage = (fromIndex: number, toIndex: number) => {
-    if (!canEdit || busy || fromIndex === toIndex || toIndex < 0 || toIndex >= pages.length) return
+    if (!canAssemble || busy || fromIndex === toIndex || toIndex < 0 || toIndex >= pages.length) {
+      return
+    }
     const order = pages.map((_, idx) => idx)
     const [moved] = order.splice(fromIndex, 1)
     order.splice(toIndex, 0, moved!)
@@ -638,7 +642,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-insert-blank"
           title={t('pdfViewer.organizerInsertBlank')}
           aria-label={t('pdfViewer.organizerInsertBlank')}
-          disabled={!canEdit || busy}
+          disabled={!canAssemble || busy}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onInsertBlankPage(insertAnchor)}
         >
@@ -649,7 +653,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-merge-pdf"
           title={t('pdfViewer.organizerMergePdf')}
           aria-label={t('pdfViewer.organizerMergePdf')}
-          disabled={!canEdit || busy}
+          disabled={!canAssemble || busy}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onMergePdf(insertAnchor)}
         >
@@ -660,7 +664,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-rotate"
           title={t('pdfViewer.organizerRotateSelected')}
           aria-label={t('pdfViewer.organizerRotateSelected')}
-          disabled={!canEdit || busy || activeTargets.length === 0}
+          disabled={!canAssemble || busy || activeTargets.length === 0}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onRotatePages(activeTargets, 90)}
         >
@@ -683,7 +687,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-export-pdf"
           title={t('pdfViewer.exportSelectedPdf')}
           aria-label={t('pdfViewer.exportSelectedPdf')}
-          disabled={busy || activeTargets.length === 0}
+          disabled={!canExport || busy || activeTargets.length === 0}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('pdf', activeTargets)}
         >
@@ -694,7 +698,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-export-png"
           title={t('pdfViewer.exportSelectedPng')}
           aria-label={t('pdfViewer.exportSelectedPng')}
-          disabled={busy || activeTargets.length === 0}
+          disabled={!canExport || busy || activeTargets.length === 0}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('png', activeTargets)}
         >
@@ -732,15 +736,19 @@ export function PdfPageOrganizer({
                 contentVisibility: 'auto',
                 containIntrinsicSize: `184px ${intrinsicHeight}px`,
               }}
-              draggable={canEdit && !busy}
+              draggable={canAssemble && !busy}
               onDragStart={(event) => {
-                if (!canEdit || busy) return
+                if (!canAssemble || busy) {
+                  return
+                }
                 setDragSourceIndex(index)
                 event.dataTransfer.effectAllowed = 'move'
                 event.dataTransfer.setData('text/plain', String(index))
               }}
               onDragOver={(event) => {
-                if (!canEdit || busy || dragSourceIndex === null) return
+                if (!canAssemble || busy || dragSourceIndex === null) {
+                  return
+                }
                 event.preventDefault()
                 event.dataTransfer.dropEffect = 'move'
                 if (dragOverIndex !== index) setDragOverIndex(index)
@@ -815,7 +823,7 @@ export function PdfPageOrganizer({
                 <span className="font-medium tabular-nums">
                   {pageLabel}
                 </span>
-                {canEdit && (
+                {canAssemble && (
                   <div className="flex items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     <button
                       type="button"
