@@ -1,6 +1,6 @@
 import type ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import type { Sheet } from '@fortune-sheet/core'
+import { rewriteFormulaSheetNames, type Sheet } from '@fortune-sheet/core'
 import { asArrayBuffer } from './xlsx-coordinates'
 import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
 
@@ -311,118 +311,17 @@ export function resolveWorkbookMetadata(
   }
 }
 
-function formatExcelSheetPrefix(sheetName: string): string {
-  // Quote sheet names containing spaces, punctuation, leading digits, or A1/R1C1-like tokens.
-  const needsQuotes = !/^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_.\u00A0-\uFFFF]*$/.test(sheetName)
-    || /^[A-Za-z]{1,3}\d+$/.test(sheetName)
-    || /^[Rr]\d*[Cc]\d*$/.test(sheetName)
-  if (!needsQuotes) return sheetName
-  return `'${sheetName.replace(/'/g, "''")}'`
-}
-
-function isFormulaBoundaryChar(ch: string | undefined): boolean {
-  if (!ch) return true
-  return !/[A-Za-z0-9_.$'\u00A0-\uFFFF]/.test(ch)
-}
-
 /**
- * Rewrite worksheet name prefixes (`OldName!` or `'Old Name'!`) in a defined
- * name formula when sheets were renamed before export, skipping string literals.
+ * Rewrite single-sheet (`OldName!` / `'Old Name'!`) and 3D cross-sheet
+ * (`Start:End!` / `'Start:End'!`) worksheet prefixes in a defined name formula
+ * when sheets were renamed before export, delegating to the unified
+ * `@fortune-sheet/core` lexer/formatter.
  */
 function rewriteSheetNamesInFormula(
   formula: string,
   renamedSheets: ReadonlyMap<string, string>,
 ): string {
-  if (renamedSheets.size === 0 || !formula.includes('!')) return formula
-
-  const renamedByLower = new Map<string, string>()
-  for (const [oldName, newName] of renamedSheets.entries()) {
-    renamedByLower.set(oldName.toLowerCase(), newName)
-  }
-
-  let out = ''
-  let i = 0
-  const len = formula.length
-
-  while (i < len) {
-    const ch = formula[i]
-
-    // Skip double-quoted Excel string literals ("...""...").
-    if (ch === '"') {
-      const start = i
-      i += 1
-      while (i < len) {
-        if (formula[i] === '"') {
-          if (formula[i + 1] === '"') {
-            i += 2
-            continue
-          }
-          i += 1
-          break
-        }
-        i += 1
-      }
-      out += formula.slice(start, i)
-      continue
-    }
-
-    // Handle single-quoted sheet names: 'Old ''Name'''!
-    if (ch === '\'') {
-      const start = i
-      let j = i + 1
-      let unescaped = ''
-      let closed = false
-      while (j < len) {
-        if (formula[j] === '\'') {
-          if (formula[j + 1] === '\'') {
-            unescaped += '\''
-            j += 2
-            continue
-          }
-          closed = true
-          j += 1
-          break
-        }
-        unescaped += formula[j]
-        j += 1
-      }
-      if (closed && formula[j] === '!') {
-        const replacement = renamedByLower.get(unescaped.toLowerCase())
-        if (replacement !== undefined) {
-          out += `${formatExcelSheetPrefix(replacement)}!`
-          i = j + 1
-          continue
-        }
-      }
-      out += formula.slice(start, j)
-      i = j
-      continue
-    }
-
-    // Handle unquoted sheet names at token boundaries: OldName!
-    if (isFormulaBoundaryChar(i > 0 ? formula[i - 1] : undefined)) {
-      let matched = false
-      for (const [oldName, newName] of renamedSheets.entries()) {
-        const end = i + oldName.length
-        if (
-          end < len
-          && formula[end] === '!'
-          && formula.slice(i, end).toLowerCase() === oldName.toLowerCase()
-        ) {
-          out += `${formatExcelSheetPrefix(newName)}!`
-          i = end + 1
-          matched = true
-          break
-        }
-      }
-      if (matched) continue
-    }
-
-    out += ch
-    i += 1
-  }
-
-  return out
+  return rewriteFormulaSheetNames(formula, renamedSheets)
 }
 
 function serializeDefinedNameXml(entry: XlsxDefinedName): string {

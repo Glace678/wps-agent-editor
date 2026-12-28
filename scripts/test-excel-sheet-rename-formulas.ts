@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import {
   api,
   defaultContext,
@@ -10,7 +12,9 @@ import {
   execFunctionGroup,
   execfunction,
   getSheetIndex,
+  getcellrange,
   groupValuesRefresh,
+  rewriteFormulaSheetNames,
   setCellValue,
   setFormulaCellInfoMap,
   type Cell,
@@ -18,6 +22,11 @@ import {
   type Context,
   type Sheet,
 } from '@fortune-sheet/core'
+import {
+  sheetsToXlsxBuffer,
+  xlsxBufferToSheetsWithMetadata,
+} from '../src/lightweight-office/utils/xlsx-convert'
+import { asArrayBuffer } from '../src/lightweight-office/utils/xlsx-coordinates'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -225,7 +234,148 @@ function assertSummaryAfterPrimaryRenames(ctx: Context): void {
   assert.equal(data[7][0]?.v, 50)
 }
 
-function run(): void {
+async function runProbeP5ThreeDSheetRefs(): Promise<void> {
+  // P5a: Opening and renaming a workbook with =SUM(Sheet1:Sheet3!A1) must not crash in getcellrange.
+  const sheet1To3Fixture: Sheet[] = [
+    {
+      id: 'sheet-summary-3d',
+      name: 'Summary',
+      order: 0,
+      celldata: [
+        { r: 0, c: 0, v: makeCell(60, '=SUM(Sheet1:Sheet3!A1)') },
+      ],
+      calcChain: [
+        { r: 0, c: 0, id: 'sheet-summary-3d', func: [true, 60, '=SUM(Sheet1:Sheet3!A1)'] },
+      ],
+    },
+    { id: 'sheet-1', name: 'Sheet1', order: 1, celldata: [{ r: 0, c: 0, v: makeCell(10) }] },
+    { id: 'sheet-2', name: 'Sheet2', order: 2, celldata: [{ r: 0, c: 0, v: makeCell(20) }] },
+    { id: 'sheet-3', name: 'Sheet3', order: 3, celldata: [{ r: 0, c: 0, v: makeCell(30) }] },
+  ]
+  const ctx3d = mountWorkbook(sheet1To3Fixture)
+
+  // Direct getcellrange calls on 3D references return null cleanly instead of throwing.
+  assert.equal(getcellrange(ctx3d, 'Sheet1:Sheet3!A1'), null)
+  assert.equal(getcellrange(ctx3d, "'Sheet 1:Sheet 3'!A1"), null)
+  assert.equal(getcellrange(ctx3d, "'Sheet 1':'Sheet 3'!A1"), null)
+  assert.equal(getcellrange(ctx3d, 'Alpha:Gamma!A1:B2'), null)
+
+  // Renaming Sheet1 and Sheet3 via editSheetName must not crash and must produce valid Excel 3D syntax.
+  ctx3d.currentSheetId = 'sheet-1'
+  editSheetName(ctx3d, makeEditable('Sheet1', 'Sheet 1'))
+  assert.equal(ctx3d.luckysheetfile[0].data![0][0]?.f, "=SUM('Sheet 1:Sheet3'!A1)")
+  ctx3d.currentSheetId = 'sheet-3'
+  editSheetName(ctx3d, makeEditable('Sheet3', 'Sheet 3'))
+  assert.equal(ctx3d.luckysheetfile[0].data![0][0]?.f, "=SUM('Sheet 1:Sheet 3'!A1)")
+
+  // P5b: =SUM(Alpha:Gamma!A1) renamed sequentially on both ends -> =SUM('Alpha New:Gamma New'!A1)
+  const alphaGammaFixture: Sheet[] = [
+    {
+      id: 'sheet-sum-ag',
+      name: 'Summary',
+      order: 0,
+      celldata: [
+        { r: 0, c: 0, v: makeCell(30, '=SUM(Alpha:Gamma!A1)') },
+        { r: 1, c: 0, v: makeCell(30, '=SUM(Alpha!A1:Alpha!A2)') },
+        { r: 2, c: 0, v: makeCell(30, '=SUM(Alpha!$A1:Alpha!$A2)') },
+      ],
+      calcChain: [
+        { r: 0, c: 0, id: 'sheet-sum-ag', func: [true, 30, '=SUM(Alpha:Gamma!A1)'] },
+        { r: 1, c: 0, id: 'sheet-sum-ag', func: [true, 30, '=SUM(Alpha!A1:Alpha!A2)'] },
+        { r: 2, c: 0, id: 'sheet-sum-ag', func: [true, 30, '=SUM(Alpha!$A1:Alpha!$A2)'] },
+      ],
+    },
+    { id: 'sheet-alpha', name: 'Alpha', order: 1, celldata: [{ r: 0, c: 0, v: makeCell(10) }, { r: 1, c: 0, v: makeCell(20) }] },
+    { id: 'sheet-beta', name: 'Beta', order: 2, celldata: [{ r: 0, c: 0, v: makeCell(10) }] },
+    { id: 'sheet-gamma', name: 'Gamma', order: 3, celldata: [{ r: 0, c: 0, v: makeCell(10) }] },
+  ]
+
+  // UI editSheetName path (Alpha -> Alpha New, then Gamma -> Gamma New)
+  const agUiCtx = mountWorkbook(alphaGammaFixture)
+  agUiCtx.currentSheetId = 'sheet-alpha'
+  editSheetName(agUiCtx, makeEditable('Alpha', 'Alpha New'))
+  assert.equal(agUiCtx.luckysheetfile[0].data![0][0]?.f, "=SUM('Alpha New:Gamma'!A1)")
+  assert.equal(agUiCtx.luckysheetfile[0].data![1][0]?.f, "=SUM('Alpha New'!A1:'Alpha New'!A2)")
+  assert.equal(agUiCtx.luckysheetfile[0].data![2][0]?.f, "=SUM('Alpha New'!$A1:'Alpha New'!$A2)")
+
+  agUiCtx.currentSheetId = 'sheet-gamma'
+  editSheetName(agUiCtx, makeEditable('Gamma', 'Gamma New'))
+  assert.equal(agUiCtx.luckysheetfile[0].data![0][0]?.f, "=SUM('Alpha New:Gamma New'!A1)")
+  assert.equal(agUiCtx.luckysheetfile[0].calcChain?.[0]?.func?.[2], "=SUM('Alpha New:Gamma New'!A1)")
+
+  // Renaming to names with internal single quotes and back to simple unquoted names
+  agUiCtx.currentSheetId = 'sheet-alpha'
+  editSheetName(agUiCtx, makeEditable('Alpha New', "O'Brien"))
+  assert.equal(agUiCtx.luckysheetfile[0].data![0][0]?.f, "=SUM('O''Brien:Gamma New'!A1)")
+
+  editSheetName(agUiCtx, makeEditable("O'Brien", 'Alpha2'))
+  agUiCtx.currentSheetId = 'sheet-gamma'
+  editSheetName(agUiCtx, makeEditable('Gamma New', 'Gamma2'))
+  assert.equal(agUiCtx.luckysheetfile[0].data![0][0]?.f, '=SUM(Alpha2:Gamma2!A1)')
+
+  // API setSheetName path (reverse order: Gamma first, then Alpha)
+  const agApiCtx = mountWorkbook(alphaGammaFixture)
+  api.setSheetName(agApiCtx, 'Gamma New', { id: 'sheet-gamma' })
+  assert.equal(agApiCtx.luckysheetfile[0].data![0][0]?.f, "=SUM('Alpha:Gamma New'!A1)")
+  api.setSheetName(agApiCtx, 'Alpha New', { id: 'sheet-alpha' })
+  assert.equal(agApiCtx.luckysheetfile[0].data![0][0]?.f, "=SUM('Alpha New:Gamma New'!A1)")
+
+  // Unified helper direct checks (non-canonical quoted 3D forms, external workbook guardrails, string literals)
+  assert.equal(
+    rewriteFormulaSheetNames(
+      "SUM('Alpha':'Gamma'!$A$1)+SUM('[Book.xlsx]Alpha:Gamma'!$A$1)",
+      new Map([['Alpha', 'Alpha New'], ['Gamma', 'Gamma New']]),
+    ),
+    "SUM('Alpha New:Gamma New'!$A$1)+SUM('[Book.xlsx]Alpha:Gamma'!$A$1)",
+  )
+  assert.equal(
+    rewriteFormulaSheetNames(
+      '="Alpha:Gamma!A1"',
+      new Map([['Alpha', 'Alpha New'], ['Gamma', 'Gamma New']]),
+    ),
+    '="Alpha:Gamma!A1"',
+  )
+
+  // P5c: Defined name Span3D=SUM(Alpha:Gamma!$A$1) round-trip export after renaming Alpha & Gamma
+  const wb = new ExcelJS.Workbook()
+  const wsSummary = wb.addWorksheet('Summary')
+  wsSummary.getCell('A1').value = { formula: 'SUM(Alpha:Gamma!A1)', result: 30 }
+  const wsAlpha = wb.addWorksheet('Alpha')
+  wsAlpha.getCell('A1').value = 10
+  const wsBeta = wb.addWorksheet('Beta')
+  wsBeta.getCell('A1').value = 10
+  const wsGamma = wb.addWorksheet('Gamma')
+  wsGamma.getCell('A1').value = 10
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const rawZip = await JSZip.loadAsync(rawBuf)
+  const wbXmlEntry = rawZip.file('xl/workbook.xml')!
+  const rawWbXml = await wbXmlEntry.async('string')
+  rawZip.file(
+    'xl/workbook.xml',
+    rawWbXml.replace(
+      '</sheets>',
+      '</sheets><definedNames><definedName name="Span3D">SUM(Alpha:Gamma!$A$1)</definedName></definedNames>',
+    ),
+  )
+  const fixtureBuf = asArrayBuffer(await rawZip.generateAsync({ type: 'arraybuffer' }))
+
+  const { sheets, workbookMetadata } = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  const renamedSheets = structuredClone(sheets)
+  renamedSheets.find((s) => s.name === 'Alpha')!.name = 'Alpha New'
+  renamedSheets.find((s) => s.name === 'Gamma')!.name = 'Gamma New'
+
+  const exportedBuf = await sheetsToXlsxBuffer(renamedSheets, { workbookMetadata })
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const exportedWbXml = await exportedZip.file('xl/workbook.xml')!.async('string')
+  assert.match(
+    exportedWbXml,
+    /<definedName name="Span3D">SUM\('Alpha New:Gamma New'!\$A\$1\)<\/definedName>/,
+    'Span3D defined name must rewrite 3D sheet span to valid quoted Excel syntax',
+  )
+}
+
+async function run(): Promise<void> {
   // 1. UI path: editSheetName
   const uiCtx = mountWorkbook(createWorkbookFixture())
   uiCtx.currentSheetId = 'sheet-data'
@@ -275,13 +425,24 @@ function run(): void {
   api.setSheetName(apiCtx, "O'Brien", { id: 'sheet-my-data' })
   assertSummaryAfterPrimaryRenames(apiCtx)
 
-  // 3. Verify both ESM and CJS @fortune-sheet/core bundles contain the patched helper
+  // 3. Probe P5: 3D cross-sheet reference crash safety & unified rename rewriting
+  await runProbeP5ThreeDSheetRefs()
+
+  // 4. Verify both ESM and CJS @fortune-sheet/core bundles contain the patched helpers
   for (const distFile of ['index.esm.js', 'index.js']) {
     const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
     const source = readFileSync(bundlePath, 'utf8')
     assert.ok(
+      source.includes('THREE_D_SHEET_REF_REGEXP'),
+      `${distFile} must include THREE_D_SHEET_REF_REGEXP`,
+    )
+    assert.ok(
       source.includes('function formatSheetNameForFormula(name)'),
       `${distFile} must include formatSheetNameForFormula`,
+    )
+    assert.ok(
+      source.includes('function rewriteFormulaSheetNames(formula, renamedSheets, options)'),
+      `${distFile} must include rewriteFormulaSheetNames`,
     )
     assert.ok(
       source.includes('function rewriteFormulaSheetName(formula, oldName, newName)'),
@@ -296,4 +457,7 @@ function run(): void {
   console.log('test-excel-sheet-rename-formulas passed')
 }
 
-run()
+run().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})
