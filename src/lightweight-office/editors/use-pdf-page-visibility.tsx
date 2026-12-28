@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { sameNumberArray } from '../pdf/pdf-viewer-utils'
 import type { PdfPageInfo } from '../pdf/mupdf-protocol'
 
@@ -169,9 +169,20 @@ export function shouldUpdateTextViewport(
   return Math.abs(nextTop - previous.top) >= hysteresis
 }
 
+export function computePagesGeometryKey(pages: readonly PdfPageInfo[]): string {
+  if (pages.length === 0) return ''
+  return pages.map((page) => `${page.index}:${page.width}x${page.height}`).join('|')
+}
+
+export interface PdfAnchoredPageLock {
+  pageNumber: number
+  scrollTop: number
+}
+
 interface PdfPageVisibilityOptions {
   scrollRef: React.RefObject<HTMLDivElement>
   pages: PdfPageInfo[]
+  pagesGeometryKey?: string
   currentPageRef: React.MutableRefObject<number>
   setCurrentPage: React.Dispatch<React.SetStateAction<number>>
   setTextViewport: React.Dispatch<React.SetStateAction<{ top: number; bottom: number; }>>
@@ -181,12 +192,17 @@ interface PdfPageVisibilityOptions {
   viewportHeight: number
   layout: string
   rotation: number
+  anchoredPageRef?: React.MutableRefObject<PdfAnchoredPageLock | null>
 }
 
 export function usePdfPageVisibility({
-    scrollRef, pages, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
-    viewportHeight, layout, rotation
+    scrollRef, pages, pagesGeometryKey, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
+    viewportHeight, layout, rotation, anchoredPageRef
 }: PdfPageVisibilityOptions) {
+  const geometryKey = useMemo(
+    () => pagesGeometryKey ?? computePagesGeometryKey(pages),
+    [pages, pagesGeometryKey],
+  )
   useEffect(() => {
     const element = scrollRef.current
     if (!element || pages.length === 0) return
@@ -207,7 +223,15 @@ export function usePdfPageVisibility({
         currentPageRef.current - 1,
         pages.length,
       )
-      const pageNumber = nearest + 1
+      let pageNumber = nearest + 1
+      const anchored = anchoredPageRef?.current ?? null
+      if (anchored) {
+        if (Math.abs(viewTop - anchored.scrollTop) <= 2) {
+          pageNumber = Math.min(Math.max(anchored.pageNumber, 1), pages.length)
+        } else if (anchoredPageRef) {
+          anchoredPageRef.current = null
+        }
+      }
       if (pageNumber !== currentPageRef.current) {
         currentPageRef.current = pageNumber
         setCurrentPage(pageNumber)
@@ -234,5 +258,5 @@ export function usePdfPageVisibility({
       element.removeEventListener('scroll', schedule)
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [displayWidth, layout, pages.length, rotation, viewportHeight])
+  }, [displayWidth, geometryKey, layout, pages.length, rotation, viewportHeight])
 }

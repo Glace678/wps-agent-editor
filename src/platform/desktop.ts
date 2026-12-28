@@ -1,4 +1,4 @@
-﻿import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
+import type { AgentCollaborationEvent, AgentTaskResult } from '@/types/agent'
 import type { DebugStartResult, RoutedDebugEvent } from '@/types/code'
 import type {
   AgentsApi,
@@ -8,7 +8,9 @@ import type {
   DesktopPlatform,
   DocumentsApi,
   FileClipboardResult,
+  FileHistoryRestoreResult,
   FileMutationResult,
+  FileOperationErrorCode,
   FileRevealResult,
   FileSessionState,
   FileStatInfo,
@@ -36,7 +38,7 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
-import { notifyFileMutated } from '@/lib/cache-lifecycle'
+import { notifyFileMutated, setBackendIdleCacheEvictor } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -54,7 +56,7 @@ import {
   type GrantUse,
 } from './grants'
 import { subscribeDesktopEvent } from './subscription'
-import { desktopTransport } from './transport'
+import { desktopTransport, isTauriAvailable } from './transport'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -224,6 +226,11 @@ function filteredChannel<T>(
 
 const activeDebugChannels = new Map<string, DesktopChannel<RoutedDebugEvent>>()
 const activeTerminalChannels = new Map<string, DesktopChannel<TerminalEvent>>()
+const NOOP_CHANNEL_HANDLER = (): void => undefined
+
+function detachChannel<T>(channel: DesktopChannel<T>): void {
+  channel.onmessage = NOOP_CHANNEL_HANDLER
+}
 
 function detachTrackedChannel<T>(
   registry: Map<string, DesktopChannel<T>>,
@@ -231,12 +238,12 @@ function detachTrackedChannel<T>(
   expectedChannel?: DesktopChannel<T>,
 ): void {
   if (expectedChannel) {
-    expectedChannel.onmessage = null
+    detachChannel(expectedChannel)
   }
   const current = registry.get(sessionId)
   if (!current) return
   if (expectedChannel && current !== expectedChannel) return
-  current.onmessage = null
+  detachChannel(current)
   registry.delete(sessionId)
 }
 
@@ -340,10 +347,17 @@ const files: FilesApi = {
     )
     return values.map((value) => grantedPath(value, 'files.selectAttachments'))
   },
-  async selectSaveFile(defaultName) {
+  async selectSaveFile(defaultName, filters) {
+    const hasFilters = Boolean(filters && filters.length > 0)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.files.selectSaveFile,
-      defaultName ? { defaultName } : undefined,
+      defaultName && hasFilters
+        ? { defaultName, filters }
+        : defaultName
+          ? { defaultName }
+          : hasFilters
+            ? { filters }
+            : undefined,
     )
     return optionalGrantedPath(value, 'files.selectSaveFile', 'document')
   },
@@ -442,7 +456,15 @@ const files: FilesApi = {
     if (value.success) {
       notifyFileMutated(filePath)
     }
-    return value as unknown as FileRevealResult
+    const historyWarning = extractHistoryWarning(value)
+    const result: FileHistoryRestoreResult = {
+      success: value.success,
+      ...(typeof value.errorCode === 'string'
+        ? { errorCode: value.errorCode as FileOperationErrorCode }
+        : {}),
+      ...(historyWarning ? { historyWarning } : {}),
+    }
+    return result
   },
   getGrantId: getFileGrantId,
   registerGrant: registerFileGrant,
@@ -565,6 +587,19 @@ function pngDataUrlBytes(dataUrl: string): Uint8Array {
   return base64ToBytes(match[1], MAX_PNG_DATA_URL_BYTES)
 }
 
+let openFilesSyncSeq = 0
+
+function nextOpenFilesSyncSeq(seq?: number): number {
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+    if (seq > openFilesSyncSeq) {
+      openFilesSyncSeq = seq
+    }
+    return seq
+  }
+  openFilesSyncSeq += 1
+  return openFilesSyncSeq
+}
+
 const documents: DocumentsApi = {
   async readFile(filePath) {
     return (await readBinaryEnvelope(DESKTOP_COMMANDS.documents.readFile, filePath)).bytes
@@ -664,17 +699,45 @@ const documents: DocumentsApi = {
       pngDataUrlBytes(dataUrl),
     )
   },
-  async setCurrentFile(filePath) {
+  async setCurrentFile(filePath, seq) {
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setCurrentFile,
-      filePath ? accessArgs(filePath) : { path: null },
+      filePath ? { ...accessArgs(filePath), seq: nextSeq } : { path: null, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
     }
     return { success: value.success }
   },
+  async setOpenFiles(filePaths, seq) {
+    const files = filePaths.map(accessArgs)
+    const nextSeq = nextOpenFilesSyncSeq(seq)
+    const value = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.documents.setOpenFiles,
+      { files, seq: nextSeq },
+    )
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.setOpenFiles returned invalid data', details: value })
+    }
+    return { success: value.success }
+  },
+  async evictIdleCaches() {
+    const value = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.documents.evictIdleCaches,
+      undefined,
+    )
+    if (!isRecord(value) || typeof value.success !== 'boolean') {
+      throw new AppError({ code: 'invalid-response', message: 'documents.evictIdleCaches returned invalid data', details: value })
+    }
+    return { success: value.success }
+  },
 }
+
+setBackendIdleCacheEvictor(() => {
+  if (!isTauriAvailable()) return
+  return documents.evictIdleCaches()
+})
 
 const agents: AgentsApi = {
   list: async () => {
@@ -764,7 +827,7 @@ const agents: AgentsApi = {
       )
       return { runId, result }
     } finally {
-      channel.onmessage = null
+      detachChannel(channel)
     }
   },
   async runTask({ agentIds, task, runId, rootAgentId, mode, onEvent }) {
@@ -783,7 +846,7 @@ const agents: AgentsApi = {
       )
       return { runId, result }
     } finally {
-      channel.onmessage = null
+      detachChannel(channel)
     }
   },
   async cancel(runId) {
@@ -967,13 +1030,16 @@ const processApi: ProcessApi = {
     }
   },
   async debugStop(sessionId) {
+    const expectedChannel = activeDebugChannels.get(sessionId)
     try {
       return await invokeDesktop<{ success: boolean }>(
         DESKTOP_COMMANDS.process.debugStop,
         { sessionId },
       )
     } finally {
-      detachTrackedChannel(activeDebugChannels, sessionId)
+      if (expectedChannel) {
+        detachTrackedChannel(activeDebugChannels, sessionId, expectedChannel)
+      }
     }
   },
   debugCommand: (sessionId, command) => invokeDesktop(
@@ -1032,13 +1098,16 @@ const processApi: ProcessApi = {
     { request: { sessionId, cols, rows } },
   ),
   async terminalKill(sessionId) {
+    const expectedChannel = activeTerminalChannels.get(sessionId)
     try {
       return await invokeDesktop<{ success: boolean }>(
         DESKTOP_COMMANDS.process.terminalKill,
         { sessionId },
       )
     } finally {
-      detachTrackedChannel(activeTerminalChannels, sessionId)
+      if (expectedChannel) {
+        detachTrackedChannel(activeTerminalChannels, sessionId, expectedChannel)
+      }
     }
   },
 }
@@ -1112,6 +1181,13 @@ const app: AppApi = {
     )
     return { success: true }
   },
+  async syncNativeMenuAccelerators(accelerators) {
+    await invokeDesktop(
+      DESKTOP_COMMANDS.app.syncNativeMenuAccelerators,
+      { accelerators },
+    )
+    return { success: true }
+  },
   minimize: () => appVoid(DESKTOP_COMMANDS.app.minimize),
   maximize: () => appVoid(DESKTOP_COMMANDS.app.maximize),
   newWindow: (filePath) => appVoid(
@@ -1150,6 +1226,21 @@ const app: AppApi = {
     return values.map((value) => grantedPath(value, 'app.takeStartupFiles'))
   },
   takeRecoveryNotices: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.takeRecoveryNotices),
+  async confirm(message, title) {
+    const confirmed = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.app.dialogConfirm,
+      { message, title },
+    )
+    if (typeof confirmed !== 'boolean') {
+      throw new AppError({
+        code: 'invalid-response',
+        message: 'app.confirm returned invalid data',
+        details: confirmed,
+      })
+    }
+    return confirmed
+  },
+  alert: (message, title) => appVoid(DESKTOP_COMMANDS.app.dialogAlert, { message, title }),
   async listen<T>(
     channel: string,
     callback: (payload: T) => void,
