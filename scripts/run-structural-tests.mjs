@@ -145,6 +145,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-cjk-line-breaking.mjs',
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-footnote-layout.mjs',
+  'test-superdoc-gutter-and-mirror-margins.mjs',
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-rtl-alignment-and-tabs.mjs',
   'test-superdoc-script-fonts.mjs',

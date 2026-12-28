@@ -114,6 +114,10 @@ for (const chunk of layoutChunks) {
       && source.includes('const requiredParity = sectionType === "evenPage" ? "even" : sectionType === "oddPage" ? "odd" : void 0;')
       && source.includes('function measureResolvedPageRefWidth(')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('function resolveEffectivePageMargins(')
+      && source.includes('#resolveMirrorMarginsFlag()')
+      && source.includes('#resolveGutterAtTopFlag()')
+      && source.includes('activeSectionGutter')
       && !source.includes('&& !isTocEntry')
       && !source.includes('.superdoc-toc-entry {\n  white-space: nowrap !important;'),
     `superdoc patch markers missing from ${chunk}`
@@ -161,7 +165,10 @@ for (const chunk of converterChunks) {
       && source.includes('function resolveDocxFontFamilyStack(')
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
-      && source.includes('function injectTocFieldInstructionIntoContent('),
+      && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('resolveMirrorMarginsFromSettingsPart')
+      && source.includes('resolveGutterAtTopFromSettingsPart')
+      && source.includes('gutterPx: a["w:gutter"]'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
