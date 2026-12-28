@@ -1223,6 +1223,7 @@ export function TextEditor({
   const pasteIntoFormattedView = useCallback((
     payload: { html?: string; plain?: string },
     explicitRange?: Range | null,
+    options?: { plainTextOnly?: boolean },
   ) => {
     const root = previewRef.current
     const range = explicitRange ?? getActivePreviewRange()
@@ -1259,7 +1260,10 @@ export function TextEditor({
       return
     }
 
-    const converted = convertClipboardPayloadToMarkdown(payload)
+    const plainTextOnly = Boolean(options?.plainTextOnly)
+    const converted = plainTextOnly
+      ? extractPlainTextFromClipboardPayload({ html: payload.html, plain })
+      : convertClipboardPayloadToMarkdown(payload)
     if (!converted) return
 
     let caretRange = range
@@ -1276,7 +1280,14 @@ export function TextEditor({
       caretRange ?? previewSelectionRef.current,
       documentType,
     )
-    const spliced = spliceMarkdownPaste(source, sourceRange, converted)
+    const start = Math.max(0, Math.min(source.length, Math.min(sourceRange.start, sourceRange.end)))
+    const end = Math.max(start, Math.min(source.length, Math.max(sourceRange.start, sourceRange.end)))
+    const spliced = plainTextOnly
+      ? {
+          source: source.slice(0, start) + converted + source.slice(end),
+          caret: start + converted.length,
+        }
+      : spliceMarkdownPaste(source, sourceRange, converted)
     previewSelectionRef.current = null
     setHasPreviewSelection(false)
     livePreviewSourceRef.current = null
@@ -1359,17 +1370,37 @@ export function TextEditor({
     replaceSelection('')
   }, [deletePreviewSelection, markdownView, replaceSelection])
 
-  const paste = useCallback(async () => {
+  const paste = useCallback(async (options?: { plainTextOnly?: boolean }) => {
     setClipboardIssue(null)
     if (!navigator.clipboard) {
       setClipboardIssue(`${t('errors.clipboard-unavailable')} ${t('menu.pasteHint')}`)
       return
     }
-    const preferHtml = markdownView === 'formatted' && documentType === 'markdown'
+    const plainTextOnly = Boolean(options?.plainTextOnly)
+    const preferHtml = !plainTextOnly && markdownView === 'formatted' && documentType === 'markdown'
     let html = ''
     let plain = ''
     try {
-      if (preferHtml && typeof navigator.clipboard.read === 'function') {
+      if (plainTextOnly) {
+        plain = await navigator.clipboard.readText()
+        if (!plain && typeof navigator.clipboard.read === 'function') {
+          try {
+            const items = await navigator.clipboard.read()
+            for (const item of items) {
+              if (!html && item.types.includes('text/html')) {
+                html = await (await item.getType('text/html')).text()
+              }
+              if (!plain && item.types.includes('text/plain')) {
+                plain = await (await item.getType('text/plain')).text()
+              }
+            }
+          } catch {
+            // Keep empty plain when optional HTML fallback read is unavailable.
+          }
+        }
+        plain = extractPlainTextFromClipboardPayload({ html, plain })
+        html = ''
+      } else if (preferHtml && typeof navigator.clipboard.read === 'function') {
         try {
           const items = await navigator.clipboard.read()
           for (const item of items) {
@@ -1392,7 +1423,7 @@ export function TextEditor({
     }
 
     if (markdownView === 'formatted') {
-      pasteIntoFormattedView({ html, plain })
+      pasteIntoFormattedView({ html, plain }, undefined, { plainTextOnly })
       return
     }
     replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
@@ -1862,9 +1893,10 @@ export function TextEditor({
         if (invocation?.source !== 'menu' || isOtherEditableFocused()) return false
         void paste()
       },
-      pasteTextOnly: (invocation) => {
-        if (invocation?.source !== 'menu' || isOtherEditableFocused()) return false
-        void paste()
+      pasteTextOnly: () => {
+        if (isOtherEditableFocused()) return false
+        void paste({ plainTextOnly: true })
+        return true
       },
       delete: () => {
         if (!isTextareaFocused()) return false
