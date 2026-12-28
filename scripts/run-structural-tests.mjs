@@ -32,6 +32,7 @@ export const STRUCTURAL_TESTS = [
   'test-bottom-panel-drag-and-subscriptions.ts',
   'test-code-editor-zoom-and-animations.ts',
   'test-code-file-tab-visuals.ts',
+  'test-code-official-icons.mjs',
   'test-collaboration-events-cap.ts',
   'test-collaboration-stream-batching.ts',
   'test-command-contract-drift.ts',
@@ -172,6 +173,7 @@ export const STRUCTURAL_TESTS = [
 ]
 
 const NEEDS_TSX = new Set([
+  'test-code-official-icons.mjs',
   'test-document-tab-reorder.mjs',
   'test-document-zoom-context.mjs',
   'test-editor-save-conflict.mjs',
