@@ -64,7 +64,12 @@ import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelecta
 import { PdfOutlinePanel } from './PdfOutlinePanel'
 import { PdfPageLinkLayer } from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
-import { isReviewAnnotation, PdfAnnotationSidebar, PdfReviewAnnotationOverlay } from './PdfAnnotationSidebar'
+import {
+  isReviewAnnotation,
+  PdfAnnotationSidebar,
+  PdfReviewAnnotationOverlay,
+  type PdfAnnotationSidebarHandle,
+} from './PdfAnnotationSidebar'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import { preparePdfImage, preparePdfImageBytes } from '../pdf/pdf-image-import'
 import { createPdfPrintController, type PdfPrintController, type PdfPrintProgress } from '../pdf-print'
@@ -734,6 +739,7 @@ export function PdfViewer({
   // 正在排队的拖拽/缩放几何变更：防止先前的异步 worker 回包把后一次拖拽拉回旧尺寸
   const pendingGeometryRef = useRef(new Map<string, { token: number; rect: PdfNormalizedRect }>())
   const pendingGeometrySeqRef = useRef(0)
+  const annotationSidebarRef = useRef<PdfAnnotationSidebarHandle | null>(null)
 
   const setSelectedAnnotationId = useCallback((annotationId: string | null) => {
     selectedAnnotIdRef.current = annotationId
@@ -773,8 +779,16 @@ export function PdfViewer({
     const original = annotationsRef.current.find((item) => item.id === id)
     return original?.type === 'text' && element.innerText.replace(/\r\n?/g, '\n').replace(/\n+$/, '') !== original.text
   }, [])
+  const hasPendingCommentDraft = useCallback(
+    () => annotationSidebarRef.current?.hasPendingCommentDraft() ?? false,
+    [],
+  )
+  const flushCommentDraft = useCallback(() => {
+    annotationSidebarRef.current?.flushCommentDraft()
+  }, [])
   const hasLocalEdits = useCallback(() => dirtyRef.current || queuedEditsRef.current > 0
-    || Boolean(clientRef.current?.hasUnsettledEdits) || hasUncommittedText(), [hasUncommittedText])
+    || Boolean(clientRef.current?.hasUnsettledEdits) || hasUncommittedText()
+    || hasPendingCommentDraft(), [hasPendingCommentDraft, hasUncommittedText])
   useEffect(() => registerDocumentDirtyProbe(filePath, hasLocalEdits), [filePath, hasLocalEdits])
 
   pagesRef.current = pages
@@ -3164,8 +3178,9 @@ export function PdfViewer({
   const getPageCount = useCallback(() => pagesRef.current.length, [])
   const { saving, saveInlineText, saveAsDocument, exportDocument } = usePdfSave({
     filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
-    editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, discardFreshAnnotations,
-    blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, getPageCount,
+    editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, hasPendingCommentDraft,
+    discardFreshAnnotations, blurActiveTextEditor, flushCommentDraft, flushBodyDrafts,
+    preserveViewForReload, requestReload, getPageCount,
     onSaveSuccess, onJournalState: handleSaveJournalState, onRegisterSave,
   })
 
@@ -3216,6 +3231,7 @@ export function PdfViewer({
       flushBeforePrint: async () => {
         discardFreshAnnotations()
         blurActiveTextEditor()
+        flushCommentDraft()
         flushBodyDrafts()
         await mutationQueueRef.current
       },
@@ -3235,7 +3251,7 @@ export function PdfViewer({
       onRegisterPrint?.(null)
       controller.dispose()
     }
-  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, flushBodyDrafts, language, onRegisterPrint, reloadToken])
+  }, [blurActiveTextEditor, discardFreshAnnotations, filePath, flushBodyDrafts, flushCommentDraft, language, onRegisterPrint, reloadToken])
 
   const cancelPrint = useCallback(() => {
     printControllerRef.current?.cancelPrint()
@@ -3970,6 +3986,7 @@ export function PdfViewer({
         </div>
         {annotationsOpen && !loading && !error && pages.length > 0 && (
           <PdfAnnotationSidebar
+            ref={annotationSidebarRef}
             annotations={reviewAnnotations}
             selectedId={selectedAnnotId}
             canAnnotate={canAnnotate}

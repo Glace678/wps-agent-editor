@@ -85,8 +85,10 @@ interface PdfSaveInputs {
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
   hasUncommittedText: () => boolean
+  hasPendingCommentDraft?: () => boolean
   discardFreshAnnotations: () => void
   blurActiveTextEditor: () => void
+  flushCommentDraft?: () => void
   flushBodyDrafts: () => void
   preserveViewForReload: (targetPath?: string) => void
   requestReload: () => void
@@ -197,8 +199,9 @@ export function enqueuePdfSaveStep<T>(
 
 export function usePdfSave({
   filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
-  editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, discardFreshAnnotations,
-  blurActiveTextEditor, flushBodyDrafts, preserveViewForReload, requestReload, getPageCount,
+  editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, hasPendingCommentDraft,
+  discardFreshAnnotations, blurActiveTextEditor, flushCommentDraft, flushBodyDrafts,
+  preserveViewForReload, requestReload, getPageCount,
   onSaveSuccess, onJournalState, onRegisterSave,
 }: PdfSaveInputs) {
   const setCurrentFile = useEditorStore(state => state.setCurrentFile)
@@ -206,8 +209,11 @@ export function usePdfSave({
   const [savingClient, setSavingClient] = useState<MuPdfWorkerClient | null>(null)
 
   const isCleanAtEpoch = useCallback(
-    (epoch: number) => epoch === editEpochRef.current && queuedEditsRef.current === 0 && !hasUncommittedText(),
-    [editEpochRef, hasUncommittedText, queuedEditsRef],
+    (epoch: number) => epoch === editEpochRef.current
+      && queuedEditsRef.current === 0
+      && !hasUncommittedText()
+      && !hasPendingCommentDraft?.(),
+    [editEpochRef, hasPendingCommentDraft, hasUncommittedText, queuedEditsRef],
   )
 
   const releaseUnusedTargetGrant = useCallback((targetPath: string) => {
@@ -227,6 +233,7 @@ export function usePdfSave({
     if (needsFollowUp) {
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushCommentDraft?.()
       flushBodyDrafts()
       const followUp = await enqueuePdfSaveStep(mutationQueueRef, async () => {
         if (!current()) return { saved: false, epoch: editEpochRef.current }
@@ -263,8 +270,9 @@ export function usePdfSave({
     preserveViewForReload(targetPath)
     onSaveSuccess(targetPath)
     setCurrentFile(targetPath, targetPath.split(/[/\\]/).pop() || targetPath)
-  }, [blurActiveTextEditor, dirtyRef, discardFreshAnnotations, editEpochRef, flushBodyDrafts, isCleanAtEpoch,
-    language, mutationQueueRef, onSaveSuccess, preserveViewForReload, releaseUnusedTargetGrant, setCurrentFile])
+  }, [blurActiveTextEditor, dirtyRef, discardFreshAnnotations, editEpochRef, flushBodyDrafts, flushCommentDraft,
+    isCleanAtEpoch, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, releaseUnusedTargetGrant,
+    setCurrentFile])
 
   const saveDocument = useCallback(async () => {
     const client = clientRef.current
@@ -278,6 +286,7 @@ export function usePdfSave({
     try {
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushCommentDraft?.()
       flushBodyDrafts()
       await mutationQueueRef.current
       if (!current()) throw staleDocument()
@@ -339,7 +348,7 @@ export function usePdfSave({
               }
               isCleanAfterSave = marked?.dirty === false
             }
-            if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
+            if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText() || hasPendingCommentDraft?.()) {
               return { saved: false, epoch, needsFollowUp: false }
             }
             dirtyRef.current = false
@@ -368,8 +377,9 @@ export function usePdfSave({
       }
     }
   }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations, editEpochRef,
-    filePath, flushBodyDrafts, hasSignatures, hasUncommittedText, isCleanAtEpoch, language, mutationQueueRef, onJournalState,
-    onSaveSuccess, pendingConflictReloadRef, preserveViewForReload, queuedEditsRef, releaseUnusedTargetGrant, requestReload])
+    filePath, flushBodyDrafts, flushCommentDraft, hasPendingCommentDraft, hasSignatures, hasUncommittedText,
+    isCleanAtEpoch, language, mutationQueueRef, onJournalState, onSaveSuccess, pendingConflictReloadRef,
+    preserveViewForReload, queuedEditsRef, releaseUnusedTargetGrant, requestReload])
 
   useEffect(() => {
     onRegisterSave(saveDocument)
@@ -402,6 +412,7 @@ export function usePdfSave({
     try {
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushCommentDraft?.()
       flushBodyDrafts()
       await mutationQueueRef.current
       if (!current()) throw staleDocument()
@@ -444,7 +455,7 @@ export function usePdfSave({
             }
             isCleanAfterSave = marked?.dirty === false
           }
-          if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText()) {
+          if (!isCleanAfterSave || queuedEditsRef.current > 0 || hasUncommittedText() || hasPendingCommentDraft?.()) {
             return { saved: false, epoch, needsFollowUp: false }
           }
           dirtyRef.current = false
@@ -471,8 +482,8 @@ export function usePdfSave({
       }
     }
   }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations, editEpochRef,
-    filePath, flushBodyDrafts, hasUncommittedText, isCleanAtEpoch, language, mutationQueueRef, onJournalState,
-    onSaveSuccess, queuedEditsRef, releaseUnusedTargetGrant])
+    filePath, flushBodyDrafts, flushCommentDraft, hasPendingCommentDraft, hasUncommittedText, isCleanAtEpoch, language,
+    mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef, releaseUnusedTargetGrant])
 
   const exportDocument = useCallback(async ({ format, pageIndices, signal, maxTotalBytes }: PdfExportOptions) => {
     const client = clientRef.current
@@ -491,6 +502,7 @@ export function usePdfSave({
     try {
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushCommentDraft?.()
       flushBodyDrafts()
       await awaitWithExportAbort(mutationQueueRef.current, signal, language)
       if (!current()) throw staleDocument()
@@ -516,6 +528,7 @@ export function usePdfSave({
 
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushCommentDraft?.()
       flushBodyDrafts()
       const outputBytes = await enqueuePdfSaveStep(mutationQueueRef, async () => {
         if (!current()) throw staleDocument()
@@ -555,8 +568,8 @@ export function usePdfSave({
         setSavingClient(null)
       }
     }
-  }, [blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, getPageCount,
-    language, mutationQueueRef, releaseUnusedTargetGrant])
+  }, [blurActiveTextEditor, clientRef, discardFreshAnnotations, filePath, flushBodyDrafts, flushCommentDraft,
+    getPageCount, language, mutationQueueRef, releaseUnusedTargetGrant])
 
   return {
     saving: savingClient !== null && savingClient === clientRef.current,

@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import {
   Highlighter,
   MessageSquareText,
@@ -10,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 import { cn } from '@/lib/utils'
 import { PDF_MARKUP_COLORS } from '../components/PdfToolbar'
 import type {
@@ -242,6 +252,11 @@ export function PdfReviewAnnotationOverlay({
   )
 }
 
+export interface PdfAnnotationSidebarHandle {
+  flushCommentDraft: () => void
+  hasPendingCommentDraft: () => boolean
+}
+
 interface PdfAnnotationSidebarProps {
   annotations: PdfReviewAnnotationRecord[]
   selectedId: string | null
@@ -253,7 +268,7 @@ interface PdfAnnotationSidebarProps {
   onClose: () => void
 }
 
-export function PdfAnnotationSidebar({
+export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAnnotationSidebarProps>(function PdfAnnotationSidebar({
   annotations,
   selectedId,
   canAnnotate,
@@ -262,7 +277,7 @@ export function PdfAnnotationSidebar({
   onUpdate,
   onDelete,
   onClose,
-}: PdfAnnotationSidebarProps) {
+}, ref) {
   const { t } = useTranslation()
 
   const sorted = useMemo(
@@ -280,11 +295,81 @@ export function PdfAnnotationSidebar({
     [selectedId, sorted],
   )
 
-  const [commentDraft, setCommentDraft] = useState('')
+  const [commentDraft, setCommentDraft] = useState(() => selectedRecord?.contents ?? '')
+  const annotationsRef = useRef(annotations)
+  annotationsRef.current = annotations
+  const canAnnotateRef = useRef(canAnnotate)
+  canAnnotateRef.current = canAnnotate
+  const onUpdateRef = useRef(onUpdate)
+  onUpdateRef.current = onUpdate
+  const draftStateRef = useRef<{ record: PdfReviewAnnotationRecord | null; draft: string }>({
+    record: selectedRecord,
+    draft: selectedRecord?.contents ?? '',
+  })
+  const lastCommittedRef = useRef<{ id: string; contents: string } | null>(null)
+  const skipNextBlurCommitRef = useRef(false)
+
+  // Keep the active record metadata fresh while preserving any uncommitted draft for the same ID.
+  if (selectedRecord && draftStateRef.current.record?.id === selectedRecord.id) {
+    draftStateRef.current.record = selectedRecord
+  }
+
+  const commitDraft = useCallback((record: PdfReviewAnnotationRecord | null, draft: string) => {
+    if (!canAnnotateRef.current || !record) return
+    if (draft === record.contents) return
+    if (!annotationsRef.current.some((item) => item.id === record.id)) return
+    if (
+      lastCommittedRef.current?.id === record.id
+      && lastCommittedRef.current.contents === draft
+    ) {
+      return
+    }
+    lastCommittedRef.current = { id: record.id, contents: draft }
+    onUpdateRef.current(record.id, { contents: draft }, record.pageIndex)
+  }, [])
 
   useEffect(() => {
-    setCommentDraft(selectedRecord?.contents ?? '')
-  }, [selectedRecord?.id, selectedRecord?.contents])
+    const previous = draftStateRef.current
+    const nextId = selectedRecord?.id ?? null
+    const nextContents = selectedRecord?.contents ?? ''
+    if (previous.record && previous.record.id !== nextId) {
+      commitDraft(previous.record, previous.draft)
+      lastCommittedRef.current = null
+    } else if (
+      lastCommittedRef.current?.id === nextId
+      && lastCommittedRef.current.contents === nextContents
+    ) {
+      lastCommittedRef.current = null
+    }
+    draftStateRef.current = { record: selectedRecord, draft: nextContents }
+    setCommentDraft(nextContents)
+  }, [commitDraft, selectedRecord?.id, selectedRecord?.contents])
+
+  useEffect(() => () => {
+    const { record, draft } = draftStateRef.current
+    commitDraft(record, draft)
+  }, [commitDraft])
+
+  useImperativeHandle(ref, () => ({
+    flushCommentDraft: () => {
+      const { record, draft } = draftStateRef.current
+      commitDraft(record, draft)
+    },
+    hasPendingCommentDraft: () => {
+      if (!canAnnotateRef.current) return false
+      const { record, draft } = draftStateRef.current
+      if (!record) return false
+      if (draft === record.contents) return false
+      if (!annotationsRef.current.some((item) => item.id === record.id)) return false
+      if (
+        lastCommittedRef.current?.id === record.id
+        && lastCommittedRef.current.contents === draft
+      ) {
+        return false
+      }
+      return true
+    },
+  }), [commitDraft])
 
   const kindLabel = (kind: ReviewVisualKind): string => {
     switch (kind) {
@@ -302,9 +387,16 @@ export function PdfAnnotationSidebar({
   }
 
   const commitComment = (record: PdfReviewAnnotationRecord) => {
-    if (!canAnnotate) return
-    if (commentDraft === record.contents) return
-    onUpdate(record.id, { contents: commentDraft }, record.pageIndex)
+    const draft = draftStateRef.current.record?.id === record.id
+      ? draftStateRef.current.draft
+      : commentDraft
+    commitDraft(record, draft)
+  }
+
+  const handleCommentDraftChange = (record: PdfReviewAnnotationRecord, nextDraft: string) => {
+    skipNextBlurCommitRef.current = false
+    setCommentDraft(nextDraft)
+    draftStateRef.current = { record, draft: nextDraft }
   }
 
   return (
@@ -431,8 +523,19 @@ export function PdfAnnotationSidebar({
                           'w-full resize-none rounded border border-black/15 bg-background p-1.5 text-xs text-foreground outline-none focus:border-[#0f6cbd] focus:ring-1 focus:ring-[#0f6cbd] dark:border-white/20',
                           !canAnnotate && 'cursor-default opacity-75',
                         )}
-                        onChange={(event) => setCommentDraft(event.target.value)}
+                        onFocus={() => {
+                          skipNextBlurCommitRef.current = false
+                        }}
+                        onChange={(event) => handleCommentDraftChange(record, event.target.value)}
+                        onBlur={() => {
+                          if (skipNextBlurCommitRef.current) {
+                            skipNextBlurCommitRef.current = false
+                            return
+                          }
+                          commitComment(record)
+                        }}
                         onKeyDown={(event) => {
+                          if (isImeComposing(event)) return
                           if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
                             event.preventDefault()
                             commitComment(record)
@@ -479,7 +582,15 @@ export function PdfAnnotationSidebar({
                               title={t('pdfViewer.annotationDelete')}
                               aria-label={t('pdfViewer.annotationDelete')}
                               className="flex h-6 w-6 items-center justify-center rounded border border-black/15 text-destructive hover:bg-destructive/10 dark:border-white/20"
-                              onClick={() => onDelete(record.id)}
+                              onPointerDown={() => {
+                                skipNextBlurCommitRef.current = true
+                              }}
+                              onClick={() => {
+                                skipNextBlurCommitRef.current = false
+                                draftStateRef.current = { record: null, draft: '' }
+                                lastCommittedRef.current = null
+                                onDelete(record.id)
+                              }}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -496,4 +607,4 @@ export function PdfAnnotationSidebar({
       </div>
     </aside>
   )
-}
+})
