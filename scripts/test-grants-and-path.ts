@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { isSamePath, normalizePath, pathKey } from '../src/lib/path'
+import { extensionOf, isSamePath, normalizePath, pathKey } from '../src/lib/path'
+import { DEBUGGER_EXTENSIONS } from '../src/lightweight-office/utils/code-editor-constants'
 import {
   MAX_CACHED_GRANTS,
   forgetFileGrant,
@@ -164,6 +165,46 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   } finally {
     forgetFileGrant(dir)
     forgetFileGrant('/workspace/dir2')
+  }
+}
+
+// 5. extensionOf and DEBUGGER_EXTENSIONS boundary cases (parity with Rust Path::extension()).
+{
+  const debuggablePaths = [
+    'app.js',
+    'App.JSX',
+    '/workspace/sub.v2/index.mjs',
+    'C:\\workspace\\sub\\mod.CJS',
+    '/dir/a.b.ts',
+    'src/App.TSX',
+    'scripts/main.py',
+    'C:\\Users\\dev\\Main.PYW',
+  ]
+  for (const filePath of debuggablePaths) {
+    assert.equal(
+      DEBUGGER_EXTENSIONS.has(extensionOf(filePath)),
+      true,
+      `expected ${filePath} to be debuggable`,
+    )
+  }
+
+  const nonDebuggablePaths = [
+    'foo.mts',
+    'foo.cts',
+    '/dir/py',
+    'py',
+    '/tmp/js',
+    '/dir.with.dots/ts',
+    '.py',
+    'a.',
+    '',
+  ]
+  for (const filePath of nonDebuggablePaths) {
+    assert.equal(
+      DEBUGGER_EXTENSIONS.has(extensionOf(filePath)),
+      false,
+      `expected ${filePath || '(empty)'} not to be debuggable`,
+    )
   }
 }
 

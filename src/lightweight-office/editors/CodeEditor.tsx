@@ -24,7 +24,7 @@ import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
 import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
 import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
-import { baseName, isSamePath } from '@/lib/path'
+import { baseName, extensionOf, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
@@ -127,10 +127,7 @@ export function CodeEditor({
   onShellCloseTabRef.current = onShellCloseTab
   filePathRef.current = filePath
 
-  const debuggable = Boolean(language?.runnable && language?.language === 'javascript'
-    || language?.runnable && language?.language === 'typescript'
-    || language?.runnable && language?.language === 'python'
-    || DEBUGGER_EXTENSIONS.has(filePath.split('.').pop()?.toLowerCase() ?? ''))
+  const debuggable = DEBUGGER_EXTENSIONS.has(extensionOf(filePath))
   const debugging = debugStatus !== 'idle'
   const paused = debugStatus === 'paused'
 

@@ -52,6 +52,11 @@ assert.match(
   /minimap:\s*\{\s*enabled:\s*true,\s*maxColumn:\s*100,\s*renderCharacters:\s*false\s*\}/,
   'minimap rendering must remain enabled during active editing',
 )
+assert.match(
+  codeEditorSrc,
+  /const debuggable = DEBUGGER_EXTENSIONS\.has\(extensionOf\(filePath\)\)/,
+  'CodeEditor.tsx must compute debuggable solely via DEBUGGER_EXTENSIONS.has(extensionOf(filePath))',
+)
 
 // ---------------------------------------------------------------------------
 // 2. Unit tests: computeCodeLineHeight, resolveMonacoAnimationOptions,
