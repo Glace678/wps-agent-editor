@@ -10,7 +10,15 @@ import {
   type ReactNode,
 } from 'react'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isImeComposing } from '@/lib/ime'
+import { hasActiveModalDialog } from '@/lib/office-shortcuts/useGlobalOfficeShortcutListener'
+import {
+  hasDocumentZoomOverride,
+  invokeDocumentZoomCommand,
+  registerDefaultDocumentZoomBridge,
+  registerDocumentZoomOverride,
+  type DocumentZoomBridge,
+  type DocumentZoomCommand,
+} from './document-zoom-bridge'
 import { consumeWheelZoomSteps, normalizeWheelZoomDelta } from './document-zoom-wheel'
 
 const MIN_ZOOM = 0.1  // 10%
@@ -38,25 +46,8 @@ function loadZoom(): number {
   }
 }
 
-function isZoomInKey(e: KeyboardEvent): boolean {
-  return (
-    e.key === '+' ||
-    e.key === '=' ||
-    e.code === 'Equal' ||
-    e.code === 'NumpadAdd'
-  )
-}
-
-function isZoomOutKey(e: KeyboardEvent): boolean {
-  return e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract'
-}
-
-function isZoomResetKey(e: KeyboardEvent): boolean {
-  return e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0'
-}
-
 function hasManagedDocumentZoom(root: HTMLElement | null, target: EventTarget | null): boolean {
-  if (overrideZoomBridge !== null) return true
+  if (hasDocumentZoomOverride()) return true
   if (target instanceof Element && target.closest('[data-manages-document-zoom]')) return true
   return Boolean(root?.querySelector('[data-manages-document-zoom]'))
 }
@@ -77,36 +68,11 @@ interface DocumentZoomValue {
 
 const DocumentZoomContext = createContext<DocumentZoomValue | null>(null)
 
-/**
- * 命令式缩放桥：供顶层菜单等无法使用 hook/快捷键上下文的入口显式调用。
- * - defaultZoomBridge：DocumentZoom provider 挂载时注册（PDF/Word 等消费上下文的编辑器）
- * - overrideZoomBridge：自管缩放的编辑器（Excel/文本/代码/演示）注册的优先实现
- */
-export type DocumentZoomCommand = 'zoomIn' | 'zoomOut' | 'zoomReset'
-
-export interface DocumentZoomBridge {
-  zoomIn: () => void
-  zoomOut: () => void
-  zoomReset: () => void
-}
-
-let defaultZoomBridge: DocumentZoomBridge | null = null
-let overrideZoomBridge: DocumentZoomBridge | null = null
-
-/** 自管缩放的编辑器注册覆盖桥；返回注销函数（仅注销自身，避免新旧实例互踩） */
-export function registerDocumentZoomOverride(bridge: DocumentZoomBridge): () => void {
-  overrideZoomBridge = bridge
-  return () => {
-    if (overrideZoomBridge === bridge) overrideZoomBridge = null
-  }
-}
-
-/** 菜单等外部入口显式调用缩放命令；返回是否被消费 */
-export function invokeDocumentZoomCommand(command: DocumentZoomCommand): boolean {
-  const bridge = overrideZoomBridge ?? defaultZoomBridge
-  if (!bridge) return false
-  bridge[command]()
-  return true
+export {
+  invokeDocumentZoomCommand,
+  registerDocumentZoomOverride,
+  type DocumentZoomBridge,
+  type DocumentZoomCommand,
 }
 
 export function useDocumentZoom(): DocumentZoomValue {
@@ -191,40 +157,11 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
     [applyZoom],
   )
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposing(e)) return
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
-
-      const zoomInPressed = e.key === '+' || (!e.shiftKey && isZoomInKey(e))
-      const zoomOutPressed = !zoomInPressed && !e.shiftKey && isZoomOutKey(e)
-      const zoomResetPressed = !zoomInPressed && !zoomOutPressed && !e.shiftKey && isZoomResetKey(e)
-      if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
-
-      if (hasManagedDocumentZoom(rootRef.current, e.target)) return
-
-      e.preventDefault()
-      if (zoomInPressed) {
-        zoomIn()
-      } else if (zoomOutPressed) {
-        zoomOut()
-      } else {
-        zoomReset()
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [zoomIn, zoomOut, zoomReset])
-
-  // 命令式桥：菜单（App.tsx runZoomMenuAction）显式调用，替代旧的合成事件路径。
-  useEffect(() => {
-    const bridge: DocumentZoomBridge = { zoomIn, zoomOut, zoomReset }
-    defaultZoomBridge = bridge
-    return () => {
-      if (defaultZoomBridge === bridge) defaultZoomBridge = null
-    }
-  }, [zoomIn, zoomOut, zoomReset])
+  // 命令式桥：菜单（App.tsx runZoomMenuAction）与全局快捷键统一调用，替代旧的合成事件路径。
+  useEffect(
+    () => registerDefaultDocumentZoomBridge({ zoomIn, zoomOut, zoomReset }),
+    [zoomIn, zoomOut, zoomReset],
+  )
 
   useEffect(() => {
     const el = rootRef.current
@@ -253,6 +190,7 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
 
     const onWheel = (e: WheelEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return
+      if (hasActiveModalDialog()) return
       if (hasManagedDocumentZoom(rootRef.current, e.target)) return
       // 浏览器宿主（非 Tauri）下 Ctrl/Cmd+wheel 会同时触发整页缩放，必须接管并
       // preventDefault；为此监听器以非 passive 注册，否则无法阻止默认行为。
