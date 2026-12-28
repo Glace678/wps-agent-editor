@@ -503,82 +503,94 @@ export function extractText(
   const plain = options?.plain === true
   const totalPages = state.document.countPages()
   if (totalPages <= 0) return plain ? '' : '[PDF Document: 0 pages]'
-  const startPage = Math.min(
-    Math.max(1, Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1),
-    totalPages,
-  )
-  const endPage = Math.min(
-    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
-    totalPages,
-  )
+  const rawStartPage = Number.isFinite(options?.startPage) ? Math.floor(options!.startPage!) : 1
   const searchQuery = options?.search?.trim() ?? ''
-  const searchLower = searchQuery.toLowerCase()
   const flags: string[] = []
   if (!plain) {
     if (state.encrypted) flags.push('encrypted')
     if (!state.journalEnabled || !state.document.hasPermission('annotate')) flags.push('read-only')
   }
   const flagSuffix = flags.length > 0 ? ` | ${flags.join(', ')}` : ''
+  if (rawStartPage > totalPages) {
+    if (plain) return ''
+    if (searchQuery) {
+      return `[PDF Search "${searchQuery}": 0 matching page(s) in 0 pages of ${totalPages}${flagSuffix}]`
+    }
+    return `[PDF Document: 0 pages of ${totalPages}${flagSuffix}]`
+  }
+  const startPage = Math.max(1, rawStartPage)
+  const endPage = Math.min(
+    Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
+    totalPages,
+  )
+  const searchLower = searchQuery.toLowerCase()
   const sections: string[] = []
-  for (let index = startPage - 1; index < endPage; index += 1) {
-    const pageNum = index + 1
-    const page = state.document.loadPage(index)
-    try {
-      const structuredText = page.toStructuredText(plain ? '' : 'preserve-images')
-      let bodyText = ''
-      let hasImages = false
+  let processedPages = 0
+  try {
+    for (let index = startPage - 1; index < endPage; index += 1) {
+      const pageNum = index + 1
+      const page = state.document.loadPage(index)
       try {
-        bodyText = structuredText.asText().trim()
-        if (!plain && !bodyText) {
-          structuredText.walk({
-            onImageBlock(_bbox, _matrix, image) {
-              hasImages = true
-              destroyObject(image)
-            },
-          })
+        const structuredText = page.toStructuredText(plain ? '' : 'preserve-images')
+        let bodyText = ''
+        let hasImages = false
+        try {
+          bodyText = structuredText.asText().trim()
+          if (!plain && !bodyText) {
+            structuredText.walk({
+              onImageBlock(_bbox, _matrix, image) {
+                hasImages = true
+                destroyObject(image)
+              },
+            })
+          }
+        } finally {
+          destroyObject(structuredText)
         }
+        const annotations = pageTextAnnotations(page, index)
+        const bodyEdits = annotations.filter((a) => a.baseline !== undefined)
+        const freeNotes = annotations.filter((a) => a.baseline === undefined)
+        if (plain) {
+          const plainParts: string[] = []
+          if (bodyText) plainParts.push(bodyText)
+          if (bodyEdits.length > 0) plainParts.push(bodyEdits.map((a) => a.text).join('\n'))
+          if (freeNotes.length > 0) plainParts.push(freeNotes.map((a) => a.text).join('\n'))
+          const pageContent = plainParts.join('\n')
+          if (pageContent && (!searchLower || pageContent.toLowerCase().includes(searchLower))) {
+            sections.push(pageContent)
+          }
+          continue
+        }
+        const parts: string[] = []
+        if (bodyText) {
+          parts.push(bodyText)
+        } else if (bodyEdits.length === 0 && freeNotes.length === 0) {
+          parts.push(
+            hasImages
+              ? `[Page ${pageNum}: no selectable text; image-only/scanned]`
+              : `[Page ${pageNum}: blank page]`,
+          )
+        }
+        if (bodyEdits.length > 0) {
+          parts.push(`[Edited Body Text on Page ${pageNum}]\n${bodyEdits.map((a) => a.text).join('\n')}`)
+        }
+        if (freeNotes.length > 0) {
+          parts.push(`[Annotations on Page ${pageNum}]\n${freeNotes.map((a) => `- ${a.text}`).join('\n')}`)
+        }
+        const pageContent = parts.join('\n\n')
+        if (searchLower && !pageContent.toLowerCase().includes(searchLower)) continue
+        sections.push(`--- Page ${pageNum} / ${totalPages} ---\n${pageContent}`)
       } finally {
-        destroyObject(structuredText)
-      }
-      const annotations = pageTextAnnotations(page, index)
-      const bodyEdits = annotations.filter((a) => a.baseline !== undefined)
-      const freeNotes = annotations.filter((a) => a.baseline === undefined)
-      if (plain) {
-        const plainParts: string[] = []
-        if (bodyText) plainParts.push(bodyText)
-        if (bodyEdits.length > 0) plainParts.push(bodyEdits.map((a) => a.text).join('\n'))
-        if (freeNotes.length > 0) plainParts.push(freeNotes.map((a) => a.text).join('\n'))
-        const pageContent = plainParts.join('\n')
-        if (pageContent && (!searchLower || pageContent.toLowerCase().includes(searchLower))) {
-          sections.push(pageContent)
+        destroyObject(page)
+        processedPages += 1
+        if (processedPages % EXTRACT_TEXT_SHRINK_INTERVAL === 0) {
+          trimStore(0)
         }
-        continue
       }
-      const parts: string[] = []
-      if (bodyText) {
-        parts.push(bodyText)
-      } else if (bodyEdits.length === 0 && freeNotes.length === 0) {
-        parts.push(
-          hasImages
-            ? `[Page ${pageNum}: no selectable text; image-only/scanned]`
-            : `[Page ${pageNum}: blank page]`,
-        )
-      }
-      if (bodyEdits.length > 0) {
-        parts.push(`[Edited Body Text on Page ${pageNum}]\n${bodyEdits.map((a) => a.text).join('\n')}`)
-      }
-      if (freeNotes.length > 0) {
-        parts.push(`[Annotations on Page ${pageNum}]\n${freeNotes.map((a) => `- ${a.text}`).join('\n')}`)
-      }
-      const pageContent = parts.join('\n\n')
-      if (searchLower && !pageContent.toLowerCase().includes(searchLower)) continue
-      sections.push(`--- Page ${pageNum} / ${totalPages} ---\n${pageContent}`)
-    } finally {
-      destroyObject(page)
-      const processedPages = index - (startPage - 1) + 1
-      if (processedPages % EXTRACT_TEXT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
-      }
+    }
+  } finally {
+    if (processedPages > 0 && processedPages % EXTRACT_TEXT_SHRINK_INTERVAL !== 0) {
+      trimStore(0)
     }
   }
   if (plain) return sections.join('\n\n')
@@ -798,14 +810,16 @@ export function saveDocument(
 
 const EXPORT_GRAFT_SHRINK_INTERVAL = 10
 
-export function extractPages(
-  state: OpenDocumentState,
-  pageIndices: number[],
-): PdfSaveResult {
-  if (!state.document.hasPermission('copy')) {
-    throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting pages')
-  }
-  const totalPages = state.document.countPages()
+export interface ExtractPagesOptions {
+  ephemeralThresholdBytes?: number
+}
+
+export interface ExtractPagesFromBufferOptions {
+  encrypted?: boolean
+  password?: string
+}
+
+function validateExtractPageIndices(pageIndices: number[], totalPages: number): void {
   if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
     throw new PdfWorkerError('invalid-page', 'At least one PDF page must be selected for export')
   }
@@ -814,6 +828,127 @@ export function extractPages(
       throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
     }
   }
+}
+
+export function extractPagesFromBuffer(
+  rawData: ArrayBuffer | Uint8Array,
+  pageIndices: number[],
+  options?: ExtractPagesFromBufferOptions,
+): PdfSaveResult {
+  trimStore(0)
+  const encrypted = options?.encrypted === true
+  let secret = options?.password
+  let source: InstanceType<typeof mupdf.PDFDocument> | undefined
+  let output: InstanceType<typeof mupdf.PDFDocument> | undefined
+  let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+  try {
+    const bytes = rawData instanceof Uint8Array ? rawData : new Uint8Array(rawData)
+    if (bytes.byteLength <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    source = new mupdf.PDFDocument(bytes)
+    if (source.needsPassword()) {
+      if (!encrypted || source.authenticatePassword(secret ?? '') <= 0) {
+        throw new PdfWorkerError('password-required', 'Could not authenticate encrypted PDF for page export')
+      }
+    }
+    if (!source.hasPermission('copy')) {
+      throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting pages')
+    }
+    validateExtractPageIndices(pageIndices, source.countPages())
+
+    if (encrypted) {
+      source.rearrangePages(pageIndices)
+      try {
+        source.subsetFonts()
+      } catch (error) {
+        console.warn('Font subsetting failed on encrypted scratch PDF copy during page export', error)
+      }
+      finalBuffer = source.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep,garbage=deduplicate')
+      destroyObject(source)
+      source = undefined
+    } else {
+      output = new mupdf.PDFDocument()
+      graftPagesWithAnnotations({
+        destDoc: output,
+        sourceDoc: source,
+        pages: pageIndices.map((sourcePageIndex) => ({
+          sourcePageIndex,
+          destPageIndex: -1,
+        })),
+        shrinkInterval: EXPORT_GRAFT_SHRINK_INTERVAL,
+      })
+      destroyObject(source)
+      source = undefined
+      try {
+        output.subsetFonts()
+      } catch (error) {
+        console.warn('Font subsetting failed on grafted PDF copy during page export', error)
+      }
+      finalBuffer = output.saveToBuffer('compress=yes,compress-fonts=yes,garbage=deduplicate')
+      destroyObject(output)
+      output = undefined
+    }
+    if (finalBuffer.length <= 0) {
+      throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+    }
+    if (finalBuffer.length > MAX_SAVE_BYTES) {
+      throw new PdfWorkerError('pdf-too-large', 'The exported PDF exceeds the 100 MiB save limit')
+    }
+    const data = copyArrayBuffer(finalBuffer.asUint8Array())
+    destroyObject(finalBuffer)
+    finalBuffer = undefined
+    return { data }
+  } finally {
+    secret = undefined
+    if (options && 'password' in options) {
+      options.password = undefined
+    }
+    destroyObject(finalBuffer)
+    destroyObject(output)
+    destroyObject(source)
+    trimStore(0)
+  }
+}
+
+export function extractPages(
+  state: OpenDocumentState,
+  pageIndices: number[],
+  options?: ExtractPagesOptions,
+): PdfSaveResult {
+  if (!state.document.hasPermission('copy')) {
+    throw new PdfWorkerError('copy-not-permitted', 'This PDF does not allow copying or extracting pages')
+  }
+  validateExtractPageIndices(pageIndices, state.document.countPages())
+
+  const threshold = options?.ephemeralThresholdBytes
+  const hasThreshold = typeof threshold === 'number' && Number.isFinite(threshold) && threshold >= 0
+
+  if (hasThreshold && (state.documentByteLength ?? 0) >= threshold) {
+    trimStore(0)
+    let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
+    try {
+      const rawSaveOptions = state.encrypted
+        ? 'compress=yes,compress-fonts=yes,encrypt=keep'
+        : 'compress=yes,compress-fonts=yes'
+      rawBuffer = state.document.saveToBuffer(rawSaveOptions)
+      if (rawBuffer.length <= 0) {
+        throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      const rawData = copyArrayBuffer(rawBuffer.asUint8Array())
+      destroyObject(rawBuffer)
+      rawBuffer = undefined
+      return {
+        data: rawData,
+        needsEphemeralExtract: true,
+        ...(state.encrypted ? { encrypted: true } : {}),
+      }
+    } finally {
+      destroyObject(rawBuffer)
+      trimStore(0)
+    }
+  }
+
   if (state.encrypted) {
     trimStore(0)
     let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
@@ -823,6 +958,16 @@ export function extractPages(
       rawBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes,encrypt=keep')
       if (rawBuffer.length <= 0) {
         throw new PdfWorkerError('save-failed', 'MuPDF returned an empty PDF')
+      }
+      if (hasThreshold && rawBuffer.length >= threshold) {
+        const rawData = copyArrayBuffer(rawBuffer.asUint8Array())
+        destroyObject(rawBuffer)
+        rawBuffer = undefined
+        return {
+          data: rawData,
+          needsEphemeralExtract: true,
+          encrypted: true,
+        }
       }
       scratch = new mupdf.PDFDocument(rawBuffer)
       // Release rawBuffer before rearranging pages and allocating finalBuffer to bound WASM heap peaks.

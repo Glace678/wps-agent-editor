@@ -368,6 +368,124 @@ async fn cancel_run_drops_pending_documents_lock_before_notify_and_emit() {
     run.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_completing_and_stream_buffer_drain_returns_already_finished() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = Arc::new(AgentRuntime::default());
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(AtomicBool::new(true));
+
+    let channel = Channel::new(move |body| {
+        if first_event.swap(false, Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let run = runtime
+        .begin_run("run-cancel-completing-race", "main", channel)
+        .unwrap();
+    let run_id = run.run_id().to_owned();
+    let cancellation = run.cancellation().clone();
+
+    // Stall the forwarder on the initial event so subsequent stream deltas stay
+    // buffered in `StreamBuffer` until the gate is released.
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &start)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    let mut delta = AgentCollaborationEvent::new(&run_id, "agent-stream");
+    delta.agent_id = Some("agent-1".to_owned());
+    delta.operation_id = Some("stream:agent-1:tok-1:0".to_owned());
+    delta.content = Some("buffered-final-chunk".to_owned());
+    runtime
+        .emit_event_for_window("main", run.instance_id(), &delta)
+        .unwrap();
+
+    let mut complete = AgentCollaborationEvent::new(&run_id, "agent-complete");
+    complete.agent_id = Some("agent-1".to_owned());
+    complete.content = Some("buffered-final-chunk".to_owned());
+    runtime
+        .emit_terminal_event_for_window("main", run.instance_id(), &complete)
+        .await
+        .unwrap();
+
+    // Model `run_agent_chat` returning `Ok(result)`: mark completing before
+    // `run.finish().await` starts draining `StreamBuffer`.
+    run.mark_completing();
+
+    // Cross-window cancel must still be rejected even while completing.
+    let cross_window = runtime.cancel_run_with_emitter(&run_id, "other-window", || {
+        unreachable!("cross-window cancel must not emit")
+    });
+    assert!(cross_window.is_err());
+
+    // Owning-window cancel after `Ok(result)` and before `StreamBuffer` drains
+    // must return `Ok(false)` (mapping to `already_finished: Some(true)`).
+    let emitted_before_finish = AtomicBool::new(false);
+    let cancelled_before_finish = runtime
+        .cancel_run_with_emitter(&run_id, "main", || {
+            emitted_before_finish.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!cancelled_before_finish);
+    assert_eq!((!cancelled_before_finish).then_some(true), Some(true));
+    assert!(!emitted_before_finish.load(Ordering::SeqCst));
+    assert!(!cancellation.is_cancelled());
+
+    // Concurrently call `cancel_run_with_emitter` while `run.finish().await` is
+    // actively waiting for `StreamBuffer` / forwarder drain to finish.
+    let runtime_for_cancel = Arc::clone(&runtime);
+    let run_id_for_cancel = run_id.clone();
+    let gate_for_release = Arc::clone(&gate);
+    let cancel_task = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        let emitted_during_finish = AtomicBool::new(false);
+        let cancelled_during_finish = runtime_for_cancel
+            .cancel_run_with_emitter(&run_id_for_cancel, "main", || {
+                emitted_during_finish.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!cancelled_during_finish);
+        assert_eq!((!cancelled_during_finish).then_some(true), Some(true));
+        assert!(!emitted_during_finish.load(Ordering::SeqCst));
+
+        // Release the stalled channel so `run.finish().await` completes drain.
+        let (lock, cvar) = &*gate_for_release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    });
+
+    run.finish().await;
+    cancel_task.await.unwrap();
+
+    assert!(!cancellation.is_cancelled());
+    let frames = delivered.lock().clone();
+    let types: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str))
+        .collect();
+    assert_eq!(types, vec!["agent-start", "agent-stream", "agent-complete"]);
+}
+
 #[tokio::test]
 async fn finish_run_aborts_stalled_forwarder_and_cancel_window_cleans_up() {
     let runtime = AgentRuntime::default();

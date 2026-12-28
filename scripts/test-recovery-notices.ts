@@ -85,14 +85,19 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
     'App.tsx must render recovery notice fields as plain text nodes',
   )
 
+  const appRs = fs.readFileSync(path.join(root, 'src-tauri/src/commands/app.rs'), 'utf8')
   const stateRs = fs.readFileSync(path.join(root, 'src-tauri/src/state.rs'), 'utf8')
   assert.ok(
-    stateRs.includes('pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";'),
-    'state.rs must define RECOVERY_NOTICES_EVENT = "app:recovery-notices"',
+    appRs.includes('pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";'),
+    'commands/app.rs must define RECOVERY_NOTICES_EVENT = "app:recovery-notices"',
   )
   assert.ok(
-    stateRs.includes('window.emit_to(window.label(), RECOVERY_NOTICES_EVENT, ())'),
-    'state.rs must emit RECOVERY_NOTICES_EVENT using scoped emit_to',
+    appRs.includes('window.emit_to(window.label(), RECOVERY_NOTICES_EVENT, ())'),
+    'commands/app.rs must emit RECOVERY_NOTICES_EVENT using scoped emit_to',
+  )
+  assert.ok(
+    stateRs.includes('crate::commands::app::emit_recovery_notices(&app_handle)'),
+    'state.rs must notify via commands::app::emit_recovery_notices',
   )
   assert.equal(
     stateRs.includes('.emit('),

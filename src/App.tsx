@@ -11,14 +11,26 @@ import { selectFileSession, useFileSessionStore } from '@/stores/file-session.st
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
-import { installFileSessionPersistence } from '@/lib/file-session-persistence'
+import {
+  installFileSessionPersistence,
+  restoreStartupFileSession,
+} from '@/lib/file-session-persistence'
 import { installCacheVisibilityLifecycle } from '@/lib/cache-lifecycle'
 import { installNativeWindowEvents } from '@/lib/window-events'
+import { safeStorage } from '@/lib/safe-storage'
 import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { invokeOfficeAction, type OfficeActionId } from '@/lib/office-shortcuts'
+import {
+  CHORD_OVERRIDES_EVENT,
+  buildNativeMenuAccelerators,
+  getChordOverrides,
+  initChordOverridesFromStorage,
+  invokeOfficeAction,
+  loadChordOverrides,
+  type OfficeActionId,
+} from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
 import { hasActiveNonEditableDocumentOwner } from '@/lightweight-office/document-shortcuts'
@@ -26,6 +38,7 @@ import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
+  shouldIgnoreNativeMenuAction,
 } from '@/lib/app-menu-events'
 import type { RecoveryNotice } from '@/types/desktop-api'
 import {
@@ -136,6 +149,8 @@ export default function App() {
   const [copiedRecoveryPath, setCopiedRecoveryPath] = useState<string | null>(null)
   const dismissedRecoveryKeysRef = useRef<Set<string>>(new Set())
   const copyFeedbackTimerRef = useRef<number | null>(null)
+  const fileOpenSeqRef = useRef(0)
+  const folderOpenSeqRef = useRef(0)
   useAgentBridge()
   useNativeCloseGuard()
 
@@ -152,13 +167,30 @@ export default function App() {
     if (!isTauriAvailable()) return
     let disposed = false
     let unlisten: (() => void) | undefined
+    let drainingNotices = false
+    let pendingNoticesDrain = false
 
     const drainRecoveryNotices = async (): Promise<void> => {
-      const incoming = await desktopApi.app.takeRecoveryNotices()
-      if (disposed || incoming.length === 0) return
-      setRecoveryNotices((current) =>
-        mergeRecoveryNotices(current, incoming, dismissedRecoveryKeysRef.current),
-      )
+      if (disposed) return
+      if (drainingNotices) {
+        pendingNoticesDrain = true
+        return
+      }
+      drainingNotices = true
+      try {
+        do {
+          pendingNoticesDrain = false
+          const incoming = await desktopApi.app.takeRecoveryNotices()
+          if (disposed) return
+          if (incoming.length > 0) {
+            setRecoveryNotices((current) =>
+              mergeRecoveryNotices(current, incoming, dismissedRecoveryKeysRef.current),
+            )
+          }
+        } while (pendingNoticesDrain && !disposed)
+      } finally {
+        drainingNotices = false
+      }
     }
 
     void (async () => {
@@ -192,6 +224,7 @@ export default function App() {
     }
   }, [])
 
+  // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
   useEffect(() => () => {
     if (copyFeedbackTimerRef.current !== null) {
       window.clearTimeout(copyFeedbackTimerRef.current)
@@ -225,7 +258,6 @@ export default function App() {
       })
   }
 
-  // 应用启动后在空闲时机预热系统字体，不阻塞冷启动首帧，同时尽量在打开 Word/Excel 前就绪
   useEffect(() => prewarmSystemFonts(language), [language])
 
   // Forward native Tauri ScaleFactorChanged and Occluded events into renderer hooks.
@@ -258,34 +290,54 @@ export default function App() {
     }
     let disposed = false
     let unlisten: (() => void) | undefined
+    let drainingStartupFiles = false
+    let pendingStartupDrain = false
 
     const openGrantedFile = async (filePath: string) => {
       if (disposed) return
+      const fileSeq = ++fileOpenSeqRef.current
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
         return
       }
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (disposed) return
+      if (disposed || fileOpenSeqRef.current !== fileSeq) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
     }
 
     const drainStartupFiles = async (): Promise<number> => {
-      const startupFiles = await desktopApi.app.takeStartupFiles()
-      for (const startupFile of startupFiles) {
-        // Isolate each file: one open()/openExternal() failure must not abort
-        // the rest of the batch. The native one-shot queue is already drained
-        // here, so a failed path is logged (and retried on the next explicit
-        // open) rather than silently dropping the remaining files.
-        try {
-          await openGrantedFile(startupFile.path)
-        } catch (error) {
-          console.error('[startup-files] Failed to open startup file', startupFile.path, error)
-        }
+      if (disposed) return 0
+      if (drainingStartupFiles) {
+        pendingStartupDrain = true
+        return 0
       }
-      return startupFiles.length
+      drainingStartupFiles = true
+      let totalOpened = 0
+      try {
+        do {
+          pendingStartupDrain = false
+          const startupFiles = await desktopApi.app.takeStartupFiles()
+          if (disposed) return totalOpened
+          totalOpened += startupFiles.length
+          for (const startupFile of startupFiles) {
+            if (disposed) return totalOpened
+            // Isolate each file: one open()/openExternal() failure must not abort
+            // the rest of the batch. The native one-shot queue is already drained
+            // here, so a failed path is logged (and retried on the next explicit
+            // open) rather than silently dropping the remaining files.
+            try {
+              await openGrantedFile(startupFile.path)
+            } catch (error) {
+              console.error('[startup-files] Failed to open startup file', startupFile.path, error)
+            }
+          }
+        } while (pendingStartupDrain && !disposed)
+      } finally {
+        drainingStartupFiles = false
+      }
+      return totalOpened
     }
 
     let startupHydrated = false
@@ -325,34 +377,16 @@ export default function App() {
         return
       }
 
-      const restoreDocuments = localStorage.getItem('notepad-startup-behavior') !== 'new'
-      if (restoreDocuments && restoredSession.activeFile) {
-        preloadEditorForPath(restoredSession.activeFile)
-      }
-      useFileSessionStore.getState().hydrate(restoreDocuments
-        ? restoredSession
-        : { ...restoredSession, openFiles: [], activeFile: null })
-      startupHydrated = true
-
-      if (await drainStartupFiles()) return
-      if (!restoreDocuments || useEditorStore.getState().currentFile) return
-      if (restoredSession.activeFile) {
-        useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
-        return
-      }
-
-      const lastFile = localStorage.getItem('notepad-last-file')
-      if (!lastFile || useEditorStore.getState().currentFile) return
-      // A persisted absolute path is never trusted directly. Reopening is only
-      // allowed when the native recent-files service issues a fresh grant.
-      const recent = await desktopApi.files.getRecent()
-      const grantedLastFile = recent.find((entry) => entry.path === lastFile)
-      if (!grantedLastFile) {
-        localStorage.removeItem('notepad-last-file')
-        return
-      }
-      await openGrantedFile(grantedLastFile.path).catch(() => {
-        localStorage.removeItem('notepad-last-file')
+      const restoreDocuments = safeStorage.get('notepad-startup-behavior') !== 'new'
+      await restoreStartupFileSession({
+        restoredSession,
+        restoreDocuments,
+        drainStartupFiles,
+        preloadEditor: preloadEditorForPath,
+        onHydrated: () => {
+          startupHydrated = true
+        },
+        isDisposed: () => disposed,
       })
     })().catch((error: unknown) => {
       console.error('[startup-files] Failed to consume startup files', error)
@@ -365,20 +399,58 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!isTauriAvailable() || desktopApi.app.platform !== 'darwin') return
+    initChordOverridesFromStorage()
+
+    const syncAccelerators = (overrides: Record<string, string>) => {
+      void desktopApi.app
+        .syncNativeMenuAccelerators(buildNativeMenuAccelerators(overrides))
+        .catch((error: unknown) => {
+          console.warn('[native-menu] Failed to sync macOS menu accelerators', error)
+        })
+    }
+
+    syncAccelerators(getChordOverrides())
+
+    const onLocalOverridesChange = () => {
+      syncAccelerators(getChordOverrides())
+    }
+    const onStorageOverridesChange = (event: StorageEvent) => {
+      if (event.key === 'office-shortcut-overrides' || event.key === null) {
+        syncAccelerators(loadChordOverrides())
+      }
+    }
+
+    window.addEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
+    window.addEventListener('storage', onStorageOverridesChange)
+    return () => {
+      window.removeEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
+      window.removeEventListener('storage', onStorageOverridesChange)
+    }
+  }, [])
+
+  useEffect(() => {
+    let disposed = false
+
     const disposeOpenFile = subscribeDesktopEvent('menu:open-file', async () => {
+      if (shouldIgnoreNativeMenuAction()) return
       const selectedFile = await desktopApi.files.selectFile()
-      if (!selectedFile) return
+      if (disposed || !selectedFile) return
+      const fileSeq = ++fileOpenSeqRef.current
       const filePath = selectedFile.path
       // 图片等文件交给系统默认应用打开
       if (isImageFile(filePath)) {
-        void desktopApi.files.openExternal(filePath)
+        await desktopApi.files.openExternal(filePath)
+        if (disposed || fileOpenSeqRef.current !== fileSeq) return
         const recent = await desktopApi.files.getRecent()
+        if (disposed || fileOpenSeqRef.current !== fileSeq) return
         setRecentFiles(recent)
         return
       }
       // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
+      if (disposed || fileOpenSeqRef.current !== fileSeq) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
       // 同步文件树到该文件所在目录，便于继续浏览
@@ -386,7 +458,9 @@ export default function App() {
       // A file-dialog grant authorizes the selected file, not its parent.
       // Keep the existing tree unless that directory already has its own grant.
       if (dir && desktopApi.files.getGrantId(dir)) {
+        const folderSeq = ++folderOpenSeqRef.current
         const entries = await desktopApi.files.list(dir)
+        if (disposed || fileOpenSeqRef.current !== fileSeq || folderOpenSeqRef.current !== folderSeq) return
         useFileStore.getState().setCurrentDir(dir)
         useFileStore.getState().setEntries(entries)
         useFileSessionStore.getState().visitDirectory(dir)
@@ -394,75 +468,93 @@ export default function App() {
     })
 
     const disposeOpenFolder = subscribeDesktopEvent('menu:open-folder', async () => {
+      if (shouldIgnoreNativeMenuAction()) return
       const selectedFolder = await desktopApi.files.selectFolder()
-      if (selectedFolder) {
-        const folder = selectedFolder.path
-        const entries = await desktopApi.files.list(folder)
-        useFileStore.getState().setCurrentDir(folder)
-        useFileStore.getState().setEntries(entries)
-        useFileSessionStore.getState().visitDirectory(folder)
-      }
+      if (disposed || !selectedFolder) return
+      const folderSeq = ++folderOpenSeqRef.current
+      const folder = selectedFolder.path
+      const entries = await desktopApi.files.list(folder)
+      if (disposed || folderOpenSeqRef.current !== folderSeq) return
+      useFileStore.getState().setCurrentDir(folder)
+      useFileStore.getState().setEntries(entries)
+      useFileSessionStore.getState().visitDirectory(folder)
     })
 
     // File menu Save / Save As / Print → same Office action handlers as Ctrl+S / Ctrl+Shift+S / Ctrl+P
     const disposeSave = subscribeDesktopEvent('menu:save', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       invokeOfficeAction('save')
     })
 
     const disposeSaveAs = subscribeDesktopEvent('menu:save-as', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       invokeOfficeAction('saveAs', { source: 'menu' })
     })
 
     const disposePrint = subscribeDesktopEvent('menu:print', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       if (!invokeOfficeAction('print')) {
         window.print()
       }
     })
 
     const disposeUndo = subscribeDesktopEvent('menu:undo', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('undo', 'undo')
     })
     const disposeRedo = subscribeDesktopEvent('menu:redo', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('redo', 'redo')
     })
     const disposeCut = subscribeDesktopEvent('menu:cut', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('cut', 'cut')
     })
     const disposeCopy = subscribeDesktopEvent('menu:copy', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('copy', 'copy')
     })
     const disposePaste = subscribeDesktopEvent('menu:paste', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('paste', 'paste', t('menu.pasteHint'))
     })
     const disposeSelectAll = subscribeDesktopEvent('menu:select-all', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('selectAll', 'selectAll')
     })
 
     const disposeZoomReset = subscribeDesktopEvent('menu:reset-zoom', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomReset')
     })
     const disposeZoomIn = subscribeDesktopEvent('menu:zoom-in', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomIn')
     })
     const disposeZoomOut = subscribeDesktopEvent('menu:zoom-out', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       runZoomMenuAction('zoomOut')
     })
 
     const disposeOpenTerminal = subscribeDesktopEvent('menu:open-terminal', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       usePanelStore.getState().openTab('terminal')
     })
 
     const disposeNewAgent = subscribeDesktopEvent('menu:new-agent', () => {
+      if (shouldIgnoreNativeMenuAction()) return
       window.dispatchEvent(new Event(APP_MENU_NEW_AGENT_EVENT))
     })
 
     const disposeRunMultiAgent = AGENT_COLLABORATION_ENABLED
       ? subscribeDesktopEvent('menu:run-multi-agent', () => {
+          if (shouldIgnoreNativeMenuAction()) return
           window.dispatchEvent(new Event(APP_MENU_RUN_MULTI_AGENT_EVENT))
         })
       : () => {}
 
     return () => {
+      disposed = true
       disposeOpenFile()
       disposeOpenFolder()
       disposeSave()
