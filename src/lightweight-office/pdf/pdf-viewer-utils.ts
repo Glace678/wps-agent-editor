@@ -1,6 +1,5 @@
 import type { CSSProperties } from 'react'
 import { desktopApi } from '@/platform'
-import { errorMessage as platformErrorMessage } from '@/platform/app-error'
 import type {
   PdfFontDescriptor,
   PdfRotation,
@@ -130,10 +129,6 @@ export function exportedImageName(path: string, pageIndices: readonly number[]):
     return `${stem}-page-${pageIndices[0]! + 1}.png`
   }
   return `${stem}-pages-png.zip`
-}
-
-export function errorMessage(error: unknown): string {
-  return platformErrorMessage(error)
 }
 
 const pendingBlobUrlRevokes = new Set<string>()
