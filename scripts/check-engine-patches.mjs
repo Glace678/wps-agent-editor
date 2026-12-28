@@ -137,6 +137,15 @@ for (const chunk of layoutChunks) {
       && source.includes('#syncVirtualizationForMode(mode, options)')
       && source.includes('this.#syncVirtualizationForMode(mode, arguments[1]);')
       && source.includes('tocInstruction: { default: null }')
+      && source.includes('const RubyInline = Node$1.create({')
+      && source.includes('const SymbolInline = Node$1.create({')
+      && source.includes('const renderRubyRun = (run, context) => {')
+      && source.includes('var getRubyRunSize = (run, measureText$1) => {')
+      && source.includes('const isRubyRun = (run) => run.kind === "ruby";')
+      && source.includes('function resolveEffectivePageMargins(')
+      && source.includes('#resolveMirrorMarginsFlag()')
+      && source.includes('#resolveGutterAtTopFlag()')
+      && source.includes('activeSectionGutter')
       && source.includes('var countJustifyCodePoints = (text) => {')
       && source.includes('var splitRunLastCodePoint = (run) => {')
       && source.includes('var stripTrailingLetterSpacing = (elem, baseLetterSpacing, doc$1) => {')
@@ -164,7 +173,8 @@ for (const chunk of layoutChunks) {
       && source.includes('widowControlEnabled')
       && source.includes('if (forceAdvanceAfterSlice && fromLine < lines.length) state = advanceColumn(state);')
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
-      && source.includes('a.widowControl !== b$1.widowControl'),
+      && source.includes('a.widowControl !== b$1.widowControl')
+      && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers ='),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -215,6 +225,14 @@ for (const chunk of converterChunks) {
       && source.includes('function decodeFontFamilyFromTextStyleAttrs(')
       && source.includes('function extractTocInstructionFromSdtContent(')
       && source.includes('function injectTocFieldInstructionIntoContent(')
+      && source.includes('const rubyNodeHandlerEntity = {')
+      && source.includes('const symbolNodeHandlerEntity = {')
+      && source.includes('function mapSymbolFontChar(')
+      && source.includes('function rubyInlineNodeToRun(')
+      && source.includes('function symbolInlineNodeToRun(')
+      && source.includes('resolveMirrorMarginsFromSettingsPart')
+      && source.includes('resolveGutterAtTopFromSettingsPart')
+      && source.includes('gutterPx: a["w:gutter"]')
       && source.includes('const isDistribute = alignment === "distribute" || alignment === "thaiDistribute";')
       && source.includes('case "thaiDistribute": return "distribute";')
       && source.includes('const totalSlots = charGaps + spaceCount;')
@@ -278,7 +296,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange)')
       && content.includes('function resolveFilterFrozenAxes(frozenState)')
       && content.includes('frozenState.range && frozenState.range.row_focus != null ? frozenState.range.row_focus : 0 : -1')
-      && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1'),
+      && content.includes('frozenState.range && frozenState.range.column_focus != null ? frozenState.range.column_focus : 0 : -1')
+      && content.includes('getHistoryDepth: function getHistoryDepth()')
+      && content.includes('clearRedoHistory: function clearRedoHistory()'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -302,6 +322,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function shiftFormulaRows(formula, rowOffset)')
       && content.includes('function shiftFormulaColumns(formula, colOffset)')
       && content.includes('value = value === undefined ? $input === null || $input === void 0 ? void 0 : $input.innerText : value;')
+      && content.includes('(curv.f ? value === curv.f : value === curv.v || value === curv.m)')
       && content.includes('function formatDropCellFormulaValue(cell)')
       && content.includes('j - (copy_str_r + (j - apply_str_r) % csLen)')
       && content.includes('var br = td.style.borderRight;')
@@ -361,7 +382,21 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var frozenRowFocus = frozen.range && frozen.range.row_focus != null ? frozen.range.row_focus : 0;')
       && content.includes('var nextRowFocus = frozenRowFocus - (Math.min(end, frozenRowFocus) - start + 1);')
       && content.includes('var nextColFocus = frozenColFocus - (Math.min(end, frozenColFocus) - start + 1);')
-      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content),
+      && /file\.frozen = \{\r?\n\s*type: "rangeBoth",/.test(content)
+      && /m = value\.toString\(\)\.substring\(1\);\r?\n\s*v = m;/.test(content)
+      && content.includes('var isLeadingQuote = rawValue.substring(0, 1) === "\'";')
+      && content.includes('var keepCustomFormat = hasCustomFormat && (originCell.ct.t === "n" && parsedCt.t === "n" || originCell.ct.t === "d" && parsedCt.t === "d");')
+      && content.includes('calc: "#CALC!"')
+      && content.includes('gd: "#GETTING_DATA"')
+      && content.includes('fld: "#FIELD!"')
+      && content.includes('conn: "#CONNECT!"')
+      && content.includes('blk: "#BLOCKED!"')
+      && content.includes('unk: "#UNKNOWN!"')
+      && content.includes('if (vupdate === "" && cell.f != null && cell.f !== "") {')
+      && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
+      && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
+      && content.includes('function decodePasteHtmlText(raw)')
+      && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

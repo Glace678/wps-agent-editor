@@ -175,6 +175,8 @@ pub async fn agents_chat(
             .agent_runtime
             .emit_fallback_error(&window, run.run_id(), run.instance_id(), error)
             .await;
+    } else {
+        run.mark_completing();
     }
     run.finish().await;
     result
@@ -209,6 +211,8 @@ pub async fn agents_run_task(
             .agent_runtime
             .emit_fallback_error(&window, run.run_id(), run.instance_id(), error)
             .await;
+    } else {
+        run.mark_completing();
     }
     run.finish().await;
     result
@@ -296,6 +300,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -361,6 +366,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "hello".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -376,6 +382,7 @@ mod tests {
                     role: ChatRole::User,
                     content: "world".to_owned(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
                     cache_usage: None,
                     provider_id: None,
@@ -396,6 +403,45 @@ mod tests {
         assert!(store.get(&saved_a.summary.id).is_err());
         assert!(!runtime.has_attachment_session(&saved_a.summary.id));
         assert!(runtime.has_attachment_session(&saved_b.summary.id));
+    }
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_attachment_cache_when_index_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("conversations");
+        let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+        let runtime = AgentRuntime::default();
+
+        let saved = store
+            .save(ConversationSaveRequest {
+                id: "conv-delete-readonly-index".to_owned(),
+                title: Some("Delete with blocked index".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+        runtime.insert_attachment_session_for_test(&saved.summary.id, "sig-a", &"x".repeat(2048));
+        assert!(runtime.has_attachment_session(&saved.summary.id));
+
+        let index_path = root.join("index.json");
+        std::fs::remove_file(&index_path).unwrap();
+        std::fs::create_dir(&index_path).unwrap();
+
+        let deleted = delete_conversation_and_evict_cache(&store, &runtime, &saved.summary.id)
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert!(!root.join(format!("{}.json", saved.summary.id)).exists());
+        assert!(store.list().is_empty());
+        assert!(!runtime.has_attachment_session(&saved.summary.id));
     }
 
     #[test]

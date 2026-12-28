@@ -1,5 +1,6 @@
 import type { MediaCacheSnapshot, SlideHandle } from '@aiden0z/pptx-renderer'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
+import { isImeComposing } from '@/lib/ime'
 import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
 import { normalizeRenderedPresentationSpaces } from './utils/presentation-spaces'
 
@@ -511,6 +512,7 @@ export function createPresentationPrintController(
   const onKeyDown = (event: KeyboardEvent) => {
     if (
       event.defaultPrevented
+      || isImeComposing(event)
       || hasOpenModalDialog()
       || !(event.ctrlKey || event.metaKey)
       || event.altKey

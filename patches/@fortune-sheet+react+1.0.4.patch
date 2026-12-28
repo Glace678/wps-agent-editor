@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..cb94a37 100644
+index c4486a2..87666c7 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -336,12 +336,13 @@ index c4486a2..cb94a37 100644
 +          break;
          }
 -        break;
-       }
++      }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-+      }
-+    }
+       }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -349,8 +350,7 @@ index c4486a2..cb94a37 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++    }
 +  });
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
@@ -461,7 +461,43 @@ index c4486a2..cb94a37 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -11089,12 +11226,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11039,7 +11176,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+           delete inversedOptions.addSheet.value.data;
+         }
+         emitOp(newContext, history.inversePatches, inversedOptions, true);
+-        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
++        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) {
++          newContext.formulaCache.formulaCellInfoMap = null;
++        } else {
++          if (Array.isArray(history.inversePatches) && history.inversePatches.some(function (patch) {
++            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++          })) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          }
++          newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
++        }
+         return newContext;
+       });
+     }
+@@ -11052,7 +11198,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+         var newContext = applyPatches(ctx_, history.patches);
+         globalCache.current.undoList.push(history);
+         emitOp(newContext, history.patches, history.options);
+-        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
++        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
++          newContext.formulaCache.formulaCellInfoMap = null;
++        } else {
++          if (Array.isArray(history.patches) && history.patches.some(function (patch) {
++            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++          })) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          }
++          newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
++        }
+         return newContext;
+       });
+     }
+@@ -11089,12 +11244,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -486,7 +522,7 @@ index c4486a2..cb94a37 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11127,17 +11275,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11127,17 +11293,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (_.isEmpty(draftCtx.luckysheet_select_save) && !_.isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -511,7 +547,7 @@ index c4486a2..cb94a37 100644
            }];
          }
        }
-@@ -11208,31 +11360,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11208,31 +11378,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -672,7 +708,7 @@ index c4486a2..cb94a37 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11249,7 +11509,52 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11527,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -684,6 +720,20 @@ index c4486a2..cb94a37 100644
 +      },
 +      isEditingCell: function isEditingCell() {
 +        return Array.isArray(context.luckysheetCellUpdate) && context.luckysheetCellUpdate.length > 0;
++      },
++      getHistoryDepth: function getHistoryDepth() {
++        return {
++          undo: Array.isArray(globalCache.current.undoList) ? globalCache.current.undoList.length : 0,
++          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0
++        };
++      },
++      clearRedoHistory: function clearRedoHistory() {
++        globalCache.current.redoList = [];
++      },
++      trimUndoHistory: function trimUndoHistory(targetLength) {
++        if (typeof targetLength === "number" && Number.isInteger(targetLength) && targetLength >= 0 && Array.isArray(globalCache.current.undoList) && globalCache.current.undoList.length > targetLength) {
++          globalCache.current.undoList.length = targetLength;
++        }
 +      },
 +      runToolbarCommand: function runToolbarCommand(command) {
 +        if (!command) return false;
@@ -726,7 +776,7 @@ index c4486a2..cb94a37 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11584,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11616,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -741,7 +791,7 @@ index c4486a2..cb94a37 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..ab202f0 100644
+index e404551..fc79be6 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -1078,12 +1128,13 @@ index e404551..ab202f0 100644
 +          break;
          }
 -        break;
-       }
++      }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-+      }
-+    }
+       }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -1091,8 +1142,7 @@ index e404551..ab202f0 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++    }
 +  });
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
@@ -1203,7 +1253,43 @@ index e404551..ab202f0 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -11100,12 +11237,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11050,7 +11187,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+           delete inversedOptions.addSheet.value.data;
+         }
+         emitOp(newContext, history.inversePatches, inversedOptions, true);
+-        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
++        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) {
++          newContext.formulaCache.formulaCellInfoMap = null;
++        } else {
++          if (Array.isArray(history.inversePatches) && history.inversePatches.some(function (patch) {
++            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++          })) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          }
++          newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
++        }
+         return newContext;
+       });
+     }
+@@ -11063,7 +11209,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+         var newContext = produce.applyPatches(ctx_, history.patches);
+         globalCache.current.undoList.push(history);
+         emitOp(newContext, history.patches, history.options);
+-        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
++        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
++          newContext.formulaCache.formulaCellInfoMap = null;
++        } else {
++          if (Array.isArray(history.patches) && history.patches.some(function (patch) {
++            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++          })) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          }
++          newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
++        }
+         return newContext;
+       });
+     }
+@@ -11100,12 +11255,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            core.ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -1228,7 +1314,7 @@ index e404551..ab202f0 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11138,17 +11286,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11138,17 +11304,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (___default['default'].isEmpty(draftCtx.luckysheet_select_save) && !___default['default'].isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -1253,7 +1339,7 @@ index e404551..ab202f0 100644
            }];
          }
        }
-@@ -11219,31 +11371,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11219,31 +11389,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -1414,7 +1500,7 @@ index e404551..ab202f0 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11260,7 +11520,52 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11538,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -1426,6 +1512,20 @@ index e404551..ab202f0 100644
 +      },
 +      isEditingCell: function isEditingCell() {
 +        return Array.isArray(context.luckysheetCellUpdate) && context.luckysheetCellUpdate.length > 0;
++      },
++      getHistoryDepth: function getHistoryDepth() {
++        return {
++          undo: Array.isArray(globalCache.current.undoList) ? globalCache.current.undoList.length : 0,
++          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0
++        };
++      },
++      clearRedoHistory: function clearRedoHistory() {
++        globalCache.current.redoList = [];
++      },
++      trimUndoHistory: function trimUndoHistory(targetLength) {
++        if (typeof targetLength === "number" && Number.isInteger(targetLength) && targetLength >= 0 && Array.isArray(globalCache.current.undoList) && globalCache.current.undoList.length > targetLength) {
++          globalCache.current.undoList.length = targetLength;
++        }
 +      },
 +      runToolbarCommand: function runToolbarCommand(command) {
 +        if (!command) return false;
@@ -1468,7 +1568,7 @@ index e404551..ab202f0 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11595,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11627,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
