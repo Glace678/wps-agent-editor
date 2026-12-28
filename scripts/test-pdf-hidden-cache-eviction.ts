@@ -12,6 +12,10 @@ import {
   notifyFileMutated,
 } from '../src/lib/cache-lifecycle'
 import { resetWindowEventStateForTest } from '../src/lib/window-events'
+import { DESKTOP_COMMANDS } from '../src/platform/commands'
+import { desktopApi } from '../src/platform/desktop'
+import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
+import { configureTauriBindings } from '../src/platform/transport'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import { validPdfResult, type PdfPageInfo, type PdfPageLink, type PdfTextLayer, type PdfWorkerRequest } from '../src/lightweight-office/pdf/mupdf-protocol'
 import {
@@ -78,7 +82,7 @@ function makeTextLayer(pageIndex: number): PdfTextLayer {
   }
 }
 
-function testPdfViewStateCacheMutationAndLifecycle(): void {
+async function testPdfViewStateCacheMutationAndLifecycle(): Promise<void> {
   pdfViewStateCache.clear()
   assert.ok(
     getRegisteredCacheParticipantIds().includes('pdfViewStateCache'),
@@ -94,6 +98,44 @@ function testPdfViewStateCacheMutationAndLifecycle(): void {
   notifyFileMutated('/workspace//report.pdf')
   assert.equal(pdfViewStateCache.peek('/workspace/report.pdf'), undefined, 'mutated path must be evicted immediately')
   assert.equal(pdfViewStateCache.peek('/workspace/other.pdf')?.currentPage, 4, 'unrelated path must remain cached')
+
+  // Desktop file mutations (rename/delete/historyRestore) propagate via subscribeDesktopFileMutation bridge.
+  configureTauriBindings({
+    invoke: async <T>(command: string) => {
+      if (command === DESKTOP_COMMANDS.files.rename) {
+        return { success: true, path: '/workspace/renamed.pdf', grantId: 'grant-pdf-renamed' } as T
+      }
+      if (
+        command === DESKTOP_COMMANDS.files.delete
+        || command === DESKTOP_COMMANDS.files.historyRestore
+      ) {
+        return { success: true } as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+  try {
+    pdfViewStateCache.set('/workspace/src.pdf', snapA, 1_000)
+    pdfViewStateCache.set('/workspace/renamed.pdf', snapB, 1_000)
+    registerFileGrant({ path: '/workspace/src.pdf', grantId: 'grant-pdf-src' }, 'document')
+    await desktopApi.files.rename('/workspace/src.pdf', 'renamed.pdf')
+    assert.equal(pdfViewStateCache.peek('/workspace/src.pdf'), undefined, 'desktopApi.files.rename must evict source pdfViewStateCache')
+    assert.equal(pdfViewStateCache.peek('/workspace/renamed.pdf'), undefined, 'desktopApi.files.rename must evict target pdfViewStateCache')
+    forgetFileGrant('/workspace/renamed.pdf')
+
+    pdfViewStateCache.set('/workspace/delete-me.pdf', snapA, 1_000)
+    registerFileGrant({ path: '/workspace/delete-me.pdf', grantId: 'grant-pdf-del' }, 'document')
+    await desktopApi.files.delete('/workspace/delete-me.pdf')
+    assert.equal(pdfViewStateCache.peek('/workspace/delete-me.pdf'), undefined, 'desktopApi.files.delete must evict pdfViewStateCache')
+
+    pdfViewStateCache.set('/workspace/restore-me.pdf', snapA, 1_000)
+    registerFileGrant({ path: '/workspace/restore-me.pdf', grantId: 'grant-pdf-rest' }, 'document')
+    await desktopApi.files.historyRestore('/workspace/restore-me.pdf', 'v1')
+    assert.equal(pdfViewStateCache.peek('/workspace/restore-me.pdf'), undefined, 'desktopApi.files.historyRestore must evict pdfViewStateCache')
+    forgetFileGrant('/workspace/restore-me.pdf')
+  } finally {
+    configureTauriBindings(undefined)
+  }
 
   // Idle sweep evicts entries older than TTL while keeping recently accessed entries.
   pdfViewStateCache.set('/workspace/fresh.pdf', snapA, 50_000)
@@ -496,7 +538,7 @@ async function testPdfPageOrganizerHiddenEvictionAndRestore(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  testPdfViewStateCacheMutationAndLifecycle()
+  await testPdfViewStateCacheMutationAndLifecycle()
   await testWorkerClientTrimStoreAndCancelPageLinks()
   await testPdfViewerHiddenCacheEviction()
   await testPdfPageOrganizerHiddenEvictionAndRestore()

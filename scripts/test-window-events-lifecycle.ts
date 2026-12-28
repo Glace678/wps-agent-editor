@@ -24,6 +24,8 @@ import {
   installCacheVisibilityLifecycle,
   registerCacheEvictionParticipant,
 } from '../src/lib/cache-lifecycle'
+import { DESKTOP_COMMANDS } from '../src/platform/commands'
+import { configureTauriBindings } from '../src/platform/transport'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const readSource = (rel: string) => fs.readFileSync(path.join(root, rel), 'utf8')
@@ -95,6 +97,16 @@ async function main() {
     sweepIntervalMs: 60_000,
     hiddenEvictDelayMs: 25,
   })
+  let backendEvictCalls = 0
+  configureTauriBindings({
+    invoke: async <T>(command: string) => {
+      if (command === DESKTOP_COMMANDS.documents.evictIdleCaches) {
+        backendEvictCalls += 1
+        return { success: true } as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
 
   try {
     assert.equal(isWindowOccluded(), false)
@@ -114,14 +126,17 @@ async function main() {
 
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.equal(clearedCount, 0)
+    assert.equal(backendEvictCalls, 0)
 
-    // Stay occluded past hiddenEvictDelayMs -> registered caches are cleared.
+    // Stay occluded past hiddenEvictDelayMs -> registered caches and default backend evictor run.
     assert.equal(handleWindowOccludedEvent({ occluded: true }), true)
     await new Promise((resolve) => setTimeout(resolve, 60))
     assert.equal(clearedCount, 1)
+    assert.equal(backendEvictCalls, 1, 'default backend idle evictor must be registered on module load without TDZ')
 
     assert.equal(handleWindowOccludedEvent({ occluded: false }), true)
   } finally {
+    configureTauriBindings(undefined)
     stopLifecycle()
     unregCache()
     unsubOccluded()
@@ -134,6 +149,7 @@ async function main() {
   const appTsx = readSource('src/App.tsx')
   const pdfViewer = readSource('src/lightweight-office/editors/PdfViewer.tsx')
   const excelEditor = readSource('src/lightweight-office/editors/ExcelEditor.tsx')
+  const windowEventsSrc = readSource('src/lib/window-events.ts')
 
   assert.ok(rustLib.includes('tauri::WindowEvent::ScaleFactorChanged'))
   assert.ok(rustLib.includes('WINDOW_OCCLUDED_EVENT'))
@@ -143,6 +159,8 @@ async function main() {
   assert.ok(appTsx.includes('installNativeWindowEvents'))
   assert.ok(pdfViewer.includes('subscribeWindowScaleFactor'))
   assert.ok(excelEditor.includes('subscribeWindowScaleFactor'))
+  assert.match(windowEventsSrc, /from\s+['"]@\/platform\/transport['"]/)
+  assert.doesNotMatch(windowEventsSrc, /from\s+['"]@\/platform['"]/)
 }
 
 main().catch((error) => {
