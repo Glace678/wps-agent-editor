@@ -3,7 +3,7 @@ import type { SelectionRange } from './text-editor/selection-types'
 import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepad-preview-projection'
 import { createNotepadPrintController, type NotepadPrintController } from './text-editor/notepad-print-controller'
 import { errorMessage } from '@/platform/app-error'
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CompositionEvent as ReactCompositionEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
@@ -62,6 +62,7 @@ interface TextEditorProps {
   onReady: () => void
 
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string, options?: { dirty?: boolean }) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
@@ -109,6 +110,7 @@ export function TextEditor({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   showTabBar = true,
@@ -126,6 +128,8 @@ export function TextEditor({
   const rowInsertTargetRef = useRef<HTMLTableRowElement | null>(null)
   const textRef = useRef('')
   const savedTextRef = useRef('')
+  const composingRef = useRef(false)
+  const compositionBaselineRef = useRef<string | null>(null)
   const currentPathRef = useRef<string | null>(filePath)
   const encodingRef = useRef<TextEncoding>('utf-8')
   const lineEndingRef = useRef<LineEnding>('crlf')
@@ -346,9 +350,10 @@ export function TextEditor({
         : tab)
       tabsRef.current = nextTabs
       setTabs(nextTabs)
-      if (nextDirty) onDirty()
+      if (onDirtyChange) onDirtyChange(nextDirty)
+      else if (nextDirty) onDirty()
     },
-    [onDirty, setIsDirty],
+    [onDirty, onDirtyChange, setIsDirty],
   )
 
   const focusSelection = useCallback((start: number, end = start) => {
@@ -365,6 +370,8 @@ export function TextEditor({
   const restoreTab = useCallback((tab: TextTab) => {
     textRef.current = tab.text
     savedTextRef.current = tab.savedText
+    composingRef.current = false
+    compositionBaselineRef.current = null
     currentPathRef.current = tab.path
     displayNameRef.current = tab.name
     dirtyRef.current = tab.dirty
@@ -405,7 +412,14 @@ export function TextEditor({
   }, [])
 
   const applyText = useCallback(
-    (value: string, start: number, end: number, recordHistory: boolean, syncToBridge = true) => {
+    (
+      value: string,
+      start: number,
+      end: number,
+      recordHistory: boolean,
+      syncToBridge = true,
+      updateDirty = true,
+    ) => {
       textRef.current = value
       setText(value)
       selectionRef.current = { start, end }
@@ -429,7 +443,7 @@ export function TextEditor({
       }
 
       if (syncToBridge) syncBridge(value)
-      updateDirtyState(value)
+      if (updateDirty) updateDirtyState(value)
     },
     [history, syncBridge, syncHistoryState, updateDirtyState],
   )
@@ -498,6 +512,8 @@ export function TextEditor({
     ) => {
       textRef.current = value
       savedTextRef.current = value
+      composingRef.current = false
+      compositionBaselineRef.current = null
       currentPathRef.current = path
       displayNameRef.current = name
       dirtyRef.current = false
@@ -761,11 +777,6 @@ export function TextEditor({
         const decoded = decodeTextFile(buffer)
         const name = baseName(filePath)
         resetDocument(decoded.text, filePath, name, decoded.encoding, decoded.lineEnding, openStat)
-        try {
-          localStorage.setItem('notepad-last-file', filePath)
-        } catch {
-          /* ignore storage quota / access errors */
-        }
         setLoading(false)
         if (!readyOnceRef.current) {
           readyOnceRef.current = true
@@ -842,16 +853,67 @@ export function TextEditor({
   )
 
   const { findOpen, openFind, closeFind, navigateFind, setFindOpen, findBarProps } = useNotepadFind({
-    text, selection, textRef, textareaRef, currentSelection, focusSelection, replaceSelection, applyText,
+    text, selection, textRef, textareaRef, previewRef, currentSelection, focusSelection, replaceSelection, applyText,
   })
 
+  const handleTextareaCompositionStart = useCallback(() => {
+    composingRef.current = true
+    compositionBaselineRef.current = textRef.current
+  }, [])
+
+  const finishTextareaComposition = useCallback((target: HTMLTextAreaElement) => {
+    composingRef.current = false
+    const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
+    compositionBaselineRef.current = null
+    const finalValue = target.value
+    const start = target.selectionStart
+    const end = target.selectionEnd
+    if (finalValue !== baseline) {
+      applyText(finalValue, start, end, true, true, true)
+    } else if (finalValue !== textRef.current) {
+      applyText(finalValue, start, end, false, false, false)
+    } else {
+      selectionRef.current = { start, end }
+      setSelection({ start, end })
+    }
+  }, [applyText, history])
+
+  const handleTextareaCompositionEnd = useCallback(
+    (event: ReactCompositionEvent<HTMLTextAreaElement>) => {
+      finishTextareaComposition(event.currentTarget)
+    },
+    [finishTextareaComposition],
+  )
+
+  const handleTextareaBlur = useCallback(
+    (event: ReactFocusEvent<HTMLTextAreaElement>) => {
+      if (composingRef.current) {
+        finishTextareaComposition(event.currentTarget)
+      }
+      syncSelection()
+    },
+    [finishTextareaComposition, syncSelection],
+  )
+
   const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
-    applyText(
-      event.currentTarget.value,
-      event.currentTarget.selectionStart,
-      event.currentTarget.selectionEnd,
-      true,
-    )
+    const value = event.currentTarget.value
+    const start = event.currentTarget.selectionStart
+    const end = event.currentTarget.selectionEnd
+    const nativeComposing = Boolean((event.nativeEvent as InputEvent | undefined)?.isComposing)
+    if (composingRef.current || nativeComposing) {
+      if (!composingRef.current) {
+        composingRef.current = true
+        compositionBaselineRef.current = textRef.current
+      }
+      applyText(value, start, end, false, false, false)
+      return
+    }
+    if (value === textRef.current && history.current?.text === value) {
+      selectionRef.current = { start, end }
+      setSelection({ start, end })
+      return
+    }
+    applyText(value, start, end, true)
   }
 
   const visitHistory = useCallback((direction: -1 | 1) => {
@@ -1200,6 +1262,7 @@ export function TextEditor({
   const pasteIntoFormattedView = useCallback((
     payload: { html?: string; plain?: string },
     explicitRange?: Range | null,
+    options?: { plainTextOnly?: boolean },
   ) => {
     const root = previewRef.current
     const range = explicitRange ?? getActivePreviewRange()
@@ -1236,7 +1299,10 @@ export function TextEditor({
       return
     }
 
-    const converted = convertClipboardPayloadToMarkdown(payload)
+    const plainTextOnly = Boolean(options?.plainTextOnly)
+    const converted = plainTextOnly
+      ? extractPlainTextFromClipboardPayload({ html: payload.html, plain })
+      : convertClipboardPayloadToMarkdown(payload)
     if (!converted) return
 
     let caretRange = range
@@ -1253,7 +1319,14 @@ export function TextEditor({
       caretRange ?? previewSelectionRef.current,
       documentType,
     )
-    const spliced = spliceMarkdownPaste(source, sourceRange, converted)
+    const start = Math.max(0, Math.min(source.length, Math.min(sourceRange.start, sourceRange.end)))
+    const end = Math.max(start, Math.min(source.length, Math.max(sourceRange.start, sourceRange.end)))
+    const spliced = plainTextOnly
+      ? {
+          source: source.slice(0, start) + converted + source.slice(end),
+          caret: start + converted.length,
+        }
+      : spliceMarkdownPaste(source, sourceRange, converted)
     previewSelectionRef.current = null
     setHasPreviewSelection(false)
     livePreviewSourceRef.current = null
@@ -1336,17 +1409,37 @@ export function TextEditor({
     replaceSelection('')
   }, [deletePreviewSelection, markdownView, replaceSelection])
 
-  const paste = useCallback(async () => {
+  const paste = useCallback(async (options?: { plainTextOnly?: boolean }) => {
     setClipboardIssue(null)
     if (!navigator.clipboard) {
       setClipboardIssue(`${t('errors.clipboard-unavailable')} ${t('menu.pasteHint')}`)
       return
     }
-    const preferHtml = markdownView === 'formatted' && documentType === 'markdown'
+    const plainTextOnly = Boolean(options?.plainTextOnly)
+    const preferHtml = !plainTextOnly && markdownView === 'formatted' && documentType === 'markdown'
     let html = ''
     let plain = ''
     try {
-      if (preferHtml && typeof navigator.clipboard.read === 'function') {
+      if (plainTextOnly) {
+        plain = await navigator.clipboard.readText()
+        if (!plain && typeof navigator.clipboard.read === 'function') {
+          try {
+            const items = await navigator.clipboard.read()
+            for (const item of items) {
+              if (!html && item.types.includes('text/html')) {
+                html = await (await item.getType('text/html')).text()
+              }
+              if (!plain && item.types.includes('text/plain')) {
+                plain = await (await item.getType('text/plain')).text()
+              }
+            }
+          } catch {
+            // Keep empty plain when optional HTML fallback read is unavailable.
+          }
+        }
+        plain = extractPlainTextFromClipboardPayload({ html, plain })
+        html = ''
+      } else if (preferHtml && typeof navigator.clipboard.read === 'function') {
         try {
           const items = await navigator.clipboard.read()
           for (const item of items) {
@@ -1369,7 +1462,7 @@ export function TextEditor({
     }
 
     if (markdownView === 'formatted') {
-      pasteIntoFormattedView({ html, plain })
+      pasteIntoFormattedView({ html, plain }, undefined, { plainTextOnly })
       return
     }
     replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
@@ -1590,52 +1683,121 @@ export function TextEditor({
     tableHistoryTimerRef.current = setTimeout(commitTableHistory, 450)
   }, [commitTableHistory])
 
-  const handlePreviewInput = useCallback((event: ReactFormEvent<HTMLElement>) => {
+  const readPreviewSourceForTarget = useCallback((target: HTMLElement | null): string | null => {
     const root = previewRef.current
-    const target = event.target as HTMLElement | null
+    if (!root) return null
     const cell = target?.closest?.('th, td') as HTMLTableCellElement | null
     const markdownRegion = target?.closest?.(
       '[data-notepad-markdown-region]',
     ) as HTMLElement | null
 
-    if (documentType === 'markdown' && root && cell && root.contains(cell)) {
+    if (documentType === 'markdown' && cell && root.contains(cell)) {
       const table = cell.closest('table') as HTMLTableElement | null
-      if (table) syncMarkdownTableToSource(table)
-    } else if (
-      documentType === 'markdown'
-      && root
-      && markdownRegion
-      && root.contains(markdownRegion)
-    ) {
+      if (!table) return null
+      const rawIndex = table.getAttribute('data-notepad-table-index')
+      const tableIndex = rawIndex !== null
+        ? Number.parseInt(rawIndex, 10)
+        : Array.from(root.querySelectorAll('table')).indexOf(table)
+      if (tableIndex < 0) return null
+      return replaceTableInSource(
+        textRef.current,
+        tableIndex,
+        serializeTableElement(table),
+      )
+    }
+    if (documentType === 'markdown' && markdownRegion && root.contains(markdownRegion)) {
       const regionIndex = Number.parseInt(
         markdownRegion.getAttribute('data-notepad-markdown-region') ?? '',
         10,
       )
-      if (Number.isInteger(regionIndex)) {
-        const next = replaceMarkdownBodyRegion(
-          textRef.current,
-          regionIndex,
-          serializeMarkdownBodyRegion(markdownRegion),
-        )
-        if (next !== textRef.current) {
-          // The live region already contains this body edit. Mark its new shell
-          // as painted so the layout effect preserves the DOM selection/caret.
-          livePreviewSourceRef.current = next
-          lastPreviewShellRef.current = stripTableRegions(next)
-          const caret = selectionRef.current
-          applyText(next, caret.start, caret.end, false)
+      if (!Number.isInteger(regionIndex)) return null
+      return replaceMarkdownBodyRegion(
+        textRef.current,
+        regionIndex,
+        serializeMarkdownBodyRegion(markdownRegion),
+      )
+    }
+    if (documentType === 'plain') {
+      return serializePlainTextTableDocument(root)
+    }
+    return null
+  }, [documentType, previewRef])
+
+  const handlePreviewCompositionStart = useCallback(() => {
+    if (tableHistoryTimerRef.current) {
+      commitTableHistory()
+    }
+    composingRef.current = true
+    compositionBaselineRef.current = textRef.current
+  }, [commitTableHistory])
+
+  const finishPreviewComposition = useCallback((target: HTMLElement | null) => {
+    composingRef.current = false
+    const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
+    compositionBaselineRef.current = null
+    if (tableHistoryTimerRef.current) {
+      clearTimeout(tableHistoryTimerRef.current)
+      tableHistoryTimerRef.current = null
+    }
+    const next = readPreviewSourceForTarget(target) ?? textRef.current
+    const caret = selectionRef.current
+    if (next !== baseline) {
+      livePreviewSourceRef.current = next
+      lastPreviewShellRef.current = stripTableRegions(next)
+      applyText(next, caret.start, caret.end, true, true, true)
+    } else if (next !== textRef.current) {
+      livePreviewSourceRef.current = next
+      lastPreviewShellRef.current = stripTableRegions(next)
+      applyText(next, caret.start, caret.end, false, false, false)
+    }
+  }, [applyText, history, lastPreviewShellRef, livePreviewSourceRef, readPreviewSourceForTarget])
+
+  const handlePreviewCompositionEnd = useCallback((event: ReactCompositionEvent<HTMLElement>) => {
+    finishPreviewComposition(event.target as HTMLElement | null)
+  }, [finishPreviewComposition])
+
+  const handlePreviewInput = useCallback((event: ReactFormEvent<HTMLElement>) => {
+    const target = event.target as HTMLElement | null
+    const nativeComposing = Boolean((event.nativeEvent as InputEvent | undefined)?.isComposing)
+    const next = readPreviewSourceForTarget(target)
+
+    if (composingRef.current || nativeComposing) {
+      if (!composingRef.current) {
+        if (tableHistoryTimerRef.current) {
+          commitTableHistory()
         }
+        composingRef.current = true
+        compositionBaselineRef.current = textRef.current
       }
-    } else if (documentType === 'plain') {
-      syncPlainPreviewToSource(false)
+      if (next !== null && next !== textRef.current) {
+        livePreviewSourceRef.current = next
+        lastPreviewShellRef.current = stripTableRegions(next)
+        const caret = selectionRef.current
+        applyText(next, caret.start, caret.end, false, false, false)
+      }
+      return
+    }
+
+    if (next !== null && next === textRef.current && history.current?.text === next) {
+      return
+    }
+    if (next !== null && next !== textRef.current) {
+      // The live region already contains this body edit. Mark its new shell
+      // as painted so the layout effect preserves the DOM selection/caret.
+      livePreviewSourceRef.current = next
+      lastPreviewShellRef.current = stripTableRegions(next)
+      const caret = selectionRef.current
+      applyText(next, caret.start, caret.end, false)
     }
     scheduleTableHistoryCommit()
   }, [
     applyText,
-    documentType,
+    commitTableHistory,
+    history,
+    lastPreviewShellRef,
+    livePreviewSourceRef,
+    readPreviewSourceForTarget,
     scheduleTableHistoryCommit,
-    syncMarkdownTableToSource,
-    syncPlainPreviewToSource,
   ])
 
   const handlePreviewKeyDown = useNotepadTableKeyboard({
@@ -1715,12 +1877,15 @@ export function TextEditor({
   }, [documentType, pasteIntoFormattedView, previewRef])
 
   const handlePreviewBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
+    if (composingRef.current) {
+      finishPreviewComposition(event.target as HTMLElement | null)
+    }
     const next = event.relatedTarget as Node | null
     if (next && previewRef.current?.contains(next) && (next as HTMLElement).closest?.('th, td')) {
       return
     }
     commitTableHistory()
-  }, [commitTableHistory])
+  }, [commitTableHistory, finishPreviewComposition])
 
   const insertTimeDate = useCallback(() => {
     const now = new Date()
@@ -1839,9 +2004,10 @@ export function TextEditor({
         if (invocation?.source !== 'menu' || isOtherEditableFocused()) return false
         void paste()
       },
-      pasteTextOnly: (invocation) => {
-        if (invocation?.source !== 'menu' || isOtherEditableFocused()) return false
-        void paste()
+      pasteTextOnly: () => {
+        if (isOtherEditableFocused()) return false
+        void paste({ plainTextOnly: true })
+        return true
       },
       delete: () => {
         if (!isTextareaFocused()) return false
@@ -1958,7 +2124,6 @@ export function TextEditor({
       else if (pageSetupOpen) setPageSetupOpen(false)
       else if (saveAsOpen) setSaveAsOpen(false)
       else if (linkDialogOpen) setLinkDialogOpen(false)
-      else if (settingsOpen) closeSettings()
       return
     }
   }
@@ -2198,6 +2363,8 @@ export function TextEditor({
               lineHeight: 1.55,
             }}
             onInput={handlePreviewInput}
+            onCompositionStart={handlePreviewCompositionStart}
+            onCompositionEnd={handlePreviewCompositionEnd}
             onMouseDown={handlePreviewMouseDown}
             onMouseMove={handlePreviewMouseMove}
             onMouseUp={(event) => {
@@ -2219,10 +2386,12 @@ export function TextEditor({
             value={text}
             wrap={wordWrap ? 'soft' : 'off'}
             onChange={handleChange}
+            onCompositionStart={handleTextareaCompositionStart}
+            onCompositionEnd={handleTextareaCompositionEnd}
             onSelect={syncSelection}
             onClick={syncSelection}
             onKeyUp={syncSelection}
-            onBlur={syncSelection}
+            onBlur={handleTextareaBlur}
             spellCheck={activeSpellCheck}
             autoCorrect={activeSpellCheck && autoCorrect ? 'on' : 'off'}
             className={`absolute inset-0 box-border h-full min-h-0 min-w-0 max-h-full max-w-full resize-none border-0 bg-white px-4 py-3 text-[#1f1f1f] outline-none focus:outline-none focus:ring-0 dark:bg-[#1e1e1e] dark:text-[#f2f2f2] ${wordWrap ? 'whitespace-pre-wrap overflow-x-hidden' : 'whitespace-pre overflow-x-auto'}`}
@@ -2364,6 +2533,7 @@ export function TextEditor({
         <SaveConfirmDialog
           isOpen={Boolean(savePrompt)}
           fileName={savePrompt.tab.name}
+          filePath={savePrompt.tab.path ?? undefined}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}

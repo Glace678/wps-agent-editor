@@ -380,6 +380,10 @@ fn ensure_rename_destination(source: &Path, target: &Path) -> AppResult<()> {
     super::ensure_file_can_be_opened(target)
 }
 
+pub(crate) fn is_valid_file_name(name: &str) -> bool {
+    valid_file_name(name)
+}
+
 pub fn rename_file(
     path: &Path,
     new_name: &str,

@@ -136,6 +136,7 @@ export async function selectGuardedSaveAsPath(
 export interface ApplySaveAsTabTransitionArgs<T extends SaveAsMergeTabItem> {
   tabs: readonly T[]
   currentFile: string | null
+  sourceTabId?: string | null
   savedPath: string
   draftRevisions: Map<string, number>
   guardDiscarded?: Map<string, number>
@@ -160,11 +161,16 @@ export interface ApplySaveAsTabTransitionResult<T extends SaveAsMergeTabItem> {
 export function applySaveAsTabTransition<T extends SaveAsMergeTabItem>(
   args: ApplySaveAsTabTransitionArgs<T>,
 ): ApplySaveAsTabTransitionResult<T> {
-  const { tabs, currentFile, savedPath, draftRevisions, guardDiscarded } = args
+  const { tabs, currentFile, sourceTabId, savedPath, draftRevisions, guardDiscarded } = args
   const nextDirty = Boolean(args.nextDirty)
-  const sourceTab = currentFile
-    ? tabs.find((tab) => isSamePath(tab.path, currentFile))
-    : undefined
+  let sourceTab: T | undefined
+  if (sourceTabId !== undefined) {
+    if (sourceTabId) {
+      sourceTab = tabs.find((tab) => tab.id === sourceTabId)
+    }
+  } else if (currentFile) {
+    sourceTab = tabs.find((tab) => isSamePath(tab.path, currentFile))
+  }
   const existingTargetTab = tabs.find((tab) => isSamePath(tab.path, savedPath))
 
   if (existingTargetTab && existingTargetTab.id !== sourceTab?.id) {

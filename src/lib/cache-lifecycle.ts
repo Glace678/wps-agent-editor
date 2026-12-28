@@ -1,3 +1,7 @@
+import {
+  evictDesktopBackendIdleCaches,
+  subscribeDesktopFileMutation,
+} from '@/platform/desktop'
 import { getCacheIdleTtlMs } from './memory-tier'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded, syncWindowHiddenAttribute } from './window-events'
 
@@ -86,15 +90,12 @@ export function clearAllRegisteredCaches(): void {
 
 export type BackendIdleCacheEvictor = () => Promise<unknown> | void
 
-// Hoisted without an initializer so `src/platform/desktop.ts` can register
-// during module evaluation (via `window-events -> @/platform -> desktop`)
-// without hitting TDZ or being overwritten when this module finishes loading.
-var backendIdleCacheEvictor: BackendIdleCacheEvictor | null | undefined
+let backendIdleCacheEvictor: BackendIdleCacheEvictor | null = null
 
 /**
- * Registers the desktop backend idle cache eviction callback from
- * `src/platform/desktop.ts` so `cache-lifecycle.ts` remains a leaf module
- * with no circular imports into `@/platform`.
+ * Registers the desktop backend idle cache eviction callback.
+ * By default this module registers `evictDesktopBackendIdleCaches` from
+ * `src/platform/desktop.ts` unidirectionally at module load time.
  */
 export function setBackendIdleCacheEvictor(
   evictor: BackendIdleCacheEvictor | null,
@@ -106,6 +107,12 @@ export function setBackendIdleCacheEvictor(
     }
   }
 }
+
+subscribeDesktopFileMutation((filePath) => {
+  notifyFileMutated(filePath)
+})
+
+setBackendIdleCacheEvictor(evictDesktopBackendIdleCaches)
 
 function evictBackendIdleCaches(): void {
   const evictor = backendIdleCacheEvictor
