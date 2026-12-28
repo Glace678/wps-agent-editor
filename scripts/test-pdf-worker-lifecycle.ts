@@ -30,6 +30,7 @@ import { textParagraphs } from '../src/lightweight-office/pdf/pdf-text-paragraph
 import { scheduleBlobUrlRevoke } from '../src/lightweight-office/pdf/pdf-viewer-utils'
 import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
 import { createPdfWorkerTextFontHelpers } from '../src/lightweight-office/editors/use-pdf-worker-fonts'
+import { PDF_FONT_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import {
   createPdfBridgeAdapter,
   replacePdfBridgeText,
@@ -1074,6 +1075,43 @@ async function warmWorkerPoolAndFontLru(): Promise<void> {
   await assert.rejects(readFont('flaky'), /transient/)
   const recovered = await readFont('flaky')
   assert.equal(recovered.byteLength, 6, 'failed font read must not be cached')
+
+  // 5. Low/medium tier batch font preparation avoids LRU self-thrashing and post-eviction IPC reads.
+  const mib = 1024 * 1024
+  for (const tier of [
+    { name: 'low', budget: PDF_FONT_CACHE_BUDGETS.low, byteLen: 4 * mib },
+    { name: 'medium', budget: PDF_FONT_CACHE_BUDGETS.medium, byteLen: 18 * mib },
+  ] as const) {
+    let tierReads = 0
+    const tierReader = createCachedFontReader(async (fontId) => {
+      tierReads += 1
+      const buf = new Uint8Array(tier.byteLen)
+      buf[0] = fontId.charCodeAt(fontId.length - 1)
+      return buf
+    }, tier.budget)
+    const tierTransfer = createWorkerFontTransfer(tierReader)
+    const auxDesc = { fontId: `sys:tierAux-${tier.name}`, familyName: 'TierAux', faceIndex: 0, weight: 700, style: 'normal' as const }
+    const { withWorkerBatchTextFonts } = createPdfWorkerTextFontHelpers(tierTransfer, () => [auxDesc])
+    const owner = {}
+    const batchRecord: PdfTextAnnotationRecord = {
+      ...annotation,
+      id: `tier-batch-${tier.name}`,
+      font: { fontId: `sys:tierPrimary-${tier.name}`, familyName: 'TierPrimary', faceIndex: 0, weight: 400, style: 'normal' },
+    }
+    await withWorkerBatchTextFonts(owner, [batchRecord], async (bytesByFontId) => {
+      assert.equal(bytesByFontId.size, 2)
+    })
+    assert.equal(tierReads, 2, `${tier.name}: cold batch edit must read each custom font once`)
+
+    // Evict all idle frontend cache entries and repeat batch edit on same worker owner -> 0 IPC reads.
+    const evicted = tierReader.evictIdle(0, Date.now() + 1)
+    assert.ok(evicted >= 1)
+    assert.equal(tierReader.size, 0)
+    await withWorkerBatchTextFonts(owner, [batchRecord], async (bytesByFontId) => {
+      assert.equal(bytesByFontId.size, 0)
+    })
+    assert.equal(tierReads, 2, `${tier.name}: post-idle-eviction batch edit must not re-read installed fonts`)
+  }
 }
 
 async function cancelRendersAndTextLayersClearTimersAndCache(): Promise<void> {
