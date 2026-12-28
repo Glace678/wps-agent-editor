@@ -96,6 +96,7 @@ pub struct AppState {
     pub current_files:
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    window_lifecycle: parking_lot::Mutex<WindowLifecycleFence>,
 }
 
 impl AppState {
@@ -140,6 +141,7 @@ impl AppState {
             startup_files: parking_lot::Mutex::new(StartupFileQueue::default()),
             current_files: parking_lot::Mutex::new(HashMap::new()),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
+            window_lifecycle: parking_lot::Mutex::new(WindowLifecycleFence::default()),
         })
     }
 
@@ -227,12 +229,40 @@ impl AppState {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
 
+    /// Captures the current monotonic lifecycle epoch for `window_label`.
+    /// Returns an explicit error if the window has already been revoked.
+    pub fn current_window_epoch(&self, window_label: &str) -> AppResult<u64> {
+        let fence = self.window_lifecycle.lock();
+        if fence.revoked.contains(window_label) {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed during startup",
+            ));
+        }
+        Ok(fence.epochs.get(window_label).copied().unwrap_or(0))
+    }
+
+    /// Returns `true` only when `window_label` has not been revoked and its
+    /// current lifecycle epoch still matches `captured_epoch`.
+    pub fn is_window_epoch_current(&self, window_label: &str, captured_epoch: u64) -> bool {
+        let fence = self.window_lifecycle.lock();
+        if fence.revoked.contains(window_label) {
+            return false;
+        }
+        fence.epochs.get(window_label).copied().unwrap_or(0) == captured_epoch
+    }
+
     /// Tears down runtime processes (PTY and debugger sessions), in-flight
     /// agent runs, and active directory searches bound to a window's current
     /// WebView document (used on reload and page-load start), while preserving
     /// file access grants, startup/current file state, and document locks
     /// needed after the page finishes reloading.
     pub fn cleanup_window_runtime(&self, window_label: &str) {
+        {
+            let mut fence = self.window_lifecycle.lock();
+            let epoch = fence.epochs.entry(window_label.to_owned()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+        }
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         self.agent_runtime.cancel_window_runs(window_label);
@@ -240,6 +270,12 @@ impl AppState {
     }
 
     pub fn revoke_window(&self, window_label: &str) {
+        {
+            let mut fence = self.window_lifecycle.lock();
+            let epoch = fence.epochs.entry(window_label.to_owned()).or_insert(0);
+            *epoch = epoch.saturating_add(1);
+            fence.revoked.insert(window_label.to_owned());
+        }
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         self.agent_runtime.cancel_window(window_label);
@@ -367,6 +403,12 @@ impl AppState {
 fn simplified_canonical_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     crate::files::path_key(dunce::simplified(&canonical))
+}
+
+#[derive(Default)]
+struct WindowLifecycleFence {
+    epochs: HashMap<String, u64>,
+    revoked: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -1720,5 +1762,39 @@ mod tests {
         state.revoke_window("win-c");
         assert!(!state.is_file_open_in_other_window("win-a", &shared_bg));
         assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn window_lifecycle_epoch_advances_on_cleanup_and_rejects_after_revoke() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        assert_eq!(state.current_window_epoch("main").unwrap(), 0);
+        assert_eq!(state.current_window_epoch("document-1").unwrap(), 0);
+        assert!(state.is_window_epoch_current("main", 0));
+
+        state.cleanup_window_runtime("main");
+        assert!(!state.is_window_epoch_current("main", 0));
+        assert_eq!(state.current_window_epoch("main").unwrap(), 1);
+        assert!(state.is_window_epoch_current("main", 1));
+        // Unrelated windows remain at epoch 0.
+        assert_eq!(state.current_window_epoch("document-1").unwrap(), 0);
+        assert!(state.is_window_epoch_current("document-1", 0));
+
+        state.revoke_window("main");
+        assert!(!state.is_window_epoch_current("main", 1));
+        assert!(!state.is_window_epoch_current("main", 2));
+        assert_eq!(
+            state.current_window_epoch("main").unwrap_err().code,
+            codes::CANCELLED
+        );
+        // Cleanup after revoke must not un-revoke the window.
+        state.cleanup_window_runtime("main");
+        assert_eq!(
+            state.current_window_epoch("main").unwrap_err().code,
+            codes::CANCELLED
+        );
+        assert!(state.is_window_epoch_current("document-1", 0));
     }
 }
