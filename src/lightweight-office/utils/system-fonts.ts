@@ -1,6 +1,9 @@
 import { desktopApi } from '@/platform'
 import { t } from '@/lib/i18n/translate'
 import type { LanguageCode } from '@/lib/i18n/types'
+import { DEFAULT_OFFICE_FONT_FAMILY } from './office-font-defaults'
+
+export { DEFAULT_OFFICE_FONT_FAMILY }
 
 export interface SystemFontFace {
   fontId: string
@@ -17,10 +20,10 @@ export interface SystemFontFace {
 }
 
 /**
- * The common default for Word, Notepad, and Excel. Keeping it in the shared
- * library makes Fortune Sheet's numeric font references deterministic too.
+ * The common default for Word, Notepad, and Excel is defined in
+ * `./office-font-defaults` so pure Worker modules can share it without
+ * importing `@/platform`.
  */
-export const DEFAULT_OFFICE_FONT_FAMILY = 'Segoe UI'
 
 const FALLBACK_SYSTEM_FONT_FAMILIES = [
   'Microsoft YaHei',
