@@ -1,15 +1,9 @@
 import { create } from 'zustand'
 import type { FileSessionState } from '@/types/desktop-api'
-import { normalizePath } from '@/lib/path'
+import { pathKey } from '@/lib/path'
 
 const MAX_RECENT_DIRECTORIES = 10
 const MAX_OPEN_FILES = 100
-
-function pathKey(path: string): string {
-  const normalized = normalizePath(path)
-  const isWindowsPath = /^[a-z]:\//i.test(normalized) || normalized.startsWith('//')
-  return isWindowsPath ? normalized.toLowerCase() : normalized
-}
 
 function uniquePaths(paths: string[], limit: number): string[] {
   const seen = new Set<string>()
@@ -60,19 +54,39 @@ export const useFileSessionStore = create<FileSessionStore>((set) => ({
   ...emptySession,
   hydrated: false,
 
-  hydrate: (session) => set(() => {
+  hydrate: (session) => set((state) => {
+    const mergePreHydration = !state.hydrated
+    const mainDirectory = mergePreHydration
+      ? (state.mainDirectory ?? session.mainDirectory)
+      : session.mainDirectory
+    const currentDirectory = mergePreHydration
+      ? (state.currentDirectory ?? session.currentDirectory)
+      : session.currentDirectory
+    const recentDirectories = uniquePaths(
+      mergePreHydration
+        ? [...state.recentDirectories, ...session.recentDirectories]
+        : session.recentDirectories,
+      MAX_RECENT_DIRECTORIES,
+    )
     // Normalize + truncate openFiles first, then validate activeFile against the
     // surviving set so the restored activeFile can never point at a file that
     // was deduped or truncated away (mirrors setDocuments' invariant).
-    const recentDirectories = uniquePaths(session.recentDirectories, MAX_RECENT_DIRECTORIES)
-    const openFiles = uniquePaths(session.openFiles, MAX_OPEN_FILES)
-    const requestedKey = session.activeFile ? pathKey(session.activeFile) : null
+    const openFiles = uniquePaths(
+      mergePreHydration
+        ? [...state.openFiles, ...session.openFiles]
+        : session.openFiles,
+      MAX_OPEN_FILES,
+    )
+    const requestedActiveFile = mergePreHydration
+      ? (state.activeFile ?? session.activeFile)
+      : session.activeFile
+    const requestedKey = requestedActiveFile ? pathKey(requestedActiveFile) : null
     const activeFile = requestedKey
       ? openFiles.find((path) => pathKey(path) === requestedKey) ?? null
       : null
     return {
-      mainDirectory: session.mainDirectory,
-      currentDirectory: session.currentDirectory,
+      mainDirectory,
+      currentDirectory,
       recentDirectories,
       openFiles,
       activeFile,

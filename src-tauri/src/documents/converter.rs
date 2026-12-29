@@ -31,19 +31,14 @@ use serde_json::{json, Value};
 #[cfg(windows)]
 use std::{collections::BTreeMap, ffi::OsStr};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-    task::JoinHandle,
-    time::Instant,
-};
+use tokio::{io::AsyncReadExt, process::Command, time::Instant};
 
 const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -389,10 +384,20 @@ impl CachedPreparedDocument {
     }
 }
 
+const MAX_PATH_INVALIDATION_EPOCHS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrepareCacheEpochSnapshot {
+    global_epoch: u64,
+    path_epoch: u64,
+}
+
 struct PrepareCache {
     entries: VecDeque<(PrepareCacheKey, CachedPreparedDocument)>,
     total_bytes: usize,
     budget: PrepareCacheBudget,
+    global_epoch: u64,
+    path_epochs: HashMap<String, u64>,
 }
 
 impl Default for PrepareCache {
@@ -407,7 +412,39 @@ impl PrepareCache {
             entries: VecDeque::new(),
             total_bytes: 0,
             budget,
+            global_epoch: 0,
+            path_epochs: HashMap::new(),
         }
+    }
+
+    fn epoch_snapshot(&self, path: &Path) -> PrepareCacheEpochSnapshot {
+        let key = crate::files::path_key(path);
+        PrepareCacheEpochSnapshot {
+            global_epoch: self.global_epoch,
+            path_epoch: self.path_epochs.get(&key).copied().unwrap_or(0),
+        }
+    }
+
+    fn matches_epoch(&self, path: &Path, snapshot: PrepareCacheEpochSnapshot) -> bool {
+        self.global_epoch == snapshot.global_epoch
+            && self
+                .path_epochs
+                .get(&crate::files::path_key(path))
+                .copied()
+                .unwrap_or(0)
+                == snapshot.path_epoch
+    }
+
+    fn bump_path_epoch(&mut self, path: &Path) {
+        let key = crate::files::path_key(path);
+        if !self.path_epochs.contains_key(&key)
+            && self.path_epochs.len() >= MAX_PATH_INVALIDATION_EPOCHS
+        {
+            self.global_epoch = self.global_epoch.wrapping_add(1);
+            self.path_epochs.clear();
+        }
+        let entry = self.path_epochs.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     fn get(&mut self, key: &PrepareCacheKey) -> Option<CachedPreparedDocument> {
@@ -446,11 +483,14 @@ impl PrepareCache {
                 index += 1;
             }
         }
+        self.bump_path_epoch(path);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.path_epochs.clear();
     }
 
     fn insert(&mut self, key: PrepareCacheKey, value: CachedPreparedDocument) {
@@ -511,17 +551,37 @@ pub async fn seed_word_cache(path: &Path, data: &[u8]) {
         path,
         data,
         PrepareCacheBudget::for_tier(current_memory_tier()),
+        |canonical| async move { prepare_cache_key(DocumentKind::Word, &canonical).await },
         normalize_word,
     )
     .await;
 }
 
-async fn seed_word_cache_with<F, Fut>(
+#[cfg(test)]
+async fn seed_word_cache_with_key_lookup<F, Fut>(path: &Path, data: &[u8], lookup_key: F)
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Option<PrepareCacheKey>>,
+{
+    seed_word_cache_with(
+        path,
+        data,
+        PrepareCacheBudget::for_tier(current_memory_tier()),
+        lookup_key,
+        normalize_word,
+    )
+    .await;
+}
+
+async fn seed_word_cache_with<L, LFut, F, Fut>(
     path: &Path,
     data: &[u8],
     budget: PrepareCacheBudget,
+    lookup_key: L,
     normalizer: F,
 ) where
+    L: FnOnce(PathBuf) -> LFut,
+    LFut: std::future::Future<Output = Option<PrepareCacheKey>>,
     F: FnOnce(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = AppResult<word::WordNormalization>>,
 {
@@ -529,7 +589,18 @@ async fn seed_word_cache_with<F, Fut>(
         evict_prepare_cache_path(path);
         return;
     }
-    let Some(key) = prepare_cache_key(DocumentKind::Word, path).await else {
+    let pre_snapshot = prepare_cache()
+        .lock()
+        .ok()
+        .map(|guard| guard.epoch_snapshot(path));
+    let canonical = tokio::fs::canonicalize(path)
+        .await
+        .unwrap_or_else(|_| path.to_path_buf());
+    let canonical_snapshot = prepare_cache()
+        .lock()
+        .ok()
+        .map(|guard| guard.epoch_snapshot(&canonical));
+    let Some(key) = lookup_key(canonical).await else {
         if let Ok(mut guard) = prepare_cache().lock() {
             guard.evict_path(DocumentKind::Word, path);
         }
@@ -567,8 +638,12 @@ async fn seed_word_cache_with<F, Fut>(
         normalized_table_count: normalized.normalized_table_count,
         removed_underline_run_count: normalized.removed_underline_run_count,
     };
-    if let Ok(mut guard) = prepare_cache().lock() {
-        guard.insert(key, CachedPreparedDocument::Word(prepared));
+    if let (Some(pre), Some(canon)) = (pre_snapshot, canonical_snapshot) {
+        if let Ok(mut guard) = prepare_cache().lock() {
+            if guard.matches_epoch(path, pre) && guard.matches_epoch(&key.path, canon) {
+                guard.insert(key, CachedPreparedDocument::Word(prepared));
+            }
+        }
     }
 }
 
@@ -716,7 +791,9 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
     let script_path = temp.path().join("rasterize-metafiles.ps1");
     let manifest_path = temp.path().join("manifest.json");
     let mut manifest = Vec::with_capacity(metafiles.len());
-    for (index, metafile) in metafiles.iter().enumerate() {
+    // Consume `metafiles` as temp files are written so raw WMF/EMF buffers are
+    // released before spawning PowerShell and reading converted PNGs back.
+    for (index, metafile) in metafiles.into_iter().enumerate() {
         let extension = Path::new(&metafile.package_path)
             .extension()
             .and_then(|value| value.to_str())
@@ -726,7 +803,7 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
         let target = temp.path().join(format!("target-{index}.png"));
         tokio::fs::write(&source, &metafile.data).await?;
         manifest.push(MetafileManifestItem {
-            package_path: metafile.package_path.clone(),
+            package_path: metafile.package_path,
             source,
             target,
         });
@@ -797,7 +874,7 @@ pub(crate) async fn normalize_presentation_media(data: Vec<u8>) -> AppResult<(Ve
         return Ok((data, 0));
     }
 
-    tokio::task::spawn_blocking(move || replace_legacy_presentation_metafiles(&data, &converted))
+    tokio::task::spawn_blocking(move || replace_legacy_presentation_metafiles(&data, converted))
         .await
         .map_err(|error| {
             AppError::internal(format!("Presentation media rewrite failed: {error}"))
@@ -1016,7 +1093,7 @@ foreach ($item in $items) {
 }
 "#;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const WINDOWS_COM_SCRIPT: &str = r#"param(
     [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Destination,
@@ -1031,7 +1108,16 @@ try {
     $application = New-Object -ComObject $ProgramId
     try { $application.Visible = $false } catch {}
     try { $application.DisplayAlerts = 0 } catch {}
-    try { $application.AutomationSecurity = 3 } catch {}
+    try {
+        $application.AutomationSecurity = 3
+        $effectiveSecurity = [int]$application.AutomationSecurity
+    }
+    catch {
+        throw "Failed to force-disable Office macros: $($_.Exception.Message)"
+    }
+    if ($effectiveSecurity -ne 3) {
+        throw "Failed to force-disable Office macros (AutomationSecurity=$effectiveSecurity)"
+    }
     switch ($Kind) {
         'word' {
             $document = $application.Documents.Open($Source, $false, $true)

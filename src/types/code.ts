@@ -1,3 +1,8 @@
+export type { DebugBreakpoint, DebugCommand } from './generated'
+
+/**
+ * UI-narrowed view over `src/types/generated/CodeRunResult.ts` with known `errorCode` literals.
+ */
 export interface CodeRunResult {
   success: boolean
   exitCode: number | null
@@ -6,11 +11,6 @@ export interface CodeRunResult {
   command: string
   durationMs: number
   errorCode?: 'unsupported' | 'runtime-missing' | 'timeout' | 'failed'
-}
-
-export interface DebugBreakpoint {
-  file: string
-  line: number
 }
 
 export interface DebugFrame {
@@ -27,12 +27,6 @@ export interface DebugVariable {
 }
 
 export type DebugStatus = 'idle' | 'starting' | 'running' | 'paused' | 'error'
-
-export type DebugCommand =
-  | 'continue'
-  | 'step-over'
-  | 'step-into'
-  | 'step-out'
 
 export type DebugEvent =
   | { event: 'started'; kind: 'node' | 'python' }
@@ -51,6 +45,9 @@ export type RoutedDebugEvent = DebugEvent & {
   windowLabel: string
 }
 
+/**
+ * UI-narrowed view over `src/types/generated/DebugStartResult.ts` with known `kind`/`error` literals.
+ */
 export interface DebugStartResult {
   ok: boolean
   kind?: 'node' | 'python'
