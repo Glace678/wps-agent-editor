@@ -6,16 +6,23 @@ export type PdfTextAlign = 'left' | 'center' | 'right'
 
 export type PdfRenderFormat = 'bitmap' | 'png'
 
-export type PdfRenderScope = 'viewport' | 'thumbnail' | 'print'
+export type PdfRenderScope = 'viewport' | 'thumbnail' | 'print' | 'export'
 
 export function resolvePdfRenderScope(request: {
   scope?: PdfRenderScope
   includeWaeAnnotations?: boolean
 }): PdfRenderScope | 'exempt' {
-  if (request.scope === 'thumbnail' || request.scope === 'viewport' || request.scope === 'print') {
+  if (
+    request.scope === 'thumbnail'
+    || request.scope === 'viewport'
+    || request.scope === 'print'
+    || request.scope === 'export'
+  ) {
     return request.scope
   }
-  if (request.includeWaeAnnotations) return 'exempt'
+  if (request.includeWaeAnnotations) {
+    return 'exempt'
+  }
   return 'viewport'
 }
 
@@ -182,6 +189,10 @@ export interface PdfOpenResult {
   needsPassword: boolean
   encrypted: boolean
   canAnnotate: boolean
+  canEdit: boolean
+  canAssemble: boolean
+  canPrint: boolean
+  canCopy: boolean
   hasSignatures: boolean
   pages: PdfPageInfo[]
   annotations: PdfAnnotationRecord[]
@@ -762,8 +773,19 @@ export function isPdfMutationResult(value: unknown): value is PdfMutationResult 
     && (value.batchRolledBack === undefined || typeof value.batchRolledBack === 'boolean')
 }
 
+const OPEN_RESULT_BOOLEAN_KEYS = [
+  'encrypted',
+  'hasSignatures',
+  'canAnnotate',
+  'canEdit',
+  'canAssemble',
+  'canPrint',
+  'canCopy',
+  'needsPassword',
+] as const
+
 function openResult(value: unknown): boolean {
-  return record(value) && ['encrypted', 'hasSignatures', 'canAnnotate', 'needsPassword'].every((key) => typeof value[key] === 'boolean')
+  return record(value) && OPEN_RESULT_BOOLEAN_KEYS.every((key) => typeof value[key] === 'boolean')
     && Array.isArray(value.pages) && value.pages.every(validPageInfo)
     && isPdfMutationResult(value)
 }
