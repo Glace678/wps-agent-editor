@@ -82,6 +82,7 @@ export const DESKTOP_COMMANDS = {
     setLanguage: 'app_i18n_set_language',
     setTheme: 'app_theme_set',
     performMenuAction: 'app_menu_perform',
+    syncNativeMenuAccelerators: 'sync_native_menu_accelerators',
     minimize: 'app_window_minimize',
     maximize: 'app_window_toggle_maximize',
     newWindow: 'app_window_new',

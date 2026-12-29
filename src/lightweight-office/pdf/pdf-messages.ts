@@ -30,7 +30,7 @@ export const PDF_BASE_FONTS = [
 
 export const PDF_BASE_FONT = PDF_BASE_FONTS[0]!
 
-export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded' | 'noSearchableText' | 'preparingPrint' | 'cancelPrint' | 'printFailed' | 'cannotDeleteLastPage' | 'exportCancelled' | 'exportTooLarge'
+export type PdfMessageKey = 'encryptedPrompt' | 'passwordRetry' | 'passwordCancelled' | 'retryUnlock' | 'readOnly' | 'signed' | 'conflict' | 'invalidImage' | 'imageTooLarge' | 'saveCancelled' | 'workerEditsKept' | 'workerDegraded' | 'noSearchableText' | 'preparingPrint' | 'cancelPrint' | 'printFailed' | 'printNotPermitted' | 'copyNotPermitted' | 'cannotDeleteLastPage' | 'exportCancelled' | 'exportTooLarge'
 type PdfLanguage = 'en' | 'zh' | 'de' | 'es' | 'fr' | 'ja' | 'pt' | 'ru' | 'ar'
 
 export const PDF_MESSAGES = {
@@ -51,6 +51,8 @@ export const PDF_MESSAGES = {
     preparingPrint: 'Preparing pages for printing...',
     cancelPrint: 'Cancel',
     printFailed: 'Could not prepare the PDF for printing.',
+    printNotPermitted: 'This PDF does not permit printing.',
+    copyNotPermitted: 'This PDF does not permit copying or exporting content.',
     cannotDeleteLastPage: 'Cannot delete the last remaining page of a PDF document.',
     exportCancelled: 'Export was cancelled.',
     exportTooLarge: 'The exported PNG images exceed the maximum export size limit.',
@@ -72,6 +74,8 @@ export const PDF_MESSAGES = {
     preparingPrint: '正在准备打印页面...',
     cancelPrint: '取消',
     printFailed: '无法准备 PDF 打印内容。',
+    printNotPermitted: '此 PDF 的权限不允许打印。',
+    copyNotPermitted: '此 PDF 的权限不允许复制或导出内容。',
     cannotDeleteLastPage: '无法删除 PDF 文档中仅剩的最后一页。',
     exportCancelled: '已取消导出。',
     exportTooLarge: '导出的 PNG 图片总大小超过导出上限。',
@@ -93,6 +97,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "Seiten werden für den Druck vorbereitet...",
     cancelPrint: "Abbrechen",
     printFailed: "Die PDF-Datei konnte nicht für den Druck vorbereitet werden.",
+    printNotPermitted: "Diese PDF-Datei erlaubt keinen Druck.",
+    copyNotPermitted: "Diese PDF-Datei erlaubt weder das Kopieren noch das Exportieren von Inhalten.",
     cannotDeleteLastPage: "Die letzte verbleibende Seite einer PDF-Datei kann nicht gelöscht werden.",
     exportCancelled: "Der Export wurde abgebrochen.",
     exportTooLarge: "Die exportierten PNG-Bilder überschreiten das maximale Exportlimit.",
@@ -114,6 +120,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "Préparation des pages pour l’impression...",
     cancelPrint: "Annuler",
     printFailed: "Impossible de préparer le PDF pour l’impression.",
+    printNotPermitted: "Les autorisations de ce PDF n’autorisent pas l’impression.",
+    copyNotPermitted: "Les autorisations de ce PDF n’autorisent ni la copie ni l’exportation du contenu.",
     cannotDeleteLastPage: "Impossible de supprimer la dernière page restante d’un document PDF.",
     exportCancelled: "L’exportation a été annulée.",
     exportTooLarge: "Les images PNG exportées dépassent la taille maximale autorisée.",
@@ -135,6 +143,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "Preparando páginas para imprimir...",
     cancelPrint: "Cancelar",
     printFailed: "No se pudo preparar el PDF para imprimir.",
+    printNotPermitted: "Los permisos de este PDF no permiten imprimir.",
+    copyNotPermitted: "Los permisos de este PDF no permiten copiar ni exportar contenido.",
     cannotDeleteLastPage: "No se puede eliminar la última página restante de un documento PDF.",
     exportCancelled: "Se canceló la exportación.",
     exportTooLarge: "Las imágenes PNG exportadas superan el límite máximo de exportación.",
@@ -156,6 +166,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "Preparando páginas para impressão...",
     cancelPrint: "Cancelar",
     printFailed: "Não foi possível preparar o PDF para impressão.",
+    printNotPermitted: "As permissões deste PDF não permitem impressão.",
+    copyNotPermitted: "As permissões deste PDF não permitem copiar ou exportar conteúdo.",
     cannotDeleteLastPage: "Não é possível excluir a última página restante de um documento PDF.",
     exportCancelled: "A exportação foi cancelada.",
     exportTooLarge: "As imagens PNG exportadas excedem o limite máximo de exportação.",
@@ -177,6 +189,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "印刷用にページを準備しています...",
     cancelPrint: "キャンセル",
     printFailed: "PDF の印刷準備に失敗しました。",
+    printNotPermitted: "この PDF は権限により印刷が許可されていません。",
+    copyNotPermitted: "この PDF は権限により内容のコピーやエクスポートが許可されていません。",
     cannotDeleteLastPage: "PDF 文書の最後の 1 ページは削除できません。",
     exportCancelled: "エクスポートをキャンセルしました。",
     exportTooLarge: "エクスポートされた PNG 画像が上限サイズを超えています。",
@@ -198,6 +212,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "Подготовка страниц к печати...",
     cancelPrint: "Отмена",
     printFailed: "Не удалось подготовить PDF к печати.",
+    printNotPermitted: "Права доступа этого PDF запрещают печать.",
+    copyNotPermitted: "Права доступа этого PDF запрещают копирование и экспорт содержимого.",
     cannotDeleteLastPage: "Нельзя удалить последнюю оставшуюся страницу PDF-документа.",
     exportCancelled: "Экспорт отменён.",
     exportTooLarge: "Размер экспортированных PNG-изображений превышает допустимый предел.",
@@ -219,6 +235,8 @@ export const PDF_MESSAGES = {
     preparingPrint: "جارٍ تجهيز الصفحات للطباعة...",
     cancelPrint: "إلغاء",
     printFailed: "تعذّر تجهيز ملف PDF للطباعة.",
+    printNotPermitted: "لا تسمح أذونات ملف PDF هذا بالطباعة.",
+    copyNotPermitted: "لا تسمح أذونات ملف PDF هذا بنسخ المحتوى أو تصديره.",
     cannotDeleteLastPage: "لا يمكن حذف آخر صفحة متبقية في مستند PDF.",
     exportCancelled: "أُلغيت عملية التصدير.",
     exportTooLarge: "تتجاوز صور PNG المصدّرة الحد الأقصى لحجم التصدير.",

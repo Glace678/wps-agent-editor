@@ -82,21 +82,29 @@ test('required Office default chords map to expected action ids', () => {
   assert.equal(f12.actionId, 'saveAs')
 })
 
-test('matchKeyEvent is case-insensitive on letters and treats Meta as Ctrl', () => {
+test('matchKeyEvent is case-insensitive on letters and uses platform-aware primary modifier', () => {
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 'S', ctrlKey: true }), 'Ctrl+S'),
+    matchKeyEvent(keyEvent({ key: 'S', ctrlKey: true }), 'Ctrl+S', { isMac: false }),
     true,
   )
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S'),
-    true,
-  )
-  assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+S'),
+    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S', { isMac: false }),
     false,
   )
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+S'),
+    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S', { isMac: true }),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true }), 'Ctrl+S', { isMac: true }),
+    false,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+S', { isMac: false }),
+    false,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+S', { isMac: false }),
     true,
   )
 })
@@ -307,9 +315,11 @@ test('every catalog binding has unique id and valid defaultChord', () => {
   }
 })
 
-test('indexed resolver preserves zoom, numpad, Ctrl+Shift+Z, and Meta equivalence', () => {
-  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word' })?.actionId, 'save')
-  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word' })?.actionId, 'save')
+test('indexed resolver preserves zoom, numpad, Ctrl+Shift+Z, and platform-aware primary modifier', () => {
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word', isMac: false })?.actionId, 'save')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word', isMac: false }), null)
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word', isMac: true })?.actionId, 'save')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word', isMac: true }), null)
 
   const redoShiftZ = resolveActionFromEvent(keyEvent({ key: 'Z', ctrlKey: true, shiftKey: true }), { context: 'word' })
   assert.equal(redoShiftZ?.actionId, 'redo')
