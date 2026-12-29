@@ -78,5 +78,7 @@ ts-rs = { version = "10.1.0", features = ["no-serde-warnings", "serde-json-impl"
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# Keep unwinding in release builds so RAII Drop cleanup guards run and
+# tokio::task::spawn_blocking panics stay isolated instead of aborting the app.
+panic = "unwind"
 strip = true
