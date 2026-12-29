@@ -11,6 +11,7 @@ import {
   ensureSheetIndex,
   execFunctionGroup,
   execfunction,
+  getcellrange,
   getSheetIndex,
   groupValuesRefresh,
   insertRowCol,
@@ -264,6 +265,74 @@ function testLexicalSafetyCyclesAndUnknownNames(): void {
   assert.equal(execfunction(ctx, '=Chain0', 2, 6, 's1')[1], '#NAME?')
 }
 
+function testDefinedNameCacheAndEscapedQuoteCacheKey(): void {
+  const ctx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  const bobData: CellMatrix = [[{ v: 42, m: '42', ct: { fa: 'General', t: 'n' } }, { v: 10, m: '10', ct: { fa: 'General', t: 'n' } }]]
+  const mainData: CellMatrix = [[{ v: 1, m: '1', ct: { fa: 'General', t: 'n' } }, null, null]]
+  ctx.luckysheetfile = [
+    { id: 's-main', name: 'Main', order: 0, row: 5, column: 5, data: mainData, calcChain: [] },
+    { id: 's-bob', name: "Bob's Sheet", order: 1, row: 5, column: 5, data: bobData, calcChain: [] },
+  ]
+  ctx.currentSheetId = 's-main'
+  ctx.groupValuesRefreshData = []
+  const metaCtx = ctx as Context & {
+    workbookMetadata?: { definedNames: Array<{ name: string; formula: string; localSheetId?: number }> }
+    formulaCache: Context['formulaCache'] & {
+      definedNameLookupCache?: { orderedSheetIds: string[]; bySheetId: Map<string, unknown> } | null
+      cellTextToIndexList?: Record<string, unknown>
+    }
+  }
+  metaCtx.workbookMetadata = {
+    definedNames: [
+      { name: 'BaseRef', formula: "'Bob''s Sheet'!$A$1" },
+      { name: 'NestedRef', formula: 'BaseRef*2' },
+      { name: 'LocalRate', formula: '10', localSheetId: 0 },
+      { name: 'LocalRate', formula: '20', localSheetId: 1 },
+    ],
+  }
+
+  // 1. Nested defined name expansion populates and reuses definedNameLookupCache
+  assert.equal(execfunction(ctx, '=NestedRef+LocalRate', 0, 1, 's-main')[1], 94)
+  const firstCache = metaCtx.formulaCache.definedNameLookupCache
+  assert.ok(firstCache, 'definedNameLookupCache must be populated after expansion')
+  assert.deepEqual(firstCache.orderedSheetIds, ['s-main', 's-bob'])
+
+  assert.equal(execfunction(ctx, '=NestedRef+LocalRate', 0, 2, 's-bob')[1], 104)
+  assert.equal(metaCtx.formulaCache.definedNameLookupCache, firstCache, 'same workbook state must reuse definedNameLookupCache')
+
+  // 2. Modifying a defined name invalidates the cache automatically
+  metaCtx.workbookMetadata.definedNames[2].formula = '30'
+  assert.equal(execfunction(ctx, '=NestedRef+LocalRate', 0, 1, 's-main')[1], 114)
+  const secondCache = metaCtx.formulaCache.definedNameLookupCache
+  assert.notEqual(secondCache, firstCache, 'mutating definedNames entry must invalidate definedNameLookupCache')
+
+  // 3. Reordering sheets invalidates definedNameLookupCache so localSheetId resolves to new order
+  ctx.luckysheetfile[0].order = 1
+  ctx.luckysheetfile[1].order = 0
+  assert.equal(execfunction(ctx, '=LocalRate', 0, 1, 's-main')[1], 20)
+  assert.notEqual(metaCtx.formulaCache.definedNameLookupCache, secondCache, 'reordering sheets must invalidate definedNameLookupCache')
+
+  // 4. Escaped single-quote sheet name hits cellTextToIndexList cache consistently
+  ctx.formulaCache.cellTextToIndexList = {}
+  const escapedSingle = "'Bob''s Sheet'!A1"
+  const escapedBackslash = "'Bob\\'s Sheet'!A1"
+  // Populate via setFormulaCellInfo (calls getcellrange -> addToCellIndexList)
+  mainData[0][1] = { v: 42, m: '42', f: `=${escapedSingle}`, ct: { fa: 'General', t: 'n' } }
+  setFormulaCellInfoMap(ctx, [{ r: 0, c: 1, id: 's-main' }], mainData)
+  const cacheMap = metaCtx.formulaCache.cellTextToIndexList ?? {}
+  assert.ok("'Bob's Sheet'!A1" in cacheMap, "normalized key 'Bob's Sheet'!A1 must be stored in cellTextToIndexList")
+  const cachedObj = cacheMap["'Bob's Sheet'!A1"]
+  const dep1 = ctx.formulaCache.formulaCellInfoMap?.['r0c1is-main']?.formulaDependency?.[0]
+  assert.equal(dep1, cachedObj, 'first escaped-quote ref must reference cached cellTextToIndexList entry')
+  // Subsequent lookup via second formula with '' and direct getcellrange with \' must hit the exact cached object
+  mainData[0][2] = { v: 42, m: '42', f: `=${escapedSingle}`, ct: { fa: 'General', t: 'n' } }
+  setFormulaCellInfoMap(ctx, [{ r: 0, c: 2, id: 's-main' }], mainData)
+  const dep2 = ctx.formulaCache.formulaCellInfoMap?.['r0c2is-main']?.formulaDependency?.[0]
+  assert.equal(dep2, cachedObj, 'second escaped-quote formula must hit the same normalized cache entry')
+  assert.equal(getcellrange(ctx, escapedSingle), cachedObj, "getcellrange with '' must hit normalized cache")
+  assert.equal(getcellrange(ctx, escapedBackslash), cachedObj, "getcellrange with \\' must hit normalized cache")
+}
+
 function testBothCoreBundlesPatched(): void {
   for (const distFile of ['index.esm.js', 'index.js']) {
     const filePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
@@ -272,6 +341,8 @@ function testBothCoreBundlesPatched(): void {
     assert.ok(content.includes('function buildDefinedNameLookup(ctx, sheetId)'), `${distFile} missing buildDefinedNameLookup`)
     assert.ok(content.includes('function shiftDefinedNamesAfterRowCol('), `${distFile} missing shiftDefinedNamesAfterRowCol`)
     assert.ok(content.includes('function renameDefinedNamesSheetReferences('), `${distFile} missing renameDefinedNamesSheetReferences`)
+    assert.ok(content.includes('function getOrBuildDefinedNameCache(ctx, definedNames)'), `${distFile} missing getOrBuildDefinedNameCache`)
+    assert.ok(content.includes('function normalizeCellRangeCacheKey(txt)'), `${distFile} missing normalizeCellRangeCacheKey`)
   }
 }
 
@@ -340,6 +411,7 @@ async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
+  testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')

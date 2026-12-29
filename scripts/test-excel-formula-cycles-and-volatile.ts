@@ -244,6 +244,20 @@ function runVolatileSuite(label: string, core: CoreModule): void {
   // Non-volatile unrelated formulas must not be unnecessarily recomputed on unrelated edits.
   assert.equal(cellVal(ctx, 0, 7), 'STALE_LITERAL', `${label}: quoted literal not treated as volatile`)
   assert.equal(cellVal(ctx, 1, 0), 999, `${label}: unrelated non-volatile =1+1 untouched`)
+
+  // Verify persistent reverseDepIndex tracks volatileKeys and subsequent unrelated edits re-trigger RAND()
+  const reverseIdx = (ctx.formulaCache as unknown as { reverseDepIndex?: { volatileKeys?: Set<string> } }).reverseDepIndex
+  assert.ok(reverseIdx?.volatileKeys instanceof Set, `${label}: reverseDepIndex.volatileKeys should be populated`)
+  assert.equal(reverseIdx.volatileKeys.has(`r0c1i${sheetId}`), true, `${label}: NOW() in volatileKeys`)
+  assert.equal(reverseIdx.volatileKeys.has(`r0c5i${sheetId}`), true, `${label}: RAND() in volatileKeys`)
+  assert.equal(reverseIdx.volatileKeys.has(`r1c0i${sheetId}`), false, `${label}: non-volatile not in volatileKeys`)
+
+  // Force recalc parity on deterministic TODAY() and dependent E1=C1+7
+  const prevToday = cellVal(ctx, 0, 2)
+  const prevTodayDep = cellVal(ctx, 0, 4)
+  editAndRecalc(core, ctx, sheetId, 0, 0, 99, true)
+  assert.equal(cellVal(ctx, 0, 2), prevToday, `${label}: TODAY() incremental matches isForce=true`)
+  assert.equal(cellVal(ctx, 0, 4), prevTodayDep, `${label}: E1=C1+7 incremental matches isForce=true`)
 }
 
 function runUpdateCellCycleSuite(label: string, core: CoreModule): void {
