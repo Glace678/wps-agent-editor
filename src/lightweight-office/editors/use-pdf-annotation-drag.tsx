@@ -22,12 +22,97 @@ interface PdfAnnotationDragOptions {
   pendingGeometrySeqRef: React.MutableRefObject<number>
   queueMutation: (client: MuPdfWorkerClient,operation: () => Promise<PdfMutationResult>,description: string,synchronizeSelection?: boolean,afterCommit?: (result: PdfMutationResult) => void) => void
   upsertText: (client: MuPdfWorkerClient,record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
+  onAnnotationCommitted?: (pageIndex: number) => void
+}
+
+export function computeDragCanonicalRect(
+  state: Pick<DragState, 'startX' | 'startY' | 'originalViewRect' | 'pageWidth' | 'pageHeight' | 'resizeCorner'>,
+  clientX: number,
+  clientY: number,
+  rotation: PdfRotation,
+): { canonical: PdfNormalizedRect; moved: boolean } {
+  const dx = (clientX - state.startX) / state.pageWidth
+  const dy = (clientY - state.startY) / state.pageHeight
+  const moved = Math.abs(dx) + Math.abs(dy) > 0.001
+  const original = state.originalViewRect
+  let next = { ...original }
+  const minWidth = Math.min(1, 20 / state.pageWidth)
+  const minHeight = Math.min(1, 20 / state.pageHeight)
+  if (state.resizeCorner) {
+    const origRight = original.x + original.width
+    const origBottom = original.y + original.height
+    if (state.resizeCorner.includes('e')) {
+      next.width = Math.min(1 - original.x, Math.max(minWidth, original.width + dx))
+    }
+    if (state.resizeCorner.includes('w')) {
+      const clampedX = Math.min(origRight - minWidth, Math.max(0, original.x + dx))
+      next.x = clampedX
+      next.width = origRight - clampedX
+    }
+    if (state.resizeCorner.includes('s')) {
+      next.height = Math.min(1 - original.y, Math.max(minHeight, original.height + dy))
+    }
+    if (state.resizeCorner.includes('n')) {
+      const clampedY = Math.min(origBottom - minHeight, Math.max(0, original.y + dy))
+      next.y = clampedY
+      next.height = origBottom - clampedY
+    }
+  } else {
+    next.x = original.x + dx
+    next.y = original.y + dy
+  }
+  next = normalizePdfRect(next)
+  return {
+    canonical: pdfViewToCanonicalRect(next, rotation),
+    moved,
+  }
+}
+
+function applyRectPercentages(element: HTMLElement, rect: PdfNormalizedRect): void {
+  element.style.left = `${rect.x * 100}%`
+  element.style.top = `${rect.y * 100}%`
+  element.style.width = `${rect.width * 100}%`
+  element.style.height = `${rect.height * 100}%`
+}
+
+export function applyDragPreviewStyle(
+  element: HTMLElement,
+  state: Pick<DragState, 'originalCanonicalRect' | 'pageWidth' | 'pageHeight' | 'resizeCorner'>,
+  canonical: PdfNormalizedRect,
+  rotation: PdfRotation,
+): void {
+  if (state.resizeCorner) {
+    applyRectPercentages(element, canonical)
+    return
+  }
+  const swapped = rotation === 90 || rotation === 270
+  const canonicalWidth = swapped ? state.pageHeight : state.pageWidth
+  const canonicalHeight = swapped ? state.pageWidth : state.pageHeight
+  const tx = (canonical.x - state.originalCanonicalRect.x) * canonicalWidth
+  const ty = (canonical.y - state.originalCanonicalRect.y) * canonicalHeight
+  element.style.willChange = 'transform'
+  element.style.transform = `translate3d(${tx}px, ${ty}px, 0)`
+}
+
+export function clearDragPreviewStyle(
+  element: HTMLElement | null | undefined,
+  state: Pick<DragState, 'originalCanonicalRect' | 'resizeCorner'> | null,
+  committedRect?: PdfNormalizedRect,
+): void {
+  if (!element) return
+  element.style.transform = ''
+  element.style.willChange = ''
+  if (committedRect) {
+    applyRectPercentages(element, committedRect)
+  } else if (state?.resizeCorner) {
+    applyRectPercentages(element, state.originalCanonicalRect)
+  }
 }
 
 export function usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
-    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText
+    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText, onAnnotationCommitted
 }: PdfAnnotationDragOptions) {
   const startAnnotationDrag = useCallback((
     event: React.PointerEvent<HTMLDivElement>,
@@ -58,82 +143,113 @@ export function usePdfAnnotationDrag({
     }
     event.preventDefault()
     event.stopPropagation()
+    dragDetachRef.current?.()
     selectAnnotation(annotation)
+    const isDraggable = annotation.type === 'text'
+      || annotation.type === 'image'
+      || annotation.type === 'note'
+      || (annotation.type === 'external' && (annotation.subtype === 'Text' || annotation.subtype === 'FreeText'))
+    if (!isDraggable) return
     const pageElement = scrollRef.current?.querySelector<HTMLElement>(
       `[data-page-num="${annotation.pageIndex + 1}"]`,
     )
     const pageRect = pageElement?.getBoundingClientRect()
     if (!pageRect) return
+    const currentTarget = event.currentTarget as HTMLElement | null
+    const annotElement = currentTarget?.closest?.<HTMLElement>('[data-annot-id]') ?? currentTarget
     const target = event.target as HTMLElement
     const rawCorner = target.classList.contains('pdf-annot-resize-handle')
       ? target.dataset.corner ?? null
       : null
-    const originalCanonicalRect: PdfNormalizedRect = { ...annotation.rect }
+    const originalCanonicalRect = { ...annotation.rect }
     dragStateRef.current = {
       annotationId: annotation.id,
+      pageIndex: annotation.pageIndex,
       startX: event.clientX,
       startY: event.clientY,
+      originalCanonicalRect,
       originalViewRect: pdfCanonicalToViewRect(annotation.rect, rotationRef.current),
+      element: annotElement,
+      rafId: null,
       pageWidth: pageRect.width,
       pageHeight: pageRect.height,
       resizeCorner: rawCorner ? rotateResizeCorner(rawCorner, rotationRef.current) : null,
       moved: false,
     }
 
+    const cancelPendingFrame = (state: DragState | null) => {
+      if (state && state.rafId != null) {
+        cancelAnimationFrame(state.rafId)
+        state.rafId = null
+      }
+    }
+
+    const detachListeners = () => {
+      document.removeEventListener('pointermove', onMove)
+      document.removeEventListener('pointerup', onUp)
+      document.removeEventListener('pointercancel', onCancel)
+      dragDetachRef.current = null
+    }
+
     const onMove = (moveEvent: PointerEvent) => {
       const state = dragStateRef.current
       if (!state || state.annotationId !== annotation.id) return
+      state.latestClientX = moveEvent.clientX
+      state.latestClientY = moveEvent.clientY
       const dx = (moveEvent.clientX - state.startX) / state.pageWidth
       const dy = (moveEvent.clientY - state.startY) / state.pageHeight
       if (Math.abs(dx) + Math.abs(dy) > 0.001) state.moved = true
-      const original = state.originalViewRect
-      let next = { ...original }
-      const minWidth = Math.min(1, 20 / state.pageWidth)
-      const minHeight = Math.min(1, 20 / state.pageHeight)
-      if (state.resizeCorner) {
-        const origRight = original.x + original.width
-        const origBottom = original.y + original.height
-        if (state.resizeCorner.includes('e')) {
-          next.width = Math.min(1 - original.x, Math.max(minWidth, original.width + dx))
+      if (state.rafId != null) return
+      state.rafId = requestAnimationFrame(() => {
+        const current = dragStateRef.current
+        if (!current || current.annotationId !== annotation.id) return
+        current.rafId = null
+        if (current.latestClientX === undefined || current.latestClientY === undefined) return
+        const { canonical, moved } = computeDragCanonicalRect(
+          current,
+          current.latestClientX,
+          current.latestClientY,
+          rotationRef.current,
+        )
+        if (moved) current.moved = true
+        if (!current.moved) return
+        current.latestCanonicalRect = canonical
+        const el = current.element
+        if (el && el.isConnected !== false) {
+          applyDragPreviewStyle(el, current, canonical, rotationRef.current)
         }
-        if (state.resizeCorner.includes('w')) {
-          const clampedX = Math.min(origRight - minWidth, Math.max(0, original.x + dx))
-          next.x = clampedX
-          next.width = origRight - clampedX
-        }
-        if (state.resizeCorner.includes('s')) {
-          next.height = Math.min(1 - original.y, Math.max(minHeight, original.height + dy))
-        }
-        if (state.resizeCorner.includes('n')) {
-          const clampedY = Math.min(origBottom - minHeight, Math.max(0, original.y + dy))
-          next.y = clampedY
-          next.height = origBottom - clampedY
-        }
-      } else {
-        next.x = original.x + dx
-        next.y = original.y + dy
-      }
-      next = normalizePdfRect(next)
-      const canonical = pdfViewToCanonicalRect(next, rotationRef.current)
-      state.latestCanonicalRect = canonical
-      const updated = annotationsRef.current.map((record) => (
-        record.id === annotation.id ? { ...record, rect: canonical } : record
-      ))
-      annotationsRef.current = updated
-      setAnnotations(updated)
+      })
+    }
+
+    const onCancel = () => {
+      detachListeners()
+      const state = dragStateRef.current
+      dragStateRef.current = null
+      cancelPendingFrame(state)
+      clearDragPreviewStyle(state?.element, state)
     }
 
     const onUp = () => {
-      document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerup', onUp)
-      document.removeEventListener('pointercancel', onUp)
-      dragDetachRef.current = null
+      detachListeners()
       const state = dragStateRef.current
       dragStateRef.current = null
-      if (!state?.moved) {
+      cancelPendingFrame(state)
+      if (!state) return
+      if (state.latestClientX !== undefined && state.latestClientY !== undefined) {
+        const { canonical, moved } = computeDragCanonicalRect(
+          state,
+          state.latestClientX,
+          state.latestClientY,
+          rotationRef.current,
+        )
+        if (moved) state.moved = true
+        if (state.moved) state.latestCanonicalRect = canonical
+      }
+      if (!state.moved) {
+        clearDragPreviewStyle(state.element, state)
         // 已保存的正文行：点击后光标直接落在点击位置（含 Y 坐标），不再全选。
         if (
-          state && !state.resizeCorner
+          !state.resizeCorner
           && annotation.type === 'text'
           && (annotation.baseline !== undefined || currentToolRef.current === 'text')
         ) {
@@ -147,6 +263,7 @@ export function usePdfAnnotationDrag({
         const committed = state.latestCanonicalRect
           ? { ...currentAnnotation, rect: state.latestCanonicalRect }
           : currentAnnotation
+        clearDragPreviewStyle(state.element, state, committed.rect)
         const token = ++pendingGeometrySeqRef.current
         pendingGeometryRef.current.set(annotation.id, { token, rect: committed.rect })
         const optimistic = annotationsRef.current.map((record) => (
@@ -176,25 +293,31 @@ export function usePdfAnnotationDrag({
               pendingGeometryRef.current.delete(annotation.id)
             }
           }
-        }, 'move or resize annotation')
-      } else if (currentAnnotation) {
-        const reverted = annotationsRef.current.map((record) => (
-          record.id === annotation.id ? { ...record, rect: originalCanonicalRect } : record
-        ))
-        annotationsRef.current = reverted
-        setAnnotations(reverted)
+        }, 'move or resize annotation', false, () => {
+          onAnnotationCommitted?.(committed.pageIndex)
+        })
+      } else {
+        clearDragPreviewStyle(state.element, state)
+        if (currentAnnotation) {
+          const reverted = annotationsRef.current.map((record) => (
+            record.id === annotation.id ? { ...record, rect: originalCanonicalRect } : record
+          ))
+          annotationsRef.current = reverted
+          setAnnotations(reverted)
+        }
       }
     }
 
     document.addEventListener('pointermove', onMove)
     document.addEventListener('pointerup', onUp)
-    document.addEventListener('pointercancel', onUp)
+    document.addEventListener('pointercancel', onCancel)
     dragDetachRef.current = () => {
-      document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerup', onUp)
-      document.removeEventListener('pointercancel', onUp)
+      detachListeners()
+      const state = dragStateRef.current
       dragStateRef.current = null
+      cancelPendingFrame(state)
+      clearDragPreviewStyle(state?.element, state)
     }
-  }, [editMode, enterTextAnnotationEdit, queueMutation, selectAnnotation, upsertText])
+  }, [editMode, enterTextAnnotationEdit, onAnnotationCommitted, queueMutation, selectAnnotation, upsertText])
   return startAnnotationDrag
 }

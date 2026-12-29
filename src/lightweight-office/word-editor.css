@@ -39,6 +39,11 @@
   --sd-ui-border: #2e2e2e;
 }
 
+/* SuperDoc 隐藏 ProseMirror 宿主隔离：限制样式与布局失效范围，避免首屏挂载全量 DOM 时污染主文档重排。 */
+.presentation-editor__hidden-host-wrapper {
+  contain: strict;
+}
+
 /* 浅色/默认下拉与悬浮层令牌（挂根级以覆盖 body 传送门弹层） */
 :root {
   --sd-ui-tooltip-bg: #18181b;
@@ -2274,7 +2279,6 @@ body .link-input-ctn .go-to-anchor a:hover {
   .word-editor-panel .superdoc__comments-layer,
   .word-editor-panel .superdoc-image-resize-overlay,
   .word-editor-panel .superdoc-table-resize-overlay,
-  .word-editor-panel [data-word-mode-swap-cover='true'],
   .word-editor-panel .word-document-layout > [role='status'] {
     display: none !important;
     visibility: hidden !important;
