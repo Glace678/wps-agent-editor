@@ -1,4 +1,6 @@
 import type { FC, SVGProps } from 'react'
+import { getCodeLanguage } from '@/lib/code-languages'
+import { baseName } from '@/lib/path'
 
 export interface CodeOfficialIconProps extends SVGProps<SVGSVGElement> {
   className?: string
@@ -396,111 +398,75 @@ export const GenericCodeIcon: FC<CodeOfficialIconProps> = ({ className, size = 1
   </svg>
 )
 
-const EXTENSION_OFFICIAL_ICONS: Record<string, FC<CodeOfficialIconProps>> = {
-  ts: TypeScriptIcon,
-  mts: TypeScriptIcon,
-  cts: TypeScriptIcon,
-  tsx: TsxIcon,
-  js: JavaScriptIcon,
-  mjs: JavaScriptIcon,
-  cjs: JavaScriptIcon,
-  jsx: JsxIcon,
-  py: PythonIcon,
-  pyw: PythonIcon,
-  pyi: PythonIcon,
+const LANGUAGE_OFFICIAL_ICONS: Record<string, FC<CodeOfficialIconProps>> = {
+  typescript: TypeScriptIcon,
+  javascript: JavaScriptIcon,
+  python: PythonIcon,
   cpp: CppIcon,
-  cc: CppIcon,
-  cxx: CppIcon,
-  hpp: CppIcon,
-  hxx: CppIcon,
-  hh: CppIcon,
-  ipp: CppIcon,
-  tpp: CppIcon,
-  inl: CppIcon,
-  cu: CppIcon,
-  cuh: CppIcon,
-  c: CIcon,
-  h: CIcon,
-  cs: CSharpIcon,
+  csharp: CSharpIcon,
   java: JavaIcon,
-  groovy: JavaIcon,
-  kt: KotlinIcon,
-  kts: KotlinIcon,
+  kotlin: KotlinIcon,
   go: GoIcon,
-  rs: RustIcon,
+  rust: RustIcon,
   swift: SwiftIcon,
   dart: DartIcon,
-  rb: RubyIcon,
+  ruby: RubyIcon,
   php: PhpIcon,
   html: HtmlIcon,
-  htm: HtmlIcon,
-  xhtml: HtmlIcon,
   css: CssIcon,
   scss: ScssIcon,
-  sass: ScssIcon,
   less: ScssIcon,
-  vue: VueIcon,
-  svelte: SvelteIcon,
   json: JsonIcon,
-  jsonc: JsonIcon,
   yaml: YamlIcon,
-  yml: YamlIcon,
-  md: MarkdownIcon,
-  markdown: MarkdownIcon,
   sql: SqlIcon,
   mysql: SqlIcon,
   pgsql: SqlIcon,
   graphql: GraphQlIcon,
-  gql: GraphQlIcon,
-  sh: ShellIcon,
-  bash: ShellIcon,
-  zsh: ShellIcon,
-  fish: ShellIcon,
-  ps1: PowerShellIcon,
+  shell: ShellIcon,
   bat: ShellIcon,
-  cmd: ShellIcon,
+  powershell: PowerShellIcon,
   dockerfile: DockerIcon,
   lua: LuaIcon,
   r: RIcon,
-  jl: JuliaIcon,
-  ex: ElixirIcon,
-  exs: ElixirIcon,
-  clj: ClojureIcon,
-  cljs: ClojureIcon,
+  julia: JuliaIcon,
+  elixir: ElixirIcon,
+  clojure: ClojureIcon,
   scala: ScalaIcon,
   sol: SolidityIcon,
-  tf: TerraformIcon,
   hcl: TerraformIcon,
   xml: XmlIcon,
-  svg: XmlIcon,
-  toml: ConfigIcon,
   ini: ConfigIcon,
-  cfg: ConfigIcon,
-  conf: ConfigIcon,
-  properties: ConfigIcon,
-  proto: ConfigIcon,
-  wgsl: GenericCodeIcon,
+  protobuf: ConfigIcon,
 }
 
-const FILENAME_OFFICIAL_ICONS: Record<string, FC<CodeOfficialIconProps>> = {
-  dockerfile: DockerIcon,
-  makefile: ShellIcon,
+const EXTENSION_ICON_OVERRIDES: Record<string, FC<CodeOfficialIconProps>> = {
+  c: CIcon,
+  h: CIcon,
+  tsx: TsxIcon,
+  jsx: JsxIcon,
+  vue: VueIcon,
+  svelte: SvelteIcon,
+  md: MarkdownIcon,
+  markdown: MarkdownIcon,
+}
+
+const FILENAME_ICON_OVERRIDES: Record<string, FC<CodeOfficialIconProps>> = {
   'cmakelists.txt': ConfigIcon,
-  jenkinsfile: JavaIcon,
-  rakefile: RubyIcon,
-  gemfile: RubyIcon,
-  podfile: RubyIcon,
 }
 
 export function getCodeOfficialIcon(filePath: string): FC<CodeOfficialIconProps> {
-  const filename = filePath.split(/[/\\]/).pop()?.toLowerCase() ?? ''
+  const filename = baseName(filePath).toLowerCase()
   if (!filename) return GenericCodeIcon
-  if (FILENAME_OFFICIAL_ICONS[filename]) return FILENAME_OFFICIAL_ICONS[filename]
+  if (Object.hasOwn(FILENAME_ICON_OVERRIDES, filename)) return FILENAME_ICON_OVERRIDES[filename]
   if (filename === '.env' || filename.startsWith('.env.')) return ConfigIcon
   const dot = filename.lastIndexOf('.')
   if (dot >= 0 && dot < filename.length - 1) {
     const ext = filename.slice(dot + 1)
-    if (EXTENSION_OFFICIAL_ICONS[ext]) return EXTENSION_OFFICIAL_ICONS[ext]
+    if (Object.hasOwn(EXTENSION_ICON_OVERRIDES, ext)) return EXTENSION_ICON_OVERRIDES[ext]
+  }
+  const language = getCodeLanguage(filePath)?.language
+  if (language && Object.hasOwn(LANGUAGE_OFFICIAL_ICONS, language)) {
+    return LANGUAGE_OFFICIAL_ICONS[language]
   }
   return GenericCodeIcon
 }

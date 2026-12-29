@@ -85,15 +85,9 @@ async function main() {
     // -------------------------------------------------------------------------
     const layoutUrl = new URL('../src/lightweight-office/components/WordDocumentLayout.tsx', import.meta.url).href
     const {
-      coverWithPagesClone,
       WordDocumentLayout,
       syncWordLayoutWithZoom,
     } = await import(layoutUrl) as {
-      coverWithPagesClone: (
-        container: HTMLElement,
-        pagesHost: HTMLElement,
-        viewport?: HTMLElement | null,
-      ) => () => void
       WordDocumentLayout: (props: Record<string, unknown>) => unknown
       syncWordLayoutWithZoom: (
         superdoc: unknown,
@@ -101,51 +95,7 @@ async function main() {
       ) => boolean
     }
 
-    {
-      const container = document.createElement('div')
-      const viewport = document.createElement('div')
-      const pagesHost = document.createElement('div')
-      pagesHost.className = 'presentation-editor__pages'
-      viewport.appendChild(pagesHost)
-      container.appendChild(viewport)
-      document.body.appendChild(container)
-
-      container.getBoundingClientRect = () => makeRect(0, 0, 1000, 800)
-      viewport.getBoundingClientRect = () => makeRect(0, 0, 1000, 800)
-
-      // Create 12 pages spaced 1000px apart; only pages 2 and 3 intersect [0, 800].
-      for (let i = 0; i < 12; i += 1) {
-        const page = document.createElement('div')
-        page.className = 'superdoc-page'
-        page.dataset.pageIndex = String(i)
-        page.innerHTML = `<p>Page ${i}</p>`
-        const top = (i - 2) * 500
-        page.getBoundingClientRect = () => makeRect(100, top, 800, 480)
-        pagesHost.appendChild(page)
-      }
-
-      const removeCover = coverWithPagesClone(container, pagesHost, viewport)
-      const cover = container.querySelector<HTMLElement>('[data-word-mode-swap-cover="true"]')
-      assert.ok(cover, 'cover clone must be mounted')
-      assert.equal(
-        cover.children.length,
-        2,
-        'coverWithPagesClone must only clone pages intersecting the viewport (2 of 12)',
-      )
-      assert.equal(
-        cover.querySelectorAll('.superdoc-page, [data-page-index]').length,
-        0,
-        'cloned pages must strip .superdoc-page and data-page-index attributes',
-      )
-
-      removeCover()
-      assert.equal(
-        container.querySelector('[data-word-mode-swap-cover="true"]'),
-        null,
-        'cleanup must immediately remove cover clone',
-      )
-      container.remove()
-    }
+    // 1. Dead opacity: '0' coverWithPagesClone branch intentionally dropped (#533 integration).
 
     // -------------------------------------------------------------------------
     // 2. WordDocumentLayout: unmount unbinds pending paginationUpdate listener
@@ -246,10 +196,6 @@ async function main() {
       assert.equal(swappedToBook, true, 'syncWordLayoutWithZoom must trigger book swap at 50%')
       assert.equal(layoutMode, 'book')
       assert.equal(listeners.size, 1, 'pending swap must register exactly 1 paginationUpdate listener')
-      assert.ok(
-        layoutEl.querySelector('[data-word-mode-swap-cover="true"]'),
-        'mode swap must mount cover clone',
-      )
 
       // Second rapid swap before paginationUpdate fires: book -> vertical
       // Must unbind the first listener before registering the second (no duplicates).
@@ -300,8 +246,8 @@ async function main() {
       )
       assert.match(
         editorSrc,
-        /startPopoverRafPoll\(popoverPollRafIdsRef\.current,\s*'linkPopover'/,
-        'openLinkPopover must use tracked rAF polling',
+        /cancelPendingLinkPopover\(\)/,
+        'openLinkPopover must cancel pending link popover rAF polls (#364)',
       )
       assert.match(
         editorSrc,

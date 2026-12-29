@@ -4,14 +4,17 @@ import {
   resolvePresentationEditor,
   type VirtualizationOptionsLike,
 } from './components/WordPageStitch'
+import { bindPrintMediaLifecycle } from './utils/print-media-lifecycle'
+import {
+  cleanupDynamicPageRules,
+  injectDynamicPageRules as injectSharedDynamicPageRules,
+  isPrintMediaActive,
+  roundPageDimension,
+  type PrintPageSizeTarget,
+  type SavedPageRuleAssignment,
+} from './print-page-rules'
 
 type WordLayoutMode = 'vertical' | 'horizontal' | 'book'
-
-interface SavedPageRuleAssignment {
-  element: HTMLElement
-  previousValue: string
-  previousPriority: string
-}
 
 interface SavedPrintState {
   layoutMode: WordLayoutMode
@@ -34,16 +37,6 @@ const PRINT_PAGE_STYLE_ATTR = 'data-word-print-page-rules'
 const NAMED_PAGE_PREFIX = 'wae-word-page-'
 /** Safety timeout to restore virtualization if afterprint/focus/visibility never fire. */
 export const POST_DIALOG_RECOVERY_TIMEOUT_MS = 60_000
-
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
-}
 
 function parseCssPx(raw: string): number | null {
   const trimmed = raw.trim()
@@ -86,8 +79,8 @@ function readPageSizePx(pageEl: HTMLElement): { width: number; height: number } 
   // Round up to 0.01px so sub-pixel truncation in print layout never overflows
   // a rendered page onto an extra blank sheet.
   return {
-    width: Math.ceil(width * 100) / 100,
-    height: Math.ceil(height * 100) / 100,
+    width: roundPageDimension(width),
+    height: roundPageDimension(height),
   }
 }
 
@@ -104,84 +97,20 @@ function injectDynamicPageRules(root: HTMLElement | null): {
     return { styleEl: null, pageAssignments: [] }
   }
 
-  interface SizeBucket {
-    key: string
-    width: number
-    height: number
-    elements: HTMLElement[]
-  }
-
-  const buckets = new Map<string, SizeBucket>()
+  const items: PrintPageSizeTarget[] = []
   for (const pageEl of pageElements) {
     const size = readPageSizePx(pageEl)
     if (!size) continue
-    const key = `${size.width}x${size.height}`
-    let bucket = buckets.get(key)
-    if (!bucket) {
-      bucket = { key, width: size.width, height: size.height, elements: [] }
-      buckets.set(key, bucket)
-    }
-    bucket.elements.push(pageEl)
+    items.push({ element: pageEl, width: size.width, height: size.height })
   }
 
-  if (buckets.size === 0) {
-    return { styleEl: null, pageAssignments: [] }
-  }
-
-  // Use the most frequent page size (tie-broken by first appearance) as the
-  // default @page rule, and emit named @page rules for distinct orientations/sizes.
-  let defaultBucket: SizeBucket | null = null
-  for (const bucket of buckets.values()) {
-    if (!defaultBucket || bucket.elements.length > defaultBucket.elements.length) {
-      defaultBucket = bucket
-    }
-  }
-  if (!defaultBucket) {
-    return { styleEl: null, pageAssignments: [] }
-  }
-
-  const rules: string[] = [
-    `@page { size: ${defaultBucket.width}px ${defaultBucket.height}px; margin: 0; }`,
-  ]
-  const pageAssignments: SavedPageRuleAssignment[] = []
-  let namedIndex = 0
-
-  for (const bucket of buckets.values()) {
-    if (bucket.key === defaultBucket.key) continue
-    namedIndex += 1
-    const pageName = `${NAMED_PAGE_PREFIX}${namedIndex}`
-    rules.push(`@page ${pageName} { size: ${bucket.width}px ${bucket.height}px; margin: 0; }`)
-    for (const element of bucket.elements) {
-      pageAssignments.push({
-        element,
-        previousValue: element.style.getPropertyValue('page'),
-        previousPriority: element.style.getPropertyPriority('page'),
-      })
-      element.style.setProperty('page', pageName)
-    }
-  }
-
-  const styleEl = document.createElement('style')
-  styleEl.setAttribute(PRINT_PAGE_STYLE_ATTR, 'true')
-  styleEl.textContent = rules.join('\n')
-  const host = document.head ?? document.documentElement
-  host?.appendChild(styleEl)
-
+  const { styleEl, pageAssignments } = injectSharedDynamicPageRules({
+    items,
+    unit: 'px',
+    styleAttr: PRINT_PAGE_STYLE_ATTR,
+    namedPagePrefix: NAMED_PAGE_PREFIX,
+  })
   return { styleEl, pageAssignments }
-}
-
-function cleanupDynamicPageRules(
-  styleEl: HTMLStyleElement | null,
-  pageAssignments: SavedPageRuleAssignment[],
-): void {
-  for (const { element, previousValue, previousPriority } of pageAssignments) {
-    if (previousValue) {
-      element.style.setProperty('page', previousValue, previousPriority)
-    } else {
-      element.style.removeProperty('page')
-    }
-  }
-  styleEl?.remove()
 }
 
 /**
@@ -208,6 +137,7 @@ export function createWordPrintController(options: {
   let recoveryAttached = false
   let recoveryTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
+  let printRequestToken = 0
   const recoveryTimeoutMs =
     typeof options.postDialogRecoveryTimeoutMs === 'number' &&
     Number.isFinite(options.postDialogRecoveryTimeoutMs) &&
@@ -297,6 +227,10 @@ export function createWordPrintController(options: {
     const presentation = resolvePresentationEditor(superdoc)
     if (!presentation?.setLayoutMode || !presentation.getLayoutOptions) return false
 
+    if (presentation.isProgressiveLayoutPending?.()) {
+      void presentation.ensureLayoutComplete?.()
+    }
+
     const layoutOptions = presentation.getLayoutOptions()
     const layoutMode: WordLayoutMode = layoutOptions?.layoutMode ?? 'vertical'
     const virtualization = layoutOptions?.virtualization
@@ -322,7 +256,7 @@ export function createWordPrintController(options: {
           live.enabled = false
           mutatedVirtualization = true
         }
-        presentation.setLayoutMode('vertical')
+        presentation.setLayoutMode('vertical', { restoreVirtualization: false })
         changed = true
       } else if (layoutMode !== 'vertical') {
         const live = presentation.getLayoutOptions()?.virtualization
@@ -330,7 +264,7 @@ export function createWordPrintController(options: {
           live.enabled = false
           mutatedVirtualization = true
         }
-        presentation.setLayoutMode('vertical')
+        presentation.setLayoutMode('vertical', { restoreVirtualization: false })
         mutatedLayoutMode = true
         changed = true
       }
@@ -408,14 +342,18 @@ export function createWordPrintController(options: {
     }
   }
 
-  const triggerPrint = () => {
-    if (disposed) return
+  const executePrint = () => {
+    if (disposed) {
+      return
+    }
     clearPendingRaf()
     detachPostDialogRecovery()
     prepareForPrint()
     pendingRaf = window.requestAnimationFrame(() => {
       pendingRaf = null
-      if (disposed) return
+      if (disposed) {
+        return
+      }
       let printThrew = false
       try {
         window.print()
@@ -432,42 +370,43 @@ export function createWordPrintController(options: {
     })
   }
 
-  const onBeforePrint = () => {
-    prepareForPrint()
-  }
-
-  const onAfterPrint = () => {
-    restoreAfterPrint()
-  }
-
-  const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('print')
-    : null
-
-  const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (event.matches) {
-      prepareForPrint()
-    } else {
-      restoreAfterPrint()
+  const triggerPrint = () => {
+    if (disposed) {
+      return
     }
+    printRequestToken += 1
+    const token = printRequestToken
+    const superdoc = options.getSuperdoc()
+    const presentation = superdoc ? resolvePresentationEditor(superdoc) : null
+    if (presentation?.isProgressiveLayoutPending?.() && presentation.ensureLayoutComplete) {
+      void presentation
+        .ensureLayoutComplete()
+        .catch((err) => {
+          console.warn('[WordPrint] Failed while waiting for progressive layout completion:', err)
+        })
+        .finally(() => {
+          if (disposed || token !== printRequestToken) {
+            return
+          }
+          executePrint()
+        })
+      return
+    }
+    executePrint()
   }
 
-  window.addEventListener('beforeprint', onBeforePrint)
-  window.addEventListener('afterprint', onAfterPrint)
-  printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
-
-  if (printMediaQuery?.matches) {
-    prepareForPrint()
-  }
+  const unbindPrintMedia = bindPrintMediaLifecycle({
+    onEnterPrint: prepareForPrint,
+    onExitPrint: restoreAfterPrint,
+  })
 
   const dispose = () => {
     if (disposed) return
     disposed = true
+    printRequestToken += 1
     clearPendingRaf()
     detachPostDialogRecovery()
-    window.removeEventListener('beforeprint', onBeforePrint)
-    window.removeEventListener('afterprint', onAfterPrint)
-    printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+    unbindPrintMedia()
     restoreAfterPrint()
   }
 

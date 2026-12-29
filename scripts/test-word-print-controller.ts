@@ -218,7 +218,109 @@ async function main() {
     }
   }
 
-  // 5. prepareForPrint partial-failure rollback: if setLayoutMode throws after
+  // 5. Realistic SuperDoc setLayoutMode semantics:
+  //    - Printing from virtualized vertical mode keeps virtualization disabled during print
+  //      (even though setLayoutMode('horizontal') suspended it) and restores enabled=true afterward.
+  //    - Printing from book mode (entered from virtualized vertical) expands all pages in vertical
+  //      mode, returns to book mode on afterprint, and STILL restores virtualization when later
+  //      zooming back to vertical mode.
+  {
+    const createSuperdocModeSim = (initialGap: number) => {
+      let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
+      let virtualization: { enabled?: boolean; gap?: number } = { enabled: true, gap: initialGap }
+      let suspendedByLayoutMode = false
+      const calls: Array<{ mode: string; restoreVirtualization?: boolean }> = []
+
+      const presentationEditor = {
+        getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+        setLayoutMode: (
+          next: 'vertical' | 'horizontal' | 'book',
+          opts?: { restoreVirtualization?: boolean; clearSuspendedVirtualization?: boolean },
+        ) => {
+          if (!next || mode === next) return
+          mode = next
+          calls.push({ mode: next, restoreVirtualization: opts?.restoreVirtualization })
+          if (next !== 'vertical' && virtualization?.enabled) {
+            suspendedByLayoutMode = true
+            virtualization = { ...virtualization, enabled: false }
+          } else if (next === 'vertical' && suspendedByLayoutMode) {
+            if (opts?.restoreVirtualization !== false) {
+              suspendedByLayoutMode = false
+              virtualization = { ...virtualization, enabled: true }
+            } else if (opts?.clearSuspendedVirtualization) {
+              suspendedByLayoutMode = false
+            }
+          }
+        },
+      }
+      return {
+        superdoc: { activeEditor: { presentationEditor } },
+        presentationEditor,
+        getState: () => ({ mode, virtualization, suspendedByLayoutMode, calls }),
+      }
+    }
+
+    // 5a. Print from virtualized vertical view
+    const simVertical = createSuperdocModeSim(24)
+    const ctrlVertical = createWordPrintController({
+      getSuperdoc: () => simVertical.superdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+    })
+    try {
+      assert.equal(ctrlVertical.prepareForPrint(), true)
+      assert.equal(simVertical.getState().mode, 'vertical')
+      assert.equal(
+        simVertical.getState().virtualization.enabled,
+        false,
+        'prepareForPrint from vertical must suppress automatic virtualization restoration during print',
+      )
+      ctrlVertical.restoreAfterPrint()
+      assert.equal(simVertical.getState().mode, 'vertical')
+      assert.equal(simVertical.getState().virtualization.enabled, true)
+      assert.equal(simVertical.getState().virtualization.gap, 24)
+    } finally {
+      ctrlVertical.dispose()
+    }
+
+    // 5b. Print from book view (entered from virtualized vertical), then zoom back to vertical
+    const simBook = createSuperdocModeSim(20)
+    simBook.presentationEditor.setLayoutMode('book')
+    assert.equal(simBook.getState().mode, 'book')
+    assert.equal(simBook.getState().virtualization.enabled, false)
+    assert.equal(simBook.getState().suspendedByLayoutMode, true)
+
+    const ctrlBook = createWordPrintController({
+      getSuperdoc: () => simBook.superdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+    })
+    try {
+      assert.equal(ctrlBook.prepareForPrint(), true)
+      assert.equal(simBook.getState().mode, 'vertical')
+      assert.equal(
+        simBook.getState().virtualization.enabled,
+        false,
+        'prepareForPrint from book must keep virtualization disabled so all pages print',
+      )
+
+      ctrlBook.restoreAfterPrint()
+      assert.equal(simBook.getState().mode, 'book')
+      assert.equal(simBook.getState().virtualization.enabled, false)
+
+      // Later zooming back from book to vertical must restore virtualization!
+      simBook.presentationEditor.setLayoutMode('vertical')
+      assert.equal(simBook.getState().mode, 'vertical')
+      assert.equal(
+        simBook.getState().virtualization.enabled,
+        true,
+        'returning from book to vertical after printing from book must still restore virtualization',
+      )
+      assert.equal(simBook.getState().virtualization.gap, 20)
+    } finally {
+      ctrlBook.dispose()
+    }
+  }
+
+  // 6. prepareForPrint partial-failure rollback: if setLayoutMode throws after
   //    mutating live.enabled = false, virtualization and layoutMode are rolled back.
   {
     let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
@@ -259,7 +361,7 @@ async function main() {
     }
   }
 
-  // 5b. prepareForPrint partial-failure rollback from book mode
+  // 6b. prepareForPrint partial-failure rollback from book mode
   {
     let mode: 'vertical' | 'horizontal' | 'book' = 'book'
     const virtualization: { enabled?: boolean; gap?: number } = { enabled: true, gap: 16 }
@@ -296,7 +398,7 @@ async function main() {
     }
   }
 
-  // 6. Bounded post-dialog safety timeout restores virtualization if afterprint,
+  // 7. Bounded post-dialog safety timeout restores virtualization if afterprint,
   //    focus, and visibilitychange never fire.
   {
     let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
@@ -347,7 +449,7 @@ async function main() {
     }
   }
 
-  // 7. Print dialog held open longer than fallback timer while print media is active
+  // 8. Print dialog held open longer than fallback timer while print media is active
   //    must NOT restore prematurely; once print media exits, timeout recovers cleanly.
   {
     let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'

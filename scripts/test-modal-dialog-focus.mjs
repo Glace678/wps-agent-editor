@@ -632,6 +632,68 @@ async function testWordInsertTableDialogEnterOnCancel() {
   })
 }
 
+async function testWordInsertTableDialogFocusRestoreControl() {
+  await withModalDom({ supportsCheckVisibility: true }, async (h) => {
+    const trigger = h.dom.window.document.createElement('button')
+    trigger.textContent = 'Table Trigger'
+    h.dom.window.document.body.appendChild(trigger)
+    trigger.focus()
+    assert.equal(h.dom.window.document.activeElement, trigger)
+
+    let open = true
+    const renderDialog = async (onInsertImpl) => {
+      await act(async () => {
+        h.root.render(
+          createElement(WordInsertTableDialog, {
+            open,
+            onInsert: onInsertImpl,
+            onClose: () => {
+              open = false
+            },
+          }),
+        )
+      })
+    }
+
+    // 1. Confirm path skips restoring focus back to trigger so editor can keep focus
+    await renderDialog(() => true)
+    const dialog = h.dom.window.document.querySelector('[role="dialog"][aria-modal="true"]')
+    assert.ok(dialog)
+    const okBtn = Array.from(dialog.querySelectorAll('button')).find((btn) => btn.textContent?.trim() === '确定' || btn.textContent?.trim() === 'OK')
+    assert.ok(okBtn, 'OK button should exist')
+    await act(async () => {
+      okBtn.click()
+    })
+    assert.equal(open, false)
+    await renderDialog(() => true)
+    assert.notEqual(
+      h.dom.window.document.activeElement,
+      trigger,
+      'Confirming WordInsertTableDialog must not steal focus back to trigger',
+    )
+
+    // 2. Re-open and close via Cancel: focus must still restore to trigger
+    trigger.focus()
+    assert.equal(h.dom.window.document.activeElement, trigger)
+    open = true
+    await renderDialog(() => true)
+    const reopenedDialog = h.dom.window.document.querySelector('[role="dialog"][aria-modal="true"]')
+    assert.ok(reopenedDialog)
+    const cancelBtn = Array.from(reopenedDialog.querySelectorAll('button')).at(-1)
+    assert.ok(cancelBtn)
+    await act(async () => {
+      cancelBtn.click()
+    })
+    assert.equal(open, false)
+    await renderDialog(() => true)
+    assert.equal(
+      h.dom.window.document.activeElement,
+      trigger,
+      'Cancelling WordInsertTableDialog must restore focus to previous trigger',
+    )
+  })
+}
+
 function testAllModalDialogFilesAdoptUseModalDialog() {
   const auditedFiles = [
     'src/components/agent/AgentConfigDialog.tsx',
@@ -677,6 +739,7 @@ async function main() {
   await testEscapeGuardsImePopoverAndShortcutRecorder()
   await testNestedModalStack()
   await testWordInsertTableDialogEnterOnCancel()
+  await testWordInsertTableDialogFocusRestoreControl()
   testAllModalDialogFilesAdoptUseModalDialog()
   console.log('All modal dialog focus checks passed.')
 }
