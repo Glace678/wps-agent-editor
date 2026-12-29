@@ -311,7 +311,57 @@ pub(crate) async fn save_binary_and_seed_cache(
     let history_warning = history.write_with_snapshot(path, data).await?;
     converter::seed_word_cache(path, data).await;
     agent_runtime.evict_attachment_cache_for_path(path);
+    crate::documents::index::evict_document_index_for_path(path);
     Ok(history_warning)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveBaseline {
+    pub modified_at_ms: u64,
+    pub size: u64,
+}
+
+fn verify_save_baseline(
+    path: &Path,
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: bool,
+) -> AppResult<()> {
+    if force_overwrite {
+        return Ok(());
+    }
+    let Some(expected) = expected_baseline else {
+        return Ok(());
+    };
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let current_size = metadata.len();
+            let current_modified_at =
+                crate::files::operations::system_time_ms(metadata.modified().ok());
+            if current_size != expected.size || current_modified_at != expected.modified_at_ms {
+                return Err(AppError::new(
+                    crate::error::codes::FILE_CONFLICT,
+                    "File was modified externally since it was loaded",
+                )
+                .with_details(serde_json::json!({
+                    "modifiedAt": current_modified_at,
+                    "size": current_size,
+                    "exists": true,
+                })));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AppError::new(
+            crate::error::codes::FILE_CONFLICT,
+            "File was deleted or moved externally since it was loaded",
+        )
+        .with_details(serde_json::json!({
+            "modifiedAt": 0,
+            "size": 0,
+            "exists": false,
+        }))),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn save_binary_with_grant_resolved(
@@ -320,6 +370,8 @@ async fn save_binary_with_grant_resolved(
     owner: &str,
     grant_id: &str,
     data: &[u8],
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: bool,
 ) -> AppResult<(Option<String>, PathBuf)> {
     let path = files
         .access
@@ -329,9 +381,11 @@ async fn save_binary_with_grant_resolved(
     files
         .access
         .ensure_grant_active(owner, grant_id, &path, true, Some(false))?;
+    verify_save_baseline(&path, expected_baseline, force_overwrite)?;
     let history_warning = files.history.write_with_snapshot(&path, data).await?;
     converter::seed_word_cache(&path, data).await;
     agent_runtime.evict_attachment_cache_for_path(&path);
+    crate::documents::index::evict_document_index_for_path(&path);
     if let Err(error) = files
         .access
         .promote_save_dialog_to_current_document(owner, grant_id)
@@ -354,7 +408,8 @@ pub(crate) async fn save_binary_with_grant(
     data: &[u8],
 ) -> AppResult<Option<String>> {
     let (history_warning, _) =
-        save_binary_with_grant_resolved(files, agent_runtime, owner, grant_id, data).await?;
+        save_binary_with_grant_resolved(files, agent_runtime, owner, grant_id, data, None, false)
+            .await?;
     Ok(history_warning)
 }
 
@@ -366,12 +421,16 @@ pub async fn documents_save_binary(
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
     let grant_id = raw_request_grant_id(&request)?;
+    let expected_baseline = raw_request_expected_baseline(&request)?;
+    let force_overwrite = raw_request_force_overwrite(&request)?;
     let (history_warning, path) = save_binary_with_grant_resolved(
         &state.files,
         &state.agent_runtime,
         window.label(),
         grant_id,
         data,
+        expected_baseline,
+        force_overwrite,
     )
     .await?;
     state.notify_peer_windows_by_path(&window, &path, "save-binary", None);
@@ -400,6 +459,7 @@ async fn encode_text_bounded_async(
         .map_err(|error| AppError::internal(format!("Text encoding task failed: {error}")))?
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save_text_with_grant_resolved(
     files: &crate::files::FileServices,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
@@ -408,6 +468,8 @@ async fn save_text_with_grant_resolved(
     grant_id: &str,
     text: String,
     encoding: String,
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: bool,
 ) -> AppResult<(Option<String>, PathBuf)> {
     let resolved = files
         .access
@@ -423,11 +485,13 @@ async fn save_text_with_grant_resolved(
     files
         .access
         .ensure_grant_active(owner, grant_id, &resolved, true, Some(false))?;
+    verify_save_baseline(&resolved, expected_baseline, force_overwrite)?;
     let history_warning = files
         .history
         .write_with_snapshot_owned(&resolved, data)
         .await?;
     agent_runtime.evict_attachment_cache_for_path(&resolved);
+    crate::documents::index::evict_document_index_for_path(&resolved);
     if let Err(error) = files
         .access
         .promote_save_dialog_to_current_document(owner, grant_id)
@@ -451,18 +515,30 @@ pub(crate) async fn save_text_with_grant(
     text: String,
     encoding: String,
 ) -> AppResult<Option<String>> {
-    let (history_warning, _) =
-        save_text_with_grant_resolved(files, agent_runtime, owner, path, grant_id, text, encoding)
-            .await?;
+    let (history_warning, _) = save_text_with_grant_resolved(
+        files,
+        agent_runtime,
+        owner,
+        path,
+        grant_id,
+        text,
+        encoding,
+        None,
+        false,
+    )
+    .await?;
     Ok(history_warning)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn documents_save_text(
     path: String,
     grant_id: String,
     text: String,
     encoding: String,
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: Option<bool>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
@@ -474,6 +550,8 @@ pub async fn documents_save_text(
         &grant_id,
         text,
         encoding,
+        expected_baseline,
+        force_overwrite.unwrap_or(false),
     )
     .await?;
     state.notify_peer_windows_by_path(&window, &resolved, "save-text", None);
@@ -922,6 +1000,50 @@ fn raw_request_grant_id<'a>(request: &'a Request<'_>) -> AppResult<&'a str> {
         .get("x-wae-grant-id")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| AppError::denied("An opaque file grant is required for binary access"))
+}
+
+fn raw_request_expected_baseline(request: &Request<'_>) -> AppResult<Option<SaveBaseline>> {
+    let modified_header = request.headers().get("x-wae-expected-modified-at");
+    let size_header = request.headers().get("x-wae-expected-size");
+    match (modified_header, size_header) {
+        (None, None) => Ok(None),
+        (Some(modified_raw), Some(size_raw)) => {
+            let modified_at_ms = modified_raw
+                .to_str()
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .ok_or_else(|| AppError::invalid("Invalid x-wae-expected-modified-at header"))?;
+            let size = size_raw
+                .to_str()
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .ok_or_else(|| AppError::invalid("Invalid x-wae-expected-size header"))?;
+            Ok(Some(SaveBaseline {
+                modified_at_ms,
+                size,
+            }))
+        }
+        _ => Err(AppError::invalid(
+            "Both x-wae-expected-modified-at and x-wae-expected-size headers are required together",
+        )),
+    }
+}
+
+fn raw_request_force_overwrite(request: &Request<'_>) -> AppResult<bool> {
+    let Some(raw) = request.headers().get("x-wae-force-overwrite") else {
+        return Ok(false);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| AppError::invalid("Invalid x-wae-force-overwrite header"))?
+        .trim();
+    if text.eq_ignore_ascii_case("true") || text == "1" {
+        Ok(true)
+    } else if text.eq_ignore_ascii_case("false") || text == "0" || text.is_empty() {
+        Ok(false)
+    } else {
+        Err(AppError::invalid("Invalid x-wae-force-overwrite header"))
+    }
 }
 
 fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
@@ -2061,5 +2183,269 @@ mod tests {
         .await
         .unwrap();
         assert!(!state.is_file_open_in_other_window("win-2", &canonical_b));
+    }
+
+    #[tokio::test]
+    async fn concurrent_text_saves_with_same_baseline_allow_first_and_reject_second_with_file_conflict(
+    ) {
+        use crate::files::{access::GrantSource, operations::stat_file, FileServices};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        let target = temp.path().join("shared.md");
+        tokio::fs::write(&target, "initial").await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let initial_stat = stat_file(&canonical).unwrap();
+        let baseline = SaveBaseline {
+            modified_at_ms: initial_stat.modified_at,
+            size: initial_stat.size,
+        };
+
+        let grant_a = files
+            .access
+            .grant_existing("win-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = files
+            .access
+            .grant_existing("win-b", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let payload_a = "written-by-window-a-first".to_owned();
+        let payload_b = "written-by-window-b-with-different-length".to_owned();
+
+        let files_a = Arc::clone(&files);
+        let runtime_a = Arc::clone(&runtime);
+        let barrier_a = Arc::clone(&barrier);
+        let path_a = grant_a.path.clone();
+        let grant_id_a = grant_a.grant_id.clone();
+        let text_a = payload_a.clone();
+        let task_a = tokio::spawn(async move {
+            barrier_a.wait().await;
+            save_text_with_grant_resolved(
+                &files_a,
+                &runtime_a,
+                "win-a",
+                &path_a,
+                &grant_id_a,
+                text_a,
+                "utf-8".to_owned(),
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let files_b = Arc::clone(&files);
+        let runtime_b = Arc::clone(&runtime);
+        let barrier_b = Arc::clone(&barrier);
+        let path_b = grant_b.path.clone();
+        let grant_id_b = grant_b.grant_id.clone();
+        let text_b = payload_b.clone();
+        let task_b = tokio::spawn(async move {
+            barrier_b.wait().await;
+            save_text_with_grant_resolved(
+                &files_b,
+                &runtime_b,
+                "win-b",
+                &path_b,
+                &grant_id_b,
+                text_b,
+                "utf-8".to_owned(),
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+
+        let (winner_payload, conflict_err, loser_owner, loser_path, loser_grant_id, loser_payload) =
+            match (res_a, res_b) {
+                (Ok(_), Err(err)) => (
+                    payload_a.as_str(),
+                    err,
+                    "win-b",
+                    grant_b.path.as_str(),
+                    grant_b.grant_id.as_str(),
+                    payload_b.as_str(),
+                ),
+                (Err(err), Ok(_)) => (
+                    payload_b.as_str(),
+                    err,
+                    "win-a",
+                    grant_a.path.as_str(),
+                    grant_a.grant_id.as_str(),
+                    payload_a.as_str(),
+                ),
+                (Ok(_), Ok(_)) => {
+                    panic!(
+                        "both concurrent saves with identical baseline succeeded without conflict"
+                    )
+                }
+                (Err(e1), Err(e2)) => {
+                    panic!("both concurrent saves failed: {e1:?} / {e2:?}")
+                }
+            };
+
+        assert_eq!(conflict_err.code, crate::error::codes::FILE_CONFLICT);
+        let current_stat = stat_file(&canonical).unwrap();
+        let details = conflict_err
+            .details
+            .as_ref()
+            .expect("FILE_CONFLICT must include latest stat details");
+        assert_eq!(details["exists"], true);
+        assert_eq!(details["size"], current_stat.size);
+        assert_eq!(details["modifiedAt"], current_stat.modified_at);
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), winner_payload);
+
+        // Retrying with force_overwrite = true succeeds and updates disk.
+        save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            loser_owner,
+            loser_path,
+            loser_grant_id,
+            loser_payload.to_owned(),
+            "utf-8".to_owned(),
+            Some(baseline),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), loser_payload);
+    }
+
+    #[tokio::test]
+    async fn concurrent_binary_saves_with_same_baseline_allow_first_and_reject_second_with_file_conflict(
+    ) {
+        use crate::files::{access::GrantSource, operations::stat_file, FileServices};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        let target = temp.path().join("shared.bin");
+        tokio::fs::write(&target, b"init").await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let initial_stat = stat_file(&canonical).unwrap();
+        let baseline = SaveBaseline {
+            modified_at_ms: initial_stat.modified_at,
+            size: initial_stat.size,
+        };
+
+        let grant_a = files
+            .access
+            .grant_existing("win-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = files
+            .access
+            .grant_existing("win-b", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let payload_a = b"binary-winner-a".to_vec();
+        let payload_b = b"binary-payload-from-window-b-longer".to_vec();
+
+        let files_a = Arc::clone(&files);
+        let runtime_a = Arc::clone(&runtime);
+        let barrier_a = Arc::clone(&barrier);
+        let grant_id_a = grant_a.grant_id.clone();
+        let bytes_a = payload_a.clone();
+        let task_a = tokio::spawn(async move {
+            barrier_a.wait().await;
+            save_binary_with_grant_resolved(
+                &files_a,
+                &runtime_a,
+                "win-a",
+                &grant_id_a,
+                &bytes_a,
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let files_b = Arc::clone(&files);
+        let runtime_b = Arc::clone(&runtime);
+        let barrier_b = Arc::clone(&barrier);
+        let grant_id_b = grant_b.grant_id.clone();
+        let bytes_b = payload_b.clone();
+        let task_b = tokio::spawn(async move {
+            barrier_b.wait().await;
+            save_binary_with_grant_resolved(
+                &files_b,
+                &runtime_b,
+                "win-b",
+                &grant_id_b,
+                &bytes_b,
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+
+        let (winner_bytes, conflict_err, loser_owner, loser_grant_id, loser_bytes) =
+            match (res_a, res_b) {
+                (Ok(_), Err(err)) => (
+                    payload_a.as_slice(),
+                    err,
+                    "win-b",
+                    grant_b.grant_id.as_str(),
+                    payload_b.as_slice(),
+                ),
+                (Err(err), Ok(_)) => (
+                    payload_b.as_slice(),
+                    err,
+                    "win-a",
+                    grant_a.grant_id.as_str(),
+                    payload_a.as_slice(),
+                ),
+                (Ok(_), Ok(_)) => {
+                    panic!("both concurrent binary saves with identical baseline succeeded")
+                }
+                (Err(e1), Err(e2)) => {
+                    panic!("both concurrent binary saves failed: {e1:?} / {e2:?}")
+                }
+            };
+
+        assert_eq!(conflict_err.code, crate::error::codes::FILE_CONFLICT);
+        let current_stat = stat_file(&canonical).unwrap();
+        let details = conflict_err
+            .details
+            .as_ref()
+            .expect("FILE_CONFLICT must include latest stat details");
+        assert_eq!(details["exists"], true);
+        assert_eq!(details["size"], current_stat.size);
+        assert_eq!(details["modifiedAt"], current_stat.modified_at);
+        assert_eq!(std::fs::read(&canonical).unwrap(), winner_bytes);
+
+        // Retrying with force_overwrite = true succeeds.
+        save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            loser_owner,
+            loser_grant_id,
+            loser_bytes,
+            Some(baseline),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&canonical).unwrap(), loser_bytes);
     }
 }
