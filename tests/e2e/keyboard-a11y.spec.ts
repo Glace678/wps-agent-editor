@@ -1059,6 +1059,8 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   await expect(wrapAroundItem).toHaveAttribute('aria-checked', 'false')
   await expect(wrapAroundItem.locator('svg')).toHaveCount(0)
   await page.keyboard.press('Escape')
+  await expect(wrapAroundItem).toBeHidden()
+  await expect(moreOptionsButton).toBeFocused()
 
   // 6. Focusing FindBar close button and pressing Enter closes FindBar.
   const closeFindButton = findRow.locator('button').last()
