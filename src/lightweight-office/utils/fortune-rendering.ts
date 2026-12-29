@@ -373,6 +373,10 @@ function withDarkCellPaint(
     }
 
     const previousFillStyle = context.fillStyle
+    if (!isWhiteCanvasColor(previousFillStyle)) {
+      originalFillRect.call(context, x, y, width, height)
+      return
+    }
     context.fillStyle = DARK_WORKSHEET_BACKGROUND
     try {
       originalFillRect.call(context, x, y, width, height)
@@ -538,6 +542,10 @@ function ensureWorksheetContextState(
           return
         }
         const previousFillStyle = this.fillStyle
+        if (!isWhiteCanvasColor(previousFillStyle)) {
+          state.originalFillRect.call(this, x, y, width, height)
+          return
+        }
         this.fillStyle = DARK_WORKSHEET_BACKGROUND
         try {
           state.originalFillRect.call(this, x, y, width, height)
