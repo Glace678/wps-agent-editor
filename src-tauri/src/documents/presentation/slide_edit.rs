@@ -66,6 +66,9 @@ fn is_slide_exclusive_relationship(relationship_type: &str) -> bool {
         "/oleObject",
         "/control",
         "/vmlDrawing",
+        "/package",
+        "/themeOverride",
+        "/tags",
     ];
     EXCLUSIVE_SUFFIXES
         .iter()
@@ -6842,6 +6845,382 @@ mod tests {
             .contains_key("ppt/drawings/vmlSharedByLayout.vml"));
         assert!(!ct.overrides.contains_key("ppt/drawings/vmlCycleA.vml"));
         assert!(!ct.overrides.contains_key("ppt/drawings/vmlCycleB.vml"));
+        assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn duplicate_then_delete_slide_clones_and_reclaims_package_theme_override_and_tags() {
+        const XLSX_CT: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        const THEME_OVERRIDE_CT: &str =
+            "application/vnd.openxmlformats-officedocument.themeOverride+xml";
+        const TAGS_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.tags+xml";
+
+        let shared_image = b"shared-png-bytes".to_vec();
+        let slide1_bytes = simple_slide_xml("Slide with package, themeOverride, and tags");
+        let xlsx_bytes = b"embedded-package-xlsx-bytes".to_vec();
+        let theme_override_bytes = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><a:themeOverride xmlns:a=\"{DRAWING_NS}\"/>"
+        )
+        .into_bytes();
+        let tags_bytes = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:tagLst xmlns:p=\"{PRESENTATION_NS}\"><p:tag name=\"k\" val=\"v\"/></p:tagLst>"
+        )
+        .into_bytes();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"png\" ContentType=\"image/png\"/>\
+<Default Extension=\"xlsx\" ContentType=\"{XLSX_CT}\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/theme/themeOverride1.xml\" ContentType=\"{THEME_OVERRIDE_CT}\"/>\
+<Override PartName=\"/ppt/tags/tag1.xml\" ContentType=\"{TAGS_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert("ppt/slides/slide1.xml".to_owned(), slide1_bytes.clone());
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/image\" Target=\"../media/image1.png\"/>\
+<Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/package\" Target=\"../embeddings/Microsoft_Excel_Worksheet1.xlsx\"/>\
+<Relationship Id=\"rId4\" Type=\"{OFFICE_RELATIONSHIPS_NS}/themeOverride\" Target=\"../theme/themeOverride1.xml\"/>\
+<Relationship Id=\"rId5\" Type=\"{OFFICE_RELATIONSHIPS_NS}/tags\" Target=\"../tags/tag1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert("ppt/media/image1.png".to_owned(), shared_image.clone());
+        entries.insert(
+            "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx".to_owned(),
+            xlsx_bytes.clone(),
+        );
+        entries.insert(
+            "ppt/theme/themeOverride1.xml".to_owned(),
+            theme_override_bytes.clone(),
+        );
+        entries.insert("ppt/tags/tag1.xml".to_owned(), tags_bytes.clone());
+
+        let original_part_names: std::collections::BTreeSet<String> =
+            entries.keys().cloned().collect();
+        let deck = zip_entries(entries);
+
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let dup_pkg = Package::open(&duplicated).unwrap();
+        let slides = slide_order(&dup_pkg).unwrap();
+        assert_eq!(
+            slides,
+            vec!["ppt/slides/slide1.xml", "ppt/slides/slide2.xml"]
+        );
+
+        let slide1_rels =
+            parse_relationships(dup_pkg.part("ppt/slides/_rels/slide1.xml.rels").unwrap()).unwrap();
+        let slide2_rels =
+            parse_relationships(dup_pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap()).unwrap();
+        let target_by_suffix = |rels: &[Relationship], suffix: &str| -> String {
+            rels.iter()
+                .find(|rel| rel.relationship_type.ends_with(suffix))
+                .map(|rel| rel.target.clone())
+                .unwrap()
+        };
+
+        assert_eq!(
+            target_by_suffix(&slide1_rels, "/package"),
+            "../embeddings/Microsoft_Excel_Worksheet1.xlsx"
+        );
+        assert_eq!(
+            target_by_suffix(&slide2_rels, "/package"),
+            "../embeddings/Microsoft_Excel_Worksheet1_wae1.xlsx"
+        );
+        assert_eq!(
+            target_by_suffix(&slide1_rels, "/themeOverride"),
+            "../theme/themeOverride1.xml"
+        );
+        assert_eq!(
+            target_by_suffix(&slide2_rels, "/themeOverride"),
+            "../theme/themeOverride1_wae1.xml"
+        );
+        assert_eq!(target_by_suffix(&slide1_rels, "/tags"), "../tags/tag1.xml");
+        assert_eq!(
+            target_by_suffix(&slide2_rels, "/tags"),
+            "../tags/tag1_wae1.xml"
+        );
+        assert_eq!(
+            target_by_suffix(&slide2_rels, "/image"),
+            "../media/image1.png"
+        );
+        assert!(!dup_pkg.contains("ppt/media/image1_wae1.png"));
+
+        assert_eq!(
+            dup_pkg
+                .part("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+                .unwrap(),
+            xlsx_bytes
+        );
+        assert_eq!(
+            dup_pkg
+                .part("ppt/embeddings/Microsoft_Excel_Worksheet1_wae1.xlsx")
+                .unwrap(),
+            xlsx_bytes
+        );
+        assert_eq!(
+            dup_pkg.part("ppt/theme/themeOverride1.xml").unwrap(),
+            theme_override_bytes
+        );
+        assert_eq!(
+            dup_pkg.part("ppt/theme/themeOverride1_wae1.xml").unwrap(),
+            theme_override_bytes
+        );
+        assert_eq!(dup_pkg.part("ppt/tags/tag1.xml").unwrap(), tags_bytes);
+        assert_eq!(dup_pkg.part("ppt/tags/tag1_wae1.xml").unwrap(), tags_bytes);
+
+        let dup_ct = parse_content_types(dup_pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+        assert_eq!(
+            dup_ct.for_part("ppt/embeddings/Microsoft_Excel_Worksheet1_wae1.xlsx"),
+            Some(XLSX_CT)
+        );
+        assert_eq!(
+            dup_ct.for_part("ppt/theme/themeOverride1_wae1.xml"),
+            Some(THEME_OVERRIDE_CT)
+        );
+        assert_eq!(dup_ct.for_part("ppt/tags/tag1_wae1.xml"), Some(TAGS_CT));
+        assert_no_dangling_internal_relationships(&duplicated);
+
+        let deleted = edit(
+            PresentationEditRequest {
+                data: duplicated,
+                operation: PresentationEditOperation::Delete { slide_index: 1 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let after_pkg = Package::open(&deleted).unwrap();
+        let after_part_names: std::collections::BTreeSet<String> =
+            after_pkg.active_names().map(ToOwned::to_owned).collect();
+        assert_eq!(
+            after_part_names, original_part_names,
+            "Deleting duplicated slide must reclaim cloned /package, /themeOverride, and /tags parts"
+        );
+
+        let after_ct = parse_content_types(after_pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+        for override_part in after_ct.overrides.keys() {
+            assert!(
+                after_pkg.contains(override_part),
+                "stale [Content_Types].xml override left behind for {override_part}"
+            );
+        }
+        assert_eq!(
+            after_pkg.part("ppt/slides/slide1.xml").unwrap(),
+            slide1_bytes
+        );
+        assert_eq!(
+            after_pkg
+                .part("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+                .unwrap(),
+            xlsx_bytes
+        );
+        assert_eq!(
+            after_pkg.part("ppt/theme/themeOverride1.xml").unwrap(),
+            theme_override_bytes
+        );
+        assert_eq!(after_pkg.part("ppt/tags/tag1.xml").unwrap(), tags_bytes);
+        assert_eq!(
+            after_pkg.part("ppt/media/image1.png").unwrap(),
+            shared_image
+        );
+        assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn delete_slide_preserves_shared_package_and_theme_override_referenced_by_another_slide() {
+        const XLSX_CT: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+        const THEME_OVERRIDE_CT: &str =
+            "application/vnd.openxmlformats-officedocument.themeOverride+xml";
+        const TAGS_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.tags+xml";
+
+        let xlsx_bytes = b"shared-legacy-package-xlsx".to_vec();
+        let theme_override_bytes = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><a:themeOverride xmlns:a=\"{DRAWING_NS}\"/>"
+        )
+        .into_bytes();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"xlsx\" ContentType=\"{XLSX_CT}\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/theme/themeOverride1.xml\" ContentType=\"{THEME_OVERRIDE_CT}\"/>\
+<Override PartName=\"/ppt/tags/tag1.xml\" ContentType=\"{TAGS_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/package\" Target=\"../embeddings/Microsoft_Excel_Worksheet1.xlsx\"/>\
+<Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/themeOverride\" Target=\"../theme/themeOverride1.xml\"/>\
+<Relationship Id=\"rId4\" Type=\"{OFFICE_RELATIONSHIPS_NS}/tags\" Target=\"../tags/tag1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            simple_slide_xml("Slide 2"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/package\" Target=\"../embeddings/Microsoft_Excel_Worksheet1.xlsx\"/>\
+<Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/themeOverride\" Target=\"../theme/themeOverride1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx".to_owned(),
+            xlsx_bytes.clone(),
+        );
+        entries.insert(
+            "ppt/theme/themeOverride1.xml".to_owned(),
+            theme_override_bytes.clone(),
+        );
+        entries.insert(
+            "ppt/tags/tag1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:tagLst xmlns:p=\"{PRESENTATION_NS}\"><p:tag name=\"only\" val=\"slide1\"/></p:tagLst>"
+            )
+            .into_bytes(),
+        );
+
+        let deck = zip_entries(entries);
+        let deleted = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Delete { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&deleted).unwrap();
+        assert_eq!(
+            pkg.part("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+                .unwrap(),
+            xlsx_bytes
+        );
+        assert_eq!(
+            pkg.part("ppt/theme/themeOverride1.xml").unwrap(),
+            theme_override_bytes
+        );
+        assert!(!pkg.contains("ppt/tags/tag1.xml"));
+
+        let ct = parse_content_types(pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+        assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
+        assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
         assert_no_dangling_internal_relationships(&deleted);
     }
 }
