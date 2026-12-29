@@ -96,7 +96,14 @@ export function maybeCheckpointDocumentJournal(state: OpenDocumentState): boolea
 }
 
 export function beginJournalBatch(state: OpenDocumentState): void {
-  state.journalCheckpointDeferDepth = (state.journalCheckpointDeferDepth ?? 0) + 1
+  const prevDepth = state.journalCheckpointDeferDepth ?? 0
+  state.journalCheckpointDeferDepth = prevDepth + 1
+  if (prevDepth === 0) {
+    state.journalBatchOperationOpen = false
+    state.journalBatchStartPosition = state.journalEnabled && typeof state.document.getJournal === 'function'
+      ? state.document.getJournal().position
+      : 0
+  }
 }
 
 export function endJournalBatch(state: OpenDocumentState): boolean {
@@ -105,28 +112,99 @@ export function endJournalBatch(state: OpenDocumentState): boolean {
     state.journalCheckpointDeferDepth = depth - 1
   }
   if ((state.journalCheckpointDeferDepth ?? 0) === 0) {
+    if (state.journalBatchOperationOpen) {
+      state.document.endOperation()
+      state.journalBatchOperationOpen = false
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
+    state.journalBatchStartPosition = undefined
     return maybeCheckpointDocumentJournal(state)
   }
   return false
+}
+
+export function undoJournalOperation(
+  state: OpenDocumentState,
+  options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean },
+): { batchRolledBack: boolean } {
+  if (!state.journalEnabled) {
+    throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+  }
+  let batchRolledBack = false
+  if (options?.rollbackActiveBatch && state.journalBatchOperationOpen) {
+    state.document.endOperation()
+    state.journalBatchOperationOpen = false
+    batchRolledBack = true
+  }
+  if (!state.document.canUndo()) {
+    throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
+  }
+  state.document.undo()
+  state.hasSelectableText = 'unknown'
+  state.selectableTextProbedThroughPage = 0
+  if (options?.discardRedo && typeof state.document.getJournal === 'function') {
+    state.maxJournalRedoPosition = state.document.getJournal().position
+  }
+  return { batchRolledBack }
+}
+
+export type PdfWritePermission = 'annotate' | 'edit' | 'assemble'
+
+const WRITE_PERMISSION_ERRORS: Record<PdfWritePermission, { code: string; message: string }> = {
+  annotate: {
+    code: 'annotation-denied',
+    message: 'This PDF does not permit annotation changes',
+  },
+  edit: {
+    code: 'edit-denied',
+    message: 'This PDF does not permit content modifications',
+  },
+  assemble: {
+    code: 'assemble-denied',
+    message: 'This PDF does not permit page assembly or structural changes',
+  },
 }
 
 export function withOperation(
   state: OpenDocumentState,
   name: string,
   operation: () => void,
+  requiredPermission: PdfWritePermission | readonly PdfWritePermission[] = 'annotate',
 ): void {
-  if (!state.journalEnabled || !state.document.hasPermission('annotate')) {
-    throw new PdfWorkerError('annotation-denied', 'This PDF does not permit annotation changes')
+  const required: readonly PdfWritePermission[] = Array.isArray(requiredPermission)
+    ? requiredPermission
+    : [requiredPermission]
+  if (required.length === 0) {
+    if (!state.journalEnabled) {
+      throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+    }
+  } else {
+    for (const permission of required) {
+      if (!state.journalEnabled || !state.document.hasPermission(permission)) {
+        const denied = WRITE_PERMISSION_ERRORS[permission]
+        throw new PdfWorkerError(denied.code, denied.message)
+      }
+    }
   }
-  const previousJournal = typeof state.document.getJournal === 'function'
+  const canReadJournal = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
+  const previousJournal = canReadJournal
     ? state.document.getJournal()
     : null
-  const previousPosition = previousJournal?.position ?? 0
-  const previousStepCount = previousJournal?.steps.length ?? 0
+  const previousPosition = previousJournal?.position ?? (state.journalBatchStartPosition ?? 0)
+  const previousStepCount = previousJournal?.steps.length ?? previousPosition
+  const inBatch = (state.journalCheckpointDeferDepth ?? 0) > 0
+  let openedBatchOperation = false
+  if (inBatch && !state.journalBatchOperationOpen) {
+    state.document.beginOperation('Agent batch')
+    state.journalBatchOperationOpen = true
+    openedBatchOperation = true
+  }
   state.document.beginOperation(name)
   try {
     operation()
     state.document.endOperation()
+    state.maxJournalRedoPosition = null
     state.hasSelectableText = 'unknown'
     state.selectableTextProbedThroughPage = 0
     if (previousPosition < previousStepCount) {
@@ -141,9 +219,13 @@ export function withOperation(
     }
   } catch (error) {
     state.document.abandonOperation()
+    if (openedBatchOperation && state.journalBatchOperationOpen) {
+      state.document.abandonOperation()
+      state.journalBatchOperationOpen = false
+    }
     state.hasSelectableText = 'unknown'
     state.selectableTextProbedThroughPage = 0
-    const currentStepCount = typeof state.document.getJournal === 'function'
+    const currentStepCount = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
       ? state.document.getJournal().steps.length
       : previousStepCount
     if (currentStepCount < previousStepCount) {
@@ -358,6 +440,18 @@ export function updateAnnotationGeometry(
   }
 }
 
+function resolveExistingTextAppearanceRotation(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfTextAnnotationRecord,
+): PdfTextAnnotationRecord {
+  if (record.appearanceRotation !== undefined) return record
+  const existing = readWaeRecord(page, pageIndex, annotation, false)
+  if (existing?.appearanceRotation === undefined) return record
+  return { ...record, appearanceRotation: existing.appearanceRotation }
+}
+
 export function upsertTextAnnotation(
   state: OpenDocumentState,
   record: PdfTextAnnotationRecord,
@@ -372,7 +466,8 @@ export function upsertTextAnnotation(
       const existing = findAnnotationOnPage(page, record.pageIndex, record.id)
       if (existing) {
         try {
-          applyTextAppearance(state, page, existing, record, fontData, auxFonts)
+          const resolved = resolveExistingTextAppearanceRotation(page, record.pageIndex, existing, record)
+          applyTextAppearance(state, page, existing, resolved, fontData, auxFonts)
         } finally {
           destroyObject(existing)
         }
@@ -395,7 +490,8 @@ export function upsertTextAnnotation(
   const located = findEditableAnnotation(state, record.id, record.pageIndex)
   if (located) {
     try {
-      applyTextAppearance(state, located.page, located.annotation, record, fontData, auxFonts)
+      const resolved = resolveExistingTextAppearanceRotation(located.page, located.pageIndex, located.annotation, record)
+      applyTextAppearance(state, located.page, located.annotation, resolved, fontData, auxFonts)
       return located.pageIndex
     } finally {
       destroyObject(located.annotation)
@@ -840,6 +936,9 @@ export function mergePdf(
   data: ArrayBuffer,
   insertAt?: number,
 ): void {
+  if (!state.document.hasPermission('assemble')) {
+    throw new PdfWorkerError('assemble-denied', 'This PDF does not allow assembling or merging pages')
+  }
   if (!(data instanceof ArrayBuffer) || data.byteLength === 0) {
     throw new PdfWorkerError('invalid-pdf', 'The PDF file to merge is empty or invalid')
   }
@@ -858,8 +957,18 @@ export function mergePdf(
     )
   }
   try {
-    if (sourceDoc.needsPassword()) {
+    const needsPassword = sourceDoc.needsPassword()
+    const encryption = needsPassword
+      ? undefined
+      : sourceDoc.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+    if (needsPassword || (encryption && encryption !== 'none')) {
       throw new PdfWorkerError('password-required', 'Encrypted PDFs cannot be merged directly')
+    }
+    if (!sourceDoc.hasPermission('copy') || !sourceDoc.hasPermission('assemble')) {
+      throw new PdfWorkerError(
+        'copy-not-permitted',
+        'This PDF does not allow copying or assembling pages for merge',
+      )
     }
     const sourceCount = sourceDoc.countPages()
     if (sourceCount <= 0) {

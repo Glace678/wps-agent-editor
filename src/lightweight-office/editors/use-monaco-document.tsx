@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
-import * as monaco from 'monaco-editor'
+import * as monaco from '../utils/monaco-core'
+import '../utils/monaco-contrib'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
 import { pathKey } from '@/lib/path'
@@ -23,6 +24,7 @@ import { CODE_FONT_LINE_HEIGHT_RATIO, decodeSource, getDarkTheme } from '../util
 import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
+import { ensureMonacoLanguage } from '../utils/monaco-languages'
 import type { FileBaselineStat } from '../utils/save-conflict'
 import type { CodeCommand } from './CodeEditor'
 
@@ -601,6 +603,15 @@ export function registerMonacoDocumentActions(
   return descriptors.map((descriptor) => editor.addAction(descriptor))
 }
 
+export function readMonacoAlternativeVersionId(
+  model: monaco.editor.ITextModel | null | undefined,
+): number | null {
+  if (!model || model.isDisposed()) return null
+  return typeof model.getAlternativeVersionId === 'function'
+    ? model.getAlternativeVersionId()
+    : null
+}
+
 interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
   editorHostRef: React.RefObject<HTMLDivElement>
   language: CodeLanguageDefinition|null
@@ -611,9 +622,11 @@ interface MonacoDocumentOptions extends MonacoDocumentActionHandlers {
   nonUtf8Ref: React.MutableRefObject<boolean>
   baselineStatRef: React.MutableRefObject<FileBaselineStat | null>
   suppressDirtyRef: React.MutableRefObject<boolean>
+  savedAlternativeVersionIdRef: React.MutableRefObject<number | null>
   editorRef: React.MutableRefObject<monaco.editor.IStandaloneCodeEditor | null>
   decorationsRef: React.MutableRefObject<monaco.editor.IEditorDecorationsCollection | null>
   onDirtyRef: React.MutableRefObject<() => void>
+  onDirtyChangeRef?: React.MutableRefObject<((dirty: boolean) => void) | undefined>
   setCursor: React.Dispatch<React.SetStateAction<{ line: number; column: number; }>>
   setContextMenu: React.Dispatch<React.SetStateAction<{ x: number; y: number; } | null>>
   debuggable: boolean
@@ -692,8 +705,8 @@ export function installMonacoWheelZoom(
 
 export function useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
-    baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
+    baselineStatRef, suppressDirtyRef, savedAlternativeVersionIdRef, editorRef,
+    decorationsRef, onDirtyRef, onDirtyChangeRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
 }: MonacoDocumentOptions) {
@@ -738,10 +751,15 @@ export function useMonacoDocument({
       releasedModel = true
       const currentModel = retainedModel
       retainedModel = null
+      const currentVersionId = readMonacoAlternativeVersionId(currentModel)
+      const isDirtyAtRelease =
+        savedAlternativeVersionIdRef.current !== null && currentVersionId !== null
+          ? currentVersionId !== savedAlternativeVersionIdRef.current
+          : dirtyDuringMount
       releaseManagedMonacoModel({
         model: currentModel,
         cacheKey,
-        dirty: dirtyDuringMount,
+        dirty: isDirtyAtRelease,
         nonUtf8: nonUtf8Ref.current,
         stat: loadedStat,
         bytes: loadedBytes,
@@ -761,11 +779,17 @@ export function useMonacoDocument({
     const mount = async () => {
       setLoadState('loading')
       try {
+        const languagePromise = ensureMonacoLanguage(language.language)
         let model: monaco.editor.ITextModel | null = null
         const cached = cachedCodeModels.get(cacheKey)
         if (cached && !cached.model.isDisposed()) {
-          const stat = await tryStatCodeFile(filePath)
-          if (cancelled) return
+          const [stat, resolvedLanguage] = await Promise.all([
+            tryStatCodeFile(filePath),
+            languagePromise,
+          ])
+          if (cancelled) {
+            return
+          }
           // Re-verify cache membership and non-disposal after awaiting stat in
           // case tab close/save evicted and disposed this model mid-flight.
           if (
@@ -778,7 +802,7 @@ export function useMonacoDocument({
             removeCachedCodeModelEntry(cacheKey, false)
             model = cached.model
             retainModel(model)
-            monaco.editor.setModelLanguage(model, language.language)
+            monaco.editor.setModelLanguage(model, resolvedLanguage)
             nonUtf8Ref.current = cached.nonUtf8
             loadedStat = stat
             loadedBytes = cached.bytes
@@ -794,27 +818,36 @@ export function useMonacoDocument({
           if (existing && !existing.isDisposed()) {
             model = existing
             retainModel(model)
-            monaco.editor.setModelLanguage(model, language.language)
             nonUtf8Ref.current = false
             loadedBytes = model.getValueLength()
-            loadedStat = await tryStatCodeFile(filePath)
+            const [stat, resolvedLanguage] = await Promise.all([
+              tryStatCodeFile(filePath),
+              languagePromise,
+            ])
             if (cancelled) {
               releaseModel()
               return
             }
+            monaco.editor.setModelLanguage(model, resolvedLanguage)
+            loadedStat = stat
           } else {
             const statPromise = tryStatCodeFile(filePath)
-            const bytes = await readFileBytes(filePath)
-            if (cancelled) return
+            const [bytes, resolvedLanguage] = await Promise.all([
+              readFileBytes(filePath),
+              languagePromise,
+            ])
+            if (cancelled) {
+              return
+            }
             // Detect non-UTF-8 content so we can fail closed on save instead of
             // silently corrupting the file by re-encoding it as UTF-8.
             nonUtf8Ref.current = !isValidUtf8Bytes(bytes)
             const raced = monaco.editor.getModel(uri)
             if (raced && !raced.isDisposed()) {
               model = raced
-              monaco.editor.setModelLanguage(model, language.language)
+              monaco.editor.setModelLanguage(model, resolvedLanguage)
             } else {
-              model = monaco.editor.createModel(decodeSource(bytes), language.language, uri)
+              model = monaco.editor.createModel(decodeSource(bytes), resolvedLanguage, uri)
             }
             retainModel(model)
             loadedBytes = bytes.byteLength
@@ -832,6 +865,8 @@ export function useMonacoDocument({
 
         modelRef.current = model
         baselineStatRef.current = loadedStat
+        savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
+        dirtyDuringMount = false
         documentBridge.setPlainText(model.getValue(), filePath, 'system')
         const currentFontSize = fontSizeRef.current
         const initialAnimationOptions = resolveMonacoAnimationOptions({
@@ -878,6 +913,30 @@ export function useMonacoDocument({
           },
           setPosition: (position) => editor?.setPosition(position),
           revealPositionInCenter: (position) => editor?.revealPositionInCenter(position),
+          pushUndoStop: () => {
+            model.pushStackElement()
+          },
+          getAlternativeVersionId: () => model.getAlternativeVersionId(),
+          undo: () => {
+            editor?.trigger('agent-rollback', 'undo', null)
+          },
+          captureHistorySnapshot: () => {
+            const service = (model as unknown as {
+              _undoRedoService?: { createSnapshot?: (resource: unknown) => unknown }
+            })._undoRedoService
+            return typeof service?.createSnapshot === 'function'
+              ? service.createSnapshot(model.uri)
+              : null
+          },
+          truncateRedoToSnapshot: (snapshot) => {
+            if (!snapshot) return false
+            const service = (model as unknown as {
+              _undoRedoService?: { restoreSnapshot?: (snap: unknown) => void }
+            })._undoRedoService
+            if (typeof service?.restoreSnapshot !== 'function') return false
+            service.restoreSnapshot(snapshot)
+            return true
+          },
         }, filePath)
         decorationsRef.current = editor.createDecorationsCollection([])
         disposables.push(installFixedVerticalScrollbar(editor, host))
@@ -887,9 +946,15 @@ export function useMonacoDocument({
         disposables.push(
           editor.onDidChangeModelContent(() => {
             if (suppressDirtyRef.current) return
-            dirtyDuringMount = true
+            const currentVersionId = readMonacoAlternativeVersionId(model)
+            const nextDirty =
+              savedAlternativeVersionIdRef.current !== null && currentVersionId !== null
+                ? currentVersionId !== savedAlternativeVersionIdRef.current
+                : true
+            dirtyDuringMount = nextDirty
             documentBridge.setPlainText(model.getValue(), filePath)
-            onDirtyRef.current()
+            if (onDirtyChangeRef?.current) onDirtyChangeRef.current(nextDirty)
+            else if (nextDirty) onDirtyRef.current()
           }),
           editor.onDidChangeCursorPosition((event) => {
             setCursor({ line: event.position.lineNumber, column: event.position.column })

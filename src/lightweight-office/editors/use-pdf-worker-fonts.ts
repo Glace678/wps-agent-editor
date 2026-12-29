@@ -86,28 +86,16 @@ export type WithWorkerBatchTextFonts = <T>(
 export function createPdfWorkerTextFontHelpers(
   withWorkerFont: WorkerFontTransfer,
   collectAuxFonts: (record: PdfTextAnnotationRecord) => PdfFontDescriptor[],
-  preloadFont?: (fontId: string) => Promise<unknown>,
 ): {
   withWorkerTextFonts: WithWorkerTextFonts
   withWorkerBatchTextFonts: WithWorkerBatchTextFonts
 } {
-  const preloadNonBuiltin = async (fontIds: readonly string[]): Promise<void> => {
-    if (!preloadFont) return
-    const toPreload = fontIds.filter((fontId) => !fontId.startsWith('builtin:'))
-    if (toPreload.length > 1) {
-      await Promise.allSettled(toPreload.map((fontId) => preloadFont(fontId)))
-    }
-  }
-
   const withWorkerTextFonts: WithWorkerTextFonts = async (owner, record, apply) => {
     if (!record.text) {
       return apply(undefined, undefined)
     }
     const extras = collectAuxFonts(record)
     const allFontIds = [record.font.fontId, ...extras.map((item) => item.fontId)]
-    // Pre-fetch primary + auxiliary system fonts concurrently into the shared LRU
-    // before handing off to per-worker installation tracking.
-    await preloadNonBuiltin(allFontIds)
     return withWorkerFont.withFonts(owner, allFontIds, (bytesByFontId) => {
       const primaryBytes = bytesByFontId.get(record.font.fontId)
       if (extras.length === 0) return apply(primaryBytes)
@@ -135,7 +123,6 @@ export function createPdfWorkerTextFontHelpers(
     if (allFontIds.length === 0) {
       return apply(new Map(), auxDescriptorsByRecord)
     }
-    await preloadNonBuiltin(allFontIds)
     return withWorkerFont.withFonts(owner, allFontIds, (bytesByFontId) => (
       apply(bytesByFontId, auxDescriptorsByRecord)
     ))
@@ -192,7 +179,7 @@ export function usePdfWorkerFonts(eligibleFontFaces: SystemFontFace[]) {
   }, [eligibleFontFaces, selectFontFace])
 
   const { withWorkerTextFonts, withWorkerBatchTextFonts } = useMemo(
-    () => createPdfWorkerTextFontHelpers(withWorkerFont, collectAuxFonts, readCachedSystemFont),
+    () => createPdfWorkerTextFontHelpers(withWorkerFont, collectAuxFonts),
     [collectAuxFonts, withWorkerFont],
   )
 

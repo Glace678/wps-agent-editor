@@ -3,6 +3,7 @@ import { X, ChevronUp, ChevronDown } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+import { isImeComposing } from '@/lib/ime'
 
 export interface WordInsertTableDialogProps {
   open: boolean
@@ -288,7 +289,7 @@ export function WordInsertTableDialog({ open, onClose, onInsert }: WordInsertTab
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+    if (isImeComposing(e)) return
     if (e.key === 'Enter') {
       if (e.target instanceof Element && e.target.closest('button')) return
       e.preventDefault()
