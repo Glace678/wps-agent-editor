@@ -5,19 +5,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Per-`(provider_id, api, model, credential_fingerprint)` bitmask of optional
-/// request features that a remote gateway rejected with HTTP 400, cached in
-/// memory with a bounded LRU and per-flag TTL so subsequent turns skip rejected
-/// fields without permanently disabling features or leaking across accounts.
-const FEAT_STREAM_OPTIONS: u32 = 1 << 0;
-const FEAT_REASONING_EFFORT: u32 = 1 << 1;
+/// Per-`(provider_id, protocol, api, model, credential_fingerprint)` bitmask of
+/// optional request features that a remote gateway rejected with HTTP 400,
+/// cached in memory with a bounded LRU and per-flag TTL so subsequent turns
+/// skip rejected fields without permanently disabling features or leaking
+/// across accounts or protocol switches.
+pub(super) const FEAT_STREAM_OPTIONS: u32 = 1 << 0;
+pub(super) const FEAT_REASONING_EFFORT: u32 = 1 << 1;
 pub(super) const FEAT_THINKING: u32 = 1 << 2;
 const FEAT_ENABLE_THINKING: u32 = 1 << 3;
 const FEAT_REASONING_OBJECT: u32 = 1 << 4;
 const FEAT_PROMPT_CACHE_KEY: u32 = 1 << 5;
 pub(super) const FEAT_CACHE_CONTROL: u32 = 1 << 6;
-const FEAT_DEVELOPER_ROLE: u32 = 1 << 7;
-const FEAT_OUTPUT_CONFIG: u32 = 1 << 8;
+pub(super) const FEAT_DEVELOPER_ROLE: u32 = 1 << 7;
+pub(super) const FEAT_OUTPUT_CONFIG: u32 = 1 << 8;
 const FEAT_REASONING_CONTENT: u32 = 1 << 9;
 pub(super) const MAX_UNSUPPORTED_FEATURE_CACHE_ENTRIES: usize = 256;
 pub(super) const UNSUPPORTED_FEATURE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -34,6 +35,7 @@ const RFC3986_UNRESERVED_ENCODE_SET: &percent_encoding::AsciiSet =
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct UnsupportedFeatureKey {
     pub(super) provider_id: String,
+    pub(super) protocol: ProviderProtocol,
     pub(super) api: String,
     pub(super) model: String,
     pub(super) credential_fingerprint: String,
@@ -195,6 +197,7 @@ pub(super) fn unsupported_feature_cache_key(
 ) -> UnsupportedFeatureKey {
     UnsupportedFeatureKey {
         provider_id: provider.id.clone(),
+        protocol: provider.protocol.clone(),
         api: provider.api.clone(),
         model: model.to_owned(),
         credential_fingerprint: credential_fingerprint.to_owned(),
@@ -231,7 +234,7 @@ pub(super) fn record_unsupported_features(
 }
 
 /// Clears all cached unsupported-feature downgrade flags for `provider_id`.
-/// Called when credentials for a provider are updated or removed.
+/// Called when credentials or custom provider definitions are updated or removed.
 pub(crate) fn invalidate_unsupported_features_for_provider(provider_id: &str) {
     unsupported_features_cache()
         .lock()
@@ -456,7 +459,7 @@ pub(super) async fn complete_openai(
             let usage = openai_usage(value.get("usage"));
             (text, reasoning_content, usage)
         }
-        ProviderPayload::Events(events) => parse_openai_events(events)?,
+        ProviderPayload::Events { events, saw_done } => parse_openai_events(events, saw_done)?,
     };
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
@@ -535,28 +538,30 @@ fn openai_outbound_messages(
     }
 
     if openrouter_cache {
-        // Cache the static system prefix when large enough to cross Anthropic's
-        // minimum threshold, plus a rolling tail over the last 2 non-system turns.
-        let system_tokens: usize = messages
-            .iter()
-            .filter(|m| m.role == "system")
-            .map(|m| estimate_tokens(&m.content))
-            .sum();
-        if system_tokens >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
-            if let Some(block) = outbound
-                .iter_mut()
-                .rev()
-                .filter(|entry| entry["role"] == "system")
-                .find_map(|entry| {
-                    entry["content"].as_array_mut().and_then(|blocks| {
-                        blocks
-                            .iter_mut()
-                            .rev()
-                            .find(|block| is_cache_control_eligible_block(block))
-                    })
-                })
+        // Anchor a single breakpoint on the first static system message where
+        // cumulative tokens reach Anthropic's minimum cache threshold, matching
+        // `anthropic_request_body_with_flags`, so trailing synthesis or
+        // continuation system messages do not shift the cached prefix.
+        let mut cumulative_system_tokens = 0usize;
+        for (message, entry) in messages.iter().zip(outbound.iter_mut()) {
+            if message.role != "system"
+                || entry["role"] != "system"
+                || message.content.trim().is_empty()
             {
+                continue;
+            }
+            cumulative_system_tokens =
+                cumulative_system_tokens.saturating_add(estimate_tokens(&message.content));
+            if cumulative_system_tokens < ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS {
+                continue;
+            }
+            if let Some(block) = entry["content"].as_array_mut().and_then(|blocks| {
+                blocks
+                    .iter_mut()
+                    .find(|block| is_cache_control_eligible_block(block))
+            }) {
                 block["cache_control"] = ephemeral_cache_control();
+                break;
             }
         }
         let non_system_indices = outbound
@@ -631,7 +636,10 @@ pub(super) fn anthropic_request_body_with_flags(
         system_blocks.push(block);
     }
     let mut conversation: Vec<Value> = Vec::new();
-    for message in messages.iter().filter(|message| message.role != "system") {
+    for message in messages
+        .iter()
+        .filter(|message| message.role != "system" && !message.content.trim().is_empty())
+    {
         let role = if message.role == "assistant" {
             "assistant"
         } else {
@@ -763,7 +771,7 @@ pub(super) async fn complete_anthropic(
             let usage = anthropic_usage(value.get("usage"));
             (text, usage)
         }
-        ProviderPayload::Events(events) => parse_anthropic_events(events)?,
+        ProviderPayload::Events { events, .. } => parse_anthropic_events(events)?,
     };
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
@@ -941,7 +949,7 @@ pub(super) async fn complete_google(
             }
             (text, usage)
         }
-        ProviderPayload::Events(events) => parse_google_events(events)?,
+        ProviderPayload::Events { events, .. } => parse_google_events(events)?,
     };
     validate_response_text(&text)?;
     Ok(ProviderCompletion {
@@ -1183,6 +1191,7 @@ fn google_thinking_config(reasoning: &Option<Value>) -> Option<Value> {
         })),
         "effort" => {
             let level = match valid_effort(value)? {
+                "none" => return Some(json!({ "thinkingBudget": 0 })),
                 "minimal" => "minimal",
                 "low" => "low",
                 "medium" => "medium",
@@ -1260,8 +1269,9 @@ impl RejectedFeatures {
 }
 
 /// Returns `true` when an HTTP 400 error mentioning `cache_control` reflects a
-/// per-request shape error (empty text block or block-count/breakpoint limit)
-/// rather than a gateway that does not support `cache_control` at all.
+/// per-request shape or placement error (empty text block, block-count/breakpoint
+/// limit, or disallowed block placement such as on thinking blocks) rather than
+/// a gateway that does not support `cache_control` at all.
 fn is_transient_cache_control_error(lower: &str) -> bool {
     let is_empty_block = lower.contains("empty text")
         || lower.contains("empty content")
@@ -1277,7 +1287,123 @@ fn is_transient_cache_control_error(lower: &str) -> bool {
         || lower.contains("breakpoint")
         || (lower.contains("exceed") && lower.contains("block"))
         || (lower.contains("limit") && lower.contains("block"));
-    is_empty_block || is_block_limit
+    let is_block_placement = lower.contains("cannot be set on")
+        || lower.contains("cannot be set for")
+        || lower.contains("cannot be applied to")
+        || lower.contains("not allowed on")
+        || lower.contains("not supported on")
+        || lower.contains("cannot have cache_control")
+        || lower.contains("only allowed on")
+        || lower.contains("only valid on")
+        || lower.contains("must be placed on")
+        || lower.contains("invalid block")
+        || lower.contains("thinking block")
+        || lower.contains("redacted_thinking");
+    is_empty_block || is_block_limit || is_block_placement
+}
+
+/// Returns `true` when an HTTP 400 message describes a per-request parameter
+/// value constraint or block-shape validation error rather than a gateway that
+/// permanently lacks support for the feature.
+fn is_request_constraint_error(lower: &str) -> bool {
+    lower.contains("budget_tokens")
+        || lower.contains("max_tokens")
+        || lower.contains("must be greater than")
+        || lower.contains("must be less than")
+        || lower.contains("must be at least")
+        || lower.contains("must be at most")
+        || lower.contains("must be between")
+        || lower.contains("should be greater than")
+        || lower.contains("should be less than")
+        || lower.contains("cannot be greater than")
+        || lower.contains("cannot be less than")
+        || lower.contains("cannot exceed")
+        || lower.contains("cannot be set on")
+        || lower.contains("cannot be set for")
+        || lower.contains("cannot be applied to")
+        || lower.contains("not allowed on")
+        || lower.contains("not supported on")
+        || lower.contains("out of range")
+        || lower.contains("when thinking is enabled")
+        || lower.contains("while thinking is enabled")
+        || lower.contains("invalid block")
+        || lower.contains("thinking block")
+        || lower.contains("redacted_thinking")
+        || lower.contains("must start with")
+}
+
+/// Returns `true` when an HTTP 400 message explicitly signals an unsupported or
+/// unrecognized request field/parameter rather than a bare substring mention.
+fn has_unsupported_feature_signal(lower: &str) -> bool {
+    lower.contains("unknown field")
+        || lower.contains("unknown parameter")
+        || lower.contains("unknown property")
+        || lower.contains("unknown key")
+        || lower.contains("unknown argument")
+        || lower.contains("unknown option")
+        || lower.contains("unrecognized field")
+        || lower.contains("unrecognized parameter")
+        || lower.contains("unrecognized request argument")
+        || lower.contains("unrecognized key")
+        || lower.contains("unrecognized property")
+        || lower.contains("unexpected field")
+        || lower.contains("unexpected parameter")
+        || lower.contains("unexpected keyword argument")
+        || lower.contains("unexpected property")
+        || lower.contains("unexpected key")
+        || lower.contains("unsupported parameter")
+        || lower.contains("unsupported field")
+        || lower.contains("unsupported property")
+        || lower.contains("unsupported option")
+        || lower.contains("unsupported feature")
+        || lower.contains("unsupported role")
+        || lower.contains("is not supported")
+        || lower.contains("not supported")
+        || lower.contains("does not support")
+        || lower.contains("doesn't support")
+        || lower.contains("extra inputs are not permitted")
+        || lower.contains("extra fields not permitted")
+        || lower.contains("additional properties are not allowed")
+        || lower.contains("additionalproperties")
+        || lower.contains("no such field")
+        || lower.contains("not a valid parameter")
+}
+
+/// Returns `true` when an HTTP 400 message signals that a message role (such as
+/// `"developer"`) is not accepted by the gateway.
+fn has_unsupported_role_signal(lower: &str) -> bool {
+    has_unsupported_feature_signal(lower)
+        || lower.contains("invalid role")
+        || lower.contains("unknown role")
+        || lower.contains("not a valid role")
+        || lower.contains("role must be one of")
+        || lower.contains("is not one of")
+}
+
+/// Returns `true` when `ident` appears in `lower` as a standalone identifier
+/// (not immediately preceded or followed by an ASCII alphanumeric or `_`),
+/// preventing `reasoning_effort`/`reasoning_content` from matching `reasoning`
+/// or `enable_thinking`/`thinking_budget` from matching `thinking`.
+fn mentions_identifier(lower: &str, ident: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(ident) {
+        let idx = start + rel;
+        let end = idx + ident.len();
+        let prev_is_ident = idx > 0 && {
+            let b = bytes[idx - 1];
+            b.is_ascii_alphanumeric() || b == b'_'
+        };
+        let next_is_ident = end < bytes.len() && {
+            let b = bytes[end];
+            b.is_ascii_alphanumeric() || b == b'_'
+        };
+        if !prev_is_ident && !next_is_ident {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 pub(super) fn detect_rejected_openai_features(
@@ -1291,25 +1417,38 @@ pub(super) fn detect_rejected_openai_features(
     let lower = error.message.to_ascii_lowercase();
     let mut persistent = 0u32;
     let mut transient = 0u32;
+    let is_constraint = is_request_constraint_error(&lower);
+    let can_persist = !is_constraint && has_unsupported_feature_signal(&lower);
 
-    if body.get("stream_options").is_some() && lower.contains("stream_options") {
+    if can_persist
+        && body.get("stream_options").is_some()
+        && mentions_identifier(&lower, "stream_options")
+    {
         persistent |= FEAT_STREAM_OPTIONS;
     }
-    if body.get("reasoning_effort").is_some() && lower.contains("reasoning_effort") {
+    if can_persist
+        && body.get("reasoning_effort").is_some()
+        && mentions_identifier(&lower, "reasoning_effort")
+    {
         persistent |= FEAT_REASONING_EFFORT;
     }
-    if (body.get("enable_thinking").is_some() || body.get("thinking_budget").is_some())
-        && (lower.contains("enable_thinking") || lower.contains("thinking_budget"))
+    if can_persist
+        && (body.get("enable_thinking").is_some() || body.get("thinking_budget").is_some())
+        && (mentions_identifier(&lower, "enable_thinking")
+            || mentions_identifier(&lower, "thinking_budget"))
     {
         persistent |= FEAT_ENABLE_THINKING;
     }
-    if body.get("thinking").is_some() && lower.contains("thinking") {
+    if can_persist && body.get("thinking").is_some() && mentions_identifier(&lower, "thinking") {
         persistent |= FEAT_THINKING;
     }
-    if body.get("reasoning").is_some() && lower.contains("reasoning") {
+    if can_persist && body.get("reasoning").is_some() && mentions_identifier(&lower, "reasoning") {
         persistent |= FEAT_REASONING_OBJECT;
     }
-    if body.get("prompt_cache_key").is_some() && lower.contains("prompt_cache_key") {
+    if can_persist
+        && body.get("prompt_cache_key").is_some()
+        && mentions_identifier(&lower, "prompt_cache_key")
+    {
         persistent |= FEAT_PROMPT_CACHE_KEY;
     }
     let has_cache_control = body["messages"].as_array().is_some_and(|msgs| {
@@ -1319,23 +1458,27 @@ pub(super) fn detect_rejected_openai_features(
                 .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
         })
     });
-    if has_cache_control && lower.contains("cache_control") {
+    if has_cache_control && mentions_identifier(&lower, "cache_control") {
         if is_transient_cache_control_error(&lower) {
             transient |= FEAT_CACHE_CONTROL;
-        } else {
+        } else if can_persist {
             persistent |= FEAT_CACHE_CONTROL;
         }
     }
     let has_developer = body["messages"]
         .as_array()
         .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "developer"));
-    if has_developer && lower.contains("developer") {
+    if !is_constraint
+        && has_developer
+        && mentions_identifier(&lower, "developer")
+        && has_unsupported_role_signal(&lower)
+    {
         persistent |= FEAT_DEVELOPER_ROLE;
     }
     let has_reasoning_content = body["messages"]
         .as_array()
         .is_some_and(|msgs| msgs.iter().any(|m| m.get("reasoning_content").is_some()));
-    if has_reasoning_content && lower.contains("reasoning_content") {
+    if can_persist && has_reasoning_content && mentions_identifier(&lower, "reasoning_content") {
         persistent |= FEAT_REASONING_CONTENT;
     }
 
@@ -1356,6 +1499,8 @@ pub(super) fn detect_rejected_anthropic_features(
     let lower = error.message.to_ascii_lowercase();
     let mut persistent = 0u32;
     let mut transient = 0u32;
+    let is_constraint = is_request_constraint_error(&lower);
+    let can_persist = !is_constraint && has_unsupported_feature_signal(&lower);
 
     let has_cache_control = body
         .get("system")
@@ -1368,24 +1513,189 @@ pub(super) fn detect_rejected_anthropic_features(
                     .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
             })
         });
-    if has_cache_control && lower.contains("cache_control") {
+    if has_cache_control && mentions_identifier(&lower, "cache_control") {
         if is_transient_cache_control_error(&lower) {
             transient |= FEAT_CACHE_CONTROL;
-        } else {
+        } else if can_persist {
             persistent |= FEAT_CACHE_CONTROL;
         }
     }
-    if body.get("output_config").is_some()
-        && (lower.contains("output_config") || lower.contains("effort"))
+    if can_persist
+        && body.get("output_config").is_some()
+        && (mentions_identifier(&lower, "output_config") || mentions_identifier(&lower, "effort"))
     {
         persistent |= FEAT_OUTPUT_CONFIG;
     }
-    if body.get("thinking").is_some() && lower.contains("thinking") {
+    if can_persist && body.get("thinking").is_some() && mentions_identifier(&lower, "thinking") {
         persistent |= FEAT_THINKING;
     }
     RejectedFeatures {
         persistent: persistent & !already_disabled,
         transient: transient & !already_disabled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn openrouter_provider() -> ResolvedProvider {
+        ResolvedProvider {
+            id: "openrouter".into(),
+            api: "https://openrouter.ai/api/v1".into(),
+            protocol: ProviderProtocol::OpenaiCompatible,
+            is_local: false,
+        }
+    }
+
+    fn system_cache_control_indices(body: &Value) -> Vec<usize> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let is_system = entry["role"] == "system";
+                let has_cache = entry["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()));
+                (is_system && has_cache).then_some(idx)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn openrouter_system_breakpoint_stays_anchored_when_synthesis_or_continuation_added() {
+        let openrouter = openrouter_provider();
+        let doc_protocol = "Document protocol rule. ".repeat(90);
+        let agent_prompt = "Role-specific analysis guidance. ".repeat(90);
+        let synthesis_directive =
+            "This is a synthesis pass. Return prose only and do not emit any tool block.";
+        let continuation_directive =
+            "Continue from the prior tool output without repeating completed sections.";
+
+        let work_messages = vec![
+            ProviderMessage::new("system", doc_protocol.clone()),
+            ProviderMessage::new("system", agent_prompt.clone()),
+            ProviderMessage::new("user", "draft section 1"),
+            ProviderMessage::new("assistant", "drafted"),
+            ProviderMessage::new("user", "refine section 1"),
+        ];
+        let synthesis_messages = vec![
+            ProviderMessage::new("system", doc_protocol.clone()),
+            ProviderMessage::new("system", agent_prompt.clone()),
+            ProviderMessage::new("system", synthesis_directive),
+            ProviderMessage::new("user", "synthesize contributions"),
+        ];
+        let continuation_messages = vec![
+            ProviderMessage::new("system", doc_protocol),
+            ProviderMessage::new("system", agent_prompt),
+            ProviderMessage::new("system", continuation_directive),
+            ProviderMessage::new("user", "continue drafting"),
+        ];
+
+        let work_body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &work_messages,
+            "conv-or-1",
+            0,
+        );
+        let synthesis_body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &synthesis_messages,
+            "conv-or-1",
+            0,
+        );
+        let continuation_body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &continuation_messages,
+            "conv-or-1",
+            0,
+        );
+
+        assert_eq!(system_cache_control_indices(&work_body), vec![1]);
+        assert_eq!(system_cache_control_indices(&synthesis_body), vec![1]);
+        assert_eq!(system_cache_control_indices(&continuation_body), vec![1]);
+
+        let work_out = work_body["messages"].as_array().unwrap();
+        let synthesis_out = synthesis_body["messages"].as_array().unwrap();
+        let continuation_out = continuation_body["messages"].as_array().unwrap();
+        assert_eq!(work_out[0], synthesis_out[0]);
+        assert_eq!(work_out[1], synthesis_out[1]);
+        assert_eq!(work_out[0], continuation_out[0]);
+        assert_eq!(work_out[1], continuation_out[1]);
+        assert!(synthesis_out[2]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert!(continuation_out[2]["content"][0]
+            .get("cache_control")
+            .is_none());
+
+        // Rolling 2-turn conversation tail breakpoints remain intact.
+        assert!(work_out[2]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            work_out[3]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(
+            work_out[4]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+
+    #[test]
+    fn openrouter_system_breakpoint_places_marker_on_trailing_message_when_it_crosses_threshold() {
+        let openrouter = openrouter_provider();
+        let short_prefix = "Short static instruction. ".repeat(40);
+        let trailing_crossing = "Extended system policy rule. ".repeat(140);
+
+        let messages = vec![
+            ProviderMessage::new("system", short_prefix),
+            ProviderMessage::new("system", "   \n\t "),
+            ProviderMessage::new("system", trailing_crossing),
+            ProviderMessage::new("user", "hello"),
+        ];
+
+        let body = openai_request_body(
+            &openrouter,
+            "anthropic/claude-sonnet-4.6",
+            &None,
+            &messages,
+            "conv-or-2",
+            0,
+        );
+        assert_eq!(system_cache_control_indices(&body), vec![2]);
+        let out = body["messages"].as_array().unwrap();
+        assert!(out[0]["content"][0].get("cache_control").is_none());
+        assert!(out[1]["content"][0].get("cache_control").is_none());
+        assert_eq!(out[2]["content"][0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn openrouter_non_claude_requests_do_not_attach_cache_control() {
+        let openrouter = openrouter_provider();
+        let messages = vec![
+            ProviderMessage::new("system", "Static system prompt. ".repeat(250)),
+            ProviderMessage::new("user", "hello"),
+        ];
+
+        let body = openai_request_body(
+            &openrouter,
+            "openai/gpt-5",
+            &None,
+            &messages,
+            "conv-or-3",
+            0,
+        );
+        let out = body["messages"].as_array().unwrap();
+        assert!(out[0]["content"].is_string());
+        assert!(out[1]["content"].is_string());
     }
 }
 
