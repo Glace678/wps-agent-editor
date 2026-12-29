@@ -1,3 +1,14 @@
+export type NotepadPageSize = 'A4' | 'Letter'
+export type NotepadOrientation = 'portrait' | 'landscape'
+
+export interface NotepadPageSetup {
+  size: NotepadPageSize
+  orientation: NotepadOrientation
+  margins: { top: number; right: number; bottom: number; left: number }
+  header: string
+  footer: string
+}
+
 export function expandPrintTemplate(template: string, fileName: string): string {
   const now = new Date()
   const replacements: Record<string, string> = {
