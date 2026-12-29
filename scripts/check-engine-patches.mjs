@@ -279,6 +279,7 @@ for (const chunk of layoutChunks) {
       && source.includes('ensureLayoutComplete')
       && source.includes('wrapper.style.setProperty("contain", "strict");')
       && source.includes('host.style.setProperty("content-visibility", "hidden");')
+      && source.includes('view.dom.__sdRevealFocusWrapped = true;')
       && source.includes('const reserveTablePropertyChangeIds = (attrs, path) => {')
       && source.includes('inlineClipboardContainerBlobImages(container, editor);')
       && source.includes('inlineClipboardContainerBlobImages(div$1, editor);')
@@ -288,7 +289,10 @@ for (const chunk of layoutChunks) {
       && source.includes('this.detachedPageCache.clear();')
       && source.includes('img.decoding = "async";')
       && source.includes('const isAllowedBlobImageUrl = (src) => {')
-      && source.includes('.revokeMediaUrls(this.options?.mediaFiles);'),
+      && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
+      && source.includes('const useOffloadPackager =')
+      && source.includes('this.__wpsDocxPackager')
+      && source.includes('this.converter._transientExportMedia = null;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -313,7 +317,9 @@ for (const chunk of docxZipperChunks) {
       && source.includes('static resolveMediaDataUri(media, keyOrUrl)')
       && source.includes('var blobUrlToZipper = new Map();')
       && source.includes('this.zip = new import_jszip_min.default();')
-      && source.includes('__superdoc_hydrated_blob_registry__'),
+      && source.includes('__superdoc_hydrated_blob_registry__')
+      && source.includes('__sdUntouchedMediaKeys')
+      && source.includes('function isPrecompressedMediaPath('),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }
@@ -389,7 +395,10 @@ for (const chunk of converterChunks) {
       && source.includes('const canPassthroughOriginalCommentParts = Boolean(')
       && source.includes('if (contentElements.length > 0 && contentElements.every((el) => el?.name === "w:commentReference")) {')
       && source.includes('function resolveHydratedImageBlobUrl(')
-      && source.includes('__superdoc_hydrated_blob_registry__'),
+      && source.includes('__superdoc_hydrated_blob_registry__')
+      && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
+      && source.includes('this._transientExportMedia = transientMedia;')
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
@@ -405,8 +414,9 @@ for (const name of wordAppChunks) {
     'SuperDoc closed-app devtools queue cleanup missing from ' + name,
   )
   check(
-    source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")'),
-    'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) missing from ' + name,
+    source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")')
+      && source.includes('docxPackager: this.__wpsDocxPackager'),
+    'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) or docxPackager delegation missing from ' + name,
   )
   check(
     source.includes('isProgressive: Boolean(isProgressive)'),
@@ -468,7 +478,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('pendingMouseMoveRef')
       && content.includes('canvas.width > 0 && canvas.height > 0')
       && content.includes('function resolveUndoHistoryBudget()')
-      && content.includes('function pushUndoHistoryEntry(undoList, entry)'),
+      && content.includes('function pushUndoHistoryEntry(undoList, entry)')
+      && content.includes('tableCanvasRef.current = tableCanvas;')
+      && content.includes('tableCanvas.sheetCtx = context;'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -528,7 +540,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('if (row[0] < 1 || row[1] < 1 || col[0] < 0 || col[1] < 0)')
       && content.includes('var hasHeader = arguments.length > 3 ? arguments[3] : undefined;')
       && content.includes('function unquoteSheetNameForFormula(rawName)')
-      && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet)')
+      && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet, luckysheetfile)')
       && content.includes('function recalcAffectedFormulasAfterRowCol(ctx, affectedFormulas)')
       && content.includes('var MAX_INSERT_ROWS = 1048576;')
       && content.includes('var MAX_INSERT_COLS = 16384;')
@@ -540,7 +552,12 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var circularErrorKeySet = Object.create(null);')
       && content.includes('var stateMap = Object.create(null);')
       && content.includes('function hasErrorHandlingFormula(formulaStr)')
-      && content.includes('if ((isForce || formulaObject.isVolatile) && !(key in enqueuedKeys)) {')
+      && content.includes('var REVERSE_DEP_ROW_BUCKET_SIZE = 64;')
+      && content.includes('function ensureReverseDepIndex(ctx)')
+      && content.includes('function collectDirectDependentsFromReverseDepIndex(')
+      && content.includes('function getOrBuildDefinedNameCache(ctx, definedNames)')
+      && content.includes('function normalizeCellRangeCacheKey(txt)')
+      && content.includes('if (index && index.volatileKeys.size > 0) {')
       && content.includes('function formatSheetNameForFormula(name)')
       && content.includes('function rewriteFormulaSheetName(formula, oldName, newName)')
       && content.includes('function renameSheetReferences(ctx, oldName, newName)')
@@ -570,6 +587,12 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
       && content.includes('function isPasteCellValueEqual(rawHtmlCell, expectedValue)')
+      && content.includes('function resolveThreeDRange(ctx, txt)')
+      && content.includes('function extractGetCellDataRefs(expr, cellRangeFunction)')
+      && !content.includes('if (THREE_D_SHEET_REF_REGEXP.test(txt))')
+      && !content.includes('catch (_unused) {}')
+      && content.includes('function runFormulaBatch(')
+      && content.includes('function batchRemoveFromCalcChain(')
       && !content.includes('new Function(')
       && content.includes('function cloneTemplateRow(templateRow)')
       && content.includes('function cloneCellForPaste(cell)')
@@ -583,7 +606,17 @@ for (const file of ['index.esm.js', 'index.js']) {
       && !/this\.measureTextCacheTimeOut = setTimeout\(function \(\) \{\r?\n\s*clearMeasureTextCache\(\);/.test(content)
       && content.includes('if (styleList.length >= 2 && typeof styleList[1] === "string")')
       && content.includes('var tdVtMatch =')
-      && content.includes('var effectiveRowspan = Math.max(1, Math.min(rowspan, data.length - _r2));'),
+      && content.includes('var effectiveRowspan = Math.max(1, Math.min(rowspan, data.length - _r2));')
+      && content.includes('var cfComputeCache = new WeakMap();')
+      && content.includes('var cSet = cArr != null ? new Set(cArr) : null;')
+      && content.includes('var borderSpatialIndexCache = new WeakMap();')
+      && content.includes('function getBorderSpatialIndex(borderInfo)')
+      && content.includes('function getMergeSpatialIndex(mergeMap)')
+      && content.includes('function clearMergedBorderEdge(')
+      && content.includes('this._overflowCacheFlowdata = null;')
+      && content.includes('var flushGridSegments = function flushGridSegments(segments)')
+      && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
+      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -661,6 +694,7 @@ for (const dir of ['es', 'lib']) {
   check(
     gpSrc.includes('yy.toFormulaError')
       && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && gpSrc.includes('var threeDSheetName =')
       && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
       && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
@@ -669,13 +703,16 @@ for (const dir of ['es', 'lib']) {
   const parserSrc = existsSync(parserFile) ? readText(parserFile) : ''
   check(
     parserSrc.includes('upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL"')
-      && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"'),
+      && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"')
+      && parserSrc.includes('endCell.sheetName = resolvedEndSheetName;')
+      && !parserSrc.includes('if (endSheetName != null && startSheetName != endSheetName)'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
   const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
   check(
-    cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";'),
+    cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
+      && cellSrc.includes('function splitSheetRangeName(sheetNameStr)'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
   const fnFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'formula-function.js')
