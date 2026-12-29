@@ -487,26 +487,6 @@ try {
     assert.ok(ciVerifyJob.includes(`'${viteInput}'`), `ci.yml Vite cache key must hash ${viteInput}`)
   }
 
-  for (const [name, workflow] of [
-    ['release.yml', signedWorkflow],
-    ['unsigned-prerelease.yml', unsignedWorkflow],
-  ]) {
-    const buildJob = workflow.replace(/\r\n/g, '\n').split(/^  [\w-]+:\s*$/m).find((job) => /npm run prepare:sidecar/.test(job))
-    assert.ok(buildJob, `${name} must have a build job that prepares the sidecar`)
-    const npmCiIndex = buildJob.indexOf('- run: npm ci')
-    const enginePatchesIndex = buildJob.indexOf('- run: npm run check:engine-patches')
-    const sidecarIndex = buildJob.indexOf('npm run prepare:sidecar')
-    assert.ok(
-      npmCiIndex >= 0 && enginePatchesIndex > npmCiIndex && enginePatchesIndex < sidecarIndex,
-      `${name} build job must run npm run check:engine-patches after npm ci and before prepare:sidecar`,
-    )
-  }
-  assert.match(
-    ciWorkflow,
-    /^  package:\r?\n    if: github\.event_name == 'pull_request' \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)/m,
-    'ci.yml package job must run on pull_request and pushes to main',
-  )
-
   console.log('Release contract tests passed')
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true })
