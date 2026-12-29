@@ -27,6 +27,9 @@ function installDomEnv() {
     document: dom.window.document,
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    HTMLSelectElement: dom.window.HTMLSelectElement,
     Node: dom.window.Node,
     Event: dom.window.Event,
     KeyboardEvent: dom.window.KeyboardEvent,
@@ -62,10 +65,18 @@ async function testPdfShortcutsAndWheel() {
   const root = createRoot(host)
   try {
     const { usePdfViewShortcuts } = await import('../src/lightweight-office/editors/use-pdf-shortcuts')
+    const { registerDocumentZoomOverride } = await import('../src/components/layout/modules/document-zoom-bridge')
+    const { useGlobalOfficeShortcutListener } = await import('../src/lib/office-shortcuts')
     const events: string[] = []
+    const disposeZoomOverride = registerDocumentZoomOverride({
+      zoomIn: () => events.push('zoomIn'),
+      zoomOut: () => events.push('zoomOut'),
+      zoomReset: () => events.push('zoomReset'),
+    })
 
     function Harness() {
       const rootRef = useRef<HTMLDivElement>(null)
+      useGlobalOfficeShortcutListener(true)
       usePdfViewShortcuts({
         rootRef,
         setLayoutMode: (layout) => events.push(`layout:${layout}`),
@@ -84,6 +95,7 @@ async function testPdfShortcutsAndWheel() {
       )
     }
 
+    try {
     await act(async () => {
       root.render(createElement(Harness))
     })
@@ -197,6 +209,9 @@ async function testPdfShortcutsAndWheel() {
       }
     })
     assert.deepEqual(events, [], 'PDF wheel idle timeout must clear accumulated delta')
+    } finally {
+      disposeZoomOverride()
+    }
   } finally {
     await act(async () => {
       root.unmount()
@@ -212,6 +227,7 @@ async function testExcelKeyboardWheelAndReset() {
   try {
     const excelLayoutModulePath = '../src/lightweight-office/editors/use-excel-viewport-layout'
     const { useExcelViewportLayout } = await import(excelLayoutModulePath)
+    const { useGlobalOfficeShortcutListener } = await import('../src/lib/office-shortcuts')
     const clicks: string[] = []
     let menuOpen = false
 
@@ -222,6 +238,7 @@ async function testExcelKeyboardWheelAndReset() {
       const shellRef = useRef<HTMLDivElement>(null)
       const workbookRef = useRef(null)
       const translationRef = useRef(t)
+      useGlobalOfficeShortcutListener(true)
       useExcelViewportLayout({
         shellRef,
         sheets: fakeSheets,
@@ -368,8 +385,13 @@ async function testDocumentZoomShiftGuards() {
   try {
     const documentZoomModulePath = '../src/components/layout/modules/DocumentZoom'
     const { DocumentZoom } = await import(documentZoomModulePath)
+    const { useGlobalOfficeShortcutListener } = await import('../src/lib/office-shortcuts')
+    function ZoomHarness() {
+      useGlobalOfficeShortcutListener(true)
+      return createElement(DocumentZoom, null, createElement('div', { id: 'body' }, 'doc'))
+    }
     await act(async () => {
-      root.render(createElement(DocumentZoom, null, createElement('div', { id: 'body' }, 'doc')))
+      root.render(createElement(ZoomHarness))
     })
     const zoomRoot = host.querySelector('.document-zoom-root')!
     assert.equal(zoomRoot.getAttribute('data-document-zoom'), '1')
@@ -414,8 +436,8 @@ function testPresentationWordAndToolbarContracts() {
   assert.match(presentation, /accumulateWheelZoomDelta\(wheelZoomGesture,\s*delta\)/)
   assert.match(presentation, /consumeWheelZoomSteps\(wheelZoomGesture\.accumulatedDelta\)/)
   assert.match(presentation, /WHEEL_ZOOM_GESTURE_IDLE_MS/)
-  assert.match(presentation, /!event\.shiftKey && \(event\.key === '-'/)
-  assert.match(presentation, /!event\.shiftKey && \(event\.key === '0'/)
+  assert.match(presentation, /registerDocumentZoomOverride\(/)
+  assert.ok(!/event\.code === 'NumpadSubtract'/.test(presentation), 'PresentationViewer must not hardcode Ctrl+- keyboard zoom')
 
   const word = readSource('src/lightweight-office/editors/WordEditor.tsx')
   assert.match(word, /accumulateWheelZoomDelta\(wheelGesture,\s*delta\)/)

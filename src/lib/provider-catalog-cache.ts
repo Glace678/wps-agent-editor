@@ -25,6 +25,30 @@ const inFlightProviderById = new Map<string, Promise<ProviderDefinition | null>>
 const providerRequestSeq = new Map<string, number>()
 const providerLatestResolvedSeq = new Map<string, number>()
 
+export type ProviderCatalogClearedReason = 'evict' | 'invalidate'
+export type ProviderCatalogClearedListener = (reason: ProviderCatalogClearedReason) => void
+
+const providerCatalogClearedListeners = new Set<ProviderCatalogClearedListener>()
+
+export function subscribeProviderCatalogCleared(
+  listener: ProviderCatalogClearedListener,
+): () => void {
+  providerCatalogClearedListeners.add(listener)
+  return () => {
+    providerCatalogClearedListeners.delete(listener)
+  }
+}
+
+function notifyProviderCatalogCleared(reason: ProviderCatalogClearedReason): void {
+  for (const listener of [...providerCatalogClearedListeners]) {
+    try {
+      listener(reason)
+    } catch (error) {
+      console.error('[provider-catalog-cache] cleared listener failed:', error)
+    }
+  }
+}
+
 function isFresh(timestamp: number, now: number = Date.now()): boolean {
   return now - timestamp < CATALOG_TTL_MS
 }
@@ -73,19 +97,29 @@ export function loadProviderCatalog(options?: { force?: boolean }): Promise<Prov
     cachedCatalogAt = 0
     cachedCatalogLastAccessedAt = 0
     cachedCatalogStartSeq = 0
+    providerByIdCache.clear()
     inFlightProviderById.clear()
+    providerRequestSeq.clear()
+    providerLatestResolvedSeq.clear()
   }
 
   const generation = catalogGeneration
   const catalogStartSeq = ++requestSequence
-  const request = desktopApi.providers.list()
+  const request = (options?.force ? desktopApi.providers.list(true) : desktopApi.providers.list())
     .then((list) => {
       if (generation === catalogGeneration) {
         const now = Date.now()
-        cachedCatalog = list
-        cachedCatalogAt = now
-        cachedCatalogLastAccessedAt = now
-        cachedCatalogStartSeq = catalogStartSeq
+        if (list.length > 0) {
+          cachedCatalog = list
+          cachedCatalogAt = now
+          cachedCatalogLastAccessedAt = now
+          cachedCatalogStartSeq = catalogStartSeq
+        } else {
+          cachedCatalog = null
+          cachedCatalogAt = 0
+          cachedCatalogLastAccessedAt = 0
+          cachedCatalogStartSeq = 0
+        }
         for (const [providerId, entry] of [...providerByIdCache.entries()]) {
           if (entry.writtenAtSeq <= catalogStartSeq) {
             providerByIdCache.delete(providerId)
@@ -163,12 +197,14 @@ export function evictIdleProviderCatalogCache(
   now: number = Date.now(),
 ): number {
   let evicted = 0
+  let catalogEvicted = false
   if (cachedCatalog !== null && now - cachedCatalogLastAccessedAt >= maxAgeMs) {
     cachedCatalog = null
     cachedCatalogAt = 0
     cachedCatalogLastAccessedAt = 0
     cachedCatalogStartSeq = 0
     evicted += 1
+    catalogEvicted = true
   }
   for (const [providerId, entry] of [...providerByIdCache.entries()]) {
     if (now - entry.lastAccessedAt >= maxAgeMs) {
@@ -179,6 +215,9 @@ export function evictIdleProviderCatalogCache(
       }
       evicted += 1
     }
+  }
+  if (catalogEvicted) {
+    notifyProviderCatalogCleared('evict')
   }
   return evicted
 }
@@ -194,6 +233,7 @@ export function invalidateProviderCatalog(): void {
   inFlightProviderById.clear()
   providerRequestSeq.clear()
   providerLatestResolvedSeq.clear()
+  notifyProviderCatalogCleared('invalidate')
 }
 
 onProviderCatalogMutated(invalidateProviderCatalog)

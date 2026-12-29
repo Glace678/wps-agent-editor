@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
   Check,
@@ -18,6 +18,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import type { CodexImportResult, ConversationSummary } from '@/types/generated'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 
@@ -35,6 +36,127 @@ interface AgentChatHistoryProps {
   onSelect: (conversationId: string) => Promise<void> | void
 }
 
+const OLD_CONVERSATION_MS = 300 * 24 * 60 * 60 * 1000
+const MAX_DATE_MS = 8.64e15
+
+interface DateFormatterPair {
+  recent: Intl.DateTimeFormat
+  withYear: Intl.DateTimeFormat
+}
+
+const dateFormattersByLocale = new Map<string, DateFormatterPair>()
+
+export function getChatHistoryDateFormatters(locale: string): DateFormatterPair {
+  let pair = dateFormattersByLocale.get(locale)
+  if (!pair) {
+    pair = {
+      recent: new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }),
+      withYear: new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', year: 'numeric' }),
+    }
+    dateFormattersByLocale.set(locale, pair)
+  }
+  return pair
+}
+
+export function formatConversationDate(
+  updatedAt: number,
+  thresholdMs: number,
+  formatters: DateFormatterPair,
+): string {
+  if (!Number.isFinite(updatedAt) || Math.abs(updatedAt) > MAX_DATE_MS) {
+    return 'Invalid Date'
+  }
+  return (updatedAt < thresholdMs ? formatters.withYear : formatters.recent).format(updatedAt)
+}
+
+interface PreparedConversation {
+  id: string
+  title: string
+  isCodex: boolean
+  archived: boolean
+  sourceLabel: string
+  messageCountLabel: string
+  formattedDate: string
+  subtitle: string
+  searchText: string
+}
+
+interface AgentChatHistoryRowProps {
+  id: string
+  title: string
+  isCodex: boolean
+  archived: boolean
+  isActive: boolean
+  isLoading: boolean
+  isDisabled: boolean
+  sourceLabel: string
+  messageCountLabel: string
+  formattedDate: string
+  subtitle: string
+  onSelect: (conversationId: string) => void
+}
+
+const AgentChatHistoryRow = memo(function AgentChatHistoryRow({
+  id,
+  title,
+  isCodex,
+  archived,
+  isActive,
+  isLoading,
+  isDisabled,
+  sourceLabel,
+  messageCountLabel,
+  formattedDate,
+  subtitle,
+  onSelect,
+}: AgentChatHistoryRowProps) {
+  return (
+    <button
+      type="button"
+      className={cn(
+        'group flex w-full items-start gap-2 rounded-lg border border-transparent px-2 py-2 text-left transition-colors hover:border-border/60 hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50',
+        isActive && 'border-primary/20 bg-primary/5',
+      )}
+      onClick={() => onSelect(id)}
+      disabled={isDisabled}
+      data-testid="agent-history-conversation"
+    >
+      <span className={cn(
+        'mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md',
+        isCodex
+          ? 'bg-foreground/5 text-foreground'
+          : 'bg-primary/10 text-primary',
+      )}>
+        {isLoading
+          ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          : archived
+            ? <Archive className="h-3.5 w-3.5" />
+            : <MessageSquare className="h-3.5 w-3.5" />}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <span className="truncate text-[11px] font-medium text-foreground">
+            {title}
+          </span>
+          {isActive && <Check className="h-3 w-3 shrink-0 text-primary" />}
+        </span>
+        <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground">
+          <span className="shrink-0">{sourceLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span className="shrink-0">{messageCountLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span className="shrink-0">{formattedDate}</span>
+        </span>
+        {subtitle && (
+          <span className="mt-0.5 block truncate text-[10px] text-muted-foreground/70">
+            {subtitle}
+          </span>
+        )}
+      </span>
+    </button>
+  )
+})
+
 export function AgentChatHistory({
   conversations,
   activeConversationId,
@@ -48,7 +170,7 @@ export function AgentChatHistory({
   onImportCodex,
   onSelect,
 }: AgentChatHistoryProps) {
-  const { t } = useTranslation()
+  const { language, t } = useTranslation()
   const [confirmClear, setConfirmClear] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const [query, setQuery] = useState('')
@@ -57,6 +179,17 @@ export function AgentChatHistory({
   // #7: confirm-clear timer must be tracked and cleaned on unmount.
   const confirmClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const isDeletingRef = useRef(false)
+  const loadingIdRef = useRef<string | null>(null)
+  const isRunningRef = useRef(isRunning)
+  isRunningRef.current = isRunning
+  const activeConversationIdRef = useRef(activeConversationId)
+  activeConversationIdRef.current = activeConversationId
+  const onSelectRef = useRef(onSelect)
+  onSelectRef.current = onSelect
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const tRef = useRef(t)
+  tRef.current = t
 
   useEffect(() => () => {
     if (confirmClearTimerRef.current) clearTimeout(confirmClearTimerRef.current)
@@ -74,18 +207,42 @@ export function AgentChatHistory({
   // #10: modal semantics — initial focus, Esc to close, Tab cycling.
   const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
 
+  const preparedConversations = useMemo<PreparedConversation[]>(() => {
+    const formatters = getChatHistoryDateFormatters(language)
+    const thresholdMs = Date.now() - OLD_CONVERSATION_MS
+    const appConversationLabel = t('agentUi.appConversation')
+    return conversations.map((conversation) => {
+      const isCodex = conversation.source === 'codex'
+      const subtitle = conversation.projectPath && conversation.originalModel
+        ? `${conversation.projectPath} · ${conversation.originalModel}`
+        : (conversation.projectPath || conversation.originalModel || '')
+      return {
+        id: conversation.id,
+        title: conversation.title,
+        isCodex,
+        archived: conversation.archived,
+        sourceLabel: isCodex ? 'Codex' : appConversationLabel,
+        messageCountLabel: t('agentUi.messageCount', { count: conversation.messageCount }),
+        formattedDate: formatConversationDate(conversation.updatedAt, thresholdMs, formatters),
+        subtitle,
+        searchText: [
+          conversation.title,
+          conversation.projectPath ?? '',
+          conversation.originalModel ?? '',
+          conversation.originalProvider ?? '',
+        ].join('\0').toLocaleLowerCase(language),
+      }
+    })
+  }, [conversations, language, t])
+
   const filtered = useMemo(() => {
-    const normalized = query.trim().toLocaleLowerCase()
-    if (!normalized) return conversations
-    return conversations.filter((conversation) => [
-      conversation.title,
-      conversation.projectPath,
-      conversation.originalModel,
-      conversation.originalProvider,
-    ].some((value) => value?.toLocaleLowerCase().includes(normalized)))
-  }, [conversations, query])
+    const normalized = query.trim().toLocaleLowerCase(language)
+    if (!normalized) return preparedConversations
+    return preparedConversations.filter((item) => item.searchText.includes(normalized))
+  }, [preparedConversations, query, language])
 
   const isMutatingDisabled = isRunning || isDeleting
+  const isRowDisabled = Boolean(loadingId) || isMutatingDisabled
 
   const handleClear = async () => {
     if (isRunning || isDeletingRef.current) return
@@ -117,20 +274,29 @@ export function AgentChatHistory({
     }
   }
 
-  const handleSelect = async (conversationId: string) => {
-    if (isRunning || isDeletingRef.current || loadingId || conversationId === activeConversationId) return
+  const handleSelect = useCallback((conversationId: string) => {
+    if (
+      isRunningRef.current
+      || isDeletingRef.current
+      || loadingIdRef.current
+      || conversationId === activeConversationIdRef.current
+    ) return
+    loadingIdRef.current = conversationId
     setLoadingId(conversationId)
     setError(null)
-    try {
-      await onSelect(conversationId)
-      onClose()
-    } catch (cause) {
-      console.error('[AgentChatHistory] Failed to load conversation:', cause)
-      setError(t('agentUi.conversationLoadFailed'))
-    } finally {
-      setLoadingId(null)
-    }
-  }
+    void (async () => {
+      try {
+        await onSelectRef.current(conversationId)
+        onCloseRef.current()
+      } catch (cause) {
+        console.error('[AgentChatHistory] Failed to load conversation:', cause)
+        setError(tRef.current('agentUi.conversationLoadFailed'))
+      } finally {
+        loadingIdRef.current = null
+        setLoadingId(null)
+      }
+    })()
+  }, [])
 
   const handleImport = async () => {
     setError(null)
@@ -219,6 +385,7 @@ export function AgentChatHistory({
                   )}
                   onClick={() => void handleClear()}
                   disabled={isMutatingDisabled}
+                  aria-busy={isDeleting}
                   aria-label={t('agentUi.clearHistory')}
                   data-testid="agent-history-clear"
                 >
@@ -253,6 +420,7 @@ export function AgentChatHistory({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t('agentUi.searchConversations')}
+            aria-label={t('agentUi.searchConversations')}
             className="h-7 rounded-md pl-7 text-[11px]"
             data-testid="agent-history-search"
           />
@@ -271,7 +439,11 @@ export function AgentChatHistory({
             })}
           </div>
         )}
-        {error && <p className="text-[10px] text-destructive">{error}</p>}
+        {error && (
+          <LiveFeedback as="p" variant="error" className="text-[10px] text-destructive">
+            {error}
+          </LiveFeedback>
+        )}
       </div>
 
       <ScrollArea className="min-h-0 flex-1">
@@ -284,65 +456,23 @@ export function AgentChatHistory({
           </div>
         ) : (
           <div className="space-y-1 p-1.5">
-            {filtered.map((conversation) => {
-              const active = conversation.id === activeConversationId
-              const loading = conversation.id === loadingId
-              const date = new Date(conversation.updatedAt).toLocaleDateString([], {
-                month: 'short',
-                day: 'numeric',
-                year: conversation.updatedAt < Date.now() - 300 * 24 * 60 * 60 * 1000
-                  ? 'numeric'
-                  : undefined,
-              })
-              return (
-                <button
-                  type="button"
-                  key={conversation.id}
-                  className={cn(
-                    'group flex w-full items-start gap-2 rounded-lg border border-transparent px-2 py-2 text-left transition-colors hover:border-border/60 hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50',
-                    active && 'border-primary/20 bg-primary/5',
-                  )}
-                  onClick={() => void handleSelect(conversation.id)}
-                  disabled={Boolean(loadingId) || isMutatingDisabled}
-                  data-testid="agent-history-conversation"
-                >
-                  <span className={cn(
-                    'mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md',
-                    conversation.source === 'codex'
-                      ? 'bg-foreground/5 text-foreground'
-                      : 'bg-primary/10 text-primary',
-                  )}>
-                    {loading
-                      ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      : conversation.archived
-                        ? <Archive className="h-3.5 w-3.5" />
-                        : <MessageSquare className="h-3.5 w-3.5" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-1.5">
-                      <span className="truncate text-[11px] font-medium text-foreground">
-                        {conversation.title}
-                      </span>
-                      {active && <Check className="h-3 w-3 shrink-0 text-primary" />}
-                    </span>
-                    <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10px] text-muted-foreground">
-                      <span className="shrink-0">
-                        {conversation.source === 'codex' ? 'Codex' : t('agentUi.appConversation')}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="shrink-0">{t('agentUi.messageCount', { count: conversation.messageCount })}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="shrink-0">{date}</span>
-                    </span>
-                    {(conversation.projectPath || conversation.originalModel) && (
-                      <span className="mt-0.5 block truncate text-[10px] text-muted-foreground/70">
-                        {[conversation.projectPath, conversation.originalModel].filter(Boolean).join(' · ')}
-                      </span>
-                    )}
-                  </span>
-                </button>
-              )
-            })}
+            {filtered.map((conversation) => (
+              <AgentChatHistoryRow
+                key={conversation.id}
+                id={conversation.id}
+                title={conversation.title}
+                isCodex={conversation.isCodex}
+                archived={conversation.archived}
+                isActive={conversation.id === activeConversationId}
+                isLoading={conversation.id === loadingId}
+                isDisabled={isRowDisabled}
+                sourceLabel={conversation.sourceLabel}
+                messageCountLabel={conversation.messageCountLabel}
+                formattedDate={conversation.formattedDate}
+                subtitle={conversation.subtitle}
+                onSelect={handleSelect}
+              />
+            ))}
           </div>
         )}
       </ScrollArea>
