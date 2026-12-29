@@ -328,7 +328,7 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
   class MockPdfWorker extends EventTarget {
     postMessage(request: PdfWorkerRequest): void {
       const req = structuredClone(request)
-      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelSearch') return
+      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelPageLinks' || req.type === 'cancelSearch') return
       queueMicrotask(() => {
         let result: unknown
         switch (req.type) {
@@ -337,6 +337,10 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
               needsPassword: false,
               encrypted: false,
               canAnnotate: true,
+              canEdit: true,
+              canAssemble: true,
+              canPrint: true,
+              canCopy: true,
               hasSignatures: false,
               pages: [
                 { index: 0, width: 612, height: 792 },

@@ -8,8 +8,13 @@ import {
   endWordBatchTracking,
   formatWordTextEnhanced,
   insertWordContentEnhanced,
+  readWordDocument,
   replaceWordTextEnhanced,
   rollbackWordBatch,
+  truncateWordFallbackText,
+  WORD_MAX_READ_BYTES,
+  WORD_MAX_READ_CHARS,
+  wordStructureIndexCache,
 } from '../src/lightweight-office/agent/word-document-ops'
 
 interface MockTextNode {
@@ -1478,6 +1483,449 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.equal(crossRes.success, true, 'cross-block multiline replace across adjacent paragraphs must still succeed')
   assert.equal(crossRes.replaced, 1)
   assert.deepEqual(crossCalls, [['BetaGamma', blocks[0].runs[2].from, blocks[1].runs[0].to]])
+}
+
+// 15. Atom node (crossReference) truncation prevents out-of-bounds runs and cross-paragraph swallowing.
+{
+  const makeAtomWithInnerText = (name: string, innerText: string, nodeSize = 1) => ({
+    type: { name, spec: { atom: true } },
+    isAtom: true,
+    nodeSize,
+    childCount: 1,
+    forEach(fn: (child: MockTextNode, offset: number, idx: number) => void) {
+      fn(makeText(innerText), 0, 0)
+    },
+  })
+
+  const refNode = makeAtomWithInnerText('crossReference', 'Target Bookmark Heading', 1)
+  const refPara = makeContainer(
+    'paragraph',
+    [makeText('See '), refNode as unknown as MockBlockNode, makeText(' for details.')],
+    {},
+    true,
+  )
+  const nextBookmarkStart = {
+    type: { name: 'bookmarkStart' },
+    attrs: { id: '1', name: 'sec_target' },
+    nodeSize: 2,
+    childCount: 0,
+    forEach() {},
+  }
+  const nextBookmarkEnd = {
+    type: { name: 'bookmarkEnd', spec: { atom: true } },
+    isAtom: true,
+    attrs: { id: '1' },
+    nodeSize: 1,
+    childCount: 0,
+    forEach() {},
+  }
+  const nextPara = makeContainer(
+    'paragraph',
+    [
+      nextBookmarkStart as unknown as MockBlockNode,
+      makeText('Next paragraph text'),
+      nextBookmarkEnd as unknown as MockBlockNode,
+    ],
+    {},
+    true,
+  )
+  const refDoc = makeDoc([refPara, nextPara])
+  const blocks = collectWordBlocks(refDoc)
+  assert.equal(blocks.length, 2)
+  assert.equal(blocks[0].text, 'See  for details.')
+  assert.equal(blocks[0].runs.length, 2)
+  assert.equal(blocks[0].obstacles?.length, 1)
+  assert.equal(blocks[0].obstacles?.[0].kind, 'crossReference')
+  assert.equal(blocks[0].obstacles?.[0].isAtom, true)
+  for (const run of blocks[0].runs) {
+    assert.ok(run.from >= blocks[0].contentFrom && run.to <= blocks[0].contentTo, 'run must stay within paragraph bounds')
+  }
+  assert.equal(blocks[1].text, 'Next paragraph text')
+
+  let dispatchCount = 0
+  const refEditor = {
+    state: {
+      doc: refDoc,
+      tr: {
+        setMeta() { return this },
+        insertText() { return this },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+  }
+  // Searching the internal REF text must NOT match an out-of-bounds run or swallow nextPara.
+  const refSearchRes = replaceWordTextEnhanced(refEditor, {
+    action: 'replaceText',
+    search: 'Target Bookmark Heading',
+    replace: 'CORRUPTED',
+  }) as { success: boolean; error?: string; replaced?: number }
+  assert.equal(refSearchRes.success, false)
+  assert.equal(refSearchRes.error, 'MATCH_NOT_FOUND')
+  assert.equal(refSearchRes.replaced, 0)
+  assert.equal(dispatchCount, 0)
+}
+
+// 16. Inline obstacles (image, bookmarkStart/End, crossReference) reject cross-node edits
+//     while preserving single-side trimmed edits and single-run mark-preserving edits.
+{
+  const makeInlineNode = (name: string, nodeSize: number, isAtom = false) => ({
+    type: { name, spec: { atom: isAtom } },
+    isAtom,
+    isLeaf: !isAtom && nodeSize === 1,
+    nodeSize,
+    childCount: 0,
+    forEach() {},
+  })
+
+  const linkMark = { type: { name: 'link' } } as unknown as { type: string }
+  const rStyleMark = { type: { name: 'runProperties' } } as unknown as { type: string }
+  const compositePara = makeContainer(
+    'paragraph',
+    [
+      makeText('Left ', [rStyleMark]),
+      makeInlineNode('image', 1, false) as unknown as MockBlockNode,
+      makeText(' Middle '),
+      makeInlineNode('bookmarkStart', 2, false) as unknown as MockBlockNode,
+      makeText('Bookmarked', [linkMark]),
+      makeInlineNode('bookmarkEnd', 1, true) as unknown as MockBlockNode,
+      makeText(' Right'),
+    ],
+    {},
+    true,
+  )
+  const compositeDoc = makeDoc([compositePara])
+  const blocks = collectWordBlocks(compositeDoc)
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].obstacles?.length, 3)
+
+  const replaceWithCalls: Array<[number, number, string, readonly unknown[]]> = []
+  const insertTextCalls: Array<[string, number, number]> = []
+  let dispatchCount = 0
+  const compositeEditor = {
+    state: {
+      doc: compositeDoc,
+      selection: { from: 1, to: 1 },
+      schema: {
+        text(text: string, marks: readonly unknown[]) {
+          return { text, marks }
+        },
+      },
+      tr: {
+        setMeta() { return this },
+        replaceWith(from: number, to: number, node: { text: string; marks: readonly unknown[] }) {
+          replaceWithCalls.push([from, to, node.text, node.marks])
+          return this
+        },
+        insertText(text: string, from: number, to: number) {
+          insertTextCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+    commands: {
+      setTextSelection() { return true },
+      setBold() { return true },
+    },
+  }
+
+  // 16a. Both-side edit crossing inline image must be explicitly rejected without dispatching.
+  const crossImageRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Left  Middle',
+    replace: 'ChangedLeft  ChangedMiddle',
+  }) as { success: boolean; changed?: boolean; replaced?: number; error?: string; obstacles?: Array<{ kind: string }> }
+  assert.equal(crossImageRes.success, false)
+  assert.equal(crossImageRes.changed, false)
+  assert.equal(crossImageRes.replaced, 0)
+  assert.match(crossImageRes.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(crossImageRes.obstacles?.[0]?.kind, 'image')
+  assert.equal(dispatchCount, 0)
+
+  // 16b. Both-side edit crossing bookmarkStart must be explicitly rejected (no orphan bookmarkEnd).
+  const crossBookmarkRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Middle Bookmarked',
+    replace: 'NewMiddle ChangedItem',
+  }) as { success: boolean; error?: string; obstacles?: Array<{ kind: string }> }
+  assert.equal(crossBookmarkRes.success, false)
+  assert.match(crossBookmarkRes.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(crossBookmarkRes.obstacles?.[0]?.kind, 'bookmarkStart')
+  assert.equal(dispatchCount, 0)
+
+  // 16c. Single-side edit whose search spans the image but only modifies the left side trims and succeeds.
+  const singleSideRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Left  Middle',
+    replace: 'UpdatedLeft  Middle',
+  }) as { success: boolean; replaced?: number }
+  assert.equal(singleSideRes.success, true)
+  assert.equal(singleSideRes.replaced, 1)
+  assert.equal(dispatchCount, 1)
+  assert.equal(replaceWithCalls.length, 1)
+  assert.equal(replaceWithCalls[0][0], 1)
+  assert.equal(replaceWithCalls[0][1], 6)
+  assert.equal(replaceWithCalls[0][2], 'UpdatedLeft ')
+  assert.deepEqual(replaceWithCalls[0][3], [rStyleMark])
+
+  // 16d. Single-run edit inside bookmark + link mark succeeds and preserves link mark.
+  replaceWithCalls.length = 0
+  const linkEditRes = replaceWordTextEnhanced(compositeEditor, {
+    action: 'replaceText',
+    search: 'Bookmarked',
+    replace: 'UpdatedBookmark',
+  }) as { success: boolean; replaced?: number }
+  assert.equal(linkEditRes.success, true)
+  assert.equal(linkEditRes.replaced, 1)
+  assert.equal(replaceWithCalls.length, 1)
+  assert.equal(replaceWithCalls[0][2], 'UpdatedBookmark')
+  assert.deepEqual(replaceWithCalls[0][3], [linkMark])
+
+  // 16e. formatWordTextEnhanced spanning inline obstacle must be explicitly rejected.
+  const fmtObstacleRes = formatWordTextEnhanced(compositeEditor, {
+    action: 'formatText',
+    search: 'Left  Middle',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; error?: string; obstacles?: Array<{ kind: string }> }
+  assert.equal(fmtObstacleRes.success, false)
+  assert.equal(fmtObstacleRes.changed, false)
+  assert.match(fmtObstacleRes.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(fmtObstacleRes.obstacles?.[0]?.kind, 'image')
+}
+
+// 17. SuperDoc 1.44.0 paragraphProperties.styleId, numberingProperties, and listRendering.markerText detection.
+{
+  const sdHeading1 = makeContainer(
+    'paragraph',
+    [makeText('Chapter 1')],
+    { paragraphProperties: { styleId: 'Heading1' }, listRendering: null },
+    true,
+  )
+  const sdHeading3 = makeContainer(
+    'paragraph',
+    [makeText('Subsection 1.1.1')],
+    { paragraphProperties: { styleId: 'heading 3' }, listRendering: null },
+    true,
+  )
+  const sdDirectList = makeContainer(
+    'paragraph',
+    [makeText('Direct numPr item')],
+    {
+      paragraphProperties: { numberingProperties: { numId: 1, ilvl: 0 } },
+      listRendering: { markerText: '1.', path: [1], numberingType: 'decimal' },
+    },
+    true,
+  )
+  const sdDirectListNoRendering = makeContainer(
+    'paragraph',
+    [makeText('Direct numPr without listRendering')],
+    {
+      paragraphProperties: { numberingProperties: { numId: '2', ilvl: 0 } },
+      listRendering: null,
+    },
+    true,
+  )
+  const sdStyleList = makeContainer(
+    'paragraph',
+    [makeText('Style-inherited list item')],
+    {
+      paragraphProperties: { styleId: 'ListStyled' },
+      listRendering: { markerText: 'a)', path: [1], numberingType: 'lowerLetter' },
+    },
+    true,
+  )
+  const sdDisabledNumPr = makeContainer(
+    'paragraph',
+    [makeText('Explicitly unnumbered paragraph')],
+    {
+      paragraphProperties: { numberingProperties: { numId: 0, ilvl: 0 } },
+      listRendering: null,
+    },
+    true,
+  )
+
+  const sdDoc = makeDoc([
+    sdHeading1,
+    sdHeading3,
+    sdDirectList,
+    sdDirectListNoRendering,
+    sdStyleList,
+    sdDisabledNumPr,
+  ])
+  const defaultReadRes = readWordDocument({ state: { doc: sdDoc } }) as {
+    success: boolean
+    content?: string
+    outline?: Array<{ blockIndex: number; level: number; text: string }>
+    blocks?: unknown
+  }
+  assert.equal(defaultReadRes.success, true)
+  assert.equal(defaultReadRes.blocks, undefined, 'default readWordDocument must omit duplicate blocks payload')
+
+  const readRes = readWordDocument({ state: { doc: sdDoc } }, { includeBlocksMetadata: true }) as {
+    success: boolean
+    content?: string
+    outline?: Array<{ blockIndex: number; level: number; text: string }>
+    blocks?: Array<{
+      blockIndex: number
+      kind: string
+      headingLevel?: number
+      listMarker?: string
+      text?: string
+      headingPath?: string[]
+      contextHash?: string
+      occurrence?: number
+    }>
+  }
+  assert.equal(readRes.success, true)
+  assert.deepEqual(readRes.outline, [
+    { blockIndex: 1, level: 1, text: 'Chapter 1' },
+    { blockIndex: 2, level: 3, text: 'Subsection 1.1.1' },
+  ])
+  assert.equal(readRes.blocks?.[2]?.kind, 'listItem')
+  assert.equal(readRes.blocks?.[2]?.listMarker, '1.')
+  assert.equal(readRes.blocks?.[3]?.kind, 'listItem')
+  assert.equal(readRes.blocks?.[3]?.listMarker, '-')
+  assert.equal(readRes.blocks?.[4]?.kind, 'listItem')
+  assert.equal(readRes.blocks?.[4]?.listMarker, 'a)')
+  assert.equal(readRes.blocks?.[5]?.kind, 'paragraph')
+  assert.equal(readRes.blocks?.[2]?.text, undefined, 'lightweight blocks metadata must not duplicate paragraph text')
+  assert.ok((readRes.blocks?.[2]?.contextHash ?? '').length > 0)
+  assert.match(readRes.content ?? '', /\[P1 \| H1\] Chapter 1/)
+  assert.match(readRes.content ?? '', /\[P3 \| list:1\.\] Direct numPr item/)
+  assert.match(readRes.content ?? '', /\[P5 \| list:a\)\] Style-inherited list item/)
+}
+
+// 19. 732-block corpus: WordStructureIndexCache hit, >85% payload reduction on Chapter 9 & Table T18, zero blocks text duplication.
+{
+  const corpusNodes: MockBlockNode[] = []
+  let tableCounter = 0
+  const chapterCount = 12
+  const blocksPerChapter = 61 // 12 * 61 = 732 blocks
+  for (let ch = 1; ch <= chapterCount; ch += 1) {
+    corpusNodes.push(
+      makeContainer('heading', [makeText(`第 ${ch} 章 业务规范与架构设计`)], { level: 1 }, true),
+    )
+    for (let i = 1; i < blocksPerChapter; i += 1) {
+      if (i === 25 || (ch <= 8 && i === 45)) {
+        tableCounter += 1
+        corpusNodes.push(
+          makeContainer('table', [
+            makeContainer('tableRow', [
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`指标项-T${tableCounter}`)], {}, true)]),
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`目标值-T${tableCounter}`)], {}, true)]),
+            ]),
+            makeContainer('tableRow', [
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`延迟 P99 (T${tableCounter})`)], {}, true)]),
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`${tableCounter * 10}ms`)], {}, true)]),
+            ]),
+          ]),
+        )
+      } else {
+        corpusNodes.push(
+          makeContainer(
+            'paragraph',
+            [
+              makeText(
+                `第 ${ch} 章第 ${i} 段详细说明内容：包含系统 SLA 指标、缓存失效边界、以及长文档读取性能验证数据。`.repeat(3),
+              ),
+            ],
+            {},
+            true,
+          ),
+        )
+      }
+    }
+  }
+  assert.equal(corpusNodes.length, 732, 'expected 732-block corpus')
+  assert.ok(tableCounter >= 18, `expected at least 18 tables, got ${tableCounter}`)
+
+  const corpusDoc = makeDoc(corpusNodes)
+  const corpusEditor = { state: { doc: corpusDoc, selection: { from: 1, to: 1 } } }
+  const cacheKey = { filePath: '/mock/long-732.docx', documentGeneration: 1, revision: 0 }
+
+  wordStructureIndexCache.clear()
+  wordStructureIndexCache.resetStats()
+
+  const defaultRead = readWordDocument(corpusEditor, { cacheKey })
+  assert.equal(defaultRead.success, true)
+  assert.equal(defaultRead.totalBlocks, 732)
+  assert.equal(defaultRead.blocks, undefined, 'default read must not include duplicate blocks payload')
+  const defaultPayloadSize = JSON.stringify(defaultRead).length
+
+  const statsAfterFirst = wordStructureIndexCache.getStats()
+  assert.equal(statsAfterFirst.misses, 1)
+  assert.equal(statsAfterFirst.hits, 0)
+
+  const ch9Read = readWordDocument(corpusEditor, {
+    mode: 'slice',
+    sectionHeading: '第 9 章 业务规范与架构设计',
+    cacheKey,
+  })
+  assert.equal(ch9Read.success, true)
+  assert.match(ch9Read.content ?? '', /第 9 章 业务规范与架构设计/)
+  assert.equal(ch9Read.blocks, undefined)
+  const ch9PayloadSize = JSON.stringify(ch9Read).length
+
+  const t18Read = readWordDocument(corpusEditor, {
+    mode: 'slice',
+    tableIndex: 18,
+    cacheKey,
+  })
+  assert.equal(t18Read.success, true)
+  assert.match(t18Read.content ?? '', /Table T18/)
+  assert.match(t18Read.content ?? '', /指标项-T18/)
+  assert.equal(t18Read.blocks, undefined)
+  const t18PayloadSize = JSON.stringify(t18Read).length
+
+  const outlineRead = readWordDocument(corpusEditor, { mode: 'outline', cacheKey })
+  assert.equal(outlineRead.success, true)
+  assert.equal(Array.isArray(outlineRead.sections), true)
+  assert.equal(Array.isArray(outlineRead.tables), true)
+  assert.equal((outlineRead.sections as unknown[]).length, 12)
+  assert.equal((outlineRead.tables as unknown[]).length, tableCounter)
+
+  const statsAfterSlices = wordStructureIndexCache.getStats()
+  assert.equal(statsAfterSlices.misses, 1, 'repeated section/table/outline reads must reuse structure cache')
+  assert.equal(statsAfterSlices.hits, 3)
+
+  const t18ReductionRatio = 1 - (t18PayloadSize / defaultPayloadSize)
+  assert.ok(
+    t18ReductionRatio > 0.85,
+    `expected Table T18 payload reduction > 85%, got ${(t18ReductionRatio * 100).toFixed(1)}%`,
+  )
+  assert.ok(
+    ch9PayloadSize < defaultPayloadSize * 0.35,
+    `expected Chapter 9 slice payload to be much smaller than default read (${ch9PayloadSize} vs ${defaultPayloadSize})`,
+  )
+
+  // Cache invalidation on revision change
+  wordStructureIndexCache.invalidate(cacheKey.filePath)
+  const afterInvalidate = readWordDocument(corpusEditor, {
+    mode: 'slice',
+    tableIndex: 18,
+    cacheKey: { ...cacheKey, revision: 1 },
+  })
+  assert.equal(afterInvalidate.success, true)
+  assert.equal(wordStructureIndexCache.getStats().misses, 2)
+}
+
+// 20. Mammoth fallback text truncation respects WORD_MAX_READ_CHARS and 256 KiB IPC byte cap.
+{
+  const hugeCjk = '中文超长文档降级读取安全测试段落内容。'.repeat(6000) // ~108k chars, ~324 KiB UTF-8
+  const capped = truncateWordFallbackText(hugeCjk)
+  assert.equal(capped.truncated, true)
+  assert.ok(capped.content.length <= WORD_MAX_READ_CHARS + 300)
+  assert.ok(capped.shownBytes <= WORD_MAX_READ_BYTES, `expected shownBytes <= ${WORD_MAX_READ_BYTES}, got ${capped.shownBytes}`)
+  assert.ok(capped.shownBytes < 256 * 1024, 'must remain strictly below 256 KiB IPC cap')
+  assert.match(capped.content, /Truncated fallback Word text/)
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')
