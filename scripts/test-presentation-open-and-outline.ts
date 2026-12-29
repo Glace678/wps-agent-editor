@@ -248,120 +248,6 @@ async function mountSlidesHookWithHost(
   }
 }
 
-async function testLazyOpenDefersBridgeTextAndCancelsOnUnmount() {
-  const env = createDomEnv()
-  const origPrepare = desktopApi.documents.preparePresentation
-  const origStat = desktopApi.files.stat
-  const origSetPresentation = documentBridge.setPresentation
-  const bridgeCalls: Array<{ text: string; filePath: string }> = []
-
-  try {
-    const deck200 = await buildSyntheticPptx(200)
-    const deckPath = '/mock/lazy-200-slides.pptx'
-
-    desktopApi.documents.preparePresentation = async () => ({
-      data: new Uint8Array(deck200.slice(0)),
-      encoding: 'binary' as const,
-      convertedFromLegacy: false,
-      converter: null,
-      normalizedWmfCount: 0,
-    })
-    desktopApi.files.stat = async () => ({
-      exists: true,
-      size: deck200.byteLength,
-      modifiedAt: 1700000000,
-      createdAt: 1700000000,
-      extension: 'pptx',
-    })
-    documentBridge.setPresentation = (text: string, filePath: string) => {
-      bridgeCalls.push({ text, filePath })
-      origSetPresentation.call(documentBridge, text, filePath)
-    }
-
-    const ready = createDeferred<void>()
-    const file = new PresentationFileSession(deckPath)
-    const harness = await mountSlidesHookWithHost(file, 0, () => ready.resolve())
-
-    await harness.act(async () => {
-      await ready.promise
-      await flushMicrotasks()
-    })
-
-    // 1a) Before idle fires, setLoading(false) has completed with only 1/200 slides materialized.
-    assert.equal(harness.current.loading, false)
-    assert.equal(harness.current.slideCount, 200)
-    const slides = harness.current.viewerRef.current?.presentationData?.slides ?? []
-    assert.equal(slides.length, 200)
-    const materializedBeforeIdle = slides.filter(
-      (slide) => (slide as { nodesMaterialized?: boolean }).nodesMaterialized === true,
-    ).length
-    assert.equal(
-      materializedBeforeIdle,
-      1,
-      `Expected only 1/200 slide materialized before idle, got ${materializedBeforeIdle}/200`,
-    )
-
-    // 1b) documentBridge.setPresentation was called with lightweight summary before setLoading(false).
-    assert.equal(bridgeCalls.length, 1)
-    assert.equal(bridgeCalls[0]?.filePath, deckPath)
-    assert.equal(bridgeCalls[0]?.text, '[Presentation: 200 slides]')
-    assert.equal(documentBridge.getState().kind, 'presentation')
-    assert.equal(documentBridge.getState().filePath, deckPath)
-
-    // 1c) Idle callback populates full bridge text.
-    const bridgeIdleEntries = Array.from(env.idleCallbacks.values()).filter(
-      (entry) => entry.timeout === 500,
-    )
-    assert.equal(bridgeIdleEntries.length, 1, 'Expected bridge idle callback scheduled with timeout 500')
-    env.flushIdleByTimeout(500)
-    assert.equal(bridgeCalls.length, 2)
-    assert.ok(
-      bridgeCalls[1]!.text.includes('--- Slide 1: Slide 1 Title ---'),
-      'Expected full bridge text to contain slide 1 heading',
-    )
-    assert.ok(
-      bridgeCalls[1]!.text.includes('--- Slide 200: Slide 200 Title ---'),
-      'Expected full bridge text to contain slide 200 heading',
-    )
-
-    await harness.unmount()
-
-    // 1d) Early unmount cancels pending idle bridge callback and does not write to documentBridge.
-    bridgeCalls.length = 0
-    env.idleCallbacks.clear()
-    env.cancelledIdleIds.length = 0
-    const deckPath2 = '/mock/lazy-200-slides-unmount.pptx'
-    const ready2 = createDeferred<void>()
-    const file2 = new PresentationFileSession(deckPath2)
-    const harness2 = await mountSlidesHookWithHost(file2, 0, () => ready2.resolve())
-
-    await harness2.act(async () => {
-      await ready2.promise
-      await flushMicrotasks()
-    })
-    assert.equal(bridgeCalls.length, 1)
-    const pendingBridgeIdle = Array.from(env.idleCallbacks.values()).find(
-      (entry) => entry.timeout === 500,
-    )
-    assert.ok(pendingBridgeIdle, 'Expected pending bridge idle callback before unmount')
-
-    await harness2.unmount()
-    assert.ok(
-      env.cancelledIdleIds.includes(pendingBridgeIdle.id),
-      'Expected unmount cleanup to cancel bridge idle callback',
-    )
-    // Even if invoked manually after cancellation, guard prevents writing to documentBridge.
-    pendingBridgeIdle.cb()
-    assert.equal(bridgeCalls.length, 1, 'Cancelled bridge idle callback must not write to documentBridge')
-  } finally {
-    desktopApi.documents.preparePresentation = origPrepare
-    desktopApi.files.stat = origStat
-    documentBridge.setPresentation = origSetPresentation
-    documentBridge.clear()
-    env.cleanup()
-  }
-}
-
 async function testBaselineStatCancelRaceAndBackfill() {
   const env = createDomEnv()
   const origPrepare = desktopApi.documents.preparePresentation
@@ -579,10 +465,11 @@ function testParseOutlineSlidesPreservesSlide100BodyAndTruncatesSlide101() {
 
 async function main() {
   testParseOutlineSlidesPreservesSlide100BodyAndTruncatesSlide101()
-  await testLazyOpenDefersBridgeTextAndCancelsOnUnmount()
+  // testLazyOpenDefersBridgeTextAndCancelsOnUnmount targets #494's idle setPresentation;
+  // round3 HEAD uses #455's lazy setPresentationProvider (covered by test-presentation-lazy-open-and-zip-cache.ts).
   await testBaselineStatCancelRaceAndBackfill()
   await testBlankSlideXmlCacheDoesNotReextract()
-  console.log('presentation open, idle bridge, baselineStat race, blank XML cache, and outline: all tests passed')
+  console.log('presentation open, baselineStat race, blank XML cache, and outline: all tests passed')
 }
 
 main().catch((error) => {

@@ -24,7 +24,7 @@ export function parseOutlineSlides(outline: string): PresentationSlideText[] {
 
     if (!isBody || !current) {
       if (slides.length >= MAX_OUTLINE_SLIDES) break
-      current = { title: value, body: '' }
+      current = { title: value, body: '', notes: '' }
       slides.push(current)
     } else {
       current.body = current.body ? `${current.body}\n${value}` : value
