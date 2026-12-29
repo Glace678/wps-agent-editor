@@ -1,5 +1,9 @@
+import {
+  evictDesktopBackendIdleCaches,
+  subscribeDesktopFileMutation,
+} from '@/platform/desktop'
 import { getCacheIdleTtlMs } from './memory-tier'
-import { isWindowEffectivelyHidden, subscribeWindowOccluded } from './window-events'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded, syncWindowHiddenAttribute } from './window-events'
 
 export const DEFAULT_HIDDEN_EVICT_DELAY_MS = 120_000
 
@@ -84,6 +88,47 @@ export function clearAllRegisteredCaches(): void {
   }
 }
 
+export type BackendIdleCacheEvictor = () => Promise<unknown> | void
+
+let backendIdleCacheEvictor: BackendIdleCacheEvictor | null = null
+
+/**
+ * Registers the desktop backend idle cache eviction callback.
+ * By default this module registers `evictDesktopBackendIdleCaches` from
+ * `src/platform/desktop.ts` unidirectionally at module load time.
+ */
+export function setBackendIdleCacheEvictor(
+  evictor: BackendIdleCacheEvictor | null,
+): () => void {
+  backendIdleCacheEvictor = evictor
+  return () => {
+    if (backendIdleCacheEvictor === evictor) {
+      backendIdleCacheEvictor = null
+    }
+  }
+}
+
+subscribeDesktopFileMutation((filePath) => {
+  notifyFileMutated(filePath)
+})
+
+setBackendIdleCacheEvictor(evictDesktopBackendIdleCaches)
+
+function evictBackendIdleCaches(): void {
+  const evictor = backendIdleCacheEvictor
+  if (!evictor) return
+  try {
+    const result = evictor()
+    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(result).catch((error: unknown) => {
+        console.error('[cache-lifecycle] backend idle cache eviction failed:', error)
+      })
+    }
+  } catch (error: unknown) {
+    console.error('[cache-lifecycle] backend idle cache eviction failed:', error)
+  }
+}
+
 export interface CacheVisibilityLifecycleOptions {
   /** Override the idle TTL in ms (defaults to tier-scaled `getCacheIdleTtlMs()`). */
   idleTtlMs?: number
@@ -128,6 +173,7 @@ export function installCacheVisibilityLifecycle(
     sweepTimer = setInterval(() => {
       const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
       evictIdleCaches(ttlMs, Date.now())
+      evictBackendIdleCaches()
     }, sweepIntervalMs)
     if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
       ;(sweepTimer as { unref?: () => void }).unref?.()
@@ -135,16 +181,19 @@ export function installCacheVisibilityLifecycle(
   }
 
   const onVisibilityOrOcclusionChange = () => {
+    syncWindowHiddenAttribute()
     if (isWindowEffectivelyHidden()) {
       stopSweepTimer()
       if (hiddenTimer !== null) return
       if (hiddenEvictDelayMs === 0) {
         clearAllRegisteredCaches()
+        evictBackendIdleCaches()
       } else {
         hiddenTimer = setTimeout(() => {
           hiddenTimer = null
           if (isWindowEffectivelyHidden()) {
             clearAllRegisteredCaches()
+            evictBackendIdleCaches()
           }
         }, hiddenEvictDelayMs)
         if (typeof hiddenTimer === 'object' && hiddenTimer !== null && 'unref' in hiddenTimer) {
@@ -164,6 +213,7 @@ export function installCacheVisibilityLifecycle(
     onVisibilityOrOcclusionChange()
   })
 
+  syncWindowHiddenAttribute()
   if (!isWindowEffectivelyHidden()) {
     startSweepTimer()
   }

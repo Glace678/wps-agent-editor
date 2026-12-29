@@ -151,7 +151,7 @@ pub(super) fn spawn_test_child() -> Child {
     child
 }
 
-fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
+pub(super) fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
     let child = spawn_test_child();
     let pid = child.id();
     let (sender, _receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
@@ -1356,4 +1356,164 @@ fn stop_session_waits_for_coalesced_output_before_emitting_exit() {
         .filter_map(|e| e["text"].as_str())
         .collect();
     assert_eq!(combined_output, "coalesced-first\ncoalesced-tail\n");
+}
+
+#[test]
+fn debug_start_fenced_by_cleanup_window_runtime_rolls_back_child_and_leaves_registry_empty() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap(),
+    );
+    let label = "dbg-fence-reload-race";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+    assert_eq!(captured_epoch, 0);
+
+    let spawned_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+
+    let worker_state = Arc::clone(&state);
+    let worker_spawned = Arc::clone(&spawned_barrier);
+    let worker_release = Arc::clone(&release_barrier);
+    let worker = std::thread::spawn(move || {
+        let (_, my_gen) = stop_window_and_advance_gen(label);
+        let session = test_debug_session(label, "dbg-reload-1");
+        worker_spawned.wait();
+        worker_release.wait();
+        let result = register_debug_session(&session, &worker_state, captured_epoch, my_gen);
+        if result.is_err() {
+            stop_session(&session);
+        }
+        (result, session)
+    });
+
+    spawned_barrier.wait();
+    state.cleanup_window_runtime(label);
+    release_barrier.wait();
+
+    let (result, session) = worker.join().unwrap();
+    let err = result.expect_err("stale debug startup must be rejected after reload");
+    assert_eq!(err.code, codes::CANCELLED);
+    assert_eq!(active_session_count_for_window(label), 0);
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        session.child.lock().exited,
+        "fenced debug child process must be terminated and reaped"
+    );
+}
+
+#[test]
+fn debug_start_fenced_by_revoke_window_rolls_back_child_and_leaves_registry_empty() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap(),
+    );
+    let label = "dbg-fence-revoke-race";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+
+    let spawned_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+
+    let worker_state = Arc::clone(&state);
+    let worker_spawned = Arc::clone(&spawned_barrier);
+    let worker_release = Arc::clone(&release_barrier);
+    let worker = std::thread::spawn(move || {
+        let (_, my_gen) = stop_window_and_advance_gen(label);
+        let session = test_debug_session(label, "dbg-revoke-1");
+        worker_spawned.wait();
+        worker_release.wait();
+        let result = register_debug_session(&session, &worker_state, captured_epoch, my_gen);
+        if result.is_err() {
+            stop_session(&session);
+        }
+        (result, session)
+    });
+
+    spawned_barrier.wait();
+    state.revoke_window(label);
+    release_barrier.wait();
+
+    let (result, session) = worker.join().unwrap();
+    let err = result.expect_err("debug startup must be rejected after window destruction");
+    assert_eq!(err.code, codes::CANCELLED);
+    assert_eq!(active_session_count_for_window(label), 0);
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        session.child.lock().exited,
+        "fenced debug child process must be terminated and reaped"
+    );
+    assert_eq!(
+        state.current_window_epoch(label).unwrap_err().code,
+        codes::CANCELLED
+    );
+}
+
+#[test]
+fn concurrent_debug_starts_on_same_window_retain_only_latest_generation() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap(),
+    );
+    let label = "dbg-fence-concurrent-starts";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+
+    let a_started = Arc::new(Barrier::new(2));
+    let b_advanced = Arc::new(Barrier::new(2));
+
+    let state_a = Arc::clone(&state);
+    let a_started_worker = Arc::clone(&a_started);
+    let b_advanced_a = Arc::clone(&b_advanced);
+    let thread_a = std::thread::spawn(move || {
+        let (_, gen_a) = stop_window_and_advance_gen(label);
+        let session_a = test_debug_session(label, "dbg-A");
+        a_started_worker.wait();
+        b_advanced_a.wait();
+        let result = register_debug_session(&session_a, &state_a, captured_epoch, gen_a);
+        if result.is_err() {
+            stop_session(&session_a);
+        }
+        (result, session_a)
+    });
+
+    let state_b = Arc::clone(&state);
+    let b_advanced_b = Arc::clone(&b_advanced);
+    let thread_b = std::thread::spawn(move || {
+        a_started.wait();
+        let (_, gen_b) = stop_window_and_advance_gen(label);
+        let session_b = test_debug_session(label, "dbg-B");
+        b_advanced_b.wait();
+        let result = register_debug_session(&session_b, &state_b, captured_epoch, gen_b);
+        if result.is_err() {
+            stop_session(&session_b);
+        }
+        (result, session_b)
+    });
+
+    let (result_a, session_a) = thread_a.join().unwrap();
+    let (result_b, session_b) = thread_b.join().unwrap();
+
+    let err_a = result_a.expect_err("older debug generation dbg-A must be rejected");
+    assert_eq!(err_a.code, codes::CANCELLED);
+    assert!(session_a.stopping.load(Ordering::SeqCst));
+    assert!(
+        session_a.child.lock().exited,
+        "superseded debug child dbg-A must have exited"
+    );
+
+    result_b.expect("latest debug generation dbg-B must register successfully");
+    assert_eq!(active_session_count_for_window(label), 1);
+    assert!(find_session(label, "dbg-B").is_some());
+    assert!(find_session(label, "dbg-A").is_none());
+    assert!(!session_b.stopping.load(Ordering::SeqCst));
+
+    stop_window(label);
+    assert_eq!(active_session_count_for_window(label), 0);
 }
