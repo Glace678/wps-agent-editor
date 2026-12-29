@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { registerCloseGuardHandler } from '../src/lib/close-guard'
 import {
   flushFileSession,
   installFileSessionPersistence,
+  restoreStartupFileSession,
 } from '../src/lib/file-session-persistence'
-import { runNativeCloseFlow } from '../src/lib/use-native-close-guard'
+import { parentDirectory } from '../src/lib/path'
+import {
+  createNativeCloseFlowCoordinator,
+  runNativeCloseFlow,
+} from '../src/lib/use-native-close-guard'
 import {
   hasUnreportedDraft,
   registerDocumentDirtyProbe,
@@ -17,55 +25,70 @@ import {
 } from '../src/stores/file-session.store'
 import type { FileSessionState } from '../src/types/desktop-api'
 
-useFileSessionStore.getState().hydrate({
-  mainDirectory: 'C:\\workspace',
-  currentDirectory: 'C:\\workspace\\docs',
-  recentDirectories: [
+function withNavigatorPlatform(platform: string, fn: () => void): void {
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: { platform }, configurable: true })
+    fn()
+  } finally {
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+  }
+}
+
+let session: FileSessionState
+
+withNavigatorPlatform('Win32', () => {
+  useFileSessionStore.getState().hydrate({
+    mainDirectory: 'C:\\workspace',
+    currentDirectory: 'C:\\workspace\\docs',
+    recentDirectories: [
+      'C:\\workspace\\docs',
+      'c:/workspace/docs',
+      'C:\\workspace',
+    ],
+    openFiles: [
+      'C:\\workspace\\one.txt',
+      'c:/workspace/one.txt',
+      'C:\\workspace\\two.docx',
+    ],
+    activeFile: 'C:\\workspace\\two.docx',
+  })
+
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.deepEqual(session.recentDirectories, [
     'C:\\workspace\\docs',
-    'c:/workspace/docs',
     'C:\\workspace',
-  ],
-  openFiles: [
+  ])
+  assert.deepEqual(session.openFiles, [
     'C:\\workspace\\one.txt',
-    'c:/workspace/one.txt',
     'C:\\workspace\\two.docx',
-  ],
-  activeFile: 'C:\\workspace\\two.docx',
+  ])
+  assert.equal(session.activeFile, 'C:\\workspace\\two.docx')
+
+  useFileSessionStore.getState().visitDirectory('C:\\workspace\\src')
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.equal(session.currentDirectory, 'C:\\workspace\\src')
+  assert.deepEqual(session.recentDirectories.slice(0, 3), [
+    'C:\\workspace\\src',
+    'C:\\workspace\\docs',
+    'C:\\workspace',
+  ])
+
+  useFileSessionStore.getState().setDocuments([
+    'C:\\workspace\\two.docx',
+    'C:\\workspace\\one.txt',
+  ], 'C:\\workspace\\one.txt')
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.deepEqual(session.openFiles, [
+    'C:\\workspace\\two.docx',
+    'C:\\workspace\\one.txt',
+  ])
+  assert.equal(session.activeFile, 'C:\\workspace\\one.txt')
+
+  useFileSessionStore.getState().setDocuments(session.openFiles, 'C:\\missing.txt')
+  assert.equal(useFileSessionStore.getState().activeFile, null)
 })
-
-let session = selectFileSession(useFileSessionStore.getState())
-assert.deepEqual(session.recentDirectories, [
-  'C:\\workspace\\docs',
-  'C:\\workspace',
-])
-assert.deepEqual(session.openFiles, [
-  'C:\\workspace\\one.txt',
-  'C:\\workspace\\two.docx',
-])
-assert.equal(session.activeFile, 'C:\\workspace\\two.docx')
-
-useFileSessionStore.getState().visitDirectory('C:\\workspace\\src')
-session = selectFileSession(useFileSessionStore.getState())
-assert.equal(session.currentDirectory, 'C:\\workspace\\src')
-assert.deepEqual(session.recentDirectories.slice(0, 3), [
-  'C:\\workspace\\src',
-  'C:\\workspace\\docs',
-  'C:\\workspace',
-])
-
-useFileSessionStore.getState().setDocuments([
-  'C:\\workspace\\two.docx',
-  'C:\\workspace\\one.txt',
-], 'C:\\workspace\\one.txt')
-session = selectFileSession(useFileSessionStore.getState())
-assert.deepEqual(session.openFiles, [
-  'C:\\workspace\\two.docx',
-  'C:\\workspace\\one.txt',
-])
-assert.equal(session.activeFile, 'C:\\workspace\\one.txt')
-
-useFileSessionStore.getState().setDocuments(session.openFiles, 'C:\\missing.txt')
-assert.equal(useFileSessionStore.getState().activeFile, null)
 
 const first = '/workspace/first.txt'
 const second = '/workspace/second.txt'
@@ -119,32 +142,69 @@ try {
 
 // UNC paths must preserve their leading // identity so they never collide with
 // POSIX paths, while still deduplicating mixed-case / mixed-slash UNC variants.
-useFileSessionStore.getState().hydrate({
-  mainDirectory: '\\\\fileserver\\shared',
-  currentDirectory: '\\\\fileserver\\shared\\docs',
-  recentDirectories: [
+withNavigatorPlatform('Win32', () => {
+  useFileSessionStore.getState().hydrate({
+    mainDirectory: '\\\\fileserver\\shared',
+    currentDirectory: '\\\\fileserver\\shared\\docs',
+    recentDirectories: [
+      '\\\\FILESERVER\\Shared\\docs',
+      '//fileserver/shared//docs',
+      '/fileserver/shared/docs',
+    ],
+    openFiles: [
+      '\\\\fileserver\\shared\\budget.xlsx',
+      '\\\\FILESERVER\\Shared\\Budget.xlsx',
+      '//fileserver/shared//budget.xlsx',
+      '/fileserver/shared/budget.xlsx',
+    ],
+    activeFile: '//FILESERVER/Shared/Budget.xlsx',
+  })
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.deepEqual(session.recentDirectories, [
     '\\\\FILESERVER\\Shared\\docs',
-    '//fileserver/shared//docs',
     '/fileserver/shared/docs',
-  ],
-  openFiles: [
+  ])
+  assert.deepEqual(session.openFiles, [
     '\\\\fileserver\\shared\\budget.xlsx',
-    '\\\\FILESERVER\\Shared\\Budget.xlsx',
-    '//fileserver/shared//budget.xlsx',
     '/fileserver/shared/budget.xlsx',
-  ],
-  activeFile: '//FILESERVER/Shared/Budget.xlsx',
+  ])
+  assert.equal(session.activeFile, '\\\\fileserver\\shared\\budget.xlsx')
 })
-session = selectFileSession(useFileSessionStore.getState())
-assert.deepEqual(session.recentDirectories, [
-  '\\\\FILESERVER\\Shared\\docs',
-  '/fileserver/shared/docs',
-])
-assert.deepEqual(session.openFiles, [
-  '\\\\fileserver\\shared\\budget.xlsx',
-  '/fileserver/shared/budget.xlsx',
-])
-assert.equal(session.activeFile, '\\\\fileserver\\shared\\budget.xlsx')
+
+// Pre-hydration directory and document mutations must be merged rather than
+// clobbered when initial hydrate() resolves.
+{
+  useFileSessionStore.setState({
+    mainDirectory: null,
+    currentDirectory: null,
+    recentDirectories: [],
+    openFiles: [],
+    activeFile: null,
+    hydrated: false,
+  })
+  useFileSessionStore.getState().visitDirectory('/project-b')
+  useFileSessionStore.getState().setDocuments(['/project-b/draft.md'], '/project-b/draft.md')
+  useFileSessionStore.getState().hydrate({
+    mainDirectory: '/project-a',
+    currentDirectory: '/project-a',
+    recentDirectories: ['/project-a'],
+    openFiles: ['/project-a/readme.md', '/project-b/draft.md'],
+    activeFile: '/project-a/readme.md',
+  })
+  session = selectFileSession(useFileSessionStore.getState())
+  assert.equal(session.mainDirectory, '/project-a')
+  assert.equal(session.currentDirectory, '/project-b')
+  assert.deepEqual(session.recentDirectories, ['/project-b', '/project-a'])
+  assert.deepEqual(session.openFiles, ['/project-b/draft.md', '/project-a/readme.md'])
+  assert.equal(session.activeFile, '/project-b/draft.md')
+}
+
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share', true), null)
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share\\', true), null)
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share\\docs', true), '\\\\?\\UNC\\server\\share\\')
+assert.equal(parentDirectory('\\\\?\\UNC\\server\\share\\docs\\q4', true), '\\\\?\\UNC\\server\\share\\docs')
+assert.equal(parentDirectory('\\\\?\\C:\\', true), null)
+assert.equal(parentDirectory('\\\\?\\C:\\Users\\docs', true), '\\\\?\\C:\\Users')
 
 interface Deferred<T> {
   promise: Promise<T>
@@ -353,7 +413,316 @@ async function runCloseFlushTests(): Promise<void> {
 // 7. flushFileSession resolves cleanly when no persistence subscriber is installed.
 await flushFileSession()
 
-console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, deferred navigation, and draft-probe identity')
+// 8. Initial hydrate() (hydrated: false -> true) must not trigger saveSession.
+{
+  const saved: FileSessionState[] = []
+  useFileSessionStore.setState({
+    mainDirectory: null,
+    currentDirectory: null,
+    recentDirectories: [],
+    openFiles: [],
+    activeFile: null,
+    hydrated: false,
+  })
+  const dispose = installFileSessionPersistence(async (snapshot) => {
+    saved.push(snapshot)
+  })
+  try {
+    useFileSessionStore.getState().hydrate({
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    })
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(saved.length, 0, 'Hydration transition must not overwrite disk session')
+
+    useFileSessionStore.getState().visitDirectory('/workspace/after-hydrate')
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(saved.length, 1, 'Post-hydration visitDirectory must trigger saveSession')
+    assert.equal(saved[0]?.currentDirectory, '/workspace/after-hydrate')
+
+    useFileSessionStore.getState().setDocuments(
+      ['/workspace/after-hydrate/doc.md'],
+      '/workspace/after-hydrate/doc.md',
+    )
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(saved.length, 2, 'Post-hydration setDocuments must trigger saveSession')
+    assert.equal(saved[1]?.activeFile, '/workspace/after-hydrate/doc.md')
+  } finally {
+    dispose()
+  }
+}
+
+// 9. Active quit flow superseded by reload/close emits cancelQuit once so WindowGuard unlocks.
+{
+  let quitArmed = false
+  let cancelQuitCalls = 0
+  let confirmQuitCalls = 0
+  let confirmReloadCalls = 0
+  let confirmCloseCalls = 0
+  const promptDeferreds: Array<{ deferred: Deferred<boolean>; signal: AbortSignal }> = []
+
+  const unregisterGuard = registerCloseGuardHandler((signal) => {
+    const deferred = createDeferred<boolean>()
+    promptDeferreds.push({ deferred, signal })
+    signal.addEventListener('abort', () => deferred.resolve(false), { once: true })
+    return deferred.promise
+  })
+
+  try {
+    const coordinator = createNativeCloseFlowCoordinator({
+      cancelQuit: async () => {
+        cancelQuitCalls += 1
+        quitArmed = false
+      },
+      flushTimeoutMs: 50,
+    })
+
+    quitArmed = true
+    const quitFlow = coordinator.beginFlow(
+      'quit',
+      () => { confirmQuitCalls += 1; quitArmed = false },
+      () => { cancelQuitCalls += 1; quitArmed = false },
+    )
+    const reloadFlow = coordinator.beginFlow('reload', () => { confirmReloadCalls += 1 })
+    assert.equal(promptDeferreds[0].signal.aborted, true)
+    assert.equal(cancelQuitCalls, 1)
+    assert.equal(quitArmed, false)
+    promptDeferreds[1].deferred.resolve(true)
+    await Promise.all([quitFlow, reloadFlow])
+    assert.equal(confirmQuitCalls, 0)
+    assert.equal(confirmReloadCalls, 1)
+    assert.equal(cancelQuitCalls, 1)
+
+    quitArmed = true
+    const quitFlow2 = coordinator.beginFlow(
+      'quit',
+      () => { confirmQuitCalls += 1; quitArmed = false },
+      () => { cancelQuitCalls += 1; quitArmed = false },
+    )
+    const closeFlow = coordinator.beginFlow('close', () => { confirmCloseCalls += 1 })
+    assert.equal(promptDeferreds[2].signal.aborted, true)
+    assert.equal(cancelQuitCalls, 2)
+    assert.equal(quitArmed, false)
+    promptDeferreds[3].deferred.resolve(true)
+    await Promise.all([quitFlow2, closeFlow])
+    assert.equal(confirmCloseCalls, 1)
+    assert.equal(cancelQuitCalls, 2)
+  } finally {
+    unregisterGuard()
+  }
+}
+
+// 10. Startup session restoration converges on FileSessionStore + drainStartupFiles
+// and never falls back to cross-window localStorage['notepad-last-file'].
+{
+  const resetStoresForStartup = () => {
+    useEditorStore.getState().setCurrentFile(null)
+    useFileSessionStore.setState({
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+      hydrated: false,
+    })
+  }
+
+  const createMemoryStorage = (initial: Record<string, string>) => {
+    const map = new Map(Object.entries(initial))
+    return {
+      get: (key: string) => map.get(key) ?? null,
+      removeItem: (key: string) => {
+        map.delete(key)
+      },
+    }
+  }
+
+  // (a) Secondary window: files_session_load returns empty snapshot while
+  // localStorage['notepad-last-file'] has main window's last text file -> stays blank.
+  resetStoresForStartup()
+  const secondaryStorage = createMemoryStorage({
+    'notepad-last-file': '/workspace/main-window-secret.txt',
+  })
+  const preloadedSecondary: string[] = []
+  let secondaryHydratedCallback = false
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => 0,
+    preloadEditor: (filePath) => preloadedSecondary.push(filePath),
+    onHydrated: () => {
+      secondaryHydratedCallback = true
+    },
+    storage: secondaryStorage,
+  })
+  assert.equal(secondaryHydratedCallback, true)
+  assert.equal(useEditorStore.getState().currentFile, null, 'Secondary window must remain blank despite notepad-last-file')
+  assert.deepEqual(useFileSessionStore.getState().openFiles, [])
+  assert.equal(useFileSessionStore.getState().activeFile, null)
+  assert.deepEqual(preloadedSecondary, [])
+  assert.equal(secondaryStorage.get('notepad-last-file'), null, 'Legacy notepad-last-file key should be cleaned up on startup')
+
+  // (b) Main window after closing all tabs: directories persist, openFiles/activeFile
+  // are empty, and stale notepad-last-file exists -> stays blank on restart.
+  resetStoresForStartup()
+  const closedAllStorage = createMemoryStorage({
+    'notepad-last-file': '/workspace/closed-doc.md',
+  })
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: '/workspace',
+      currentDirectory: '/workspace',
+      recentDirectories: ['/workspace'],
+      openFiles: [],
+      activeFile: null,
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => 0,
+    storage: closedAllStorage,
+  })
+  assert.equal(useEditorStore.getState().currentFile, null, 'Main window with all tabs closed must remain blank on restart')
+  assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
+  assert.deepEqual(useFileSessionStore.getState().openFiles, [])
+  assert.equal(useFileSessionStore.getState().activeFile, null)
+  assert.equal(closedAllStorage.get('notepad-last-file'), null)
+
+  // (c) Explicit startup file queue (e.g. app_window_new(path)) via drainStartupFiles()
+  // still opens the requested target file without clobbering it.
+  resetStoresForStartup()
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => {
+      useEditorStore.getState().setCurrentFile('/workspace/explicit-launch.txt')
+      return 1
+    },
+    storage: createMemoryStorage({ 'notepad-last-file': '/workspace/stale.txt' }),
+  })
+  assert.equal(
+    useEditorStore.getState().currentFile,
+    '/workspace/explicit-launch.txt',
+    'Explicit startup file from drainStartupFiles() must still open',
+  )
+
+  // (d) Normal main window session restoration still restores activeFile and preloads editor,
+  // while notepad-startup-behavior === 'new' (restoreDocuments === false) keeps documents blank.
+  resetStoresForStartup()
+  const preloadedMain: string[] = []
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: '/workspace',
+      currentDirectory: '/workspace',
+      recentDirectories: ['/workspace'],
+      openFiles: ['/workspace/first.txt', '/workspace/second.md'],
+      activeFile: '/workspace/second.md',
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => 0,
+    preloadEditor: (filePath) => preloadedMain.push(filePath),
+    storage: createMemoryStorage({}),
+  })
+  assert.deepEqual(preloadedMain, ['/workspace/second.md'])
+  assert.equal(useEditorStore.getState().currentFile, '/workspace/second.md')
+  assert.deepEqual(useFileSessionStore.getState().openFiles, ['/workspace/first.txt', '/workspace/second.md'])
+  assert.equal(useFileSessionStore.getState().activeFile, '/workspace/second.md')
+
+  resetStoresForStartup()
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: '/workspace',
+      currentDirectory: '/workspace',
+      recentDirectories: ['/workspace'],
+      openFiles: ['/workspace/first.txt'],
+      activeFile: '/workspace/first.txt',
+    },
+    restoreDocuments: false,
+    drainStartupFiles: async () => 0,
+    storage: createMemoryStorage({}),
+  })
+  assert.equal(useEditorStore.getState().currentFile, null)
+  assert.deepEqual(useFileSessionStore.getState().openFiles, [])
+  assert.equal(useFileSessionStore.getState().activeFile, null)
+  assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
+
+  // (e) Restricted WebView safety (#727): throwing localStorage getter must not abort restoreStartupFileSession.
+  resetStoresForStartup()
+  const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const restrictedWindow = {}
+  Object.defineProperty(restrictedWindow, 'localStorage', {
+    configurable: true,
+    get() {
+      throw new DOMException('The operation is insecure.', 'SecurityError')
+    },
+  })
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: restrictedWindow,
+  })
+  try {
+    await restoreStartupFileSession({
+      restoredSession: {
+        mainDirectory: '/workspace',
+        currentDirectory: '/workspace',
+        recentDirectories: ['/workspace'],
+        openFiles: ['/workspace/safe.txt'],
+        activeFile: '/workspace/safe.txt',
+      },
+      restoreDocuments: true,
+      drainStartupFiles: async () => 0,
+    })
+    assert.equal(useEditorStore.getState().currentFile, '/workspace/safe.txt')
+  } finally {
+    if (originalWindowDescriptor) {
+      Object.defineProperty(globalThis, 'window', originalWindowDescriptor)
+    } else {
+      delete (globalThis as Record<string, unknown>).window
+    }
+  }
+
+  // (f) Source contract: no writer in TextEditor.tsx and no fallback reader in App.tsx.
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf8')
+  assert.equal(
+    appSource.includes("safeStorage.get('notepad-startup-behavior')"),
+    true,
+    'src/App.tsx must read notepad-startup-behavior through safeStorage',
+  )
+  const textEditorSource = fs.readFileSync(
+    path.join(repoRoot, 'src/lightweight-office/editors/TextEditor.tsx'),
+    'utf8',
+  )
+  assert.equal(
+    appSource.includes('notepad-last-file'),
+    false,
+    'src/App.tsx must not reference legacy notepad-last-file fallback',
+  )
+  assert.equal(
+    textEditorSource.includes('notepad-last-file'),
+    false,
+    'TextEditor.tsx must not write legacy notepad-last-file',
+  )
+}
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, and startup session isolation')
 }
 
 runCloseFlushTests().catch((error: unknown) => {

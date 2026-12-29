@@ -82,21 +82,29 @@ test('required Office default chords map to expected action ids', () => {
   assert.equal(f12.actionId, 'saveAs')
 })
 
-test('matchKeyEvent is case-insensitive on letters and treats Meta as Ctrl', () => {
+test('matchKeyEvent is case-insensitive on letters and uses platform-aware primary modifier', () => {
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 'S', ctrlKey: true }), 'Ctrl+S'),
+    matchKeyEvent(keyEvent({ key: 'S', ctrlKey: true }), 'Ctrl+S', { isMac: false }),
     true,
   )
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S'),
-    true,
-  )
-  assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+S'),
+    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S', { isMac: false }),
     false,
   )
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+S'),
+    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S', { isMac: true }),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true }), 'Ctrl+S', { isMac: true }),
+    false,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+S', { isMac: false }),
+    false,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+S', { isMac: false }),
     true,
   )
 })
@@ -305,6 +313,38 @@ test('every catalog binding has unique id and valid defaultChord', () => {
     assert.ok(b.label)
     assert.ok(b.contexts.length > 0)
   }
+})
+
+test('indexed resolver preserves zoom, numpad, Ctrl+Shift+Z, and platform-aware primary modifier', () => {
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word', isMac: false })?.actionId, 'save')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word', isMac: false }), null)
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word', isMac: true })?.actionId, 'save')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word', isMac: true }), null)
+
+  const redoShiftZ = resolveActionFromEvent(keyEvent({ key: 'Z', ctrlKey: true, shiftKey: true }), { context: 'word' })
+  assert.equal(redoShiftZ?.actionId, 'redo')
+  assert.equal(redoShiftZ?.binding.id, 'edit.redo.shiftZ')
+
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), { context: 'word' })?.actionId, 'zoomIn')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }), { context: 'word' })?.binding.id, 'view.zoomIn.plus')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }), { context: 'word' })?.actionId, 'zoomIn')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '=', ctrlKey: true, shiftKey: true, code: 'KeyQ' }), { context: 'word' }), null)
+
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '-', ctrlKey: true, code: 'Minus' }), { context: 'word' })?.actionId, 'zoomOut')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '-', ctrlKey: true, code: 'NumpadSubtract' }), { context: 'word' })?.actionId, 'zoomOut')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '0', ctrlKey: true, code: 'Digit0' }), { context: 'word' })?.actionId, 'zoomReset')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '0', ctrlKey: true, code: 'Numpad0' }), { context: 'word' })?.actionId, 'zoomReset')
+
+  const first = parseChord('Ctrl+Shift+Z')
+  const second = parseChord('Ctrl+Shift+Z')
+  assert.equal(first, second)
+  assert.ok(Object.isFrozen(first))
+
+  const mutableOverrides = { 'file.save': 'Ctrl+Alt+K' }
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'k', ctrlKey: true, altKey: true }), { context: 'word', chordOverrides: mutableOverrides })?.actionId, 'save')
+  mutableOverrides['file.save'] = 'Ctrl+Alt+L'
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'k', ctrlKey: true, altKey: true }), { context: 'word', chordOverrides: mutableOverrides }), null)
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'l', ctrlKey: true, altKey: true }), { context: 'word', chordOverrides: mutableOverrides })?.actionId, 'save')
 })
 
 console.log(`\n${passed} catalog tests passed (catalog size ${OFFICE_SHORTCUT_CATALOG_COUNT})`)
