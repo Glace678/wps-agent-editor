@@ -2,6 +2,15 @@ import type { ChatMessage } from '@/types/agent'
 
 export type SessionCacheTone = 'high' | 'partial' | 'warmed' | 'neutral'
 
+export const SESSION_CACHE_TONE_CLASS: Record<SessionCacheTone, string> = {
+  high: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  partial: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  warmed: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400',
+  neutral: 'border-border/70 bg-muted/50 text-muted-foreground',
+}
+
+export const SESSION_CACHE_UNMEASURED_KEY = 'unmeasured'
+
 export interface SessionCacheMetrics {
   read: number
   write: number
@@ -32,18 +41,27 @@ export function summarizeSessionCacheKey(
   let write = 0
   let miss = 0
   let requests = 0
+  let hasUnmeasuredAssistant = false
   for (const msg of messages) {
-    if (msg.role !== 'assistant' || !msg.cacheUsage?.measured) continue
+    if (msg.role !== 'assistant' || msg.streamingRunId) continue
     if (hasScope) {
       if (scopeProviderId && msg.providerId !== scopeProviderId) continue
       if (scopeModel && msg.model !== scopeModel) continue
+    }
+    if (!msg.cacheUsage?.measured) {
+      if (msg.cacheUsage?.measured === false) {
+        hasUnmeasuredAssistant = true
+      }
+      continue
     }
     read += msg.cacheUsage.cacheReadTokens
     write += msg.cacheUsage.cacheWriteTokens
     miss += msg.cacheUsage.cacheMissTokens
     requests += Math.max(1, msg.cacheUsage.requests)
   }
-  if (requests === 0) return ''
+  if (requests === 0) {
+    return hasUnmeasuredAssistant ? SESSION_CACHE_UNMEASURED_KEY : ''
+  }
   return `${read}|${write}|${miss}|${requests}`
 }
 
@@ -78,7 +96,7 @@ export function computeSessionCacheMetrics(
 }
 
 export function parseSessionCacheSummary(summaryKey: string): SessionCacheMetrics | null {
-  if (!summaryKey) return null
+  if (!summaryKey || summaryKey === SESSION_CACHE_UNMEASURED_KEY) return null
   const [read, write, miss, requests] = summaryKey.split('|').map(Number)
   return computeSessionCacheMetrics(read, write, miss, requests)
 }

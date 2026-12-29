@@ -7,6 +7,7 @@ import type {
   DebugStartResult,
   RoutedDebugEvent,
 } from './code'
+import type { WireDocumentEvent } from './document'
 import type {
   AuthStatus,
   CodexImportResult,
@@ -91,7 +92,7 @@ export interface InvokeOptions {
 
 export interface DesktopChannel<T> {
   readonly id: number
-  onmessage: ((message: T) => void) | null
+  onmessage: (message: T) => void
   toJSON: () => string
 }
 
@@ -131,6 +132,15 @@ export interface FileRevealResult {
   errorCode?: FileOperationErrorCode
 }
 
+export interface FileHistoryRestoreResult extends FileRevealResult {
+  historyWarning?: string
+}
+
+/**
+ * Wire payload returned by `files_copy_to_clipboard` (`src-tauri/src/commands/files.rs`
+ * `ClipboardResult`). Backend `#[derive(ts_rs::TS)]` export is tracked in a separate
+ * Rust follow-up PR so this interface stays aligned with the current wire shape.
+ */
 export interface FileClipboardResult extends FileRevealResult {
   method?: 'file' | 'path'
 }
@@ -155,7 +165,7 @@ export interface FilesApi {
   removeRecent: (filePath: string) => Promise<GrantedRecentFile[]>
   copyToClipboard: (filePaths: string | string[]) => Promise<FileClipboardResult>
   historyList: (filePath: string) => Promise<FileVersion[]>
-  historyRestore: (filePath: string, versionId: string) => Promise<FileRevealResult>
+  historyRestore: (filePath: string, versionId: string) => Promise<FileHistoryRestoreResult>
   getGrantId: (filePath: string) => string | undefined
   registerGrant: (grant: GrantedPath) => void
   forgetGrant: (filePath: string) => void
@@ -200,6 +210,23 @@ export interface SystemFontFace {
   outlineEmbeddingAllowed: boolean
 }
 
+export interface SaveBaseline {
+  modifiedAtMs: number
+  size: number
+}
+
+export interface SaveDocumentOptions {
+  expectedBaseline?: SaveBaseline | null
+  forceOverwrite?: boolean
+}
+
+export interface DocumentExternalChangePayload {
+  path: string
+  sourceWindow: string
+  source: string
+  action?: string
+}
+
 export interface SaveDocumentResult {
   success: boolean
   historyWarning?: string
@@ -210,9 +237,18 @@ export interface DocumentsApi {
   prepareWord: (filePath: string) => Promise<PreparedWordDocument>
   preparePresentation: (filePath: string) => Promise<PreparedPresentationDocument>
   prepareSpreadsheet: (filePath: string) => Promise<Uint8Array>
-  saveBinary: (filePath: string, data: BinaryLike) => Promise<SaveDocumentResult>
+  saveBinary: (
+    filePath: string,
+    data: BinaryLike,
+    options?: SaveDocumentOptions,
+  ) => Promise<SaveDocumentResult>
   editPresentation: (request: PresentationEditRequest) => Promise<PresentationEditResult>
-  saveText: (filePath: string, text: string, encoding: string) => Promise<SaveDocumentResult>
+  saveText: (
+    filePath: string,
+    text: string,
+    encoding: string,
+    options?: SaveDocumentOptions,
+  ) => Promise<SaveDocumentResult>
   listFonts: (language?: LanguageCode) => Promise<SystemFontFace[]>
   readFont: (fontId: string) => Promise<Uint8Array>
   copyImageToClipboard: (dataUrl: string) => Promise<{
@@ -220,7 +256,9 @@ export interface DocumentsApi {
     width: number
     height: number
   }>
-  setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
+  setCurrentFile: (filePath: string | null, seq?: number) => Promise<{ success: boolean }>
+  setOpenFiles: (filePaths: string[], seq?: number) => Promise<{ success: boolean }>
+  evictIdleCaches: () => Promise<{ success: boolean }>
 }
 
 export interface AgentsApi {
@@ -251,7 +289,7 @@ export interface AgentsApi {
   }) => Promise<{ runId: string; result: AgentTaskResult[] }>
   cancel: (runId: string) => Promise<CommandSuccess>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<{ success: boolean }>
-  sendDocumentEvent: (event: unknown) => Promise<{ success: boolean }>
+  sendDocumentEvent: (event: WireDocumentEvent) => Promise<{ success: boolean }>
 }
 
 export interface ProvidersApi {
@@ -315,6 +353,7 @@ export interface AppApi {
   setLanguage: (language: LanguageCode) => Promise<{ success: true }>
   setTheme: (preference: ThemePreference) => Promise<{ success: true }>
   performMenuAction: (action: AppMenuAction) => Promise<{ success: true }>
+  syncNativeMenuAccelerators: (accelerators: Record<string, string | null>) => Promise<{ success: true }>
   minimize: () => Promise<void>
   maximize: () => Promise<void>
   newWindow: (filePath?: string) => Promise<void>
@@ -337,6 +376,8 @@ export interface AppApi {
   markStartupHealthy: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
+  confirm: (message: string, title?: string) => Promise<boolean>
+  alert: (message: string, title?: string) => Promise<void>
   listen: <T>(
     channel: string,
     callback: (payload: T) => void,
@@ -346,7 +387,7 @@ export interface AppApi {
 
 export interface RecoveryNotice {
   resource: string
-  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt'
+  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt' | 'skipped-invalid-url'
   path: string
   message: string
 }

@@ -5,10 +5,12 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
 } from 'react'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import {
   BookOpen,
   ChevronDown,
@@ -21,7 +23,7 @@ import {
   Minus,
   Plus,
 } from 'lucide-react'
-import DOMPurify from 'dompurify'
+import DOMPurify, { type Config as DOMPurifyConfig } from 'dompurify'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
   Tooltip,
@@ -30,6 +32,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { findWordScrollContainer } from './WordDocumentLayout'
 
 export type WordViewMode = 'page' | 'outline' | 'reading' | 'web'
 
@@ -66,6 +69,29 @@ type FitZoomChoice = Extract<ZoomChoice, 'page-width' | 'text-width' | 'whole-pa
 
 const MIN_ZOOM_PERCENT = 10
 const MAX_ZOOM_PERCENT = 500
+const MAX_TEXT_WIDTH_SAMPLES = 24
+const MAX_SANITIZE_CACHE_ENTRIES = 4
+const ALTERNATE_HTML_SANITIZE_CACHE = new Map<string, string>()
+
+export function sanitizeAlternateHtml(rawHtml: string): string {
+  const cached = ALTERNATE_HTML_SANITIZE_CACHE.get(rawHtml)
+  if (cached !== undefined) {
+    ALTERNATE_HTML_SANITIZE_CACHE.delete(rawHtml)
+    ALTERNATE_HTML_SANITIZE_CACHE.set(rawHtml, cached)
+    return cached
+  }
+  const clean = DOMPurify.sanitize(rawHtml, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'base'],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
+  })
+  ALTERNATE_HTML_SANITIZE_CACHE.set(rawHtml, clean)
+  if (ALTERNATE_HTML_SANITIZE_CACHE.size > MAX_SANITIZE_CACHE_ENTRIES) {
+    const oldestKey = ALTERNATE_HTML_SANITIZE_CACHE.keys().next().value
+    if (oldestKey !== undefined) ALTERNATE_HTML_SANITIZE_CACHE.delete(oldestKey)
+  }
+  return clean
+}
 const ZOOM_SLIDER_VALUES = [
   10, 20, 30, 40, 50, 60, 70, 75, 80, 90, 100,
   110, 120, 130, 140, 150, 175, 200, 250, 350, 500,
@@ -99,17 +125,35 @@ function nearestSliderIndex(percent: number): number {
   return nearest
 }
 
-function measureTextBaseWidth(page: HTMLElement, currentScale: number): number {
-  const pageRect = page.getBoundingClientRect()
-  const candidates = Array.from(
-    page.querySelectorAll<HTMLElement>(
-      '.superdoc-line, [data-layout-fragment-id], [data-pm-start]',
-    ),
-  )
+function measureTextBaseWidth(
+  page: HTMLElement,
+  currentScale: number,
+  pageRect = page.getBoundingClientRect(),
+): number {
+  const contentBox = typeof page.querySelector === 'function'
+    ? page.querySelector<HTMLElement>(
+        '.superdoc-page-body, .superdoc-page-content, .superdoc-page__content',
+      )
+    : null
+  if (contentBox) {
+    const contentRect = contentBox.getBoundingClientRect()
+    if (contentRect.width > 0 && contentRect.width < pageRect.width) {
+      return Math.max(page.offsetWidth * 0.45, contentRect.width / Math.max(currentScale, 0.01))
+    }
+  }
+
+  const candidates = typeof page.querySelectorAll === 'function'
+    ? page.querySelectorAll<HTMLElement>(
+        '.superdoc-line, [data-layout-fragment-id], [data-pm-start]',
+      )
+    : []
+  const step = candidates.length > MAX_TEXT_WIDTH_SAMPLES
+    ? Math.ceil(candidates.length / MAX_TEXT_WIDTH_SAMPLES)
+    : 1
   let left = Number.POSITIVE_INFINITY
   let right = Number.NEGATIVE_INFINITY
-  for (const candidate of candidates) {
-    const rect = candidate.getBoundingClientRect()
+  for (let i = 0; i < candidates.length; i += step) {
+    const rect = candidates[i].getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) continue
     if (rect.right < pageRect.left || rect.left > pageRect.right) continue
     left = Math.min(left, Math.max(pageRect.left, rect.left))
@@ -119,29 +163,97 @@ function measureTextBaseWidth(page: HTMLElement, currentScale: number): number {
   return Math.max(page.offsetWidth * 0.45, visualWidth / Math.max(currentScale, 0.01))
 }
 
-function calculateFitPercent(
+function resolveFitViewport(editorRoot: ParentNode): HTMLElement | null {
+  return (
+    findWordScrollContainer(editorRoot) ??
+    editorRoot.querySelector<HTMLElement>('.superdoc__sub-document')
+  )
+}
+
+function hasPositiveRect(rect: DOMRect | DOMRectReadOnly): boolean {
+  return (
+    Number.isFinite(rect.top) &&
+    Number.isFinite(rect.bottom) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.width > 0 &&
+    rect.height > 0
+  )
+}
+
+export function selectFitTargetPage(
+  editorRoot: ParentNode,
+  viewportOverride?: HTMLElement | null,
+): HTMLElement | null {
+  const viewport = viewportOverride ?? resolveFitViewport(editorRoot)
+  if (!viewport) return null
+  const vpRect = viewport.getBoundingClientRect()
+  if (!hasPositiveRect(vpRect)) return null
+
+  const validPages: Array<{ page: HTMLElement; rect: DOMRect }> = []
+  for (const page of Array.from(editorRoot.querySelectorAll<HTMLElement>('.superdoc-page'))) {
+    const rect = page.getBoundingClientRect()
+    if (hasPositiveRect(rect)) validPages.push({ page, rect })
+  }
+  if (validPages.length === 0) return null
+
+  const viewportCenterY = (vpRect.top + vpRect.bottom) / 2
+  let centerMatch: { page: HTMLElement; rect: DOMRect } | null = null
+  for (const entry of validPages) {
+    if (entry.rect.top <= viewportCenterY && entry.rect.bottom >= viewportCenterY) {
+      if (!centerMatch || entry.rect.width > centerMatch.rect.width) centerMatch = entry
+    }
+  }
+  if (centerMatch) return centerMatch.page
+
+  const OVERLAP_TIE_EPSILON = 0.5
+  let bestOverlap: { page: HTMLElement; rect: DOMRect; overlap: number } | null = null
+  for (const entry of validPages) {
+    const overlap = Math.min(entry.rect.bottom, vpRect.bottom) - Math.max(entry.rect.top, vpRect.top)
+    if (overlap <= 0) continue
+    if (
+      !bestOverlap ||
+      overlap > bestOverlap.overlap + OVERLAP_TIE_EPSILON ||
+      (Math.abs(overlap - bestOverlap.overlap) <= OVERLAP_TIE_EPSILON &&
+        entry.rect.width > bestOverlap.rect.width)
+    ) {
+      bestOverlap = { ...entry, overlap }
+    }
+  }
+  if (bestOverlap) return bestOverlap.page
+  return validPages[0].page
+}
+
+export function calculateFitPercent(
   editorRoot: HTMLElement,
   choice: FitZoomChoice,
   currentZoom: number,
 ): number | null {
-  const viewport = editorRoot.querySelector<HTMLElement>('.superdoc__sub-document')
-  const page = editorRoot.querySelector<HTMLElement>('.superdoc-page')
+  const viewport = resolveFitViewport(editorRoot)
+  const page = selectFitTargetPage(editorRoot, viewport)
   if (!viewport || !page) return null
 
-  const pageRect = page.getBoundingClientRect()
-  const baseWidth = page.offsetWidth || pageRect.width / Math.max(currentZoom, 0.01)
-  const baseHeight = page.offsetHeight || pageRect.height / Math.max(currentZoom, 0.01)
+  let cachedPageRect: DOMRect | null = null
+  const getPageRect = () => {
+    if (cachedPageRect === null) cachedPageRect = page.getBoundingClientRect()
+    return cachedPageRect
+  }
+  const baseWidth = page.offsetWidth || getPageRect().width / Math.max(currentZoom, 0.01)
+  const baseHeight = page.offsetHeight || getPageRect().height / Math.max(currentZoom, 0.01)
   if (!baseWidth || !baseHeight) return null
 
-  const measuredScale = pageRect.width > 0 ? pageRect.width / baseWidth : currentZoom
-  const availableWidth = Math.max(1, viewport.clientWidth - 36)
+  const rightSidebar = editorRoot.querySelector<HTMLElement>('.superdoc__right-sidebar')
+  const sidebarWidth = rightSidebar ? rightSidebar.offsetWidth : 0
+  const availableWidth = Math.max(1, viewport.clientWidth - sidebarWidth - 36)
   const availableHeight = Math.max(1, viewport.clientHeight - 28)
 
   if (choice === 'page-width') {
     return clampPercent((availableWidth / baseWidth) * 100)
   }
   if (choice === 'text-width') {
-    const textWidth = measureTextBaseWidth(page, measuredScale)
+    const pageRect = getPageRect()
+    const measuredScale = pageRect.width > 0 ? pageRect.width / baseWidth : currentZoom
+    const textWidth = measureTextBaseWidth(page, measuredScale, pageRect)
     return clampPercent((availableWidth / textWidth) * 100)
   }
   return clampPercent(Math.min(availableWidth / baseWidth, availableHeight / baseHeight) * 100)
@@ -156,6 +268,51 @@ function ControlTooltip({ label, children }: { label: string; children: ReactNod
       </TooltipContent>
     </Tooltip>
   )
+}
+
+export const WORD_ALTERNATE_VIEW_PURIFY_CONFIG: DOMPurifyConfig = {
+  USE_PROFILES: { html: true },
+  ALLOW_DATA_ATTR: false,
+  FORBID_TAGS: [
+    'script',
+    'style',
+    'iframe',
+    'object',
+    'embed',
+    'form',
+    'input',
+    'button',
+    'textarea',
+    'select',
+    'option',
+    'fieldset',
+    'legend',
+    'base',
+    'link',
+    'meta',
+  ],
+  FORBID_ATTR: [
+    'formaction',
+    'srcdoc',
+    'autofocus',
+    'onerror',
+    'onload',
+    'onclick',
+    'onmouseover',
+  ],
+}
+
+export function sanitizeWordAlternateViewHtml(html: string): string {
+  return DOMPurify.sanitize(html, WORD_ALTERNATE_VIEW_PURIFY_CONFIG)
+}
+
+function getOutlineItemTabIndex(
+  interactive: boolean,
+  index: number,
+  activeIndex: number,
+): number | undefined {
+  if (!interactive) return undefined
+  return index === activeIndex ? 0 : -1
 }
 
 export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: WordAlternateViewProps) {
@@ -174,21 +331,109 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
   // snapshot.html may originate from imports, collaboration, or other untrusted
   // sources. Sanitize here in the component that renders it, rather than relying
   // on every upstream caller to sanitize. The safe-HTML profile keeps document
-  // structure/styling while stripping scripts, event handlers and javascript:
-  // URLs.
+  // structure/styling while stripping scripts, <style> blocks, form controls,
+  // metadata tags, event handlers, data-* attributes, and javascript: URLs.
   const sanitizedHtml = useMemo(
-    () =>
-      mode === 'outline'
-        ? ''
-        : DOMPurify.sanitize(snapshot.html, {
-            USE_PROFILES: { html: true },
-            FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'base'],
-            FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
-          }),
+    () => (mode === 'outline' ? '' : sanitizeWordAlternateViewHtml(snapshot.html)),
     [mode, snapshot.html],
   )
 
   const clampedOutlineIndex = Math.min(activeOutlineIndex, Math.max(0, snapshot.outline.length - 1))
+  const interactive = Boolean(onOutlineSelect)
+
+  const handleOutlineItemKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    item: WordOutlineItem,
+    index: number,
+    selectOutline: (selected: WordOutlineItem) => void,
+  ) => {
+    if (isImeComposing(event)) return
+    const total = snapshot.outline.length
+    let nextIndex: number
+    switch (event.key) {
+      case 'Enter':
+      case ' ':
+        event.preventDefault()
+        selectOutline(item)
+        return
+      case 'ArrowDown':
+        nextIndex = Math.min(total - 1, index + 1)
+        break
+      case 'ArrowUp':
+        nextIndex = Math.max(0, index - 1)
+        break
+      case 'Home':
+        nextIndex = 0
+        break
+      case 'End':
+        nextIndex = total - 1
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    setActiveOutlineIndex(nextIndex)
+    const target = outlineTreeRef.current?.querySelector<HTMLElement>(
+      `[data-outline-index="${nextIndex}"]`,
+    )
+    target?.focus()
+    target?.scrollIntoView({ block: 'nearest' })
+  }
+
+  const renderBody = () => {
+    if (mode !== 'outline') {
+      return (
+        <div className="word-alternate-surface">
+          <div
+            className="word-alternate-content"
+            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+          />
+        </div>
+      )
+    }
+
+    let outlineContent: ReactNode
+    if (snapshot.outline.length === 0) {
+      outlineContent = <p className="word-outline-empty">{t('wordLayout.outlineEmpty')}</p>
+    } else {
+      outlineContent = snapshot.outline.map((item, index) => (
+        <div
+          key={`${item.nodeId}:${index}`}
+          className={interactive ? 'word-outline-item word-outline-item--interactive' : 'word-outline-item'}
+          data-outline-level={item.level}
+          data-outline-index={index}
+          role="treeitem"
+          tabIndex={getOutlineItemTabIndex(interactive, index, clampedOutlineIndex)}
+          aria-level={item.level}
+          style={{
+            paddingInlineStart: `${Math.max(0, item.level - 1) * 22}px`,
+            fontSize: `${Math.max(0.9, 1.2 - item.level * 0.06)}em`,
+          }}
+          onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
+          onFocus={onOutlineSelect ? () => setActiveOutlineIndex(index) : undefined}
+          onKeyDown={
+            onOutlineSelect
+              ? (event) => handleOutlineItemKeyDown(event, item, index, onOutlineSelect)
+              : undefined
+          }
+        >
+          <span className="word-outline-marker" aria-hidden="true" />
+          <span>{item.text}</span>
+        </div>
+      ))
+    }
+
+    return (
+      <div
+        ref={outlineTreeRef}
+        className="word-outline-surface"
+        role="tree"
+        aria-label={t('wordLayout.outlineView')}
+      >
+        {outlineContent}
+      </div>
+    )
+  }
 
   return (
     <div
@@ -199,61 +444,7 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
       role="document"
       aria-label={t(`wordLayout.${mode}View`)}
     >
-      {mode === 'outline' ? (
-        <div ref={outlineTreeRef} className="word-outline-surface" role="tree" aria-label={t('wordLayout.outlineView')}>
-          {snapshot.outline.length > 0 ? (
-            snapshot.outline.map((item, index) => (
-              <div
-                key={`${item.nodeId}:${index}`}
-                className={`word-outline-item${onOutlineSelect ? ' word-outline-item--interactive' : ''}`}
-                data-outline-level={item.level}
-                data-outline-index={index}
-                role="treeitem"
-                tabIndex={onOutlineSelect ? (index === clampedOutlineIndex ? 0 : -1) : undefined}
-                aria-level={item.level}
-                style={{
-                  paddingInlineStart: `${Math.max(0, item.level - 1) * 22}px`,
-                  fontSize: `${Math.max(0.9, 1.2 - item.level * 0.06)}em`,
-                }}
-                onClick={onOutlineSelect ? () => onOutlineSelect(item) : undefined}
-                onFocus={onOutlineSelect ? () => setActiveOutlineIndex(index) : undefined}
-                onKeyDown={onOutlineSelect ? (event) => {
-                  if (isImeComposing(event)) return
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault()
-                    onOutlineSelect(item)
-                    return
-                  }
-                  const total = snapshot.outline.length
-                  let nextIndex: number | null = null
-                  if (event.key === 'ArrowDown') nextIndex = Math.min(total - 1, index + 1)
-                  else if (event.key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
-                  else if (event.key === 'Home') nextIndex = 0
-                  else if (event.key === 'End') nextIndex = total - 1
-                  if (nextIndex === null) return
-                  event.preventDefault()
-                  setActiveOutlineIndex(nextIndex)
-                  const target = outlineTreeRef.current?.querySelector<HTMLElement>(`[data-outline-index="${nextIndex}"]`)
-                  target?.focus()
-                  target?.scrollIntoView({ block: 'nearest' })
-                } : undefined}
-              >
-                <span className="word-outline-marker" aria-hidden="true" />
-                <span>{item.text}</span>
-              </div>
-            ))
-          ) : (
-            <p className="word-outline-empty">{t('wordLayout.outlineEmpty')}</p>
-          )}
-        </div>
-      ) : (
-        <div className="word-alternate-surface">
-          <div
-            className="word-alternate-content"
-            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-          />
-        </div>
-      )}
+      {renderBody()}
     </div>
   )
 }
@@ -272,6 +463,24 @@ export function WordViewStatusBar({
   const customInputRef = useRef<HTMLInputElement>(null)
   const expectedPercentRef = useRef<number | null>(null)
   const applyFitRef = useRef<(choice: FitZoomChoice) => void>(() => {})
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const viewModeRef = useRef(viewMode)
+  viewModeRef.current = viewMode
+
+  const restoreFocusAfterZoomClose = () => {
+    requestAnimationFrame(() => {
+      if (hasOpenModalDialog()) return
+      const editorSurface = editorRootRef.current?.querySelector<HTMLElement>('.ProseMirror')
+        ?? document.querySelector<HTMLElement>('.ProseMirror')
+      if (viewModeRef.current === 'page' && editorSurface?.isConnected) {
+        editorSurface.focus({ preventScroll: true })
+        return
+      }
+      if (triggerRef.current?.isConnected) {
+        triggerRef.current.focus({ preventScroll: true })
+      }
+    })
+  }
   const sliderFrameRef = useRef<number | null>(null)
   const pendingSliderIndex = useRef(0)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -283,7 +492,7 @@ export function WordViewStatusBar({
 
   const applyPercent = (value: number, choice = fixedChoice(clampPercent(value))) => {
     const next = clampPercent(value)
-    expectedPercentRef.current = next
+    expectedPercentRef.current = next === percent ? null : next
     setZoomChoice(choice)
     setCustomPercent(String(next))
     setZoomPercent(next)
@@ -320,7 +529,9 @@ export function WordViewStatusBar({
       if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
+        event.stopPropagation()
         setMenuOpen(false)
+        restoreFocusAfterZoomClose()
         return
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return
@@ -351,24 +562,46 @@ export function WordViewStatusBar({
   }, [menuOpen])
 
   useEffect(() => {
-    if (!isFitChoice(zoomChoice)) return
+    if (!isFitChoice(zoomChoice) || viewMode !== 'page') return
     const editorRoot = editorRootRef.current
     if (!editorRoot) return
     let frame: number | null = null
+    let pendingAfterDrag = false
     const schedule = () => {
       if (frame !== null) return
       frame = requestAnimationFrame(() => {
         frame = null
+        if (editorRoot.closest('[data-panel-resizing="true"]')) {
+          pendingAfterDrag = true
+          return
+        }
+        pendingAfterDrag = false
         applyFitRef.current(zoomChoice)
       })
     }
     const observer = new ResizeObserver(schedule)
     observer.observe(editorRoot)
+    const panelLayout = editorRoot.closest('[data-panel="document-editor"]')?.parentElement ?? null
+    const panelResizeObserver = panelLayout
+      ? new MutationObserver(() => {
+          if (pendingAfterDrag && !editorRoot.closest('[data-panel-resizing="true"]')) {
+            pendingAfterDrag = false
+            schedule()
+          }
+        })
+      : null
+    if (panelLayout) {
+      panelResizeObserver?.observe(panelLayout, {
+        attributes: true,
+        attributeFilter: ['data-panel-resizing'],
+      })
+    }
     return () => {
       observer.disconnect()
+      panelResizeObserver?.disconnect()
       if (frame !== null) cancelAnimationFrame(frame)
     }
-  }, [editorRootRef, zoomChoice])
+  }, [editorRootRef, zoomChoice, viewMode])
 
   // Cancel a pending slider rAF on unmount so it cannot write to shared zoom
   // state after the component (or its document) has been torn down.
@@ -459,6 +692,7 @@ export function WordViewStatusBar({
 
           <div className="word-zoom-menu-anchor" ref={menuRef}>
             <button
+              ref={triggerRef}
               type="button"
               className="word-zoom-trigger"
               data-testid="word-zoom-trigger"
@@ -519,8 +753,10 @@ export function WordViewStatusBar({
                       onKeyDown={(event) => {
                         if (isImeComposing(event)) return
                         if (event.key === 'Enter') {
+                          event.preventDefault()
                           commitCustomPercent()
                           setMenuOpen(false)
+                          restoreFocusAfterZoomClose()
                         }
                       }}
                     />
