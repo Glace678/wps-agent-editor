@@ -110,7 +110,7 @@ async fn retains_last_delta_and_usage_when_provider_ends_without_a_separator() {
     let response = concat!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n",
-        "data: {\"choices\":[{\"delta\":{\"content\":\"🌍\"}}],",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"🌍\"},\"finish_reason\":\"stop\"}],",
         "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"total_tokens\":6}}",
     );
     let address = serve_once(response.as_bytes(), None);
@@ -235,28 +235,31 @@ fn extracts_openai_cache_usage() {
 
 #[test]
 fn assembles_openai_sse_deltas_and_final_usage() {
-    let (text, reasoning, usage) = parse_openai_events(vec![
-        (
-            "message".to_owned(),
-            json!({ "choices": [{ "delta": { "content": "Hel" } }] }),
-        ),
-        (
-            "message".to_owned(),
-            json!({ "choices": [{ "delta": { "content": "lo" } }] }),
-        ),
-        (
-            "message".to_owned(),
-            json!({
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "total_tokens": 12,
-                    "prompt_tokens_details": { "cached_tokens": 4 }
-                }
-            }),
-        ),
-    ])
+    let (text, reasoning, usage) = parse_openai_events(
+        vec![
+            (
+                "message".to_owned(),
+                json!({ "choices": [{ "delta": { "content": "Hel" } }] }),
+            ),
+            (
+                "message".to_owned(),
+                json!({ "choices": [{ "delta": { "content": "lo" } }] }),
+            ),
+            (
+                "message".to_owned(),
+                json!({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 2,
+                        "total_tokens": 12,
+                        "prompt_tokens_details": { "cached_tokens": 4 }
+                    }
+                }),
+            ),
+        ],
+        true,
+    )
     .unwrap();
     assert_eq!(text, "Hello");
     assert_eq!(reasoning, None);
@@ -292,6 +295,7 @@ fn assembles_anthropic_sse_and_cache_usage() {
                 "usage": { "output_tokens": 4 }
             }),
         ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
     ])
     .unwrap();
     assert_eq!(text, "answer");
@@ -721,6 +725,67 @@ fn resolves_cached_remote_only_provider_without_unknown_provider_error() {
     assert_eq!(missing.code, codes::UNKNOWN_PROVIDER);
 }
 
+#[test]
+fn cold_start_resolves_persisted_remote_provider_offline_and_handles_corrupt_snapshot() {
+    use crate::providers::catalog::{
+        builtin, builtin_provider, builtin_providers, CATALOG_SNAPSHOT_FILENAME,
+    };
+
+    let remote_id = "remote-cold-restart-provider";
+    assert!(
+        builtin_provider(remote_id).is_none(),
+        "test fixture provider must not be in BUILTIN_CATALOG"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_data_dir = temp.path().to_path_buf();
+
+    // First session persists a merged catalog snapshot containing a non-builtin provider.
+    {
+        let first_store = ProviderStore::new_for_test(app_data_dir.clone()).unwrap();
+        let mut merged = builtin_providers();
+        merged.push(builtin(
+            remote_id,
+            "Cold Restart Provider",
+            "https://api.cold-restart.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        ));
+        first_store.catalog().store(merged);
+        assert!(app_data_dir.join(CATALOG_SNAPSHOT_FILENAME).is_file());
+    }
+
+    // Cold restart with a brand new ProviderStore must resolve the remote provider offline.
+    let restarted_store = ProviderStore::new_for_test(app_data_dir.clone()).unwrap();
+    assert!(
+        restarted_store.catalog().fresh_providers().is_none(),
+        "cold-start hydrated snapshot must have expired TTL"
+    );
+    let resolved = resolve_provider(&restarted_store, remote_id)
+        .expect("cold-start resolve_provider must succeed offline from persisted snapshot");
+    assert_eq!(resolved.id, remote_id);
+    assert_eq!(resolved.api, "https://api.cold-restart.example/v1");
+    assert!(matches!(
+        resolved.protocol,
+        ProviderProtocol::OpenaiCompatible
+    ));
+
+    // Corrupt snapshot file on disk must not fail startup and must fall back to BUILTIN_CATALOG.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        corrupt_dir.path().join(CATALOG_SNAPSHOT_FILENAME),
+        b"{truncated-json",
+    )
+    .unwrap();
+    let corrupt_store = ProviderStore::new_for_test(corrupt_dir.path().to_path_buf()).unwrap();
+    assert!(corrupt_store.catalog().cached_providers().is_none());
+    let builtin_resolved =
+        resolve_provider(&corrupt_store, "openai").expect("builtin fallback must resolve");
+    assert_eq!(builtin_resolved.id, "openai");
+    let unknown_err = resolve_provider(&corrupt_store, remote_id).unwrap_err();
+    assert_eq!(unknown_err.code, codes::UNKNOWN_PROVIDER);
+}
+
 #[tokio::test]
 async fn retries_transient_429_and_downgrades_400_stream_options() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -758,24 +823,30 @@ async fn retries_transient_429_and_downgrades_400_stream_options() {
 
 #[test]
 fn ignores_null_error_fields_across_provider_payloads() {
-    let (openai_text, _, _) = parse_openai_events(vec![(
-        "message".to_owned(),
-        json!({
-            "error": null,
-            "choices": [{ "delta": { "content": "ok-openai" } }]
-        }),
-    )])
+    let (openai_text, _, _) = parse_openai_events(
+        vec![(
+            "message".to_owned(),
+            json!({
+                "error": null,
+                "choices": [{ "delta": { "content": "ok-openai" } }]
+            }),
+        )],
+        true,
+    )
     .unwrap();
     assert_eq!(openai_text, "ok-openai");
 
-    let (anthropic_text, _) = parse_anthropic_events(vec![(
-        "content_block_delta".to_owned(),
-        json!({
-            "type": "content_block_delta",
-            "error": null,
-            "delta": { "type": "text_delta", "text": "ok-anthropic" }
-        }),
-    )])
+    let (anthropic_text, _) = parse_anthropic_events(vec![
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "error": null,
+                "delta": { "type": "text_delta", "text": "ok-anthropic" }
+            }),
+        ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
+    ])
     .unwrap();
     assert_eq!(anthropic_text, "ok-anthropic");
 
@@ -783,7 +854,10 @@ fn ignores_null_error_fields_across_provider_payloads() {
         "message".to_owned(),
         json!({
             "error": null,
-            "candidates": [{ "content": { "parts": [{ "text": "ok-google" }] } }]
+            "candidates": [{
+                "content": { "parts": [{ "text": "ok-google" }] },
+                "finishReason": "STOP"
+            }]
         }),
     )])
     .unwrap();
@@ -818,6 +892,7 @@ fn anthropic_stream_usage_gates_cache_miss_tokens_on_measured() {
                 "usage": { "output_tokens": 8 }
             }),
         ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
     ])
     .unwrap();
     assert_eq!(text, "hello");
@@ -854,6 +929,7 @@ fn anthropic_stream_usage_gates_cache_miss_tokens_on_measured() {
                 }
             }),
         ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
     ])
     .unwrap();
     assert!(measured_later.measured);
@@ -884,7 +960,10 @@ fn google_stream_merges_partial_usage_metadata_chunks() {
         (
             "message".to_owned(),
             json!({
-                "candidates": [{ "content": { "parts": [{ "text": "lo" }] } }],
+                "candidates": [{
+                    "content": { "parts": [{ "text": "lo" }] },
+                    "finishReason": "STOP"
+                }],
                 "usageMetadata": {
                     "candidatesTokenCount": 30
                 }
@@ -2127,10 +2206,10 @@ async fn sse_interleaved_keepalives_complete_and_reset_idle_deadline_on_substant
         elapsed > idle_window,
         "test stream should span longer than one idle window ({idle_window:?}), took {elapsed:?}"
     );
-    let ProviderPayload::Events(events) = payload else {
+    let ProviderPayload::Events { events, saw_done } = payload else {
         panic!("expected SSE events payload");
     };
-    let (text, _, _) = parse_openai_events(events).unwrap();
+    let (text, _, _) = parse_openai_events(events, saw_done).unwrap();
     assert_eq!(text, "Hello!");
 }
 
@@ -2225,7 +2304,7 @@ fn anthropic_usage_ignores_null_missing_and_negative_cache_fields_but_measures_z
 }
 
 #[test]
-fn google_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero() {
+fn google_usage_measures_zero_hit_turns_when_prompt_tokens_present_and_ignores_empty_payloads() {
     for payload in [
         json!({
             "promptTokenCount": 800,
@@ -2241,24 +2320,151 @@ fn google_usage_ignores_null_missing_and_negative_cache_fields_but_measures_zero
             "candidatesTokenCount": 60,
             "cachedContentTokenCount": -3
         }),
+        json!({
+            "promptTokenCount": 800,
+            "candidatesTokenCount": 60,
+            "cachedContentTokenCount": 0
+        }),
     ] {
         let usage = google_usage(Some(&payload));
-        assert!(!usage.measured, "payload should stay unmeasured: {payload}");
+        assert!(
+            usage.measured,
+            "payload with promptTokenCount > 0 should be measured: {payload}"
+        );
         assert_eq!(usage.prompt_tokens, 800);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 800);
+        assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
+    }
+
+    for empty_payload in [
+        json!({}),
+        json!({ "candidatesTokenCount": 60 }),
+        json!({ "promptTokenCount": 0, "candidatesTokenCount": 60 }),
+        json!({ "promptTokenCount": 0, "cachedContentTokenCount": 0 }),
+    ] {
+        let usage = google_usage(Some(&empty_payload));
+        assert!(
+            !usage.measured,
+            "payload without promptTokenCount > 0 must remain unmeasured: {empty_payload}"
+        );
         assert_eq!(usage.cache_read_tokens, 0);
         assert_eq!(usage.cache_miss_tokens, 0);
         assert!((usage.hit_rate - 0.0).abs() < f64::EPSILON);
     }
+}
 
-    let zero_cached = google_usage(Some(&json!({
-        "promptTokenCount": 800,
-        "candidatesTokenCount": 60,
-        "cachedContentTokenCount": 0
+#[test]
+fn google_two_turn_zero_hit_then_cached_reports_accurate_cumulative_hit_rate() {
+    // Non-streaming two-turn Gemini sequence:
+    // Turn 1: 10,000 prompt tokens, no cachedContentTokenCount (zero-hit miss)
+    // Turn 2: 12,000 prompt tokens, 9,500 cachedContentTokenCount
+    let turn1 = google_usage(Some(&json!({
+        "promptTokenCount": 10_000,
+        "candidatesTokenCount": 200
     })));
-    assert!(zero_cached.measured);
-    assert_eq!(zero_cached.cache_read_tokens, 0);
-    assert_eq!(zero_cached.cache_miss_tokens, 800);
-    assert!((zero_cached.hit_rate - 0.0).abs() < f64::EPSILON);
+    assert!(turn1.measured);
+    assert_eq!(turn1.cache_read_tokens, 0);
+    assert_eq!(turn1.cache_miss_tokens, 10_000);
+    assert!((turn1.hit_rate - 0.0).abs() < f64::EPSILON);
+
+    let turn2 = google_usage(Some(&json!({
+        "promptTokenCount": 12_000,
+        "cachedContentTokenCount": 9_500,
+        "candidatesTokenCount": 250
+    })));
+    assert!(turn2.measured);
+    assert_eq!(turn2.cache_read_tokens, 9_500);
+    assert_eq!(turn2.cache_miss_tokens, 2_500);
+
+    let mut non_stream_total = AgentCacheUsage::default();
+    non_stream_total.add_assign(&turn1);
+    non_stream_total.add_assign(&turn2);
+    assert!(non_stream_total.measured);
+    assert_eq!(non_stream_total.cache_read_tokens, 9_500);
+    assert_eq!(non_stream_total.cache_miss_tokens, 12_500);
+    assert!((non_stream_total.hit_rate - (9_500.0 / 22_000.0)).abs() < 1e-9);
+    assert_eq!(
+        format!("{:.2}%", non_stream_total.hit_rate * 100.0),
+        "43.18%"
+    );
+
+    // Streaming two-turn Gemini sequence via parse_google_events / merge_google_stream_usage
+    let (_, stream_turn1) = parse_google_events(vec![(
+        String::new(),
+        json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Turn 1 answer" }] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 10_000,
+                "candidatesTokenCount": 200
+            }
+        }),
+    )])
+    .unwrap();
+    assert!(stream_turn1.measured);
+    assert_eq!(stream_turn1.cache_read_tokens, 0);
+    assert_eq!(stream_turn1.cache_miss_tokens, 10_000);
+
+    let (_, stream_turn2) = parse_google_events(vec![
+        (
+            String::new(),
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "Turn 2 " }] } }],
+                "usageMetadata": {
+                    "promptTokenCount": 12_000
+                }
+            }),
+        ),
+        (
+            String::new(),
+            json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "answer" }] },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 12_000,
+                    "cachedContentTokenCount": 9_500,
+                    "candidatesTokenCount": 250
+                }
+            }),
+        ),
+    ])
+    .unwrap();
+    assert!(stream_turn2.measured);
+    assert_eq!(stream_turn2.cache_read_tokens, 9_500);
+    assert_eq!(stream_turn2.cache_miss_tokens, 2_500);
+
+    let mut stream_total = AgentCacheUsage::default();
+    stream_total.add_assign(&stream_turn1);
+    stream_total.add_assign(&stream_turn2);
+    assert!(stream_total.measured);
+    assert_eq!(stream_total.cache_read_tokens, 9_500);
+    assert_eq!(stream_total.cache_miss_tokens, 12_500);
+    assert!((stream_total.hit_rate - (9_500.0 / 22_000.0)).abs() < 1e-9);
+    assert_eq!(format!("{:.2}%", stream_total.hit_rate * 100.0), "43.18%");
+
+    // Streaming with empty / zero promptTokenCount must remain unmeasured
+    let (_, empty_stream_usage) = parse_google_events(vec![(
+        String::new(),
+        json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "ok" }] },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 0,
+                "candidatesTokenCount": 5
+            }
+        }),
+    )])
+    .unwrap();
+    assert!(!empty_stream_usage.measured);
+    assert_eq!(empty_stream_usage.cache_read_tokens, 0);
+    assert_eq!(empty_stream_usage.cache_miss_tokens, 0);
 }
 
 #[test]
@@ -2303,17 +2509,12 @@ fn anthropic_breakpoints_skip_empty_and_whitespace_text_blocks() {
     ];
     let body = anthropic_request_body("claude-sonnet-4-6", &None, &messages);
     let conversation = body["messages"].as_array().unwrap();
-    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation.len(), 1);
 
     let user_blocks = conversation[0]["content"].as_array().unwrap();
-    assert_eq!(user_blocks.len(), 3);
+    assert_eq!(user_blocks.len(), 1);
+    assert_eq!(user_blocks[0]["text"], "real prompt");
     assert_eq!(user_blocks[0]["cache_control"]["type"], "ephemeral");
-    assert!(user_blocks[1].get("cache_control").is_none());
-    assert!(user_blocks[2].get("cache_control").is_none());
-
-    let assistant_blocks = conversation[1]["content"].as_array().unwrap();
-    assert_eq!(assistant_blocks.len(), 1);
-    assert!(assistant_blocks[0].get("cache_control").is_none());
 
     let mut raw = vec![
         json!({
@@ -2336,6 +2537,48 @@ fn anthropic_breakpoints_skip_empty_and_whitespace_text_blocks() {
     assert!(raw[0]["content"][1].get("cache_control").is_none());
     assert!(raw[1]["content"][0].get("cache_control").is_none());
     assert!(raw[1]["content"][1].get("cache_control").is_none());
+}
+
+#[test]
+fn anthropic_request_body_omits_empty_non_system_text_blocks_and_merges_adjacent_roles() {
+    let messages = vec![
+        ProviderMessage::new("system", "system rules"),
+        ProviderMessage::new("user", "opening user request"),
+        ProviderMessage::new("assistant", ""),
+        ProviderMessage::new("user", "latest tool result"),
+        ProviderMessage::new("assistant", "   \n\t "),
+        ProviderMessage::new("assistant", "non-empty assistant reply"),
+        ProviderMessage::new("user", ""),
+    ];
+    let body = anthropic_request_body("claude-sonnet-4-6", &None, &messages);
+    let conversation = body["messages"].as_array().unwrap();
+
+    // Adjacent non-empty user messages (separated only by an empty assistant
+    // message) merge into one user message, followed by the non-empty assistant.
+    assert_eq!(conversation.len(), 2);
+    assert_eq!(conversation[0]["role"], "user");
+    let user_blocks = conversation[0]["content"].as_array().unwrap();
+    assert_eq!(user_blocks.len(), 2);
+    assert_eq!(user_blocks[0]["text"], "opening user request");
+    assert_eq!(user_blocks[1]["text"], "latest tool result");
+    assert_eq!(user_blocks[1]["cache_control"]["type"], "ephemeral");
+
+    assert_eq!(conversation[1]["role"], "assistant");
+    let assistant_blocks = conversation[1]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks.len(), 1);
+    assert_eq!(assistant_blocks[0]["text"], "non-empty assistant reply");
+    assert_eq!(assistant_blocks[0]["cache_control"]["type"], "ephemeral");
+
+    // Zero empty or whitespace-only text blocks may appear anywhere in messages.
+    for msg in conversation {
+        for block in msg["content"].as_array().unwrap() {
+            assert_eq!(block["type"], "text");
+            assert!(
+                !block["text"].as_str().unwrap_or_default().trim().is_empty(),
+                "Anthropic request must never contain an empty text block: {block}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2429,6 +2672,7 @@ fn downgrade_cache_lru_evicts_only_single_least_recently_used_entry() {
     let now = Instant::now();
     let make_key = |idx: usize| UnsupportedFeatureKey {
         provider_id: "anthropic".to_owned(),
+        protocol: ProviderProtocol::Anthropic,
         api: "https://api.anthropic.com".to_owned(),
         model: format!("model-{idx}"),
         credential_fingerprint: "fp".to_owned(),
@@ -2476,6 +2720,7 @@ fn downgrade_cache_expires_flags_lazily_after_ttl() {
     let t0 = Instant::now();
     let key = UnsupportedFeatureKey {
         provider_id: "anthropic".to_owned(),
+        protocol: ProviderProtocol::Anthropic,
         api: "https://api.anthropic.com".to_owned(),
         model: "claude-sonnet-4-6".to_owned(),
         credential_fingerprint: "fp-ttl".to_owned(),
@@ -2748,7 +2993,7 @@ async fn probe_r3_five_trial_twenty_turn_ab_preserves_cache_hits() {
                         completion_usage = Some(anthropic_usage(val.get("usage")));
                         break;
                     }
-                    Ok(ProviderPayload::Events(_)) => unreachable!(),
+                    Ok(ProviderPayload::Events { .. }) => unreachable!(),
                     Err(err) => {
                         let rejected = detect_rejected_anthropic_features(&err, &body, unsupported);
                         assert!(
@@ -2877,4 +3122,407 @@ async fn transient_cache_control_400_retries_once_without_poisoning_shared_cache
     assert_eq!(turn2.text, "turn-2-with-cache");
     server.join().unwrap();
     invalidate_unsupported_features_for_provider(&provider.id);
+}
+
+#[test]
+fn downgrade_cache_separates_identical_entries_across_protocols() {
+    let provider_id = "custom-protocol-isolation-test";
+    let api = "https://proxy.example.com/v1";
+    let model = "claude-sonnet-4-6";
+    let cred_fp = credential_fingerprint(Some("test-key-protocol-isolation"));
+
+    let openai_provider = ResolvedProvider {
+        id: provider_id.to_owned(),
+        api: api.to_owned(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let anthropic_provider = ResolvedProvider {
+        id: provider_id.to_owned(),
+        api: api.to_owned(),
+        protocol: ProviderProtocol::Anthropic,
+        is_local: false,
+    };
+
+    assert_ne!(
+        unsupported_feature_cache_key(&openai_provider, model, &cred_fp),
+        unsupported_feature_cache_key(&anthropic_provider, model, &cred_fp)
+    );
+
+    invalidate_unsupported_features_for_provider(provider_id);
+    record_unsupported_features(
+        &openai_provider,
+        model,
+        &cred_fp,
+        FEAT_THINKING | FEAT_CACHE_CONTROL,
+    );
+
+    assert_eq!(
+        cached_unsupported_features(&openai_provider, model, &cred_fp),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+    assert_eq!(
+        cached_unsupported_features(&anthropic_provider, model, &cred_fp),
+        0,
+        "switching protocol must not inherit prior protocol downgrade flags"
+    );
+
+    record_unsupported_features(&anthropic_provider, model, &cred_fp, FEAT_THINKING);
+    assert_eq!(
+        cached_unsupported_features(&anthropic_provider, model, &cred_fp),
+        FEAT_THINKING
+    );
+    assert_eq!(
+        cached_unsupported_features(&openai_provider, model, &cred_fp),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+
+    invalidate_unsupported_features_for_provider(provider_id);
+}
+
+#[tokio::test]
+async fn custom_save_and_keyless_custom_delete_invalidate_downgrade_cache() {
+    use crate::providers::store::CustomProviderConfig;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+
+    let custom_id = "custom-cache-invalidation-test";
+    let other_id = "custom-cache-invalidation-other";
+    let api = "http://127.0.0.1:11434/v1";
+    let model = "claude-sonnet-4-6";
+
+    let saved = store
+        .custom_save(CustomProviderConfig {
+            id: custom_id.to_owned(),
+            name: "Local Proxy".to_owned(),
+            base_url: api.to_owned(),
+            default_model: model.to_owned(),
+            models: Vec::new(),
+            protocol: ProviderProtocol::OpenaiCompatible,
+            created_at: 1,
+        })
+        .await
+        .unwrap();
+
+    let openai_resolved = ResolvedProvider {
+        id: saved.id.clone(),
+        api: saved.base_url.clone(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: true,
+    };
+    let other_resolved = ResolvedProvider {
+        id: other_id.to_owned(),
+        api: api.to_owned(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: true,
+    };
+
+    invalidate_unsupported_features_for_provider(custom_id);
+    invalidate_unsupported_features_for_provider(other_id);
+
+    record_unsupported_features(
+        &openai_resolved,
+        model,
+        "local",
+        FEAT_THINKING | FEAT_CACHE_CONTROL,
+    );
+    record_unsupported_features(&other_resolved, model, "local", FEAT_CACHE_CONTROL);
+    assert_eq!(
+        cached_unsupported_features(&openai_resolved, model, "local"),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+
+    // Editing the custom provider (e.g. changing protocol) must clear cached flags.
+    let mut updated = saved.clone();
+    updated.protocol = ProviderProtocol::Anthropic;
+    store.custom_save(updated).await.unwrap();
+    assert_eq!(
+        cached_unsupported_features(&openai_resolved, model, "local"),
+        0,
+        "custom_save must invalidate cached downgrade flags for the saved provider"
+    );
+    assert_eq!(
+        cached_unsupported_features(&other_resolved, model, "local"),
+        FEAT_CACHE_CONTROL,
+        "custom_save must not affect other providers"
+    );
+
+    // Re-populate cache for the keyless custom provider and delete it.
+    let anthropic_resolved = ResolvedProvider {
+        id: saved.id.clone(),
+        api: saved.base_url.clone(),
+        protocol: ProviderProtocol::Anthropic,
+        is_local: true,
+    };
+    record_unsupported_features(
+        &anthropic_resolved,
+        model,
+        "local",
+        FEAT_THINKING | FEAT_CACHE_CONTROL,
+    );
+    assert_eq!(
+        cached_unsupported_features(&anthropic_resolved, model, "local"),
+        FEAT_THINKING | FEAT_CACHE_CONTROL
+    );
+
+    assert!(store.custom_delete(&saved.id).await.unwrap());
+    assert_eq!(
+        cached_unsupported_features(&anthropic_resolved, model, "local"),
+        0,
+        "keyless custom_delete must invalidate cached downgrade flags"
+    );
+    assert_eq!(
+        cached_unsupported_features(&other_resolved, model, "local"),
+        FEAT_CACHE_CONTROL,
+        "custom_delete must not affect other providers"
+    );
+
+    invalidate_unsupported_features_for_provider(other_id);
+}
+
+#[test]
+fn detect_rejected_features_tightens_400_classifiers_and_blocks_validation_poisoning() {
+    let anth_body = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 4096,
+        "system": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral" } }],
+        "thinking": { "type": "enabled", "budget_tokens": 8192 },
+        "output_config": { "effort": "high" },
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hello", "cache_control": { "type": "ephemeral" } }] }]
+    });
+    let openai_body = json!({
+        "model": "claude-sonnet-4-6",
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "reasoning_effort": "high",
+        "thinking": { "type": "enabled", "budget_tokens": 4096 },
+        "reasoning": { "effort": "high" },
+        "prompt_cache_key": "conv-1",
+        "messages": [
+            { "role": "developer", "content": "rules" },
+            { "role": "assistant", "content": "prev", "reasoning_content": "thought" },
+            { "role": "user", "content": [{ "type": "text", "text": "hi", "cache_control": { "type": "ephemeral" } }] }
+        ]
+    });
+
+    let err_400 = |msg: &str| {
+        AppError::new(
+            codes::PROVIDER_HTTP_ERROR,
+            format!("Provider returned HTTP 400 Bad Request: {msg}"),
+        )
+        .with_details(json!({ "status": 400 }))
+    };
+
+    // Genuine unsupported-parameter errors must still classify as persistent.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("thinking: Extra inputs are not permitted"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_THINKING,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("unsupported parameter: output_config"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_OUTPUT_CONFIG,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("unrecognized key: cache_control"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_CACHE_CONTROL,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("unknown parameter: stream_options"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_STREAM_OPTIONS,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("unsupported field: reasoning_effort"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_REASONING_EFFORT,
+            transient: 0,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("invalid role: 'developer' is not one of ['system', 'user', 'assistant']"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: FEAT_DEVELOPER_ROLE,
+            transient: 0,
+        }
+    );
+
+    // Request-level parameter validation errors must never produce persistent downgrades.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("max_tokens must be greater than thinking.budget_tokens"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("max_tokens must be greater than thinking.budget_tokens"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("thinking.budget_tokens: Input should be greater than or equal to 1024"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("temperature may only be set to 1 when thinking is enabled"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+
+    // Block-placement cache_control errors (even when mentioning "thinking" or "not supported on")
+    // must classify as transient FEAT_CACHE_CONTROL only — never persistent and never FEAT_THINKING.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("messages.1.content.0: cache_control cannot be set on thinking blocks"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: 0,
+            transient: FEAT_CACHE_CONTROL,
+        }
+    );
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("cache_control is not supported on thinking blocks"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: 0,
+            transient: FEAT_CACHE_CONTROL,
+        }
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("messages.1.content.0: cache_control cannot be set on thinking blocks"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures {
+            persistent: 0,
+            transient: FEAT_CACHE_CONTROL,
+        }
+    );
+
+    // Bare substring mentions without unsupported-feature signals must be ignored.
+    assert_eq!(
+        detect_rejected_anthropic_features(
+            &err_400("best effort request validation failed"),
+            &anth_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("please contact the developer with request id 12345"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+    assert_eq!(
+        detect_rejected_openai_features(
+            &err_400("thinking took too long before cancellation"),
+            &openai_body,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+}
+
+#[test]
+fn openrouter_claude_places_system_cache_breakpoint_on_first_threshold_static_prefix() {
+    let openrouter = ResolvedProvider {
+        id: "openrouter".into(),
+        api: "https://openrouter.ai/api/v1".into(),
+        protocol: ProviderProtocol::OpenaiCompatible,
+        is_local: false,
+    };
+    let static_prefix = "Static rule text. ".repeat(300);
+    assert!(estimate_tokens(&static_prefix) >= ANTHROPIC_SYSTEM_CACHE_MIN_TOKENS);
+    let msgs = vec![
+        ProviderMessage::new("system", static_prefix),
+        ProviderMessage::new("system", "Volatile collaboration instruction for turn 5"),
+        ProviderMessage::new("system", "Volatile compaction marker #12"),
+        ProviderMessage::new("user", "hello"),
+    ];
+
+    let body = openai_request_body(
+        &openrouter,
+        "anthropic/claude-sonnet-4.6",
+        &None,
+        &msgs,
+        "conv",
+        0,
+    );
+
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(body["messages"][1]["content"][0]
+        .get("cache_control")
+        .is_none());
+    assert!(body["messages"][2]["content"][0]
+        .get("cache_control")
+        .is_none());
+}
+
+#[test]
+fn google_effort_none_maps_to_zero_thinking_budget() {
+    let msgs = vec![ProviderMessage::new("user", "hello")];
+    let body = google_request_body(&msgs, &Some(json!({ "kind": "effort", "value": "none" })));
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"],
+        json!({ "thinkingBudget": 0 })
+    );
 }

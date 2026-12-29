@@ -1,10 +1,7 @@
 use crate::{
     error::{AppError, AppResult},
     providers::{
-        catalog::{
-            builtin_provider, builtin_providers, has_unresolved_url_template, remote_catalog_cache,
-            CatalogCache,
-        },
+        catalog::{builtin_provider, builtin_providers, has_unresolved_url_template, CatalogCache},
         store::{
             is_loopback_base_url, validate_base_url, AuthStatus, CustomProviderConfig,
             ProviderDefinition, ProviderModel, ProviderProtocol, ProviderStore,
@@ -76,7 +73,7 @@ pub async fn providers_list(
     providers_list_with_cache(
         force_refresh,
         &state.providers,
-        remote_catalog_cache(),
+        state.providers.catalog(),
         || fetch_models_dev(&state.providers.client),
     )
     .await
@@ -94,7 +91,7 @@ where
 {
     let mut providers = if force_refresh.unwrap_or(false) {
         cache
-            .refresh_with(|| async move {
+            .force_refresh_with(|| async move {
                 match fetch_remote().await {
                     Ok(remote) if !remote.is_empty() => Some(merge_with_builtins(remote)),
                     _ => None,
@@ -119,7 +116,7 @@ pub async fn providers_get(
     Ok(providers_get_with_cache(
         &provider_id,
         &state.providers,
-        remote_catalog_cache(),
+        state.providers.catalog(),
     ))
 }
 
@@ -492,6 +489,7 @@ fn parse_test_models(protocol: &ProviderProtocol, value: &Value) -> Vec<Provider
 
 fn custom_definition(provider: CustomProviderConfig) -> ProviderDefinition {
     let api = provider.base_url;
+    let is_local = is_loopback_base_url(&api);
     ProviderDefinition {
         id: provider.id,
         name: provider.name,
@@ -505,7 +503,7 @@ fn custom_definition(provider: CustomProviderConfig) -> ProviderDefinition {
         default_api: Some(api),
         is_api_overridden: false,
         is_custom: true,
-        is_local: false,
+        is_local,
     }
 }
 
@@ -589,6 +587,15 @@ fn parse_models_dev_catalog(catalog: Value) -> AppResult<Vec<ProviderDefinition>
     Ok(providers)
 }
 
+fn is_valid_remote_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with("custom-")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinition> {
     merge_with_builtins_from(builtin_providers(), remote)
 }
@@ -618,7 +625,7 @@ fn merge_with_builtins_from(
             if provider.env.is_empty() {
                 provider.env.clone_from(&bundled.env);
             }
-            if matches!(provider.protocol, ProviderProtocol::Unknown) {
+            if !matches!(bundled.protocol, ProviderProtocol::Unknown) {
                 provider.protocol = bundled.protocol.clone();
             }
             if provider.default_model.is_none() {
@@ -632,6 +639,9 @@ fn merge_with_builtins_from(
             // with `false` and desync the local-provider UX. Keep the most-local flag.
             provider.is_local |= bundled.is_local;
         } else {
+            if !is_valid_remote_provider_id(&provider.id) {
+                continue;
+            }
             if provider.api.trim().is_empty() {
                 continue;
             }
@@ -1268,6 +1278,182 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn providers_list_force_refresh_bypasses_ttl_and_updates_persisted_snapshot() {
+        use crate::providers::catalog::REMOTE_CATALOG_TTL;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ProviderStore::new_for_test(temp.path().to_path_buf()).expect("provider store");
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+
+        let first_count = Arc::clone(&fetch_count);
+        let first = providers_list_with_cache(Some(true), &store, store.catalog(), || async move {
+            first_count.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![ProviderDefinition {
+                id: "remote-fireworks-test".into(),
+                name: "Fireworks Test".into(),
+                api: "https://api.fireworks-test.example/v1".into(),
+                npm: String::new(),
+                doc: None,
+                env: vec![],
+                protocol: ProviderProtocol::OpenaiCompatible,
+                models: vec![ProviderModel {
+                    id: "fw-model-v1".into(),
+                    name: "FW Model v1".into(),
+                    family: None,
+                    reasoning: None,
+                }],
+                default_model: None,
+                default_api: None,
+                is_api_overridden: false,
+                is_custom: false,
+                is_local: false,
+            }])
+        })
+        .await
+        .expect("first force refresh succeeds");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(store.catalog().fresh_providers().is_some());
+        let first_fw = first
+            .iter()
+            .find(|p| p.id == "remote-fireworks-test")
+            .expect("first remote provider present");
+        assert_eq!(first_fw.models.len(), 1);
+        assert_eq!(first_fw.models[0].id, "fw-model-v1");
+
+        // Second force refresh within REMOTE_CATALOG_TTL must bypass TTL and fetch updated data.
+        let second_count = Arc::clone(&fetch_count);
+        let second =
+            providers_list_with_cache(Some(true), &store, store.catalog(), || async move {
+                second_count.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![ProviderDefinition {
+                    id: "remote-fireworks-test".into(),
+                    name: "Fireworks Test".into(),
+                    api: "https://api.fireworks-test.example/v1".into(),
+                    npm: String::new(),
+                    doc: None,
+                    env: vec![],
+                    protocol: ProviderProtocol::OpenaiCompatible,
+                    models: vec![
+                        ProviderModel {
+                            id: "fw-model-v1".into(),
+                            name: "FW Model v1".into(),
+                            family: None,
+                            reasoning: None,
+                        },
+                        ProviderModel {
+                            id: "fw-model-v2".into(),
+                            name: "FW Model v2".into(),
+                            family: None,
+                            reasoning: None,
+                        },
+                    ],
+                    default_model: None,
+                    default_api: None,
+                    is_api_overridden: false,
+                    is_custom: false,
+                    is_local: false,
+                }])
+            })
+            .await
+            .expect("second force refresh succeeds");
+        assert_eq!(
+            fetch_count.load(Ordering::SeqCst),
+            2,
+            "two force_refresh=Some(true) calls within {REMOTE_CATALOG_TTL:?} must perform two remote fetches"
+        );
+        let second_fw = second
+            .iter()
+            .find(|p| p.id == "remote-fireworks-test")
+            .expect("updated remote provider present");
+        assert_eq!(second_fw.models.len(), 2);
+        assert_eq!(second_fw.models[1].id, "fw-model-v2");
+
+        // Cold restart hydrates the updated snapshot from disk without network access.
+        let restarted =
+            ProviderStore::new_for_test(temp.path().to_path_buf()).expect("restarted store");
+        assert!(
+            restarted.catalog().fresh_providers().is_none(),
+            "hydrated snapshot must start with an expired TTL"
+        );
+        let offline_list =
+            providers_list_with_cache(Some(false), &restarted, restarted.catalog(), || async {
+                panic!("offline providers_list(Some(false)) must not fetch remotely")
+            })
+            .await
+            .expect("offline list succeeds");
+        let hydrated_fw = offline_list
+            .iter()
+            .find(|p| p.id == "remote-fireworks-test")
+            .expect("restarted store must hydrate remote provider from disk");
+        assert_eq!(hydrated_fw.models.len(), 2);
+        assert_eq!(hydrated_fw.models[1].id, "fw-model-v2");
+    }
+
+    #[tokio::test]
+    async fn providers_list_force_refresh_coalesces_concurrent_warm_callers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store =
+            Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).expect("store"));
+        let cache = Arc::new(CatalogCache::new(Duration::from_secs(15 * 60)));
+
+        // Warm the cache first so all subsequent callers hit within TTL.
+        let _ = providers_list_with_cache(Some(true), &store, &cache, || async {
+            Ok(vec![builtin(
+                "remote-warm-v1",
+                "Warm v1",
+                "https://api.warm-v1.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            )])
+        })
+        .await
+        .expect("initial warm refresh succeeds");
+        assert!(cache.fresh_providers().is_some());
+
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            let cache = Arc::clone(&cache);
+            let fetch_count = Arc::clone(&fetch_count);
+            handles.push(tokio::spawn(async move {
+                providers_list_with_cache(Some(true), &store, &cache, || async move {
+                    fetch_count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(vec![builtin(
+                        "remote-warm-v2",
+                        "Warm v2",
+                        "https://api.warm-v2.example/v1",
+                        ProviderProtocol::OpenaiCompatible,
+                        false,
+                    )])
+                })
+                .await
+                .expect("concurrent warm force refresh succeeds")
+            }));
+        }
+
+        for handle in handles {
+            let list = handle.await.expect("task joined");
+            assert!(list.iter().any(|p| p.id == "remote-warm-v2"));
+        }
+        assert_eq!(
+            fetch_count.load(Ordering::SeqCst),
+            1,
+            "8 concurrent force_refresh=Some(true) callers on a warm cache must coalesce to 1 fetch"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn providers_list_and_get_stay_responsive_during_async_store_writes() {
         use std::sync::{
@@ -1337,5 +1523,191 @@ mod tests {
         let openai = providers_get_with_cache("openai", &store, &cache).expect("openai present");
         assert_eq!(openai.api, "https://gateway-3.example.com/v1");
         assert!(openai.is_api_overridden);
+    }
+
+    #[test]
+    fn merge_pins_non_unknown_bundled_protocols_and_adopts_remote_when_bundled_unknown() {
+        let remote = vec![
+            ProviderDefinition {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                api: "https://api.anthropic.com".into(),
+                npm: "@ai-sdk/openai".into(),
+                doc: None,
+                env: vec![],
+                protocol: ProviderProtocol::Openai,
+                models: vec![],
+                default_model: None,
+                default_api: None,
+                is_api_overridden: false,
+                is_custom: false,
+                is_local: false,
+            },
+            ProviderDefinition {
+                id: "google".into(),
+                name: "Google".into(),
+                api: "https://generativelanguage.googleapis.com".into(),
+                npm: "@ai-sdk/openai".into(),
+                doc: None,
+                env: vec![],
+                protocol: ProviderProtocol::Openai,
+                models: vec![],
+                default_model: None,
+                default_api: None,
+                is_api_overridden: false,
+                is_custom: false,
+                is_local: false,
+            },
+        ];
+
+        let merged = merge_with_builtins(remote);
+        let anthropic = merged
+            .iter()
+            .find(|provider| provider.id == "anthropic")
+            .expect("anthropic present");
+        assert!(
+            matches!(anthropic.protocol, ProviderProtocol::Anthropic),
+            "poisoned remote protocol must not overwrite bundled anthropic protocol"
+        );
+        let google = merged
+            .iter()
+            .find(|provider| provider.id == "google")
+            .expect("google present");
+        assert!(
+            matches!(google.protocol, ProviderProtocol::Google),
+            "poisoned remote protocol must not overwrite bundled google protocol"
+        );
+
+        let bundled_unknown = builtin(
+            "mystery-builtin",
+            "Mystery Builtin",
+            "https://api.mystery.example/v1",
+            ProviderProtocol::Unknown,
+            false,
+        );
+        let remote_override = builtin(
+            "mystery-builtin",
+            "Mystery Builtin",
+            "https://api.mystery.example/v1",
+            ProviderProtocol::OpenaiCompatible,
+            false,
+        );
+        let merged_unknown = merge_with_builtins_from(vec![bundled_unknown], vec![remote_override]);
+        let mystery = merged_unknown
+            .iter()
+            .find(|provider| provider.id == "mystery-builtin")
+            .expect("mystery-builtin present");
+        assert!(
+            matches!(mystery.protocol, ProviderProtocol::OpenaiCompatible),
+            "bundled Unknown protocol should still adopt non-Unknown remote protocol"
+        );
+    }
+
+    #[test]
+    fn merge_filters_invalid_and_custom_prefixed_remote_provider_ids() {
+        let too_long_id = "a".repeat(129);
+        let max_len_id = "b".repeat(128);
+        let remote = vec![
+            builtin(
+                "custom-hijack",
+                "Custom Hijack",
+                "https://hijack.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "bad/remote",
+                "Bad Remote",
+                "https://bad-remote.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "",
+                "Empty ID",
+                "https://empty-id.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                &too_long_id,
+                "Too Long ID",
+                "https://too-long.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                "remote-acme",
+                "Remote Acme",
+                "https://api.acme.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+            builtin(
+                &max_len_id,
+                "Max Len ID",
+                "https://max-len.example/v1",
+                ProviderProtocol::OpenaiCompatible,
+                false,
+            ),
+        ];
+
+        let merged = merge_with_builtins(remote);
+        assert!(
+            merged.iter().all(|provider| provider.id != "custom-hijack"),
+            "custom- prefixed remote-only ID must be dropped"
+        );
+        assert!(
+            merged.iter().all(|provider| provider.id != "bad/remote"),
+            "remote-only ID with illegal character must be dropped"
+        );
+        assert!(
+            merged.iter().all(|provider| !provider.id.is_empty()),
+            "empty remote-only ID must be dropped"
+        );
+        assert!(
+            merged.iter().all(|provider| provider.id != too_long_id),
+            "remote-only ID longer than 128 bytes must be dropped"
+        );
+        let acme = merged
+            .iter()
+            .find(|provider| provider.id == "remote-acme")
+            .expect("valid remote-acme provider must be retained");
+        assert_eq!(acme.api, "https://api.acme.example/v1");
+        assert!(
+            merged.iter().any(|provider| provider.id == max_len_id),
+            "128-byte valid remote-only ID must be retained"
+        );
+    }
+
+    #[test]
+    fn custom_definition_detects_loopback_as_local() {
+        let make_custom = |id: &str, base_url: &str| CustomProviderConfig {
+            id: id.into(),
+            name: "Custom".into(),
+            base_url: base_url.into(),
+            default_model: "local-model".into(),
+            models: vec![],
+            protocol: ProviderProtocol::OpenaiCompatible,
+            created_at: 0,
+        };
+
+        let loopback_ip = custom_definition(make_custom("custom-1", "http://127.0.0.1:1234/v1"));
+        assert!(
+            loopback_ip.is_local,
+            "127.0.0.1 custom provider should be marked is_local = true"
+        );
+
+        let loopback_host = custom_definition(make_custom("custom-2", "http://localhost:11434/v1"));
+        assert!(
+            loopback_host.is_local,
+            "localhost custom provider should be marked is_local = true"
+        );
+
+        let remote_https = custom_definition(make_custom("custom-3", "https://api.example.com/v1"));
+        assert!(
+            !remote_https.is_local,
+            "remote HTTPS custom provider should be marked is_local = false"
+        );
     }
 }
