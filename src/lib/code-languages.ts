@@ -114,30 +114,6 @@ const CODE_LANGUAGE_BY_FILENAME: Record<string, CodeLanguageDefinition> = {
   podfile: { language: 'ruby', label: 'Podfile' },
 }
 
-export const CODE_FILE_EXTENSIONS = Object.freeze(Object.keys(CODE_LANGUAGE_BY_EXTENSION))
-export const CODE_SPECIAL_FILE_NAMES = Object.freeze([
-  'Dockerfile',
-  'Makefile',
-  'CMakeLists.txt',
-  'Jenkinsfile',
-  'Rakefile',
-  'Gemfile',
-  'Podfile',
-  '.env',
-  '.env.*',
-])
-
-export const CODE_FILE_FILTER_GROUPS = Object.freeze({
-  cCpp: Object.freeze([
-    'c', 'h', 'cc', 'cpp', 'cxx', 'hh', 'hpp', 'hxx', 'ipp', 'tpp', 'inl', 'cu', 'cuh',
-  ]),
-  python: Object.freeze(['py', 'pyw', 'pyi']),
-  javascriptTypescript: Object.freeze([
-    'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts',
-  ]),
-  javaJvm: Object.freeze(['java', 'kt', 'kts', 'scala', 'groovy']),
-})
-
 function fileNameOf(filePath: string): string {
   return baseName(filePath).toLowerCase()
 }

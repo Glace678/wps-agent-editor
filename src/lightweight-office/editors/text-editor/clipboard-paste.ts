@@ -1,7 +1,7 @@
 import DOMPurify from 'dompurify'
 import TurndownService from 'turndown'
 import { escapeHtmlText, serializeTableCellText } from '../notepad-tables'
-import { isSafeNotepadLink } from './escape'
+import { escapeNotepadLinkAttribute, isSafeNotepadLink } from './escape'
 
 export interface ClipboardPastePayload {
   html?: string
@@ -129,6 +129,143 @@ function serializeSpanAttr(cell: Element, attrName: 'colspan' | 'rowspan'): stri
   return ` ${attrName}="${parsed}"`
 }
 
+const CELL_BLOCK_TAGS = new Set([
+  'P', 'DIV', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE',
+])
+
+/**
+ * Serialize a table cell's sanitized DOM subtree into clean inline HTML while
+ * preserving safe inline marks (`strong`, `em`, `u`, `s`, `del`, safe `a`) and
+ * flattening nested tables / block containers into `<br>`-separated runs.
+ */
+function serializeCellInlineHtml(node: Node): string {
+  const serializeChildren = (parent: Node): string => {
+    const parts: string[] = []
+    const appendBreakIfNeeded = (): void => {
+      if (parts.length === 0) return
+      const joined = parts.join('')
+      if (!joined.trim()) return
+      if (!joined.endsWith('<br>')) parts.push('<br>')
+    }
+    const appendSpaceIfNeeded = (): void => {
+      if (parts.length === 0) return
+      const last = parts[parts.length - 1]
+      if (!last || /(?:\s|<br>)$/.test(last)) return
+      parts.push(' ')
+    }
+
+    for (const child of Array.from(parent.childNodes)) {
+      if (child.nodeType === 3) {
+        const normalized = normalizeNewlines(child.nodeValue ?? '')
+        if (normalized) {
+          parts.push(serializeTableCellText(normalized))
+        }
+        continue
+      }
+      if (child.nodeType !== 1) continue
+      const el = child as Element
+      const tag = el.tagName.toUpperCase()
+
+      if (tag === 'BR') {
+        parts.push('<br>')
+        continue
+      }
+
+      if (tag === 'STRONG' || tag === 'B') {
+        const inner = serializeChildren(el)
+        if (inner.trim()) parts.push(`<strong>${inner}</strong>`)
+        continue
+      }
+
+      if (tag === 'EM' || tag === 'I') {
+        const inner = serializeChildren(el)
+        if (inner.trim()) parts.push(`<em>${inner}</em>`)
+        continue
+      }
+
+      if (tag === 'U') {
+        const inner = serializeChildren(el)
+        if (inner.trim()) parts.push(`<u>${inner}</u>`)
+        continue
+      }
+
+      if (tag === 'DEL') {
+        const inner = serializeChildren(el)
+        if (inner.trim()) parts.push(`<del>${inner}</del>`)
+        continue
+      }
+
+      if (tag === 'S' || tag === 'STRIKE') {
+        const inner = serializeChildren(el)
+        if (inner.trim()) parts.push(`<s>${inner}</s>`)
+        continue
+      }
+
+      if (tag === 'A') {
+        const inner = serializeChildren(el)
+        const href = (el.getAttribute('href') ?? '').trim()
+        if (href && isSafeNotepadLink(href)) {
+          const label = inner.trim() ? inner : escapeHtmlText(href)
+          parts.push(`<a href="${escapeNotepadLinkAttribute(href)}">${label}</a>`)
+        } else if (inner) {
+          parts.push(inner)
+        }
+        continue
+      }
+
+      if (tag === 'SPAN') {
+        let inner = serializeChildren(el)
+        if (!inner.trim()) continue
+        const style = (el.getAttribute('style') ?? '').toLowerCase()
+        if (style) {
+          const isBold = /font-weight\s*:\s*(bold|bolder|[6-9]00)\b/.test(style)
+          const isItalic = /font-style\s*:\s*italic\b/.test(style)
+          const isUnderline = /text-decoration(?:-line)?\s*:[^;]*\bunderline\b/.test(style)
+          const isStrike = /text-decoration(?:-line)?\s*:[^;]*\bline-through\b/.test(style)
+          if (isUnderline) inner = `<u>${inner}</u>`
+          if (isStrike) inner = `<s>${inner}</s>`
+          if (isItalic) inner = `<em>${inner}</em>`
+          if (isBold) inner = `<strong>${inner}</strong>`
+        }
+        parts.push(inner)
+        continue
+      }
+
+      if (tag === 'TD' || tag === 'TH') {
+        // Nested table cell: flatten into inline text separated by spaces.
+        const inner = serializeChildren(el).trim()
+        if (inner) {
+          appendSpaceIfNeeded()
+          parts.push(inner)
+        }
+        continue
+      }
+
+      if (CELL_BLOCK_TAGS.has(tag)) {
+        const inner = serializeChildren(el)
+        if (inner.trim()) {
+          appendBreakIfNeeded()
+          parts.push(inner)
+          appendBreakIfNeeded()
+        }
+        continue
+      }
+
+      // Nested <table>/<thead>/<tbody>/<tfoot> or other containers: flatten children.
+      const inner = serializeChildren(el)
+      if (inner) parts.push(inner)
+    }
+
+    return parts.join('')
+  }
+
+  return serializeChildren(node)
+    .replace(/[ \t]+<br>/g, '<br>')
+    .replace(/<br>[ \t]+/g, '<br>')
+    .replace(/(?:<br>){3,}/g, '<br><br>')
+    .replace(/^(?:<br>|\s)+|(?:<br>|\s)+$/g, '')
+}
+
 function serializeTableRow(row: Element): string {
   const cells: string[] = []
   for (const child of Array.from(row.childNodes)) {
@@ -138,8 +275,8 @@ function serializeTableRow(row: Element): string {
     if (tag !== 'TH' && tag !== 'TD') continue
     const lowerTag = tag === 'TH' ? 'th' : 'td'
     const attrs = serializeSpanAttr(el, 'colspan') + serializeSpanAttr(el, 'rowspan')
-    const text = extractCellText(el)
-    cells.push(`<${lowerTag}${attrs}>${serializeTableCellText(text)}</${lowerTag}>`)
+    const content = serializeCellInlineHtml(el)
+    cells.push(`<${lowerTag}${attrs}>${content}</${lowerTag}>`)
   }
   if (cells.length === 0) return ''
   return `<tr>${cells.join('')}</tr>`
@@ -301,6 +438,107 @@ export function convertClipboardPayloadToMarkdown(
   options?: ClipboardPasteOptions,
 ): string {
   return convertClipboardHtmlToMarkdown(payload.html ?? '', payload.plain ?? '', options)
+}
+
+/**
+ * Extract plain text for contexts that only accept plain text (e.g. Notepad
+ * table cells or plain-text mode). Uses `payload.plain` when present, and falls
+ * back to sanitized text extracted from `payload.html` when `plain` is empty.
+ */
+export function extractPlainTextFromClipboardPayload(
+  payload: ClipboardPastePayload,
+  options?: ClipboardPasteOptions,
+): string {
+  const plain = normalizeNewlines(payload.plain ?? '')
+  if (plain) return plain
+  const html = payload.html ?? ''
+  if (!html.trim()) return ''
+
+  const sanitized = sanitizeClipboardHtml(html, options)
+  if (!sanitized.trim()) return ''
+
+  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    const container = document.createElement('div')
+    container.innerHTML = sanitized
+    return extractCellText(container)
+  }
+
+  return normalizeNewlines(sanitized.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ''))
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+const INLINE_ANCESTOR_TAGS = new Set([
+  'STRONG', 'B', 'EM', 'I', 'U', 'S', 'DEL', 'STRIKE', 'CODE', 'A',
+])
+
+/**
+ * Serialize a DOM selection range from the formatted Markdown preview into
+ * sanitized HTML suitable for writing to `text/html` on the clipboard.
+ */
+export function serializeRangeToClipboardHtml(
+  range: Range,
+  root?: HTMLElement | null,
+  options?: ClipboardPasteOptions,
+): string {
+  if (range.collapsed || typeof document === 'undefined') return ''
+  const container = document.createElement('div')
+  container.appendChild(range.cloneContents())
+
+  // Preserve enclosing inline marks (e.g. selecting a substring inside <strong> or <a>)
+  // when cloneContents() only captured bare text nodes.
+  let html = container.innerHTML
+  if (!container.firstElementChild) {
+    let ancestor: Node | null = range.commonAncestorContainer
+    if (ancestor.nodeType === 3) ancestor = ancestor.parentNode
+    while (ancestor && ancestor instanceof Element && (!root || (ancestor !== root && root.contains(ancestor)))) {
+      const tag = ancestor.tagName.toUpperCase()
+      if (!INLINE_ANCESTOR_TAGS.has(tag)) break
+      if (tag === 'A') {
+        const href = (ancestor.getAttribute('href') ?? '').trim()
+        if (href && isSafeNotepadLink(href)) {
+          html = `<a href="${escapeNotepadLinkAttribute(href)}">${html}</a>`
+        }
+      } else {
+        const lower = tag.toLowerCase()
+        html = `<${lower}>${html}</${lower}>`
+      }
+      ancestor = ancestor.parentNode
+    }
+  }
+
+  return sanitizeClipboardHtml(html, options).trim()
+}
+
+/**
+ * Write both `text/html` and `text/plain` using `ClipboardItem` when supported,
+ * falling back to `navigator.clipboard.writeText` when `ClipboardItem` or
+ * `navigator.clipboard.write` is absent or unavailable in the host WebView.
+ */
+export async function writeFormattedClipboardPayload(
+  plainText: string,
+  html: string,
+  clipboard: Pick<Clipboard, 'write' | 'writeText'> | undefined = typeof navigator !== 'undefined' ? navigator.clipboard : undefined,
+): Promise<void> {
+  if (!clipboard) {
+    throw new Error('Clipboard API unavailable')
+  }
+  const hasClipboardItem = typeof ClipboardItem === 'function' && typeof Blob === 'function'
+  if (html && hasClipboardItem && typeof clipboard.write === 'function') {
+    try {
+      const item = new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob([plainText], { type: 'text/plain' }),
+      })
+      await clipboard.write([item])
+      return
+    } catch {
+      // Fall back to writeText below when ClipboardItem/write is rejected or unsupported.
+    }
+  }
+  await clipboard.writeText(plainText)
 }
 
 /**
