@@ -1,3 +1,4 @@
+import { isImeComposing } from '@/lib/ime'
 import { NotepadModal } from '../../../components/NotepadModal'
 import { dialogButtonClass, inputClass, primaryDialogButtonClass } from '../dialog-styles'
 
@@ -35,6 +36,7 @@ export function GoToLineDialog({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
+          if (isImeComposing(event)) return
           if (event.key === 'Enter') onConfirm()
         }}
         className={inputClass}
