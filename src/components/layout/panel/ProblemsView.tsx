@@ -43,7 +43,7 @@ export interface ProblemsViewProps {
   retryDelayMs?: number
 }
 
-const defaultLoadMonaco = (): Promise<MonacoMarkersModule> => import('@/lightweight-office/utils/code-monaco')
+const defaultLoadMonaco = (): Promise<MonacoMarkersModule> => import('@/lightweight-office/utils/monaco-core')
 
 function areMarkerItemsEqual(prev: MarkerItem[], next: MarkerItem[]): boolean {
   if (prev.length !== next.length) return false
