@@ -183,6 +183,16 @@ async function readVisibleLines(page: Page): Promise<string[]> {
   })
 }
 
+async function readCaretRect(page: Page): Promise<{ left: number; top: number } | null> {
+  return page.evaluate(() => {
+    const caret = document.querySelector<HTMLElement>('.presentation-editor__selection-caret')
+    if (!caret) return null
+    const rect = caret.getBoundingClientRect()
+    if (rect.height <= 0) return null
+    return { left: rect.left, top: rect.top }
+  })
+}
+
 test('continuous Delete across bookmarkEnd keeps paragraph intact, preserves paired bookmarks in exported XML, and reopens cleanly', async ({ page, browser }) => {
   test.setTimeout(e2eTestTimeout(90_000))
   const docxBytes = await createBookmarkDeleteTestDocx()
@@ -202,29 +212,62 @@ test('continuous Delete across bookmarkEnd keeps paragraph intact, preserves pai
   ])
 
   const targetLine = page.locator('.superdoc-line', { hasText: 'AlphaEndBetaTail' }).first()
+  const targetBox = await targetLine.boundingBox()
+  expect(targetBox).not.toBeNull()
   await targetLine.click()
-  await page.waitForTimeout(200)
+  await page.locator('.presentation-editor__selection-caret').first().waitFor({ state: 'visible', timeout: 10_000 })
   await page.keyboard.press('Home')
+  // Wait for ProseMirror selection & presentation caret to sync to the start of the first line.
+  await expect
+    .poll(
+      async () => {
+        const rect = await readCaretRect(page)
+        return rect !== null && rect.left <= targetBox!.x + 8
+      },
+      { timeout: 10_000 },
+    )
+    .toBe(true)
+
+  // Step ArrowRight one character at a time and wait for the presentation caret to advance each step.
+  // Under heavy CI load, rapid native ArrowRight keypresses can outpace Chromium's async selectionchange
+  // before ProseMirror reads the updated DOM selection, causing Delete to run from stale offset 0.
+  let prevCaretLeft = (await readCaretRect(page))!.left
   for (let i = 0; i < 6; i += 1) {
     await page.keyboard.press('ArrowRight')
+    await expect
+      .poll(
+        async () => {
+          const rect = await readCaretRect(page)
+          return rect !== null && rect.left > prevCaretLeft + 0.5
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true)
+    prevCaretLeft = (await readCaretRect(page))!.left
   }
   // Delete "n", "d" (inside bookmark), cross bookmarkEnd, then delete "B", "e", "t" (after bookmarkEnd)
   for (let i = 0; i < 5; i += 1) {
     await page.keyboard.press('Delete')
     await page.waitForTimeout(80)
   }
-  await page.waitForTimeout(300)
 
-  const afterDeleteLines = await readVisibleLines(page)
-  expect(afterDeleteLines).toEqual([
-    'AlphaEaTail',
-    'SiblingControlParagraph',
-    'TailMark',
-    'MergeTarget',
-  ])
+  await expect
+    .poll(() => readVisibleLines(page), { timeout: 10_000 })
+    .toEqual([
+      'AlphaEaTail',
+      'SiblingControlParagraph',
+      'TailMark',
+      'MergeTarget',
+    ])
 
   await page.keyboard.press('Control+s')
-  await page.waitForTimeout(1500)
+  await expect
+    .poll(
+      async () =>
+        page.evaluate(() => (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__.length),
+      { timeout: 15_000 },
+    )
+    .toBeGreaterThanOrEqual(1)
 
   const savedWrites = await page.evaluate(() => {
     return (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__
@@ -280,16 +323,26 @@ test('continuous Delete across bookmarkEnd keeps paragraph intact, preserves pai
 
   // Paragraph-end bookmarkEnd with no following run still hands off to joinForward
   const tailLine = page.locator('.superdoc-line', { hasText: 'TailMark' }).first()
+  const tailBox = await tailLine.boundingBox()
+  expect(tailBox).not.toBeNull()
   await tailLine.click()
-  await page.waitForTimeout(200)
+  await expect
+    .poll(
+      async () => {
+        const rect = await readCaretRect(page)
+        return rect !== null && rect.top >= tailBox!.y - 8 && rect.top <= tailBox!.y + tailBox!.height + 8
+      },
+      { timeout: 10_000 },
+    )
+    .toBe(true)
   await page.keyboard.press('End')
   await page.keyboard.press('Delete')
-  await page.waitForTimeout(300)
 
-  const afterJoinLines = await readVisibleLines(page)
-  expect(afterJoinLines).toEqual([
-    'AlphaEaTail',
-    'SiblingControlParagraph',
-    'TailMarkMergeTarget',
-  ])
+  await expect
+    .poll(() => readVisibleLines(page), { timeout: 10_000 })
+    .toEqual([
+      'AlphaEaTail',
+      'SiblingControlParagraph',
+      'TailMarkMergeTarget',
+    ])
 })
