@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { AgentConfig } from '@/types/agent'
 import type { AuthStatus, ProviderDefinition } from '@/types/provider'
@@ -7,9 +7,25 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { AgentProviderPicker } from './AgentProviderPicker'
+import {
+  normalizeReasoningForProfile,
+  resolveAgentReasoningProfile,
+} from '@/lib/agent-reasoning'
+import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+
+function normalizeDialogReasoning(
+  provider: ProviderDefinition | null | undefined,
+  model: string,
+  reasoning: AgentConfig['reasoning'],
+) {
+  return normalizeReasoningForProfile(
+    resolveAgentReasoningProfile(provider ?? null, model),
+    reasoning,
+  )
+}
 
 interface AgentConfigDialogProps {
   agent: AgentConfig | null
@@ -22,6 +38,7 @@ const THEMED_SELECT_CLASS =
   'flex h-8 w-full rounded-[4px] border border-input bg-card px-2.5 text-xs text-card-foreground outline-none transition-colors focus:ring-1 focus:ring-ring'
 
 const THEMED_OPTION_CLASS = 'bg-card text-card-foreground'
+const EMPTY_MODELS: ProviderDefinition['models'] = []
 
 export function AgentConfigDialog({
   agent,
@@ -35,6 +52,7 @@ export function AgentConfigDialog({
   const [loadingProviders, setLoadingProviders] = useState(true)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
+  const probedOllamaApiRef = useRef<string | null>(null)
   const dialogRef = useModalDialog<HTMLDivElement>({
     open: Boolean(agent && form),
     onClose,
@@ -42,6 +60,7 @@ export function AgentConfigDialog({
   })
 
   useEffect(() => {
+    probedOllamaApiRef.current = null
     if (!agent) return
     setForm({ ...localizeAgentDefaults(agent, language), model: agent.model ?? '' })
   }, [agent])
@@ -51,12 +70,13 @@ export function AgentConfigDialog({
   }, [language])
 
   useEffect(() => {
+    probedOllamaApiRef.current = null
     if (!agent) return
     let cancelled = false
     setLoadingProviders(true)
 
     void Promise.all([
-      desktopApi.providers.list(),
+      loadProviderCatalog(),
       desktopApi.providers.auth.getAll().catch(() => ({} as Record<string, AuthStatus>)),
     ]).then(([list, authStatus]) => {
       if (cancelled) return
@@ -71,17 +91,21 @@ export function AgentConfigDialog({
         const isCurrentConfigured = configuredProviders.some((provider) => provider.id === current.providerId)
         if (isCurrentConfigured) {
           const selected = configuredProviders.find((provider) => provider.id === current.providerId)
+          const nextModel = current.model || selected?.defaultModel || selected?.models[0]?.id || 'default'
           return {
             ...current,
-            model: current.model || selected?.defaultModel || selected?.models[0]?.id || 'default',
+            model: nextModel,
+            reasoning: normalizeDialogReasoning(selected, nextModel, current.reasoning),
           }
         }
         const fallback = configuredProviders[0]
         if (fallback) {
+          const nextModel = fallback.defaultModel || fallback.models[0]?.id || 'default'
           return {
             ...current,
             providerId: fallback.id,
-            model: fallback.defaultModel || fallback.models[0]?.id || 'default',
+            model: nextModel,
+            reasoning: normalizeDialogReasoning(fallback, nextModel, current.reasoning),
           }
         }
         return current
@@ -95,49 +119,93 @@ export function AgentConfigDialog({
     return () => {
       cancelled = true
     }
-  }, [agent, language])
+  }, [agent])
+
+  const ollamaProvider = useMemo(
+    () => providers.find((provider) => provider.id === 'ollama'),
+    [providers],
+  )
+  const hasOllamaProvider = Boolean(ollamaProvider)
+  const ollamaApi = ollamaProvider?.api
+  const ollamaModelCount = ollamaProvider?.models.length ?? 0
 
   useEffect(() => {
-    if (form?.providerId !== 'ollama') return
-    const ollama = providers.find((provider) => provider.id === 'ollama')
-    if (!ollama || ollama.models.length > 0) return
+    if (!agent || form?.providerId !== 'ollama') {
+      probedOllamaApiRef.current = null
+      return
+    }
+    if (!hasOllamaProvider || ollamaModelCount > 0) return
+    const probeKey = ollamaApi ?? ''
+    if (probedOllamaApiRef.current === probeKey) return
+    probedOllamaApiRef.current = probeKey
     let cancelled = false
-    void desktopApi.providers.detectOllama(ollama.api).then((detected) => {
+    void desktopApi.providers.detectOllama(ollamaApi).then((detected) => {
       if (cancelled || !detected.available) return
       const models = detected.models.map((id) => ({ id, name: id }))
       setProviders((current) => current.map((provider) => (
         provider.id === 'ollama' ? { ...provider, models } : provider
       )))
       setForm((current) => current && !current.model
-        ? { ...current, model: models[0]?.id || '' }
+        ? {
+          ...current,
+          model: models[0]?.id || '',
+          reasoning: normalizeDialogReasoning(
+            ollamaProvider ? { ...ollamaProvider, models } : null,
+            models[0]?.id || '',
+            current.reasoning,
+          ),
+        }
         : current)
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [form?.providerId, form?.model, providers])
+  }, [agent, form?.providerId, hasOllamaProvider, ollamaApi, ollamaModelCount])
+
+  const selectedProvider = useMemo(
+    () => (form ? providers.find((provider) => provider.id === form.providerId) : undefined),
+    [form?.providerId, providers],
+  )
+  const modelOptions = selectedProvider?.models ?? EMPTY_MODELS
+  const modelOptionElements = useMemo(
+    () => modelOptions.map((model) => (
+      <option className={THEMED_OPTION_CLASS} key={model.id} value={model.id}>
+        {model.name || model.id}
+      </option>
+    )),
+    [modelOptions],
+  )
+
+  const handleProviderChange = useCallback((providerId: string) => {
+    const provider = providers.find((item) => item.id === providerId)
+    const nextModel = provider?.defaultModel || provider?.models[0]?.id || 'default'
+    setForm((current) => current ? {
+      ...current,
+      providerId,
+      model: nextModel,
+      reasoning: normalizeDialogReasoning(provider, nextModel, current.reasoning),
+    } : current)
+  }, [providers])
+
+  const handleModelChange = useCallback((nextModel: string) => {
+    setForm((current) => current ? {
+      ...current,
+      model: nextModel,
+      reasoning: normalizeDialogReasoning(selectedProvider, nextModel, current.reasoning),
+    } : current)
+  }, [selectedProvider])
 
   if (!agent || !form) return null
 
-  const hasConfiguredProvider = providers.some((provider) => provider.id === form.providerId)
-  const selectedProvider = providers.find((provider) => provider.id === form.providerId)
-  const modelOptions = selectedProvider?.models ?? []
-  const hasModelOptions = modelOptions.length > 0 || Boolean(form.model)
-
-  const handleProviderChange = (providerId: string) => {
-    const provider = providers.find((item) => item.id === providerId)
-    setForm({
-      ...form,
-      providerId,
-      model: provider?.defaultModel || provider?.models[0]?.id || 'default',
-    })
-  }
+  const hasConfiguredProvider = Boolean(selectedProvider)
+  const hasModelOptions = modelOptions.length > 0
 
   const handleSave = async () => {
     if (saving) return
     const finalModel = form.model.trim() || selectedProvider?.defaultModel || selectedProvider?.models[0]?.id || 'default'
+    const normalizedReasoning = normalizeDialogReasoning(selectedProvider, finalModel, form.reasoning)
     setSaving(true)
     setSaveError('')
     try {
-      await onSave({ ...form, model: finalModel })
+      await onSave({ ...form, model: finalModel, reasoning: normalizedReasoning })
       onClose()
     } catch {
       // 保存失败：保留弹窗与已填内容，提示用户可重试。
@@ -166,11 +234,11 @@ export function AgentConfigDialog({
           <div className="space-y-3 pb-4">
             <div>
               <label htmlFor="agent-config-name" className="text-xs font-medium text-muted-foreground">{t('agentConfig.name')}</label>
-              <Input id="agent-config-name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+              <Input id="agent-config-name" value={form.name} onChange={(e) => setForm((current) => current ? { ...current, name: e.target.value } : current)} />
             </div>
             <div>
               <label htmlFor="agent-config-role" className="text-xs font-medium text-muted-foreground">{t('agentConfig.role')}</label>
-              <Input id="agent-config-role" value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} />
+              <Input id="agent-config-role" value={form.role} onChange={(e) => setForm((current) => current ? { ...current, role: e.target.value } : current)} />
             </div>
             <div>
               <label htmlFor="agent-config-system-prompt" className="text-xs font-medium text-muted-foreground">{t('agentConfig.systemPrompt')}</label>
@@ -178,7 +246,7 @@ export function AgentConfigDialog({
                 id="agent-config-system-prompt"
                 className="flex min-h-[80px] w-full rounded-lg border border-input bg-transparent px-3 py-2 text-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
                 value={form.systemPrompt}
-                onChange={(e) => setForm({ ...form, systemPrompt: e.target.value })}
+                onChange={(e) => setForm((current) => current ? { ...current, systemPrompt: e.target.value } : current)}
               />
             </div>
 
@@ -224,17 +292,13 @@ export function AgentConfigDialog({
                   data-testid="agent-model-select"
                   value={form.model}
                   disabled={!hasConfiguredProvider}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                  onChange={(e) => handleModelChange(e.target.value)}
                 >
                   {!form.model && <option className={THEMED_OPTION_CLASS} value="">{t('providerSettings.defaultModel')}</option>}
                   {form.model && !modelOptions.some((model) => model.id === form.model) && (
                     <option className={THEMED_OPTION_CLASS} value={form.model}>{form.model}</option>
                   )}
-                  {modelOptions.map((model) => (
-                    <option className={THEMED_OPTION_CLASS} key={model.id} value={model.id}>
-                      {model.name || model.id}
-                    </option>
-                  ))}
+                  {modelOptionElements}
                 </select>
               ) : (
                 <Input
@@ -243,7 +307,7 @@ export function AgentConfigDialog({
                   placeholder={t('providerSettings.defaultModel')}
                   value={form.model}
                   disabled={!hasConfiguredProvider}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                  onChange={(e) => handleModelChange(e.target.value)}
                 />
               )}
               <p className="mt-1 text-xs text-muted-foreground">
