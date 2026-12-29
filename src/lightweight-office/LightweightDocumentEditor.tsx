@@ -1,22 +1,49 @@
-import { desktopApi, isTauriAvailable } from '@/platform'
+import { desktopApi, isTauriAvailable, subscribeDocumentExternalChange } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { FileText, Keyboard } from 'lucide-react'
-import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
+import { AlertTriangle, FileText, Keyboard, RefreshCw, X } from 'lucide-react'
+import { commitDocumentNavigation, probeDocumentDirty, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
 import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
+import {
+  applySaveAsTabTransition,
+  canSaveAsToPath,
+  registerOpenTabsProvider,
+} from './utils/save-as-guard'
+import {
+  clearExternalChangeNotice,
+  getExternalChangeBannerMode,
+  matchExternalChangeTab,
+  recordExternalChangeNotice,
+  type ExternalChangeNotice,
+} from './utils/external-change'
+import {
+  registerSaveConflictDialogHandler,
+  type SaveConflictDialogRequest,
+  type SaveConflictResolution,
+} from './utils/save-conflict'
 import { tabIndexByOffset } from './document-tabs'
+
+export { canSaveAsToPath }
 import { DocumentTabBar } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
-import { ShortcutFloatButton, ShortcutSettingsModal, useBinaryDocShortcuts } from './document-shortcuts'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
+import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
+import {
+  executeActiveEditorEditAction,
+  executeActiveEditorSaveAs,
+  ShortcutFloatButton,
+  ShortcutSettingsModal,
+  useBinaryDocShortcuts,
+} from './document-shortcuts'
 
 // 关闭标签时轮询等待 save handler 注册的节奏（配合上方 5s 截止时间）。
 const SAVE_HANDLER_POLL_INTERVAL_MS = 25
@@ -56,7 +83,7 @@ export function delegateCodeEditorClipboardAction(
   const actionId = MONACO_CLIPBOARD_ACTIONS[action]
   const resolveEditors = loadEditors
     ?? (async () => {
-      const monaco = await import('monaco-editor')
+      const monaco = await import('./utils/monaco-core')
       return monaco.editor.getEditors()
     })
 
@@ -136,9 +163,42 @@ function sameDocumentPath(left: string, right: string): boolean {
   return isSamePath(left, right)
 }
 
-function createTab(path: string): TabItem {
+function registerDocumentHandler<T>(
+  handlerRef: MutableRefObject<T | null>,
+  ownerTabIdRef: MutableRefObject<string | null>,
+  activeTabIdRef: MutableRefObject<string>,
+  capturedTabId: string,
+  handler: T | null,
+): void {
+  if (!capturedTabId) return
+  if (handler) {
+    if (capturedTabId === activeTabIdRef.current) {
+      handlerRef.current = handler
+      ownerTabIdRef.current = capturedTabId
+    }
+    return
+  }
+  if (ownerTabIdRef.current === capturedTabId) {
+    handlerRef.current = null
+    ownerTabIdRef.current = null
+  }
+}
+
+function clearMismatchedDocumentHandler<T>(
+  handlerRef: MutableRefObject<T | null>,
+  ownerTabIdRef: MutableRefObject<string | null>,
+  currentTabId: string,
+): boolean {
+  const expectedOwner = currentTabId || null
+  if (ownerTabIdRef.current === expectedOwner) return false
+  handlerRef.current = null
+  ownerTabIdRef.current = null
+  return true
+}
+
+function createTab(path: string, id = createTabId()): TabItem {
   return {
-    id: createTabId(),
+    id,
     path,
     name: path.split(/[/\\]/).pop() || path,
     kind: getDocKind(path),
@@ -147,85 +207,127 @@ function createTab(path: string): TabItem {
 }
 
 /**
- * 编辑器外壳：标签栏与工具栏保持固定尺寸，不参与文档缩放�?
- * 整个外壳绝不�?.document-zoom-target（否�?Ctrl+滚轮会连标签栏一起缩放）�?
- * Word �?DocumentZoom 缩放正文，Excel / 记事�?/ PDF 自管缩放
- * （data-manages-document-zoom）�?
+ * 编辑器外壳：标签栏与工具栏保持固定尺寸，不参与文档缩放。
+ * 整个外壳绝不加 .document-zoom-target（否则 Ctrl+滚轮会连标签栏一起缩放）。
+ * Word 由 DocumentZoom 缩放正文，Excel / 记事本 / PDF 自管缩放
+ * （data-manages-document-zoom）。
  */
+type DocumentSkeletonKind = 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
+
+function renderDocumentSkeletonBody(kind: DocumentSkeletonKind, pulseClass: string) {
+  switch (kind) {
+    case 'excel':
+      return (
+        <div className={`flex min-h-0 flex-1 flex-col overflow-hidden p-2${pulseClass}`}>
+          <div className="mb-1.5 grid grid-cols-6 gap-1">
+            {Array.from({ length: 6 }, (_, idx) => (
+              <div key={idx} className="h-6 rounded-sm bg-muted/70" />
+            ))}
+          </div>
+          <div className="grid flex-1 grid-cols-6 gap-1">
+            {Array.from({ length: 30 }, (_, idx) => (
+              <div key={idx} className="h-7 rounded-sm bg-muted/35" />
+            ))}
+          </div>
+        </div>
+      )
+    case 'slide':
+      return (
+        <div className={`flex min-h-0 flex-1 gap-4 overflow-hidden p-4${pulseClass}`}>
+          <div className="hidden w-36 shrink-0 flex-col gap-2.5 sm:flex">
+            <div className="aspect-video w-full rounded-md border border-border/60 bg-muted/60" />
+            <div className="aspect-video w-full rounded-md bg-muted/40" />
+            <div className="aspect-video w-full rounded-md bg-muted/30" />
+          </div>
+          <div className="flex min-w-0 flex-1 items-center justify-center">
+            <div className="aspect-video w-full max-w-3xl rounded-lg border border-border/50 bg-card shadow-sm" />
+          </div>
+        </div>
+      )
+    case 'code':
+      return (
+        <div className={`flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono${pulseClass}`}>
+          <div className="flex w-8 shrink-0 flex-col gap-2.5">
+            {Array.from({ length: 12 }, (_, idx) => (
+              <div key={idx} className="h-3.5 w-6 rounded bg-muted/50" />
+            ))}
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+            {['w-2/5', 'w-3/5', 'w-1/2', 'w-4/5', 'w-2/3', 'w-1/3', 'w-3/4', 'w-2/5', 'w-3/5', 'w-1/2', 'w-2/3', 'w-1/4'].map((width, idx) => (
+              <div key={idx} className={`h-3.5 ${width} rounded bg-muted/45`} />
+            ))}
+          </div>
+        </div>
+      )
+    case 'text':
+      return (
+        <div className={`flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5${pulseClass}`}>
+          {['w-1/3', 'w-5/6', 'w-4/5', 'w-11/12', 'w-2/3', 'w-3/4', 'w-5/6', 'w-1/2'].map((width, idx) => (
+            <div key={idx} className={`h-3.5 ${width} rounded bg-muted/50`} />
+          ))}
+        </div>
+      )
+    default:
+      return (
+        <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-muted/20 p-6">
+          <div className="flex h-full w-full max-w-[740px] flex-col rounded-md border border-border/50 bg-card p-8 shadow-sm">
+            <div className={`flex flex-1 flex-col gap-3.5${pulseClass}`}>
+              <div className="h-6 w-2/5 rounded bg-muted/70" />
+              <div className="mt-2 h-3.5 w-full rounded bg-muted/45" />
+              <div className="h-3.5 w-11/12 rounded bg-muted/45" />
+              <div className="h-3.5 w-5/6 rounded bg-muted/45" />
+              <div className="mt-3 h-3.5 w-full rounded bg-muted/40" />
+              <div className="h-3.5 w-3/4 rounded bg-muted/40" />
+              <div className="h-3.5 w-4/5 rounded bg-muted/35" />
+            </div>
+          </div>
+        </div>
+      )
+  }
+}
+
 function DocumentLoadingSkeleton({
   kind,
   label,
 }: {
-  kind: 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code'
+  kind: DocumentSkeletonKind
   label: string
 }) {
+  const [windowHidden, setWindowHidden] = useState<boolean>(() => isWindowEffectivelyHidden())
+
+  useEffect(() => {
+    const syncVisibility = () => {
+      setWindowHidden(isWindowEffectivelyHidden())
+    }
+    syncVisibility()
+    const unsubscribeOccluded = subscribeWindowOccluded(syncVisibility)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', syncVisibility)
+    }
+    return () => {
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', syncVisibility)
+      }
+    }
+  }, [])
+
+  const pulseClass = windowHidden ? '' : ' animate-pulse motion-reduce:animate-none'
+
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-background text-sm text-muted-foreground">
       <div className="flex h-9 shrink-0 items-center gap-2 border-b bg-card/60 px-3">
-        <div className="h-4 w-16 animate-pulse rounded bg-muted" />
-        <div className="h-4 w-24 animate-pulse rounded bg-muted/70" />
-        <div className="h-4 w-12 animate-pulse rounded bg-muted/60" />
+        <div className={`flex items-center gap-2${pulseClass}`}>
+          <div className="h-4 w-16 rounded bg-muted" />
+          <div className="h-4 w-24 rounded bg-muted/70" />
+          <div className="h-4 w-12 rounded bg-muted/60" />
+        </div>
         <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
           <WaitingText text={label} />
         </div>
       </div>
 
-      {kind === 'excel' ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-2">
-          <div className="mb-1.5 grid grid-cols-6 gap-1">
-            {Array.from({ length: 6 }, (_, idx) => (
-              <div key={idx} className="h-6 animate-pulse rounded-sm bg-muted/70" />
-            ))}
-          </div>
-          <div className="grid flex-1 grid-cols-6 gap-1">
-            {Array.from({ length: 30 }, (_, idx) => (
-              <div key={idx} className="h-7 animate-pulse rounded-sm bg-muted/35" />
-            ))}
-          </div>
-        </div>
-      ) : kind === 'slide' ? (
-        <div className="flex min-h-0 flex-1 gap-4 overflow-hidden p-4">
-          <div className="hidden w-36 shrink-0 flex-col gap-2.5 sm:flex">
-            <div className="aspect-video w-full animate-pulse rounded-md border border-border/60 bg-muted/60" />
-            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/40" />
-            <div className="aspect-video w-full animate-pulse rounded-md bg-muted/30" />
-          </div>
-          <div className="flex min-w-0 flex-1 items-center justify-center">
-            <div className="aspect-video w-full max-w-3xl animate-pulse rounded-lg border border-border/50 bg-card shadow-sm" />
-          </div>
-        </div>
-      ) : kind === 'code' ? (
-        <div className="flex min-h-0 flex-1 gap-3 overflow-hidden p-4 font-mono">
-          <div className="flex w-8 shrink-0 flex-col gap-2.5">
-            {Array.from({ length: 12 }, (_, idx) => (
-              <div key={idx} className="h-3.5 w-6 animate-pulse rounded bg-muted/50" />
-            ))}
-          </div>
-          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-            {['w-2/5', 'w-3/5', 'w-1/2', 'w-4/5', 'w-2/3', 'w-1/3', 'w-3/4', 'w-2/5', 'w-3/5', 'w-1/2', 'w-2/3', 'w-1/4'].map((width, idx) => (
-              <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/45`} />
-            ))}
-          </div>
-        </div>
-      ) : kind === 'text' ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-6 py-5">
-          {['w-1/3', 'w-5/6', 'w-4/5', 'w-11/12', 'w-2/3', 'w-3/4', 'w-5/6', 'w-1/2'].map((width, idx) => (
-            <div key={idx} className={`h-3.5 ${width} animate-pulse rounded bg-muted/50`} />
-          ))}
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-muted/20 p-6">
-          <div className="flex h-full w-full max-w-[740px] flex-col gap-3.5 rounded-md border border-border/50 bg-card p-8 shadow-sm">
-            <div className="h-6 w-2/5 animate-pulse rounded bg-muted/70" />
-            <div className="mt-2 h-3.5 w-full animate-pulse rounded bg-muted/45" />
-            <div className="h-3.5 w-11/12 animate-pulse rounded bg-muted/45" />
-            <div className="h-3.5 w-5/6 animate-pulse rounded bg-muted/45" />
-            <div className="mt-3 h-3.5 w-full animate-pulse rounded bg-muted/40" />
-            <div className="h-3.5 w-3/4 animate-pulse rounded bg-muted/40" />
-            <div className="h-3.5 w-4/5 animate-pulse rounded bg-muted/35" />
-          </div>
-        </div>
-      )}
+      {renderDocumentSkeletonBody(kind, pulseClass)}
     </div>
   )
 }
@@ -247,15 +349,19 @@ export function LightweightDocumentEditor() {
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
-  const savePathRef = useRef<string | null>(null)
+  const saveTabIdRef = useRef<string | null>(null)
   const printRef = useRef<(() => void) | null>(null)
-  const printPathRef = useRef<string | null>(null)
+  const printTabIdRef = useRef<string | null>(null)
   const undoRef = useRef<(() => boolean) | null>(null)
-  const undoPathRef = useRef<string | null>(null)
+  const undoTabIdRef = useRef<string | null>(null)
   const redoRef = useRef<(() => boolean) | null>(null)
-  const redoPathRef = useRef<string | null>(null)
+  const redoTabIdRef = useRef<string | null>(null)
+  const selectAllRef = useRef<(() => boolean) | null>(null)
+  const selectAllTabIdRef = useRef<string | null>(null)
+  const copyRef = useRef<(() => boolean) | null>(null)
+  const copyTabIdRef = useRef<string | null>(null)
   const wordShortcutsRef = useRef<ShortcutHandlerMap | null>(null)
-  const wordShortcutsPathRef = useRef<string | null>(null)
+  const wordShortcutsTabIdRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
@@ -263,10 +369,29 @@ export function LightweightDocumentEditor() {
   const [activeTabId, setActiveTabId] = useState<string>('')
   const activeTabIdRef = useRef('')
   const tabsRef = useRef<TabItem[]>([])
+  const pendingTabRef = useRef<{ path: string; id: string } | null>(null)
   const sessionRestoreAppliedRef = useRef(false)
   const [sessionReadyToPersist, setSessionReadyToPersist] = useState(false)
   const sessionReadyToPersistRef = useRef(false)
   sessionReadyToPersistRef.current = sessionReadyToPersist
+
+  let resolvedTabId = ''
+  if (currentFile) {
+    const existingTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
+    if (existingTab) {
+      resolvedTabId = existingTab.id
+      if (pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)) {
+        pendingTabRef.current = null
+      }
+    } else {
+      if (!pendingTabRef.current || !sameDocumentPath(pendingTabRef.current.path, currentFile)) {
+        pendingTabRef.current = { path: currentFile, id: createTabId() }
+      }
+      resolvedTabId = pendingTabRef.current.id
+    }
+  } else {
+    pendingTabRef.current = null
+  }
 
   const activateTab = useCallback((tabId: string) => {
     activeTabIdRef.current = tabId
@@ -327,6 +452,11 @@ export function LightweightDocumentEditor() {
     setNavigationPrompt(null)
   }, [])
   const [editorReset, setEditorReset] = useState(0)
+  const [externalChangeNotices, setExternalChangeNotices] = useState<Map<string, ExternalChangeNotice>>(
+    () => new Map(),
+  )
+  const [conflictPrompt, setConflictPrompt] = useState<SaveConflictDialogRequest | null>(null)
+  const conflictResolveRef = useRef<((choice: SaveConflictResolution) => void) | null>(null)
 
   // Native close / quit / reload guard (wps_10 A1): a separate prompt state so
   // the tab-close flow is never disturbed.
@@ -340,9 +470,13 @@ export function LightweightDocumentEditor() {
       const index = currentTabs.findIndex((t) => t.id === tabId)
       if (index < 0) return
       draftRevisions.current.delete(tabId)
+      setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, tabId))
 
       const remaining = currentTabs.filter((t) => t.id !== tabId)
       const closedPath = currentTabs[index].path
+      if (pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, closedPath)) {
+        pendingTabRef.current = null
+      }
       tabsRef.current = remaining
       setTabs(remaining)
 
@@ -382,11 +516,13 @@ export function LightweightDocumentEditor() {
     const path = useEditorStore.getState().currentFile
     if (!path) return
     const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
-    if (!active || active.dirty || !hasUnreportedDraft(path)) return
-    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: true } : tab)
+    if (!active) return
+    const probedDirty = probeDocumentDirty(path)
+    if (probedDirty === null || active.dirty === probedDirty) return
+    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: probedDirty } : tab)
     tabsRef.current = next
     setTabs(next)
-    setIsDirty(true)
+    setIsDirty(probedDirty)
   }, [setIsDirty])
 
   const closeTab = useCallback(
@@ -435,8 +571,7 @@ export function LightweightDocumentEditor() {
       const activePath = useEditorStore.getState().currentFile
       if (
         save
-        && savePathRef.current
-        && sameDocumentPath(savePathRef.current, tab.path)
+        && saveTabIdRef.current === tab.id
         && activePath
         && sameDocumentPath(activePath, tab.path)
         && activeTabIdRef.current === tab.id
@@ -535,6 +670,52 @@ export function LightweightDocumentEditor() {
     [resolveDirtyDocuments],
   )
 
+  useEffect(
+    () => registerOpenTabsProvider(() => tabsRef.current),
+    [],
+  )
+
+  useEffect(() => {
+    return subscribeDocumentExternalChange((payload) => {
+      invalidatePreparedFileCache(payload.path)
+      const matched = matchExternalChangeTab(tabsRef.current, payload)
+      if (!matched) {
+        return
+      }
+      setExternalChangeNotices((prev) => recordExternalChangeNotice(prev, matched.id, payload))
+    })
+  }, [])
+
+  useEffect(() => {
+    return registerSaveConflictDialogHandler((request) => {
+      return new Promise<SaveConflictResolution>((resolve) => {
+        if (conflictResolveRef.current) {
+          conflictResolveRef.current('cancel')
+        }
+        conflictResolveRef.current = (choice) => {
+          conflictResolveRef.current = null
+          setConflictPrompt(null)
+          resolve(choice)
+        }
+        setConflictPrompt(request)
+      })
+    })
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (conflictResolveRef.current) {
+        conflictResolveRef.current('cancel')
+      }
+    }
+  }, [])
+
+  const finishConflictPrompt = useCallback((choice: SaveConflictResolution) => {
+    if (conflictResolveRef.current) {
+      conflictResolveRef.current(choice)
+    }
+  }, [])
+
   const handleGuardSave = useCallback(async () => {
     const tab = guardPromptTab
     const prompt = guardResolveRef.current
@@ -576,65 +757,63 @@ export function LightweightDocumentEditor() {
   }, [setCurrentFile])
 
   const updateDirty = useCallback((dirty: boolean) => {
-    if (!currentFile) return
-    const target = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
-    if (target) {
-      if (dirty) draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
-      if (target.dirty !== dirty) {
-        const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
-      }
+    if (!resolvedTabId) return
+    const target = tabsRef.current.find((tab) => tab.id === resolvedTabId)
+    if (!target) return
+    if (dirty) {
+      draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
     }
-    const activePath = useEditorStore.getState().currentFile
-    if (activePath && sameDocumentPath(activePath, currentFile)) setIsDirty(dirty)
-  }, [currentFile, setIsDirty])
+    if (target.dirty !== dirty) {
+      const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
+      tabsRef.current = nextTabs
+      setTabs(nextTabs)
+    }
+    if (activeTabIdRef.current === resolvedTabId) {
+      setIsDirty(dirty)
+    }
+  }, [resolvedTabId, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
   const handleSaveSuccess = useCallback((savedPath?: string) => {
-    if (currentFile) invalidatePreparedFileCache(currentFile)
-    if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
+    if (!resolvedTabId) return
+    const sourceTab = tabsRef.current.find((tab) => tab.id === resolvedTabId)
+    if (!sourceTab) return
+    const sourcePath = sourceTab.path
+    invalidatePreparedFileCache(sourcePath)
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, resolvedTabId))
+    if (savedPath && !sameDocumentPath(savedPath, sourcePath)) {
       invalidatePreparedFileCache(savedPath)
-      const sourceTab = currentFile
-        ? tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
-        : undefined
-      const existingTargetTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, savedPath))
-
-      if (existingTargetTab && existingTargetTab.id !== sourceTab?.id) {
-        if (sourceTab) draftRevisions.current.delete(sourceTab.id)
-        const nextTabs = tabsRef.current
-          .filter((tab) => tab.id !== sourceTab?.id)
-          .map((tab) => tab.id === existingTargetTab.id ? { ...tab, dirty: false } : tab)
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
-        activateTab(existingTargetTab.id)
-      } else if (sourceTab) {
-        const nextName = savedPath.split(/[/\\]/).pop() || savedPath
-        const nextKind = getDocKind(savedPath)
-        const nextTabs = tabsRef.current.map((tab) => (
-          tab.id === sourceTab.id
-            ? { ...tab, path: savedPath, name: nextName, kind: nextKind, dirty: false }
-            : tab
-        ))
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
+      const transition = applySaveAsTabTransition({
+        tabs: tabsRef.current,
+        currentFile: sourcePath,
+        sourceTabId: resolvedTabId,
+        savedPath,
+        draftRevisions: draftRevisions.current,
+        guardDiscarded: guardDiscardedRef.current,
+      })
+      tabsRef.current = transition.tabs
+      setTabs(transition.tabs)
+      if (transition.mergedTargetTabId) {
+        activateTab(transition.mergedTargetTabId)
+      }
+      if (transition.shouldResetEditor) {
+        setEditorReset((reset) => reset + 1)
       }
 
-      if (currentFile && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, currentFile))) {
-        releaseDocumentGrant(currentFile)
+      if (!tabsRef.current.some((tab) => sameDocumentPath(tab.path, sourcePath))) {
+        releaseDocumentGrant(sourcePath)
       }
 
-      const activePath = useEditorStore.getState().currentFile
       if (
-        activePath
-        && ((currentFile && sameDocumentPath(activePath, currentFile)) || sameDocumentPath(activePath, savedPath))
+        activeTabIdRef.current === resolvedTabId
+        || (transition.mergedTargetTabId !== null && activeTabIdRef.current === transition.mergedTargetTabId)
       ) {
         setIsDirty(false)
       }
       return
     }
     updateDirty(false)
-  }, [activateTab, currentFile, setIsDirty, updateDirty])
+  }, [activateTab, resolvedTabId, setIsDirty, updateDirty])
 
   useEffect(() => {
     let pendingRequest = 0
@@ -693,7 +872,7 @@ export function LightweightDocumentEditor() {
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
-    const restoredTabs = paths.map(createTab)
+    const restoredTabs = paths.map((path) => createTab(path))
     tabsRef.current = restoredTabs
     setTabs(restoredTabs)
 
@@ -718,11 +897,15 @@ export function LightweightDocumentEditor() {
     setCurrentFile,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (currentFile) {
       const existing = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
       if (!existing) {
-        const newTab = createTab(currentFile)
+        const pendingId = pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)
+          ? pendingTabRef.current.id
+          : undefined
+        pendingTabRef.current = null
+        const newTab = createTab(currentFile, pendingId)
         const nextTabs = [...tabsRef.current, newTab]
         tabsRef.current = nextTabs
         setTabs(nextTabs)
@@ -731,7 +914,7 @@ export function LightweightDocumentEditor() {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile])
+  }, [activateTab, currentFile, resolvedTabId])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
@@ -749,114 +932,119 @@ export function LightweightDocumentEditor() {
   ])
 
   const handleRegisterSave = useCallback((fn: (() => Promise<void>) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      saveRef.current = fn
-      savePathRef.current = currentFile
-    } else if (!fn && currentFile && savePathRef.current && sameDocumentPath(savePathRef.current, currentFile)) {
-      saveRef.current = null
-      savePathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(saveRef, saveTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      printRef.current = fn
-      printPathRef.current = currentFile
-    } else if (!fn && currentFile && printPathRef.current && sameDocumentPath(printPathRef.current, currentFile)) {
-      printRef.current = null
-      printPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(printRef, printTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterUndo = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      undoRef.current = fn
-      undoPathRef.current = currentFile
-    } else if (!fn && currentFile && undoPathRef.current && sameDocumentPath(undoPathRef.current, currentFile)) {
-      undoRef.current = null
-      undoPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(undoRef, undoTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterRedo = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      redoRef.current = fn
-      redoPathRef.current = currentFile
-    } else if (!fn && currentFile && redoPathRef.current && sameDocumentPath(redoPathRef.current, currentFile)) {
-      redoRef.current = null
-      redoPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(redoRef, redoTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
+
+  const handleRegisterSelectAll = useCallback((fn: (() => boolean) | null) => {
+    registerDocumentHandler(selectAllRef, selectAllTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
+
+  const handleRegisterCopy = useCallback((fn: (() => boolean) | null) => {
+    registerDocumentHandler(copyRef, copyTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (handlers && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      wordShortcutsRef.current = handlers
-      wordShortcutsPathRef.current = currentFile
-    } else if (!handlers && currentFile && wordShortcutsPathRef.current && sameDocumentPath(wordShortcutsPathRef.current, currentFile)) {
-      wordShortcutsRef.current = null
-      wordShortcutsPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(wordShortcutsRef, wordShortcutsTabIdRef, activeTabIdRef, resolvedTabId, handlers)
+  }, [resolvedTabId])
 
   const handleReady = useCallback(() => {
-    const activePath = useEditorStore.getState().currentFile
-    if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
-  }, [currentFile, setEditorReady])
+    if (resolvedTabId && resolvedTabId === activeTabIdRef.current) {
+      setEditorReady(true)
+    }
+  }, [resolvedTabId, setEditorReady])
 
   useEffect(() => {
-    // Child effects may already have registered this file's handler.
-    const sameSavePath = currentFile && savePathRef.current
-      ? sameDocumentPath(savePathRef.current, currentFile)
-      : savePathRef.current === currentFile
-    if (!sameSavePath) {
-      saveRef.current = null
-      savePathRef.current = null
+    // Child effects may already have registered this tab's handler.
+    if (clearMismatchedDocumentHandler(saveRef, saveTabIdRef, resolvedTabId)) {
       setEditorReady(false)
     }
-    const samePrintPath = currentFile && printPathRef.current
-      ? sameDocumentPath(printPathRef.current, currentFile)
-      : printPathRef.current === currentFile
-    if (!samePrintPath) {
-      printRef.current = null
-      printPathRef.current = null
-    }
-    const sameUndoPath = currentFile && undoPathRef.current
-      ? sameDocumentPath(undoPathRef.current, currentFile)
-      : undoPathRef.current === currentFile
-    if (!sameUndoPath) {
-      undoRef.current = null
-      undoPathRef.current = null
-    }
-    const sameRedoPath = currentFile && redoPathRef.current
-      ? sameDocumentPath(redoPathRef.current, currentFile)
-      : redoPathRef.current === currentFile
-    if (!sameRedoPath) {
-      redoRef.current = null
-      redoPathRef.current = null
-    }
-    const sameWordShortcutsPath = currentFile && wordShortcutsPathRef.current
-      ? sameDocumentPath(wordShortcutsPathRef.current, currentFile)
-      : wordShortcutsPathRef.current === currentFile
-    if (!sameWordShortcutsPath) {
-      wordShortcutsRef.current = null
-      wordShortcutsPathRef.current = null
-    }
-    const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
+    clearMismatchedDocumentHandler(printRef, printTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(undoRef, undoTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(redoRef, redoTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(selectAllRef, selectAllTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(copyRef, copyTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(wordShortcutsRef, wordShortcutsTabIdRef, resolvedTabId)
+    const tab = resolvedTabId
+      ? tabsRef.current.find((item) => item.id === resolvedTabId)
+      : undefined
     setIsDirty(tab?.dirty ?? false)
-    if (isTauriAvailable()) {
-      void desktopApi.documents.setCurrentFile(currentFile).catch((error: unknown) => {
-        console.error('[document] Failed to sync the active file with the desktop host', error)
-      })
+  }, [resolvedTabId, setEditorReady, setIsDirty])
+
+  const openFilePaths = useMemo(() => {
+    const seen = new Set<string>()
+    const paths: string[] = []
+    const requireGrant = isTauriAvailable()
+    for (const tab of tabs) {
+      const trimmed = tab.path.trim()
+      if (!trimmed) continue
+      if (requireGrant && !desktopApi.files.getGrantId(trimmed)) continue
+      const key = pathKey(trimmed)
+      if (seen.has(key)) continue
+      seen.add(key)
+      paths.push(trimmed)
     }
-  }, [currentFile, setEditorReady, setIsDirty])
+    return paths
+  }, [tabs])
+
+  const openFilesSignature = useMemo(
+    () => openFilePaths.map(pathKey).sort().join('\0'),
+    [openFilePaths],
+  )
+  const openFilePathsRef = useRef<string[]>(openFilePaths)
+  openFilePathsRef.current = openFilePaths
+  const lastSyncedOpenFilesSignatureRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!isTauriAvailable()) return
+    if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) return
+    lastSyncedOpenFilesSignatureRef.current = openFilesSignature
+    void desktopApi.documents.setOpenFiles(openFilePathsRef.current).catch((error: unknown) => {
+      if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
+        lastSyncedOpenFilesSignatureRef.current = null
+      }
+      console.error('[document] Failed to sync open files with the desktop host', error)
+    })
+  }, [openFilesSignature])
 
   // Shared Office shortcut dispatch for all document kinds
-  useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
+  useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt && !conflictPrompt)
+
+  const activeTab = useMemo(
+    () => tabs.find((tab) => tab.id === activeTabId) ?? null,
+    [activeTabId, tabs],
+  )
+  const externalChangeBannerMode = getExternalChangeBannerMode(activeTab, externalChangeNotices)
+
+  const handleReloadExternalChange = useCallback(() => {
+    if (!activeTab) {
+      return
+    }
+    invalidatePreparedFileCache(activeTab.path)
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, activeTab.id))
+    if (activeTab.dirty) {
+      updateDirty(false)
+    }
+    setEditorReset((reset) => reset + 1)
+  }, [activeTab, updateDirty])
+
+  const handleDismissExternalChange = useCallback(() => {
+    if (!activeTab) {
+      return
+    }
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, activeTab.id))
+  }, [activeTab])
 
   const kind = currentFile ? getDocKind(currentFile) : null
   const hasPdfTabs = useMemo(() => tabs.some((tab) => tab.kind === 'pdf'), [tabs])
@@ -916,9 +1104,50 @@ export function LightweightDocumentEditor() {
     }),
     [switchTabByOffset, closeActiveTab],
   )
-  useBinaryDocShortcuts(binaryKind, saveRef, tabNav, printRef, undoRef, redoRef, wordShortcutsRef)
+  useBinaryDocShortcuts(
+    binaryKind,
+    saveRef,
+    tabNav,
+    printRef,
+    undoRef,
+    redoRef,
+    wordShortcutsRef,
+    undefined,
+    undefined,
+    selectAllRef,
+    copyRef,
+  )
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
+    open: () => {
+      void (async () => {
+        const selected = await desktopApi.files.selectFile('all')
+        if (!selected) return
+        const target = selected.path
+        if (isImageFile(target)) {
+          await desktopApi.files.openExternal(target)
+          return
+        }
+        preloadEditorForPath(target)
+        await desktopApi.files.open(target)
+        setCurrentFile(target)
+      })().catch((error: unknown) => {
+        console.error('Failed to open the selected document', error)
+      })
+    },
+    newWindow: () => {
+      void desktopApi.app.newWindow()
+    },
+    closeWindow: () => {
+      void desktopApi.app.close()
+    },
+    print: () => {
+      if (printRef.current) {
+        printRef.current()
+      } else {
+        window.print()
+      }
+    },
     save: () => {
       const pending = saveRef.current?.()
       if (pending) {
@@ -927,44 +1156,55 @@ export function LightweightDocumentEditor() {
         })
       }
     },
+    saveAs: () => executeActiveEditorSaveAs(),
     nextTab: () => switchTabByOffset(1),
     previousTab: () => switchTabByOffset(-1),
     close: closeActiveTab,
-    cut: () => delegateCodeEditorClipboardAction('cut'),
-    copy: () => delegateCodeEditorClipboardAction('copy'),
-    paste: () => delegateCodeEditorClipboardAction('paste'),
-    selectAll: () => false,
-    undo: () => false,
-    redo: () => false,
-  }), [closeActiveTab, switchTabByOffset])
+    cut: (invocation) => (
+      invocation?.source === 'menu'
+        ? (executeActiveEditorEditAction('cut', invocation) || delegateCodeEditorClipboardAction('cut'))
+        : false
+    ),
+    copy: (invocation) => (
+      invocation?.source === 'menu'
+        ? (executeActiveEditorEditAction('copy', invocation) || delegateCodeEditorClipboardAction('copy'))
+        : false
+    ),
+    paste: (invocation) => (
+      invocation?.source === 'menu'
+        ? (executeActiveEditorEditAction('paste', invocation) || delegateCodeEditorClipboardAction('paste'))
+        : false
+    ),
+    selectAll: (invocation) => (
+      invocation?.source === 'menu'
+        ? executeActiveEditorEditAction('selectAll', invocation)
+        : false
+    ),
+    undo: (invocation) => (
+      invocation?.source === 'menu'
+        ? executeActiveEditorEditAction('undo', invocation)
+        : false
+    ),
+    redo: (invocation) => (
+      invocation?.source === 'menu'
+        ? executeActiveEditorEditAction('redo', invocation)
+        : false
+    ),
+    zoomIn: () => invokeDocumentZoomCommand('zoomIn'),
+    zoomOut: () => invokeDocumentZoomCommand('zoomOut'),
+    zoomReset: () => invokeDocumentZoomCommand('zoomReset'),
+  }), [closeActiveTab, setCurrentFile, switchTabByOffset])
   useOfficeShortcuts('text', codeHandlers, kind === 'code')
 
   // Empty-state still supports open / new window / shortcut settings
   const emptyHandlers = useMemo<ShortcutHandlerMap>(
     () => ({
-      open: () => {
-        void (async () => {
-          const selected = await desktopApi.files.selectFile('all')
-          if (!selected) return
-          const target = selected.path
-          // 图片等文件交给系统默认应用打开
-          if (isImageFile(target)) {
-            await desktopApi.files.openExternal(target)
-            return
-          }
-          // 立即切换文件渲染编辑器，最近文件记录后台完�?
-          preloadEditorForPath(target)
-          await desktopApi.files.open(target)
-          setCurrentFile(target)
-        })().catch((error: unknown) => {
-          console.error('Failed to open the selected document', error)
-        })
-      },
+      open: newDocument,
       newWindow: () => {
         void desktopApi.app.newWindow()
       },
     }),
-    [setCurrentFile],
+    [newDocument],
   )
   useOfficeShortcuts('text', emptyHandlers, !currentFile)
 
@@ -1004,6 +1244,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1025,6 +1266,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1047,11 +1289,14 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
               onRegisterUndo={handleRegisterUndo}
               onRegisterRedo={handleRegisterRedo}
+              onRegisterSelectAll={handleRegisterSelectAll}
+              onRegisterCopy={handleRegisterCopy}
             />
           </Suspense>
         </div>
@@ -1067,9 +1312,12 @@ export function LightweightDocumentEditor() {
             filePath={currentFile}
             onReady={handleReady}
             onDirty={handleDirty}
+            onDirtyChange={updateDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
             onRegisterPrint={handleRegisterPrint}
+            onRegisterUndo={handleRegisterUndo}
+            onRegisterRedo={handleRegisterRedo}
           />
         </Suspense>
       )
@@ -1084,8 +1332,10 @@ export function LightweightDocumentEditor() {
             filePath={currentFile}
             onReady={handleReady}
             onDirty={handleDirty}
+            onDirtyChange={updateDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
+            onRegisterPrint={handleRegisterPrint}
             onShellNextTab={handleShellNextTab}
             onShellPreviousTab={handleShellPreviousTab}
             onShellCloseTab={closeActiveTab}
@@ -1102,6 +1352,7 @@ export function LightweightDocumentEditor() {
           filePath={currentFile}
           onReady={handleReady}
           onDirty={handleDirty}
+          onDirtyChange={updateDirty}
           onSaveSuccess={handleSaveSuccess}
           onRegisterSave={handleRegisterSave}
           showTabBar={false}
@@ -1128,6 +1379,48 @@ export function LightweightDocumentEditor() {
             testId="shell-document-tab-bar"
           />
         )}
+        {externalChangeBannerMode && activeTab && (
+          <div
+            role="status"
+            data-testid={`external-change-banner-${externalChangeBannerMode}`}
+            className={
+              externalChangeBannerMode === 'dirty'
+                ? 'flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200'
+                : 'flex shrink-0 items-center justify-between gap-3 border-b border-blue-500/25 bg-blue-500/10 px-3 py-1.5 text-xs text-blue-900 dark:text-blue-200'
+            }
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {externalChangeBannerMode === 'dirty'
+                  ? t('appShell.externalChangeDirtyNotice')
+                  : t('appShell.externalChangeCleanNotice')}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="external-change-reload-btn"
+                onClick={handleReloadExternalChange}
+                className="inline-flex items-center gap-1 rounded border border-current/25 px-2 py-0.5 font-medium hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <RefreshCw className="h-3 w-3" />
+                {externalChangeBannerMode === 'dirty'
+                  ? t('appShell.externalChangeDiscardAndReload')
+                  : t('appShell.externalChangeReload')}
+              </button>
+              <button
+                type="button"
+                data-testid="external-change-dismiss-btn"
+                onClick={handleDismissExternalChange}
+                aria-label={t('appShell.externalChangeDismiss')}
+                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        )}
         {/* Distinct editor engines own distinct DOM and observer lifetimes.
             Do not hide the previous engine inside a reused, suspended boundary. */}
         <Fragment key={(kind ?? 'empty') + ':' + editorReset}>{renderContent()}</Fragment>
@@ -1138,8 +1431,9 @@ export function LightweightDocumentEditor() {
       {savePromptTab && (
         <SaveConfirmDialog
           key={savePromptTab.id}
-          isOpen={Boolean(savePromptTab)}
+          isOpen
           fileName={savePromptTab.name}
+          filePath={savePromptTab.path}
           onSave={handleDialogSave}
           onDontSave={handleDialogDontSave}
           onCancel={handleDialogCancel}
@@ -1150,6 +1444,7 @@ export function LightweightDocumentEditor() {
           key={navigationPrompt.tab.id}
           isOpen
           fileName={navigationPrompt.tab.name}
+          filePath={navigationPrompt.tab.path}
           onSave={saveBeforeNavigate}
           onDontSave={discardBeforeNavigate}
           onCancel={clearNavigationPrompt}
@@ -1158,11 +1453,32 @@ export function LightweightDocumentEditor() {
       {guardPromptTab && (
         <SaveConfirmDialog
           key={guardPromptTab.id}
-          isOpen={Boolean(guardPromptTab)}
+          isOpen
           fileName={guardPromptTab.name}
+          filePath={guardPromptTab.path}
           onSave={handleGuardSave}
           onDontSave={handleGuardDontSave}
           onCancel={handleGuardCancel}
+        />
+      )}
+      {conflictPrompt && (
+        <SaveConfirmDialog
+          key={`conflict:${conflictPrompt.filePath}`}
+          isOpen
+          fileName={conflictPrompt.fileName}
+          filePath={conflictPrompt.filePath}
+          onSave={() => finishConflictPrompt('overwrite')}
+          onDontSave={() => finishConflictPrompt('save-as')}
+          onCancel={() => finishConflictPrompt('cancel')}
+          customDialog={{
+            title: t('appShell.saveConflictTitle'),
+            message: t('appShell.saveConflictMessage', { name: conflictPrompt.fileName }),
+            primaryText: t('appShell.saveConflictOverwrite'),
+            secondaryText: t('appShell.saveConflictSaveAs'),
+            tertiaryText: t('appShell.externalChangeDiscardAndReload'),
+            disableLetterShortcuts: true,
+            onTertiary: () => finishConflictPrompt('reload'),
+          }}
         />
       )}
     </EditorPanel>

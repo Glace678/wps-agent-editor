@@ -41,6 +41,7 @@ function createHarness() {
   let hookIndex = 0
   const hooks = []
   const effects = []
+  let pendingEffects = []
   let mounted = true
 
   const ReactMock = {
@@ -76,11 +77,7 @@ function createHarness() {
       const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length
         || deps.some((dep, i) => !Object.is(dep, prev.deps[i]))
       if (changed) {
-        if (prev?.cleanup) prev.cleanup()
-        const cleanup = setup()
-        const entry = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null }
-        hooks[idx] = entry
-        effects[idx] = entry
+        pendingEffects.push({ idx, prev, setup, deps })
       }
     },
   }
@@ -133,6 +130,60 @@ function createHarness() {
 
   const tabDomElements = new Map()
   const refCallbacks = new Map()
+  const objectRefs = new Set()
+
+  function createEventTarget(extra = {}) {
+    const listeners = new Map()
+    return {
+      ...extra,
+      listeners,
+      addEventListener(type, fn, options) {
+        if (!listeners.has(type)) listeners.set(type, [])
+        listeners.get(type).push({ fn, options })
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type)
+        if (!list) return
+        const idx = list.findIndex((entry) => entry.fn === fn)
+        if (idx >= 0) list.splice(idx, 1)
+      },
+      dispatchEvent(type, event) {
+        const list = listeners.get(type) ?? []
+        for (const entry of Array.from(list)) {
+          entry.fn(event)
+        }
+      },
+    }
+  }
+
+  const stripEl = createEventTarget({
+    tagName: 'DIV',
+    scrollLeft: 0,
+    scrollWidth: 400,
+    clientWidth: 400,
+  })
+
+  const tabListEl = createEventTarget({
+    tagName: 'DIV',
+    contains(node) {
+      if (!node) return false
+      if (node === this || node === stripEl) return true
+      for (const el of tabDomElements.values()) {
+        if (el.contains(node)) return true
+      }
+      return false
+    },
+  })
+
+  function assignRef(ref, value) {
+    if (!ref) return
+    if (typeof ref === 'function') {
+      ref(value)
+    } else if (typeof ref === 'object' && 'current' in ref) {
+      ref.current = value
+      objectRefs.add(ref)
+    }
+  }
 
   function getOrCreateDomElement(tabId) {
     if (!tabDomElements.has(tabId)) {
@@ -159,32 +210,67 @@ function createHarness() {
     return tabDomElements.get(tabId)
   }
 
-  function collectTabNodes(node, result = []) {
+  function collectNodes(node, result = { tabNodes: [], tabListNode: null, stripNode: null }) {
     if (!node || typeof node !== 'object') return result
     if (Array.isArray(node)) {
-      for (const child of node) collectTabNodes(child, result)
+      for (const child of node) collectNodes(child, result)
       return result
     }
     if (typeof node.type === 'function') {
-      collectTabNodes(node.type(node.props), result)
+      collectNodes(node.type(node.props), result)
       return result
     }
+    if (node.type && typeof node.type === 'object' && typeof node.type.type === 'function') {
+      collectNodes(node.type.type(node.props), result)
+      return result
+    }
+    if (node.props?.role === 'tablist' && !result.tabListNode) {
+      result.tabListNode = node
+    }
+    if (typeof node.props?.['data-testid'] === 'string' && node.props['data-testid'].endsWith('-strip') && !result.stripNode) {
+      result.stripNode = node
+    }
     if (node.props?.role === 'tab') {
-      result.push(node)
+      result.tabNodes.push(node)
     }
     if (node.props?.children) {
-      collectTabNodes(node.props.children, result)
+      collectNodes(node.props.children, result)
     }
     return result
+  }
+
+  function flushPendingEffects() {
+    const batch = pendingEffects
+    pendingEffects = []
+    for (const { idx, prev, setup, deps } of batch) {
+      if (prev?.cleanup) prev.cleanup()
+      const cleanup = setup()
+      const entry = { deps, cleanup: typeof cleanup === 'function' ? cleanup : null }
+      hooks[idx] = entry
+      effects[idx] = entry
+    }
   }
 
   function render(props) {
     assert.ok(mounted, 'Cannot render after unmount')
     hookIndex = 0
-    const renderComponent = typeof DocumentTabBar === 'function' ? DocumentTabBar : DocumentTabBar.type
-    const tree = renderComponent(props)
-    const tabNodes = collectTabNodes(tree)
+    pendingEffects = []
+    const renderTabBar = typeof DocumentTabBar === 'function' ? DocumentTabBar : DocumentTabBar.type
+    const tree = renderTabBar(props)
+    const { tabNodes, tabListNode, stripNode } = collectNodes(tree)
     const nextIds = new Set()
+
+    if (tabListNode?.props?.ref) {
+      assignRef(tabListNode.props.ref, tabListEl)
+    }
+    if (stripNode?.props?.ref) {
+      assignRef(stripNode.props.ref, stripEl)
+    }
+    if (!tree) {
+      for (const ref of objectRefs) {
+        ref.current = null
+      }
+    }
 
     for (const node of tabNodes) {
       const tabId = node.props['data-document-tab-id']
@@ -203,7 +289,9 @@ function createHarness() {
       }
     }
 
-    return { tree, tabNodes }
+    flushPendingEffects()
+
+    return { tree, tabNodes, tabListNode, stripNode }
   }
 
   function unmount() {
@@ -212,6 +300,10 @@ function createHarness() {
       refCb(null)
     }
     refCallbacks.clear()
+    for (const ref of objectRefs) {
+      ref.current = null
+    }
+    objectRefs.clear()
     for (const entry of effects) {
       if (entry?.cleanup) {
         entry.cleanup()
@@ -220,7 +312,7 @@ function createHarness() {
     }
   }
 
-  return { render, unmount, tabDomElements }
+  return { render, unmount, tabDomElements, tabListEl, stripEl }
 }
 
 function withMockBrowserEnv(fn) {
@@ -246,8 +338,25 @@ function withMockBrowserEnv(fn) {
     cancelledIds.push(id)
     pendingFrames.delete(id)
   }
+  const docListeners = new Map()
+  const docBody = { tagName: 'BODY' }
+  const docElement = { tagName: 'HTML' }
+
   globalThis.CSS = { escape: (value) => String(value) }
   globalThis.document = {
+    body: docBody,
+    documentElement: docElement,
+    activeElement: docBody,
+    addEventListener(type, fn, options) {
+      if (!docListeners.has(type)) docListeners.set(type, [])
+      docListeners.get(type).push({ fn, options })
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type)
+      if (!list) return
+      const idx = list.findIndex((entry) => entry.fn === fn)
+      if (idx >= 0) list.splice(idx, 1)
+    },
     querySelector(selector) {
       querySelectorCalls += 1
       return {
@@ -263,6 +372,13 @@ function withMockBrowserEnv(fn) {
     get rafCalls() { return rafCalls },
     get executedFrameCallbacks() { return executedFrameCallbacks },
     get querySelectorCalls() { return querySelectorCalls },
+    dispatchFocusIn(target) {
+      globalThis.document.activeElement = target
+      const list = docListeners.get('focusin') ?? []
+      for (const entry of Array.from(list)) {
+        entry.fn({ target })
+      }
+    },
     flushFrames() {
       const entries = Array.from(pendingFrames.entries())
       pendingFrames.clear()
@@ -678,6 +794,224 @@ test('activeTabId change scrolls active tab into view', () => {
       harness.tabDomElements.get('tab-13').scrollCalls,
       [{ block: 'nearest', inline: 'nearest' }],
     )
+    harness.unmount()
+  })
+})
+
+function createWheelEvent(deltaY, deltaX = 0) {
+  let defaultPrevented = false
+  return {
+    deltaX,
+    deltaY,
+    preventDefault() {
+      defaultPrevented = true
+    },
+    get defaultPrevented() {
+      return defaultPrevented
+    },
+  }
+}
+
+test('vertical wheel translates deltaY into strip scrollLeft on overflow and outer wrapper avoids h-[38px] overflow-hidden clipping', () => {
+  withMockBrowserEnv(() => {
+    const harness = createHarness()
+    const tabs = makeTabs(20)
+    const { tabListNode } = harness.render({
+      tabs,
+      activeTabId: 'tab-0',
+      onSelect: () => {},
+      onClose: () => {},
+      onReorder: () => {},
+    })
+
+    const outerClasses = String(tabListNode?.props?.className ?? '').split(/\s+/)
+    assert.ok(outerClasses.includes('min-h-[38px]'), 'expected outer container to use min-h-[38px]')
+    assert.ok(!outerClasses.includes('h-[38px]'), 'expected outer container not to clip with rigid h-[38px]')
+    assert.ok(!outerClasses.includes('overflow-hidden'), 'expected outer container not to clip scrollbar with overflow-hidden')
+
+    const wheelEntries = harness.stripEl.listeners.get('wheel') ?? []
+    assert.equal(wheelEntries.length, 1, 'expected a wheel listener registered on stripRef')
+    assert.equal(wheelEntries[0].options?.passive, false, 'expected non-passive wheel listener so preventDefault works')
+
+    // Non-overflowing strip: wheel must pass through without preventDefault
+    harness.stripEl.scrollWidth = 400
+    harness.stripEl.clientWidth = 400
+    harness.stripEl.scrollLeft = 0
+    const nonOverflowEvent = createWheelEvent(120, 0)
+    harness.stripEl.dispatchEvent('wheel', nonOverflowEvent)
+    assert.equal(nonOverflowEvent.defaultPrevented, false, 'non-overflowing strip must not preventDefault')
+    assert.equal(harness.stripEl.scrollLeft, 0)
+
+    // Overflowing strip with dominant vertical deltaY: translates to scrollLeft and prevents default
+    harness.stripEl.scrollWidth = 1200
+    harness.stripEl.clientWidth = 400
+    harness.stripEl.scrollLeft = 0
+    const verticalEvent = createWheelEvent(120, 10)
+    harness.stripEl.dispatchEvent('wheel', verticalEvent)
+    assert.equal(verticalEvent.defaultPrevented, true, 'vertical wheel on overflowing strip must preventDefault')
+    assert.equal(harness.stripEl.scrollLeft, 120)
+
+    // Dominant horizontal deltaX: must pass through untouched
+    const horizontalEvent = createWheelEvent(20, 80)
+    harness.stripEl.dispatchEvent('wheel', horizontalEvent)
+    assert.equal(horizontalEvent.defaultPrevented, false, 'dominant horizontal wheel must not preventDefault')
+    assert.equal(harness.stripEl.scrollLeft, 120)
+
+    harness.unmount()
+    assert.equal((harness.stripEl.listeners.get('wheel') ?? []).length, 0, 'wheel listener must be removed on unmount')
+  })
+})
+
+test('Ctrl+Shift+ArrowRight scrolls reordered active tab into view inside scheduled focus frame', () => {
+  withMockBrowserEnv((env) => {
+    const harness = createHarness()
+    let tabs = makeTabs(8)
+
+    const renderBar = () => harness.render({
+      tabs,
+      activeTabId: 'tab-0',
+      onSelect: () => {},
+      onClose: () => {},
+      onReorder: (ids) => {
+        tabs = ids.map((id) => tabs.find((tab) => tab.id === id))
+      },
+    })
+
+    const { tabNodes } = renderBar()
+    const tab0El = harness.tabDomElements.get('tab-0')
+    tab0El.scrollCalls.length = 0
+
+    tabNodes[0].props.onKeyDown(createKeyEvent('ArrowRight', { ctrlKey: true, shiftKey: true }))
+    renderBar()
+    assert.equal(env.pendingFrames.size, 1)
+
+    env.flushFrames()
+
+    assert.equal(env.querySelectorCalls, 0, 'expected zero document.querySelector calls')
+    assert.deepEqual(tab0El.focusCalls, [{ preventScroll: true }])
+    assert.deepEqual(
+      tab0El.scrollCalls,
+      [{ block: 'nearest', inline: 'nearest' }],
+      'expected Ctrl+Shift+ArrowRight to scroll reordered tab into view',
+    )
+    harness.unmount()
+  })
+})
+
+test('cancelled dirty-tab close clears pendingCloseFocusRef when editor receives focus and does not steal focus on later Ctrl+W', () => {
+  withMockBrowserEnv((env) => {
+    const harness = createHarness()
+    let tabs = makeTabs(3)
+    let activeTabId = 'tab-1'
+
+    const renderBar = () => harness.render({
+      tabs,
+      activeTabId,
+      onSelect: (id) => { activeTabId = id },
+      onClose: () => {
+        // Dirty tab: opens SaveConfirmDialog without removing tab-1 yet
+      },
+      onReorder: () => {},
+    })
+
+    let { tabNodes } = renderBar()
+    const tab1El = harness.tabDomElements.get('tab-1')
+    globalThis.document.activeElement = tab1El.closeButtonEl
+
+    // Click close on dirty tab-1 -> records pendingCloseFocusRef
+    const closeBtn1 = findButtonNode(tabNodes[1])
+    closeBtn1.props.onClick({ stopPropagation() {} })
+    renderBar()
+    assert.equal(env.pendingFrames.size, 0)
+
+    // Dialog opens and receives focus -> must NOT clear pendingCloseFocusRef
+    const dialogBtn = {
+      tagName: 'BUTTON',
+      closest(selector) {
+        return selector.includes('[role="dialog"]') ? { role: 'dialog' } : null
+      },
+    }
+    env.dispatchFocusIn(dialogBtn)
+
+    // User cancels dialog and clicks into editor (non-dialog element outside tabListRef)
+    const editorEl = {
+      tagName: 'TEXTAREA',
+      closest() { return null },
+    }
+    env.dispatchFocusIn(editorEl)
+
+    // Later, user presses Ctrl+W from editor -> tab-1 leaves tabs
+    tabs = tabs.filter((tab) => tab.id !== 'tab-1')
+    activeTabId = 'tab-2'
+    renderBar()
+
+    assert.equal(env.pendingFrames.size, 0, 'must not schedule tab focus when focus moved to editor after cancelled close')
+    env.flushFrames()
+    assert.deepEqual(harness.tabDomElements.get('tab-2').focusCalls, [])
+
+    // Also verify guard when focus moves directly to editorEl without a focusin event
+    const tab2El = harness.tabDomElements.get('tab-2')
+    globalThis.document.activeElement = tab2El.closeButtonEl
+    ;({ tabNodes } = renderBar())
+    const closeBtn2 = findButtonNode(tabNodes[1])
+    closeBtn2.props.onClick({ stopPropagation() {} })
+    renderBar()
+
+    // Editor holds activeElement directly when tab-2 is removed
+    globalThis.document.activeElement = editorEl
+    tabs = tabs.filter((tab) => tab.id !== 'tab-2')
+    activeTabId = 'tab-0'
+    renderBar()
+
+    assert.equal(env.pendingFrames.size, 0, 'must not steal focus when activeElement is outside tabListRef')
+    env.flushFrames()
+    assert.deepEqual(harness.tabDomElements.get('tab-0').focusCalls, [])
+
+    harness.unmount()
+  })
+})
+
+test('confirmed dirty-tab close from dialog preserves focus handoff when dialog unmounts to document.body', () => {
+  withMockBrowserEnv((env) => {
+    const harness = createHarness()
+    let tabs = makeTabs(3)
+    let activeTabId = 'tab-1'
+
+    const renderBar = () => harness.render({
+      tabs,
+      activeTabId,
+      onSelect: (id) => { activeTabId = id },
+      onClose: () => {},
+      onReorder: () => {},
+    })
+
+    const { tabNodes } = renderBar()
+    const tab1El = harness.tabDomElements.get('tab-1')
+    globalThis.document.activeElement = tab1El.closeButtonEl
+
+    const closeBtn1 = findButtonNode(tabNodes[1])
+    closeBtn1.props.onClick({ stopPropagation() {} })
+    renderBar()
+
+    // Focus moves into SaveConfirmDialog
+    const dialogBtn = {
+      tagName: 'BUTTON',
+      closest(selector) {
+        return selector.includes('[role="dialog"]') ? { role: 'dialog' } : null
+      },
+    }
+    env.dispatchFocusIn(dialogBtn)
+
+    // User confirms discard -> dialog unmounts -> activeElement falls back to document.body -> tab-1 removed
+    globalThis.document.activeElement = globalThis.document.body
+    tabs = tabs.filter((tab) => tab.id !== 'tab-1')
+    activeTabId = 'tab-2'
+    renderBar()
+
+    assert.equal(env.pendingFrames.size, 1, 'confirmed dirty-tab close must hand focus to adjacent tab')
+    env.flushFrames()
+    assert.deepEqual(harness.tabDomElements.get('tab-2').focusCalls, [{ preventScroll: true }])
+
     harness.unmount()
   })
 })
