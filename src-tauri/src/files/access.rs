@@ -24,6 +24,7 @@ const MAX_SESSION_GRANTS_PER_OWNER: usize = 128;
 const MAX_RECENT_GRANTS_PER_OWNER: usize = 64;
 const MAX_SAVE_DIALOG_GRANTS_PER_OWNER: usize = 64;
 const MAX_STARTUP_GRANTS_PER_OWNER: usize = 64;
+const MAX_DRAG_DROP_GRANTS_PER_OWNER: usize = 64;
 const MAX_HOME_GRANTS_PER_OWNER: usize = 8;
 /// Minimum `expiring` heap length before dead tombstones trigger compaction.
 const EXPIRING_COMPACT_MIN_LEN: usize = 256;
@@ -35,6 +36,7 @@ pub enum GrantSource {
     Attachment,
     Recent,
     Startup,
+    DragDrop,
     Child,
     Home,
     SaveDialog,
@@ -53,6 +55,7 @@ impl GrantSource {
             Self::Recent => MAX_RECENT_GRANTS_PER_OWNER,
             Self::SaveDialog => MAX_SAVE_DIALOG_GRANTS_PER_OWNER,
             Self::Startup => MAX_STARTUP_GRANTS_PER_OWNER,
+            Self::DragDrop => MAX_DRAG_DROP_GRANTS_PER_OWNER,
             Self::Home => MAX_HOME_GRANTS_PER_OWNER,
         }
     }
@@ -76,6 +79,7 @@ struct Grant {
     is_directory: bool,
     source: GrantSource,
     expires_at: Option<Instant>,
+    last_touched: u64,
 }
 
 impl Grant {
@@ -92,7 +96,7 @@ impl Grant {
 
 #[derive(Default)]
 struct OwnerSourceBucket {
-    queue: VecDeque<String>,
+    queue: VecDeque<(String, u64)>,
     live: usize,
 }
 
@@ -102,16 +106,38 @@ struct AccessRegistryState {
     /// O(1) lookup index for reusing existing grants by
     /// `(owner, source, writable, is_directory, canonical_path_key)`.
     by_key: HashMap<GrantLookupKey, String>,
-    /// Per-(owner, source) FIFO eviction queues so high-churn sources cannot
-    /// starve or evict long-lived grants such as `Home` or `Dialog`.
+    /// Per-(owner, source) generational LRU eviction queues so high-churn
+    /// sources cannot starve or evict long-lived grants such as `Home` or
+    /// `Dialog`, and frequently reused grants stay ahead of stale entries.
     owner_buckets: HashMap<(String, GrantSource), OwnerSourceBucket>,
     /// Min-heap of expiring grant deadlines for O(1) amortized expiry sweeps.
     expiring: BinaryHeap<Reverse<(Instant, String)>>,
     /// Number of currently live grants with `expires_at.is_some()`.
     live_expiring: usize,
+    /// Monotonically increasing sequence number for lazy generational LRU.
+    touch_seq: u64,
 }
 
 impl AccessRegistryState {
+    fn next_touch_seq(&mut self) -> u64 {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        self.touch_seq
+    }
+
+    fn maybe_compact_bucket_queue(&mut self, owner: &str, source: GrantSource) {
+        let cap = source.max_per_owner();
+        let bucket_key = (owner.to_owned(), source);
+        if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
+            if bucket.queue.len() > cap.saturating_mul(2) {
+                let grants = &self.grants;
+                bucket.queue.retain(|(id, seq)| {
+                    grants
+                        .get(id)
+                        .is_some_and(|grant| grant.last_touched == *seq)
+                });
+            }
+        }
+    }
     fn compact_expiring(&mut self) {
         let grants = &self.grants;
         self.expiring.retain(|Reverse((deadline, grant_id))| {
@@ -205,28 +231,29 @@ impl AccessRegistryState {
                 .owner_buckets
                 .get_mut(&bucket_key)
                 .and_then(|bucket| bucket.queue.pop_front());
-            let Some(oldest_id) = oldest else {
+            let Some((oldest_id, oldest_seq)) = oldest else {
                 break;
             };
-            if self
+            let is_current = self
                 .grants
                 .get(&oldest_id)
-                .is_some_and(|grant| grant.owner == owner && grant.source == source)
-            {
+                .is_some_and(|grant| grant.last_touched == oldest_seq);
+            if is_current {
                 self.remove_by_id(&oldest_id);
             }
         }
-        // Compact stale tombstones if many explicit revokes left dead IDs in the queue.
-        if let Some(bucket) = self.owner_buckets.get_mut(&bucket_key) {
-            if bucket.queue.len() > cap.saturating_mul(2) {
-                bucket.queue.retain(|id| {
-                    self.grants
-                        .get(id)
-                        .is_some_and(|grant| grant.owner == owner && grant.source == source)
-                });
-            }
-        }
+        // Compact stale tombstones and superseded generations when queue grows beyond 2x cap.
+        self.maybe_compact_bucket_queue(owner, source);
     }
+}
+
+/// Read-only descriptor for a workspace root directory explicitly authorized
+/// for a window via `GrantSource::Dialog` or `GrantSource::Session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedWorkspaceDirectory {
+    pub grant_id: String,
+    pub path: PathBuf,
+    pub source: GrantSource,
 }
 
 #[derive(Default)]
@@ -254,10 +281,34 @@ impl AccessRegistry {
         expires_after: Option<Duration>,
     ) -> AppResult<GrantedPath> {
         validate_owner(owner)?;
+        if source == GrantSource::DragDrop {
+            let link_metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| io_error("grant-existing", path, error))?;
+            if link_metadata.file_type().is_symlink() && std::fs::canonicalize(path).is_err() {
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "Dangling symlinks are not allowed",
+                ));
+            }
+        }
         let canonical =
             std::fs::canonicalize(path).map_err(|error| io_error("grant-existing", path, error))?;
         let metadata = std::fs::metadata(&canonical)
             .map_err(|error| io_error("grant-existing", &canonical, error))?;
+        if source == GrantSource::DragDrop {
+            if !metadata.is_file() {
+                return Err(app_error(
+                    codes::INVALID_PATH,
+                    "Drag-and-drop grants only allow regular files",
+                ));
+            }
+            if is_sensitive_drag_drop_path(&canonical) {
+                return Err(app_error(
+                    codes::ACCESS_DENIED,
+                    "Sensitive system or credential paths cannot be granted via drag-and-drop",
+                ));
+            }
+        }
         self.insert(
             owner,
             canonical,
@@ -571,14 +622,15 @@ impl AccessRegistry {
             if bucket.live == 0 {
                 state.owner_buckets.remove(&old_bucket_key);
             } else {
-                bucket.queue.retain(|id| id != grant_id);
+                bucket.queue.retain(|(id, _)| id != grant_id);
             }
         }
+        let seq = state.grants.get(grant_id).map_or(0, |g| g.last_touched);
         let new_bucket = state
             .owner_buckets
             .entry((owner.to_owned(), GrantSource::CurrentDocument))
             .or_default();
-        new_bucket.queue.push_back(grant_id.to_owned());
+        new_bucket.queue.push_back((grant_id.to_owned(), seq));
         new_bucket.live += 1;
 
         if let Some(grant) = state.grants.get_mut(grant_id) {
@@ -681,6 +733,88 @@ impl AccessRegistry {
         Ok(current)
     }
 
+    /// Lists live workspace directory grants owned by `owner` whose source is
+    /// `GrantSource::Dialog` or `GrantSource::Session`. Explicitly excludes
+    /// `GrantSource::Home`, derived child grants, non-directory grants, and
+    /// grants belonging to other windows.
+    pub fn list_authorized_workspace_directories(
+        &self,
+        owner: &str,
+    ) -> AppResult<Vec<AuthorizedWorkspaceDirectory>> {
+        validate_owner(owner)?;
+        let now = Instant::now();
+        let state = self.state.read().map_err(lock_error)?;
+        let mut by_path_key: HashMap<String, AuthorizedWorkspaceDirectory> = HashMap::new();
+        for (grant_id, grant) in &state.grants {
+            if grant.owner != owner
+                || !grant.is_directory
+                || !matches!(grant.source, GrantSource::Dialog | GrantSource::Session)
+            {
+                continue;
+            }
+            if grant.expires_at.is_some_and(|deadline| deadline <= now) {
+                continue;
+            }
+            by_path_key
+                .entry(grant.path_key.clone())
+                .and_modify(|existing| {
+                    if grant.source == GrantSource::Dialog && existing.source != GrantSource::Dialog
+                    {
+                        existing.grant_id = grant_id.clone();
+                        existing.source = grant.source;
+                    }
+                })
+                .or_insert_with(|| AuthorizedWorkspaceDirectory {
+                    grant_id: grant_id.clone(),
+                    path: grant.path.clone(),
+                    source: grant.source,
+                });
+        }
+        let mut entries: Vec<(String, AuthorizedWorkspaceDirectory)> =
+            by_path_key.into_iter().collect();
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    }
+
+    /// Resolves a workspace directory grant owned by `owner` for read-only
+    /// reference traversal. Only `GrantSource::Dialog` and `GrantSource::Session`
+    /// directory grants are permitted; `GrantSource::Home`, other sources, and
+    /// cross-window grants are rejected with `ACCESS_DENIED`.
+    pub fn resolve_workspace_directory(&self, owner: &str, grant_id: &str) -> AppResult<PathBuf> {
+        let grant = self.checked_grant(owner, grant_id, false, Some(true))?;
+        if !matches!(grant.source, GrantSource::Dialog | GrantSource::Session) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "Only dialog or session workspace directories may be used for reference access",
+            ));
+        }
+        let current = normalize_requested(&grant.path)?;
+        validate_current_grant_path(&grant, &current, false, Some(true), false)?;
+        Ok(current)
+    }
+
+    /// Re-validates an already-resolved grant purely in memory (no synchronous
+    /// filesystem I/O) so async callers holding a `path_lock` can verify that a
+    /// concurrent delete or rename did not revoke the grant while waiting for
+    /// the lock.
+    pub(crate) fn ensure_grant_active(
+        &self,
+        owner: &str,
+        grant_id: &str,
+        expected_path: &Path,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<()> {
+        let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
+        if path_key(&grant.path) != path_key(expected_path) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The grant does not match the requested path",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn revoke(&self, owner: &str, grant_id: &str) {
         if let Ok(mut state) = self.state.write() {
             if state
@@ -735,6 +869,66 @@ impl AccessRegistry {
         (unshared, has_remaining_grants)
     }
 
+    /// Collects live granted paths held by `owner` that are not also held by
+    /// any active other owner, along with whether any active other owner holds
+    /// at least one live grant. Read-only: preserves all existing grants.
+    pub fn snapshot_owner_idle_eviction(
+        &self,
+        owner: &str,
+        is_other_owner_active: impl Fn(&str) -> bool,
+    ) -> (Vec<PathBuf>, bool) {
+        let Ok(state) = self.state.read() else {
+            return (Vec::new(), false);
+        };
+        let now = Instant::now();
+        let mut owner_paths: HashMap<&str, PathBuf> = HashMap::new();
+        let mut active_other_keys: HashSet<&str> = HashSet::new();
+        let mut has_active_other_owner = false;
+
+        for grant in state.grants.values() {
+            if grant.expires_at.is_some_and(|deadline| deadline <= now) {
+                continue;
+            }
+            if grant.owner == owner {
+                owner_paths
+                    .entry(grant.path_key.as_str())
+                    .or_insert_with(|| grant.path.clone());
+            } else if is_other_owner_active(&grant.owner) {
+                has_active_other_owner = true;
+                active_other_keys.insert(grant.path_key.as_str());
+            }
+        }
+
+        let unshared = owner_paths
+            .into_iter()
+            .filter(|(key, _)| !active_other_keys.contains(key))
+            .map(|(_, path)| path)
+            .collect();
+        (unshared, has_active_other_owner)
+    }
+
+    /// Returns `true` when another active owner holds a live grant for `path`.
+    pub fn has_active_other_owner_grant_for_path(
+        &self,
+        owner: &str,
+        path: &Path,
+        is_other_owner_active: impl Fn(&str) -> bool,
+    ) -> bool {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical_key = path_key(&canonical);
+        let raw_key = path_key(path);
+        let Ok(state) = self.state.read() else {
+            return false;
+        };
+        let now = Instant::now();
+        state.grants.values().any(|grant| {
+            grant.owner != owner
+                && is_other_owner_active(&grant.owner)
+                && !grant.expires_at.is_some_and(|deadline| deadline <= now)
+                && (grant.path_key == canonical_key || grant.path_key == raw_key)
+        })
+    }
+
     pub fn has_any_grant_for_path(&self, path: &Path) -> bool {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let canonical_key = path_key(&canonical);
@@ -756,6 +950,21 @@ impl AccessRegistry {
                 .grants
                 .iter()
                 .filter(|(_, grant)| grant.owner == owner && grant.path_key == key)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                state.remove_by_id(&id);
+            }
+        }
+    }
+
+    pub fn revoke_path_all_owners(&self, path: &Path) {
+        let key = path_key(path);
+        if let Ok(mut state) = self.state.write() {
+            let ids: Vec<String> = state
+                .grants
+                .iter()
+                .filter(|(_, grant)| grant.path_key == key)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
@@ -787,6 +996,20 @@ impl AccessRegistry {
                     .owner_buckets
                     .get(&(owner.to_owned(), source))
                     .map(|bucket| bucket.live)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_source_queue_len(&self, owner: &str, source: GrantSource) -> usize {
+        self.state
+            .read()
+            .map(|state| {
+                state
+                    .owner_buckets
+                    .get(&(owner.to_owned(), source))
+                    .map(|bucket| bucket.queue.len())
                     .unwrap_or(0)
             })
             .unwrap_or(0)
@@ -915,10 +1138,14 @@ impl AccessRegistry {
         };
 
         if let Some(existing_id) = state.by_key.get(&lookup_key).cloned() {
-            if let Some(existing) = state.grants.get_mut(&existing_id) {
-                let expired = existing.expires_at.is_some_and(|deadline| now >= deadline);
-                if !expired {
-                    let mut renewed = false;
+            let is_live = state.grants.get(&existing_id).is_some_and(|existing| {
+                !existing.expires_at.is_some_and(|deadline| now >= deadline)
+            });
+            if is_live {
+                let seq = state.next_touch_seq();
+                let mut renewed = false;
+                if let Some(existing) = state.grants.get_mut(&existing_id) {
+                    existing.last_touched = seq;
                     if let Some(new_deadline) = expires_at {
                         if existing
                             .expires_at
@@ -931,14 +1158,20 @@ impl AccessRegistry {
                             renewed = true;
                         }
                     }
-                    if renewed {
-                        state.maybe_compact_expiring();
-                    }
-                    return Ok(GrantedPath {
-                        path: path_string(&path)?,
-                        grant_id: existing_id,
-                    });
                 }
+                let bucket = state
+                    .owner_buckets
+                    .entry((owner.to_owned(), source))
+                    .or_default();
+                bucket.queue.push_back((existing_id.clone(), seq));
+                state.maybe_compact_bucket_queue(owner, source);
+                if renewed {
+                    state.maybe_compact_expiring();
+                }
+                return Ok(GrantedPath {
+                    path: path_string(&path)?,
+                    grant_id: existing_id,
+                });
             }
             state.remove_by_id(&existing_id);
         }
@@ -947,6 +1180,7 @@ impl AccessRegistry {
 
         let id = Uuid::new_v4().to_string();
         let path_out = path_string(&path)?;
+        let seq = state.next_touch_seq();
         state.grants.insert(
             id.clone(),
             Grant {
@@ -957,6 +1191,7 @@ impl AccessRegistry {
                 is_directory,
                 source,
                 expires_at,
+                last_touched: seq,
             },
         );
         state.by_key.insert(lookup_key, id.clone());
@@ -964,7 +1199,7 @@ impl AccessRegistry {
             .owner_buckets
             .entry((owner.to_owned(), source))
             .or_default();
-        bucket.queue.push_back(id.clone());
+        bucket.queue.push_back((id.clone(), seq));
         bucket.live += 1;
         if let Some(deadline) = expires_at {
             state.expiring.push(Reverse((deadline, id.clone())));
@@ -980,7 +1215,7 @@ impl AccessRegistry {
 
 fn source_expiry(source: GrantSource) -> Option<Duration> {
     match source {
-        GrantSource::Startup => Some(Duration::from_secs(10 * 60)),
+        GrantSource::Startup | GrantSource::DragDrop => Some(Duration::from_secs(10 * 60)),
         GrantSource::SaveDialog => Some(Duration::from_secs(2 * 60 * 60)),
         GrantSource::Dialog
         | GrantSource::Attachment
@@ -990,6 +1225,79 @@ fn source_expiry(source: GrantSource) -> Option<Duration> {
         | GrantSource::CurrentDocument
         | GrantSource::Session => None,
     }
+}
+
+/// Blocks OS system files and common user credential/key locations after
+/// canonicalization so drag-and-drop (including via symlinks) cannot mint a
+/// grant to sensitive host files.
+pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
+    let simplified = dunce::simplified(canonical);
+    let normalized = simplified.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+
+    // Unix pseudo-filesystems and privileged system credential files.
+    const BLOCKED_UNIX_PREFIXES: &[&str] = &[
+        "/proc/",
+        "/sys/",
+        "/dev/",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/passwd",
+        "/etc/master.passwd",
+        "/etc/sudoers",
+        "/private/etc/shadow",
+        "/private/etc/passwd",
+        "/private/etc/master.passwd",
+        "/private/etc/sudoers",
+    ];
+    if BLOCKED_UNIX_PREFIXES.iter().any(|prefix| {
+        if prefix.ends_with('/') {
+            lower.starts_with(prefix)
+        } else {
+            lower == *prefix
+                || lower.starts_with(&format!("{prefix}/"))
+                || lower.starts_with(&format!("{prefix}."))
+        }
+    }) {
+        return true;
+    }
+
+    // Windows SAM/SYSTEM/SECURITY registry hives and AD database.
+    if lower.contains("/windows/system32/config/")
+        || lower.contains("/windows/ntds/")
+        || lower.starts_with("//./")
+        || lower.starts_with("//?/")
+    {
+        return true;
+    }
+
+    // User credential directories and sensitive dotfiles on any OS.
+    let components: Vec<String> = simplified
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    if components.iter().any(|part| {
+        matches!(
+            part.as_str(),
+            ".ssh" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc"
+        )
+    }) {
+        return true;
+    }
+    for pair in components.windows(2) {
+        if matches!(
+            (pair[0].as_str(), pair[1].as_str()),
+            (".aws", "credentials")
+                | (".aws", "config")
+                | (".kube", "config")
+                | (".docker", "config.json")
+                | ("library", "keychains")
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_owner(owner: &str) -> AppResult<()> {
@@ -2219,5 +2527,454 @@ mod tests {
     #[cfg(windows)]
     fn remove_directory_link(link: &Path) {
         std::fs::remove_dir(link).unwrap();
+    }
+
+    #[test]
+    fn revoke_path_all_owners_clears_matching_grants_across_all_windows() {
+        let temp = temp_dir();
+        let target = temp.path().join("shared.txt");
+        let other = temp.path().join("other.txt");
+        std::fs::write(&target, b"shared").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let canonical_target = std::fs::canonicalize(&target).unwrap();
+
+        let access = AccessRegistry::default();
+        let win_a_write = access
+            .grant_existing("window-a", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let win_b_write = access
+            .grant_existing("window-b", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let win_b_recent = access
+            .grant_existing("window-b", &target, false, GrantSource::Recent)
+            .unwrap();
+        let win_b_other = access
+            .grant_existing("window-b", &other, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        assert_eq!(
+            access.owner_source_grant_count("window-a", GrantSource::CurrentDocument),
+            1
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::CurrentDocument),
+            2
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::Recent),
+            1
+        );
+
+        access.revoke_path_all_owners(&canonical_target);
+
+        assert_eq!(
+            access.owner_source_grant_count("window-a", GrantSource::CurrentDocument),
+            0
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::CurrentDocument),
+            1
+        );
+        assert_eq!(
+            access.owner_source_grant_count("window-b", GrantSource::Recent),
+            0
+        );
+
+        for (owner, grant) in [
+            ("window-a", &win_a_write),
+            ("window-b", &win_b_write),
+            ("window-b", &win_b_recent),
+        ] {
+            assert_eq!(
+                access
+                    .resolve(owner, &grant.path, &grant.grant_id, false, Some(false))
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+        }
+
+        // Unrelated path grant in window-b remains intact.
+        assert!(access
+            .resolve(
+                "window-b",
+                &win_b_other.path,
+                &win_b_other.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+
+        // Re-granting after global revoke mints a fresh grant id (by_key was cleared).
+        let regranted = access
+            .grant_existing("window-b", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+        assert_ne!(regranted.grant_id, win_b_write.grant_id);
+    }
+
+    #[test]
+    fn generational_lru_preserves_reused_grants_and_bounds_queue_len() {
+        let temp = temp_dir();
+        let access = AccessRegistry::default();
+
+        // 1. CurrentDocument bucket (cap = 128): fill to capacity, reuse oldest, insert one more.
+        let mut doc_grants = Vec::with_capacity(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER);
+        let mut doc_paths = Vec::with_capacity(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER);
+        for i in 0..MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER {
+            let file = temp.path().join(format!("lru-doc-{i}.txt"));
+            std::fs::write(&file, b"doc").unwrap();
+            let granted = access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap();
+            doc_paths.push(file);
+            doc_grants.push(granted);
+        }
+
+        // Reuse the very first grant repeatedly to verify both LRU promotion and queue compaction.
+        for _ in 0..(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 3) {
+            let reused = access
+                .grant_existing("main", &doc_paths[0], true, GrantSource::CurrentDocument)
+                .unwrap();
+            assert_eq!(reused.grant_id, doc_grants[0].grant_id);
+        }
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::CurrentDocument)
+                <= MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 2,
+            "CurrentDocument queue should stay bounded after repeated reuse"
+        );
+
+        let extra_doc = temp.path().join("lru-doc-extra.txt");
+        std::fs::write(&extra_doc, b"extra").unwrap();
+        let extra_grant = access
+            .grant_existing("main", &extra_doc, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // Oldest reused grant (index 0) must stay alive; next oldest untouched grant (index 1) must be evicted.
+        assert!(access
+            .resolve(
+                "main",
+                &doc_grants[0].path,
+                &doc_grants[0].grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &doc_grants[1].path,
+                    &doc_grants[1].grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert!(access
+            .resolve(
+                "main",
+                &extra_grant.path,
+                &extra_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::CurrentDocument),
+            MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER
+        );
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::CurrentDocument)
+                <= MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 2
+        );
+
+        // 2. Child bucket (cap = 2048): fill to capacity, reuse oldest child, insert one more.
+        let child_root = temp.path().join("children");
+        std::fs::create_dir_all(&child_root).unwrap();
+        let root_grant = access
+            .grant_existing("main", &child_root, true, GrantSource::Dialog)
+            .unwrap();
+
+        let mut first_child_path = None;
+        let mut first_child_grant = None;
+        let mut second_child_grant = None;
+        for i in 0..MAX_CHILD_GRANTS_PER_OWNER {
+            let child = child_root.join(format!("c-{i}.txt"));
+            std::fs::write(&child, b"c").unwrap();
+            let granted = access
+                .grant_child("main", &root_grant.grant_id, &child_root, &child)
+                .unwrap();
+            if i == 0 {
+                first_child_path = Some(child);
+                first_child_grant = Some(granted);
+            } else if i == 1 {
+                second_child_grant = Some(granted);
+            }
+        }
+        let first_child_path = first_child_path.unwrap();
+        let first_child_grant = first_child_grant.unwrap();
+        let second_child_grant = second_child_grant.unwrap();
+
+        let reused_child = access
+            .grant_child("main", &root_grant.grant_id, &child_root, &first_child_path)
+            .unwrap();
+        assert_eq!(reused_child.grant_id, first_child_grant.grant_id);
+
+        let extra_child = child_root.join("c-extra.txt");
+        std::fs::write(&extra_child, b"extra").unwrap();
+        let extra_child_grant = access
+            .grant_child("main", &root_grant.grant_id, &child_root, &extra_child)
+            .unwrap();
+
+        assert!(access
+            .resolve(
+                "main",
+                &first_child_grant.path,
+                &first_child_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &second_child_grant.path,
+                    &second_child_grant.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert!(access
+            .resolve(
+                "main",
+                &extra_child_grant.path,
+                &extra_child_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access.owner_source_grant_count("main", GrantSource::Child),
+            MAX_CHILD_GRANTS_PER_OWNER
+        );
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::Child)
+                <= MAX_CHILD_GRANTS_PER_OWNER * 2
+        );
+    }
+
+    #[test]
+    fn drag_drop_grant_authorizes_only_target_file_and_rejects_sibling_and_directory() {
+        let temp = temp_dir();
+        let dropped = temp.path().join("dropped.md");
+        let sibling = temp.path().join("sibling-secret.md");
+        let subdir = temp.path().join("subdir");
+        std::fs::write(&dropped, b"# dropped").unwrap();
+        std::fs::write(&sibling, b"secret").unwrap();
+        std::fs::create_dir(&subdir).unwrap();
+
+        let access = AccessRegistry::default();
+
+        // Positive case: regular dropped file receives a single-file read-only DragDrop grant.
+        let grant = access
+            .grant_existing("main", &dropped, false, GrantSource::DragDrop)
+            .expect("regular file must be granted via DragDrop");
+        let (resolved_path, writable, source) = access
+            .resolve_with_source("main", &grant.path, &grant.grant_id, false, Some(false))
+            .expect("dropped file grant must resolve for target window");
+        assert_eq!(resolved_path, std::fs::canonicalize(&dropped).unwrap());
+        assert!(!writable);
+        assert_eq!(source, GrantSource::DragDrop);
+
+        // Negative case 1: sibling file in the same directory is rejected.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    sibling.to_str().unwrap(),
+                    &grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Negative case 2: parent directory cannot be accessed or used for grant_child.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    temp.path().to_str().unwrap(),
+                    &grant.grant_id,
+                    false,
+                    Some(true)
+                )
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+        assert!(access
+            .grant_child("main", &grant.grant_id, temp.path(), &sibling)
+            .is_err());
+
+        // Negative case 3: another window cannot reuse main's DragDrop grant.
+        assert_eq!(
+            access
+                .resolve(
+                    "document-2",
+                    &grant.path,
+                    &grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Negative case 4: directories cannot be granted via DragDrop.
+        assert_eq!(
+            access
+                .grant_existing("main", &subdir, false, GrantSource::DragDrop)
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+
+        // Negative case 5: nonexistent paths are rejected.
+        let missing = temp.path().join("does-not-exist.md");
+        assert!(access
+            .grant_existing("main", &missing, false, GrantSource::DragDrop)
+            .is_err());
+    }
+
+    #[test]
+    fn drag_drop_grant_blocks_sensitive_credential_paths_and_symlinks() {
+        let temp = temp_dir();
+        let ssh_dir = temp.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let ssh_config = ssh_dir.join("config");
+        std::fs::write(&ssh_config, b"Host example\n").unwrap();
+
+        let access = AccessRegistry::default();
+        assert_eq!(
+            access
+                .grant_existing("main", &ssh_config, false, GrantSource::DragDrop)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Dangling symlink must be rejected.
+            let dangling = temp.path().join("dangling.md");
+            symlink(temp.path().join("missing-target.md"), &dangling).unwrap();
+            assert_eq!(
+                access
+                    .grant_existing("main", &dangling, false, GrantSource::DragDrop)
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+
+            // Symlink pointing to sensitive credential directory must be rejected after canonicalize.
+            let ssh_link = temp.path().join("innocent-note.md");
+            symlink(&ssh_config, &ssh_link).unwrap();
+            assert_eq!(
+                access
+                    .grant_existing("main", &ssh_link, false, GrantSource::DragDrop)
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+
+            // Symlink pointing to /etc/passwd must be rejected.
+            let etc_passwd = Path::new("/etc/passwd");
+            if etc_passwd.is_file() {
+                let passwd_link = temp.path().join("system-link.txt");
+                symlink(etc_passwd, &passwd_link).unwrap();
+                assert_eq!(
+                    access
+                        .grant_existing("main", &passwd_link, false, GrantSource::DragDrop)
+                        .unwrap_err()
+                        .code,
+                    codes::ACCESS_DENIED
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_and_resolve_workspace_directories_exclude_home_and_other_windows() {
+        let dir = temp_dir();
+        let dialog_dir = dir.path().join("project-dialog");
+        let session_dir = dir.path().join("project-session");
+        let home_dir = dir.path().join("fake-home");
+        let other_dir = dir.path().join("other-window");
+        let file_path = dialog_dir.join("notes.md");
+        std::fs::create_dir_all(&dialog_dir).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let access = AccessRegistry::default();
+        let dialog_grant = access
+            .grant_existing("window-a", &dialog_dir, true, GrantSource::Dialog)
+            .unwrap();
+        let session_grant = access
+            .grant_existing("window-a", &session_dir, false, GrantSource::Session)
+            .unwrap();
+        let home_grant = access
+            .grant_existing("window-a", &home_dir, false, GrantSource::Home)
+            .unwrap();
+        let _file_grant = access
+            .grant_existing("window-a", &file_path, false, GrantSource::Dialog)
+            .unwrap();
+        let other_grant = access
+            .grant_existing("window-b", &other_dir, true, GrantSource::Dialog)
+            .unwrap();
+
+        let listed = access
+            .list_authorized_workspace_directories("window-a")
+            .unwrap();
+        let listed_ids: Vec<&str> = listed.iter().map(|entry| entry.grant_id.as_str()).collect();
+        assert_eq!(listed.len(), 2);
+        assert!(listed_ids.contains(&dialog_grant.grant_id.as_str()));
+        assert!(listed_ids.contains(&session_grant.grant_id.as_str()));
+        assert!(!listed_ids.contains(&home_grant.grant_id.as_str()));
+        assert!(!listed_ids.contains(&other_grant.grant_id.as_str()));
+
+        assert!(access
+            .resolve_workspace_directory("window-a", &dialog_grant.grant_id)
+            .is_ok());
+        assert!(access
+            .resolve_workspace_directory("window-a", &session_grant.grant_id)
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve_workspace_directory("window-a", &home_grant.grant_id)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            access
+                .resolve_workspace_directory("window-a", &other_grant.grant_id)
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
     }
 }
