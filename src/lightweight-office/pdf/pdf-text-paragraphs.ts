@@ -14,6 +14,7 @@ export function inferBlockAlign(
   lines: PdfTextLine[],
   pageWidth: number,
 ): PdfTextAlign {
+  if (lines.length === 0 || lines.some((line) => line.vertical)) return 'left'
   if (lines.length <= 1) {
     const text = lines[0]?.text ?? ''
     return /\d/.test(text) && !/[A-Za-z\u4e00-\u9fff]{2,}/.test(text) ? 'right' : 'left'
@@ -37,6 +38,14 @@ export function inferBlockAlign(
       (line) => Math.abs(line.x - lines[1].x) * pageWidth <= tolerance * (line.fontSize ?? 12) * 2,
     )
     if (bodyLeftAligned) return 'left'
+  }
+  if (lines.length === 2 && first.x > lines[1].x) {
+    const fontSize = first.fontSize ?? lines[1].fontSize ?? 12
+    const indentPt = (first.x - lines[1].x) * pageWidth
+    if (indentPt >= fontSize * 0.5 && indentPt <= fontSize * 3
+      && /[A-Za-z\u4e00-\u9fff]{2,}/.test(first.text)) {
+      return 'left'
+    }
   }
   if (rightHits > leftHits && rightHits >= lines.length - 2) return 'right'
   if (leftHits >= lines.length - 2) return 'left'
@@ -68,6 +77,8 @@ export function textParagraphs(
       && Math.abs((previous.fontSize ?? 12) - fontSize) <= 0.15
       && previous.fontBold === line.fontBold && previous.fontItalic === line.fontItalic
       && previous.color === line.color
+      && !previous.vertical && !line.vertical
+      && (previous.angle ?? 0) === (line.angle ?? 0)
     // The first line may be indented. Later lines should share a left edge.
     const aligned = group && anchorDelta <= fontSize * (align === 'left' && group.length === 1 ? 3 : 0.25)
     const overlaps = previous && Math.min(previous.x + previous.width, line.x + line.width)

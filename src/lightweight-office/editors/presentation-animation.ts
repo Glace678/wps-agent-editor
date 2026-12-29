@@ -200,7 +200,6 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       if (!entry) return ''
       const text = await entry.async('string')
       if (disposed) return ''
-      // Per-slide decompressed size cap.
       return text.length > MAX_SLIDE_XML_BYTES ? '' : text
     },
 
@@ -215,7 +214,6 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
         if (!entry) return ''
         const text = await entry.async('string')
         if (disposed) return ''
-        // Per-slide decompressed size cap.
         return text.length > MAX_SLIDE_XML_BYTES ? '' : text
       })
     },
@@ -329,12 +327,31 @@ export function parsePresentationSlideMotion(sourceXml?: string): PresentationSl
   }
 }
 
+function isElementNode(node: unknown, ownerDocument?: Document | null): node is Element {
+  if (!node || typeof node !== 'object') return false
+  if (typeof Element !== 'undefined' && node instanceof Element) return true
+  const ViewElement = ownerDocument?.defaultView?.Element
+  return Boolean(ViewElement && node instanceof ViewElement)
+}
+
+function isStylableElement(target: Element): target is HTMLElement | SVGElement {
+  if (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement) return true
+  if (typeof SVGElement !== 'undefined' && target instanceof SVGElement) return true
+  const view = target.ownerDocument?.defaultView
+  return Boolean(
+    (view?.HTMLElement && target instanceof view.HTMLElement)
+    || (view?.SVGElement && target instanceof view.SVGElement),
+  )
+}
+
 function clearAnimationClasses(slideElement: HTMLElement | null): void {
   if (!slideElement) return
-  const targets = slideElement.querySelectorAll<HTMLElement>('[data-presentation-node-id]')
+  const targets = slideElement.querySelectorAll<Element>('[data-presentation-node-id]')
   for (const target of targets) {
     target.classList.remove(...ANIMATION_CLASSES)
-    target.style.removeProperty('--presentation-object-resume-delay')
+    if (isStylableElement(target)) {
+      target.style.removeProperty('--presentation-object-resume-delay')
+    }
   }
 }
 
@@ -362,7 +379,9 @@ function annotateSlideNodes(viewer: PptxViewer, slideIndex: number, slideElement
 
   nodes.forEach((node, index) => {
     const element = nodeElements[index]
-    if (element instanceof HTMLElement) element.dataset.presentationNodeId = String(node.id)
+    if (isElementNode(element, slideElement.ownerDocument)) {
+      element.setAttribute('data-presentation-node-id', String(node.id))
+    }
   })
 }
 
@@ -380,14 +399,18 @@ export function preparePresentationAnimations(
   )
 
   if (active && slideElement) {
-    const entranceIds = new Set(
-      motion.steps.flatMap((step) => step.actions)
-        .filter((action) => action.kind === 'entrance')
-        .map((action) => action.nodeId),
-    )
-    for (const nodeId of entranceIds) {
+    const firstKindByNodeId = new Map<string, PresentationAnimationKind>()
+    for (const step of motion.steps) {
+      for (const action of step.actions) {
+        if (!firstKindByNodeId.has(action.nodeId)) {
+          firstKindByNodeId.set(action.nodeId, action.kind)
+        }
+      }
+    }
+    for (const [nodeId, firstKind] of firstKindByNodeId) {
+      if (firstKind !== 'entrance') continue
       slideElement
-        .querySelector<HTMLElement>(`[data-presentation-node-id="${CSS.escape(nodeId)}"]`)
+        .querySelector<Element>(`[data-presentation-node-id="${CSS.escape(nodeId)}"]`)
         ?.classList.add('presentation-animation-target--pending')
     }
   }
@@ -401,13 +424,15 @@ export function runNextPresentationAnimation(runtime: PresentationAnimationRunti
   runtime.nextStep += 1
 
   for (const action of step.actions) {
-    const target = runtime.slideElement.querySelector<HTMLElement>(
+    const target = runtime.slideElement.querySelector<Element>(
       `[data-presentation-node-id="${CSS.escape(action.nodeId)}"]`,
     )
     if (!target) continue
     target.classList.remove(...ANIMATION_CLASSES)
-    target.style.removeProperty('--presentation-object-resume-delay')
-    void target.offsetWidth
+    if (isStylableElement(target)) {
+      target.style.removeProperty('--presentation-object-resume-delay')
+    }
+    void target.getBoundingClientRect()
     target.classList.add(`presentation-animation-target--${action.kind}`)
   }
   return true
@@ -419,7 +444,7 @@ function restoreCompletedSteps(runtime: PresentationAnimationRuntime, count: num
   runtime.nextStep = Math.min(count, runtime.steps.length)
   for (const step of runtime.steps.slice(0, runtime.nextStep)) {
     for (const action of step.actions) {
-      const target = runtime.slideElement.querySelector<HTMLElement>(
+      const target = runtime.slideElement.querySelector<Element>(
         `[data-presentation-node-id="${CSS.escape(action.nodeId)}"]`,
       )
       if (!target) continue
@@ -431,12 +456,12 @@ function restoreCompletedSteps(runtime: PresentationAnimationRuntime, count: num
 
 interface ActiveObjectMotion { kind: PresentationAnimationKind; started: number; duration: number }
 
-function animationTarget(runtime: PresentationAnimationRuntime, id: string): HTMLElement | undefined {
-  return runtime.slideElement?.querySelector<HTMLElement>(`[data-presentation-node-id="${CSS.escape(id)}"]`) ?? undefined
+function animationTarget(runtime: PresentationAnimationRuntime, id: string): Element | undefined {
+  return runtime.slideElement?.querySelector<Element>(`[data-presentation-node-id="${CSS.escape(id)}"]`) ?? undefined
 }
 
 /** Use the actual CSS duration, including user motion overrides; no second table of durations. */
-function animationDurationMs(target: HTMLElement): number {
+function animationDurationMs(target: Element): number {
   const value = target.ownerDocument.defaultView?.getComputedStyle(target).animationDuration ?? ''
   const duration = Number.parseFloat(value)
   if (!Number.isFinite(duration)) return 0
@@ -462,7 +487,9 @@ export class PresentationMotionController {
       const target = animationTarget(runtime, id)
       if (!target) continue
       target.classList.remove(...ANIMATION_CLASSES)
-      target.style.setProperty('--presentation-object-resume-delay', `${-elapsed}ms`)
+      if (isStylableElement(target)) {
+        target.style.setProperty('--presentation-object-resume-delay', `${-elapsed}ms`)
+      }
       target.classList.add(`presentation-animation-target--${motion.kind}`)
     }
   }

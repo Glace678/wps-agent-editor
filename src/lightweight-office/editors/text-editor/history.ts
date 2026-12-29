@@ -33,6 +33,33 @@ export const DEFAULT_NOTEPAD_HISTORY_CHAR_BUDGET = 2_000_000
 export const DEFAULT_TOTAL_NOTEPAD_HISTORY_CHAR_BUDGET = 4_000_000
 
 const EMPTY_META: NotepadHistoryMeta = { start: 0, end: 0, at: 0 }
+const V8_SLICED_STRING_MIN_LENGTH = 13
+const DETACH_CHUNK_SIZE = 8192
+
+function detachSlicedString(slice: string, sourceLength: number): string {
+  const len = slice.length
+  if (len < V8_SLICED_STRING_MIN_LENGTH || len === sourceLength) {
+    return slice
+  }
+  if (len <= DETACH_CHUNK_SIZE) {
+    const codes = new Array<number>(len)
+    for (let i = 0; i < len; i += 1) {
+      codes[i] = slice.charCodeAt(i)
+    }
+    return String.fromCharCode(...codes)
+  }
+  const chunks: string[] = []
+  for (let offset = 0; offset < len; offset += DETACH_CHUNK_SIZE) {
+    const end = Math.min(offset + DETACH_CHUNK_SIZE, len)
+    const chunkLen = end - offset
+    const codes = new Array<number>(chunkLen)
+    for (let i = 0; i < chunkLen; i += 1) {
+      codes[i] = slice.charCodeAt(offset + i)
+    }
+    chunks.push(String.fromCharCode(...codes))
+  }
+  return chunks.join('')
+}
 
 function deltaCharacters(delta: NotepadHistoryDelta): number {
   return delta.removed.length + delta.inserted.length
@@ -89,10 +116,12 @@ export function computeTextDelta(before: string, after: string): {
   const minLen = Math.min(before.length, after.length)
   const prefix = findCommonPrefix(before, after, minLen)
   const suffix = findCommonSuffix(before, after, minLen - prefix)
+  const removed = before.slice(prefix, before.length - suffix)
+  const inserted = after.slice(prefix, after.length - suffix)
   return {
     offset: prefix,
-    removed: before.slice(prefix, before.length - suffix),
-    inserted: after.slice(prefix, after.length - suffix),
+    removed: detachSlicedString(removed, before.length),
+    inserted: detachSlicedString(inserted, after.length),
   }
 }
 

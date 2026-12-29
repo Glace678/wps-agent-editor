@@ -8,9 +8,9 @@
     "dev": "node scripts/start-tauri-dev.mjs",
     "dev:web": "node scripts/start-vite-dev.mjs",
     "prebuild": "node scripts/clear-vite-cache.mjs",
-    "build": "npm run typecheck && vite build && npm run check:web-bundle",
+    "build": "npm run typecheck && node scripts/build-web.mjs && npm run check:web-bundle",
     "prebuild:web": "node scripts/clear-vite-cache.mjs",
-    "build:web": "vite build",
+    "build:web": "node scripts/build-web.mjs",
     "postbuild:web": "npm run check:web-bundle",
     "preview": "vite preview",
     "tauri": "tauri",
@@ -31,6 +31,8 @@
     "check:i18n": "tsc --noEmit -p tsconfig.node.json && node --import tsx scripts/check-i18n.ts",
     "check:sensitive": "node scripts/check-sensitive-data.mjs",
     "test:e2e": "node node_modules/@playwright/test/cli.js test",
+    "test:e2e:prod-smoke": "node node_modules/@playwright/test/cli.js test --config tests/e2e/playwright.prod-smoke.config.ts",
+    "test:desktop:smoke": "node scripts/desktop-smoke/run-desktop-smoke.mjs",
     "test:color-pickers-e2e": "node node_modules/@playwright/test/cli.js test tests/e2e/color-pickers.spec.ts",
     "test:pdf-worker-e2e": "node node_modules/@playwright/test/cli.js test tests/e2e/pdf-worker.spec.ts",
     "test:terminal-e2e": "node node_modules/@playwright/test/cli.js test tests/e2e/terminal.spec.ts",
@@ -48,6 +50,7 @@
     "verify:provider-search": "node --import tsx scripts/check-provider-search.ts",
     "check:providers": "npm run verify:provider-catalog && npm run verify:provider-order && npm run verify:provider-logos && npm run verify:provider-search",
     "check:engine-patches": "node scripts/check-engine-patches.mjs",
+    "sync:fortune-core-cjs": "node scripts/sync-fortune-core-cjs.mjs --write",
     "patch:superdoc": "node scripts/clear-vite-cache.mjs --force",
     "test:agent-document-bridge": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-document-bridge.ts",
     "test:agent-reasoning": "node --import tsx scripts/test-agent-reasoning.ts",
@@ -57,8 +60,10 @@
     "test:word-image-resize": "node scripts/test-superdoc-image-resize.mjs",
     "test:word-table-borders": "node scripts/test-superdoc-table-borders.mjs",
     "test:file-session": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-file-session-persistence.ts",
+    "test:presentation-session-history": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-presentation-session-history.ts",
     "test:open-tab-mutation-guard": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-open-tab-mutation-guard.ts",
     "test:desktop-channel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-desktop-channel-contract.ts",
+    "test:desktop:perf": "node scripts/desktop-perf/run-desktop-perf.mjs",
     "test:provider-contract": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-desktop-contract.ts",
     "test:word-color-picker": "node scripts/test-word-color-picker.mjs",
     "test:word-toolbar-i18n": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-toolbar-i18n.ts",
@@ -67,13 +72,14 @@
     "test:web-canaries": "node scripts/run-web-canaries.mjs",
     "postinstall": "patch-package",
     "test:agent-model-display": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-model-display.ts",
+    "test:xlsx-convert-loader": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-xlsx-convert-loader.ts",
     "test:structural": "node scripts/run-structural-tests.mjs",
     "check:test-scripts": "node scripts/check-test-scripts-wired.mjs"
   },
   "dependencies": {
     "@aiden0z/pptx-renderer": "1.2.4",
-    "@fortune-sheet/core": "^1.0.4",
-    "@fortune-sheet/react": "^1.0.4",
+    "@fortune-sheet/core": "1.0.4",
+    "@fortune-sheet/react": "1.0.4",
     "@radix-ui/react-dropdown-menu": "^2.1.6",
     "@radix-ui/react-scroll-area": "^1.2.3",
     "@radix-ui/react-separator": "^1.1.2",
@@ -132,12 +138,12 @@
     },
     "glob": {
       "minimatch": {
-        "brace-expansion": "1.1.18"
+        "brace-expansion": "1.1.21"
       }
     },
     "readdir-glob": {
       "minimatch": {
-        "brace-expansion": "2.1.4"
+        "brace-expansion": "2.1.7"
       }
     },
     "nanoid": "3.3.18",
@@ -146,7 +152,9 @@
     },
     "superdoc": {
       "pdfjs-dist": "$pdfjs-dist"
-    }
+    },
+    "@fortune-sheet/formula-parser": "0.2.13",
+    "@formulajs/formulajs": "2.9.3"
   },
   "engines": {
     "node": ">=22.13.0"
