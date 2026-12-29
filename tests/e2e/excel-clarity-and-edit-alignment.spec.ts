@@ -669,4 +669,137 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
       expect(teardownProbe.optionOnClick).toBeNull()
     })
   })
+
+  test.describe('dynamic DPR transition via CDP', () => {
+    test.use({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 })
+    test('CDP Emulation.setDeviceMetricsOverride 1.5x and 2x resizes canvas backing store to 1200/1600 with zero window.resize dispatches', async ({ page }) => {
+      test.setTimeout(e2eTestTimeout(60_000))
+      await installExcelDesktopMock(page, 'dark')
+      await page.goto('/')
+      await waitForWorksheetCanvas(page)
+
+      // Fix the worksheet shell width to 800px so placeholder.clientWidth === 800
+      // and canvas backing store width is deterministically 800 * DPR (1200 at 1.5x, 1600 at 2x).
+      await page.evaluate(() => {
+        const shell = document.querySelector<HTMLElement>('.excel-editor-shell')
+        if (!shell) {
+          throw new Error('missing .excel-editor-shell')
+        }
+        shell.style.width = '800px'
+        shell.style.flex = '0 0 800px'
+        shell.style.maxWidth = '800px'
+      })
+      await page.waitForFunction(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+        return Boolean(canvas && canvas.width === 800)
+      }, undefined, { timeout: 10_000 })
+
+      // Start counting window.resize events AFTER initial 800px layout settles.
+      await page.evaluate(() => {
+        let count = 0
+        window.addEventListener('resize', () => {
+          count += 1
+        })
+        Object.assign(window, {
+          __EXCEL_DPR_RESIZE_COUNT__: () => count,
+        })
+      })
+
+      const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
+      expect(cellArea).not.toBeNull()
+
+      const cdp = await page.context().newCDPSession(page)
+
+      // Transition 1x -> 1.5x without changing viewport dimensions.
+      // Clicking a cell triggers a Fortune canvas draw, exercising scheduleCanvasDprResync ->
+      // controlled syncExcelDpr -> Sheet DPR prop useEffect -> syncViewport(false) with zero window.resize.
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 1.5,
+        mobile: false,
+      })
+      await page.mouse.click(cellArea!.x + 40, cellArea!.y + 12)
+      await expect.poll(async () => {
+        return page.evaluate(() => {
+          const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+          const placeholder = document.querySelector<HTMLElement>('.excel-editor-shell .fortune-sheet-canvas-placeholder')
+          const getResizeCount = (window as unknown as { __EXCEL_DPR_RESIZE_COUNT__: () => number }).__EXCEL_DPR_RESIZE_COUNT__
+          return {
+            dpr: window.devicePixelRatio,
+            canvasWidth: canvas?.width ?? 0,
+            placeholderWidth: placeholder?.clientWidth ?? 0,
+            cssWidth: canvas ? Number.parseFloat(canvas.style.width) : 0,
+            resizeCount: getResizeCount(),
+          }
+        })
+      }, { timeout: 10_000 }).toMatchObject({
+        dpr: 1.5,
+        canvasWidth: 1200,
+        resizeCount: 0,
+      })
+
+      const stateAt15 = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+        const getResizeCount = (window as unknown as { __EXCEL_DPR_RESIZE_COUNT__: () => number }).__EXCEL_DPR_RESIZE_COUNT__
+        return {
+          dpr: window.devicePixelRatio,
+          canvasWidth: canvas?.width ?? 0,
+          cssWidth: canvas ? Number.parseFloat(canvas.style.width) : 0,
+          resizeCount: getResizeCount(),
+        }
+      })
+      expect(stateAt15.dpr).toBe(1.5)
+      expect(stateAt15.canvasWidth).toBe(1200)
+      expect(Math.abs(stateAt15.canvasWidth / stateAt15.cssWidth - 1.5)).toBeLessThan(0.05)
+      expect(stateAt15.resizeCount).toBe(0)
+
+      // Transition 1.5x -> 2x without changing viewport dimensions.
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 1280,
+        height: 800,
+        deviceScaleFactor: 2,
+        mobile: false,
+      })
+      await page.mouse.click(cellArea!.x + 140, cellArea!.y + 12)
+      await expect.poll(async () => {
+        return page.evaluate(() => {
+          const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+          const getResizeCount = (window as unknown as { __EXCEL_DPR_RESIZE_COUNT__: () => number }).__EXCEL_DPR_RESIZE_COUNT__
+          return {
+            dpr: window.devicePixelRatio,
+            canvasWidth: canvas?.width ?? 0,
+            resizeCount: getResizeCount(),
+          }
+        })
+      }, { timeout: 10_000 }).toMatchObject({
+        dpr: 2,
+        canvasWidth: 1600,
+        resizeCount: 0,
+      })
+
+      // Wait a couple of frames to confirm no delayed resize storm fires.
+      await page.waitForTimeout(200)
+
+      const stateAt2 = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
+        const getResizeCount = (window as unknown as { __EXCEL_DPR_RESIZE_COUNT__: () => number }).__EXCEL_DPR_RESIZE_COUNT__
+        return {
+          dpr: window.devicePixelRatio,
+          canvasWidth: canvas?.width ?? 0,
+          cssWidth: canvas ? Number.parseFloat(canvas.style.width) : 0,
+          resizeCount: getResizeCount(),
+        }
+      })
+      expect(stateAt2.dpr).toBe(2)
+      expect(stateAt2.canvasWidth).toBe(1600)
+      expect(Math.abs(stateAt2.canvasWidth / stateAt2.cssWidth - 2)).toBeLessThan(0.05)
+      expect(stateAt2.resizeCount).toBe(0)
+
+      if (process.env.WAE_DPR_SCREENSHOT_PATH) {
+        await page.screenshot({ path: process.env.WAE_DPR_SCREENSHOT_PATH })
+      }
+      await cdp.detach()
+    })
+  })
 })
