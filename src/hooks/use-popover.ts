@@ -5,37 +5,8 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MutableRefObject,
 } from 'react'
-import { isImeComposing } from '@/lib/ime'
-
-interface ActivePopoverEntry {
-  popoverRef: MutableRefObject<HTMLElement | null>
-  triggerRef: MutableRefObject<HTMLElement | null>
-}
-
-const activePopoverRegistry = new Set<ActivePopoverEntry>()
-
-/**
- * Read-only ownership check for modal focus traps: returns true when `node`
- * resides inside an open popover whose trigger element belongs to `container`.
- */
-export function isNodeInsideOwnedPopover(
-  container: Node | null,
-  node: Node | null,
-): boolean {
-  if (!container || !node) return false
-  for (const entry of activePopoverRegistry) {
-    const popover = entry.popoverRef.current
-    const trigger = entry.triggerRef.current
-    if (!popover || !trigger) continue
-    if (!popover.isConnected || !trigger.isConnected) continue
-    if (popover.contains(node) && container.contains(trigger)) {
-      return true
-    }
-  }
-  return false
-}
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 
 export interface PopoverRect {
   left: number
@@ -84,12 +55,40 @@ interface UsePopoverOptions {
 interface PopoverKeyboardResult {
   /** Place on a focusable container that wraps the `[role="option"]` elements. */
   onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void
+  /** Place on a search input inside the popover to focus option 0 on ArrowDown (IME-guarded). */
+  onSearchKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void
   /** Move keyboard focus to the option at the given index, wrapping around. */
   focusOption: (index: number) => void
 }
 
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 12
+
+interface ActivePopoverEntry {
+  popoverRef: { current: HTMLElement | null }
+  triggerRef: { current: HTMLElement | null }
+}
+
+const activePopoverRegistry = new Set<ActivePopoverEntry>()
+
+/**
+ * Returns true if `node` resides inside an open portalled popover whose trigger
+ * element belongs to `container` (used by `useModalDialog` to let Tab traversal
+ * inside an owned portalled popover proceed cleanly).
+ */
+export function isNodeInsideOwnedPopover(container: HTMLElement, node: Node | null): boolean {
+  if (!node) return false
+  for (const entry of activePopoverRegistry) {
+    const popover = entry.popoverRef.current
+    const trigger = entry.triggerRef.current
+    if (!popover || !trigger) continue
+    if (!popover.isConnected || !trigger.isConnected) continue
+    if (popover.contains(node) && container.contains(trigger)) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
  * Returns false when the trigger has collapsed to zero size or scrolled
@@ -322,6 +321,7 @@ export function usePopover({
 
   useEffect(() => {
     if (!open) return
+    ensureImeCompositionTracking(document)
     const isInside = (target: EventTarget | null) => target instanceof Node
       && (popoverRef.current?.contains(target) || triggerRef.current?.contains(target))
 
@@ -380,7 +380,15 @@ export function usePopover({
     }
   }, [focusOption])
 
-  const keyboard: PopoverKeyboardResult = { onKeyDown, focusOption }
+  const onSearchKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      focusOption(0)
+    }
+  }, [focusOption])
+
+  const keyboard: PopoverKeyboardResult = { onKeyDown, onSearchKeyDown, focusOption }
 
   return {
     open,

@@ -6,6 +6,13 @@ import { isImeComposing } from './ime'
 // and simple Tab focus cycling, plus focus restoration on unmount. Pair with
 // role="dialog" aria-modal="true" on the container.
 
+export const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]'
+
+/** True when any modal dialog (`role="dialog" aria-modal="true"`) is mounted in the document. */
+export function hasOpenModalDialog(): boolean {
+  return Boolean(globalThis.document?.querySelector(OPEN_MODAL_DIALOG_SELECTOR))
+}
+
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'button:not([disabled])',
@@ -52,6 +59,8 @@ export interface ModalDialogOptions {
   closeOnEsc?: boolean
   /** 'first': focus the first control; 'container': focus the container itself */
   initialFocus?: 'first' | 'container'
+  /** Optional predicate checked on close/unmount to decide whether to restore focus to the previously focused element. Defaults to true. */
+  shouldRestoreFocus?: () => boolean
 }
 
 // Tracks currently open modal containers from bottom to top so nested modals
@@ -76,6 +85,8 @@ export function useModalDialog<T extends HTMLElement>(
   closeOnEscRef.current = options.closeOnEsc !== false
   const initialFocusRef = useRef(options.initialFocus)
   initialFocusRef.current = options.initialFocus
+  const shouldRestoreFocusRef = useRef(options.shouldRestoreFocus)
+  shouldRestoreFocusRef.current = options.shouldRestoreFocus
   const previouslyFocusedRef = useRef<HTMLElement | null>(null)
   const wasOpenRef = useRef(false)
 
@@ -90,6 +101,7 @@ export function useModalDialog<T extends HTMLElement>(
       : null
   } else if (!open && wasOpenRef.current) {
     wasOpenRef.current = false
+    previouslyFocusedRef.current = null
   }
 
   useEffect(() => {
@@ -97,6 +109,11 @@ export function useModalDialog<T extends HTMLElement>(
     const container = containerRef.current
     if (!container) return
     const previouslyFocused = previouslyFocusedRef.current
+      ?? (typeof document !== 'undefined'
+        && document.activeElement instanceof HTMLElement
+        && !container.contains(document.activeElement)
+        ? document.activeElement
+        : null)
 
     const existingIndex = activeDialogStack.indexOf(container)
     if (existingIndex !== -1) {
@@ -158,7 +175,13 @@ export function useModalDialog<T extends HTMLElement>(
       if (stackIndex !== -1) {
         activeDialogStack.splice(stackIndex, 1)
       }
-      if (previouslyFocused?.isConnected) previouslyFocused.focus({ preventScroll: true })
+      const restore = shouldRestoreFocusRef.current ? shouldRestoreFocusRef.current() : true
+      if (restore && previouslyFocused?.isConnected) {
+        previouslyFocused.focus({ preventScroll: true })
+      }
+      if (previouslyFocusedRef.current === previouslyFocused) {
+        previouslyFocusedRef.current = null
+      }
     }
   }, [open])
 
