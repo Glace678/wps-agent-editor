@@ -132,6 +132,15 @@ export interface ParsedRangeRef {
   ref: string
 }
 
+export interface ParsedA1Range {
+  sheet?: string
+  startRow: number // 0-based inclusive
+  startCol: number // 0-based inclusive
+  endRow: number // 0-based inclusive
+  endCol: number // 0-based inclusive
+  rangeRef: string
+}
+
 export function parseRangeRef(raw: string): ParsedRangeRef | null {
   const trimmed = raw.trim()
   if (!trimmed) {
@@ -175,6 +184,23 @@ export function parseRangeRef(raw: string): ParsedRangeRef | null {
     startCol,
     endCol,
     ref: `${formatA1Ref(startRow, startCol)}:${formatA1Ref(endRow, endCol)}`,
+  }
+}
+
+export function parseA1Range(raw: string): ParsedA1Range | null {
+  const parsed = parseRangeRef(raw)
+  if (!parsed) {
+    return null
+  }
+  const startRef = formatA1Ref(parsed.startRow, parsed.startCol)
+  const endRef = formatA1Ref(parsed.endRow, parsed.endCol)
+  return {
+    sheet: parsed.sheet,
+    startRow: parsed.startRow,
+    startCol: parsed.startCol,
+    endRow: parsed.endRow,
+    endCol: parsed.endCol,
+    rangeRef: startRef === endRef ? startRef : `${startRef}:${endRef}`,
   }
 }
 
@@ -639,6 +665,25 @@ function parsePositiveOneBasedIndex(raw: number | undefined, maxLimit: number): 
   return zeroBased
 }
 
+export interface ReadExcelDocumentOptions {
+  mode?: 'outline' | 'slice' | 'search'
+  sheet?: string
+  maxRows?: number
+  startRow?: number
+  endRow?: number
+  startCol?: number
+  maxCols?: number
+  range?: string
+  search?: string
+  cacheContext?: ExcelWorkbookCacheContext
+  stableRef?: {
+    sheet?: string
+    range?: string
+    row?: number
+    col?: number
+  } | string
+}
+
 export function readExcelDocument(
   workbook: WorkbookInstance,
   options?: ReadExcelDocumentOptions,
@@ -671,15 +716,22 @@ export function readExcelDocument(
     }
   }
 
+  const mode = options?.mode ?? 'slice'
+  const stableObj = options?.stableRef && typeof options.stableRef === 'object'
+    ? options.stableRef
+    : undefined
+
   let parsedRange: ParsedRangeRef | null = null
-  const rawRange = typeof options?.range === 'string' ? options.range.trim() : ''
+  const rawRangeInput = options?.range ?? stableObj?.range
+  const rawRange = typeof rawRangeInput === 'string' ? rawRangeInput.trim() : ''
   if (rawRange.length > 0) {
     parsedRange = parseRangeRef(rawRange)
     if (!parsedRange) {
       return {
         success: false,
         code: 'NOT_FOUND',
-        error: `NOT_FOUND: invalid A1 range "${options?.range}". Expected e.g. "A1:T50" or "Sheet1!A1845:T1860".`,
+        errorCode: 'NOT_FOUND',
+        error: `NOT_FOUND: INVALID_RANGE: "${rawRangeInput}" is not a valid A1 range. Expected e.g. "A1:T50" or "Sheet1!A1845:T1860".`,
         docVersion,
       }
     }
@@ -732,7 +784,7 @@ export function readExcelDocument(
     }
   }
 
-  const requestedSheet = explicitSheetOption || parsedRange?.sheet
+  const requestedSheet = explicitSheetOption || parsedRange?.sheet || stableObj?.sheet?.trim()
   let targetSummary: CachedExcelSheetSummary | undefined
   if (requestedSheet) {
     const needle = requestedSheet.toLowerCase()
@@ -746,9 +798,49 @@ export function readExcelDocument(
     return {
       success: false,
       code: 'NOT_FOUND',
+      errorCode: 'NOT_FOUND',
       error: `NOT_FOUND: SHEET_NOT_FOUND: sheet "${requestedSheet}" not found. Available sheets: ${available.join(', ')}`,
       docVersion,
       availableSheets: available,
+    }
+  }
+
+  if (mode === 'outline') {
+    const outlineSheets = summaries.map((s) => ({
+      name: s.name,
+      index: s.index,
+      active: isActiveSheetSummary(s, activeSheet),
+      rowCount: s.rowCount,
+      colCount: s.colCount,
+      usedRange: s.usedRange,
+      cellCount: s.cellCount,
+      headerRowPreview: s.headerRowPreview,
+    }))
+    const outlineLines: string[] = [`[Workbook: ${summaries.length} sheet${summaries.length === 1 ? '' : 's'}]`]
+    for (const s of summaries) {
+      const active = isActiveSheetSummary(s, activeSheet)
+      const parts = [
+        `- ${s.name}${active ? ' [active]' : ''}`,
+        `used: ${s.usedRange}`,
+        `cells: ${s.cellCount}`,
+      ]
+      if (s.frozen) {
+        parts.push(`frozen: ${s.frozen}`)
+      }
+      if (s.merges.length > 0) {
+        parts.push(`merges: ${s.merges.slice(0, 8).join(', ')}`)
+      }
+      outlineLines.push(parts.join(' | '))
+    }
+    return {
+      success: true,
+      mode: 'outline',
+      content: outlineLines.join('\n'),
+      activeSheet: targetSummary.name,
+      sheets: outlineSheets,
+      totalUsedRange: targetSummary.usedRange,
+      docVersion,
+      truncated: false,
     }
   }
 
@@ -1063,6 +1155,7 @@ export function readExcelDocument(
 
   return {
     success: true,
+    mode,
     content: lines.join('\n'),
     activeSheet: targetSummary.name,
     sheets: responseSheets,

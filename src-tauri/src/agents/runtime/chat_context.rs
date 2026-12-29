@@ -459,10 +459,15 @@ pub(super) fn strip_tool_blocks(content: &str) -> String {
     result
 }
 
+pub(super) fn is_document_readonly_tool(tool: &str) -> bool {
+    matches!(tool, "read_document" | "locate_document")
+}
+
 pub(super) fn is_document_tool(tool: &str) -> bool {
     matches!(
         tool,
         "read_document"
+            | "locate_document"
             | "insert_text"
             | "append_paragraph"
             | "replace_text"
@@ -482,6 +487,7 @@ pub(super) fn is_reference_tool(tool: &str) -> bool {
 fn normalize_batch_tool_name(raw: &str) -> Option<&'static str> {
     match raw {
         "read_document" | "readDocument" => Some("read_document"),
+        "locate_document" | "locateDocument" => Some("locate_document"),
         "insert_text" | "insertText" => Some("insert_text"),
         "append_paragraph" | "appendParagraph" => Some("append_paragraph"),
         "replace_text" | "replaceText" => Some("replace_text"),
@@ -550,6 +556,187 @@ fn copy_optional_string(
             ));
         }
         command.insert(field.to_owned(), Value::String(value.to_owned()));
+    }
+    Ok(())
+}
+
+fn copy_optional_read_mode(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+) -> AppResult<()> {
+    if let Some(raw) = args.get("mode") {
+        if raw.is_null() {
+            return Ok(());
+        }
+        let mode = raw
+            .as_str()
+            .filter(|value| matches!(*value, "outline" | "slice" | "search"))
+            .ok_or_else(|| {
+                AppError::invalid("read_document mode must be outline, slice, or search")
+            })?;
+        command.insert("mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    Ok(())
+}
+
+fn copy_optional_expected_version(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+) -> AppResult<()> {
+    let Some(raw) = args.get("expectedVersion") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    match raw {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                return Err(AppError::invalid(
+                    "Tool argument expectedVersion cannot be empty",
+                ));
+            }
+            if text.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+                return Err(AppError::new(
+                    crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                    "Tool argument expectedVersion exceeded the 64 KiB character limit",
+                ));
+            }
+            command.insert("expectedVersion".to_owned(), Value::String(text.to_owned()));
+        }
+        Value::Object(map) => {
+            let mut normalized = Map::new();
+            let generation = map
+                .get("documentGeneration")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    AppError::invalid(
+                        "expectedVersion.documentGeneration must be a non-negative integer",
+                    )
+                })?;
+            let revision = map.get("revision").and_then(Value::as_u64).ok_or_else(|| {
+                AppError::invalid("expectedVersion.revision must be a non-negative integer")
+            })?;
+            normalized.insert("documentGeneration".to_owned(), Value::from(generation));
+            normalized.insert("revision".to_owned(), Value::from(revision));
+            copy_optional_u64(map, &mut normalized, "fileLen")?;
+            if let Some(modified) = map.get("modifiedNanos") {
+                if !modified.is_null() {
+                    match modified {
+                        Value::Number(num) => {
+                            let val = num.as_u64().ok_or_else(|| {
+                                AppError::invalid(
+                                    "expectedVersion.modifiedNanos must be a non-negative integer or string",
+                                )
+                            })?;
+                            normalized.insert("modifiedNanos".to_owned(), Value::from(val));
+                        }
+                        Value::String(text) => {
+                            if text.trim().is_empty() {
+                                return Err(AppError::invalid(
+                                    "expectedVersion.modifiedNanos cannot be empty",
+                                ));
+                            }
+                            normalized
+                                .insert("modifiedNanos".to_owned(), Value::String(text.to_owned()));
+                        }
+                        _ => {
+                            return Err(AppError::invalid(
+                                "expectedVersion.modifiedNanos must be a non-negative integer or string",
+                            ));
+                        }
+                    }
+                }
+            }
+            command.insert("expectedVersion".to_owned(), Value::Object(normalized));
+        }
+        _ => {
+            return Err(AppError::invalid(
+                "Tool argument expectedVersion must be an object or string",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn copy_optional_bbox(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+) -> AppResult<()> {
+    let Some(raw) = args.get("bbox") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let map = raw
+        .as_object()
+        .ok_or_else(|| AppError::invalid("Tool argument bbox must be an object"))?;
+    let mut normalized = Map::new();
+    for field in ["x", "y", "width", "height"] {
+        let value = map
+            .get(field)
+            .and_then(Value::as_f64)
+            .filter(|number| number.is_finite() && *number >= 0.0 && *number <= 1.0)
+            .ok_or_else(|| {
+                AppError::invalid(format!(
+                    "Tool argument bbox.{field} must be a finite number between 0 and 1"
+                ))
+            })?;
+        normalized.insert(field.to_owned(), Value::from(value));
+    }
+    command.insert("bbox".to_owned(), Value::Object(normalized));
+    Ok(())
+}
+
+fn copy_optional_stable_ref(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+) -> AppResult<()> {
+    let Some(raw) = args.get("stableRef") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    match raw {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                return Err(AppError::invalid("Tool argument stableRef cannot be empty"));
+            }
+            if text.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+                return Err(AppError::new(
+                    crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                    "Tool argument stableRef exceeded the 64 KiB character limit",
+                ));
+            }
+            command.insert("stableRef".to_owned(), Value::String(text.to_owned()));
+        }
+        Value::Object(map) => {
+            let mut normalized = Map::new();
+            for field in ["kind", "id", "sectionHeading", "sheet", "range", "textHash"] {
+                copy_optional_string(map, &mut normalized, field)?;
+            }
+            for field in [
+                "blockIndex",
+                "tableIndex",
+                "occurrence",
+                "page",
+                "row",
+                "col",
+                "line",
+                "column",
+            ] {
+                copy_optional_u64(map, &mut normalized, field)?;
+            }
+            copy_optional_bbox(map, &mut normalized)?;
+            command.insert("stableRef".to_owned(), Value::Object(normalized));
+        }
+        _ => {
+            return Err(AppError::invalid(
+                "Tool argument stableRef must be an object or string",
+            ));
+        }
     }
     Ok(())
 }
@@ -644,11 +831,13 @@ fn build_document_command_body(
     let mut command = Map::new();
     let action = match tool {
         "read_document" => {
+            copy_optional_read_mode(args, &mut command)?;
             for field in [
                 "startBlock",
                 "endBlock",
                 "startPage",
                 "endPage",
+                "tableIndex",
                 "startRow",
                 "endRow",
                 "startCol",
@@ -657,10 +846,25 @@ fn build_document_command_body(
             ] {
                 copy_optional_u64(args, &mut command, field)?;
             }
-            for field in ["search", "sheet", "range"] {
+            for field in ["search", "sheet", "sectionHeading", "range"] {
                 copy_optional_string(args, &mut command, field)?;
             }
+            copy_optional_stable_ref(args, &mut command)?;
+            copy_optional_expected_version(args, &mut command)?;
             "readDocument"
+        }
+        "locate_document" => {
+            for field in ["filePath", "sheet", "range", "searchText"] {
+                copy_optional_string(args, &mut command, field)?;
+            }
+            for field in ["blockIndex", "page"] {
+                copy_optional_u64(args, &mut command, field)?;
+            }
+            copy_optional_bbox(args, &mut command)?;
+            copy_optional_stable_ref(args, &mut command)?;
+            copy_optional_expected_version(args, &mut command)?;
+            copy_optional_bool(args, &mut command, "activateTabIfOpen")?;
+            "locateDocument"
         }
         "insert_text" => {
             let text = required_string(args, "text", false)?;
@@ -2060,5 +2264,105 @@ mod tests {
             assert_eq!(cmd["action"], "editTable");
             assert_eq!(cmd["operation"], valid_op);
         }
+    }
+
+    #[test]
+    fn read_document_supports_outline_slice_search_and_version_guard() {
+        let agent = test_agent();
+        let cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "read_document".into(),
+                args: serde_json::from_value(json!({
+                    "mode": "outline",
+                    "sectionHeading": "Chapter 2",
+                    "tableIndex": 2,
+                    "startRow": 1,
+                    "endRow": 50,
+                    "range": "A1:F50",
+                    "stableRef": { "kind": "word-heading", "blockIndex": 12 },
+                    "expectedVersion": {
+                        "documentGeneration": 3,
+                        "revision": 7,
+                        "fileLen": 4096,
+                        "modifiedNanos": "1735000000000000000"
+                    }
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("extended read_document args should build");
+        assert_eq!(cmd["action"], "readDocument");
+        assert_eq!(cmd["mode"], "outline");
+        assert_eq!(cmd["sectionHeading"], "Chapter 2");
+        assert_eq!(cmd["tableIndex"], 2);
+        assert_eq!(cmd["startRow"], 1);
+        assert_eq!(cmd["endRow"], 50);
+        assert_eq!(cmd["range"], "A1:F50");
+        assert_eq!(cmd["stableRef"]["blockIndex"], 12);
+        assert_eq!(cmd["expectedVersion"]["documentGeneration"], 3);
+        assert_eq!(cmd["expectedVersion"]["revision"], 7);
+
+        let bad_mode = build_document_command(
+            &ParsedToolCall {
+                tool: "read_document".into(),
+                args: serde_json::from_value(json!({ "mode": "full_dump" })).unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect_err("invalid mode should be rejected");
+        assert_eq!(bad_mode.code, crate::error::codes::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn locate_document_is_registered_readonly_tool_with_strict_validation() {
+        assert!(is_document_tool("locate_document"));
+        assert!(is_document_readonly_tool("locate_document"));
+        assert!(is_document_readonly_tool("read_document"));
+        assert!(!is_document_readonly_tool("replace_text"));
+
+        let agent = test_agent();
+        let cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "locate_document".into(),
+                args: serde_json::from_value(json!({
+                    "filePath": "/docs/report.pdf",
+                    "page": 4,
+                    "bbox": { "x": 0.1, "y": 0.2, "width": 0.4, "height": 0.05 },
+                    "searchText": "Revenue",
+                    "activateTabIfOpen": true,
+                    "expectedVersion": { "documentGeneration": 2, "revision": 0 }
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("valid locate_document args should build");
+        assert_eq!(cmd["action"], "locateDocument");
+        assert_eq!(cmd["filePath"], "/docs/report.pdf");
+        assert_eq!(cmd["page"], 4);
+        assert_eq!(cmd["bbox"]["x"], 0.1);
+        assert_eq!(cmd["activateTabIfOpen"], true);
+
+        let bad_bbox = build_document_command(
+            &ParsedToolCall {
+                tool: "locate_document".into(),
+                args: serde_json::from_value(json!({
+                    "bbox": { "x": 1.5, "y": 0.2, "width": 0.4, "height": 0.05 }
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect_err("out-of-range bbox should be rejected");
+        assert_eq!(bad_bbox.code, crate::error::codes::INVALID_ARGUMENT);
     }
 }
