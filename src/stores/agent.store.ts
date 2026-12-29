@@ -5,6 +5,7 @@ import type {
   AgentConfig,
   AgentEditPolicy,
   ChatMessage,
+  CollaborationMode,
   DocumentEditProposal,
   DocumentProposalStatus,
 } from '@/types/agent'
@@ -15,9 +16,10 @@ import type {
   ConversationSummary,
 } from '@/types/generated'
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
-import type { TaskStatusTone } from '@/lib/agent-turn-settlement'
+import type { AgentRunMode, TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
 import { pathKey } from '@/lib/path'
+import { stripToolFencesLive } from '@/lib/tool-fence-sanitizer'
 
 export const MAX_MESSAGES_PER_AGENT = 200
 export const MAX_DOCUMENT_PROPOSALS = 50
@@ -66,6 +68,8 @@ function persistEditPolicy(policy: AgentEditPolicy): void {
 
 const MAX_CLOSED_RUN_IDS = 64
 const closedRunIds = new Set<string>()
+const MAX_CLOSED_STREAM_KEYS = 256
+const closedStreamKeys = new Set<string>()
 
 function isInFlightStreamingMessage(message: ChatMessage): boolean {
   return message.streamingRunId !== undefined || message.streamingOwnerRunId !== undefined
@@ -153,6 +157,17 @@ function sameConversationMessage(
     if (
       leftAttachments[i]!.name !== rightAttachments[i]!.name
       || leftAttachments[i]!.path !== rightAttachments[i]!.path
+    ) {
+      return false
+    }
+  }
+  const leftTools = left.toolCalls ?? []
+  const rightTools = right.toolCalls ?? []
+  if (leftTools.length !== rightTools.length) return false
+  for (let i = 0; i < leftTools.length; i++) {
+    if (
+      leftTools[i]!.tool !== rightTools[i]!.tool
+      || (leftTools[i]!.action ?? undefined) !== (rightTools[i]!.action ?? undefined)
     ) {
       return false
     }
@@ -277,9 +292,44 @@ function markRunClosed(runId: string | null | undefined): void {
   }
 }
 
+function markStreamKeyClosed(streamKey: string | null | undefined): void {
+  if (!streamKey) return
+  if (closedStreamKeys.has(streamKey)) {
+    closedStreamKeys.delete(streamKey)
+  }
+  closedStreamKeys.add(streamKey)
+  while (closedStreamKeys.size > MAX_CLOSED_STREAM_KEYS) {
+    const oldest = closedStreamKeys.values().next().value
+    if (oldest === undefined) break
+    closedStreamKeys.delete(oldest)
+  }
+}
+
 function isStaleStreamRun(activeRunId: string | null, runId: string): boolean {
   return (activeRunId !== null && runId !== activeRunId) || closedRunIds.has(runId)
 }
+
+function isStaleStreamEntry(activeRunId: string | null, runId: string, streamKey: string): boolean {
+  return isStaleStreamRun(activeRunId, runId) || closedStreamKeys.has(streamKey)
+}
+
+export type RetryableRequestSnapshot =
+  | {
+      kind: 'single'
+      agentId: string
+      conversationId: string
+      userMessageId: string
+      content: string
+      attachments: AgentAttachment[]
+      draftRestored?: boolean
+    }
+  | {
+      kind: 'collaboration'
+      task: string
+      agentIds: string[]
+      rootAgentId: string
+      mode: CollaborationMode
+    }
 
 interface AgentState {
   agents: AgentConfig[]
@@ -295,22 +345,25 @@ interface AgentState {
   isImportingCodex: boolean
   isRunning: boolean
   activeRunId: string | null
+  activeRunMode: AgentRunMode | null
   isStopping: boolean
   taskStatus: string
   taskStatusTone: TaskStatusTone
   taskStatusRetryable: boolean
+  lastRetryableRequest: RetryableRequestSnapshot | null
   drafts: Record<string, string>
   attachmentDrafts: Record<string, AgentAttachment[]>
   collaborationEvents: AgentCollaborationEvent[]
+  collaborationRunIds: Record<string, true>
   editPolicy: AgentEditPolicy
   documentProposals: DocumentEditProposal[]
 
   setAgents: (agents: AgentConfig[]) => void
   setActiveAgentId: (id: string | null) => void
   addMessage: (agentId: string, message: ChatMessage) => void
-  appendAssistantStream: (agentId: string, streamKey: string, runId: string, content: string) => void
+  appendAssistantStream: (agentId: string, streamKey: string, runId: string, content: string, round?: string) => void
   appendAssistantStreamBatch: (
-    entries: ReadonlyArray<{ agentId: string; streamKey: string; runId: string; content: string }>,
+    entries: ReadonlyArray<{ agentId: string; streamKey: string; runId: string; content: string; round?: string }>,
   ) => void
   completeAssistantStream: (agentId: string, runIdOrKey: string, message: ChatMessage) => void
   /**
@@ -328,9 +381,13 @@ interface AgentState {
   setCodexImportResult: (result: CodexImportResult | null) => void
   setIsImportingCodex: (value: boolean) => void
   setIsRunning: (v: boolean) => void
-  setActiveRunId: (runId: string | null) => void
+  setActiveRunId: (runId: string | null, mode?: AgentRunMode) => void
   setIsStopping: (v: boolean) => void
   setTaskStatus: (status: string, tone?: TaskStatusTone, options?: { retryable?: boolean }) => void
+  setLastRetryableRequest: (snapshot: RetryableRequestSnapshot | null) => void
+  clearLastRetryableRequest: () => void
+  markRetryableDraftRestored: () => void
+  replaceAgentMessages: (agentId: string, messages: ChatMessage[]) => void
   setDraft: (agentId: string, value: string) => void
   appendDraft: (agentId: string, value: string) => void
   addDraftAttachments: (agentId: string, attachments: AgentAttachment[]) => void
@@ -338,6 +395,7 @@ interface AgentState {
   clearDraftAttachments: (agentId: string) => void
   addCollaborationEvent: (event: AgentCollaborationEvent) => void
   addCollaborationEventBatch: (events: ReadonlyArray<AgentCollaborationEvent>) => void
+  markCollaborationRunId: (runId: string) => void
   clearCollaborationEvents: () => void
   setEditPolicy: (policy: AgentEditPolicy) => void
   upsertDocumentProposal: (proposal: DocumentEditProposal) => void
@@ -483,13 +541,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   isImportingCodex: false,
   isRunning: false,
   activeRunId: null,
+  activeRunMode: null,
   isStopping: false,
   taskStatus: '',
   taskStatusTone: 'idle',
   taskStatusRetryable: false,
+  lastRetryableRequest: null,
   drafts: {},
   attachmentDrafts: {},
   collaborationEvents: [],
+  collaborationRunIds: {},
   editPolicy: loadPersistedEditPolicy(),
   documentProposals: [],
 
@@ -509,6 +570,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       : state.activeAgentId
     const nextConversationIds = pruneRecordByKeys(state.conversationIds, validIds)
     const validConversationIds = new Set(Object.values(nextConversationIds))
+    const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
+      && !validIds.has(state.lastRetryableRequest.agentId)
+      ? null
+      : state.lastRetryableRequest
     return {
       agents,
       activeAgentId: nextActiveAgentId,
@@ -518,6 +583,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       truncatedConversationIds: pruneRecordByKeys(state.truncatedConversationIds, validConversationIds),
       drafts: pruneRecordByKeys(state.drafts, validIds),
       attachmentDrafts: pruneRecordByKeys(state.attachmentDrafts, validIds),
+      lastRetryableRequest: nextLastRetryableRequest,
     }
   }),
   setActiveAgentId: (id) => set({ activeAgentId: id }),
@@ -535,8 +601,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
       }
     }),
-  appendAssistantStream: (agentId, streamKey, runId, content) => set((state) => {
-    if (!content || isStaleStreamRun(state.activeRunId, runId)) return state
+  appendAssistantStream: (agentId, streamKey, runId, content, round) => set((state) => {
+    if (
+      !content
+      || state.activeRunMode === 'collaboration'
+      || state.collaborationRunIds[runId]
+      || isStaleStreamEntry(state.activeRunId, runId, streamKey)
+    ) {
+      return state
+    }
     const current = state.messages[agentId] || []
     const index = current.findIndex((message) => message.streamingRunId === streamKey)
     const next = [...current]
@@ -544,13 +617,23 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       next.push({
         id: crypto.randomUUID(),
         role: 'assistant',
-        content,
+        content: stripToolFencesLive(content),
         timestamp: Date.now(),
         streamingRunId: streamKey,
         streamingOwnerRunId: runId,
+        streamingRound: round,
+        streamingRawContent: content,
       })
     } else {
-      next[index] = { ...next[index], content: `${next[index].content}${content}` }
+      const existing = next[index]
+      const isNewRound = round !== undefined && existing.streamingRound !== undefined && round !== existing.streamingRound
+      const nextRaw = isNewRound ? content : `${existing.streamingRawContent ?? existing.content}${content}`
+      next[index] = {
+        ...existing,
+        content: stripToolFencesLive(nextRaw),
+        streamingRound: round ?? existing.streamingRound,
+        streamingRawContent: nextRaw,
+      }
     }
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(next)
     return {
@@ -559,12 +642,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
   }),
   appendAssistantStreamBatch: (entries) => set((state) => {
-    if (entries.length === 0) return state
+    if (entries.length === 0 || state.activeRunMode === 'collaboration') return state
     let nextMessages: Record<string, ChatMessage[]> | null = null
     const touchedAgentIds = new Set<string>()
     const now = Date.now()
     for (const entry of entries) {
-      if (!entry.content || isStaleStreamRun(state.activeRunId, entry.runId)) continue
+      if (
+        !entry.content
+        || state.collaborationRunIds[entry.runId]
+        || isStaleStreamEntry(state.activeRunId, entry.runId, entry.streamKey)
+      ) continue
       const sourceMessages = nextMessages ?? state.messages
       const current = sourceMessages[entry.agentId] || []
       const index = current.findIndex((message) => message.streamingRunId === entry.streamKey)
@@ -573,13 +660,23 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         nextList.push({
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: entry.content,
+          content: stripToolFencesLive(entry.content),
           timestamp: now,
           streamingRunId: entry.streamKey,
           streamingOwnerRunId: entry.runId,
+          streamingRound: entry.round,
+          streamingRawContent: entry.content,
         })
       } else {
-        nextList[index] = { ...nextList[index], content: `${nextList[index].content}${entry.content}` }
+        const existing = nextList[index]
+        const isNewRound = entry.round !== undefined && existing.streamingRound !== undefined && entry.round !== existing.streamingRound
+        const nextRaw = isNewRound ? entry.content : `${existing.streamingRawContent ?? existing.content}${entry.content}`
+        nextList[index] = {
+          ...existing,
+          content: stripToolFencesLive(nextRaw),
+          streamingRound: entry.round ?? existing.streamingRound,
+          streamingRawContent: nextRaw,
+        }
       }
       if (!nextMessages) nextMessages = { ...state.messages }
       nextMessages[entry.agentId] = nextList
@@ -624,6 +721,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         break
       }
     }
+    // Seal immediately so late stream frames arriving before async
+    // persistence/finally cannot spawn a duplicate assistant bubble.
+    // Per-invocation keys (`inv:...`) only seal that invocation so sibling
+    // peers in the same multi-agent collaboration run can keep streaming.
+    if (runIdOrKey.startsWith('inv:')) {
+      markStreamKeyClosed(runIdOrKey)
+    } else if (
+      matchedByRunId
+      || runIdOrKey === state.activeRunId
+      || (index >= 0 && current[index].streamingOwnerRunId === runIdOrKey)
+    ) {
+      markRunClosed(runIdOrKey)
+    } else {
+      markStreamKeyClosed(runIdOrKey)
+    }
     // Carry the placeholder's stable id onto the completed bubble; mint one
     // only when completion arrives without a streamed placeholder.
     const completed = {
@@ -632,6 +744,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       timestamp: message.timestamp ?? Date.now(),
       streamingRunId: undefined,
       streamingOwnerRunId: undefined,
+      streamingRound: undefined,
+      streamingRawContent: undefined,
+      incomplete: undefined,
     }
     let nextList: ChatMessage[]
     if (index < 0) {
@@ -643,8 +758,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       nextList = current.flatMap((entry, candidate) => {
         if (candidate === index) return [completed]
         if (entry.streamingOwnerRunId !== runIdOrKey) return [entry]
-        if (!entry.content.trim()) return []
-        return [{ ...entry, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+        const cleaned = stripToolFencesLive(entry.streamingRawContent ?? entry.content)
+        if (!cleaned.trim()) return []
+        return [{
+          ...entry,
+          content: cleaned,
+          streamingRunId: undefined,
+          streamingOwnerRunId: undefined,
+          streamingRound: undefined,
+          streamingRawContent: undefined,
+        }]
       })
     }
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(nextList)
@@ -653,7 +776,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
     }
   }),
-  settleStreamingMessages: (runId, _outcome) => set((state) => {
+  settleStreamingMessages: (runId, outcome) => set((state) => {
     if (runId) markRunClosed(runId)
     const messages = { ...state.messages }
     let changed = false
@@ -664,8 +787,17 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       changed = true
       messages[agentId] = current.flatMap((message) => {
         if (!targets(message)) return [message]
-        if (!message.content.trim()) return []
-        return [{ ...message, streamingRunId: undefined, streamingOwnerRunId: undefined }]
+        const cleaned = stripToolFencesLive(message.streamingRawContent ?? message.content)
+        if (!cleaned.trim()) return []
+        return [{
+          ...message,
+          content: cleaned,
+          streamingRunId: undefined,
+          streamingOwnerRunId: undefined,
+          streamingRound: undefined,
+          streamingRawContent: undefined,
+          incomplete: outcome,
+        }]
       })
     }
     return changed ? { messages } : state
@@ -682,11 +814,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
         ? omitRecordKey(state.truncatedConversationIds, prevConversationId)
         : state.truncatedConversationIds
+      const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
+        && state.lastRetryableRequest.agentId === agentId
+        ? null
+        : state.lastRetryableRequest
       return {
         messages: { ...state.messages, [agentId]: [] },
         conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
         archivedMessageCounts: omitRecordKey(state.archivedMessageCounts, agentId),
         truncatedConversationIds: nextTruncated,
+        lastRetryableRequest: nextLastRetryableRequest,
       }
     }),
   // wps_09 A-2: the fast path stays outside set(), but the mint is a
@@ -729,9 +866,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // ConversationMessage has no renderer id; mint one for the session so
     // loaded bubbles have stable keys for as long as they stay in the store.
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(
-      conversation.messages.map(({ attachments, ...message }) => ({
+      conversation.messages.map(({ attachments, cacheUsage, providerId, model, ...message }) => ({
         ...message,
         attachmentPreviews: attachments,
+        ...(cacheUsage !== undefined ? { cacheUsage } : {}),
+        ...(providerId !== undefined ? { providerId } : {}),
+        ...(model !== undefined ? { model } : {}),
         id: crypto.randomUUID(),
       })),
     )
@@ -752,6 +892,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     } else {
       nextTruncated = omitRecordKey(nextTruncated, convId)
     }
+    const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
+      && state.lastRetryableRequest.agentId === agentId
+      ? null
+      : state.lastRetryableRequest
     return {
       messages: {
         ...state.messages,
@@ -765,6 +909,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ? { ...state.archivedMessageCounts, [agentId]: droppedPersistedCount }
         : omitRecordKey(state.archivedMessageCounts, agentId),
       truncatedConversationIds: nextTruncated,
+      lastRetryableRequest: nextLastRetryableRequest,
     }
   }),
   setConversationSummaries: (conversationSummaries) => set({ conversationSummaries }),
@@ -777,20 +922,51 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   setCodexImportResult: (codexImportResult) => set({ codexImportResult }),
   setIsImportingCodex: (isImportingCodex) => set({ isImportingCodex }),
   setIsRunning: (v) => set({ isRunning: v }),
-  setActiveRunId: (runId) => set((state) => {
+  setActiveRunId: (runId, mode) => set((state) => {
     if (state.activeRunId && state.activeRunId !== runId) {
       markRunClosed(state.activeRunId)
     }
+    let nextCollaborationRunIds = state.collaborationRunIds
     if (runId) {
       closedRunIds.delete(runId)
+      closedStreamKeys.delete(runId)
+      if (mode === 'collaboration' && !state.collaborationRunIds[runId]) {
+        nextCollaborationRunIds = { ...state.collaborationRunIds, [runId]: true }
+      }
     }
-    return { activeRunId: runId }
+    return {
+      activeRunId: runId,
+      activeRunMode: runId ? (mode ?? 'single') : null,
+      ...(nextCollaborationRunIds !== state.collaborationRunIds ? { collaborationRunIds: nextCollaborationRunIds } : {}),
+    }
   }),
   setIsStopping: (v) => set({ isStopping: v }),
-  setTaskStatus: (status, tone, options) => set({
-    taskStatus: status,
-    taskStatusTone: status ? (tone ?? 'idle') : 'idle',
-    taskStatusRetryable: status && tone === 'error' ? Boolean(options?.retryable) : false,
+  setTaskStatus: (status, tone, options) => set((state) => {
+    const nextTone = status ? (tone ?? 'idle') : 'idle'
+    const nextRetryable = Boolean(status && nextTone === 'error' && options?.retryable)
+    return {
+      taskStatus: status,
+      taskStatusTone: nextTone,
+      taskStatusRetryable: nextRetryable,
+      ...(nextRetryable ? {} : (state.lastRetryableRequest === null ? {} : { lastRetryableRequest: null })),
+    }
+  }),
+  setLastRetryableRequest: (snapshot) => set({ lastRetryableRequest: snapshot }),
+  clearLastRetryableRequest: () => set((state) => (
+    state.lastRetryableRequest === null ? state : { lastRetryableRequest: null }
+  )),
+  markRetryableDraftRestored: () => set((state) => {
+    if (state.lastRetryableRequest?.kind !== 'single' || state.lastRetryableRequest.draftRestored) {
+      return state
+    }
+    return { lastRetryableRequest: { ...state.lastRetryableRequest, draftRestored: true } }
+  }),
+  replaceAgentMessages: (agentId, messages) => set((state) => {
+    const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(messages)
+    return {
+      messages: { ...state.messages, [agentId]: capped },
+      ...recordTruncationForAgent(state, agentId, droppedPersistedCount),
+    }
   }),
   setDraft: (agentId, value) => set((state) => ({
     drafts: { ...state.drafts, [agentId]: value },
@@ -828,13 +1004,36 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
     }
   }),
-  addCollaborationEvent: (event) => set((state) => ({
-    collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
-  })),
-  addCollaborationEventBatch: (events) => set((state) => (
-    events.length === 0
+  addCollaborationEvent: (event) => set((state) => (
+    isStaleStreamRun(state.activeRunId, event.runId)
       ? state
-      : { collaborationEvents: applyCollaborationEvents(state.collaborationEvents, events) }
+      : {
+          collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
+          ...(event.runId && !state.collaborationRunIds[event.runId]
+            ? { collaborationRunIds: { ...state.collaborationRunIds, [event.runId]: true } }
+            : {}),
+        }
+  )),
+  addCollaborationEventBatch: (events) => set((state) => {
+    if (events.length === 0) return state
+    const activeEvents = events.filter((event) => !isStaleStreamRun(state.activeRunId, event.runId))
+    if (activeEvents.length === 0) return state
+    let nextRunIds = state.collaborationRunIds
+    for (const event of activeEvents) {
+      if (event.runId && !nextRunIds[event.runId]) {
+        if (nextRunIds === state.collaborationRunIds) nextRunIds = { ...state.collaborationRunIds }
+        nextRunIds[event.runId] = true
+      }
+    }
+    return {
+      collaborationEvents: applyCollaborationEvents(state.collaborationEvents, activeEvents),
+      ...(nextRunIds !== state.collaborationRunIds ? { collaborationRunIds: nextRunIds } : {}),
+    }
+  }),
+  markCollaborationRunId: (runId) => set((state) => (
+    !runId || state.collaborationRunIds[runId]
+      ? state
+      : { collaborationRunIds: { ...state.collaborationRunIds, [runId]: true } }
   )),
   clearCollaborationEvents: () => set({ collaborationEvents: [] }),
   setEditPolicy: (policy) => {
@@ -866,6 +1065,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return { documentProposals: next }
   }),
   approveDocumentProposal: (operationId) => {
+    const proposal = get().documentProposals.find((item) => item.operationId === operationId)
+    if (proposal && proposal.preview.canApply === false) return
     settleProposalResolver(operationId, 'approved')
   },
   rejectDocumentProposal: (operationId) => {

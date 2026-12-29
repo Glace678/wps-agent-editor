@@ -130,6 +130,7 @@ async function installConfirmGateMock(page: Page, initialText: string): Promise<
             case 'app_theme_set':
             case 'app_startup_healthy':
             case 'documents_set_current_file':
+            case 'documents_set_open_files':
               return { success: true }
             case 'agents_list':
               return agents
@@ -196,7 +197,7 @@ async function selectWriterAgent(page: Page): Promise<void> {
 
 test('pre-apply confirmation gate: auto-apply default, persisted toggle, Locate, Reject, and Approve', async ({
   page,
-}) => {
+}, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const initialText = 'Line 1: Quarterly Report\nLine 2: Draft budget target is 100k.\nLine 3: End of memo.'
   await installConfirmGateMock(page, initialText)
@@ -279,7 +280,7 @@ test('pre-apply confirmation gate: auto-apply default, persisted toggle, Locate,
   await expect(textarea).toHaveValue(initialText)
 
   // Capture screenshot of pending diff preview card for PR visual verification
-  await page.screenshot({ path: '/tmp/confirm-gate-pending-diff-card.png' })
+  await page.screenshot({ path: testInfo.outputPath('confirm-gate-pending-diff-card.png') })
 
   // Click Locate and ensure it does not mutate the document
   await rejectCard.getByTestId('proposal-locate-btn').click()
@@ -332,5 +333,5 @@ test('pre-apply confirmation gate: auto-apply default, persisted toggle, Locate,
   )
 
   // Capture screenshot showing rejected + applied proposal cards in sidebar
-  await page.screenshot({ path: '/tmp/confirm-gate-approved-and-rejected.png' })
+  await page.screenshot({ path: testInfo.outputPath('confirm-gate-approved-and-rejected.png') })
 })

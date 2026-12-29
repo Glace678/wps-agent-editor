@@ -212,6 +212,21 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
         </div>
       )}
 
+      {/* Non-blocking preview warnings (e.g. chained PDF batch dependencies) */}
+      {showDetails && preview.warnings && preview.warnings.length > 0 && (
+        <div
+          className="mx-2.5 mt-1.5 space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-300"
+          data-testid="proposal-warnings"
+        >
+          {preview.warnings.map((warning, idx) => (
+            <div key={`${proposal.operationId}:warn:${idx}`} className="flex items-start gap-1">
+              <AlertTriangle className="mt-0.5 h-2.5 w-2.5 shrink-0" />
+              <span className="break-words">{warning}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Error or warning banner */}
       {proposal.error && (
         <div className="mx-2.5 mt-1.5 rounded-md bg-destructive/10 px-2 py-1 text-[10px] text-destructive">
@@ -250,8 +265,9 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
             <Button
               type="button"
               size="sm"
-              className="h-6 gap-1 rounded-md bg-emerald-600 px-2.5 text-[11px] text-white hover:bg-emerald-700"
+              className="h-6 gap-1 rounded-md bg-emerald-600 px-2.5 text-[11px] text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               onClick={() => approveDocumentProposal(proposal.operationId)}
+              disabled={preview.canApply === false}
               data-testid="proposal-approve-btn"
             >
               <Check className="h-3 w-3" />

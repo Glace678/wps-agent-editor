@@ -145,11 +145,22 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   const listContentRef = useRef<HTMLDivElement>(null)
   const listWidthRef = useRef(DEFAULT_LIST_WIDTH)
   const customConnectionTestRef = useRef(0)
+  const isMountedRef = useRef(true)
+  const activeResizeCleanupRef = useRef<(() => void) | null>(null)
   const [listWidth, setListWidth] = useState(DEFAULT_LIST_WIDTH)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      activeResizeCleanupRef.current?.()
+    }
+  }, [])
 
   const startListResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || !event.isPrimary) return
     event.preventDefault()
+    activeResizeCleanupRef.current?.()
     const startX = event.clientX
     const startWidth = listWidthRef.current
     const pointerId = event.pointerId
@@ -185,14 +196,22 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     const finishResize = () => {
       if (finished) return
       finished = true
+      if (activeResizeCleanupRef.current === finishResize) {
+        activeResizeCleanupRef.current = null
+      }
       document.removeEventListener('pointermove', onPointerMove, true)
       document.removeEventListener('pointerup', onPointerEnd, true)
       document.removeEventListener('pointercancel', onPointerEnd, true)
       window.removeEventListener('blur', finishResize)
 
-      if (animationFrame !== null) cancelAnimationFrame(animationFrame)
-      flushWidth()
-      setListWidth(latestWidth)
+      if (animationFrame !== null) {
+        cancelAnimationFrame(animationFrame)
+        animationFrame = null
+      }
+      if (isMountedRef.current) {
+        flushWidth()
+        setListWidth(latestWidth)
+      }
       resizeHandle.removeAttribute('data-resizing')
       document.body.style.cursor = previousCursor
       document.body.style.userSelect = previousUserSelect
@@ -203,6 +222,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       finishResize()
     }
 
+    activeResizeCleanupRef.current = finishResize
     resizeHandle.setAttribute('data-resizing', 'true')
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
@@ -450,6 +470,18 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     [],
   )
 
+  const handleCustomFormChange = useCallback(
+    (next: Partial<CustomProviderConfig>) => {
+      const baseURLChanged = 'baseURL' in next && next.baseURL !== customForm.baseURL
+      const protocolChanged = 'protocol' in next && next.protocol !== customForm.protocol
+      if (baseURLChanged || protocolChanged) {
+        resetCustomConnectionTest()
+      }
+      patchCustomForm(next)
+    },
+    [customForm.baseURL, customForm.protocol, patchCustomForm, resetCustomConnectionTest],
+  )
+
   const handleAddCustom = useCallback(() => {
     closeCustomForm()
     setShowCustomForm(true)
@@ -490,6 +522,66 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   }), [selectedEnvVariables, t])
 
   const dialogRef = useModalDialog<HTMLDivElement>({ onClose })
+
+  const renderDetailContent = () => {
+    if (showCustomForm) {
+      return (
+        <CustomProviderWizard
+          title={t('providerSettings.newCompatibleProvider')}
+          labels={{
+            name: t('providerSettings.name'),
+            baseUrl: t('agentConfig.baseUrl'),
+            apiKey: t('providerSettings.customApiKey'),
+            testConnection: t('providerSettings.testConnection'),
+            testingConnection: t('providerSettings.testingConnection'),
+            modelsDetected: t('providerSettings.modelsDetected', { count: detectedModels.length }),
+            defaultModel: t('providerSettings.defaultModel'),
+            create: t('providerSettings.create'),
+            cancel: t('providerSettings.cancel'),
+          }}
+          form={customForm}
+          apiKey={customApiKey}
+          detectedModels={detectedModels}
+          testError={customTestError}
+          isTesting={isTestingCustomConnection}
+          isModelMenuOpen={isCustomModelMenuOpen}
+          isCreating={isCreatingCustom}
+          onFormChange={handleCustomFormChange}
+          onApiKeyChange={(value) => {
+            setCustomApiKey(value)
+            resetCustomConnectionTest()
+          }}
+          onTest={() => void handleTestCustomConnection()}
+          onModelMenuOpenChange={setIsCustomModelMenuOpen}
+          onDefaultModelChange={(id) => patchCustomForm({ defaultModel: id })}
+          onCreate={() => void handleSaveCustom()}
+          onCancel={closeCustomForm}
+        />
+      )
+    }
+
+    if (selected) {
+      return (
+        <ProviderDetailPanel
+          selected={selected}
+          authStatus={authStatus}
+          selectedId={selectedId}
+          providerLink={providerLink}
+          apiKeyError={apiKeyError}
+          isSavingKey={isSavingKey}
+          isResettingBaseURL={isResettingBaseURL}
+          labels={detailLabels}
+          onSaveBaseURL={handleSaveBaseURL}
+          onResetBaseURL={handleResetBaseURL}
+          onSaveKey={handleSaveKey}
+          onDeleteKey={handleDeleteKey}
+          onOpenLink={handleOpenLink}
+        />
+      )
+    }
+
+    return null
+  }
 
   const modal = (
     <div
@@ -546,55 +638,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
           </div>
 
           <div className="min-w-0 flex-1 overflow-y-auto p-5">
-            {showCustomForm ? (
-              <CustomProviderWizard
-                title={t('providerSettings.newCompatibleProvider')}
-                labels={{
-                  name: t('providerSettings.name'),
-                  baseUrl: t('agentConfig.baseUrl'),
-                  apiKey: t('providerSettings.customApiKey'),
-                  testConnection: t('providerSettings.testConnection'),
-                  testingConnection: t('providerSettings.testingConnection'),
-                  modelsDetected: t('providerSettings.modelsDetected', { count: detectedModels.length }),
-                  defaultModel: t('providerSettings.defaultModel'),
-                  create: t('providerSettings.create'),
-                  cancel: t('providerSettings.cancel'),
-                }}
-                form={customForm}
-                apiKey={customApiKey}
-                detectedModels={detectedModels}
-                testError={customTestError}
-                isTesting={isTestingCustomConnection}
-                isModelMenuOpen={isCustomModelMenuOpen}
-                isCreating={isCreatingCustom}
-                onFormChange={(next) => patchCustomForm(next)}
-                onApiKeyChange={(value) => {
-                  setCustomApiKey(value)
-                  resetCustomConnectionTest()
-                }}
-                onTest={() => void handleTestCustomConnection()}
-                onModelMenuOpenChange={setIsCustomModelMenuOpen}
-                onDefaultModelChange={(id) => patchCustomForm({ defaultModel: id })}
-                onCreate={() => void handleSaveCustom()}
-                onCancel={closeCustomForm}
-              />
-            ) : selected ? (
-              <ProviderDetailPanel
-                selected={selected}
-                authStatus={authStatus}
-                selectedId={selectedId}
-                providerLink={providerLink}
-                apiKeyError={apiKeyError}
-                isSavingKey={isSavingKey}
-                isResettingBaseURL={isResettingBaseURL}
-                labels={detailLabels}
-                onSaveBaseURL={handleSaveBaseURL}
-                onResetBaseURL={handleResetBaseURL}
-                onSaveKey={handleSaveKey}
-                onDeleteKey={handleDeleteKey}
-                onOpenLink={handleOpenLink}
-              />
-            ) : null}
+            {renderDetailContent()}
           </div>
         </div>
       </div>

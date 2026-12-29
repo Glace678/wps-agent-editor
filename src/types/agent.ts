@@ -7,6 +7,7 @@ import type {
   DocumentPosition,
   DocumentRange,
 } from './document'
+import type { ConversationToolCall } from './generated'
 
 export type AgentEditPolicy = 'auto-apply' | 'confirm'
 
@@ -52,9 +53,10 @@ export interface AgentConfig {
   /** Explicit model used by this Agent. Saved Agent requests never infer a default. */
   model: string
   /** Provider/model-specific reasoning selection. */
-  reasoning?: AgentReasoningSelection
+  reasoning?: AgentReasoningSelection | null
   color: string
   enabled: boolean
+  description?: string | null
 }
 
 export type AgentAttachmentSource = 'browse' | 'recent' | 'tab' | 'picker'
@@ -80,6 +82,8 @@ export interface ChatMessage {
   attachments?: AgentAttachment[]
   /** Display-only history, never grants access to an old file. */
   attachmentPreviews?: Array<Pick<AgentAttachment, 'name' | 'path'>>
+  /** Lightweight summary of tools executed for this assistant turn. */
+  toolCalls?: ConversationToolCall[]
   cacheUsage?: AgentCacheUsage
   /** Provider ID that produced this assistant turn (used to scope session cache metrics). */
   providerId?: string
@@ -89,6 +93,12 @@ export interface ChatMessage {
   streamingRunId?: string
   /** Owning run of this transient invocation; never persisted. */
   streamingOwnerRunId?: string
+  /** Renderer-only active tool round while streaming; never persisted. */
+  streamingRound?: string
+  /** Renderer-only unsanitized buffer for the active streaming round; never persisted. */
+  streamingRawContent?: string
+  /** Marks a partial assistant reply that ended early due to an error or user cancellation. */
+  incomplete?: 'error' | 'cancelled'
 }
 
 /** Provider-reported prompt-cache usage. A rate is never estimated as measured. */

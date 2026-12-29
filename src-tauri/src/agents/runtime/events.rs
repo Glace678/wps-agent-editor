@@ -154,6 +154,40 @@ impl StreamBuffer {
         self.next_seq.fetch_add(1, Ordering::SeqCst)
     }
 
+    fn check_overflow_and_record_drop(
+        &self,
+        state: &mut StreamBufferState,
+        run_id: &str,
+        agent_id: Option<&str>,
+        existing_index: Option<usize>,
+        delta_bytes: usize,
+    ) -> bool {
+        let peer_quota = self.peer_quota_bytes(state.active_peers);
+        let agent_buffered_bytes: usize = state
+            .entries
+            .iter()
+            .filter(|entry| entry.event.agent_id.as_deref() == agent_id)
+            .map(|entry| entry.event.content.as_deref().map_or(0, str::len))
+            .sum();
+        let exceeds_agent_quota = agent_buffered_bytes.saturating_add(delta_bytes) > peer_quota
+            || (existing_index.is_none() && agent_buffered_bytes >= peer_quota);
+        let would_overflow = exceeds_agent_quota
+            || state.buffered_bytes.saturating_add(delta_bytes) > self.cap_bytes
+            || (existing_index.is_none() && state.buffered_bytes >= self.cap_bytes);
+        if would_overflow {
+            self.dropped_chars.fetch_add(delta_bytes, Ordering::Relaxed);
+            if !state.warned_drop {
+                state.warned_drop = true;
+                log::warn!(
+                    "Agent stream buffer reached cap ({} bytes total / {} bytes per peer) for run {run_id}; dropping stream deltas (further drops will be summarized on finish)",
+                    self.cap_bytes,
+                    peer_quota
+                );
+            }
+        }
+        would_overflow
+    }
+
     pub(super) fn push(&self, run_id: &str, seq: u64, event: AgentCollaborationEvent) {
         let delta = event.content.as_deref().unwrap_or("");
         let delta_bytes = delta.len();
@@ -163,28 +197,13 @@ impl StreamBuffer {
                 entry.event.agent_id == event.agent_id
                     && entry.event.operation_id == event.operation_id
             });
-            let peer_quota = self.peer_quota_bytes(state.active_peers);
-            let agent_buffered_bytes: usize = state
-                .entries
-                .iter()
-                .filter(|entry| entry.event.agent_id == event.agent_id)
-                .map(|entry| entry.event.content.as_deref().map_or(0, str::len))
-                .sum();
-            let exceeds_agent_quota = agent_buffered_bytes.saturating_add(delta_bytes) > peer_quota
-                || (existing_index.is_none() && agent_buffered_bytes >= peer_quota);
-            let would_overflow = exceeds_agent_quota
-                || state.buffered_bytes.saturating_add(delta_bytes) > self.cap_bytes
-                || (existing_index.is_none() && state.buffered_bytes >= self.cap_bytes);
-            if would_overflow {
-                self.dropped_chars.fetch_add(delta_bytes, Ordering::Relaxed);
-                if !state.warned_drop {
-                    state.warned_drop = true;
-                    log::warn!(
-                        "Agent stream buffer reached cap ({} bytes total / {} bytes per peer) for run {run_id}; dropping stream deltas (further drops will be summarized on finish)",
-                        self.cap_bytes,
-                        peer_quota
-                    );
-                }
+            if self.check_overflow_and_record_drop(
+                &mut state,
+                run_id,
+                event.agent_id.as_deref(),
+                existing_index,
+                delta_bytes,
+            ) {
                 false
             } else {
                 if let Some(index) = existing_index {
@@ -200,6 +219,58 @@ impl StreamBuffer {
                         first_seq: seq,
                         event,
                     });
+                }
+                state.buffered_bytes = state.buffered_bytes.saturating_add(delta_bytes);
+                true
+            }
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Push a stream delta directly, coalescing into an existing
+    /// `(agent_id, operation_id)` entry in-place without calling `next_seq()`
+    /// or invoking `build_event`. Only allocates a sequence number and event
+    /// when a new entry is inserted (and the delta is not dropped due to cap).
+    pub(super) fn push_delta<F>(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        operation_id: &str,
+        delta: &str,
+        build_event: F,
+    ) where
+        F: FnOnce() -> AgentCollaborationEvent,
+    {
+        let delta_bytes = delta.len();
+        let should_notify = {
+            let mut state = self.state.lock();
+            let existing_index = state.entries.iter().position(|entry| {
+                entry.event.agent_id.as_deref() == Some(agent_id)
+                    && entry.event.operation_id.as_deref() == Some(operation_id)
+            });
+            if self.check_overflow_and_record_drop(
+                &mut state,
+                run_id,
+                Some(agent_id),
+                existing_index,
+                delta_bytes,
+            ) {
+                false
+            } else {
+                if let Some(index) = existing_index {
+                    if !delta.is_empty() {
+                        state.entries[index]
+                            .event
+                            .content
+                            .get_or_insert_with(String::new)
+                            .push_str(delta);
+                    }
+                } else {
+                    let first_seq = self.next_seq();
+                    let event = build_event();
+                    state.entries.push(StreamEntry { first_seq, event });
                 }
                 state.buffered_bytes = state.buffered_bytes.saturating_add(delta_bytes);
                 true
@@ -258,6 +329,11 @@ impl StreamBuffer {
     #[cfg(test)]
     pub(super) fn buffered_bytes(&self) -> usize {
         self.state.lock().buffered_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::SeqCst)
     }
 }
 
@@ -473,5 +549,217 @@ mod tests {
         assert_eq!(flushed_after.len(), 1);
         assert_eq!(flushed_after[0].agent_id.as_deref(), Some("peer-b"));
         assert_eq!(flushed_after[0].content.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn push_delta_coalesces_in_place_and_consumes_single_seq_and_build() {
+        let buffer = StreamBuffer::new(MAX_STREAM_BUFFER_BYTES);
+        let mut build_calls = 0usize;
+
+        for chunk in ["hel", "lo ", "", "world", "!"] {
+            buffer.push_delta("run-coalesce", "agent-1", "stream:agent-1:0", chunk, || {
+                build_calls += 1;
+                let mut event = AgentCollaborationEvent::new("run-coalesce", "agent-stream");
+                event.agent_id = Some("agent-1".to_owned());
+                event.operation_id = Some("stream:agent-1:0".to_owned());
+                event.content = Some(chunk.to_owned());
+                event
+            });
+        }
+
+        assert_eq!(build_calls, 1);
+        assert_eq!(buffer.current_seq(), 1);
+        assert_eq!(buffer.buffered_bytes(), "hello world!".len());
+
+        let drained = buffer.take_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].content.as_deref(), Some("hello world!"));
+        assert_eq!(buffer.buffered_bytes(), 0);
+
+        // After draining, a subsequent delta misses and allocates a fresh seq + event.
+        buffer.push_delta(
+            "run-coalesce",
+            "agent-1",
+            "stream:agent-1:0",
+            "next",
+            || {
+                build_calls += 1;
+                let mut event = AgentCollaborationEvent::new("run-coalesce", "agent-stream");
+                event.agent_id = Some("agent-1".to_owned());
+                event.operation_id = Some("stream:agent-1:0".to_owned());
+                event.content = Some("next".to_owned());
+                event
+            },
+        );
+        assert_eq!(build_calls, 2);
+        assert_eq!(buffer.current_seq(), 2);
+        let drained_next = buffer.take_all();
+        assert_eq!(drained_next.len(), 1);
+        assert_eq!(drained_next[0].content.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn push_delta_empty_initial_delta_still_inserts_and_coalesces_subsequent() {
+        let buffer = StreamBuffer::new(MAX_STREAM_BUFFER_BYTES);
+        let mut build_calls = 0usize;
+
+        buffer.push_delta("run-empty", "agent-1", "stream:agent-1:0", "", || {
+            build_calls += 1;
+            let mut event = AgentCollaborationEvent::new("run-empty", "agent-stream");
+            event.agent_id = Some("agent-1".to_owned());
+            event.operation_id = Some("stream:agent-1:0".to_owned());
+            event.content = Some(String::new());
+            event
+        });
+        assert_eq!(build_calls, 1);
+        assert_eq!(buffer.current_seq(), 1);
+        assert_eq!(buffer.buffered_bytes(), 0);
+
+        buffer.push_delta("run-empty", "agent-1", "stream:agent-1:0", "abc", || {
+            build_calls += 1;
+            unreachable!("coalesced hit must not invoke build_event");
+        });
+        assert_eq!(build_calls, 1);
+        assert_eq!(buffer.current_seq(), 1);
+        assert_eq!(buffer.buffered_bytes(), 3);
+
+        let drained = buffer.take_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].content.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn push_delta_enforces_fair_quota_and_global_cap_without_allocating_on_drop() {
+        let buffer = StreamBuffer::new(MAX_STREAM_BUFFER_BYTES);
+        buffer.set_active_peers(MAX_PARALLEL_CONCURRENCY);
+
+        let mut build_calls = 0usize;
+        let chunk = "f".repeat(1024);
+        // Flooding peer pushes 64 KiB, well above its 16 KiB fair share.
+        for _ in 0..64 {
+            buffer.push_delta(
+                "run-quota-delta",
+                "peer-flood",
+                "stream:peer-flood:0",
+                &chunk,
+                || {
+                    build_calls += 1;
+                    let mut event = AgentCollaborationEvent::new("run-quota-delta", "agent-stream");
+                    event.agent_id = Some("peer-flood".to_owned());
+                    event.operation_id = Some("stream:peer-flood:0".to_owned());
+                    event.content = Some(chunk.clone());
+                    event
+                },
+            );
+        }
+        assert!(buffer.state.lock().warned_drop);
+
+        // Three sibling peers each push 16 KiB to fill the full 64 KiB global cap.
+        let sibling_chunk = "s".repeat(1024);
+        for peer in ["peer-b", "peer-c", "peer-d"] {
+            let op_id = format!("stream:{peer}:0");
+            for _ in 0..16 {
+                buffer.push_delta("run-quota-delta", peer, &op_id, &sibling_chunk, || {
+                    build_calls += 1;
+                    let mut event = AgentCollaborationEvent::new("run-quota-delta", "agent-stream");
+                    event.agent_id = Some(peer.to_owned());
+                    event.operation_id = Some(op_id.clone());
+                    event.content = Some(sibling_chunk.clone());
+                    event
+                });
+            }
+        }
+
+        // A fifth peer arriving when the global 64 KiB cap is full is dropped without
+        // invoking build_event or next_seq.
+        let seq_before_global_drop = buffer.current_seq();
+        buffer.push_delta(
+            "run-quota-delta",
+            "peer-e",
+            "stream:peer-e:0",
+            "over",
+            || {
+                unreachable!("overflowing miss must not invoke build_event");
+            },
+        );
+        assert_eq!(buffer.current_seq(), seq_before_global_drop);
+
+        // Only 4 entries were created across all 113 pushes -> 4 builds & 4 seqs.
+        assert_eq!(build_calls, 4);
+        assert_eq!(buffer.current_seq(), 4);
+        assert_eq!(buffer.dropped_chars(), 48 * 1024 + "over".len());
+        assert_eq!(buffer.buffered_bytes(), MAX_STREAM_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn push_delta_preserves_causal_take_before_ordering() {
+        let buffer = StreamBuffer::new(MAX_STREAM_BUFFER_BYTES);
+        buffer.set_active_peers(2);
+
+        buffer.push_delta("run-order-delta", "peer-a", "stream:peer-a:0", "be", || {
+            let mut event = AgentCollaborationEvent::new("run-order-delta", "agent-stream");
+            event.agent_id = Some("peer-a".to_owned());
+            event.operation_id = Some("stream:peer-a:0".to_owned());
+            event.content = Some("be".to_owned());
+            event
+        });
+        buffer.push_delta(
+            "run-order-delta",
+            "peer-a",
+            "stream:peer-a:0",
+            "fore",
+            || {
+                unreachable!("coalesced hit must not invoke build_event");
+            },
+        );
+
+        let control_seq = buffer.next_seq();
+        assert_eq!(control_seq, 1);
+
+        buffer.push_delta("run-order-delta", "peer-b", "stream:peer-b:0", "af", || {
+            let mut event = AgentCollaborationEvent::new("run-order-delta", "agent-stream");
+            event.agent_id = Some("peer-b".to_owned());
+            event.operation_id = Some("stream:peer-b:0".to_owned());
+            event.content = Some("af".to_owned());
+            event
+        });
+        buffer.push_delta(
+            "run-order-delta",
+            "peer-b",
+            "stream:peer-b:0",
+            "ter",
+            || {
+                unreachable!("coalesced hit must not invoke build_event");
+            },
+        );
+
+        let flushed_before = buffer.take_before(control_seq);
+        assert_eq!(flushed_before.len(), 1);
+        assert_eq!(flushed_before[0].agent_id.as_deref(), Some("peer-a"));
+        assert_eq!(flushed_before[0].content.as_deref(), Some("before"));
+        assert_eq!(buffer.buffered_bytes(), "after".len());
+
+        // Subsequent delta for peer-a after take_before gets a new seq after control_seq.
+        buffer.push_delta(
+            "run-order-delta",
+            "peer-a",
+            "stream:peer-a:0",
+            "tail",
+            || {
+                let mut event = AgentCollaborationEvent::new("run-order-delta", "agent-stream");
+                event.agent_id = Some("peer-a".to_owned());
+                event.operation_id = Some("stream:peer-a:0".to_owned());
+                event.content = Some("tail".to_owned());
+                event
+            },
+        );
+        assert_eq!(buffer.current_seq(), 4);
+
+        let flushed_after = buffer.take_all();
+        assert_eq!(flushed_after.len(), 2);
+        assert_eq!(flushed_after[0].agent_id.as_deref(), Some("peer-b"));
+        assert_eq!(flushed_after[0].content.as_deref(), Some("after"));
+        assert_eq!(flushed_after[1].agent_id.as_deref(), Some("peer-a"));
+        assert_eq!(flushed_after[1].content.as_deref(), Some("tail"));
     }
 }

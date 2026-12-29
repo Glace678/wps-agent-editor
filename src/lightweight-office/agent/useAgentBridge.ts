@@ -13,13 +13,19 @@ import {
   useAgentStore,
   type DocumentProposalDecision,
 } from '@/stores/agent.store'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import type {
   AgentEditPolicy,
   DocumentEditProposal,
   DocumentProposalStatus,
 } from '@/types/agent'
-import type { DocumentEvent, DocumentOperationPreview } from '@/types/document'
+import type {
+  DocumentEvent,
+  DocumentOperationPreview,
+  DocumentOperationResult,
+  ExecutionLedger,
+  FileExecutionEntry,
+} from '@/types/document'
 import { documentBridge } from './document-bridge'
 import { estimatePayloadBytes, type SettledCacheStats } from './live-operation-queue'
 
@@ -46,8 +52,11 @@ export interface AgentCommandHandlerDeps {
     extra?: Partial<DocumentEvent>,
   ) => void
   getDocumentRevision?: () => number
+  getDocumentGeneration?: () => number
   isTargetSelected?: (filePath: string) => boolean
   getCurrentFilePath?: () => string | null
+  isRunCancelled?: (runId?: string) => boolean
+  isOperationCancelled?: (operationId?: string) => boolean
   maxCachedRequests?: number
   maxCachedBytes?: number
   maxEntryBytes?: number
@@ -81,13 +90,95 @@ function classifyExecutionOutcome(result: unknown): { status: DocumentProposalSt
     return { status: 'rejected' }
   }
   if (record.success === false) {
-    const err = typeof record.error === 'string' ? record.error : undefined
-    if (err && /revision conflict/i.test(err)) {
+    const errorCode = typeof record.errorCode === 'string' ? record.errorCode : undefined
+    const err = typeof record.error === 'string' ? record.error : errorCode
+    if (errorCode === 'REVISION_CONFLICT' || (err && /revision conflict/i.test(err))) {
       return { status: 'conflict', error: err }
     }
     return { status: 'failed', error: err }
   }
   return { status: 'applied' }
+}
+
+export function createExecutionLedger(runId: string): ExecutionLedger {
+  return {
+    runId,
+    partialSuccess: false,
+    entries: [],
+  }
+}
+
+export function recomputeLedgerPartialSuccess(ledger: ExecutionLedger): ExecutionLedger {
+  const hasApplied = ledger.entries.some(
+    (entry) => entry.role === 'write_target' && entry.status === 'applied',
+  )
+  const hasFailedOrSkipped = ledger.entries.some(
+    (entry) =>
+      entry.role === 'write_target'
+      && (entry.status === 'failed' || entry.status === 'skipped'),
+  )
+  ledger.partialSuccess = hasApplied && hasFailedOrSkipped
+  return ledger
+}
+
+export function recordLedgerEntry(
+  ledger: ExecutionLedger,
+  entry: Omit<FileExecutionEntry, 'pathKey'> & { pathKey?: string },
+): FileExecutionEntry {
+  const normalized: FileExecutionEntry = {
+    ...entry,
+    pathKey: entry.pathKey ?? pathKey(entry.path),
+  }
+  ledger.entries.push(normalized)
+  recomputeLedgerPartialSuccess(ledger)
+  return normalized
+}
+
+export interface RollbackLedgerFileDeps {
+  rollbackActiveTab?: (rollbackToken: string) => DocumentOperationResult | Promise<DocumentOperationResult>
+  restoreInactiveFile?: (filePath: string, versionId: string) => Promise<{ success: boolean; error?: string }>
+  getCurrentFilePath?: () => string | null
+}
+
+/**
+ * Rolls back a single `applied` entry in an `ExecutionLedger` using either the
+ * active-tab bridge rollback token or the inactive-file `HistoryStore` snapshot
+ * restore callback, updating the entry status to `rolled_back` on success.
+ */
+export async function rollbackLedgerFile(
+  ledger: ExecutionLedger,
+  targetPath: string,
+  deps: RollbackLedgerFileDeps = {},
+): Promise<{ success: boolean; error?: string }> {
+  const targetKey = pathKey(targetPath)
+  const entry = ledger.entries.find(
+    (item) => item.role === 'write_target' && item.status === 'applied' && item.pathKey === targetKey,
+  )
+  if (!entry || !entry.rollbackToken) {
+    return { success: false, error: 'NO_ROLLBACK_TOKEN_FOR_TARGET' }
+  }
+  const currentFile = deps.getCurrentFilePath ? deps.getCurrentFilePath() : documentBridge.getState().filePath
+  const isActiveTab = Boolean(currentFile && isSamePath(currentFile, entry.path))
+  if (isActiveTab && entry.rollbackToken.startsWith('bridge-rb-')) {
+    const rollbackFn = deps.rollbackActiveTab ?? ((token: string) => documentBridge.rollbackOperation(token))
+    const result = await rollbackFn(entry.rollbackToken)
+    if (!result.success) {
+      return { success: false, error: result.error ?? 'ACTIVE_TAB_ROLLBACK_FAILED' }
+    }
+    entry.status = 'rolled_back'
+    recomputeLedgerPartialSuccess(ledger)
+    return { success: true }
+  }
+  if (!deps.restoreInactiveFile) {
+    return { success: false, error: 'INACTIVE_FILE_RESTORE_UNAVAILABLE' }
+  }
+  const restored = await deps.restoreInactiveFile(entry.path, entry.rollbackToken)
+  if (!restored.success) {
+    return { success: false, error: restored.error ?? 'INACTIVE_FILE_RESTORE_FAILED' }
+  }
+  entry.status = 'rolled_back'
+  recomputeLedgerPartialSuccess(ledger)
+  return { success: true }
 }
 
 function buildFallbackPreview(
@@ -175,17 +266,22 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     }
   }
 
+  const getDocumentGeneration = deps.getDocumentGeneration ?? (() => documentBridge.getDocumentGeneration())
+  const isRunCancelled = deps.isRunCancelled ?? ((runId?: string) => documentBridge.isRunCancelled(runId))
+  const isOperationCancelled = deps.isOperationCancelled ?? ((operationId?: string) => documentBridge.isOperationCancelled(operationId))
+
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
   ): Promise<unknown> => {
-    // Always exempt read-only inspection from confirmation gating.
-    if (command.action === 'readDocument') {
+    if (command.action === 'readDocument' || command.action === 'locateDocument') {
       return deps.execute(command)
     }
 
     const operationId = command.operationId ?? crypto.randomUUID()
     const normalizedCommand = { ...command, operationId }
     const policy = deps.getEditPolicy?.() ?? 'auto-apply'
+    const initialFilePath = deps.getCurrentFilePath?.() ?? null
+    const initialGeneration = getDocumentGeneration()
 
     let preview: DocumentOperationPreview | null = null
     if (deps.preview) {
@@ -219,16 +315,55 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       return result
     }
 
+    if (isRunCancelled(normalizedCommand.runId)) {
+      return {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId,
+        error: 'AGENT_RUN_CANCELLED',
+      }
+    }
+    if (isOperationCancelled(operationId)) {
+      return {
+        success: false,
+        changed: false,
+        cancelled: true,
+        operationId,
+        error: 'AGENT_OPERATION_CANCELLED',
+      }
+    }
+
+    const currentGeneration = getDocumentGeneration()
+    const currentFilePath = deps.getCurrentFilePath?.() ?? null
+    const pathChanged = (initialFilePath === null) !== (currentFilePath === null)
+      || (initialFilePath !== null && currentFilePath !== null && !isSamePath(initialFilePath, currentFilePath))
+    const targetFilePath = preview?.filePath ?? initialFilePath
+    const targetUnselected = Boolean(
+      targetFilePath
+      && (
+        (deps.isTargetSelected && !deps.isTargetSelected(targetFilePath))
+        || (currentFilePath !== null && !isSamePath(targetFilePath, currentFilePath))
+      ),
+    )
+    if (currentGeneration !== initialGeneration || pathChanged || targetUnselected) {
+      return {
+        success: false,
+        changed: false,
+        stale: true,
+        operationId,
+        error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+
     const effectivePreview = preview
       ?? buildFallbackPreview(
         normalizedCommand,
-        deps.getCurrentFilePath?.() ?? null,
+        currentFilePath,
         deps.getDocumentRevision?.(),
       )
     const baseRevision = effectivePreview.baseRevision ?? deps.getDocumentRevision?.()
-    const targetFilePath = effectivePreview.filePath ?? deps.getCurrentFilePath?.() ?? null
 
-    // Register decision waiter BEFORE emitting events so fast/synchronous decisions never race.
     const decisionPromise = deps.waitForProposalDecision(operationId)
     const createdAt = Date.now()
 
@@ -242,10 +377,65 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       status: 'pending',
       preview: effectivePreview,
       target: effectivePreview.target,
+      ...(effectivePreview.canApply === false && effectivePreview.error
+        ? { error: effectivePreview.error }
+        : {}),
       createdAt,
       updatedAt: createdAt,
     })
 
+    return await finishConfirmGate(normalizedCommand, operationId, effectivePreview, baseRevision, targetFilePath, decisionPromise)
+  }
+
+  const executeApprovedProposal = async (
+    normalizedCommand: Parameters<typeof documentBridge.execute>[0],
+    operationId: string,
+    baseRevision: number | undefined,
+  ): Promise<unknown> => {
+    if (baseRevision !== undefined && deps.getDocumentRevision) {
+      const currentRevision = deps.getDocumentRevision()
+      if (currentRevision !== baseRevision) {
+        const message = `Document revision conflict: expected ${baseRevision}, current ${currentRevision}`
+        deps.emitDocumentEvent?.('conflict', normalizedCommand, {
+          baseRevision,
+          revision: currentRevision,
+          message,
+        })
+        deps.onProposalStatusChange?.(operationId, 'conflict', {
+          updatedAt: Date.now(),
+          error: message,
+        })
+        return {
+          success: false,
+          changed: false,
+          operationId,
+          revision: currentRevision,
+          error: message,
+        }
+      }
+    }
+
+    deps.onProposalStatusChange?.(operationId, 'applying', { updatedAt: Date.now() })
+    const result = await deps.execute({
+      ...normalizedCommand,
+      ...(baseRevision !== undefined ? { baseRevision } : {}),
+    })
+    const outcome = classifyExecutionOutcome(result)
+    deps.onProposalStatusChange?.(operationId, outcome.status, {
+      updatedAt: Date.now(),
+      ...(outcome.error ? { error: outcome.error } : {}),
+    })
+    return result
+  }
+
+  const finishConfirmGate = async (
+    normalizedCommand: Parameters<typeof documentBridge.execute>[0],
+    operationId: string,
+    effectivePreview: DocumentOperationPreview,
+    baseRevision: number | undefined,
+    targetFilePath: string | null,
+    decisionPromise: Promise<DocumentProposalDecision>,
+  ): Promise<unknown> => {
     deps.emitDocumentEvent?.('approval-required', normalizedCommand, {
       baseRevision,
       message: effectivePreview.summary,
@@ -258,7 +448,6 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
 
     const decision = await decisionPromise
 
-    // Immediately notify Rust runtime to resume timeout accounting before executing or returning.
     deps.emitDocumentEvent?.('run-paused', normalizedCommand, {
       baseRevision,
       phase: 'resumed',
@@ -303,7 +492,15 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       }
     }
 
-    // Re-validate target file selection and revision before applying an approved edit.
+    return await applyApprovedProposal(normalizedCommand, operationId, targetFilePath, baseRevision)
+  }
+
+  const applyApprovedProposal = async (
+    normalizedCommand: Parameters<typeof documentBridge.execute>[0],
+    operationId: string,
+    targetFilePath: string | null,
+    baseRevision: number | undefined,
+  ): Promise<unknown> => {
     const currentFile = deps.getCurrentFilePath?.() ?? null
     if (
       targetFilePath
@@ -324,41 +521,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
         error: 'STALE_DOCUMENT_TARGET',
       }
     }
-
-    if (baseRevision !== undefined && deps.getDocumentRevision) {
-      const currentRevision = deps.getDocumentRevision()
-      if (currentRevision !== baseRevision) {
-        const message = `Document revision conflict: expected ${baseRevision}, current ${currentRevision}`
-        deps.emitDocumentEvent?.('conflict', normalizedCommand, {
-          baseRevision,
-          revision: currentRevision,
-          message,
-        })
-        deps.onProposalStatusChange?.(operationId, 'conflict', {
-          updatedAt: Date.now(),
-          error: message,
-        })
-        return {
-          success: false,
-          changed: false,
-          operationId,
-          revision: currentRevision,
-          error: message,
-        }
-      }
-    }
-
-    deps.onProposalStatusChange?.(operationId, 'applying', { updatedAt: Date.now() })
-    const result = await deps.execute({
-      ...normalizedCommand,
-      ...(baseRevision !== undefined ? { baseRevision } : {}),
-    })
-    const outcome = classifyExecutionOutcome(result)
-    deps.onProposalStatusChange?.(operationId, outcome.status, {
-      updatedAt: Date.now(),
-      ...(outcome.error ? { error: outcome.error } : {}),
-    })
-    return result
+    return await executeApprovedProposal(normalizedCommand, operationId, baseRevision)
   }
 
   const handler = async (payload: AgentCommandPayload): Promise<void> => {
@@ -465,8 +628,11 @@ export function useAgentBridge() {
       waitForProposalDecision: (proposalId) => registerDocumentProposalWaiter(proposalId),
       emitDocumentEvent: (type, command, extra) => documentBridge.emitEvent(type, command, extra),
       getDocumentRevision: () => documentBridge.getState().revision,
+      getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
       isTargetSelected,
       getCurrentFilePath: () => documentBridge.getState().filePath,
+      isRunCancelled: (runId) => documentBridge.isRunCancelled(runId),
+      isOperationCancelled: (operationId) => documentBridge.isOperationCancelled(operationId),
     })
     const unregisterCache = registerCacheEvictionParticipant({
       id: 'agentBridgeCommandHandler',
@@ -476,6 +642,9 @@ export function useAgentBridge() {
     const unsubscribeIdentityReset = documentBridge.subscribeIdentityReset(() => {
       handleCommand.clear()
       useAgentStore.getState().invalidatePendingDocumentProposals('stale')
+    })
+    const unsubscribeRunEnd = documentBridge.subscribeRunEnd((runId) => {
+      useAgentStore.getState().cancelDocumentProposalsForRun(runId)
     })
     const unsubscribeEditorFile = useEditorStore.subscribe((state, prevState) => {
       if (state.currentFile === prevState.currentFile) return
@@ -499,7 +668,7 @@ export function useAgentBridge() {
     })
     const unsubscribeEvents = documentBridge.subscribeDocumentEvents((event) => {
       if (!event.runId) return
-      void desktopApi.agents.sendDocumentEvent(event).catch((error: unknown) => {
+      void desktopApi.agents.sendDocumentEvent({ ...event, runId: event.runId }).catch((error: unknown) => {
         console.warn('[AgentBridge] Failed to forward document event:', error)
       })
     })
@@ -508,6 +677,7 @@ export function useAgentBridge() {
       handleCommand.clear()
       useAgentStore.getState().invalidatePendingDocumentProposals('cancelled')
       unsubscribeIdentityReset()
+      unsubscribeRunEnd()
       unsubscribeEditorFile()
       unsubscribeCommand?.()
       unsubscribeCancel?.()
