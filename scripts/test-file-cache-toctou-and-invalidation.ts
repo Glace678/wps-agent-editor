@@ -541,7 +541,7 @@ function testSourceGuardsAndNoCircularImports(): void {
   )
 
   const pdfSaveSrc = readSource('src/lightweight-office/editors/use-pdf-save.ts')
-  assert.match(pdfSaveSrc, /saveFileBuffer\(target\.path,\s*result\.data\)/)
+  assert.match(pdfSaveSrc, /saveFileBuffer\(\s*(?:target\.path|writeTargetPath),\s*result\.data\b/)
   assert.doesNotMatch(
     pdfSaveSrc,
     /desktopApi\.documents\.saveBinary\(/,
