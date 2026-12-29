@@ -326,6 +326,118 @@ function runSuite(label, core) {
     assert.equal(data[5][3].ct.fa, '0.00%')
     assert.equal(data[5][3].m, '12.50%')
   })
+
+  test(`[${label}] updateDropCell 4-direction interdependent & cross-sheet formulas match full recalc and undo/redo snapshots`, () => {
+    const ctx = makeContext(core, 10, 10)
+    const sheet1Data = ctx.luckysheetfile[0].data
+    const sheet2Data = Array.from({ length: 10 }, (_, r) =>
+      Array.from({ length: 10 }, (__, c) => ({ v: (r + 1) * 100 + c, m: String((r + 1) * 100 + c), ct: { fa: 'General', t: 'n' } })),
+    )
+    ctx.luckysheetfile.push({
+      id: 'sheet-2',
+      name: 'RefSheet',
+      status: 0,
+      order: 1,
+      row: 10,
+      column: 10,
+      data: sheet2Data,
+      calcChain: [],
+      config: {},
+    })
+
+    const assertMatchesFullRecalc = (stepName) => {
+      const actualValues = sheet1Data.map((row) => row.map((cell) => (cell ? cell.v : undefined)))
+      const cloneCtx = makeContext(core, 10, 10)
+      cloneCtx.luckysheetfile[0].data = structuredClone(sheet1Data)
+      cloneCtx.luckysheetfile[0].calcChain = structuredClone(ctx.luckysheetfile[0].calcChain)
+      cloneCtx.luckysheetfile.push({
+        id: 'sheet-2',
+        name: 'RefSheet',
+        status: 0,
+        order: 1,
+        row: 10,
+        column: 10,
+        data: structuredClone(sheet2Data),
+        calcChain: [],
+        config: {},
+      })
+      core.execFunctionGroup(cloneCtx, undefined, undefined, undefined, undefined, cloneCtx.luckysheetfile[0].data, true)
+      core.groupValuesRefresh(cloneCtx)
+      const refValues = cloneCtx.luckysheetfile[0].data.map((row) => row.map((cell) => (cell ? cell.v : undefined)))
+      assert.deepEqual(actualValues, refValues, `${label}: ${stepName} must match full recalc`)
+    }
+
+    // Seed inputs + interdependent formulas referencing RefSheet
+    sheet1Data[0][0] = { v: 10, m: '10', ct: { fa: 'General', t: 'n' } }
+    core.updateCell(ctx, 0, 1, null, '=A1+RefSheet!A1')
+    core.updateCell(ctx, 1, 0, null, '=B1+5')
+
+    const snapshotBeforeDown = {
+      data: structuredClone(sheet1Data),
+      calcChain: structuredClone(ctx.luckysheetfile[0].calcChain),
+    }
+
+    // 1. Drag DOWN interdependent chain across B2:B5
+    for (let r = 1; r <= 4; r += 1) {
+      sheet1Data[r][0] = { v: (r + 1) * 10, m: String((r + 1) * 10), ct: { fa: 'General', t: 'n' } }
+    }
+    core.updateCell(ctx, 0, 2, null, '=B1*2')
+    core.dropCellCache.direction = 'down'
+    core.dropCellCache.copyRange = { row: [0, 0], column: [1, 2] }
+    core.dropCellCache.applyRange = { row: [1, 4], column: [1, 2] }
+    core.dropCellCache.applyType = '0'
+    core.updateDropCell(ctx)
+    assertMatchesFullRecalc('drag-down interdependent + cross-sheet')
+
+    const snapshotAfterDown = {
+      data: structuredClone(sheet1Data),
+      calcChain: structuredClone(ctx.luckysheetfile[0].calcChain),
+    }
+
+    // 2. Drag UP from row 4 (B5:C5) into rows 1..3 (B2:C4)
+    core.dropCellCache.direction = 'up'
+    core.dropCellCache.copyRange = { row: [4, 4], column: [1, 2] }
+    core.dropCellCache.applyRange = { row: [1, 3], column: [1, 2] }
+    core.dropCellCache.applyType = '0'
+    core.updateDropCell(ctx)
+    assertMatchesFullRecalc('drag-up interdependent + cross-sheet')
+
+    // 3. Drag RIGHT across row 6 (D7:F7) from C7
+    for (let c = 2; c <= 6; c += 1) {
+      sheet1Data[5][c] = { v: c + 1, m: String(c + 1), ct: { fa: 'General', t: 'n' } }
+    }
+    core.updateCell(ctx, 6, 2, null, '=C6+RefSheet!C1')
+    core.dropCellCache.direction = 'right'
+    core.dropCellCache.copyRange = { row: [6, 6], column: [2, 2] }
+    core.dropCellCache.applyRange = { row: [6, 6], column: [3, 6] }
+    core.dropCellCache.applyType = '0'
+    core.updateDropCell(ctx)
+    assertMatchesFullRecalc('drag-right cross-sheet')
+
+    // 4. Drag LEFT across row 7 (C8:E8) from F8
+    core.updateCell(ctx, 7, 5, null, '=F7+RefSheet!F2')
+    core.dropCellCache.direction = 'left'
+    core.dropCellCache.copyRange = { row: [7, 7], column: [5, 5] }
+    core.dropCellCache.applyRange = { row: [7, 7], column: [2, 4] }
+    core.dropCellCache.applyType = '0'
+    core.updateDropCell(ctx)
+    assertMatchesFullRecalc('drag-left interdependent + cross-sheet')
+
+    // 5. Undo/Redo snapshot roundtrip: restoring snapshotBeforeDown then snapshotAfterDown stays exact
+    ctx.luckysheetfile[0].data = structuredClone(snapshotBeforeDown.data)
+    ctx.luckysheetfile[0].calcChain = structuredClone(snapshotBeforeDown.calcChain)
+    ctx.formulaCache.formulaCellInfoMap = {}
+    core.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, ctx.luckysheetfile[0].data, true)
+    core.groupValuesRefresh(ctx)
+    assert.equal(ctx.luckysheetfile[0].data[0][1].v, 110, `${label}: undo snapshot value`)
+
+    ctx.luckysheetfile[0].data = structuredClone(snapshotAfterDown.data)
+    ctx.luckysheetfile[0].calcChain = structuredClone(snapshotAfterDown.calcChain)
+    ctx.formulaCache.formulaCellInfoMap = {}
+    core.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, ctx.luckysheetfile[0].data, true)
+    core.groupValuesRefresh(ctx)
+    assert.equal(ctx.luckysheetfile[0].data[4][2].v, (50 + 500) * 2, `${label}: redo snapshot value`)
+  })
 }
 
 runSuite('ESM', coreEsm)

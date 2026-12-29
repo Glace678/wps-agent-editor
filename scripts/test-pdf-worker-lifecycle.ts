@@ -102,7 +102,7 @@ function pendingResult(dirty = false, annotations: PdfMutationResult['annotation
 function openedResult(): PdfOpenResult {
   return {
     ...pendingResult(),
-    encrypted: false, hasSignatures: false, canAnnotate: true, needsPassword: false,
+    encrypted: false, hasSignatures: false, canAnnotate: true, canEdit: true, canAssemble: true, canPrint: true, canCopy: true, needsPassword: false,
     pages: [{ index: 0, width: 300, height: 400 }],
   }
 }
@@ -581,7 +581,7 @@ async function productionWorkerRoundTrip(): Promise<void> {
 
     const locked = await deadline(client.open(lockedBytes), 'open password-protected PDF')
     assert.deepEqual(locked, {
-      needsPassword: true, encrypted: true, canAnnotate: false, hasSignatures: false,
+      needsPassword: true, encrypted: true, canAnnotate: false, canEdit: false, canAssemble: false, canPrint: false, canCopy: false, hasSignatures: false,
       pages: [], annotations: [], canUndo: false, canRedo: false, dirty: false,
     })
     await assert.rejects(deadline(client.extractText(), 'read locked PDF'), matchesCode('password-required'))
@@ -1129,7 +1129,7 @@ async function warmWorkerPoolAndFontLru(): Promise<void> {
   const w1 = WorkerPort.latest!
   const open1 = c1.open(new ArrayBuffer(8))
   w1.reply(w1.requests.at(-1)!, {
-    needsPassword: false, encrypted: false, canAnnotate: true, hasSignatures: false,
+    needsPassword: false, encrypted: false, canAnnotate: true, canEdit: true, canAssemble: true, canPrint: true, canCopy: true, hasSignatures: false,
     pages: [{ index: 0, width: 300, height: 400 }], annotations: [], canUndo: false, canRedo: false, dirty: false,
   })
   await open1

@@ -99,6 +99,11 @@ const mockMonacoModule = {
     create: (_host, options) => makeMockEditor(options.model),
     MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, GUTTER_LINE_NUMBERS: 3 },
   },
+  languages: {
+    register: () => {},
+    setMonarchTokensProvider: () => ({ dispose() {} }),
+    setLanguageConfiguration: () => ({ dispose() {} }),
+  },
   typescript: {
     ScriptTarget: { ESNext: 99 },
     ModuleKind: { ESNext: 99 },
@@ -128,8 +133,30 @@ Module._load = function patchedLoad(request, parent, isMain) {
   if (request.endsWith('.css')) {
     return {}
   }
-  if (request === 'monaco-editor') {
+  if (request === 'monaco-editor' || request === 'monaco-editor/editor/editor.api') {
     return mockMonacoModule
+  }
+  if (request === 'monaco-editor/languages/features/typescript/register') {
+    return mockMonacoModule.typescript
+  }
+  if (request === 'monaco-editor/languages/features/json/register') {
+    return mockMonacoModule.json
+  }
+  if (request === 'monaco-editor/languages/features/css/register') {
+    return mockMonacoModule.css
+  }
+  if (request === 'monaco-editor/languages/features/html/register') {
+    return mockMonacoModule.html
+  }
+  if (
+    request.startsWith('monaco-editor/features/')
+    || request.startsWith('monaco-editor/editor/contrib/')
+    || request.startsWith('monaco-editor/editor/common/services/')
+  ) {
+    return {}
+  }
+  if (request.startsWith('monaco-editor/languages/definitions/')) {
+    return { conf: {}, language: { tokenizer: {} } }
   }
   return originalLoad.call(this, request, parent, isMain)
 }

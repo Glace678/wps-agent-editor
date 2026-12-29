@@ -223,6 +223,109 @@ export async function pastePlainTextIntoWordEditor(
   return insertPlainTextWithAtomicFallback(activeEditor, rawText)
 }
 
+export const MAX_WORD_CLIPBOARD_IMAGE_BYTES = 25 * 1024 * 1024
+export const WORD_CLIPBOARD_IMAGE_REJECTED_EVENT = 'superdoc-clipboard-image-rejected'
+export const ALLOWED_WORD_CLIPBOARD_IMAGE_MIMES = new Set<string>([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+])
+
+export type WordClipboardImageRejectionReason = 'unsupported-type' | 'too-large'
+
+export interface WordClipboardImageRejectedDetail {
+  reason: WordClipboardImageRejectionReason
+  mimeType?: string
+  size?: number
+  maxBytes?: number
+}
+
+export const WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT =
+  '不支持粘贴该格式的图片（如 SVG），仅支持 PNG、JPEG、WebP 和 GIF 图片。'
+export const WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT =
+  '粘贴的图片超过 25 MiB 大小限制，已跳过插入。'
+export const WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT =
+  '检测到外部 HTML 中包含本地 file:/// 图片，受内容安全策略（CSP）限制无法直接加载，请单独复制图片或使用“插入图片”。'
+
+export function normalizeWordClipboardImageMime(rawType: string | undefined | null): string {
+  if (typeof rawType !== 'string') {
+    return ''
+  }
+  return rawType.split(';')[0].trim().toLowerCase()
+}
+
+export function formatWordClipboardImageRejectionHint(
+  reason: WordClipboardImageRejectionReason,
+): string {
+  if (reason === 'too-large') {
+    return WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT
+  }
+  return WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT
+}
+
+export function validateWordClipboardImages(images: readonly File[]): {
+  valid: File[]
+  rejectedReason: WordClipboardImageRejectionReason | null
+} {
+  const valid: File[] = []
+  let rejectedReason: WordClipboardImageRejectionReason | null = null
+  for (const image of images) {
+    const mimeType = normalizeWordClipboardImageMime(image.type)
+    if (!ALLOWED_WORD_CLIPBOARD_IMAGE_MIMES.has(mimeType)) {
+      if (rejectedReason === null) {
+        rejectedReason = 'unsupported-type'
+      }
+      continue
+    }
+    if (typeof image.size !== 'number' || image.size <= 0 || image.size > MAX_WORD_CLIPBOARD_IMAGE_BYTES) {
+      if (rejectedReason === null) {
+        rejectedReason = 'too-large'
+      }
+      continue
+    }
+    valid.push(image)
+  }
+  return { valid, rejectedReason }
+}
+
+const FILE_URI_IMG_SRC_RE = /<img\b[^>]*\bsrc\s*=\s*(?:["']\s*file:\/\/|file:\/\/)/i
+
+export function hasBlockedFileProtocolImageInHtml(html: string | null | undefined): boolean {
+  if (typeof html !== 'string' || html.length === 0) {
+    return false
+  }
+  return FILE_URI_IMG_SRC_RE.test(html)
+}
+
+export function getNativeClipboardBlockedHtmlImageHint(
+  clipboardData: DataTransfer | null | undefined,
+): string | null {
+  if (!clipboardData) {
+    return null
+  }
+  const html = clipboardData.getData('text/html')
+  if (!hasBlockedFileProtocolImageInHtml(html)) {
+    return null
+  }
+  const files = clipboardData.files
+  if (files && files.length > 0) {
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i]
+      const mimeType = normalizeWordClipboardImageMime(file?.type)
+      if (
+        file
+        && ALLOWED_WORD_CLIPBOARD_IMAGE_MIMES.has(mimeType)
+        && file.size > 0
+        && file.size <= MAX_WORD_CLIPBOARD_IMAGE_BYTES
+      ) {
+        return null
+      }
+    }
+  }
+  return WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT
+}
+
 export type WordRichPasteOutcome = 'inserted' | 'async-unconfirmed' | 'unhandled' | 'stale'
 
 export interface WordRichPasteEventOptions {
@@ -359,7 +462,13 @@ export async function executeWordMenuPasteFallback(
         }
       }
       if (!options.isCurrent()) return false
-      clipboardHadNonTextContent = Boolean(html || images.length > 0)
+      const { valid: validImages, rejectedReason } = validateWordClipboardImages(images)
+      const hasBlockedFileUriImage = validImages.length === 0 && hasBlockedFileProtocolImageInHtml(html)
+      if (rejectedReason !== null && validImages.length === 0 && !html && !text) {
+        notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+        return false
+      }
+      clipboardHadNonTextContent = Boolean(html || validImages.length > 0)
       if (clipboardHadNonTextContent) {
         const currentEditor = options.getEditor()
         const dom = currentEditor?.view?.dom
@@ -371,21 +480,34 @@ export async function executeWordMenuPasteFallback(
             dom,
             html,
             text,
-            images,
+            images: validImages,
             isCurrent: options.isCurrent,
             asyncSettleMs: options.asyncSettleMs,
             asyncPollMs: options.asyncPollMs,
           })
-          if (outcome === 'stale' || !options.isCurrent()) return false
+          if (outcome === 'stale' || !options.isCurrent()) {
+            return false
+          }
           if (outcome === 'inserted') {
             options.focusEditor(currentEditor)
+            if (rejectedReason !== null) {
+              notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+            } else if (hasBlockedFileUriImage) {
+              notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+            }
             return true
           }
           // When a rich paste listener called preventDefault() ('async-unconfirmed'),
           // never fall through to plain-text insertion even if text/plain is non-empty,
           // otherwise the late async rich insert will cause a double-write.
           if (outcome === 'async-unconfirmed' || !text) {
-            notifyHint(options.hint)
+            if (rejectedReason !== null) {
+              notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+            } else if (hasBlockedFileUriImage) {
+              notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+            } else {
+              notifyHint(options.hint)
+            }
             return false
           }
         }
