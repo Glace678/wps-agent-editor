@@ -3,7 +3,7 @@ import { PresentationFileSession } from '../src/lightweight-office/utils/present
 import { resolvePdfSaveTarget } from '../src/lightweight-office/pdf/pdf-save-target.ts'
 import { PresentationMotionController, extractPresentationSlideXml } from '../src/lightweight-office/editors/presentation-animation.ts'
 import { editableTextOnSlide } from '../src/lightweight-office/utils/presentation-editable-index.ts'
-import { bindNotepadPrintSnapshot } from '../src/lightweight-office/editors/text-editor/NotepadPrintSnapshot.tsx'
+import { createNotepadPrintController } from '../src/lightweight-office/editors/text-editor/notepad-print-controller.ts'
 import { pdfFitZoom } from '../src/lightweight-office/editors/pdf-view-layout.tsx'
 import { makeSlideshow } from '../tests/e2e/support/minimal-slideshow.ts'
 import { buildPresentationOutline } from '../src/lightweight-office/utils/presentation-outline.ts'
@@ -654,9 +654,10 @@ async function pdfConflictAndCopyStayInTheirOriginalDocument() {
   current = true
   const direct=resolvePdfSaveTarget(options);released(file);assert.deepEqual(await direct,{action:'write',path:'a.pdf'})
   const reload=resolvePdfSaveTarget(options);released({...file,size:50});assert.deepEqual(await reload,{action:'reload'})
-  let releasePicker
-  const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>new Promise(r=>{releasePicker=r})})
-  current=false;releasePicker('outdated.pdf');assert.deepEqual(await lateDialog,{action:'stale'})
+  let releasePicker, pickerStarted
+  const pickerReady = new Promise(r => { pickerStarted = r })
+  const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>{pickerStarted();return new Promise(r=>{releasePicker=r})}})
+  await pickerReady; current=false; releasePicker('outdated.pdf'); assert.deepEqual(await lateDialog,{action:'stale'})
   current=true
   assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true}), {action:'write',path:'copy.pdf'})
   assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true,chooseCopy:async()=>null}), {action:'cancelled'})
@@ -730,16 +731,49 @@ async function editHitsLeaveOffscreenSlidesLazy() {
   }
 }
 function printingAndFittingReadOnlyTheLiveSurface() {
-  const dom = new JSDOM('<pre></pre>'), el=dom.window.document.querySelector('pre')
+  const dom = new JSDOM('<!doctype html><html><body><div id="root">app</div></body></html>')
+  const prior = ['window', 'document'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)])
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document })
   try {
-    let draft='a', reads=0
-    const dispose=bindNotepadPrintSnapshot(dom.window,el,()=>{reads++;return draft})
-    draft='x'.repeat(120000)+'\r\nlatest'
-    assert.equal(el.textContent,'');assert.equal(reads,0)
-    dom.window.dispatchEvent(new dom.window.Event('beforeprint'));assert.equal(el.textContent,draft)
-    dom.window.dispatchEvent(new dom.window.Event('afterprint'));assert.equal(el.textContent,'');assert.equal(reads,1)
-    dispose();dom.window.dispatchEvent(new dom.window.Event('beforeprint'));assert.equal(reads,1)
-  } finally { dom.window.close() }
+    let draft = 'a', reads = 0
+    const controller = createNotepadPrintController({
+      getSnapshot: () => {
+        reads += 1
+        return {
+          text: draft,
+          lineEnding: 'crlf',
+          pageSetup: {
+            size: 'A4',
+            orientation: 'portrait',
+            margins: { top: 20, right: 20, bottom: 20, left: 20 },
+            header: '&f',
+            footer: 'Page &p',
+          },
+          displayName: 'notes.txt',
+        }
+      },
+    })
+    draft = 'x'.repeat(120000) + '\nlatest'
+    assert.equal(dom.window.document.querySelector('pre.notepad-print-document'), null)
+    assert.equal(reads, 0)
+    dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+    assert.equal(
+      dom.window.document.querySelector('pre.notepad-print-document')?.textContent,
+      'x'.repeat(120000) + '\r\nlatest',
+    )
+    dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+    assert.equal(dom.window.document.querySelector('pre.notepad-print-document'), null)
+    assert.equal(reads, 1)
+    controller.dispose()
+    dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+    assert.equal(reads, 1)
+  } finally {
+    for (const [k, desc] of prior) {
+      if (desc) Object.defineProperty(globalThis, k, desc)
+      else delete globalThis[k]
+    }
+    dom.window.close()
+  }
   const portrait={index:0,width:600,height:1000}, landscape={index:1,width:1000,height:600}
   const fit=(page,height,rotation=0,mode='page',layout='single')=>pdfFitZoom(mode,layout,rotation,page,900,height)
   assert.ok(fit(portrait,400)<fit(portrait,700));assert.ok(fit(portrait,700)<fit(landscape,700))
@@ -797,6 +831,52 @@ await (async function presentationNamespacePrefixAndDirectTableRows() {
     else delete globalThis.DOMParser
     if (prevRow) Object.defineProperty(globalThis, 'HTMLTableRowElement', prevRow)
     else delete globalThis.HTMLTableRowElement
+    dom.window.close()
+  }
+})()
+await (async function editableTextOnSlideKeepsNormalShapeSharingFooterId() {
+  const dom = new JSDOM('<main/>')
+  const names = ['DOMParser', 'XMLSerializer', 'HTMLElement', 'Element', 'Node']
+  const prior = new Map(names.map((n) => [n, Object.getOwnPropertyDescriptor(globalThis, n)]))
+  try {
+    for (const name of names) {
+      Object.defineProperty(globalThis, name, { configurable: true, value: dom.window[name] })
+    }
+    const JSZip = (await import('jszip')).default
+    const { parseZip, buildPresentation } = await import('@aiden0z/pptx-renderer')
+    const zip = new JSZip()
+    zip.file(
+      '[Content_Types].xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>',
+    )
+    zip.file(
+      '_rels/.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>',
+    )
+    zip.file(
+      'ppt/presentation.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>',
+    )
+    zip.file(
+      'ppt/_rels/presentation.xml.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>',
+    )
+    zip.file(
+      'ppt/slides/slide1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="2" name="Footer"/><p:cNvSpPr/><p:nvPr><p:ph type="ftr"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="6000000"/><a:ext cx="3000000" cy="400000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Footer Text</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="2" name="Editable Box"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="500000" y="1000000"/><a:ext cx="4000000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Editable Body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+    )
+    const buf = await zip.generateAsync({ type: 'arraybuffer' })
+    const archive = await parseZip(buf)
+    const presentation = buildPresentation(archive, { lazySlides: true })
+    const rows = editableTextOnSlide(presentation, 0)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].nodeId, '2')
+    assert.equal(rows[0].text, 'Editable Body')
+  } finally {
+    for (const [k, desc] of prior) {
+      if (desc) Object.defineProperty(globalThis, k, desc)
+      else delete globalThis[k]
+    }
     dom.window.close()
   }
 })()

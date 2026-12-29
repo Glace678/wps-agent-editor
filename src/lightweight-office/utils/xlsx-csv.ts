@@ -1,7 +1,7 @@
 import type { Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, validCellCoord } from './xlsx-coordinates'
-import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
+import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-defaults'
 
 function decodeCsvBuffer(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer)
@@ -30,43 +30,54 @@ function decodeCsvBuffer(buffer: ArrayBuffer): string {
     }
     return new TextDecoder('utf-16le').decode(swapped)
   }
-  const offset = bytes.length >= 3
+  if (
+    bytes.length >= 3
     && bytes[0] === 0xef
     && bytes[1] === 0xbb
     && bytes[2] === 0xbf
-    ? 3
-    : 0
-  return new TextDecoder('utf-8').decode(bytes.subarray(offset))
+  ) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3))
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch (error) {
+    if (error instanceof TypeError) {
+      try {
+        return new TextDecoder('gb18030').decode(bytes)
+      } catch {
+        return new TextDecoder('utf-8').decode(bytes)
+      }
+    }
+    throw error
+  }
 }
 
 const CSV_DELIMITERS = [',', ';', '\t'] as const
 
-/** Collect up to `maxLines` physical lines while respecting quoted newlines. */
-function collectCsvSampleLines(text: string, maxLines: number): string[] {
+/** Collect up to `maxLines` physical lines while respecting quoted newlines, capped at `maxChars`. */
+export function collectCsvSampleLines(text: string, maxLines: number, maxChars = 65_536): string[] {
   const lines: string[] = []
-  let current = ''
+  const limit = Math.min(text.length, maxChars)
+  let start = 0
   let quoted = false
-  for (let index = 0; index < text.length && lines.length < maxLines; index++) {
+  let index = 0
+  for (; index < limit && lines.length < maxLines; index++) {
     const character = text[index]
     if (character === '"') {
-      if (quoted && text[index + 1] === '"') {
-        current += '""'
+      if (quoted && index + 1 < limit && text[index + 1] === '"') {
         index++
         continue
       }
       quoted = !quoted
-      current += character
       continue
     }
     if ((character === '\n' || character === '\r') && !quoted) {
-      if (character === '\r' && text[index + 1] === '\n') index++
-      lines.push(current)
-      current = ''
-      continue
+      lines.push(text.slice(start, index))
+      if (character === '\r' && index + 1 < limit && text[index + 1] === '\n') index++
+      start = index + 1
     }
-    current += character
   }
-  if (lines.length < maxLines) lines.push(current)
+  if (lines.length < maxLines) lines.push(text.slice(start, index))
   return lines
 }
 
@@ -205,18 +216,22 @@ export function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
   } satisfies Sheet]
 }
 
-/** F4: serialize the first sheet back to CSV (RFC 4180, comma delimiter,
- * CRLF). Only the first sheet is written, matching CSV's single-table model.
- * Display text (`m`) is preferred so formatted numbers/dates round-trip the
- * way the user sees them. */
+/** F4: serialize the active visible sheet back to CSV (RFC 4180, comma
+ * delimiter, CRLF, UTF-8 with BOM for non-empty output). Only one sheet is
+ * written, matching CSV's single-table model. Display text (`m`) is preferred
+ * so formatted numbers/dates round-trip the way the user sees them. */
 export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
-  const sheet = sheets[0]
+  const sheet =
+    sheets.find((candidate) => candidate.status === 1 && candidate.hide !== 1)
+    ?? sheets.find((candidate) => candidate.status === 1)
+    ?? sheets.find((candidate) => candidate.hide !== 1)
+    ?? sheets[0]
   if (!sheet) return new ArrayBuffer(0)
   const cells = authoredCells(sheet)
 
   let maxRow = -1
   let maxColumn = -1
-  const values = new Map<string, string>()
+  const rowsByIndex = new Map<number, Map<number, string>>()
   for (const entry of cells || []) {
     if (!validCellCoord(entry.r, entry.c)) continue
     let text = ''
@@ -231,10 +246,17 @@ export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
           .join('')
       }
     }
-    values.set(`${entry.r}_${entry.c}`, text)
-    maxRow = Math.max(maxRow, entry.r)
-    maxColumn = Math.max(maxColumn, entry.c)
+    let rowMap = rowsByIndex.get(entry.r)
+    if (!rowMap) {
+      rowMap = new Map<number, string>()
+      rowsByIndex.set(entry.r, rowMap)
+    }
+    rowMap.set(entry.c, text)
+    if (entry.r > maxRow) maxRow = entry.r
+    if (entry.c > maxColumn) maxColumn = entry.c
   }
+
+  if (maxRow < 0) return new ArrayBuffer(0)
 
   const escapeCsvField = (value: string): string => {
     if (/[",\r\n]/.test(value)) {
@@ -243,13 +265,27 @@ export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
     return value
   }
 
-  const lines: string[] = []
+  const emptyLine = maxColumn > 0 ? ','.repeat(maxColumn) : ''
+  const lines = new Array<string>(maxRow + 1)
   for (let row = 0; row <= maxRow; row += 1) {
-    const fields: string[] = []
-    for (let column = 0; column <= maxColumn; column += 1) {
-      fields.push(values.get(`${row}_${column}`) ?? '')
+    const rowMap = rowsByIndex.get(row)
+    if (!rowMap) {
+      lines[row] = emptyLine
+      continue
     }
-    lines.push(fields.map(escapeCsvField).join(','))
+    const fields = new Array<string>(maxColumn + 1).fill('')
+    for (const [column, value] of rowMap) {
+      if (value.length > 0) {
+        fields[column] = escapeCsvField(value)
+      }
+    }
+    lines[row] = fields.join(',')
   }
-  return asArrayBuffer(new TextEncoder().encode(lines.join('\r\n')))
+  const encoded = new TextEncoder().encode(lines.join('\r\n'))
+  const withBom = new Uint8Array(3 + encoded.length)
+  withBom[0] = 0xef
+  withBom[1] = 0xbb
+  withBom[2] = 0xbf
+  withBom.set(encoded, 3)
+  return asArrayBuffer(withBom)
 }
