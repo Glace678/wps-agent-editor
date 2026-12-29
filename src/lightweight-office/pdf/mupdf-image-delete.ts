@@ -7,6 +7,18 @@ type Matrix = [number, number, number, number, number, number]
 type Rect = [number, number, number, number]
 
 const IDENTITY_MATRIX: Matrix = [1, 0, 0, 1, 0, 0]
+const EMPTY_RECT: Rect = [0, 0, 0, 0]
+const MAX_FORM_DEPTH = 16
+const STREAM_DERIVED_KEYS = new Set([
+  'Length',
+  'Filter',
+  'DecodeParms',
+  'F',
+  'FFilter',
+  'FDecodeParms',
+  'DL',
+])
+const PATH_PAINT_OPS = new Set(['n', 'S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*'])
 
 export type StashedAnnotationRunner = (
   state: OpenDocumentState,
@@ -32,12 +44,25 @@ interface ByteSpan {
   end: number
 }
 
+interface FormFrame {
+  formObj: InstanceType<typeof mupdf.PDFObject>
+  slices: StreamSlice[]
+  parentNameSpan: ByteSpan
+  parentResources: InstanceType<typeof mupdf.PDFObject>
+}
+
+interface GraphicsState {
+  ctm: Matrix
+  clipRect: Rect | null
+}
+
 interface ImageCandidate {
   kind: 'xobject-image' | 'inline-image'
   spans: ByteSpan[]
   bbox: Rect
   isolatable: boolean
   order: number
+  formChain: FormFrame[]
 }
 
 type Token =
@@ -333,6 +358,155 @@ function clampRect(rect: Rect, bounds: Rect): Rect {
   return [x0, y0, x1, y1]
 }
 
+function normalizeRectBox(rect: Rect): Rect {
+  return [
+    Math.min(rect[0], rect[2]),
+    Math.min(rect[1], rect[3]),
+    Math.max(rect[0], rect[2]),
+    Math.max(rect[1], rect[3]),
+  ]
+}
+
+function intersectRects(a: Rect, b: Rect): Rect | null {
+  const x0 = Math.max(Math.min(a[0], a[2]), Math.min(b[0], b[2]))
+  const y0 = Math.max(Math.min(a[1], a[3]), Math.min(b[1], b[3]))
+  const x1 = Math.min(Math.max(a[0], a[2]), Math.max(b[0], b[2]))
+  const y1 = Math.min(Math.max(a[1], a[3]), Math.max(b[1], b[3]))
+  if (x1 <= x0 || y1 <= y0) return null
+  return [x0, y0, x1, y1]
+}
+
+function transformPoint(x: number, y: number, matrix: Matrix): [number, number] {
+  return [
+    matrix[0] * x + matrix[2] * y + matrix[4],
+    matrix[1] * x + matrix[3] * y + matrix[5],
+  ]
+}
+
+function expandRectWithPoint(rect: Rect | null, x: number, y: number): Rect {
+  if (rect === null) return [x, y, x, y]
+  return [
+    Math.min(rect[0], x),
+    Math.min(rect[1], y),
+    Math.max(rect[2], x),
+    Math.max(rect[3], y),
+  ]
+}
+
+function expandRectWithRect(rect: Rect | null, other: Rect): Rect {
+  const norm = normalizeRectBox(other)
+  if (rect === null) return norm
+  return [
+    Math.min(rect[0], norm[0]),
+    Math.min(rect[1], norm[1]),
+    Math.max(rect[2], norm[2]),
+    Math.max(rect[3], norm[3]),
+  ]
+}
+
+function evalCubic1D(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const mt = 1 - t
+  return mt * mt * mt * p0 + 3 * mt * mt * t * p1 + 3 * mt * t * t * p2 + t * t * t * p3
+}
+
+function cubicBezierRange1D(p0: number, p1: number, p2: number, p3: number): [number, number] {
+  let minVal = Math.min(p0, p3)
+  let maxVal = Math.max(p0, p3)
+  const a = -p0 + 3 * p1 - 3 * p2 + p3
+  const b = 2 * (p0 - 2 * p1 + p2)
+  const c = p1 - p0
+
+  const checkT = (t: number) => {
+    if (t > 0 && t < 1) {
+      const v = evalCubic1D(p0, p1, p2, p3, t)
+      if (v < minVal) minVal = v
+      if (v > maxVal) maxVal = v
+    }
+  }
+
+  if (Math.abs(a) < 1e-12) {
+    if (Math.abs(b) > 1e-12) checkT(-c / b)
+  } else {
+    const disc = b * b - 4 * a * c
+    if (disc >= 0) {
+      const sqrtD = Math.sqrt(disc)
+      checkT((-b + sqrtD) / (2 * a))
+      checkT((-b - sqrtD) / (2 * a))
+    }
+  }
+  return [minVal, maxVal]
+}
+
+function expandRectWithCubicBezier(
+  rect: Rect | null,
+  p0: [number, number],
+  p1: [number, number],
+  p2: [number, number],
+  p3: [number, number],
+): Rect {
+  const [minX, maxX] = cubicBezierRange1D(p0[0], p1[0], p2[0], p3[0])
+  const [minY, maxY] = cubicBezierRange1D(p0[1], p1[1], p2[1], p3[1])
+  return expandRectWithRect(rect, [minX, minY, maxX, maxY])
+}
+
+function tailNumbers(operands: Token[], count: number): number[] | null {
+  if (operands.length < count) return null
+  const start = operands.length - count
+  const nums: number[] = []
+  for (let i = start; i < operands.length; i += 1) {
+    const tok = operands[i]
+    if (tok.type !== 'number') return null
+    nums.push(tok.value)
+  }
+  return nums
+}
+
+function readMatrixFromPdfArray(obj: InstanceType<typeof mupdf.PDFObject>): Matrix {
+  if (!obj.isArray() || obj.length < 6) return [...IDENTITY_MATRIX]
+  const values: number[] = []
+  for (let i = 0; i < 6; i += 1) {
+    const item = obj.get(i)
+    try {
+      if (!item.isNumber()) return [...IDENTITY_MATRIX]
+      const num = item.asNumber()
+      if (!Number.isFinite(num)) return [...IDENTITY_MATRIX]
+      values.push(num)
+    } finally {
+      destroyObject(item)
+    }
+  }
+  return [values[0], values[1], values[2], values[3], values[4], values[5]]
+}
+
+function readRectFromPdfArray(obj: InstanceType<typeof mupdf.PDFObject>): Rect | null {
+  if (!obj.isArray() || obj.length < 4) return null
+  const values: number[] = []
+  for (let i = 0; i < 4; i += 1) {
+    const item = obj.get(i)
+    try {
+      if (!item.isNumber()) return null
+      const num = item.asNumber()
+      if (!Number.isFinite(num)) return null
+      values.push(num)
+    } finally {
+      destroyObject(item)
+    }
+  }
+  return normalizeRectBox([values[0], values[1], values[2], values[3]])
+}
+
+function readStreamBytes(streamObj: InstanceType<typeof mupdf.PDFObject>): Uint8Array {
+  const buffer = streamObj.readStream()
+  try {
+    const view = buffer.asUint8Array()
+    const copy = new Uint8Array(view.byteLength)
+    copy.set(view)
+    return copy
+  } finally {
+    destroyObject(buffer)
+  }
+}
+
 function rectArea(rect: Rect): number {
   return Math.max(0, rect[2] - rect[0]) * Math.max(0, rect[3] - rect[1])
 }
@@ -385,30 +559,13 @@ function collectPageStreams(
   if (contents.isNull()) {
     return { kind: 'none', slices: [], arrayEntries: [] }
   }
-
-  const readSlice = (
-    streamObj: InstanceType<typeof mupdf.PDFObject>,
-    arrayIndex: number | null,
-  ): StreamSlice => {
-    const buffer = streamObj.readStream()
-    try {
-      const view = buffer.asUint8Array()
-      const copy = new Uint8Array(view.byteLength)
-      copy.set(view)
-      return { streamObj, bytes: copy, arrayIndex }
-    } finally {
-      destroyObject(buffer)
-    }
-  }
-
   if (contents.isStream()) {
     return {
       kind: 'single',
-      slices: [readSlice(contents, null)],
+      slices: [{ streamObj: contents, bytes: readStreamBytes(contents), arrayIndex: null }],
       arrayEntries: [],
     }
   }
-
   if (contents.isArray()) {
     const arrayEntries: InstanceType<typeof mupdf.PDFObject>[] = []
     const slices: StreamSlice[] = []
@@ -416,49 +573,76 @@ function collectPageStreams(
       const entry = own(contents.get(i))
       arrayEntries.push(entry)
       if (entry.isStream()) {
-        slices.push(readSlice(entry, i))
+        slices.push({ streamObj: entry, bytes: readStreamBytes(entry), arrayIndex: i })
       }
     }
     return { kind: 'array', slices, arrayEntries }
   }
-
   return { kind: 'none', slices: [], arrayEntries: [] }
 }
 
-function lookupXObjectSubtype(
+function lookupXObjectEntry(
   xobjects: InstanceType<typeof mupdf.PDFObject>,
   name: string,
-): 'Image' | 'Form' | null {
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): { subtype: 'Image' | 'Form'; entry: InstanceType<typeof mupdf.PDFObject> } | null {
   if (!xobjects.isDictionary()) return null
-  const entry = xobjects.get(name)
+  const entry = own(xobjects.get(name))
+  if (entry.isNull()) return null
+  const subtype = entry.get('Subtype')
   try {
-    if (entry.isNull()) return null
-    const subtype = entry.get('Subtype')
-    try {
-      if (!subtype.isName()) return null
-      const subtypeName = subtype.asName()
-      if (subtypeName === 'Image') return 'Image'
-      if (subtypeName === 'Form') return 'Form'
-      return null
-    } finally {
-      destroyObject(subtype)
+    if (!subtype.isName()) return null
+    const subtypeName = subtype.asName()
+    if (subtypeName === 'Image' || subtypeName === 'Form') {
+      return { subtype: subtypeName, entry }
     }
+    return null
   } finally {
-    destroyObject(entry)
+    destroyObject(subtype)
   }
 }
 
-function scanTopLevelImageCandidates(
+function clipAndClampImageBbox(
+  ctm: Matrix,
+  pageTransform: Matrix,
+  clipRect: Rect | null,
+  bounds: Rect,
+): Rect | null {
+  const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
+  let rawBbox = mupdf.Rect.transform([0, 0, 1, 1], fullMatrix)
+  if (clipRect !== null) {
+    const clipped = intersectRects(rawBbox, clipRect)
+    if (clipped === null) return null
+    rawBbox = clipped
+  }
+  const bbox = clampRect(rawBbox, bounds)
+  if (rectArea(bbox) <= 0) return null
+  return bbox
+}
+
+function scanStreamImageCandidates(
   slices: StreamSlice[],
+  resources: InstanceType<typeof mupdf.PDFObject>,
   xobjects: InstanceType<typeof mupdf.PDFObject>,
   pageTransform: Matrix,
   bounds: Rect,
-): ImageCandidate[] {
-  const candidates: ImageCandidate[] = []
-  const ctmStack: Matrix[] = []
-  let ctm: Matrix = [...IDENTITY_MATRIX]
+  initialCtm: Matrix,
+  initialClipRect: Rect | null,
+  formChain: FormFrame[],
+  visitedForms: Set<number>,
+  depth: number,
+  orderRef: { value: number },
+  candidates: ImageCandidate[],
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): void {
+  const stateStack: GraphicsState[] = []
+  let ctm: Matrix = [...initialCtm]
+  let clipRect: Rect | null = initialClipRect ? [...initialClipRect] : null
+  let pathBbox: Rect | null = null
+  let curPoint: [number, number] | null = null
+  let clipStaged = false
+  let pendingClip: Rect | null = null
   let operands: Token[] = []
-  let order = 0
 
   for (let streamIndex = 0; streamIndex < slices.length; streamIndex += 1) {
     const { bytes } = slices[streamIndex]
@@ -476,45 +660,212 @@ function scanTopLevelImageCandidates(
 
       const op = token.value
       if (op === 'q') {
-        ctmStack.push([...ctm])
+        stateStack.push({
+          ctm: [...ctm],
+          clipRect: clipRect ? [...clipRect] : null,
+        })
         operands = []
       } else if (op === 'Q') {
-        ctm = ctmStack.pop() ?? [...IDENTITY_MATRIX]
+        const restored = stateStack.pop()
+        if (restored) {
+          ctm = restored.ctm
+          clipRect = restored.clipRect
+        } else {
+          ctm = [...initialCtm]
+          clipRect = initialClipRect ? [...initialClipRect] : null
+        }
         operands = []
       } else if (op === 'cm') {
-        if (operands.length >= 6) {
-          const tail = operands.slice(-6)
-          if (tail.every((item): item is Extract<Token, { type: 'number' }> => item.type === 'number')) {
-            const mat: Matrix = [
-              tail[0].value, tail[1].value, tail[2].value,
-              tail[3].value, tail[4].value, tail[5].value,
-            ]
-            ctm = mupdf.Matrix.concat(mat, ctm)
+        const nums = tailNumbers(operands, 6)
+        if (nums) {
+          const mat: Matrix = [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]]
+          ctm = mupdf.Matrix.concat(mat, ctm)
+        }
+        operands = []
+      } else if (op === 're') {
+        const nums = tailNumbers(operands, 4)
+        if (nums) {
+          const [x, y, w, h] = nums
+          const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
+          const rectBox = mupdf.Rect.transform(normalizeRectBox([x, y, x + w, y + h]), fullMatrix)
+          pathBbox = expandRectWithRect(pathBbox, rectBox)
+          curPoint = [x, y]
+        }
+        operands = []
+      } else if (op === 'm' || op === 'l') {
+        const nums = tailNumbers(operands, 2)
+        if (nums) {
+          const [x, y] = nums
+          const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
+          const [tx, ty] = transformPoint(x, y, fullMatrix)
+          pathBbox = expandRectWithPoint(pathBbox, tx, ty)
+          curPoint = [x, y]
+        }
+        operands = []
+      } else if (op === 'c') {
+        const nums = tailNumbers(operands, 6)
+        if (nums) {
+          const [x1, y1, x2, y2, x3, y3] = nums
+          const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
+          const startPt = curPoint ?? [x1, y1]
+          pathBbox = expandRectWithCubicBezier(
+            pathBbox,
+            transformPoint(startPt[0], startPt[1], fullMatrix),
+            transformPoint(x1, y1, fullMatrix),
+            transformPoint(x2, y2, fullMatrix),
+            transformPoint(x3, y3, fullMatrix),
+          )
+          curPoint = [x3, y3]
+        }
+        operands = []
+      } else if (op === 'v') {
+        const nums = tailNumbers(operands, 4)
+        if (nums) {
+          const [x2, y2, x3, y3] = nums
+          const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
+          const startPt = curPoint ?? [x2, y2]
+          const tStart = transformPoint(startPt[0], startPt[1], fullMatrix)
+          pathBbox = expandRectWithCubicBezier(
+            pathBbox,
+            tStart,
+            tStart,
+            transformPoint(x2, y2, fullMatrix),
+            transformPoint(x3, y3, fullMatrix),
+          )
+          curPoint = [x3, y3]
+        }
+        operands = []
+      } else if (op === 'y') {
+        const nums = tailNumbers(operands, 4)
+        if (nums) {
+          const [x1, y1, x3, y3] = nums
+          const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
+          const startPt = curPoint ?? [x1, y1]
+          const tEnd = transformPoint(x3, y3, fullMatrix)
+          pathBbox = expandRectWithCubicBezier(
+            pathBbox,
+            transformPoint(startPt[0], startPt[1], fullMatrix),
+            transformPoint(x1, y1, fullMatrix),
+            tEnd,
+            tEnd,
+          )
+          curPoint = [x3, y3]
+        }
+        operands = []
+      } else if (op === 'W' || op === 'W*') {
+        clipStaged = true
+        pendingClip = pathBbox ? [...pathBbox] : [...EMPTY_RECT]
+        operands = []
+      } else if (PATH_PAINT_OPS.has(op)) {
+        if (clipStaged) {
+          if (pendingClip === null) {
+            clipRect = [...EMPTY_RECT]
+          } else if (clipRect === null) {
+            clipRect = [...pendingClip]
+          } else {
+            clipRect = intersectRects(clipRect, pendingClip) ?? [...EMPTY_RECT]
           }
         }
+        clipStaged = false
+        pendingClip = null
+        pathBbox = null
+        curPoint = null
         operands = []
       } else if (op === 'Do') {
         const last = operands[operands.length - 1]
         if (last && last.type === 'name') {
-          const subtype = lookupXObjectSubtype(xobjects, last.value)
-          if (subtype === 'Image') {
-            const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
-            const rawBbox = mupdf.Rect.transform([0, 0, 1, 1], fullMatrix)
-            const bbox = clampRect(rawBbox, bounds)
-            const spans: ByteSpan[] = last.streamIndex === token.streamIndex
-              ? [{ streamIndex: token.streamIndex, start: last.start, end: token.end }]
-              : [
-                  { streamIndex: last.streamIndex, start: last.start, end: last.end },
-                  { streamIndex: token.streamIndex, start: token.start, end: token.end },
-                ]
-            candidates.push({
-              kind: 'xobject-image',
-              spans,
-              bbox,
-              isolatable: true,
-              order,
-            })
-            order += 1
+          const resolved = lookupXObjectEntry(xobjects, last.value, own)
+          if (resolved?.subtype === 'Image') {
+            const bbox = clipAndClampImageBbox(ctm, pageTransform, clipRect, bounds)
+            if (bbox !== null) {
+              const spans: ByteSpan[] = last.streamIndex === token.streamIndex
+                ? [{ streamIndex: token.streamIndex, start: last.start, end: token.end }]
+                : [
+                    { streamIndex: last.streamIndex, start: last.start, end: last.end },
+                    { streamIndex: token.streamIndex, start: token.start, end: token.end },
+                  ]
+              candidates.push({
+                kind: 'xobject-image',
+                spans,
+                bbox,
+                isolatable: true,
+                order: orderRef.value,
+                formChain: [...formChain],
+              })
+              orderRef.value += 1
+            }
+          } else if (resolved?.subtype === 'Form' && resolved.entry.isStream() && depth < MAX_FORM_DEPTH) {
+            const formObj = resolved.entry
+            const formObjNum = formObj.isIndirect() ? formObj.asIndirect() : null
+            if (formObjNum === null || !visitedForms.has(formObjNum)) {
+              const matrixObj = formObj.get('Matrix')
+              const formMatrix = (() => {
+                try {
+                  return readMatrixFromPdfArray(matrixObj)
+                } finally {
+                  destroyObject(matrixObj)
+                }
+              })()
+              const formCtm = mupdf.Matrix.concat(formMatrix, ctm)
+              const formFullMatrix = mupdf.Matrix.concat(formCtm, pageTransform)
+
+              const bboxObj = formObj.get('BBox')
+              const formRawBbox = (() => {
+                try {
+                  return readRectFromPdfArray(bboxObj)
+                } finally {
+                  destroyObject(bboxObj)
+                }
+              })()
+
+              let formClipRect: Rect | null = clipRect ? [...clipRect] : null
+              let formVisible = true
+              if (formRawBbox !== null) {
+                const transformedFormBbox = mupdf.Rect.transform(formRawBbox, formFullMatrix)
+                if (formClipRect === null) {
+                  formClipRect = transformedFormBbox
+                } else {
+                  const intersected = intersectRects(formClipRect, transformedFormBbox)
+                  if (intersected === null) {
+                    formVisible = false
+                  } else {
+                    formClipRect = intersected
+                  }
+                }
+              }
+
+              if (formVisible) {
+                const localResources = own(formObj.get('Resources'))
+                const effectiveResources = localResources.isDictionary() ? localResources : resources
+                const formXObjects = effectiveResources.isDictionary()
+                  ? own(effectiveResources.get('XObject'))
+                  : mupdf.PDFObject.Null
+                const formSlices: StreamSlice[] = [{ streamObj: formObj, bytes: readStreamBytes(formObj), arrayIndex: null }]
+                const nextVisited = new Set(visitedForms)
+                if (formObjNum !== null) nextVisited.add(formObjNum)
+                const frame: FormFrame = {
+                  formObj,
+                  slices: formSlices,
+                  parentNameSpan: { streamIndex: last.streamIndex, start: last.start, end: last.end },
+                  parentResources: resources,
+                }
+                scanStreamImageCandidates(
+                  formSlices,
+                  effectiveResources,
+                  formXObjects,
+                  pageTransform,
+                  bounds,
+                  formCtm,
+                  formClipRect,
+                  [...formChain, frame],
+                  nextVisited,
+                  depth + 1,
+                  orderRef,
+                  candidates,
+                  own,
+                )
+              }
+            }
           }
         }
         operands = []
@@ -522,25 +873,177 @@ function scanTopLevelImageCandidates(
         const consumed = consumeInlineImage(bytes, token.start, pos, streamIndex)
         operands = []
         if (!consumed) break
-        const fullMatrix = mupdf.Matrix.concat(ctm, pageTransform)
-        const rawBbox = mupdf.Rect.transform([0, 0, 1, 1], fullMatrix)
-        const bbox = clampRect(rawBbox, bounds)
-        candidates.push({
-          kind: 'inline-image',
-          spans: [{ streamIndex, start: token.start, end: consumed.endPos }],
-          bbox,
-          isolatable: consumed.isolatable,
-          order,
-        })
-        order += 1
+        const bbox = clipAndClampImageBbox(ctm, pageTransform, clipRect, bounds)
+        if (bbox !== null) {
+          candidates.push({
+            kind: 'inline-image',
+            spans: [{ streamIndex, start: token.start, end: consumed.endPos }],
+            bbox,
+            isolatable: consumed.isolatable,
+            order: orderRef.value,
+            formChain: [...formChain],
+          })
+          orderRef.value += 1
+        }
         pos = consumed.endPos
       } else {
         operands = []
       }
     }
   }
+}
 
-  return candidates
+function shallowCloneDictionary(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  source: InstanceType<typeof mupdf.PDFObject>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+  excludeKeys?: Set<string>,
+): InstanceType<typeof mupdf.PDFObject> {
+  const copy = own(doc.newDictionary())
+  if (!source.isDictionary()) return copy
+  source.forEach((val, key) => {
+    own(val)
+    if (typeof key !== 'string') return
+    if (excludeKeys?.has(key)) return
+    copy.put(key, val)
+  })
+  return copy
+}
+
+function allocateUniqueXObjectName(xobjects: InstanceType<typeof mupdf.PDFObject>): string {
+  for (let i = 1; i < 1_000_000; i += 1) {
+    const candidate = `WaeFm${i}`
+    const existing = xobjects.get(candidate)
+    const free = existing.isNull()
+    destroyObject(existing)
+    if (free) return candidate
+  }
+  return `WaeFm${Date.now()}`
+}
+
+function spliceAsciiReplacement(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  replacement: string,
+): Uint8Array {
+  const encoded = new Uint8Array(replacement.length)
+  for (let i = 0; i < replacement.length; i += 1) {
+    encoded[i] = replacement.charCodeAt(i) & 0x7f
+  }
+  const out = new Uint8Array(bytes.byteLength - (end - start) + encoded.byteLength)
+  out.set(bytes.subarray(0, start), 0)
+  out.set(encoded, start)
+  out.set(bytes.subarray(end), start + encoded.byteLength)
+  return out
+}
+
+function blankSpansInBytes(bytes: Uint8Array, spans: ByteSpan[], streamIndex: number): Uint8Array {
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  for (const span of spans) {
+    if (span.streamIndex !== streamIndex) continue
+    for (let i = span.start; i < span.end; i += 1) {
+      copy[i] = 0x20
+    }
+  }
+  return copy
+}
+
+function ensureWritableXObjects(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  ownerObj: InstanceType<typeof mupdf.PDFObject>,
+  isPage: boolean,
+  fallbackResources: InstanceType<typeof mupdf.PDFObject>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): InstanceType<typeof mupdf.PDFObject> {
+  const ownResources = own(ownerObj.get('Resources'))
+  let resDict: InstanceType<typeof mupdf.PDFObject>
+  if (!isPage) {
+    if (ownResources.isDictionary()) {
+      resDict = shallowCloneDictionary(doc, ownResources, own)
+    } else if (fallbackResources.isDictionary()) {
+      resDict = shallowCloneDictionary(doc, fallbackResources, own)
+    } else {
+      resDict = own(doc.newDictionary())
+    }
+    ownerObj.put('Resources', resDict)
+  } else if (ownResources.isDictionary() && !ownResources.isIndirect()) {
+    resDict = ownResources
+  } else if (ownResources.isDictionary()) {
+    resDict = shallowCloneDictionary(doc, ownResources, own)
+    ownerObj.put('Resources', resDict)
+  } else if (fallbackResources.isDictionary()) {
+    resDict = shallowCloneDictionary(doc, fallbackResources, own)
+    ownerObj.put('Resources', resDict)
+  } else {
+    resDict = own(doc.newDictionary())
+    ownerObj.put('Resources', resDict)
+  }
+
+  const origXObjects = own(resDict.get('XObject'))
+  if (!isPage) {
+    const xobjCopy = origXObjects.isDictionary()
+      ? shallowCloneDictionary(doc, origXObjects, own)
+      : own(doc.newDictionary())
+    resDict.put('XObject', xobjCopy)
+    return xobjCopy
+  }
+  if (origXObjects.isDictionary() && !origXObjects.isIndirect()) {
+    return origXObjects
+  }
+  const xobjCopy = origXObjects.isDictionary()
+    ? shallowCloneDictionary(doc, origXObjects, own)
+    : own(doc.newDictionary())
+  resDict.put('XObject', xobjCopy)
+  return xobjCopy
+}
+
+function detachAndRemoveFormCandidate(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageObj: InstanceType<typeof mupdf.PDFObject>,
+  pageSlices: StreamSlice[],
+  matched: ImageCandidate,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): void {
+  const chain = matched.formChain
+  const innermost = chain[chain.length - 1]
+
+  let currentBytes = blankSpansInBytes(innermost.slices[0].bytes, matched.spans, 0)
+  let currentDict = shallowCloneDictionary(doc, innermost.formObj, own, STREAM_DERIVED_KEYS)
+  let currentRef = own(doc.addStream(currentBytes, currentDict))
+
+  for (let i = chain.length - 1; i >= 1; i -= 1) {
+    const childFrame = chain[i]
+    const parentFrame = chain[i - 1]
+    const clonedParentDict = shallowCloneDictionary(doc, parentFrame.formObj, own, STREAM_DERIVED_KEYS)
+    const parentXObjects = ensureWritableXObjects(doc, clonedParentDict, false, parentFrame.parentResources, own)
+    const newChildName = allocateUniqueXObjectName(parentXObjects)
+    parentXObjects.put(newChildName, currentRef)
+
+    currentBytes = spliceAsciiReplacement(
+      parentFrame.slices[0].bytes,
+      childFrame.parentNameSpan.start,
+      childFrame.parentNameSpan.end,
+      `/${newChildName}`,
+    )
+    currentDict = clonedParentDict
+    currentRef = own(doc.addStream(currentBytes, currentDict))
+  }
+
+  const topFrame = chain[0]
+  const pageXObjects = ensureWritableXObjects(doc, pageObj, true, topFrame.parentResources, own)
+  const newTopName = allocateUniqueXObjectName(pageXObjects)
+  pageXObjects.put(newTopName, currentRef)
+
+  const targetSlice = pageSlices[topFrame.parentNameSpan.streamIndex]
+  const rewrittenPageBytes = spliceAsciiReplacement(
+    targetSlice.bytes,
+    topFrame.parentNameSpan.start,
+    topFrame.parentNameSpan.end,
+    `/${newTopName}`,
+  )
+  targetSlice.streamObj.writeStream(rewrittenPageBytes)
 }
 
 function selectBestCandidate(
@@ -581,7 +1084,9 @@ function hasOtherOverlappingPageImage(
     structuredText.walk({
       onImageBlock(bbox, _matrix, image) {
         try {
-          pageImageBboxes.push(clampRect(bbox, bounds))
+          if (bbox[2] > bbox[0] && bbox[3] > bbox[1]) {
+            pageImageBboxes.push(clampRect(bbox, bounds))
+          }
         } finally {
           destroyObject(image)
         }
@@ -613,10 +1118,11 @@ function hasOtherOverlappingPageImage(
 
 /**
  * Remove only the targeted image draw operator matching `rect` from the page's
- * content stream, leaving overlapping images and all annotations untouched.
+ * content stream (or a detached clone of its enclosing Form XObject), leaving
+ * overlapping images, shared Form XObjects, and all annotations untouched.
  *
- * If the target image lives inside a nested Form XObject or an inline image
- * stream that cannot be isolated cleanly:
+ * If the target image lives inside an unverified inline image stream or deeply
+ * nested structure that cannot be isolated cleanly:
  * - When no other image overlaps `rect`, falls back to stashed-annotation
  *   redaction (`REDACT_IMAGE_REMOVE`) and logs a warning.
  * - When another image overlaps `rect`, refuses to run global redaction so
@@ -647,37 +1153,56 @@ export function removeTargetedPageImage(
         : mupdf.PDFObject.Null
       const collected = collectPageStreams(pageObj, own)
       const { slices } = collected
-      const candidates = scanTopLevelImageCandidates(slices, xobjects, pageTransform, bounds)
+      const candidates: ImageCandidate[] = []
+      scanStreamImageCandidates(
+        slices,
+        resources,
+        xobjects,
+        pageTransform,
+        bounds,
+        [...IDENTITY_MATRIX],
+        null,
+        [],
+        new Set<number>(),
+        0,
+        { value: 0 },
+        candidates,
+        own,
+      )
       const matched = selectBestCandidate(candidates, sourceRect, bounds)
 
       if (matched && matched.isolatable) {
-        const modifiedStreams = new Set<number>()
-        for (const span of matched.spans) {
-          const slice = slices[span.streamIndex]
-          for (let i = span.start; i < span.end; i += 1) {
-            slice.bytes[i] = 0x20 // ASCII space preserves byte offsets & PDF token separation
+        if (matched.formChain.length === 0) {
+          const modifiedStreams = new Set<number>()
+          for (const span of matched.spans) {
+            const slice = slices[span.streamIndex]
+            for (let i = span.start; i < span.end; i += 1) {
+              slice.bytes[i] = 0x20 // ASCII space preserves byte offsets & PDF token separation
+            }
+            modifiedStreams.add(span.streamIndex)
           }
-          modifiedStreams.add(span.streamIndex)
-        }
-        if (modifiedStreams.size > 0) {
-          if (collected.kind === 'single') {
-            const streamIndex = modifiedStreams.values().next().value!
-            const newStreamObj = own(state.document.addStream(slices[streamIndex].bytes, {}))
-            pageObj.put('Contents', newStreamObj)
-          } else if (collected.kind === 'array') {
-            const replacements = new Map<number, InstanceType<typeof mupdf.PDFObject>>()
-            for (const streamIndex of modifiedStreams) {
-              const slice = slices[streamIndex]
-              if (slice.arrayIndex !== null) {
-                replacements.set(slice.arrayIndex, own(state.document.addStream(slice.bytes, {})))
+          if (modifiedStreams.size > 0) {
+            if (collected.kind === 'single') {
+              const streamIndex = modifiedStreams.values().next().value!
+              const newStreamObj = own(state.document.addStream(slices[streamIndex].bytes, {}))
+              pageObj.put('Contents', newStreamObj)
+            } else if (collected.kind === 'array') {
+              const replacements = new Map<number, InstanceType<typeof mupdf.PDFObject>>()
+              for (const streamIndex of modifiedStreams) {
+                const slice = slices[streamIndex]
+                if (slice.arrayIndex !== null) {
+                  replacements.set(slice.arrayIndex, own(state.document.addStream(slice.bytes, {})))
+                }
               }
+              const newArrayObj = own(state.document.newArray())
+              for (let i = 0; i < collected.arrayEntries.length; i += 1) {
+                newArrayObj.push(replacements.get(i) ?? collected.arrayEntries[i])
+              }
+              pageObj.put('Contents', newArrayObj)
             }
-            const newArrayObj = own(state.document.newArray())
-            for (let i = 0; i < collected.arrayEntries.length; i += 1) {
-              newArrayObj.push(replacements.get(i) ?? collected.arrayEntries[i])
-            }
-            pageObj.put('Contents', newArrayObj)
           }
+        } else {
+          detachAndRemoveFormCandidate(state.document, pageObj, slices, matched, own)
         }
         removedDirectly = true
       }

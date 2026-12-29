@@ -1,16 +1,25 @@
-import { memo } from 'react'
-import { Bot, Brain, Database, Wrench } from 'lucide-react'
+import { memo, type CSSProperties } from 'react'
+import { AlertCircle, Bot, Brain, Database, Square, Wrench } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { FileIcon } from '@/components/file-manager/FileIcon'
+import { shouldShowDocumentOperationBadge } from '@/lib/agent-turn-settlement'
+import { useAgentStore } from '@/stores/agent.store'
 import type { ChatMessage } from '@/types/agent'
 import { AgentMarkdown } from './AgentMarkdown'
+import { DocumentProposalCard } from './DocumentProposalCard'
 
-type ListProps = { messages: ChatMessage[]; agentName: string; agentColor: string }
-type BubbleProps = Omit<ListProps, 'messages'> & { msg: ChatMessage; t: TranslationApi['t'] }
+type ListProps = { agentId?: string | null; messages: ChatMessage[]; agentName: string; agentColor: string }
+type BubbleProps = { agentName: string; agentColor: string; msg: ChatMessage; t: TranslationApi['t'] }
 
-export const AgentMessageList = memo(function AgentMessageList({ messages, agentName, agentColor }: ListProps) {
+export const AgentMessageList = memo(function AgentMessageList({ agentId, messages, agentName, agentColor }: ListProps) {
   const { t } = useTranslation()
+  const documentProposals = useAgentStore((state) => state.documentProposals)
+  const collaborationRunIds = useAgentStore((state) => state.collaborationRunIds)
+  const visibleProposals = documentProposals.filter((proposal) => {
+    if (proposal.runId && collaborationRunIds[proposal.runId]) return false
+    return !agentId || !proposal.agentId || proposal.agentId === agentId
+  })
   return (
     <>
       {messages.map((msg, index) => (
@@ -22,9 +31,17 @@ export const AgentMessageList = memo(function AgentMessageList({ messages, agent
           t={t}
         />
       ))}
+      {visibleProposals.map((proposal) => (
+        <DocumentProposalCard key={proposal.operationId} proposal={proposal} />
+      ))}
     </>
   )
 })
+
+const MESSAGE_BUBBLE_STYLE: CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: 'auto 88px',
+}
 
 // Stream updates replace just their target message. Finished rows retain their object identity.
 const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, t }: BubbleProps) {
@@ -37,10 +54,11 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
         'group flex flex-col',
         isUser ? 'items-end' : 'items-start',
       )}
+      style={MESSAGE_BUBBLE_STYLE}
     >
       <div
         className={cn(
-          'relative max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed transition-all shadow-xs',
+          'relative max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed transition-colors shadow-xs',
           isUser
             ? 'rounded-tr-xs bg-primary text-primary-foreground font-normal'
             : 'rounded-tl-xs border border-border/80 bg-card text-card-foreground',
@@ -94,15 +112,35 @@ const MessageBubble = memo(function MessageBubble({ msg, agentName, agentColor, 
           </div>
         )}
 
-        {/* Document operation badge. ChatMessage (types/agent.ts) currently
-            has no structured toolCalls field, so a content sniff is the
-            only available signal. Once the wire message carries structured
-            tool metadata, switch this to `msg.toolCalls?.length`
-            (review §07-26B). */}
-        {!isUser && content.includes('```tool') && (
+        {/* Document operation badge driven by structured toolCalls metadata. */}
+        {shouldShowDocumentOperationBadge(msg) && (
           <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-border/60 bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
             <Wrench className="h-3 w-3 text-amber-500" />
             <span>{t('agentUi.documentOperationExecuted')}</span>
+          </div>
+        )}
+
+        {!isUser && msg.incomplete && (
+          <div
+            className={cn(
+              'mt-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium',
+              msg.incomplete === 'error'
+                ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                : 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+            )}
+            data-testid="agent-message-incomplete"
+            data-incomplete-reason={msg.incomplete}
+          >
+            {msg.incomplete === 'error' ? (
+              <AlertCircle className="h-2.5 w-2.5 shrink-0" />
+            ) : (
+              <Square className="h-2.5 w-2.5 shrink-0 fill-current" />
+            )}
+            <span>
+              {msg.incomplete === 'error'
+                ? t('agentUi.messageIncompleteError')
+                : t('agentUi.messageIncompleteCancelled')}
+            </span>
           </div>
         )}
 
