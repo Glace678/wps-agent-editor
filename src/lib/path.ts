@@ -42,14 +42,20 @@ export function extensionOf(path: string): string {
 }
 
 /**
- * Backslashes → forward slashes; repeated interior separators collapsed to one.
- * Leading UNC prefixes (`\\host` or `//host`) keep their leading `//` so UNC
- * share paths never collide with POSIX root paths.
+ * Backslashes → forward slashes; repeated interior separators collapsed to one;
+ * trailing slashes stripped from non-root paths (POSIX `/` and Windows drive
+ * roots like `C:/` keep their root slash, while UNC share roots converge to
+ * `//server/share`). Leading UNC prefixes (`\\host` or `//host`) keep their
+ * leading `//` so UNC share paths never collide with POSIX root paths.
  */
 export function normalizePath(path: string): string {
   const isUnc = /^(?:\\\\|\/\/)[^\\/]/.test(path)
-  const normalized = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
-  return isUnc ? `/${normalized}` : normalized
+  const collapsed = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const withPrefix = isUnc ? `/${collapsed}` : collapsed
+  if (withPrefix === '/' || /^[a-z]:\/$/i.test(withPrefix)) {
+    return withPrefix
+  }
+  return withPrefix.replace(/\/+$/, '')
 }
 
 /**
@@ -82,7 +88,7 @@ export function parentDirectory(value: string, windows: boolean): string | null 
     return index < 0 ? null : path.slice(0, index) || '/'
   }
   const path = value.replace(/\//g, '\\')
-  const root = /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))/i.exec(path)?.[0]
+  const root = /^(?:\\\\\?\\UNC\\[^\\]+\\[^\\]+(?:\\|$)|\\\\\?\\[a-z]:\\|[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))/i.exec(path)?.[0]
   if (!root) return null
   const base = root.endsWith('\\') ? root : root + '\\'
   const parts = path.slice(root.length).split('\\').filter(Boolean)
