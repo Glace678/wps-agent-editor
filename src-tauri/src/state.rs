@@ -2239,6 +2239,7 @@ mod tests {
 
     #[test]
     fn window_lifecycle_epoch_advances_on_cleanup_and_rejects_after_revoke() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
         let temp = tempfile::tempdir().unwrap();
         let state =
             AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
@@ -2301,6 +2302,7 @@ mod tests {
 
     #[test]
     fn active_document_path_key_and_peer_window_discovery_track_shared_documents() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
         let temp = tempfile::tempdir().unwrap();
         let state =
             AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();

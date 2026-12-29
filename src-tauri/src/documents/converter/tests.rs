@@ -221,6 +221,7 @@ fn dependency_error_is_structured() {
 
 #[tokio::test]
 async fn modern_document_bytes_are_not_rewritten() {
+    let _cache_guard = global_cache_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("sample.docx");
     let expected = minimal_unchanged_docx();
@@ -239,6 +240,7 @@ async fn modern_document_bytes_are_not_rewritten() {
 
 #[tokio::test]
 async fn failed_metafile_rasterization_is_a_byte_exact_safe_fallback() {
+    let _cache_guard = global_cache_test_lock().lock().await;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("invalid-media.pptx");
     let expected = minimal_pptx_with_metafile("wmf", b"not-a-real-metafile");

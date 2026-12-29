@@ -1408,6 +1408,7 @@ fn debug_start_fenced_by_cleanup_window_runtime_rolls_back_child_and_leaves_regi
 fn debug_start_fenced_by_revoke_window_rolls_back_child_and_leaves_registry_empty() {
     use std::sync::Barrier;
 
+    let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
     let temp = tempfile::tempdir().unwrap();
     let state = Arc::new(
         crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())

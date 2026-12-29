@@ -1365,6 +1365,8 @@ mod tests {
         use std::io::Write as _;
         use zip::{write::SimpleFileOptions, ZipWriter};
 
+        let _cache_guard = converter::global_cache_test_lock().lock().await;
+
         fn build_docx(text: &str) -> Vec<u8> {
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
             let opts = SimpleFileOptions::default();
@@ -1507,6 +1509,8 @@ mod tests {
             files::{access::GrantSource, FileServices},
         };
         use tokio_util::sync::CancellationToken;
+
+        let _cache_guard = converter::global_cache_test_lock().lock().await;
 
         let temp = tempfile::tempdir().unwrap();
         let files =

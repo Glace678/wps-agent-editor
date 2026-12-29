@@ -1639,6 +1639,7 @@ mod tests {
     fn start_fenced_by_revoke_window_rolls_back_child_and_preserves_quota() {
         use std::sync::Barrier;
 
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
         let temp = tempfile::tempdir().unwrap();
         let state = Arc::new(
             crate::state::AppState::for_test(
