@@ -22,7 +22,7 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const viewerSourcePath = path.join(rootDir, 'src/lightweight-office/editors/PresentationViewer.tsx')
 const viewerCssPath = path.join(rootDir, 'src/lightweight-office/editors/presentation-viewer.css')
 
-const viewerModulePath = '../src/lightweight-office/editors/PresentationViewer.tsx'
+const viewerModulePath = '../src/lightweight-office/utils/presentation-interactions.ts'
 const navigatorModulePath = '../src/lightweight-office/editors/PresentationSlideNavigator.tsx'
 
 type PresentationViewerModule = {
