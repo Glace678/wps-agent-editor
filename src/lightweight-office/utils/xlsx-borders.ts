@@ -49,11 +49,17 @@ type ExcelBorderSide = {
   color?: ExtendedExcelColor
 }
 
+type ExcelDiagonalBorderSide = ExcelBorderSide & {
+  up?: boolean
+  down?: boolean
+}
+
 type ExcelBordersShape = {
   top?: ExcelBorderSide
   left?: ExcelBorderSide
   bottom?: ExcelBorderSide
   right?: ExcelBorderSide
+  diagonal?: ExcelDiagonalBorderSide
 }
 
 type FortuneBorderSide = {
@@ -61,16 +67,43 @@ type FortuneBorderSide = {
   color: string
 }
 
-/** Convert one ExcelJS border side (`{style, color}`) to a Fortune side. */
+type FortuneDiagonalBorderSide = FortuneBorderSide & {
+  up?: boolean
+  down?: boolean
+}
+
+/** Convert one ExcelJS border side (`{style, color}`) to an interned Fortune side. */
 function toFortuneBorderSide(
   side: ExcelBorderSide | undefined,
   themeColors: string[],
+  sideCache: Map<string, FortuneBorderSide>,
 ): FortuneBorderSide | null {
   if (!side || !side.style) return null
   const code = EXCEL_BORDER_STYLE_TO_CODE[String(side.style)]
   if (!code) return null
   const color = resolveExcelColor(side.color, themeColors) ?? '#000000'
-  return { style: code, color }
+  const key = `${code}:${color}`
+  let interned = sideCache.get(key)
+  if (!interned) {
+    interned = { style: code, color }
+    sideCache.set(key, interned)
+  }
+  return interned
+}
+
+/** Convert an ExcelJS diagonal border side when style is valid and up || down is true. */
+function toFortuneDiagonalBorderSide(
+  side: ExcelDiagonalBorderSide | undefined,
+  themeColors: string[],
+  sideCache: Map<string, FortuneBorderSide>,
+): FortuneDiagonalBorderSide | null {
+  if (!side || !side.style) return null
+  const up = side.up === true
+  const down = side.down === true
+  if (!up && !down) return null
+  const base = toFortuneBorderSide(side, themeColors, sideCache)
+  if (!base) return null
+  return { ...base, up, down }
 }
 
 type FortuneBorderSides = {
@@ -78,6 +111,7 @@ type FortuneBorderSides = {
   r: FortuneBorderSide | null
   t: FortuneBorderSide | null
   b: FortuneBorderSide | null
+  diagonal?: FortuneDiagonalBorderSide | null
 }
 
 export type FortuneBorderInfoEntry = NonNullable<NonNullable<Sheet['config']>['borderInfo']>[number]
@@ -95,16 +129,18 @@ export function createFortuneBorderConverter(
   colIndex: number,
 ) => FortuneBorderInfoEntry | undefined {
   const cache = new WeakMap<object, FortuneBorderSides | null>()
+  const sideCache = new Map<string, FortuneBorderSide>()
 
   return (borders, rowIndex, colIndex) => {
     if (!borders || typeof borders !== 'object') return undefined
     let sides = cache.get(borders)
     if (sides === undefined) {
-      const l = toFortuneBorderSide(borders.left, themeColors)
-      const r = toFortuneBorderSide(borders.right, themeColors)
-      const t = toFortuneBorderSide(borders.top, themeColors)
-      const b = toFortuneBorderSide(borders.bottom, themeColors)
-      sides = (l || r || t || b) ? { l, r, t, b } : null
+      const l = toFortuneBorderSide(borders.left, themeColors, sideCache)
+      const r = toFortuneBorderSide(borders.right, themeColors, sideCache)
+      const t = toFortuneBorderSide(borders.top, themeColors, sideCache)
+      const b = toFortuneBorderSide(borders.bottom, themeColors, sideCache)
+      const diagonal = toFortuneDiagonalBorderSide(borders.diagonal, themeColors, sideCache)
+      sides = (l || r || t || b || diagonal) ? { l, r, t, b, diagonal } : null
       cache.set(borders, sides)
     }
     if (!sides) return undefined
@@ -113,34 +149,16 @@ export function createFortuneBorderConverter(
       value: {
         row_index: rowIndex,
         col_index: colIndex,
-        l: sides.l ? { ...sides.l } : null,
-        r: sides.r ? { ...sides.r } : null,
-        t: sides.t ? { ...sides.t } : null,
-        b: sides.b ? { ...sides.b } : null,
+        // Share immutable side references across cells so applyFortuneBorders
+        // hits its reference-based sideByRef and adjacent-cell fast paths.
+        l: sides.l,
+        r: sides.r,
+        t: sides.t,
+        b: sides.b,
+        ...(sides.diagonal ? { diagonal: { ...sides.diagonal } } : {}),
       },
     }
   }
-}
-
-/** F2: per-cell borderInfo entries from cell borders. */
-export function collectFortuneBorderInfo(
-  worksheet: ExcelJS.Worksheet,
-  themeColors: string[],
-): NonNullable<NonNullable<Sheet['config']>['borderInfo']> {
-  const borderInfo: NonNullable<NonNullable<Sheet['config']>['borderInfo']> = []
-  const convertBorder = createFortuneBorderConverter(themeColors)
-  // Coordinates come from the callback numbers; Cell.row/col are strings.
-  worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
-    row.eachCell({ includeEmpty: true }, (cell, columnNumber) => {
-      const entry = convertBorder(
-        cell.border as ExcelBordersShape | undefined,
-        rowNumber - 1,
-        columnNumber - 1,
-      )
-      if (entry) borderInfo.push(entry)
-    })
-  })
-  return borderInfo
 }
 
 /* ---- wps_04 F2 export --------------------------------------------- */
@@ -155,6 +173,7 @@ type MutableBorderSides = {
   r?: FortuneBorderSide
   t?: FortuneBorderSide
   b?: FortuneBorderSide
+  diagonal?: FortuneDiagonalBorderSide
   /** True when an active cell in a column/row-styled band was explicitly cleared. */
   cleared?: boolean
 }
@@ -166,6 +185,7 @@ type FortuneBorderCellValue = {
   r?: FortuneBorderSide | null
   t?: FortuneBorderSide | null
   b?: FortuneBorderSide | null
+  diagonal?: FortuneDiagonalBorderSide | null
 }
 
 type FortuneBorderRangeEntry = {
@@ -204,6 +224,11 @@ interface RangeBorderContext {
 type CachedExcelSide = {
   key: string
   excel: Partial<ExcelJS.Border>
+}
+
+type CachedExcelDiagonalSide = {
+  key: string
+  excel: Partial<ExcelJS.BorderDiagonal>
 }
 
 function getOrCreateRow(map: RowBorderMap, r: number): Map<number, MutableBorderSides> {
@@ -939,7 +964,9 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
       else if (value.l === null) delete sides.l
       if (value.r) sides.r = value.r
       else if (value.r === null) delete sides.r
-      if (hasAnyBorderSide(sides)) {
+      if (value.diagonal) sides.diagonal = value.diagonal
+      else if (value.diagonal === null) delete sides.diagonal
+      if (hasAnyBorderSide(sides) || sides.diagonal) {
         delete sides.cleared
       } else if (ctx.columnBorders.has(value.col_index) || ctx.rowBorders.has(value.row_index)) {
         sides.cleared = true
@@ -957,6 +984,8 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
 
   const sideByRef = new Map<FortuneBorderSide, CachedExcelSide | null>()
   const sideByKey = new Map<string, CachedExcelSide>()
+  const diagonalByRef = new Map<FortuneDiagonalBorderSide, CachedExcelDiagonalSide | null>()
+  const diagonalByKey = new Map<string, CachedExcelDiagonalSide>()
   const compositeCache = new Map<string, CachedCompositeBorder>()
   const clearedComposite: CachedCompositeBorder = {
     border: {},
@@ -992,15 +1021,40 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
     return entry
   }
 
+  const toCachedExcelDiagonal = (
+    side: FortuneDiagonalBorderSide | null | undefined,
+  ): CachedExcelDiagonalSide | undefined => {
+    if (!side) return undefined
+    const cachedByRef = diagonalByRef.get(side)
+    if (cachedByRef !== undefined) return cachedByRef ?? undefined
+    const up = side.up === true
+    const down = side.down === true
+    const styleName = FORTUNE_BORDER_CODE_TO_EXCEL[side.style] as ExcelJS.BorderStyle | undefined
+    if (!styleName || (!up && !down)) {
+      diagonalByRef.set(side, null)
+      return undefined
+    }
+    const argb = fortuneColorToArgb(side.color) ?? 'FF000000'
+    const key = `${styleName}:${argb}:${up ? 1 : 0}:${down ? 1 : 0}`
+    let entry = diagonalByKey.get(key)
+    if (!entry) {
+      entry = { key, excel: { style: styleName, color: { argb }, up, down } }
+      diagonalByKey.set(key, entry)
+    }
+    diagonalByRef.set(side, entry)
+    return entry
+  }
+
   const resolveComposite = (sides: MutableBorderSides): CachedCompositeBorder | null => {
     const topEntry = toCachedExcelSide(sides.t)
     const leftEntry = toCachedExcelSide(sides.l)
     const bottomEntry = toCachedExcelSide(sides.b)
     const rightEntry = toCachedExcelSide(sides.r)
-    if (!topEntry && !leftEntry && !bottomEntry && !rightEntry) {
+    const diagonalEntry = toCachedExcelDiagonal(sides.diagonal)
+    if (!topEntry && !leftEntry && !bottomEntry && !rightEntry && !diagonalEntry) {
       return sides.cleared ? clearedComposite : null
     }
-    const compositeKey = `${topEntry?.key ?? ''}|${leftEntry?.key ?? ''}|${bottomEntry?.key ?? ''}|${rightEntry?.key ?? ''}`
+    const compositeKey = `${topEntry?.key ?? ''}|${leftEntry?.key ?? ''}|${bottomEntry?.key ?? ''}|${rightEntry?.key ?? ''}|${diagonalEntry?.key ?? ''}`
     let cached = compositeCache.get(compositeKey)
     if (!cached) {
       const border: Partial<ExcelJS.Borders> = {}
@@ -1008,18 +1062,13 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
       if (leftEntry) border.left = leftEntry.excel
       if (bottomEntry) border.bottom = bottomEntry.excel
       if (rightEntry) border.right = rightEntry.excel
-      cached = {
-        border,
-        borderOnlyByType: new Map(),
-        styledByExisting: new WeakMap(),
-      }
+      if (diagonalEntry) border.diagonal = diagonalEntry.excel
+      cached = { border, borderOnlyByType: new Map(), styledByExisting: new WeakMap() }
       compositeCache.set(compositeKey, cached)
     }
     return cached
   }
 
-  // Apply whole-column borders via column styles (copy-on-write on col.style so existing
-  // shared cell styles are never mutated and zero empty rows/cells are materialized).
   for (const [c, sides] of ctx.columnBorders) {
     if (!validCellCoord(0, c)) continue
     const composite = resolveComposite(sides)
@@ -1028,7 +1077,6 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
     col.style = { ...col.style, border: composite.border }
   }
 
-  // Apply whole-row borders on active rows via row styles without materializing empty trailing cells.
   for (const [r, sides] of ctx.rowBorders) {
     if (!validCellCoord(r, 0)) continue
     const composite = resolveComposite(sides)
@@ -1041,6 +1089,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
   let lastL: FortuneBorderSide | undefined
   let lastB: FortuneBorderSide | undefined
   let lastR: FortuneBorderSide | undefined
+  let lastDiagonal: FortuneDiagonalBorderSide | undefined
   let lastCleared: boolean | undefined
   let lastComposite: CachedCompositeBorder | null | undefined
 
@@ -1056,6 +1105,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
         && sides.l === lastL
         && sides.b === lastB
         && sides.r === lastR
+        && sides.diagonal === lastDiagonal
         && sides.cleared === lastCleared
       ) {
         composite = lastComposite
@@ -1065,6 +1115,7 @@ export function applyFortuneBorders(worksheet: ExcelJS.Worksheet, sheet: Sheet):
         lastL = sides.l
         lastB = sides.b
         lastR = sides.r
+        lastDiagonal = sides.diagonal
         lastCleared = sides.cleared
         lastComposite = composite
       }

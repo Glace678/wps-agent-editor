@@ -142,7 +142,11 @@ fn damaged_index_is_rebuilt_from_valid_records() {
                     attachments: None,
                     role: ChatRole::User,
                     content: "hello".into(),
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             },
         },
@@ -214,7 +218,11 @@ fn delete_removes_record_and_backup_file() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -227,7 +235,11 @@ fn delete_removes_record_and_backup_file() {
                 role: ChatRole::User,
                 content: "v2".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -243,7 +255,7 @@ fn delete_removes_record_and_backup_file() {
 }
 
 #[test]
-fn save_preserves_in_memory_summaries_when_index_write_fails() {
+fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conversations");
     let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
@@ -256,7 +268,11 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -266,47 +282,143 @@ fn save_preserves_in_memory_summaries_when_index_write_fails() {
     fs::remove_file(&index_path).unwrap();
     fs::create_dir(&index_path).unwrap();
 
-    let update_err = store
+    let updated = store
         .save(ConversationSaveRequest {
             id: existing_id.into(),
-            title: Some("Unsaved Update".into()),
+            title: Some("Committed Update".into()),
             messages: vec![
                 ConversationMessage {
                     role: ChatRole::User,
                     content: "v1".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
                     content: "v2".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 },
             ],
         })
-        .unwrap_err();
-    assert!(!update_err.message.is_empty());
+        .unwrap();
+    assert_eq!(updated.summary.title, "Committed Update");
+    assert_eq!(updated.summary.message_count, 2);
 
-    let insert_err = store
+    let inserted = store
         .save(ConversationSaveRequest {
-            id: "conv-unsaved-new".into(),
-            title: Some("Should Not Appear".into()),
+            id: "conv-committed-new".into(),
+            title: Some("Committed New".into()),
             messages: vec![ConversationMessage {
                 role: ChatRole::User,
                 content: "hello".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    assert_eq!(inserted.summary.title, "Committed New");
+
+    // Primary records on disk and in-memory summaries must both reflect the committed writes.
+    assert_eq!(
+        store.get(existing_id).unwrap().summary.title,
+        "Committed Update"
+    );
+    assert_eq!(
+        store.get("conv-committed-new").unwrap().summary.title,
+        "Committed New"
+    );
+    let summaries = store.list();
+    assert_eq!(summaries.len(), 2);
+    let existing_summary = summaries
+        .iter()
+        .find(|summary| summary.id == existing_id)
+        .expect("updated conversation must be in memory");
+    assert_eq!(existing_summary.title, "Committed Update");
+    assert_eq!(existing_summary.message_count, 2);
+    let new_summary = summaries
+        .iter()
+        .find(|summary| summary.id == "conv-committed-new")
+        .expect("new conversation must be in memory");
+    assert_eq!(new_summary.title, "Committed New");
+
+    // Restore `index.json` writability and save another conversation; the rebuilt index
+    // must persist all latest summaries without overwriting with stale data.
+    fs::remove_dir(&index_path).unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-after-recovery".into(),
+            title: Some("After Recovery".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "recovered".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let persisted_index: ConversationIndex =
+        read_versioned_json(&index_path, "conversation index", &new_recovery_notices()).unwrap();
+    assert_eq!(persisted_index.conversations.len(), 3);
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == existing_id && summary.title == "Committed Update"));
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == "conv-committed-new" && summary.title == "Committed New"));
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == "conv-after-recovery" && summary.title == "After Recovery"));
+}
+
+#[test]
+fn save_returns_err_and_leaves_summaries_unchanged_when_primary_record_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let blocked_id = "conv-blocked-primary";
+    fs::create_dir(root.join(format!("{blocked_id}.json"))).unwrap();
+
+    let epoch_before = store.write_epoch.load(Ordering::Acquire);
+    let err = store
+        .save(ConversationSaveRequest {
+            id: blocked_id.into(),
+            title: Some("Must Fail".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "cannot write".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap_err();
-    assert!(!insert_err.message.is_empty());
-
-    let summaries = store.list();
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].id, existing_id);
-    assert_eq!(summaries[0].title, "Original");
-    assert_eq!(summaries[0].message_count, 1);
+    assert!(!err.message.is_empty());
+    assert!(store.list().is_empty());
+    assert_eq!(store.write_epoch.load(Ordering::Acquire), epoch_before);
 }
 
 #[test]
@@ -342,7 +454,11 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
                         attachments: None,
                         role: ChatRole::User,
                         content: "x".repeat(4096),
+                        tool_calls: None,
                         timestamp: None,
+                        cache_usage: None,
+                        provider_id: None,
+                        model: None,
                     }],
                 },
             },
@@ -401,7 +517,11 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 role: ChatRole::User,
                 content: "v1 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -414,7 +534,11 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 role: ChatRole::User,
                 content: "v2 message".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -432,20 +556,123 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
     assert_eq!(recovered.messages.len(), 1);
     assert_eq!(recovered.messages[0].content, "v1 message");
 
-    // Primary record should be atomically restored from the validated backup.
+    // Primary record should be atomically restored from the validated backup,
+    // while the damaged original is preserved in a `.corrupt.*` quarantine file.
     assert_eq!(
         fs::read(&record_path).unwrap(),
         fs::read(&backup_path).unwrap()
     );
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(fs::read(&quarantined_files[0]).unwrap(), b"{corrupt-json");
     assert!(notices.lock().iter().any(
         |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
     ));
+
+    // In-memory `list()` and on-disk `index.json` should reflect the restored summary.
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert_eq!(listed[0].title, "First Version");
+    let persisted_index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(persisted_index.conversations.len(), 1);
+    assert_eq!(persisted_index.conversations[0].id, id);
+    assert_eq!(persisted_index.conversations[0].title, "First Version");
 
     // Subsequent read succeeds directly from the restored primary even without `.bak`.
     fs::remove_file(&backup_path).unwrap();
     let reloaded = store.get(id).unwrap();
     assert_eq!(reloaded.summary.title, "First Version");
     assert_eq!(reloaded.messages[0].content, "v1 message");
+}
+
+#[cfg(unix)]
+#[test]
+fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-quarantine-fail-bak";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-readonly").unwrap();
+
+    // Prevent rename/quarantine in `root` while keeping read access to `.json` and `.json.bak`.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let recovered = store.get(id);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.summary.id, id);
+    assert_eq!(recovered.summary.title, "First Version");
+    assert_eq!(recovered.messages[0].content, "v1 message");
+
+    // Damaged primary must not be overwritten when quarantine fails.
+    assert_eq!(fs::read(&record_path).unwrap(), b"{corrupt-readonly");
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert!(quarantined_files.is_empty());
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
 }
 
 #[test]
@@ -462,7 +689,11 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -474,7 +705,11 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 role: ChatRole::User,
                 content: "v2".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -496,7 +731,9 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
 fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conversations");
-    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
     let id = "conv-missing-primary";
     store
         .save(ConversationSaveRequest {
@@ -506,7 +743,11 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -518,16 +759,33 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 role: ChatRole::User,
                 content: "v2".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
 
-    fs::remove_file(root.join(format!("{id}.json"))).unwrap();
-    assert!(root.join(format!("{id}.json.bak")).is_file());
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    fs::remove_file(&record_path).unwrap();
+    assert!(backup_path.is_file());
 
     let error = store.get(id).unwrap_err();
     assert_eq!(error.code, crate::error::codes::NOT_FOUND);
+    assert!(
+        !record_path.exists(),
+        "missing primary record must never be resurrected from .bak"
+    );
+    assert!(notices.lock().iter().all(|notice| {
+        !(notice.resource == "conversation record" && notice.action == "restored-backup")
+    }));
+
+    assert!(store.delete(id).unwrap());
+    let missing_error = store.get("never-existed-id").unwrap_err();
+    assert_eq!(missing_error.code, crate::error::codes::NOT_FOUND);
 }
 
 #[test]
@@ -562,7 +820,11 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
                     role: ChatRole::User,
                     content: format!("hello {index}"),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: Some(1_700_000_000_000 + index as u64),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -681,13 +943,15 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
     fs::create_dir_all(&root).unwrap();
 
     let missing_notices = new_recovery_notices();
-    quarantine_corrupt_records(
+    assert!(quarantine_corrupt_records(
         &[CorruptConversationRecord {
             path: root.join("already-gone.json"),
             reason: "corrupt".into(),
         }],
         &missing_notices,
-    );
+    )
+    .unwrap()
+    .is_empty());
     assert!(missing_notices.lock().is_empty());
 
     #[cfg(unix)]
@@ -701,13 +965,15 @@ fn quarantine_handles_not_found_and_io_error_fallback() {
         fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
 
         let fallback_notices = new_recovery_notices();
-        quarantine_corrupt_records(
+        assert!(quarantine_corrupt_records(
             &[CorruptConversationRecord {
                 path: corrupt_path.clone(),
                 reason: "invalid json".into(),
             }],
             &fallback_notices,
-        );
+        )
+        .unwrap()
+        .is_empty());
 
         fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -735,7 +1001,11 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
                 role: ChatRole::User,
                 content: "v1".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: Some(1_700_000_000_000),
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -816,7 +1086,11 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
                 role: ChatRole::User,
                 content: "bye".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -826,8 +1100,10 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
     fs::create_dir(&index_path).unwrap();
 
     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-    let err = store.delete(id).unwrap_err();
-    assert!(!err.message.is_empty());
+    assert!(
+        store.delete(id).unwrap(),
+        "delete must return Ok(true) once the primary record files are removed even if index.json write fails"
+    );
     assert!(!root.join(format!("{id}.json")).exists());
     assert!(
         store.list().is_empty(),
@@ -838,6 +1114,78 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
         epoch_before + 1,
         "write_epoch must advance after unlinking disk files even if index.json write fails"
     );
+}
+
+#[test]
+fn import_codex_commits_and_syncs_memory_when_index_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let sessions = home.join(".codex/sessions/2026/08/30");
+    fs::create_dir_all(&sessions).unwrap();
+    let id = "01a0508c-c581-73f1-80e2-158bf3a087f5";
+    let rollout = sessions.join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Imported hello\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::with_codex_home(
+        root.clone(),
+        home.join(".codex"),
+        new_recovery_notices(),
+    )
+    .unwrap();
+
+    // Block atomic replacement of `index.json` cross-platform by placing a directory there.
+    let index_path = root.join("index.json");
+    if index_path.exists() {
+        fs::remove_file(&index_path).unwrap();
+    }
+    fs::create_dir(&index_path).unwrap();
+
+    let result = store.import_codex().unwrap();
+    assert_eq!(result.imported, 1);
+    assert_eq!(result.failed, 0);
+    assert!(root.join(format!("{id}.json")).is_file());
+    assert!(
+        store.list().iter().any(|summary| summary.id == id),
+        "imported conversation must be synced into in-memory summaries even if index.json write fails"
+    );
+
+    // Restore index writability and verify the next save flushes both summaries.
+    fs::remove_dir(&index_path).unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-post-import".into(),
+            title: Some("Post Import".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "after import".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let persisted_index: ConversationIndex =
+        read_versioned_json(&index_path, "conversation index", &new_recovery_notices()).unwrap();
+    assert_eq!(persisted_index.conversations.len(), 2);
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == id));
+    assert!(persisted_index
+        .conversations
+        .iter()
+        .any(|summary| summary.id == "conv-post-import"));
 }
 
 struct CountingReader {
@@ -904,7 +1252,11 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
             role: ChatRole::User,
             content: format!("m-{index}"),
             attachments: None,
+            tool_calls: None,
             timestamp: None,
+            cache_usage: None,
+            provider_id: None,
+            model: None,
         })
         .collect();
     let err = store
@@ -928,7 +1280,11 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "a".repeat(MAX_MESSAGE_CONTENT_BYTES + 1),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap_err();
@@ -949,7 +1305,11 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "with attachments".into(),
                 attachments: Some(too_many_attachments),
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap_err();
@@ -964,7 +1324,11 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                     role: ChatRole::User,
                     content: "normal message".into(),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -979,7 +1343,11 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "updated content".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -992,7 +1360,11 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 role: ChatRole::User,
                 content: "should fail".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap_err();
@@ -1014,7 +1386,11 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                     role: ChatRole::User,
                     content: format!("hello {id}"),
                     attachments: None,
+                    tool_calls: None,
                     timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
                 }],
             })
             .unwrap();
@@ -1039,7 +1415,11 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                 role: ChatRole::User,
                 content: "hello gamma".into(),
                 attachments: None,
+                tool_calls: None,
                 timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
             }],
         })
         .unwrap();
@@ -1059,4 +1439,649 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
         .find(|summary| summary.id == "alpha")
         .unwrap();
     assert!(Arc::ptr_eq(&alpha_before, alpha_after_delete));
+}
+
+#[test]
+fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-reopen-startup-scan";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    drop(store);
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-primary").unwrap();
+    // Force non-fast-path synchronous startup scan by removing index.json.
+    fs::remove_file(root.join("index.json")).unwrap();
+    let _ = fs::remove_file(root.join("index.json.bak"));
+
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    // Corrupt primary should be quarantined for forensics and restored from `.bak`.
+    let quarantined: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), b"{corrupt-primary");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+    assert!(notices.lock().iter().any(
+        |notice| notice.resource == "conversation record" && notice.action == "restored-backup"
+    ));
+
+    let listed = reopened.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert_eq!(listed[0].title, "First Version");
+
+    let loaded = reopened.get(id).unwrap();
+    assert_eq!(loaded.summary.title, "First Version");
+    assert_eq!(loaded.messages[0].content, "v1 message");
+}
+
+#[test]
+fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcile() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-reopen-fast-path";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Version".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 message".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    drop(store);
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-primary").unwrap();
+
+    // Keep `index.json` intact so `directory_ids_match_index` returns true and
+    // startup takes the fast path + `spawn_background_reconcile`.
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let restored_in_list = reopened
+            .list()
+            .iter()
+            .any(|summary| summary.id == id && summary.title == "First Version");
+        let has_notice = notices.lock().iter().any(|notice| {
+            notice.resource == "conversation record" && notice.action == "restored-backup"
+        });
+        if restored_in_list && has_notice {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background reconcile to restore {id} from .bak"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let quarantined: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), b"{corrupt-primary");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+
+    let loaded = reopened.get(id).unwrap();
+    assert_eq!(loaded.summary.title, "First Version");
+    assert_eq!(loaded.messages[0].content, "v1 message");
+
+    let persisted_index: ConversationIndex = read_versioned_json(
+        &root.join("index.json"),
+        "conversation index",
+        &new_recovery_notices(),
+    )
+    .unwrap();
+    assert_eq!(persisted_index.conversations.len(), 1);
+    assert_eq!(persisted_index.conversations[0].id, id);
+    assert_eq!(persisted_index.conversations[0].title, "First Version");
+}
+
+#[test]
+fn directory_ids_match_index_rejects_duplicate_ids_and_reopen_preserves_all_conversations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    for (id, title) in [("conv-a", "Alpha"), ("conv-b", "Beta")] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(title.into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {id}"),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+    }
+    let summary_a = store
+        .list()
+        .iter()
+        .find(|summary| summary.id == "conv-a")
+        .cloned()
+        .unwrap();
+    drop(store);
+
+    // Duplicate `conv-a` in index so `index=[a, a]` while `disk={a, b}`.
+    let duplicate_indexed = vec![Arc::clone(&summary_a), Arc::clone(&summary_a)];
+    assert!(!directory_ids_match_index(&root, &duplicate_indexed).unwrap());
+
+    atomic_write_json(
+        &root.join("index.json"),
+        &ConversationIndexRef {
+            version: DATA_SCHEMA_VERSION,
+            conversations: &duplicate_indexed,
+        },
+    )
+    .unwrap();
+
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let ids: Vec<String> = reopened
+        .list()
+        .iter()
+        .map(|summary| summary.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"conv-a".to_owned()));
+    assert!(ids.contains(&"conv-b".to_owned()));
+    assert!(reopened.get("conv-b").is_ok());
+    assert!(notices
+        .lock()
+        .iter()
+        .any(|notice| notice.action == "rebuilt-index"));
+}
+
+#[test]
+fn get_backup_restore_succeeds_when_index_rewrite_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-bak-index-fail";
+
+    let v1 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V1".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    let v2 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("V2".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "v1".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "v2".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+            ],
+        })
+        .unwrap();
+
+    // Block atomic replacement of `index.json` by turning it into a directory.
+    let index_path = root.join("index.json");
+    fs::remove_file(&index_path).unwrap();
+    fs::create_dir(&index_path).unwrap();
+
+    fs::write(root.join(format!("{id}.json")), b"{corrupt").unwrap();
+
+    let recovered = store.get(id).unwrap();
+    assert_eq!(recovered.summary, v1.summary);
+    // In-memory summaries remain unchanged when `index.json` write fails.
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(*listed[0], v2.summary);
+}
+
+#[test]
+fn summaries_match_detects_drift_in_any_metadata_field() {
+    let base = ConversationSummary {
+        id: "conv-drift".into(),
+        title: "Original Title".into(),
+        source: ConversationSource::Codex,
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_010_000,
+        message_count: 4,
+        imported_message_count: 2,
+        source_thread_id: Some("thread-1".into()),
+        project_path: Some("/repo/original".into()),
+        original_provider: Some("openai".into()),
+        original_model: Some("gpt-5".into()),
+        archived: false,
+        source_size: 1024,
+        source_modified_at: 1_700_000_005_000,
+    };
+
+    let left = vec![Arc::new(base.clone())];
+    assert!(summaries_match(&left, &[Arc::new(base.clone())]));
+
+    let drifted_cases: Vec<(&str, ConversationSummary)> = vec![
+        ("title", {
+            let mut s = base.clone();
+            s.title = "Drifted Title".into();
+            s
+        }),
+        ("source", {
+            let mut s = base.clone();
+            s.source = ConversationSource::Native;
+            s
+        }),
+        ("created_at", {
+            let mut s = base.clone();
+            s.created_at += 1;
+            s
+        }),
+        ("imported_message_count", {
+            let mut s = base.clone();
+            s.imported_message_count += 1;
+            s
+        }),
+        ("source_thread_id", {
+            let mut s = base.clone();
+            s.source_thread_id = Some("thread-2".into());
+            s
+        }),
+        ("project_path", {
+            let mut s = base.clone();
+            s.project_path = Some("/repo/drifted".into());
+            s
+        }),
+        ("original_provider", {
+            let mut s = base.clone();
+            s.original_provider = Some("anthropic".into());
+            s
+        }),
+        ("original_model", {
+            let mut s = base.clone();
+            s.original_model = Some("gpt-5-mini".into());
+            s
+        }),
+        ("archived", {
+            let mut s = base.clone();
+            s.archived = true;
+            s
+        }),
+        ("source_size", {
+            let mut s = base.clone();
+            s.source_size += 128;
+            s
+        }),
+        ("source_modified_at", {
+            let mut s = base.clone();
+            s.source_modified_at += 500;
+            s
+        }),
+    ];
+
+    for (field, drifted) in drifted_cases {
+        assert_eq!(drifted.updated_at, base.updated_at);
+        assert_eq!(drifted.message_count, base.message_count);
+        assert!(
+            !summaries_match(&left, &[Arc::new(drifted)]),
+            "summaries_match must return false when `{field}` drifts"
+        );
+    }
+}
+
+#[test]
+fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let usage = AgentCacheUsage {
+        measured: true,
+        requests: 1,
+        prompt_tokens: 12_000,
+        cache_read_tokens: 9_500,
+        cache_miss_tokens: 2_500,
+        cache_write_tokens: 0,
+        completion_tokens: 250,
+        reasoning_tokens: 0,
+        total_tokens: 12_250,
+        hit_rate: 9_500.0 / 12_000.0,
+    };
+
+    store
+        .save(ConversationSaveRequest {
+            id: "conv-cache-meta".into(),
+            title: Some("Gemini cache test".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Hello Gemini".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_001),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Cached reply".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_002),
+                    cache_usage: Some(usage),
+                    provider_id: Some("google".into()),
+                    model: Some("gemini-2.5-pro".into()),
+                },
+            ],
+        })
+        .unwrap();
+
+    let reloaded = store.get("conv-cache-meta").unwrap();
+    assert_eq!(reloaded.messages.len(), 2);
+    assert!(reloaded.messages[0].cache_usage.is_none());
+    assert!(reloaded.messages[0].provider_id.is_none());
+    assert!(reloaded.messages[0].model.is_none());
+
+    let assistant = &reloaded.messages[1];
+    assert_eq!(assistant.provider_id.as_deref(), Some("google"));
+    assert_eq!(assistant.model.as_deref(), Some("gemini-2.5-pro"));
+    let restored_usage = assistant
+        .cache_usage
+        .as_ref()
+        .expect("cache_usage preserved");
+    assert!(restored_usage.measured);
+    assert_eq!(restored_usage.requests, 1);
+    assert_eq!(restored_usage.prompt_tokens, 12_000);
+    assert_eq!(restored_usage.cache_read_tokens, 9_500);
+    assert_eq!(restored_usage.cache_miss_tokens, 2_500);
+    assert_eq!(restored_usage.cache_write_tokens, 0);
+    assert_eq!(restored_usage.completion_tokens, 250);
+    assert_eq!(restored_usage.total_tokens, 12_250);
+
+    let on_disk = fs::read_to_string(store.record_path("conv-cache-meta")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+    let user_msg = &parsed["conversation"]["messages"][0];
+    assert!(user_msg.get("cacheUsage").is_none());
+    assert!(user_msg.get("providerId").is_none());
+    assert!(user_msg.get("model").is_none());
+}
+
+#[test]
+fn legacy_conversation_message_without_cache_fields_deserializes_cleanly() {
+    let legacy_json = serde_json::json!({
+        "role": "assistant",
+        "content": "Legacy reply",
+        "timestamp": 1_700_000_000_000u64
+    });
+    let message: ConversationMessage = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(message.role, ChatRole::Assistant);
+    assert_eq!(message.content, "Legacy reply");
+    assert_eq!(message.timestamp, Some(1_700_000_000_000));
+    assert!(message.attachments.is_none());
+    assert!(message.cache_usage.is_none());
+    assert!(message.provider_id.is_none());
+    assert!(message.model.is_none());
+}
+
+#[test]
+fn save_and_load_preserves_structured_tool_calls_and_legacy_messages_deserialize() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let saved = store
+        .save(ConversationSaveRequest {
+            id: "conv-tool-calls".into(),
+            title: Some("Tool Calls".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Update the first paragraph".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_001),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Updated paragraph 1.".into(),
+                    attachments: None,
+                    tool_calls: Some(vec![
+                        ConversationToolCall {
+                            tool: "read_document".into(),
+                            action: None,
+                        },
+                        ConversationToolCall {
+                            tool: "replace_paragraph".into(),
+                            action: Some("replace_paragraph".into()),
+                        },
+                    ]),
+                    timestamp: Some(1_700_000_000_002),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+            ],
+        })
+        .unwrap();
+
+    assert_eq!(saved.messages[0].tool_calls, None);
+    assert_eq!(
+        saved.messages[1].tool_calls,
+        Some(vec![
+            ConversationToolCall {
+                tool: "read_document".into(),
+                action: None,
+            },
+            ConversationToolCall {
+                tool: "replace_paragraph".into(),
+                action: Some("replace_paragraph".into()),
+            },
+        ])
+    );
+
+    let reloaded = store.get("conv-tool-calls").unwrap();
+    assert_eq!(reloaded.messages[0].tool_calls, None);
+    assert_eq!(
+        reloaded.messages[1].tool_calls,
+        saved.messages[1].tool_calls
+    );
+
+    // Ensure None tool_calls is omitted from JSON and legacy JSON without toolCalls deserializes.
+    let serialized_user = serde_json::to_string(&reloaded.messages[0]).unwrap();
+    assert!(!serialized_user.contains("toolCalls"));
+    let legacy_json = r#"{"role":"assistant","content":"Legacy reply","timestamp":1700000000003}"#;
+    let legacy_msg: ConversationMessage = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_msg.content, "Legacy reply");
+    assert_eq!(legacy_msg.tool_calls, None);
+}
+
+#[test]
+fn save_enforces_tool_call_count_and_name_caps() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let too_many_tools: Vec<ConversationToolCall> = (0..=MAX_TOOL_CALLS_PER_MESSAGE)
+        .map(|index| ConversationToolCall {
+            tool: format!("tool_{index}"),
+            action: None,
+        })
+        .collect();
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "too-many-tools".into(),
+            title: Some("Too many tools".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::Assistant,
+                content: "Done".into(),
+                attachments: None,
+                tool_calls: Some(too_many_tools),
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-calls");
+
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "oversized-tool-name".into(),
+            title: Some("Long tool name".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::Assistant,
+                content: "Done".into(),
+                attachments: None,
+                tool_calls: Some(vec![ConversationToolCall {
+                    tool: "t".repeat(MAX_TOOL_NAME_BYTES + 1),
+                    action: None,
+                }]),
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-name");
+
+    let err = store
+        .save(ConversationSaveRequest {
+            id: "oversized-tool-action".into(),
+            title: Some("Long tool action".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::Assistant,
+                content: "Done".into(),
+                attachments: None,
+                tool_calls: Some(vec![ConversationToolCall {
+                    tool: "write_document".into(),
+                    action: Some("a".repeat(MAX_TOOL_NAME_BYTES + 1)),
+                }]),
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
+    assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
 }
