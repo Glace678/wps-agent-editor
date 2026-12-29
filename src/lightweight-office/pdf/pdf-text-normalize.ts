@@ -59,10 +59,12 @@ export function normalizeFontMatchKey(name: string): string {
 
 const PDF_FONT_STYLE_TOKEN_PATTERN =
   '(?:ExtraBold|UltraBold|SemiBold|DemiBold|ExtraLight|UltraLight|Bold|Italic|Oblique|Regular|Light|Medium|Thin|Black|Heavy|Roman|Normal)'
+const PDF_FONT_CID_SUFFIX_RE = /[-_](?:Identity-[HV]|Uni(?:GB|CNS|JIS|KS)-[^,\s]+)$/i
 const PDF_FONT_SUFFIX_RE = new RegExp(
   `(?:PS)?[-,]${PDF_FONT_STYLE_TOKEN_PATTERN}(?:[-,]?${PDF_FONT_STYLE_TOKEN_PATTERN})*(?:MT)?$`,
   'i',
 )
+const PDF_FONT_NO_DELIM_SUFFIX_RE = new RegExp(`(?:${PDF_FONT_STYLE_TOKEN_PATTERN})+$`, 'i')
 
 export function parsePdfFontName(rawName: string | undefined): ParsedPdfFontName {
   if (!rawName) return { canonicalKey: '', aliases: [], monoHint: false }
@@ -80,10 +82,22 @@ export function parsePdfFontName(rawName: string | undefined): ParsedPdfFontName
 
   const monoHint = /courier|consolas|mono|menlo|monaco|code|fixed/.test(lower)
   const base = stripped
+    .replace(PDF_FONT_CID_SUFFIX_RE, '')
     .replace(PDF_FONT_SUFFIX_RE, '')
     .replace(/(?:PS)?MT$/i, '')
     .replace(/[-,\s]+$/g, '')
   const canonicalKey = normalizeFontMatchKey(base || stripped)
-  const aliases = PDF_FONT_ALIAS_MAP[canonicalKey] ?? [canonicalKey]
+  const directAliases = PDF_FONT_ALIAS_MAP[canonicalKey]
+  let aliases: string[]
+  if (directAliases) {
+    aliases = directAliases
+  } else {
+    const fallbackBase = base.replace(PDF_FONT_NO_DELIM_SUFFIX_RE, '').replace(/[-,\s]+$/g, '')
+    const fallbackKey = fallbackBase ? normalizeFontMatchKey(fallbackBase) : ''
+    const fallbackAliases = fallbackKey ? PDF_FONT_ALIAS_MAP[fallbackKey] : undefined
+    aliases = fallbackAliases
+      ? Array.from(new Set([canonicalKey, ...fallbackAliases]))
+      : [canonicalKey]
+  }
   return { canonicalKey, aliases, weightHint, italicHint, monoHint }
 }
