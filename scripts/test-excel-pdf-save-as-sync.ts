@@ -62,13 +62,15 @@ function testSourceContracts(): void {
     'PdfSaveInputs.onSaveSuccess must accept optional savedPath',
   )
 
-  // Requirement 2: ExcelEditor calls onSaveSuccess(target) before setCurrentFile(target) when !overwritesOriginal
+  // Requirement 2: ExcelEditor calls onSaveSuccess(target) before setCurrentFile(target) when !overwritesOriginalTarget
+  const excelPostWriteStart = excelSrc.indexOf('await saveFileBuffer(wroteTarget, buffer')
+  assert.ok(excelPostWriteStart >= 0, 'ExcelEditor must write via saveFileBuffer(wroteTarget, buffer, ...)')
   const excelPostWrite = excelSrc.slice(
-    excelSrc.indexOf('await saveFileBuffer(target, buffer)'),
+    excelPostWriteStart,
     excelSrc.indexOf('saveChainRef.current = save.catch'),
   )
   const excelSaveAsBlock = excelPostWrite.match(
-    /if\s*\(!overwritesOriginal\)\s*\{[\s\S]*?savePathRef\.current\s*=\s*target[\s\S]*?onSaveSuccess\(target\)[\s\S]*?setCurrentFile\(target\)[\s\S]*?return[\s\S]*?\}/,
+    /if\s*\(!overwritesOriginal(?:Target)?\)\s*\{[\s\S]*?savePathRef\.current\s*=\s*target[\s\S]*?onSaveSuccess\(target\)[\s\S]*?setCurrentFile\(target\)[\s\S]*?return[\s\S]*?\}/,
   )
   assert.ok(
     excelSaveAsBlock,
