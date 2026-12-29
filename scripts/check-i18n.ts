@@ -282,7 +282,24 @@ const englishKeys = [...english.keys()].sort()
 // 910 -> 911: #317 added appShell.saveHistoryWarning for local history snapshot failures.
 // 911 -> 914: #319 added excelEditor unsupported-chart warning banner, save confirmation, and dismiss label.
 // 914 -> 930: #322 added pdfViewer page organizer, image replacement, Save As, and Export controls.
-assert(englishKeys.length === 930, `Expected 930 translation keys, received ${englishKeys.length}.`)
+// 930 -> 932: #387 added agentUi session prompt-cache telemetry & badge keys (+2).
+// 932 -> 933: #397 added excelEditor multi-sheet CSV export warning key (+1).
+// 933 -> 952: #425 added AI document edit confirm-gate & diff-preview keys (+19).
+// 952 -> 976: #426 added pdfViewer review markup annotation & sidebar keys (+24).
+// 976 -> 985: #444 added pdfViewer outline & link overlay keys (+9).
+// 985 -> 986: #456 added legacy Office interop / converter retry feedback key (+1).
+// 986 -> 988: #672 added taskStatus.retry and taskStatus.restoreDraft (+2).
+// 988 -> 989: #679 added appShell.saveAsDirtyTabBlocked (+1).
+// 989 -> 995: #683 added presentationViewer speaker notes & printWithNotes keys (+6).
+// 995 -> 999: #685 added single-agent streaming tool & document progress keys under agentUi (+4).
+// 999 -> 1001: #686 added presentationViewer.moveSlideUp and presentationViewer.moveSlideDown for PPTX slide reordering (+2).
+// 1001 -> 1002: #698 added codeEditor.saveAsKeptEdits for in-flight Save As edit retention (+1).
+// 1002 -> 1004: #705 added agentUi.messageIncompleteError and agentUi.messageIncompleteCancelled (+2).
+// 1004 -> 1006: #722 added presentationViewer.reuseConformanceMismatch and errors.presentation-reuse-conformance-mismatch (+2).
+// 1006 -> 1010: #725 added appShell recoveryNotice detail toggle & copy-path keys (+4).
+// 1010 -> 1019: added excelEditor unmodeled OOXML parts banner, confirm & category label keys (+9).
+// 1019 -> 1029: added errors.file-conflict (+1) and appShell external-change / save-conflict keys (+9).
+assert(englishKeys.length === 1029, `Expected 1029 translation keys, received ${englishKeys.length}.`)
 
 const flattenedByLocale = new Map<LanguageCode, Map<string, string>>()
 const localeBodies = {} as Record<LanguageCode, string>
