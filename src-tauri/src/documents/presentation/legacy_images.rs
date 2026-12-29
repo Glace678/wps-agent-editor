@@ -44,7 +44,7 @@ pub(super) fn target_may_reference_legacy_metafile(target: &str) -> bool {
         })
 }
 
-#[cfg(any(test, windows))]
+#[cfg(test)]
 pub(super) fn allocate_normalized_media_path(
     package: &Package<'_>,
     source_path: &str,
@@ -90,43 +90,45 @@ pub(super) fn allocate_normalized_media_path_lower(
 }
 
 #[cfg(any(test, windows))]
-fn strip_rels_suffix(file_name: &str) -> Option<&str> {
-    const SUFFIX: &str = ".rels";
-    let owner_len = file_name.len().checked_sub(SUFFIX.len())?;
-    let suffix = file_name.get(owner_len..)?;
-    if !suffix.eq_ignore_ascii_case(SUFFIX) {
-        return None;
-    }
-    let owner_name = &file_name[..owner_len];
-    (!owner_name.is_empty() && !owner_name.contains('/')).then_some(owner_name)
-}
-
-#[cfg(any(test, windows))]
 pub(super) fn relationship_owner_path(relationship_part: &str) -> Option<String> {
-    const ROOT_PREFIX: &str = "_rels/";
-    const NESTED_MARKER: &str = "/_rels/";
+    const RELS_EXT: &str = ".rels";
+    const NESTED_RELS: &[u8] = b"/_rels/";
+    const ROOT_RELS: &[u8] = b"_rels/";
 
-    if relationship_part.eq_ignore_ascii_case(PACKAGE_RELS_PART) {
+    if relationship_part.eq_ignore_ascii_case("_rels/.rels") {
         return Some(String::new());
     }
-    if relationship_part
-        .get(..ROOT_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ROOT_PREFIX))
+    let without_ext_len = relationship_part.len().checked_sub(RELS_EXT.len())?;
+    if !relationship_part
+        .get(without_ext_len..)?
+        .eq_ignore_ascii_case(RELS_EXT)
     {
-        let file_name = &relationship_part[ROOT_PREFIX.len()..];
-        if !file_name.contains('/') {
-            return strip_rels_suffix(file_name).map(str::to_owned);
-        }
-    }
-    let lower = relationship_part.to_ascii_lowercase();
-    let marker_index = lower.rfind(NESTED_MARKER)?;
-    let parent = &relationship_part[..marker_index];
-    if parent.is_empty() {
         return None;
     }
-    let file_name = &relationship_part[marker_index + NESTED_MARKER.len()..];
-    let owner_name = strip_rels_suffix(file_name)?;
-    Some(format!("{parent}/{owner_name}"))
+    let without_ext = &relationship_part[..without_ext_len];
+    let bytes = without_ext.as_bytes();
+    if let Some(pos) = bytes
+        .windows(NESTED_RELS.len())
+        .rposition(|window| window.eq_ignore_ascii_case(NESTED_RELS))
+    {
+        let parent = &without_ext[..pos];
+        let owner_name = &without_ext[pos + NESTED_RELS.len()..];
+        if parent.is_empty() || owner_name.is_empty() || owner_name.contains('/') {
+            return None;
+        }
+        return Some(format!("{parent}/{owner_name}"));
+    }
+    if bytes
+        .get(..ROOT_RELS.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ROOT_RELS))
+    {
+        let owner_name = &without_ext[ROOT_RELS.len()..];
+        if owner_name.is_empty() || owner_name.contains('/') {
+            return None;
+        }
+        return Some(owner_name.to_owned());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -172,10 +174,10 @@ mod tests {
     }
 
     #[test]
-    fn relationship_owner_path_handles_case_and_root_parts() {
+    fn relationship_owner_path_matches_case_insensitively_and_supports_root_parts() {
         assert_eq!(relationship_owner_path("_rels/.rels"), Some(String::new()));
         assert_eq!(relationship_owner_path("_RELS/.RELS"), Some(String::new()));
-        assert_eq!(relationship_owner_path("_ReLs/.ReLs"), Some(String::new()));
+        assert_eq!(relationship_owner_path("_Rels/.Rels"), Some(String::new()));
         assert_eq!(
             relationship_owner_path("_rels/custom.xml.rels"),
             Some("custom.xml".to_owned())
@@ -192,6 +194,33 @@ mod tests {
             relationship_owner_path("ppt/slides/_RELS/slide1.xml.RELS"),
             Some("ppt/slides/slide1.xml".to_owned())
         );
+        assert_eq!(
+            relationship_owner_path("_RELS/root.xml.RELS"),
+            Some("root.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("_rels/root.xml.rels"),
+            Some("root.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("ppt/中文/_RELS/幻灯片1.xml.RELS"),
+            Some("ppt/中文/幻灯片1.xml".to_owned())
+        );
+
+        assert_eq!(relationship_owner_path("ppt/slides/_RELS/.RELS"), None);
+        assert_eq!(relationship_owner_path("_RELS/.xml"), None);
+        assert_eq!(relationship_owner_path("_RELS/nested/root.xml.RELS"), None);
+        assert_eq!(
+            relationship_owner_path("ppt/slides/_RELS/nested/slide1.xml.RELS"),
+            None
+        );
+        assert_eq!(relationship_owner_path("/_RELS/root.xml.RELS"), None);
+        assert_eq!(relationship_owner_path("ppt/slides/slide1.xml"), None);
+        assert_eq!(relationship_owner_path("中文"), None);
+    }
+
+    #[test]
+    fn resolves_case_mismatched_and_package_rels_image_targets() {
         assert_eq!(
             relationship_owner_path("PPT/Slides/_ReLs/Slide1.xml.ReLs"),
             Some("PPT/Slides/Slide1.xml".to_owned())
@@ -284,7 +313,7 @@ mod tests {
         converted.insert("ppt/media/image1.wmf".to_owned(), minimal_1x1_png());
 
         let (updated_bytes, count) =
-            replace_legacy_presentation_metafiles(&pptx, &converted).unwrap();
+            replace_legacy_presentation_metafiles(&pptx, converted).unwrap();
         assert_eq!(count, 1);
 
         let updated = Package::open(&updated_bytes).unwrap();

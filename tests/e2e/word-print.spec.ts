@@ -63,7 +63,8 @@ async function installDesktopMock(
       if (command === 'app_i18n_set_language'
         || command === 'app_theme_set'
         || command === 'app_startup_healthy'
-        || command === 'documents_set_current_file') {
+        || command === 'documents_set_current_file'
+        || command === 'documents_set_open_files') {
         return { success: true }
       }
       if (command === 'agents_conversations_list') return []

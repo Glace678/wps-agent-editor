@@ -142,8 +142,47 @@ function testParsePdfFontName(): void {
   // Do not strip style words that belong to the base family name without a delimiter
   const noDelimiter = parsePdfFontName('DengXianLight')
   assert.equal(noDelimiter.canonicalKey, 'dengxianlight')
+  assert.deepEqual(noDelimiter.aliases, ['dengxianlight', 'dengxian', '等线'])
+  assert.equal(noDelimiter.weightHint, 300)
   const romanInFamily = parsePdfFontName('TimesNewRoman')
   assert.equal(romanInFamily.canonicalKey, 'timesnewroman')
+  assert.deepEqual(romanInFamily.aliases, ['timesnewroman'])
+
+  // No-delimiter weight suffix fallback should expand aliases only when fallbackKey is in PDF_FONT_ALIAS_MAP
+  const yaheiBold = parsePdfFontName('MicrosoftYaHeiBold')
+  assert.equal(yaheiBold.canonicalKey, 'microsoftyaheibold')
+  assert.deepEqual(yaheiBold.aliases, ['microsoftyaheibold', 'microsoftyahei', '微软雅黑'])
+  assert.equal(yaheiBold.weightHint, 700)
+  assert.equal(yaheiBold.italicHint, false)
+
+  const simSunBold = parsePdfFontName('SimSunBold')
+  assert.equal(simSunBold.canonicalKey, 'simsunbold')
+  assert.deepEqual(simSunBold.aliases, ['simsunbold', 'simsun', '宋体'])
+  assert.equal(simSunBold.weightHint, 700)
+  assert.equal(simSunBold.italicHint, false)
+
+  const unknownBlack = parsePdfFontName('CustomBrandBlack')
+  assert.equal(unknownBlack.canonicalKey, 'custombrandblack')
+  assert.deepEqual(unknownBlack.aliases, ['custombrandblack'])
+
+  // CID encoding suffixes (-Identity-H, -Identity-V, -UniGB-UCS2-H, etc.) should be stripped before style suffixes
+  const simSunIdentity = parsePdfFontName('SimSun-Identity-H')
+  assert.equal(simSunIdentity.canonicalKey, 'simsun')
+  assert.deepEqual(simSunIdentity.aliases, ['simsun', '宋体'])
+  assert.equal(simSunIdentity.weightHint, undefined)
+  assert.equal(simSunIdentity.italicHint, false)
+
+  const stSongUniGb = parsePdfFontName('STSong-UniGB-UCS2-H')
+  assert.equal(stSongUniGb.canonicalKey, 'stsong')
+  assert.deepEqual(stSongUniGb.aliases, ['stsong', '华文宋体', 'simsun', '宋体'])
+  assert.equal(stSongUniGb.weightHint, undefined)
+  assert.equal(stSongUniGb.italicHint, false)
+
+  const simSunBoldIdentity = parsePdfFontName('SimSun-Bold-Identity-H')
+  assert.equal(simSunBoldIdentity.canonicalKey, 'simsun')
+  assert.deepEqual(simSunBoldIdentity.aliases, ['simsun', '宋体'])
+  assert.equal(simSunBoldIdentity.weightHint, 700)
+  assert.equal(simSunBoldIdentity.italicHint, false)
 
   // Empty / undefined input
   assert.deepEqual(parsePdfFontName(undefined), { canonicalKey: '', aliases: [], monoHint: false })
@@ -223,7 +262,9 @@ function testMatchPdfBodyFontCrossPlatformCjk(): void {
   // Windows CJK priority (DengXian > Microsoft YaHei > SimSun) remains unchanged
   const windowsCjkFonts = [
     makeFontFace({ fontId: 'sys:simsun', familyName: 'SimSun', displayName: '宋体', weight: 400 }),
+    makeFontFace({ fontId: 'sys:simsun-bold', familyName: 'SimSun', displayName: '宋体', faceName: 'Bold', weight: 700 }),
     makeFontFace({ fontId: 'sys:yahei', familyName: 'Microsoft YaHei', displayName: '微软雅黑', weight: 400 }),
+    makeFontFace({ fontId: 'sys:yahei-bold', familyName: 'Microsoft YaHei', displayName: '微软雅黑', faceName: 'Bold', weight: 700 }),
     makeFontFace({ fontId: 'sys:dengxian', familyName: 'DengXian', displayName: '等线', weight: 400 }),
     makeFontFace({ fontId: 'sys:noto-cjk', familyName: 'Noto Sans CJK SC', weight: 400 }),
   ]
@@ -232,6 +273,25 @@ function testMatchPdfBodyFontCrossPlatformCjk(): void {
     fontFamily: 'UnknownCJK',
   }))
   assert.equal(winMatch.fontId, 'sys:dengxian', 'Windows CJK priority should still prefer DengXian first')
+
+  // No-delimiter weight alias fallback and CID suffix stripping should resolve exact system fonts
+  const yaheiBoldMatch = matchPdfBodyFont(windowsCjkFonts, makeParagraph({
+    text: '微软雅黑粗体标题',
+    fontFamily: 'MicrosoftYaHeiBold',
+  }))
+  assert.equal(yaheiBoldMatch.fontId, 'sys:yahei-bold', 'MicrosoftYaHeiBold should match Microsoft YaHei Bold')
+
+  const simSunCidMatch = matchPdfBodyFont(windowsCjkFonts, makeParagraph({
+    text: '宋体正文段落',
+    fontFamily: 'SimSun-Identity-H',
+  }))
+  assert.equal(simSunCidMatch.fontId, 'sys:simsun', 'SimSun-Identity-H should match SimSun Regular')
+
+  const simSunBoldCidMatch = matchPdfBodyFont(windowsCjkFonts, makeParagraph({
+    text: '宋体粗体段落',
+    fontFamily: 'SimSun-Bold-Identity-H',
+  }))
+  assert.equal(simSunBoldCidMatch.fontId, 'sys:simsun-bold', 'SimSun-Bold-Identity-H should match SimSun Bold')
 }
 
 testParsePdfFontName()

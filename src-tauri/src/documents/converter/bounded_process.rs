@@ -60,6 +60,79 @@ pub(super) async fn run_process(
     run_bounded_command(command, timeout, output_path).await
 }
 
+/// RAII guard that ensures an active converter subprocess tree and its pipe
+/// reader tasks are terminated if `run_bounded_command` is cancelled or dropped
+/// mid-flight.
+struct BoundedProcessGuard {
+    child: Option<tokio::process::Child>,
+    pid: Option<u32>,
+    stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    active: bool,
+}
+
+impl BoundedProcessGuard {
+    fn new(
+        child: tokio::process::Child,
+        pid: Option<u32>,
+        stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+        stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            pid,
+            stdout_task,
+            stderr_task,
+            active: true,
+        }
+    }
+
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        self.child
+            .as_mut()
+            .expect("bounded process child still owned while armed")
+    }
+
+    fn mark_child_reaped(&mut self) {
+        self.pid = None;
+        self.child = None;
+    }
+
+    async fn terminate_and_reap_child(&mut self) {
+        reaper::terminate_process_tree(self.pid).await;
+        self.pid = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for BoundedProcessGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(pid) = self.pid.take() {
+            reaper::terminate_process_tree_sync(Some(pid));
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
 async fn run_bounded_command(
     mut command: Command,
     timeout: Duration,
@@ -74,14 +147,20 @@ async fn run_bounded_command(
     let mut child = command.spawn()?;
     let pid = child.id();
     reaper::bind_tokio_child(&child);
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+    let stdout_task = child.stdout.take().map(|stream| {
+        tokio::spawn(crate::process::read_capped_stream(
+            stream,
+            MAX_DIAGNOSTIC_BYTES,
+        ))
+    });
+    let stderr_task = child.stderr.take().map(|stream| {
+        tokio::spawn(crate::process::read_capped_stream(
+            stream,
+            MAX_DIAGNOSTIC_BYTES,
+        ))
+    });
+
+    let mut guard = BoundedProcessGuard::new(child, pid, stdout_task, stderr_task);
 
     let deadline = tokio::time::sleep_until(Instant::now() + timeout);
     tokio::pin!(deadline);
@@ -89,7 +168,11 @@ async fn run_bounded_command(
     output_monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (status, timed_out, output_limit_bytes) = loop {
         tokio::select! {
-            status = child.wait() => break (Some(status?), false, None),
+            status = guard.child_mut().wait() => {
+                let status = status?;
+                guard.mark_child_reaped();
+                break (Some(status), false, None);
+            }
             _ = &mut deadline => break (None, true, None),
             _ = output_monitor.tick(), if output_path.is_some() => {
                 if let Some(length) = output_path
@@ -103,12 +186,21 @@ async fn run_bounded_command(
         }
     };
     if timed_out || output_limit_bytes.is_some() {
-        reaper::terminate_process_tree(pid).await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        guard.terminate_and_reap_child().await;
     }
-    let stdout = join_capture(stdout_task).await;
-    let stderr = join_capture(stderr_task).await;
+    let (stdout_bytes, stdout_truncated) =
+        crate::process::join_capped_output(guard.stdout_task.take(), OUTPUT_DRAIN_TIMEOUT).await;
+    let (stderr_bytes, stderr_truncated) =
+        crate::process::join_capped_output(guard.stderr_task.take(), OUTPUT_DRAIN_TIMEOUT).await;
+    let stdout = CapturedOutput {
+        bytes: stdout_bytes,
+        truncated: stdout_truncated,
+    };
+    let stderr = CapturedOutput {
+        bytes: stderr_bytes,
+        truncated: stderr_truncated,
+    };
+    guard.disarm();
     Ok(ProcessResult {
         status,
         stdout,
@@ -116,41 +208,6 @@ async fn run_bounded_command(
         timed_out,
         output_limit_bytes,
     })
-}
-
-pub(super) async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> CapturedOutput {
-    let mut output = CapturedOutput::default();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = MAX_DIAGNOSTIC_BYTES.saturating_sub(output.bytes.len());
-                output
-                    .bytes
-                    .extend_from_slice(&buffer[..count.min(remaining)]);
-                output.truncated |= count > remaining;
-            }
-        }
-    }
-    output
-}
-
-async fn join_capture(task: Option<JoinHandle<CapturedOutput>>) -> CapturedOutput {
-    let Some(mut task) = task else {
-        return CapturedOutput::default();
-    };
-    match tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => CapturedOutput::default(),
-        Err(_) => {
-            task.abort();
-            CapturedOutput {
-                bytes: Vec::new(),
-                truncated: true,
-            }
-        }
-    }
 }
 
 pub(super) async fn command_version(executable: &Path, args: &[OsString]) -> Option<String> {
@@ -190,4 +247,167 @@ pub(super) fn extension(path: &Path) -> String {
 
 pub(super) fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    fn process_is_alive(pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        let result = unsafe { libc::kill(pid, 0) };
+        if result == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[tokio::test]
+    async fn dropping_armed_guard_aborts_stdout_and_stderr_tasks() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let stdout_aborted = Arc::new(AtomicBool::new(false));
+        let stderr_aborted = Arc::new(AtomicBool::new(false));
+        let stdout_flag = DropFlag(Arc::clone(&stdout_aborted));
+        let stderr_flag = DropFlag(Arc::clone(&stderr_aborted));
+
+        let stdout_task = tokio::spawn(async move {
+            let _flag = stdout_flag;
+            std::future::pending::<(Vec<u8>, bool)>().await
+        });
+        let stderr_task = tokio::spawn(async move {
+            let _flag = stderr_flag;
+            std::future::pending::<(Vec<u8>, bool)>().await
+        });
+
+        let guard = BoundedProcessGuard {
+            child: None,
+            pid: None,
+            stdout_task: Some(stdout_task),
+            stderr_task: Some(stderr_task),
+            active: true,
+        };
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (!stdout_aborted.load(Ordering::SeqCst) || !stderr_aborted.load(Ordering::SeqCst))
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            stdout_aborted.load(Ordering::SeqCst),
+            "stdout_task was not aborted when BoundedProcessGuard was dropped"
+        );
+        assert!(
+            stderr_aborted.load(Ordering::SeqCst),
+            "stderr_task was not aborted when BoundedProcessGuard was dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_run_bounded_command_terminates_process_group_including_grandchild() {
+        let temp = tempfile::tempdir().unwrap();
+        let child_pid_file = temp.path().join("child.pid");
+        let grandchild_pid_file = temp.path().join("grandchild.pid");
+
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(
+                "echo $$ > \"$CHILD_PID_FILE\"; sleep 30 & gc=$!; echo \"$gc\" > \"$GRANDCHILD_PID_FILE\"; wait \"$gc\"",
+            )
+            .env("CHILD_PID_FILE", &child_pid_file)
+            .env("GRANDCHILD_PID_FILE", &grandchild_pid_file);
+
+        let handle = tokio::spawn(async move {
+            run_bounded_command(command, Duration::from_secs(30), None).await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (!child_pid_file.exists() || !grandchild_pid_file.exists())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(child_pid_file.exists(), "child process did not start");
+        assert!(
+            grandchild_pid_file.exists(),
+            "grandchild process did not start"
+        );
+
+        let child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let grandchild_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            process_is_alive(child_pid),
+            "child should be alive before drop"
+        );
+        assert!(
+            process_is_alive(grandchild_pid),
+            "grandchild should be alive before drop"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while (process_is_alive(child_pid) || process_is_alive(grandchild_pid))
+            && Instant::now() < reap_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            !process_is_alive(child_pid),
+            "child pid {child_pid} survived run_bounded_command drop"
+        );
+        assert!(
+            !process_is_alive(grandchild_pid),
+            "grandchild pid {grandchild_pid} in process group survived run_bounded_command drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_bounded_command_normal_completion_and_timeout_regression() {
+        let mut ok_command = Command::new("sh");
+        ok_command
+            .arg("-c")
+            .arg("printf 'hello-stdout'; printf 'hello-stderr' >&2");
+        let ok_result = run_bounded_command(ok_command, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        assert!(!ok_result.timed_out);
+        assert!(ok_result.output_limit_bytes.is_none());
+        assert!(ok_result.status.is_some_and(|status| status.success()));
+        assert_eq!(ok_result.stdout.text(), "hello-stdout");
+        assert_eq!(ok_result.stderr.text(), "hello-stderr");
+
+        let mut slow_command = Command::new("sh");
+        slow_command.arg("-c").arg("sleep 30");
+        let timeout_result = run_bounded_command(slow_command, Duration::from_millis(80), None)
+            .await
+            .unwrap();
+        assert!(timeout_result.timed_out);
+        assert!(timeout_result.status.is_none());
+    }
 }
