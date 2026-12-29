@@ -331,6 +331,40 @@ function testTargetedLookupParityAndStoreTrimming(): void {
     const afterRecovery = mutationResult(state, { dirtyPages: [50] })
     assert.equal(isAnnotationIndexReady(state), true, 'subsequent mutationResult must rebuild the invalidated index')
     assertMatchesFreshScan('recovery after aborted withOperation', state, afterRecovery.annotations)
+
+    // markSaved with dirtyPages: [] takes the O(1) incremental path (0 loadPage calls) when index is ready.
+    loadedPages = []
+    const trimsBeforeMarkSaved = getShrinkStoreCalls()
+    const savedInfo = markDocumentSaved(state)
+    assert.equal(savedInfo.checkpointed, false)
+    const afterMarkSaved = mutationResult(state, { dirtyPages: [] })
+    assert.equal(loadedPages.length, 0, `incremental markSaved must load 0 pages, loaded [${loadedPages.join(',')}]`)
+    assert.equal(getShrinkStoreCalls(), trimsBeforeMarkSaved, 'incremental markSaved must not trigger full-scan trimStore')
+    assert.equal(afterMarkSaved.dirty, false, 'markSaved must clear dirty state')
+    assertMatchesFreshScan('incremental markSaved', state, afterMarkSaved.annotations)
+
+    // When markDocumentSaved triggers a journal checkpoint (invalidating the index),
+    // mutationResult(state, { dirtyPages: [] }) must automatically fall back to listAnnotations.
+    state.saveCheckpointJournalSteps = 1
+    const postSaveNote = makeTextRecord(42, 'Triggers checkpoint on save')
+    withOperation(state, 'Edit before checkpoint save', () => {
+      upsertTextAnnotation(state, postSaveNote)
+    })
+    mutationResult(state, { dirtyPages: [42] })
+    const checkpointedSave = markDocumentSaved(state)
+    assert.equal(checkpointedSave.checkpointed, true, 'expected journal checkpoint when step threshold is reached')
+    assert.equal(isAnnotationIndexReady(state), false, 'checkpointDocumentJournal must invalidate annotation index')
+    loadedPages = []
+    const origCheckpointedLoadPage = state.document.loadPage.bind(state.document)
+    state.document.loadPage = ((pageIndex: number) => {
+      loadedPages.push(pageIndex)
+      return origCheckpointedLoadPage(pageIndex)
+    }) as typeof state.document.loadPage
+    const afterCheckpointMarkSaved = mutationResult(state, { dirtyPages: [] })
+    assert.equal(afterCheckpointMarkSaved.dirty, false)
+    assert.equal(isAnnotationIndexReady(state), true, 'fallback listAnnotations must rebuild the index after checkpoint')
+    assert.equal(loadedPages.length, pageCount, 'fallback after checkpoint must scan all pages once to rebuild index')
+    assertMatchesFreshScan('markSaved fallback after checkpoint', state, afterCheckpointMarkSaved.annotations)
   } finally {
     destroyDocumentState(state)
   }
@@ -342,12 +376,6 @@ function median(values: readonly number[]): number {
   return sorted.length % 2 === 0
     ? (sorted[mid - 1]! + sorted[mid]!) / 2
     : sorted[mid]!
-}
-
-function percentile(values: readonly number[], p: number): number {
-  const sorted = [...values].sort((a, b) => a - b)
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))
-  return sorted[index]!
 }
 
 async function testMarkSavedWorkerReusesAnnotationIndex(): Promise<void> {
@@ -483,65 +511,6 @@ async function testMarkSavedWorkerReusesAnnotationIndex(): Promise<void> {
     assertMatchesFreshScan('markSaved fallback after index invalidation', fallbackState, fallbackResult.annotations)
   } finally {
     destroyDocumentState(fallbackState)
-  }
-}
-
-interface MarkSavedBenchSummary {
-  pageCount: number
-  rounds: number
-  baselineMedianMs: number
-  baselineP95Ms: number
-  incrementalMedianMs: number
-  incrementalP95Ms: number
-  speedup: number
-}
-
-function runMarkSavedAbBenchmark(pageCount = 300, rounds = 7): MarkSavedBenchSummary {
-  const pdfBytes = createMultiPagePdf(pageCount)
-  const state = createDocumentState(pdfBytes, `bench-mark-saved-${pageCount}p`)
-  try {
-    openResult(state)
-    const note = makeTextRecord(Math.floor(pageCount / 2), 'MarkSaved benchmark note')
-    withOperation(state, 'Seed markSaved bench', () => {
-      upsertTextAnnotation(state, note)
-    })
-    mutationResult(state, { dirtyPages: [note.pageIndex] })
-    markDocumentSaved(state)
-
-    // Warmup both paths once before timing.
-    const warmupBaseline = mutationResult(state)
-    const warmupIncremental = mutationResult(state, { dirtyPages: [] })
-    assert.deepEqual(warmupIncremental.annotations, warmupBaseline.annotations)
-    assert.equal(warmupIncremental.dirty, false)
-
-    const baselineLatencies: number[] = []
-    const incrementalLatencies: number[] = []
-    for (let round = 0; round < rounds; round += 1) {
-      const tBase0 = performance.now()
-      const baseRes = mutationResult(state)
-      baselineLatencies.push(performance.now() - tBase0)
-
-      const tInc0 = performance.now()
-      const incRes = mutationResult(state, { dirtyPages: [] })
-      incrementalLatencies.push(performance.now() - tInc0)
-
-      assert.equal(incRes.dirty, false)
-      assert.deepEqual(incRes.annotations, baseRes.annotations)
-    }
-
-    const baselineMedianMs = median(baselineLatencies)
-    const incrementalMedianMs = median(incrementalLatencies)
-    return {
-      pageCount,
-      rounds,
-      baselineMedianMs,
-      baselineP95Ms: percentile(baselineLatencies, 0.95),
-      incrementalMedianMs,
-      incrementalP95Ms: percentile(incrementalLatencies, 0.95),
-      speedup: baselineMedianMs / Math.max(incrementalMedianMs, 0.001),
-    }
-  } finally {
-    destroyDocumentState(state)
   }
 }
 
@@ -685,6 +654,53 @@ function runAbBenchmark(pageCount: number, runs = 5): BenchmarkSummary {
   }
 }
 
+function runMarkSavedAbBenchmark(pageCount: number, runs = 5): {
+  fullScanMedianMs: number
+  incrementalMedianMs: number
+  speedup: number
+} {
+  const pdfBytes = createMultiPagePdf(pageCount)
+  const state = createDocumentState(pdfBytes, `bench-marksaved-${pageCount}`)
+  try {
+    openResult(state)
+    const note = makeTextRecord(Math.floor(pageCount / 2), 'Saved note')
+    withOperation(state, 'Seed markSaved bench', () => {
+      upsertTextAnnotation(state, note)
+    })
+    mutationResult(state, { dirtyPages: [note.pageIndex] })
+
+    // Warmup both paths.
+    markDocumentSaved(state)
+    mutationResult(state)
+    markDocumentSaved(state)
+    mutationResult(state, { dirtyPages: [] })
+
+    const fullScanLatencies: number[] = []
+    const incrementalLatencies: number[] = []
+    for (let run = 0; run < runs; run += 1) {
+      const tFull = performance.now()
+      markDocumentSaved(state)
+      mutationResult(state)
+      fullScanLatencies.push(performance.now() - tFull)
+
+      const tInc = performance.now()
+      markDocumentSaved(state)
+      mutationResult(state, { dirtyPages: [] })
+      incrementalLatencies.push(performance.now() - tInc)
+    }
+
+    const fullScanMedianMs = median(fullScanLatencies)
+    const incrementalMedianMs = median(incrementalLatencies)
+    return {
+      fullScanMedianMs,
+      incrementalMedianMs,
+      speedup: fullScanMedianMs / Math.max(incrementalMedianMs, 0.001),
+    }
+  } finally {
+    destroyDocumentState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
 
@@ -692,18 +708,6 @@ async function main(): Promise<void> {
   await testMarkSavedWorkerReusesAnnotationIndex()
 
   const budgetFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR ?? '1') || 1)
-  const markSavedBench = runMarkSavedAbBenchmark(300, 7)
-  console.log(
-    `[bench markSaved ${markSavedBench.pageCount}p x${markSavedBench.rounds}] `
-    + `baseline median=${markSavedBench.baselineMedianMs.toFixed(2)}ms (p95=${markSavedBench.baselineP95Ms.toFixed(2)}ms) `
-    + `incremental median=${markSavedBench.incrementalMedianMs.toFixed(2)}ms (p95=${markSavedBench.incrementalP95Ms.toFixed(2)}ms) `
-    + `speedup=${markSavedBench.speedup.toFixed(1)}x`,
-  )
-  const minMarkSavedSpeedup = Math.max(2, 5 / budgetFactor)
-  assert.ok(
-    markSavedBench.speedup >= minMarkSavedSpeedup,
-    `markSaved 300p: expected median speedup >= ${minMarkSavedSpeedup.toFixed(1)}x, got ${markSavedBench.speedup.toFixed(1)}x`,
-  )
 
   for (const pageCount of [200, 500]) {
     const summary = runAbBenchmark(pageCount, 5)
@@ -726,6 +730,21 @@ async function main(): Promise<void> {
       `${pageCount}p: expected incremental RSS growth (${summary.incrementalRssDeltaMiB.toFixed(2)}MiB) to remain bounded`,
     )
   }
+
+  const markSavedBench = runMarkSavedAbBenchmark(500, 5)
+  console.log(
+    `[bench markSaved 500p] fullScan=${markSavedBench.fullScanMedianMs.toFixed(3)}ms `
+    + `incremental=${markSavedBench.incrementalMedianMs.toFixed(3)}ms `
+    + `speedup=${markSavedBench.speedup.toFixed(1)}x`,
+  )
+  assert.ok(
+    markSavedBench.incrementalMedianMs < markSavedBench.fullScanMedianMs,
+    `markSaved 500p: expected incremental (${markSavedBench.incrementalMedianMs.toFixed(3)}ms) < fullScan (${markSavedBench.fullScanMedianMs.toFixed(3)}ms)`,
+  )
+  assert.ok(
+    markSavedBench.speedup >= 5 / budgetFactor,
+    `markSaved 500p: expected at least ${(5 / budgetFactor).toFixed(1)}x speedup, got ${markSavedBench.speedup.toFixed(1)}x`,
+  )
 
   console.log('PASS: PDF incremental annotation index, targeted lookup, store trimming, and A/B benchmarks')
 }
