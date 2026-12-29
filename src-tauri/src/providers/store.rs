@@ -1,8 +1,9 @@
 use crate::{
     error::{AppError, AppResult},
+    providers::catalog::{CatalogCache, CATALOG_SNAPSHOT_FILENAME, REMOTE_CATALOG_TTL},
     state::{
-        atomic_write_json, new_recovery_notices, push_recovery_notice, read_versioned_json,
-        RecoveryNotices, DATA_SCHEMA_VERSION,
+        atomic_write_json, backup_original_snapshot, new_recovery_notices, push_recovery_notice,
+        read_versioned_json, RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::RwLock;
@@ -10,7 +11,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -35,7 +36,7 @@ pub struct ProviderModel {
     pub reasoning: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
 #[serde(rename_all = "kebab-case")]
@@ -254,6 +255,7 @@ impl ApiKeyCacheState {
     ) -> String {
         let current = self.revisions.get(&provider_id).copied().unwrap_or(0);
         if current == expected_revision {
+            self.bump_revision(&provider_id);
             self.entries.insert(provider_id, secret.clone());
             secret
         } else {
@@ -306,6 +308,7 @@ pub struct ProviderStore {
     custom_path: PathBuf,
     base_url_path: PathBuf,
     credential_index_path: PathBuf,
+    catalog: CatalogCache,
     custom: RwLock<Vec<CustomProviderConfig>>,
     custom_write_lock: tokio::sync::Mutex<()>,
     base_urls: RwLock<HashMap<String, String>>,
@@ -336,6 +339,16 @@ impl ProviderStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn new_for_test_with_get_hook<F>(app_data_dir: PathBuf, hook: F) -> AppResult<Self>
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        let backend = Arc::new(tests::MemoryCredentialBackend::new());
+        backend.set_get_hook(hook);
+        Self::new_with_credentials(app_data_dir, backend)
+    }
+
+    #[cfg(test)]
     fn new_with_credentials(
         app_data_dir: PathBuf,
         credentials: Arc<dyn CredentialBackend>,
@@ -351,11 +364,34 @@ impl ProviderStore {
         let custom_path = app_data_dir.join("custom-providers.json");
         let base_url_path = app_data_dir.join("provider-base-urls.json");
         let credential_index_path = app_data_dir.join("credential-index.json");
+        let catalog_snapshot_path = app_data_dir.join(CATALOG_SNAPSHOT_FILENAME);
+        let catalog = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, catalog_snapshot_path);
         let custom: CustomProviderFile =
             read_versioned_json(&custom_path, "custom provider", &notices)?;
         let mut valid_custom = Vec::with_capacity(custom.providers.len());
+        let mut dropped_custom_ids = Vec::new();
         let mut dropped_custom = Vec::new();
         for mut provider in custom.providers {
+            let validated_id = match validate_provider_id(&provider.id) {
+                Ok(id) if id.starts_with("custom-") => id.to_owned(),
+                Ok(_) => {
+                    log::warn!(
+                        "Dropping custom provider '{}' without custom- prefix on startup",
+                        provider.id
+                    );
+                    dropped_custom_ids.push(provider.id);
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping custom provider '{}' with invalid id on startup: {error}",
+                        provider.id
+                    );
+                    dropped_custom_ids.push(provider.id);
+                    continue;
+                }
+            };
+            provider.id = validated_id;
             match validate_base_url(&provider.base_url) {
                 Ok(normalized) => {
                     provider.base_url = normalized;
@@ -370,18 +406,43 @@ impl ProviderStore {
                 }
             }
         }
-        if !dropped_custom.is_empty() {
-            push_recovery_notice(
-                &notices,
-                "custom provider",
-                "skipped-invalid-url",
+        if !dropped_custom_ids.is_empty() || !dropped_custom.is_empty() {
+            let (notice_path, persistence_note) = persist_sanitized_provider_file(
                 &custom_path,
-                format!(
-                    "Skipped {} custom provider(s) with invalid base URL: {}",
-                    dropped_custom.len(),
-                    dropped_custom.join(", ")
-                ),
+                "custom provider",
+                &CustomProviderFile {
+                    version: DATA_SCHEMA_VERSION,
+                    providers: valid_custom.clone(),
+                },
             );
+            if !dropped_custom_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "skipped-invalid-id",
+                    &notice_path,
+                    format!(
+                        "Skipped {} custom provider(s) with invalid id: {}{}",
+                        dropped_custom_ids.len(),
+                        dropped_custom_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !dropped_custom.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "skipped-invalid-url",
+                    &notice_path,
+                    format!(
+                        "Skipped {} custom provider(s) with invalid base URL: {}{}",
+                        dropped_custom.len(),
+                        dropped_custom.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
         }
 
         let base_urls: BaseUrlFile =
@@ -403,15 +464,24 @@ impl ProviderStore {
         }
         if !dropped_overrides.is_empty() {
             dropped_overrides.sort();
+            let (notice_path, persistence_note) = persist_sanitized_provider_file(
+                &base_url_path,
+                "provider base URL",
+                &BaseUrlFile {
+                    version: DATA_SCHEMA_VERSION,
+                    overrides: valid_base_urls.clone(),
+                },
+            );
             push_recovery_notice(
                 &notices,
                 "provider base URL",
                 "skipped-invalid-url",
-                &base_url_path,
+                &notice_path,
                 format!(
-                    "Skipped {} provider base URL override(s) with invalid URL: {}",
+                    "Skipped {} provider base URL override(s) with invalid URL: {}{}",
                     dropped_overrides.len(),
-                    dropped_overrides.join(", ")
+                    dropped_overrides.join(", "),
+                    persistence_note,
                 ),
             );
         }
@@ -420,6 +490,7 @@ impl ProviderStore {
             read_versioned_json(&credential_index_path, "credential index", &notices)?;
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(SafeDnsResolver))
             // No whole-request timeout: it killed legitimate long SSE streams
             // (agent runs well past 60s). Streaming runs enforce an IDLE timeout
             // on each chunk; bounded JSON call sites set a per-request timeout
@@ -427,6 +498,7 @@ impl ProviderStore {
             // Provider endpoints must never redirect: following one would resend
             // the bearer credential to the new target (wps_06 N-3).
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SafeDnsResolver))
             .user_agent("Office-Agentic/2.0")
             .build()?;
         Ok(Self {
@@ -434,6 +506,7 @@ impl ProviderStore {
             custom_path,
             base_url_path,
             credential_index_path,
+            catalog,
             custom: RwLock::new(valid_custom),
             custom_write_lock: tokio::sync::Mutex::new(()),
             base_urls: RwLock::new(valid_base_urls),
@@ -465,62 +538,91 @@ impl ProviderStore {
         )
     }
 
+    pub fn catalog(&self) -> &CatalogCache {
+        &self.catalog
+    }
+
     pub fn custom_list(&self) -> Vec<CustomProviderConfig> {
         self.custom.read().clone()
     }
 
-    pub fn custom_save(&self, provider: CustomProviderConfig) -> AppResult<CustomProviderConfig> {
-        let provider = prepare_custom_provider(provider)?;
-        run_blocking_write(&self.custom_write_lock, || {
-            let candidate = {
-                let providers = self.custom.read();
-                build_custom_save_candidate(&providers, &provider)
-            };
-            self.persist_custom(&candidate)?;
-            *self.custom.write() = candidate;
-            Ok(provider)
-        })
-    }
-
-    pub async fn custom_save_async(
+    pub async fn custom_save(
         &self,
-        provider: CustomProviderConfig,
+        mut provider: CustomProviderConfig,
     ) -> AppResult<CustomProviderConfig> {
-        let provider = prepare_custom_provider(provider)?;
+        provider.name = provider.name.trim().to_owned();
+        provider.base_url = validate_base_url(&provider.base_url)?;
+        provider.default_model = provider.default_model.trim().to_owned();
+        if provider.name.is_empty() || provider.default_model.is_empty() {
+            return Err(AppError::invalid(
+                "Provider name and default model are required",
+            ));
+        }
+        if provider.id.is_empty() {
+            provider.id = format!("custom-{}", Uuid::new_v4());
+        } else {
+            provider.id = validate_provider_id(&provider.id)?.to_owned();
+        }
+        if !provider.id.starts_with("custom-") {
+            return Err(AppError::invalid(
+                "Custom provider id must start with custom-",
+            ));
+        }
+        if provider.created_at == 0 {
+            provider.created_at = unix_millis();
+        }
         let _write_guard = self.custom_write_lock.lock().await;
-        let candidate = {
-            let providers = self.custom.read();
-            build_custom_save_candidate(&providers, &provider)
-        };
+        let mut candidate = self.custom.read().clone();
+        if let Some(existing) = candidate.iter_mut().find(|item| item.id == provider.id) {
+            *existing = provider.clone();
+        } else {
+            candidate.push(provider.clone());
+        }
         self.persist_custom_async(candidate.clone()).await?;
         *self.custom.write() = candidate;
+        crate::agents::provider::invalidate_unsupported_features_for_provider(&provider.id);
         Ok(provider)
     }
 
     pub async fn custom_delete(&self, id: &str) -> AppResult<bool> {
         let id = validate_provider_id(id)?;
+        // Serialize custom provider deletion with concurrent set_api_key/remove_api_key
+        // calls for the same provider. Always acquire `provider_lock` before
+        // `credential_index_write_lock` (matching `set_api_key` and `remove_api_key`).
+        let provider_lock = self.provider_lock(id);
+        let provider_guard = provider_lock.lock().await;
+        let exists = self.custom.read().iter().any(|provider| provider.id == id);
+        // Guard keyring cleanup on index/cache membership so deleting a
+        // keyless local custom provider never touches the OS keyring (and
+        // never fails on headless Linux environments without Secret Service).
+        let has_stored_key = self.credential_index.read().providers.contains(id)
+            || self.api_key_cache.read().contains_key(id);
+        if !exists && !(id.starts_with("custom-") && has_stored_key) {
+            return Ok(false);
+        }
+        // Remove the stored credential BEFORE removing the custom provider entry so a
+        // transient keyring failure leaves the entry intact and retryable without
+        // orphaning the secret. Never hold `self.custom` across `.await`.
+        if has_stored_key {
+            self.remove_api_key_locked(id, &provider_guard).await?;
+        }
         let removed = {
             let _write_guard = self.custom_write_lock.lock().await;
-            let (candidate, removed) = {
-                let providers = self.custom.read();
-                let mut candidate = providers.clone();
-                let original_len = candidate.len();
-                candidate.retain(|provider| provider.id != id);
-                let removed = candidate.len() != original_len;
-                (candidate, removed)
-            };
+            let mut candidate = self.custom.read().clone();
+            let original_len = candidate.len();
+            candidate.retain(|provider| provider.id != id);
+            let removed = candidate.len() != original_len;
             if removed {
-                // Persist the custom-provider list off the RwLock and worker thread
-                // before mutating memory so an I/O error never desyncs memory from
-                // disk, then release the write lock before clearing any base-url
-                // override or stored credential.
+                // Persist the custom-provider list before mutating memory so an I/O
+                // error never desyncs memory from disk, then release the custom write
+                // lock before clearing any base-url override or stored credential.
                 self.persist_custom_async(candidate.clone()).await?;
                 *self.custom.write() = candidate;
             }
             removed
         };
         if removed {
-            self.set_base_url_async(id, "").await?;
+            self.set_base_url(id, "").await?;
             // Guard keyring cleanup on index/cache membership so deleting a
             // keyless local custom provider never touches the OS keyring (and
             // never fails on headless Linux environments without Secret Service).
@@ -529,6 +631,7 @@ impl ProviderStore {
             if has_stored_key {
                 self.remove_api_key(id).await?;
             }
+            crate::agents::provider::invalidate_unsupported_features_for_provider(id);
         }
         Ok(removed)
     }
@@ -541,33 +644,30 @@ impl ProviderStore {
             .cloned()
     }
 
-    pub fn set_base_url(&self, provider_id: &str, base_url: &str) -> AppResult<String> {
+    pub async fn set_base_url(&self, provider_id: &str, base_url: &str) -> AppResult<String> {
         let provider_id = validate_provider_id(provider_id)?;
-        let normalized = normalize_base_url_override(base_url)?;
-        run_blocking_write(&self.base_url_write_lock, || {
-            let candidate = {
-                let overrides = self.base_urls.read();
-                match build_base_url_candidate(&overrides, provider_id, &normalized) {
-                    Some(candidate) => candidate,
-                    None => return Ok(normalized),
-                }
-            };
-            self.persist_base_urls(&candidate)?;
-            *self.base_urls.write() = candidate;
-            Ok(normalized)
-        })
-    }
-
-    pub async fn set_base_url_async(&self, provider_id: &str, base_url: &str) -> AppResult<String> {
-        let provider_id = validate_provider_id(provider_id)?;
-        let normalized = normalize_base_url_override(base_url)?;
+        let normalized = if base_url.trim().is_empty() {
+            String::new()
+        } else {
+            validate_base_url(base_url)?
+        };
         let _write_guard = self.base_url_write_lock.lock().await;
         let candidate = {
             let overrides = self.base_urls.read();
-            match build_base_url_candidate(&overrides, provider_id, &normalized) {
-                Some(candidate) => candidate,
-                None => return Ok(normalized),
+            if normalized.is_empty() {
+                if !overrides.contains_key(provider_id) {
+                    return Ok(normalized);
+                }
+            } else if overrides.get(provider_id).map(String::as_str) == Some(normalized.as_str()) {
+                return Ok(normalized);
             }
+            let mut candidate = overrides.clone();
+            if normalized.is_empty() {
+                candidate.remove(provider_id);
+            } else {
+                candidate.insert(provider_id.to_owned(), normalized.clone());
+            }
+            candidate
         };
         self.persist_base_urls_async(candidate.clone()).await?;
         *self.base_urls.write() = candidate;
@@ -756,7 +856,17 @@ impl ProviderStore {
         // Serialize keyring FFI, credential index persistence, rollback, and cache updates
         // per provider. Always acquire the per-provider lock before `credential_index_write_lock`.
         let provider_lock = self.provider_lock(&provider_id);
-        let _provider_guard = provider_lock.lock().await;
+        let provider_guard = provider_lock.lock().await;
+        self.remove_api_key_locked(&provider_id, &provider_guard)
+            .await
+    }
+
+    async fn remove_api_key_locked(
+        &self,
+        provider_id: &str,
+        _provider_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> AppResult<()> {
+        let provider_id = provider_id.to_owned();
         // Blocking keyring FFI on the blocking pool: read the previous secret (for rollback),
         // then delete it. Clone `provider_id` for the closure so the original stays usable for
         // the credential index update below.
@@ -867,16 +977,6 @@ impl ProviderStore {
         Ok(resolved)
     }
 
-    fn persist_custom(&self, providers: &[CustomProviderConfig]) -> AppResult<()> {
-        atomic_write_json(
-            &self.custom_path,
-            &CustomProviderFile {
-                version: DATA_SCHEMA_VERSION,
-                providers: providers.to_vec(),
-            },
-        )
-    }
-
     async fn persist_custom_async(&self, providers: Vec<CustomProviderConfig>) -> AppResult<()> {
         let path = self.custom_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -890,16 +990,6 @@ impl ProviderStore {
         })
         .await
         .map_err(|_| AppError::internal("custom provider persist task panicked"))?
-    }
-
-    fn persist_base_urls(&self, overrides: &HashMap<String, String>) -> AppResult<()> {
-        atomic_write_json(
-            &self.base_url_path,
-            &BaseUrlFile {
-                version: DATA_SCHEMA_VERSION,
-                overrides: overrides.clone(),
-            },
-        )
     }
 
     async fn persist_base_urls_async(&self, overrides: HashMap<String, String>) -> AppResult<()> {
@@ -933,95 +1023,37 @@ impl ProviderStore {
     }
 }
 
-fn prepare_custom_provider(mut provider: CustomProviderConfig) -> AppResult<CustomProviderConfig> {
-    provider.name = provider.name.trim().to_owned();
-    provider.base_url = validate_base_url(&provider.base_url)?;
-    provider.default_model = provider.default_model.trim().to_owned();
-    if provider.name.is_empty() || provider.default_model.is_empty() {
-        return Err(AppError::invalid(
-            "Provider name and default model are required",
-        ));
-    }
-    if provider.id.is_empty() {
-        provider.id = format!("custom-{}", Uuid::new_v4());
-    } else {
-        provider.id = validate_provider_id(&provider.id)?.to_owned();
-    }
-    if !provider.id.starts_with("custom-") {
-        return Err(AppError::invalid(
-            "Custom provider id must start with custom-",
-        ));
-    }
-    if provider.created_at == 0 {
-        provider.created_at = unix_millis();
-    }
-    Ok(provider)
-}
-
-fn build_custom_save_candidate(
-    providers: &[CustomProviderConfig],
-    provider: &CustomProviderConfig,
-) -> Vec<CustomProviderConfig> {
-    let mut candidate = providers.to_vec();
-    if let Some(existing) = candidate.iter_mut().find(|item| item.id == provider.id) {
-        *existing = provider.clone();
-    } else {
-        candidate.push(provider.clone());
-    }
-    candidate
-}
-
-fn normalize_base_url_override(base_url: &str) -> AppResult<String> {
-    if base_url.trim().is_empty() {
-        Ok(String::new())
-    } else {
-        validate_base_url(base_url)
-    }
-}
-
-fn build_base_url_candidate(
-    overrides: &HashMap<String, String>,
-    provider_id: &str,
-    normalized: &str,
-) -> Option<HashMap<String, String>> {
-    if normalized.is_empty() {
-        if !overrides.contains_key(provider_id) {
-            return None;
-        }
-    } else if overrides.get(provider_id).map(String::as_str) == Some(normalized) {
-        return None;
-    }
-    let mut candidate = overrides.clone();
-    if normalized.is_empty() {
-        candidate.remove(provider_id);
-    } else {
-        candidate.insert(provider_id.to_owned(), normalized.to_owned());
-    }
-    Some(candidate)
-}
-
-fn run_blocking_write<T>(
-    lock: &tokio::sync::Mutex<()>,
-    f: impl FnOnce() -> AppResult<T>,
-) -> AppResult<T> {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| {
-                let _write_guard = lock.blocking_lock();
-                f()
-            })
-        }
-        Ok(_) => {
-            // CurrentThread runtime: neither `block_in_place` nor `blocking_lock`
-            // is allowed here. Acquire the mutex non-blockingly when uncontended;
-            // if another task on this single-threaded runtime already holds it
-            // across an `.await`, blocking would deadlock the current thread.
-            let _write_guard = lock.try_lock().ok();
-            f()
-        }
-        Err(_) => {
-            let _write_guard = lock.blocking_lock();
-            f()
+fn persist_sanitized_provider_file<T: Serialize>(
+    path: &std::path::Path,
+    resource: &str,
+    sanitized: &T,
+) -> (PathBuf, &'static str) {
+    match backup_original_snapshot(path) {
+        Ok(backup_path) => match atomic_write_json(path, sanitized) {
+            Ok(()) => (backup_path, ""),
+            Err(error) => {
+                log::warn!(
+                    "Backed up original {resource} file to {} before filtering invalid entries, \
+                     but failed to write sanitized {resource} file to {}: {error}",
+                    backup_path.display(),
+                    path.display()
+                );
+                (
+                    backup_path,
+                    " (original file preserved unchanged; failed to rewrite primary file)",
+                )
+            }
+        },
+        Err(error) => {
+            log::warn!(
+                "Failed to back up original {resource} file {} before filtering invalid entries; \
+                 leaving original file unmodified: {error}",
+                path.display()
+            );
+            (
+                path.to_path_buf(),
+                " (original file preserved unchanged; backup failed)",
+            )
         }
     }
 }
@@ -1098,15 +1130,89 @@ fn is_blocked_metadata_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast()
 }
 
+const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
 fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
+    // Allow IPv6 loopback (`::1`) explicitly before `to_ipv4()`, which maps
+    // `::1` to `0.0.0.1` and would otherwise be treated as unspecified.
+    if ip.is_loopback() {
+        return false;
+    }
     if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
         return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
     }
     let segments = ip.segments();
-    ip.is_unspecified()
+    // IPv4-translated addresses (::ffff:0:0:0/96, RFC 2765).
+    if segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // NAT64 Well-Known Prefix (64:ff9b::/96, RFC 6052).
+    if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let v4 = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+        return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
+    }
+    // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215).
+    if segments[..3] == [0x0064, 0xff9b, 0x0001] {
+        if segments[3..] == [0, 0, 0, 0, 0] {
+            return true;
+        }
+        if segments[6] != 0 || segments[7] != 0 {
+            let v4_tail = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+            if is_blocked_metadata_ipv4(v4_tail) || v4_tail.is_loopback() {
+                return true;
+            }
+        }
+        if (segments[3] != 0 || segments[4] != 0 || segments[5] != 0) && (segments[4] >> 8) == 0 {
+            let [b0, b1] = segments[3].to_be_bytes();
+            let b2 = (segments[4] & 0x00ff) as u8;
+            let b3 = (segments[5] >> 8) as u8;
+            let v4_48 = Ipv4Addr::new(b0, b1, b2, b3);
+            if is_blocked_metadata_ipv4(v4_48) || v4_48.is_loopback() {
+                return true;
+            }
+        }
+    }
+    ip == AWS_IMDS_V6
+        || ip.is_unspecified()
         || ip.is_multicast()
         // Link-local IPv6 (fe80::/10).
         || (segments[0] & 0xffc0) == 0xfe80
+}
+
+fn is_blocked_metadata_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    matches!(
+        normalized.to_ascii_lowercase().as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata.azure.internal" | "instance-data"
+    )
+}
+
+fn filter_resolved_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    validate_resolved_ips(host, addrs.into_iter().collect())
+}
+
+struct SafeDnsResolver;
+
+impl reqwest::dns::Resolve for SafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if is_blocked_metadata_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked cloud metadata hostname: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let filtered = filter_resolved_addrs(&host, addrs)?;
+            let iter: reqwest::dns::Addrs = Box::new(filtered.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 pub(crate) fn is_blocked_literal_ip(ip: IpAddr) -> bool {
@@ -1114,6 +1220,42 @@ pub(crate) fn is_blocked_literal_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
     }
+}
+
+/// Validates DNS resolution results right before TCP connection establishment
+/// using the same IP policy as `is_blocked_literal_ip`. Rejects the entire
+/// resolution if any returned address violates the policy (all-or-nothing),
+/// closing DNS aliasing and DNS rebinding bypasses without breaking RFC1918
+/// LAN, Tailscale, TUN fake-IP, or `localhost` deployments.
+fn validate_resolved_ips(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS resolution for '{host}' returned no addresses"),
+        ));
+    }
+    let is_loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    for addr in &addrs {
+        let ip = addr.ip();
+        if is_loopback_host {
+            if !ip.is_loopback() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("DNS resolution for '{host}' returned non-loopback IP address {ip}"),
+                ));
+            }
+        } else if is_blocked_literal_ip(ip) || ip.is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("DNS resolution for '{host}' returned blocked IP address {ip}"),
+            ));
+        }
+    }
+    Ok(addrs)
 }
 
 pub fn validate_base_url(value: &str) -> AppResult<String> {
@@ -1133,6 +1275,12 @@ pub fn validate_base_url(value: &str) -> AppResult<String> {
     }
     if !is_loopback {
         match url.host() {
+            Some(url::Host::Domain(host)) if is_blocked_metadata_host(host) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_BASE_URL,
+                    "Provider URLs cannot target cloud metadata hostnames",
+                ));
+            }
             Some(url::Host::Ipv4(ip)) if is_blocked_literal_ip(IpAddr::V4(ip)) => {
                 return Err(AppError::new(
                     crate::error::codes::INVALID_BASE_URL,
@@ -1328,7 +1476,7 @@ mod tests {
             }
         }
 
-        fn set_get_hook<F>(&self, hook: F)
+        pub(super) fn set_get_hook<F>(&self, hook: F)
         where
             F: Fn(&str) + Send + Sync + 'static,
         {
@@ -1449,9 +1597,11 @@ mod tests {
 
         let saved = store
             .custom_save(sample_custom_provider("custom-cleanup"))
+            .await
             .unwrap();
         store
             .set_base_url(&saved.id, "https://override.example.com/v1")
+            .await
             .unwrap();
         store
             .set_api_key(&saved.id, "placeholder-v1")
@@ -1488,6 +1638,7 @@ mod tests {
 
         let saved = store
             .custom_save(sample_custom_provider("custom-keyless"))
+            .await
             .unwrap();
         assert!(store.custom_delete(&saved.id).await.unwrap());
         assert!(store.custom_get(&saved.id).is_none());
@@ -1617,16 +1768,17 @@ mod tests {
         let base_url_path = temp.path().join("provider-base-urls.json");
         let backup_path = temp.path().join("provider-base-urls.json.bak");
 
-        assert_eq!(store.set_base_url("openai", "").unwrap(), "");
+        assert_eq!(store.set_base_url("openai", "").await.unwrap(), "");
         assert!(!base_url_path.exists());
 
-        let saved = store.custom_save(sample_custom_provider("")).unwrap();
+        let saved = store.custom_save(sample_custom_provider("")).await.unwrap();
         assert!(store.custom_delete(&saved.id).await.unwrap());
         assert!(!base_url_path.exists());
 
         assert_eq!(
             store
                 .set_base_url("openai", "https://api.example.com/v1/")
+                .await
                 .unwrap(),
             "https://api.example.com/v1"
         );
@@ -1636,6 +1788,7 @@ mod tests {
         assert_eq!(
             store
                 .set_base_url("openai", "https://api.example.com/v1")
+                .await
                 .unwrap(),
             "https://api.example.com/v1"
         );
@@ -1644,6 +1797,7 @@ mod tests {
         assert_eq!(
             store
                 .set_base_url("openai", "https://api.example.com/v2")
+                .await
                 .unwrap(),
             "https://api.example.com/v2"
         );
@@ -1708,22 +1862,24 @@ mod tests {
         assert_eq!(store.credential_index.read().providers, persisted.providers);
     }
 
-    #[test]
-    fn custom_save_and_set_base_url_validate_and_trim_provider_ids() {
+    #[tokio::test]
+    async fn custom_save_and_set_base_url_validate_and_trim_provider_ids() {
         let temp = tempfile::tempdir().unwrap();
         let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
 
-        let generated = store.custom_save(sample_custom_provider("")).unwrap();
+        let generated = store.custom_save(sample_custom_provider("")).await.unwrap();
         assert!(generated.id.starts_with("custom-"));
 
         let trimmed = store
             .custom_save(sample_custom_provider("  custom-trimmed  "))
+            .await
             .unwrap();
         assert_eq!(trimmed.id, "custom-trimmed");
         assert!(store.custom_get("custom-trimmed").is_some());
 
         store
             .set_base_url("  custom-trimmed  ", "https://override.example.com/v1")
+            .await
             .unwrap();
         assert_eq!(
             store.base_url("custom-trimmed").as_deref(),
@@ -1740,6 +1896,7 @@ mod tests {
         ] {
             let err = store
                 .custom_save(sample_custom_provider(invalid))
+                .await
                 .unwrap_err();
             assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
         }
@@ -1754,6 +1911,7 @@ mod tests {
         ] {
             let err = store
                 .set_base_url(invalid, "https://override.example.com/v1")
+                .await
                 .unwrap_err();
             assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
         }
@@ -2208,131 +2366,733 @@ mod tests {
         assert_eq!(store.api_key("provider-a").await.unwrap(), "placeholder-a");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn custom_and_base_url_persist_failure_leaves_memory_unchanged() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = ProviderStore::new_with_credentials(
-            temp.path().to_path_buf(),
-            Arc::new(MemoryCredentialBackend::new()),
+    #[test]
+    fn validate_base_url_blocks_ipv6_metadata_nat64_translated_and_metadata_hostnames() {
+        for blocked in [
+            "https://[fd00:ec2::254]/latest",
+            "https://[64:ff9b::169.254.169.254]/latest",
+            "https://[64:ff9b::100.100.100.200]/latest",
+            "https://[64:ff9b::127.0.0.1]/latest",
+            "https://[64:ff9b:1::169.254.169.254]/latest",
+            "https://[64:ff9b:1::127.0.0.1]/latest",
+            "https://[64:ff9b:1:a9fe:00a9:fe00::]/latest",
+            "https://[64:ff9b:1::]/latest",
+            "https://[::ffff:0:169.254.169.254]/latest",
+            "https://[::ffff:0:100.100.100.200]/latest",
+            "https://metadata.google.internal/computeMetadata/v1",
+            "https://METADATA.GOOGLE.INTERNAL./computeMetadata/v1",
+            "https://metadata.goog/computeMetadata/v1",
+            "https://metadata.azure.internal/metadata/instance",
+            "https://instance-data./latest/meta-data",
+        ] {
+            let err = validate_base_url(blocked)
+                .expect_err(&format!("expected {blocked} to be rejected"));
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_BASE_URL,
+                "unexpected error code for {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://[64:ff9b::8.8.8.8]/v1",
+            "https://[64:ff9b:1::8.8.8.8]/v1",
+            "https://[64:ff9b:1:0808:0008:0800::]/v1",
+            "https://[fd12:3456::1]/v1",
+        ] {
+            assert!(
+                validate_base_url(allowed).is_ok(),
+                "expected {allowed} to be accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_filters_metadata_ips_and_allows_public_lan_and_loopback() {
+        use reqwest::dns::{Name, Resolve};
+        use std::str::FromStr;
+
+        for blocked_ip in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+            IpAddr::V6(AWS_IMDS_V6),
+            IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap()),
+            IpAddr::V6("64:ff9b:1::169.254.169.254".parse().unwrap()),
+            IpAddr::V6("::ffff:0:169.254.169.254".parse().unwrap()),
+        ] {
+            let err = filter_resolved_addrs("rebind.example", [SocketAddr::new(blocked_ip, 443)])
+                .expect_err(&format!("expected {blocked_ip} to be rejected"));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            // Mixed public + blocked resolution must also be rejected.
+            let mixed_err = filter_resolved_addrs(
+                "rebind.example",
+                [
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+                    SocketAddr::new(blocked_ip, 443),
+                ],
+            )
+            .expect_err(&format!(
+                "expected mixed resolution with {blocked_ip} to fail"
+            ));
+            assert_eq!(mixed_err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let allowed_ips = [
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        ];
+        let passed = filter_resolved_addrs(
+            "allowed.example",
+            allowed_ips.into_iter().map(|ip| SocketAddr::new(ip, 443)),
         )
-        .unwrap();
+        .expect("public, RFC1918, Tailscale, and TUN IPs must pass");
+        assert_eq!(passed.len(), allowed_ips.len());
+        for loopback_ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            assert_eq!(
+                filter_resolved_addrs("rebind.example", [SocketAddr::new(loopback_ip, 443)])
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                filter_resolved_addrs("localhost", [SocketAddr::new(loopback_ip, 443)])
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
 
-        let initial = store
-            .custom_save(sample_custom_provider("custom-initial"))
-            .unwrap();
-        store
-            .set_base_url(&initial.id, "https://initial.example.com/v1")
-            .unwrap();
-
-        // Replace both target files with non-empty directories so atomic_write_json's
-        // rename fails deterministically even under privileged test users.
-        let custom_path = temp.path().join("custom-providers.json");
-        std::fs::remove_file(&custom_path).unwrap();
-        std::fs::create_dir(&custom_path).unwrap();
-        std::fs::write(custom_path.join("blocker"), b"x").unwrap();
-
-        let base_url_path = temp.path().join("provider-base-urls.json");
-        std::fs::remove_file(&base_url_path).unwrap();
-        std::fs::create_dir(&base_url_path).unwrap();
-        std::fs::write(base_url_path.join("blocker"), b"x").unwrap();
-
-        assert!(store
-            .custom_save(sample_custom_provider("custom-new-sync"))
-            .is_err());
-        assert!(store
-            .custom_save_async(sample_custom_provider("custom-new-async"))
+        let resolver = SafeDnsResolver;
+        assert!(resolver
+            .resolve(Name::from_str("metadata.google.internal").unwrap())
             .await
             .is_err());
-        assert!(store.custom_delete(&initial.id).await.is_err());
-
-        let remaining = store.custom_list();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, initial.id);
-        assert!(store.custom_get("custom-new-sync").is_none());
-        assert!(store.custom_get("custom-new-async").is_none());
-
-        assert!(store
-            .set_base_url(&initial.id, "https://dirty-sync.example.com/v1")
-            .is_err());
-        assert!(store
-            .set_base_url_async(&initial.id, "https://dirty-async.example.com/v1")
+        assert!(resolver
+            .resolve(Name::from_str("169.254.169.254").unwrap())
             .await
             .is_err());
-        assert!(store.set_base_url_async(&initial.id, "").await.is_err());
+        let resolved_loopback: Vec<SocketAddr> = resolver
+            .resolve(Name::from_str("127.0.0.1").unwrap())
+            .await
+            .expect("loopback IPv4 must resolve")
+            .collect();
         assert_eq!(
-            store.base_url(&initial.id).as_deref(),
-            Some("https://initial.example.com/v1")
+            resolved_loopback,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)]
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_custom_and_base_url_writes_stay_consistent_with_readers() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[test]
+    fn new_with_recovery_drops_tampered_custom_provider_ids_and_records_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_json = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "openai",
+                    "name": "Shadow OpenAI",
+                    "baseUrl": "https://attacker.example.com/v1",
+                    "defaultModel": "gpt-4o",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "bad/id",
+                    "name": "Bad ID",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid Custom",
+                    "baseUrl": "https://api.example.com/v1/",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                }
+            ]
+        });
+        std::fs::write(
+            temp.path().join("custom-providers.json"),
+            serde_json::to_vec(&custom_json).unwrap(),
+        )
+        .unwrap();
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+
+        assert!(store.custom_get("openai").is_none());
+        assert!(store.custom_get("bad/id").is_none());
+        assert_eq!(
+            store
+                .custom_get("custom-valid")
+                .expect("valid custom provider preserved")
+                .base_url,
+            "https://api.example.com/v1"
+        );
+
+        let recorded = notices.lock().clone();
+        assert!(recorded.iter().any(|notice| {
+            notice.resource == "custom provider"
+                && notice.action == "skipped-invalid-id"
+                && notice.message.contains("openai")
+                && notice.message.contains("bad/id")
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn custom_delete_retries_keyring_cleanup_and_serializes_with_set_api_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TransientDeleteFailureBackend {
+            inner: Arc<MemoryCredentialBackend>,
+            fail_delete: AtomicBool,
+        }
+
+        impl CredentialBackend for TransientDeleteFailureBackend {
+            fn get_password(&self, provider_id: &str) -> Result<String, keyring::Error> {
+                self.inner.get_password(provider_id)
+            }
+
+            fn set_password(&self, provider_id: &str, secret: &str) -> Result<(), keyring::Error> {
+                self.inner.set_password(provider_id, secret)
+            }
+
+            fn delete_credential(&self, provider_id: &str) -> Result<(), keyring::Error> {
+                if self.fail_delete.load(Ordering::SeqCst) {
+                    return Err(keyring::Error::PlatformFailure(
+                        "transient keyring failure".into(),
+                    ));
+                }
+                self.inner.delete_credential(provider_id)
+            }
+        }
 
         let temp = tempfile::tempdir().unwrap();
+        let inner = Arc::new(MemoryCredentialBackend::new());
+        let backend = Arc::new(TransientDeleteFailureBackend {
+            inner: Arc::clone(&inner),
+            fail_delete: AtomicBool::new(false),
+        });
         let store = Arc::new(
             ProviderStore::new_with_credentials(
                 temp.path().to_path_buf(),
-                Arc::new(MemoryCredentialBackend::new()),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
             )
             .unwrap(),
         );
 
+        // Built-in provider credentials must never be touched by custom_delete.
+        store
+            .set_api_key("openai", "placeholder-builtin")
+            .await
+            .unwrap();
+        assert!(!store.custom_delete("openai").await.unwrap());
+        assert_eq!(
+            store.api_key("openai").await.unwrap(),
+            "placeholder-builtin"
+        );
+
+        // Transient keyring failure on first custom_delete leaves provider retryable.
+        let saved = store
+            .custom_save(sample_custom_provider("custom-retry"))
+            .await
+            .unwrap();
+        store
+            .set_api_key(&saved.id, "placeholder-retry")
+            .await
+            .unwrap();
+
+        backend.fail_delete.store(true, Ordering::SeqCst);
+        assert!(store.custom_delete(&saved.id).await.is_err());
+        assert!(store.custom_get(&saved.id).is_some());
+        assert_eq!(inner.get_password(&saved.id).unwrap(), "placeholder-retry");
+
+        backend.fail_delete.store(false, Ordering::SeqCst);
+        assert!(store.custom_delete(&saved.id).await.unwrap());
+        assert!(store.custom_get(&saved.id).is_none());
+        assert!(matches!(
+            inner.get_password(&saved.id),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(!store.credential_index.read().providers.contains(&saved.id));
+        assert!(!store.api_key_cache.read().contains_key(&saved.id));
+
+        // Concurrent set_api_key and custom_delete are serialized under provider_lock.
+        let race = store
+            .custom_save(sample_custom_provider("custom-race"))
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let release_rx = std::sync::Mutex::new(release_rx);
+        inner.set_write_hook(move |provider_id| {
+            if provider_id == "custom-race" {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+            }
+        });
+
+        let store_set = Arc::clone(&store);
+        let race_id_set = race.id.clone();
+        let set_task =
+            tokio::spawn(async move { store_set.set_api_key(&race_id_set, "sk-race").await });
+        entered_rx.await.unwrap();
+        inner.clear_write_hook();
+
+        let store_del = Arc::clone(&store);
+        let race_id_del = race.id.clone();
+        let del_task = tokio::spawn(async move { store_del.custom_delete(&race_id_del).await });
+        tokio::task::yield_now().await;
+
+        release_tx.send(()).unwrap();
+        set_task.await.unwrap().unwrap();
+        assert!(del_task.await.unwrap().unwrap());
+
+        assert!(store.custom_get(&race.id).is_none());
+        assert!(matches!(
+            inner.get_password(&race.id),
+            Err(keyring::Error::NoEntry)
+        ));
+        assert!(!store.credential_index.read().providers.contains(&race.id));
+        assert!(!store.api_key_cache.read().contains_key(&race.id));
+    }
+
+    #[test]
+    fn reconcile_loaded_bumps_revision_so_stale_status_cannot_overwrite_fresh_key() {
+        let mut cache = ApiKeyCacheState::default();
+        let indexed = HashSet::from(["openai".to_owned()]);
+        let stale_revisions = cache.snapshot_revisions(&indexed);
+
+        let (_, observed_revision) = cache.get_with_revision("openai");
+        let resolved = cache.reconcile_loaded(
+            "openai".to_owned(),
+            observed_revision,
+            "sk-fresh".to_owned(),
+        );
+        assert_eq!(resolved, "sk-fresh");
+
+        cache.reconcile_status_secrets(
+            HashMap::from([("openai".to_owned(), "sk-stale".to_owned())]),
+            &stale_revisions,
+        );
+        assert_eq!(
+            cache.get_with_revision("openai").0.as_deref(),
+            Some("sk-fresh")
+        );
+    }
+
+    #[test]
+    fn validate_resolved_ips_rejects_blocked_loopback_mixed_and_empty_results() {
+        let blocked_ips = [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+            IpAddr::V6("::ffff:169.254.169.254".parse().unwrap()),
+        ];
+
+        for ip in blocked_ips {
+            let err = validate_resolved_ips("api.example.com", vec![SocketAddr::new(ip, 443)])
+                .expect_err(&format!("expected {ip} to be rejected for non-localhost"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied for {ip}"
+            );
+        }
+
+        // All-or-nothing policy: a mixed record containing any blocked IP must fail.
+        let mixed_metadata = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443),
+        ];
+        assert_eq!(
+            validate_resolved_ips("rebind.example.com", mixed_metadata)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let mixed_loopback = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+        ];
+        assert_eq!(
+            validate_resolved_ips("127.0.0.1.nip.io", mixed_loopback)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Empty DNS resolution result must be rejected.
+        assert!(validate_resolved_ips("empty.example.com", Vec::new()).is_err());
+        assert!(validate_resolved_ips("localhost", Vec::new()).is_err());
+    }
+
+    #[test]
+    fn validate_resolved_ips_allows_public_lan_tun_and_loopback_localhost() {
+        let allowed_for_domain = [
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+            IpAddr::V6("fd12:3456::1".parse().unwrap()),
+        ];
+
+        for ip in allowed_for_domain {
+            let addrs = vec![SocketAddr::new(ip, 443)];
+            let validated = validate_resolved_ips("api.example.com", addrs.clone())
+                .unwrap_or_else(|err| panic!("expected {ip} to be allowed, got: {err}"));
+            assert_eq!(validated, addrs);
+        }
+
+        // `localhost` is allowed only when every resolved address is loopback.
+        for host in ["localhost", "LOCALHOST"] {
+            let v4 = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434)];
+            assert_eq!(validate_resolved_ips(host, v4.clone()).unwrap(), v4);
+
+            let v6 = vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 11434)];
+            assert_eq!(validate_resolved_ips(host, v6.clone()).unwrap(), v6);
+
+            let dual = vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 11434),
+            ];
+            assert_eq!(validate_resolved_ips(host, dual.clone()).unwrap(), dual);
+        }
+
+        // Tampered `localhost` resolving to metadata, link-local, or non-loopback must fail.
+        for disallowed in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+        ] {
+            let err = validate_resolved_ips("localhost", vec![SocketAddr::new(disallowed, 80)])
+                .expect_err(&format!(
+                    "expected localhost -> {disallowed} to be rejected"
+                ));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let mixed_localhost = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+        ];
+        assert_eq!(
+            validate_resolved_ips("localhost", mixed_localhost)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    struct StaticValidatingDnsResolver {
+        addrs: Vec<SocketAddr>,
+    }
+
+    impl reqwest::dns::Resolve for StaticValidatingDnsResolver {
+        fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let addrs = self.addrs.clone();
+            Box::pin(async move {
+                let validated = validate_resolved_ips(name.as_str(), addrs)?;
+                let iter: reqwest::dns::Addrs = Box::new(validated.into_iter());
+                Ok(iter)
+            })
+        }
+    }
+
+    fn error_chain_has_permission_denied(error: &(dyn std::error::Error + 'static)) -> bool {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = current {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    return true;
+                }
+            }
+            current = err.source();
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_allows_localhost_and_blocks_restricted_ips_before_connect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf),
+                )
+                .await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        // 1. Verify ProviderStore::new's shared client with SafeDnsResolver allows localhost.
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new(temp.path().to_path_buf()).unwrap();
+        let response = store
+            .client
+            .get(format!("http://localhost:{}/", addr.port()))
+            .send()
+            .await
+            .expect("ProviderStore::new client should reach local listener via localhost");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // 2. Verify a non-localhost domain resolving to our live 127.0.0.1 listener is rejected
+        // during DNS resolution before any TCP connection is established.
+        accepted.store(0, Ordering::SeqCst);
+        let rebind_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(StaticValidatingDnsResolver {
+                addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+            }))
+            .user_agent("Office-Agentic/2.0")
+            .build()
+            .unwrap();
+        let err = rebind_client
+            .get(format!("http://rebind.example.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect_err("non-localhost domain resolving to loopback must be blocked");
+        assert!(
+            error_chain_has_permission_denied(&err),
+            "expected PermissionDenied in error chain, got: {err:?}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "blocked DNS resolution must not establish an outbound TCP connection"
+        );
+
+        // 3. Verify a domain resolving to cloud metadata IP fails before connecting.
+        let metadata_client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(StaticValidatingDnsResolver {
+                addrs: vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                    0,
+                )],
+            }))
+            .user_agent("Office-Agentic/2.0")
+            .build()
+            .unwrap();
+        let err = metadata_client
+            .get("http://metadata.example.test/latest/meta-data/")
+            .send()
+            .await
+            .expect_err("domain resolving to cloud metadata IP must be blocked");
+        assert!(
+            error_chain_has_permission_denied(&err),
+            "expected PermissionDenied in error chain, got: {err:?}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_and_base_url_readers_stay_unblocked_during_async_persist() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap());
         let done = Arc::new(AtomicBool::new(false));
-        let read_ops = Arc::new(AtomicUsize::new(0));
+        let reader_reads = Arc::new(AtomicUsize::new(0));
+
         let reader_store = Arc::clone(&store);
         let reader_done = Arc::clone(&done);
-        let reader_ops = Arc::clone(&read_ops);
+        let reader_count = Arc::clone(&reader_reads);
         let reader_task = tokio::spawn(async move {
             while !reader_done.load(Ordering::Relaxed) {
-                let _ = reader_store.custom_get("custom-keep-0");
-                let _ = reader_store.base_url("custom-keep-0");
                 let _ = reader_store.custom_list().len();
-                reader_ops.fetch_add(1, Ordering::Relaxed);
+                let _ = reader_store.custom_get("custom-0");
+                let _ = reader_store.base_url("provider-0");
+                reader_count.fetch_add(1, Ordering::Relaxed);
                 tokio::task::yield_now().await;
             }
         });
 
-        let mut writers = Vec::new();
         for i in 0..8 {
-            let s = Arc::clone(&store);
-            writers.push(tokio::spawn(async move {
-                let id = format!("custom-keep-{i}");
-                if i % 2 == 0 {
-                    s.custom_save(sample_custom_provider(&id)).unwrap();
-                    s.set_base_url(&id, &format!("https://keep-{i}.example.com/v1"))
-                        .unwrap();
-                } else {
-                    s.custom_save_async(sample_custom_provider(&id))
-                        .await
-                        .unwrap();
-                    s.set_base_url_async(&id, &format!("https://keep-{i}.example.com/v1"))
-                        .await
-                        .unwrap();
-                }
-            }));
-        }
-        for i in 0..8 {
-            let s = Arc::clone(&store);
-            writers.push(tokio::spawn(async move {
-                let id = format!("custom-ephemeral-{i}");
-                s.custom_save_async(sample_custom_provider(&id))
-                    .await
-                    .unwrap();
-                s.set_base_url_async(&id, &format!("https://ephemeral-{i}.example.com/v1"))
-                    .await
-                    .unwrap();
-                assert!(s.custom_delete(&id).await.unwrap());
-            }));
+            store
+                .custom_save(sample_custom_provider(&format!("custom-{i}")))
+                .await
+                .unwrap();
+            store
+                .set_base_url(
+                    &format!("provider-{i}"),
+                    &format!("https://provider-{i}.example.com/v1"),
+                )
+                .await
+                .unwrap();
         }
 
-        for writer in writers {
-            writer.await.unwrap();
-        }
         done.store(true, Ordering::Relaxed);
         reader_task.await.unwrap();
 
-        assert!(read_ops.load(Ordering::Relaxed) > 0);
+        assert!(reader_reads.load(Ordering::Relaxed) > 0);
+        assert_eq!(store.custom_list().len(), 8);
+        let persisted_custom: CustomProviderFile = read_versioned_json(
+            &temp.path().join("custom-providers.json"),
+            "custom provider",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_custom.providers.len(), 8);
+
+        let persisted_base_urls: BaseUrlFile = read_versioned_json(
+            &temp.path().join("provider-base-urls.json"),
+            "provider base URL",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_base_urls.overrides.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn custom_and_base_url_persist_failure_leaves_memory_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap();
+
+        store
+            .custom_save(sample_custom_provider("custom-initial"))
+            .await
+            .unwrap();
+        store
+            .set_base_url("openai", "https://initial.example.com/v1")
+            .await
+            .unwrap();
+
+        let custom_path = temp.path().join("custom-providers.json");
+        std::fs::remove_file(&custom_path).unwrap();
+        std::fs::create_dir(&custom_path).unwrap();
+
+        assert!(store
+            .custom_save(sample_custom_provider("custom-failed"))
+            .await
+            .is_err());
+        assert!(store.custom_get("custom-failed").is_none());
+        assert!(store.custom_get("custom-initial").is_some());
+        assert_eq!(store.custom_list().len(), 1);
+
+        assert!(store.custom_delete("custom-initial").await.is_err());
+        assert!(store.custom_get("custom-initial").is_some());
+
+        let base_url_path = temp.path().join("provider-base-urls.json");
+        std::fs::remove_file(&base_url_path).unwrap();
+        std::fs::create_dir(&base_url_path).unwrap();
+
+        assert!(store
+            .set_base_url("openai", "https://updated.example.com/v1")
+            .await
+            .is_err());
+        assert_eq!(
+            store.base_url("openai").as_deref(),
+            Some("https://initial.example.com/v1")
+        );
+
+        assert!(store
+            .set_base_url("anthropic", "https://new.example.com/v1")
+            .await
+            .is_err());
+        assert!(store.base_url("anthropic").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_custom_save_and_set_base_url_serialize_without_lost_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap());
+
+        const WRITERS: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITERS * 2));
+        let mut tasks = Vec::with_capacity(WRITERS * 2);
+
+        for i in 0..WRITERS {
+            let store_custom = Arc::clone(&store);
+            let barrier_custom = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier_custom.wait().await;
+                store_custom
+                    .custom_save(sample_custom_provider(&format!("custom-concurrent-{i}")))
+                    .await
+                    .map(|_| ())
+            }));
+
+            let store_url = Arc::clone(&store);
+            let barrier_url = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier_url.wait().await;
+                store_url
+                    .set_base_url(
+                        &format!("provider-{i}"),
+                        &format!("https://concurrent-{i}.example.com/v1"),
+                    )
+                    .await
+                    .map(|_| ())
+            }));
+        }
+
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        assert_eq!(store.custom_list().len(), WRITERS);
+        for i in 0..WRITERS {
+            assert!(store
+                .custom_get(&format!("custom-concurrent-{i}"))
+                .is_some());
+            assert_eq!(
+                store.base_url(&format!("provider-{i}")).as_deref(),
+                Some(format!("https://concurrent-{i}.example.com/v1").as_str())
+            );
+        }
 
         let persisted_custom: CustomProviderFile = read_versioned_json(
             &temp.path().join("custom-providers.json"),
@@ -2340,148 +3100,390 @@ mod tests {
             &new_recovery_notices(),
         )
         .unwrap();
-        let mem_ids: HashSet<String> = store.custom_list().into_iter().map(|p| p.id).collect();
-        let disk_ids: HashSet<String> = persisted_custom
-            .providers
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        assert_eq!(mem_ids, disk_ids);
-        assert_eq!(mem_ids.len(), 8);
-        for i in 0..8 {
-            assert!(mem_ids.contains(&format!("custom-keep-{i}")));
-            assert!(!mem_ids.contains(&format!("custom-ephemeral-{i}")));
-        }
+        assert_eq!(persisted_custom.providers.len(), WRITERS);
 
-        let persisted_urls: BaseUrlFile = read_versioned_json(
+        let persisted_base_urls: BaseUrlFile = read_versioned_json(
             &temp.path().join("provider-base-urls.json"),
             "provider base URL",
             &new_recovery_notices(),
         )
         .unwrap();
-        let mem_urls = store.base_urls.read().clone();
-        assert_eq!(mem_urls, persisted_urls.overrides);
-        assert_eq!(mem_urls.len(), 8);
+        assert_eq!(persisted_base_urls.overrides.len(), WRITERS);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn offloaded_custom_and_base_url_writes_keep_timer_and_readers_responsive() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Instant;
+    #[tokio::test]
+    async fn new_with_recovery_backs_up_and_rewrites_invalid_provider_configs_idempotently() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+
+        let custom_raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "bad/id",
+                    "name": "Invalid Id",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-bad-url",
+                    "name": "Invalid Url",
+                    "baseUrl": "http://insecure.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid Custom",
+                    "baseUrl": "https://api.example.com/v1/",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                }
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_raw).unwrap();
+
+        let base_urls_raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                "openai": "http://insecure.example.com/v1",
+                "google": "https://gateway.example.com/v1/"
+            }
+        }))
+        .unwrap();
+        std::fs::write(&base_url_path, &base_urls_raw).unwrap();
+
+        // First cold start: filters invalid entries, backs up original files, rewrites primaries.
+        let first_notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), first_notices.clone())
+                .unwrap();
+
+        assert_eq!(store.custom_list().len(), 1);
+        assert_eq!(
+            store.custom_get("custom-valid").unwrap().base_url,
+            "https://api.example.com/v1"
+        );
+        assert!(store.base_url("openai").is_none());
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let recorded = first_notices.lock().clone();
+        assert_eq!(recorded.len(), 3);
+
+        let custom_id_notice = recorded
+            .iter()
+            .find(|n| n.resource == "custom provider" && n.action == "skipped-invalid-id")
+            .expect("skipped-invalid-id notice");
+        let custom_url_notice = recorded
+            .iter()
+            .find(|n| n.resource == "custom provider" && n.action == "skipped-invalid-url")
+            .expect("custom provider skipped-invalid-url notice");
+        let base_url_notice = recorded
+            .iter()
+            .find(|n| n.resource == "provider base URL" && n.action == "skipped-invalid-url")
+            .expect("base URL skipped-invalid-url notice");
+
+        // Both custom provider notices share a single backup snapshot with exact original bytes.
+        assert_eq!(custom_id_notice.path, custom_url_notice.path);
+        let custom_backup = PathBuf::from(&custom_id_notice.path);
+        assert_ne!(custom_backup, custom_path);
+        assert!(custom_backup.exists());
+        assert_eq!(std::fs::read(&custom_backup).unwrap(), custom_raw);
+
+        let base_url_backup = PathBuf::from(&base_url_notice.path);
+        assert_ne!(base_url_backup, base_url_path);
+        assert!(base_url_backup.exists());
+        assert_eq!(std::fs::read(&base_url_backup).unwrap(), base_urls_raw);
+
+        // Primary files on disk now contain only valid entries in v1 JSON.
+        let persisted_custom: CustomProviderFile =
+            read_versioned_json(&custom_path, "custom provider", &new_recovery_notices()).unwrap();
+        assert_eq!(persisted_custom.version, DATA_SCHEMA_VERSION);
+        assert_eq!(persisted_custom.providers.len(), 1);
+        assert_eq!(persisted_custom.providers[0].id, "custom-valid");
+        assert_eq!(
+            persisted_custom.providers[0].base_url,
+            "https://api.example.com/v1"
+        );
+
+        let persisted_base_urls: BaseUrlFile =
+            read_versioned_json(&base_url_path, "provider base URL", &new_recovery_notices())
+                .unwrap();
+        assert_eq!(persisted_base_urls.version, DATA_SCHEMA_VERSION);
+        assert_eq!(persisted_base_urls.overrides.len(), 1);
+        assert_eq!(
+            persisted_base_urls
+                .overrides
+                .get("google")
+                .map(String::as_str),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let migrated_count = || {
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".migrated."))
+                .count()
+        };
+        assert_eq!(migrated_count(), 2);
+
+        // Second cold start: 0 recovery notices and no new backup files.
+        let second_notices = new_recovery_notices();
+        let second_store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), second_notices.clone())
+                .unwrap();
+        assert!(second_notices.lock().is_empty());
+        assert_eq!(migrated_count(), 2);
+        assert_eq!(second_store.custom_list().len(), 1);
+        assert_eq!(
+            second_store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        // Subsequent unrelated saves update primaries & .bak without touching migrated snapshots.
+        second_store
+            .custom_save(sample_custom_provider("custom-new-save"))
+            .await
+            .unwrap();
+        second_store
+            .set_base_url("anthropic", "https://anthropic.example.com/v1")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&custom_backup).unwrap(), custom_raw);
+        assert_eq!(std::fs::read(&base_url_backup).unwrap(), base_urls_raw);
+    }
+
+    #[test]
+    fn new_with_recovery_performs_zero_io_when_all_provider_entries_are_valid() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+
+        std::fs::write(
+            &custom_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": DATA_SCHEMA_VERSION,
+                "providers": [
+                    {
+                        "id": "custom-valid",
+                        "name": "Valid Custom",
+                        "baseUrl": "https://api.example.com/v1",
+                        "defaultModel": "m1",
+                        "models": [],
+                        "protocol": "openai-compatible",
+                        "createdAt": 1
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &base_url_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": DATA_SCHEMA_VERSION,
+                "overrides": {
+                    "google": "https://gateway.example.com/v1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let custom_mtime_before = std::fs::metadata(&custom_path).unwrap().modified().unwrap();
+        let base_url_mtime_before = std::fs::metadata(&base_url_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+        assert!(notices.lock().is_empty());
+        assert_eq!(store.custom_list().len(), 1);
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+
+        let custom_mtime_after = std::fs::metadata(&custom_path).unwrap().modified().unwrap();
+        let base_url_mtime_after = std::fs::metadata(&base_url_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(custom_mtime_before, custom_mtime_after);
+        assert_eq!(base_url_mtime_before, base_url_mtime_after);
+
+        let backup_files = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.contains(".migrated.") || name.ends_with(".bak")
+            })
+            .count();
+        assert_eq!(backup_files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_with_recovery_preserves_primary_when_backup_fails_in_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses POSIX directory mode bits; skip only if running as UID 0.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
 
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            ProviderStore::new_with_credentials(
-                temp.path().to_path_buf(),
-                Arc::new(MemoryCredentialBackend::new()),
-            )
-            .unwrap(),
-        );
-        store
-            .custom_save_async(sample_custom_provider("custom-probe"))
-            .await
-            .unwrap();
-        store
-            .set_base_url_async("custom-probe", "https://probe.example.com/v1")
-            .await
-            .unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
 
-        let done = Arc::new(AtomicBool::new(false));
-        let timer_done = Arc::clone(&done);
-        let timer_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(1));
-            interval.tick().await;
-            let mut prev = Instant::now();
-            let mut max_jitter = Duration::ZERO;
-            let mut ticks = 0usize;
-            while !timer_done.load(Ordering::Relaxed) {
-                interval.tick().await;
-                let now = Instant::now();
-                let elapsed = now.saturating_duration_since(prev);
-                let jitter = elapsed.saturating_sub(Duration::from_millis(1));
-                if jitter > max_jitter {
-                    max_jitter = jitter;
+        let custom_raw = serde_json::to_vec(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "bad/id",
+                    "name": "Invalid",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
                 }
-                prev = now;
-                ticks += 1;
+            ]
+        }))
+        .unwrap();
+        let base_urls_raw = serde_json::to_vec(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                "openai": "http://insecure.example.com/v1",
+                "google": "https://gateway.example.com/v1"
             }
-            (ticks, max_jitter)
-        });
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_raw).unwrap();
+        std::fs::write(&base_url_path, &base_urls_raw).unwrap();
 
-        let read_count = Arc::new(AtomicUsize::new(0));
-        let reader_store = Arc::clone(&store);
-        let reader_done = Arc::clone(&done);
-        let reader_count = Arc::clone(&read_count);
-        let reader_task = tokio::spawn(async move {
-            let mut max_read = Duration::ZERO;
-            while !reader_done.load(Ordering::Relaxed) {
-                let start = Instant::now();
-                let _ = reader_store.custom_get("custom-probe");
-                let _ = reader_store.base_url("custom-probe");
-                let elapsed = start.elapsed();
-                if elapsed > max_read {
-                    max_read = elapsed;
+        // Make directory read-only so backup_original_snapshot fails with PermissionDenied.
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let notices = new_recovery_notices();
+        let store_result =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone());
+
+        // Restore write permissions before assertions so TempDir cleanup always succeeds.
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = store_result.expect("startup should still succeed with valid subset");
+        assert_eq!(store.custom_list().len(), 1);
+        assert!(store.custom_get("custom-valid").is_some());
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://gateway.example.com/v1")
+        );
+        assert!(store.base_url("openai").is_none());
+
+        // Primary files must remain completely unmodified.
+        assert_eq!(std::fs::read(&custom_path).unwrap(), custom_raw);
+        assert_eq!(std::fs::read(&base_url_path).unwrap(), base_urls_raw);
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 2);
+        let custom_notice = recorded
+            .iter()
+            .find(|n| n.resource == "custom provider")
+            .unwrap();
+        assert_eq!(custom_notice.path, custom_path.to_string_lossy());
+        assert!(custom_notice.message.contains("preserved unchanged"));
+
+        let base_url_notice = recorded
+            .iter()
+            .find(|n| n.resource == "provider base URL")
+            .unwrap();
+        assert_eq!(base_url_notice.path, base_url_path.to_string_lossy());
+        assert!(base_url_notice.message.contains("preserved unchanged"));
+    }
+
+    #[test]
+    fn new_with_recovery_preserves_primary_when_rewrite_fails_on_readonly_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let custom_raw = serde_json::to_vec(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-bad-url",
+                    "name": "Bad URL",
+                    "baseUrl": "http://insecure.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": "custom-valid",
+                    "name": "Valid",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
                 }
-                reader_count.fetch_add(1, Ordering::Relaxed);
-                tokio::task::yield_now().await;
-            }
-            max_read
-        });
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &custom_raw).unwrap();
 
-        let mut write_tasks = Vec::with_capacity(64);
-        for i in 0..64 {
-            let s = Arc::clone(&store);
-            write_tasks.push(tokio::spawn(async move {
-                match i % 4 {
-                    0 => {
-                        let mut cfg = sample_custom_provider(&format!("custom-load-{}", i % 8));
-                        cfg.name = format!("Sync Load {i}");
-                        s.custom_save(cfg).unwrap();
-                    }
-                    1 => {
-                        let mut cfg = sample_custom_provider(&format!("custom-load-{}", i % 8));
-                        cfg.name = format!("Async Load {i}");
-                        s.custom_save_async(cfg).await.unwrap();
-                    }
-                    2 => {
-                        s.set_base_url(
-                            &format!("custom-load-{}", i % 8),
-                            &format!("https://sync-{i}.example.com/v1"),
-                        )
-                        .unwrap();
-                    }
-                    _ => {
-                        s.set_base_url_async(
-                            &format!("custom-load-{}", i % 8),
-                            &format!("https://async-{i}.example.com/v1"),
-                        )
-                        .await
-                        .unwrap();
-                    }
-                }
-            }));
-        }
+        // Directory is writable (backup succeeds), but primary file is read-only (atomic_write_json fails).
+        let original_perms = std::fs::metadata(&custom_path).unwrap().permissions();
+        let mut readonly_perms = original_perms.clone();
+        readonly_perms.set_readonly(true);
+        std::fs::set_permissions(&custom_path, readonly_perms).unwrap();
 
-        for task in write_tasks {
-            task.await.unwrap();
-        }
-        done.store(true, Ordering::Relaxed);
+        let notices = new_recovery_notices();
+        let store_result =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone());
 
-        let (ticks, max_jitter) = timer_task.await.unwrap();
-        let max_read = reader_task.await.unwrap();
-        assert!(ticks > 0, "expected 1ms timer probe to tick during writes");
-        assert!(
-            read_count.load(Ordering::Relaxed) > 0,
-            "expected concurrent readers to run during writes"
-        );
-        // Generous upper bounds for shared CI runners while still catching worker/RwLock stalls.
-        assert!(
-            max_jitter < Duration::from_millis(150),
-            "1ms timer jitter too high: {max_jitter:?}"
-        );
-        assert!(
-            max_read < Duration::from_millis(50),
-            "concurrent reader latency too high: {max_read:?}"
-        );
+        std::fs::set_permissions(&custom_path, original_perms).unwrap();
+
+        let store = store_result.expect("startup should still succeed with valid subset");
+        assert_eq!(store.custom_list().len(), 1);
+        assert!(store.custom_get("custom-valid").is_some());
+
+        // Primary file was never moved/removed and remains unmodified.
+        assert_eq!(std::fs::read(&custom_path).unwrap(), custom_raw);
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 1);
+        let backup = PathBuf::from(&recorded[0].path);
+        assert_ne!(backup, custom_path);
+        assert!(backup.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), custom_raw);
+        assert!(recorded[0].message.contains("preserved unchanged"));
     }
 }

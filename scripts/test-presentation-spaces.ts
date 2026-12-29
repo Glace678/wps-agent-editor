@@ -57,15 +57,30 @@ class MockDocumentFragment {
   }
 }
 
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml'
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
+
 class MockElement {
   readonly nodeType = 1
   readonly tagName: string
+  readonly namespaceURI: string
   className = ''
   parentElement: MockElement | null = null
   readonly childNodes: Array<MockText | MockElement> = []
 
-  constructor(tagName: string) {
+  constructor(tagName: string, namespaceURI = HTML_NAMESPACE) {
     this.tagName = tagName.toUpperCase()
+    this.namespaceURI = namespaceURI
+  }
+
+  closest(selector: string): MockElement | null {
+    const targetTag = selector.trim().toUpperCase()
+    let current: MockElement | null = this
+    while (current) {
+      if (current.tagName === targetTag) return current
+      current = current.parentElement
+    }
+    return null
   }
 
   get classList(): { contains: (token: string) => boolean } {
@@ -295,6 +310,112 @@ function testSingleSpacesAndLeadingCjk() {
     assert.equal(splitSpans.length, 1)
     assert.equal(splitSpans[0].textContent, ' ')
     assert.equal(splitRoot.textContent, ' 你好')
+    const directParagraphRoot = new MockElement('div')
+    const directParagraph = directParagraphRoot.appendChild(new MockElement('p'))
+    directParagraph.appendChild(new MockText(' 你好'))
+    normalizeRenderedPresentationSpaces(directParagraphRoot as unknown as HTMLElement)
+    const directSpans = directParagraphRoot.querySelectorAllByClass('presentation-preserved-spaces')
+    assert.equal(directSpans.length, 1)
+    assert.equal(directSpans[0].textContent, ' ')
+    assert.equal(directParagraphRoot.textContent, ' 你好')
+
+    // Idempotency: re-running on already normalized DOM should not double-wrap.
+    normalizeRenderedPresentationSpaces(cjkRoot as unknown as HTMLElement)
+    assert.equal(cjkRoot.querySelectorAllByClass('presentation-preserved-spaces').length, 1)
+    assert.equal(cjkRoot.textContent, ' 你好')
+  })
+}
+
+function testSvgSubtreeSkipped() {
+  withMockDom(() => {
+    const root = new MockElement('div')
+    const svg = root.appendChild(new MockElement('svg', SVG_NAMESPACE))
+
+    const textConsecutive = svg.appendChild(new MockElement('text', SVG_NAMESPACE))
+    textConsecutive.appendChild(new MockText('A \u00a0B'))
+
+    const textLeadingCjk = svg.appendChild(new MockElement('text', SVG_NAMESPACE))
+    textLeadingCjk.appendChild(new MockText(' 你好'))
+
+    const curvedText = svg.appendChild(new MockElement('text', SVG_NAMESPACE))
+    const textPath = curvedText.appendChild(new MockElement('textPath', SVG_NAMESPACE))
+    textPath.appendChild(new MockText(' 曲线 \u00a0文字'))
+
+    const splitSvgText = svg.appendChild(new MockElement('text', SVG_NAMESPACE))
+    const leadingTspan = splitSvgText.appendChild(new MockElement('tspan', SVG_NAMESPACE))
+    leadingTspan.appendChild(new MockText(' '))
+    const bodyTspan = splitSvgText.appendChild(new MockElement('tspan', SVG_NAMESPACE))
+    bodyTspan.appendChild(new MockText('图表'))
+
+    normalizeRenderedPresentationSpaces(root as unknown as HTMLElement)
+
+    assert.equal(
+      root.querySelectorAllByClass('presentation-preserved-spaces').length,
+      0,
+      'SVG subtree should never receive .presentation-preserved-spaces spans',
+    )
+    assert.equal(textConsecutive.childNodes.length, 1)
+    assert.equal(textConsecutive.childNodes[0] instanceof MockText, true)
+    assert.equal(textConsecutive.textContent, 'A \u00a0B')
+
+    assert.equal(textLeadingCjk.childNodes.length, 1)
+    assert.equal(textLeadingCjk.childNodes[0] instanceof MockText, true)
+    assert.equal(textLeadingCjk.textContent, ' 你好')
+
+    assert.equal(textPath.childNodes.length, 1)
+    assert.equal(textPath.childNodes[0] instanceof MockText, true)
+    assert.equal(textPath.textContent, ' 曲线 \u00a0文字')
+
+    assert.equal(leadingTspan.childNodes.length, 1)
+    assert.equal(leadingTspan.childNodes[0] instanceof MockText, true)
+    assert.equal(leadingTspan.textContent, ' ')
+  })
+}
+
+function testNonInitialCjkRunDoesNotWrapSingleSpace() {
+  withMockDom(() => {
+    const root = new MockElement('div')
+    const paragraph = root.appendChild(new MockElement('p'))
+    const firstRun = paragraph.appendChild(new MockElement('span'))
+    firstRun.appendChild(new MockText('Hello'))
+    const secondRun = paragraph.appendChild(new MockElement('span'))
+    secondRun.appendChild(new MockText(' 世界'))
+
+    normalizeRenderedPresentationSpaces(root as unknown as HTMLElement)
+
+    assert.equal(
+      root.querySelectorAllByClass('presentation-preserved-spaces').length,
+      0,
+      'non-initial run leading single space before CJK should not be wrapped',
+    )
+    assert.equal(secondRun.childNodes.length, 1)
+    assert.equal(secondRun.childNodes[0] instanceof MockText, true)
+    assert.equal(root.textContent, 'Hello 世界')
+  })
+}
+
+function testNonInitialCjkRunWrapsOnlyConsecutiveSpaces() {
+  withMockDom(() => {
+    const root = new MockElement('div')
+    const paragraph = root.appendChild(new MockElement('p'))
+    const firstRun = paragraph.appendChild(new MockElement('span'))
+    firstRun.appendChild(new MockText('Hello'))
+    const secondRun = paragraph.appendChild(new MockElement('span'))
+    secondRun.appendChild(new MockText(' 世界 \u00a0测试'))
+
+    normalizeRenderedPresentationSpaces(root as unknown as HTMLElement)
+
+    const spans = root.querySelectorAllByClass('presentation-preserved-spaces')
+    assert.equal(
+      spans.length,
+      1,
+      'non-initial run should wrap only consecutive spaces, not the leading single space',
+    )
+    assert.equal(spans[0].textContent, '  ')
+    assert.equal(secondRun.childNodes[0] instanceof MockText, true)
+    assert.equal(secondRun.childNodes[0].textContent, ' 世界')
+    assert.equal(root.textContent, 'Hello 世界  测试')
+    assert.equal(root.textContent.includes('\u00a0'), false)
   })
 }
 
@@ -302,4 +423,7 @@ testConsecutiveSpacePairs()
 testLeadingAndTrailingSpaces()
 testStandaloneNbspPreserved()
 testSingleSpacesAndLeadingCjk()
+testSvgSubtreeSkipped()
+testNonInitialCjkRunDoesNotWrapSingleSpace()
+testNonInitialCjkRunWrapsOnlyConsecutiveSpaces()
 console.log('normalizeRenderedPresentationSpaces: all assertions passed')
