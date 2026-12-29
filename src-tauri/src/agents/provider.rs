@@ -139,7 +139,10 @@ struct ResolvedProvider {
 
 enum ProviderPayload {
     Json(Value),
-    Events(Vec<(String, Value)>),
+    Events {
+        events: Vec<(String, Value)>,
+        saw_done: bool,
+    },
 }
 
 type DeltaObserver<'a> = dyn Fn(&str) -> AppResult<()> + Send + Sync + 'a;

@@ -47,6 +47,7 @@ import {
   isTriggerVisibleInViewport,
   type PopoverPosition,
 } from '@/hooks/use-popover'
+import { isImeComposing } from '@/lib/ime'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { SystemFontFace } from '../utils/system-fonts'
@@ -76,6 +77,8 @@ interface PdfToolbarProps {
   layout: PdfPageLayout
   editMode: boolean
   editEnabled: boolean
+  canAnnotate?: boolean
+  canEdit?: boolean
   currentTool: PdfEditTool
   fontSize: number
   fontWeight: number
@@ -93,6 +96,7 @@ interface PdfToolbarProps {
   annotationsOpen?: boolean
   annotationCount?: number
   markupColor?: string
+  canSaveAs?: boolean
   canExport?: boolean
   onPrevPage: () => void
   onNextPage: () => void
@@ -130,6 +134,10 @@ interface PdfToolbarProps {
   onExportPng?: () => void
   /** 注册「聚焦页码输入框」回调（Ctrl+G） */
   onRegisterFocusPageInput?: (focus: (() => void) | null) => void
+  /** 页码输入框获焦前记录先前焦点 */
+  onPageInputFocus?: (previousFocus: HTMLElement | null) => void
+  /** 页码输入框按 Escape 取消后恢复焦点 */
+  onCancelPageInput?: () => void
 }
 
 /**
@@ -306,8 +314,10 @@ export function useFixedToolbarPopup(width: number) {
       if (!isInside(event.target)) close()
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key !== 'Escape') return
       event.preventDefault()
+      event.stopPropagation()
       close(true)
     }
 
@@ -353,6 +363,8 @@ export const PdfToolbar = memo(function PdfToolbar({
   layout,
   editMode,
   editEnabled,
+  canAnnotate = true,
+  canEdit = true,
   currentTool,
   fontSize,
   fontWeight,
@@ -370,6 +382,7 @@ export const PdfToolbar = memo(function PdfToolbar({
   annotationsOpen,
   annotationCount = 0,
   markupColor = PDF_MARKUP_COLORS[0],
+  canSaveAs,
   canExport = true,
   onPrevPage,
   onNextPage,
@@ -406,6 +419,8 @@ export const PdfToolbar = memo(function PdfToolbar({
   onExportPdf,
   onExportPng,
   onRegisterFocusPageInput,
+  onPageInputFocus,
+  onCancelPageInput,
 }: PdfToolbarProps) {
   const { t } = useTranslation()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -627,6 +642,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarTextTool')}
                 description={t('pdfViewer.toolbarTextToolDesc')}
                 pressed={currentTool === 'text'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-text"
                 onClick={() => onSetTool(currentTool === 'text' ? null : 'text')}
               >
@@ -638,6 +654,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarImageTool')}
                 description={t('pdfViewer.toolbarImageToolDesc')}
                 pressed={currentTool === 'image'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-image"
                 onClick={() => {
                   if (currentTool === 'image') {
@@ -658,6 +675,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarHighlightTool')}
                 description={t('pdfViewer.toolbarHighlightToolDesc')}
                 pressed={currentTool === 'highlight'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-highlight"
                 onClick={() => onSetTool(currentTool === 'highlight' ? null : 'highlight')}
               >
@@ -667,6 +685,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarUnderlineTool')}
                 description={t('pdfViewer.toolbarUnderlineToolDesc')}
                 pressed={currentTool === 'underline'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-underline"
                 onClick={() => onSetTool(currentTool === 'underline' ? null : 'underline')}
               >
@@ -676,6 +695,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarStrikeoutTool')}
                 description={t('pdfViewer.toolbarStrikeoutToolDesc')}
                 pressed={currentTool === 'strikeout'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-strikeout"
                 onClick={() => onSetTool(currentTool === 'strikeout' ? null : 'strikeout')}
               >
@@ -685,13 +705,14 @@ export const PdfToolbar = memo(function PdfToolbar({
                 name={t('pdfViewer.toolbarNoteTool')}
                 description={t('pdfViewer.toolbarNoteToolDesc')}
                 pressed={currentTool === 'note'}
+                disabled={!canAnnotate}
                 testId="pdf-tool-note"
                 onClick={() => onSetTool(currentTool === 'note' ? null : 'note')}
               >
                 <StickyNote className={ICON} />
               </ToolButton>
 
-              {onSetMarkupColor && (
+              {onSetMarkupColor && canAnnotate && (
                 <div className="relative">
                   <RichTooltip
                     name={t('pdfViewer.toolbarMarkupColor')}
@@ -729,6 +750,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                       role="listbox"
                       aria-label={t('pdfViewer.toolbarMarkupColor')}
                       data-testid="pdf-markup-color-menu"
+                      data-pdf-toolbar-popup="true"
                       onKeyDown={(event) => handleListboxKeyDown(markupColorListRef.current, event, 6)}
                     >
                       {PDF_MARKUP_COLORS.map((color) => (
@@ -791,6 +813,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                     role="listbox"
                     aria-label={t('pdfViewer.toolbarFontFamily')}
                     data-testid="pdf-font-family-menu"
+                    data-pdf-toolbar-popup="true"
                     onKeyDown={(event) => handleListboxKeyDown(fontListRef.current, event)}
                   >
                     {fontFamilies.map((family) => (
@@ -851,6 +874,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                     role="listbox"
                     aria-label={t('pdfViewer.toolbarFontSize')}
                     data-testid="pdf-font-size-menu"
+                    data-pdf-toolbar-popup="true"
                     onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
                   >
                     {FONT_SIZE_OPTIONS.map((size) => (
@@ -885,6 +909,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 shortcut="Ctrl+B"
                 description={t('pdfViewer.toolbarBoldDesc')}
                 pressed={fontWeight >= 700}
+                disabled={!canAnnotate && !canEdit}
                 testId="pdf-edit-bold"
                 onClick={onToggleBold}
               >
@@ -895,6 +920,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 shortcut="Ctrl+I"
                 description={t('pdfViewer.toolbarItalicDesc')}
                 pressed={fontItalic}
+                disabled={!canAnnotate && !canEdit}
                 testId="pdf-edit-italic"
                 onClick={onToggleItalic}
               >
@@ -905,6 +931,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 shortcut="Ctrl+U"
                 description={t('pdfViewer.toolbarUnderlineDesc')}
                 pressed={fontUnderline}
+                disabled={!canAnnotate && !canEdit}
                 testId="pdf-edit-underline"
                 onClick={onToggleUnderline}
               >
@@ -953,6 +980,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                     role="listbox"
                     aria-label={t('pdfViewer.toolbarFontColor')}
                     data-testid="pdf-font-color-menu"
+                    data-pdf-toolbar-popup="true"
                     onKeyDown={(event) => handleListboxKeyDown(colorListRef.current, event, 9)}
                   >
                     {PDF_COLORS.map((color) => (
@@ -1031,16 +1059,26 @@ export const PdfToolbar = memo(function PdfToolbar({
                 aria-label={t('pdfViewer.toolbarPageInput')}
                 data-testid="pdf-page-input"
                 onChange={(e) => setPageInput(e.target.value.replace(/[^0-9]/g, ''))}
-                onFocus={(e) => e.currentTarget.select()}
+                onFocus={(e) => {
+                  onPageInputFocus?.(e.relatedTarget instanceof HTMLElement ? e.relatedTarget : null)
+                  e.currentTarget.select()
+                }}
                 onBlur={() => setPageInput(String(currentPage))}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return
                   if (e.key === 'Enter') {
                     e.preventDefault()
                     commitPageInput()
                   } else if (e.key === 'Escape') {
                     e.preventDefault()
+                    e.stopPropagation()
                     setPageInput(String(currentPage))
-                    inputRef.current?.blur()
+                    if (onCancelPageInput) {
+                      onCancelPageInput()
+                    }
+                    if (document.activeElement === inputRef.current) {
+                      inputRef.current?.blur()
+                    }
                   }
                 }}
               />
@@ -1225,7 +1263,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                 <ToolButton
                   name={t('pdfViewer.toolbarSaveAs')}
                   description={t('pdfViewer.toolbarSaveAsDesc')}
-                  disabled={!canExport || totalPages <= 0}
+                  disabled={!(canSaveAs ?? canExport) || totalPages <= 0}
                   testId="pdf-save-as"
                   onClick={onSaveAs}
                 >
@@ -1275,6 +1313,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                       role="listbox"
                       aria-label={t('pdfViewer.toolbarExport')}
                       data-testid="pdf-export-menu"
+                      data-pdf-toolbar-popup="true"
                       onKeyDown={(event) => handleListboxKeyDown(exportListRef.current, event)}
                     >
                       {onExportPdf && (
