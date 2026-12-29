@@ -10,8 +10,9 @@ type TestPs = NonNullable<Cell['ps']> & {
 import {
   applyCommentsToCelldata,
   applyFortuneCellComment,
+  extractFortuneCommentExportPatch,
   extractXlsxCommentMetadata,
-  patchVisibleCommentsInXlsxBuffer,
+  patchCommentsInXlsxBuffer,
 } from '../xlsx-comments'
 import { sheetsToXlsxBuffer, xlsxBufferToSheets } from '../xlsx-convert'
 
@@ -528,15 +529,19 @@ async function testPendingAuthorsClearedOnError(): Promise<void> {
     isShow: false,
     author: 'LeakedAuthor',
   }
-  applyFortuneCellComment(cell, {
+  const tempCell: Cell = {
     v: 'x',
     ps: tempPs,
-  })
+  }
+  applyFortuneCellComment(cell, tempCell)
+  const patch = extractFortuneCommentExportPatch(tempCell)
+  assert.ok(patch && patch.author === 'LeakedAuthor')
 
-  // Force patchVisibleCommentsInXlsxBuffer to fail on a corrupt buffer.
+  // Force patchCommentsInXlsxBuffer to fail on a corrupt buffer.
   const corruptBuffer = new Uint8Array([1, 2, 3, 4]).buffer
+  const patchesBySheetId = new Map([[ws.id, new Map([['0_0', patch]])]])
   await assert.rejects(
-    () => patchVisibleCommentsInXlsxBuffer(new Map(), corruptBuffer),
+    () => patchCommentsInXlsxBuffer(patchesBySheetId, corruptBuffer),
   )
 
   // Next export with plain comment (no author) must NOT inherit LeakedAuthor.
