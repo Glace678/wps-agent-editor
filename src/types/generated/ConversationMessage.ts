@@ -2,5 +2,6 @@
 import type { AgentCacheUsage } from "./AgentCacheUsage";
 import type { ChatRole } from "./ChatRole";
 import type { ConversationAttachment } from "./ConversationAttachment";
+import type { ConversationToolCall } from "./ConversationToolCall";
 
-export type ConversationMessage = { role: ChatRole, content: string, attachments?: Array<ConversationAttachment>, timestamp?: number, cacheUsage?: AgentCacheUsage, providerId?: string, model?: string, };
+export type ConversationMessage = { role: ChatRole, content: string, attachments?: Array<ConversationAttachment>, toolCalls?: Array<ConversationToolCall>, timestamp?: number, cacheUsage?: AgentCacheUsage, providerId?: string, model?: string, };

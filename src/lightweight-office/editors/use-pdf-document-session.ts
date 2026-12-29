@@ -62,7 +62,13 @@ export function usePdfDocumentSession(
   useEffect(() => {
     // Release any prior healthy worker back to the warm standby slot BEFORE
     // acquiring so tab switches and Ctrl+S reloads immediately reuse warm WASM.
-    clientRef.current?.dispose()
+    if (clientRef.current) {
+      clientRef.current.cancelRenders?.()
+      clientRef.current.cancelTextLayers?.()
+      clientRef.current.cancelPageLinks?.()
+      clientRef.current.cancelSearch?.()
+      clientRef.current.dispose()
+    }
     const client = MuPdfWorkerClient.acquire(crypto.randomUUID())
     clientRef.current = client
     let active = true
@@ -110,6 +116,10 @@ export function usePdfDocumentSession(
       stopRecovered()
       stopDegraded()
       if (clientRef.current === client) clientRef.current = null
+      client.cancelRenders?.()
+      client.cancelTextLayers?.()
+      client.cancelPageLinks?.()
+      client.cancelSearch?.()
       client.dispose()
       latest.current.release()
       documentBridge.clear()

@@ -1,8 +1,8 @@
-import { desktopApi, isTauriAvailable } from '@/platform'
+import { desktopApi, isTauriAvailable, subscribeDocumentExternalChange } from '@/platform'
 import { releaseDocumentGrant } from '@/platform/grants'
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
-import { FileText, Keyboard } from 'lucide-react'
-import { commitDocumentNavigation, hasUnreportedDraft, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
+import { AlertTriangle, FileText, Keyboard, RefreshCw, X } from 'lucide-react'
+import { commitDocumentNavigation, probeDocumentDirty, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
 import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
@@ -17,6 +17,18 @@ import {
   canSaveAsToPath,
   registerOpenTabsProvider,
 } from './utils/save-as-guard'
+import {
+  clearExternalChangeNotice,
+  getExternalChangeBannerMode,
+  matchExternalChangeTab,
+  recordExternalChangeNotice,
+  type ExternalChangeNotice,
+} from './utils/external-change'
+import {
+  registerSaveConflictDialogHandler,
+  type SaveConflictDialogRequest,
+  type SaveConflictResolution,
+} from './utils/save-conflict'
 import { tabIndexByOffset } from './document-tabs'
 
 export { canSaveAsToPath }
@@ -71,7 +83,7 @@ export function delegateCodeEditorClipboardAction(
   const actionId = MONACO_CLIPBOARD_ACTIONS[action]
   const resolveEditors = loadEditors
     ?? (async () => {
-      const monaco = await import('monaco-editor')
+      const monaco = await import('./utils/monaco-core')
       return monaco.editor.getEditors()
     })
 
@@ -153,37 +165,40 @@ function sameDocumentPath(left: string, right: string): boolean {
 
 function registerDocumentHandler<T>(
   handlerRef: MutableRefObject<T | null>,
-  pathRef: MutableRefObject<string | null>,
-  currentFile: string | null,
+  ownerTabIdRef: MutableRefObject<string | null>,
+  activeTabIdRef: MutableRefObject<string>,
+  capturedTabId: string,
   handler: T | null,
 ): void {
-  const activePath = useEditorStore.getState().currentFile
-  if (handler && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-    handlerRef.current = handler
-    pathRef.current = currentFile
-  } else if (!handler && currentFile && pathRef.current && sameDocumentPath(pathRef.current, currentFile)) {
+  if (!capturedTabId) return
+  if (handler) {
+    if (capturedTabId === activeTabIdRef.current) {
+      handlerRef.current = handler
+      ownerTabIdRef.current = capturedTabId
+    }
+    return
+  }
+  if (ownerTabIdRef.current === capturedTabId) {
     handlerRef.current = null
-    pathRef.current = null
+    ownerTabIdRef.current = null
   }
 }
 
 function clearMismatchedDocumentHandler<T>(
   handlerRef: MutableRefObject<T | null>,
-  pathRef: MutableRefObject<string | null>,
-  currentFile: string | null,
+  ownerTabIdRef: MutableRefObject<string | null>,
+  currentTabId: string,
 ): boolean {
-  const samePath = currentFile && pathRef.current
-    ? sameDocumentPath(pathRef.current, currentFile)
-    : pathRef.current === currentFile
-  if (samePath) return false
+  const expectedOwner = currentTabId || null
+  if (ownerTabIdRef.current === expectedOwner) return false
   handlerRef.current = null
-  pathRef.current = null
+  ownerTabIdRef.current = null
   return true
 }
 
-function createTab(path: string): TabItem {
+function createTab(path: string, id = createTabId()): TabItem {
   return {
-    id: createTabId(),
+    id,
     path,
     name: path.split(/[/\\]/).pop() || path,
     kind: getDocKind(path),
@@ -334,19 +349,19 @@ export function LightweightDocumentEditor() {
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
-  const savePathRef = useRef<string | null>(null)
+  const saveTabIdRef = useRef<string | null>(null)
   const printRef = useRef<(() => void) | null>(null)
-  const printPathRef = useRef<string | null>(null)
+  const printTabIdRef = useRef<string | null>(null)
   const undoRef = useRef<(() => boolean) | null>(null)
-  const undoPathRef = useRef<string | null>(null)
+  const undoTabIdRef = useRef<string | null>(null)
   const redoRef = useRef<(() => boolean) | null>(null)
-  const redoPathRef = useRef<string | null>(null)
+  const redoTabIdRef = useRef<string | null>(null)
   const selectAllRef = useRef<(() => boolean) | null>(null)
-  const selectAllPathRef = useRef<string | null>(null)
+  const selectAllTabIdRef = useRef<string | null>(null)
   const copyRef = useRef<(() => boolean) | null>(null)
-  const copyPathRef = useRef<string | null>(null)
+  const copyTabIdRef = useRef<string | null>(null)
   const wordShortcutsRef = useRef<ShortcutHandlerMap | null>(null)
-  const wordShortcutsPathRef = useRef<string | null>(null)
+  const wordShortcutsTabIdRef = useRef<string | null>(null)
   const draftRevisions = useRef(new Map<string, number>())
   const [shortcutSettingsOpen, setShortcutSettingsOpen] = useState(false)
 
@@ -354,10 +369,29 @@ export function LightweightDocumentEditor() {
   const [activeTabId, setActiveTabId] = useState<string>('')
   const activeTabIdRef = useRef('')
   const tabsRef = useRef<TabItem[]>([])
+  const pendingTabRef = useRef<{ path: string; id: string } | null>(null)
   const sessionRestoreAppliedRef = useRef(false)
   const [sessionReadyToPersist, setSessionReadyToPersist] = useState(false)
   const sessionReadyToPersistRef = useRef(false)
   sessionReadyToPersistRef.current = sessionReadyToPersist
+
+  let resolvedTabId = ''
+  if (currentFile) {
+    const existingTab = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
+    if (existingTab) {
+      resolvedTabId = existingTab.id
+      if (pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)) {
+        pendingTabRef.current = null
+      }
+    } else {
+      if (!pendingTabRef.current || !sameDocumentPath(pendingTabRef.current.path, currentFile)) {
+        pendingTabRef.current = { path: currentFile, id: createTabId() }
+      }
+      resolvedTabId = pendingTabRef.current.id
+    }
+  } else {
+    pendingTabRef.current = null
+  }
 
   const activateTab = useCallback((tabId: string) => {
     activeTabIdRef.current = tabId
@@ -418,6 +452,11 @@ export function LightweightDocumentEditor() {
     setNavigationPrompt(null)
   }, [])
   const [editorReset, setEditorReset] = useState(0)
+  const [externalChangeNotices, setExternalChangeNotices] = useState<Map<string, ExternalChangeNotice>>(
+    () => new Map(),
+  )
+  const [conflictPrompt, setConflictPrompt] = useState<SaveConflictDialogRequest | null>(null)
+  const conflictResolveRef = useRef<((choice: SaveConflictResolution) => void) | null>(null)
 
   // Native close / quit / reload guard (wps_10 A1): a separate prompt state so
   // the tab-close flow is never disturbed.
@@ -431,9 +470,13 @@ export function LightweightDocumentEditor() {
       const index = currentTabs.findIndex((t) => t.id === tabId)
       if (index < 0) return
       draftRevisions.current.delete(tabId)
+      setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, tabId))
 
       const remaining = currentTabs.filter((t) => t.id !== tabId)
       const closedPath = currentTabs[index].path
+      if (pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, closedPath)) {
+        pendingTabRef.current = null
+      }
       tabsRef.current = remaining
       setTabs(remaining)
 
@@ -473,11 +516,13 @@ export function LightweightDocumentEditor() {
     const path = useEditorStore.getState().currentFile
     if (!path) return
     const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
-    if (!active || active.dirty || !hasUnreportedDraft(path)) return
-    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: true } : tab)
+    if (!active) return
+    const probedDirty = probeDocumentDirty(path)
+    if (probedDirty === null || active.dirty === probedDirty) return
+    const next = tabsRef.current.map((tab) => tab.id === active.id ? { ...tab, dirty: probedDirty } : tab)
     tabsRef.current = next
     setTabs(next)
-    setIsDirty(true)
+    setIsDirty(probedDirty)
   }, [setIsDirty])
 
   const closeTab = useCallback(
@@ -526,8 +571,7 @@ export function LightweightDocumentEditor() {
       const activePath = useEditorStore.getState().currentFile
       if (
         save
-        && savePathRef.current
-        && sameDocumentPath(savePathRef.current, tab.path)
+        && saveTabIdRef.current === tab.id
         && activePath
         && sameDocumentPath(activePath, tab.path)
         && activeTabIdRef.current === tab.id
@@ -631,6 +675,47 @@ export function LightweightDocumentEditor() {
     [],
   )
 
+  useEffect(() => {
+    return subscribeDocumentExternalChange((payload) => {
+      invalidatePreparedFileCache(payload.path)
+      const matched = matchExternalChangeTab(tabsRef.current, payload)
+      if (!matched) {
+        return
+      }
+      setExternalChangeNotices((prev) => recordExternalChangeNotice(prev, matched.id, payload))
+    })
+  }, [])
+
+  useEffect(() => {
+    return registerSaveConflictDialogHandler((request) => {
+      return new Promise<SaveConflictResolution>((resolve) => {
+        if (conflictResolveRef.current) {
+          conflictResolveRef.current('cancel')
+        }
+        conflictResolveRef.current = (choice) => {
+          conflictResolveRef.current = null
+          setConflictPrompt(null)
+          resolve(choice)
+        }
+        setConflictPrompt(request)
+      })
+    })
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (conflictResolveRef.current) {
+        conflictResolveRef.current('cancel')
+      }
+    }
+  }, [])
+
+  const finishConflictPrompt = useCallback((choice: SaveConflictResolution) => {
+    if (conflictResolveRef.current) {
+      conflictResolveRef.current(choice)
+    }
+  }, [])
+
   const handleGuardSave = useCallback(async () => {
     const tab = guardPromptTab
     const prompt = guardResolveRef.current
@@ -672,28 +757,36 @@ export function LightweightDocumentEditor() {
   }, [setCurrentFile])
 
   const updateDirty = useCallback((dirty: boolean) => {
-    if (!currentFile) return
-    const target = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
-    if (target) {
-      if (dirty) draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
-      if (target.dirty !== dirty) {
-        const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
-      }
+    if (!resolvedTabId) return
+    const target = tabsRef.current.find((tab) => tab.id === resolvedTabId)
+    if (!target) return
+    if (dirty) {
+      draftRevisions.current.set(target.id, (draftRevisions.current.get(target.id) ?? 0) + 1)
     }
-    const activePath = useEditorStore.getState().currentFile
-    if (activePath && sameDocumentPath(activePath, currentFile)) setIsDirty(dirty)
-  }, [currentFile, setIsDirty])
+    if (target.dirty !== dirty) {
+      const nextTabs = tabsRef.current.map((tab) => tab.id === target.id ? { ...tab, dirty } : tab)
+      tabsRef.current = nextTabs
+      setTabs(nextTabs)
+    }
+    if (activeTabIdRef.current === resolvedTabId) {
+      setIsDirty(dirty)
+    }
+  }, [resolvedTabId, setIsDirty])
 
   const handleDirty = useCallback(() => updateDirty(true), [updateDirty])
   const handleSaveSuccess = useCallback((savedPath?: string) => {
-    if (currentFile) invalidatePreparedFileCache(currentFile)
-    if (savedPath && (!currentFile || !sameDocumentPath(savedPath, currentFile))) {
+    if (!resolvedTabId) return
+    const sourceTab = tabsRef.current.find((tab) => tab.id === resolvedTabId)
+    if (!sourceTab) return
+    const sourcePath = sourceTab.path
+    invalidatePreparedFileCache(sourcePath)
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, resolvedTabId))
+    if (savedPath && !sameDocumentPath(savedPath, sourcePath)) {
       invalidatePreparedFileCache(savedPath)
       const transition = applySaveAsTabTransition({
         tabs: tabsRef.current,
-        currentFile,
+        currentFile: sourcePath,
+        sourceTabId: resolvedTabId,
         savedPath,
         draftRevisions: draftRevisions.current,
         guardDiscarded: guardDiscardedRef.current,
@@ -707,21 +800,20 @@ export function LightweightDocumentEditor() {
         setEditorReset((reset) => reset + 1)
       }
 
-      if (currentFile && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, currentFile))) {
-        releaseDocumentGrant(currentFile)
+      if (!tabsRef.current.some((tab) => sameDocumentPath(tab.path, sourcePath))) {
+        releaseDocumentGrant(sourcePath)
       }
 
-      const activePath = useEditorStore.getState().currentFile
       if (
-        activePath
-        && ((currentFile && sameDocumentPath(activePath, currentFile)) || sameDocumentPath(activePath, savedPath))
+        activeTabIdRef.current === resolvedTabId
+        || (transition.mergedTargetTabId !== null && activeTabIdRef.current === transition.mergedTargetTabId)
       ) {
         setIsDirty(false)
       }
       return
     }
     updateDirty(false)
-  }, [activateTab, currentFile, setIsDirty, updateDirty])
+  }, [activateTab, resolvedTabId, setIsDirty, updateDirty])
 
   useEffect(() => {
     let pendingRequest = 0
@@ -780,7 +872,7 @@ export function LightweightDocumentEditor() {
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
-    const restoredTabs = paths.map(createTab)
+    const restoredTabs = paths.map((path) => createTab(path))
     tabsRef.current = restoredTabs
     setTabs(restoredTabs)
 
@@ -805,11 +897,15 @@ export function LightweightDocumentEditor() {
     setCurrentFile,
   ])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (currentFile) {
       const existing = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
       if (!existing) {
-        const newTab = createTab(currentFile)
+        const pendingId = pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)
+          ? pendingTabRef.current.id
+          : undefined
+        pendingTabRef.current = null
+        const newTab = createTab(currentFile, pendingId)
         const nextTabs = [...tabsRef.current, newTab]
         tabsRef.current = nextTabs
         setTabs(nextTabs)
@@ -818,7 +914,7 @@ export function LightweightDocumentEditor() {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile])
+  }, [activateTab, currentFile, resolvedTabId])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
@@ -836,66 +932,55 @@ export function LightweightDocumentEditor() {
   ])
 
   const handleRegisterSave = useCallback((fn: (() => Promise<void>) | null) => {
-    registerDocumentHandler(saveRef, savePathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(saveRef, saveTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterPrint = useCallback((fn: (() => void) | null) => {
-    registerDocumentHandler(printRef, printPathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(printRef, printTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterUndo = useCallback((fn: (() => boolean) | null) => {
-    registerDocumentHandler(undoRef, undoPathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(undoRef, undoTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterRedo = useCallback((fn: (() => boolean) | null) => {
-    registerDocumentHandler(redoRef, redoPathRef, currentFile, fn)
-  }, [currentFile])
+    registerDocumentHandler(redoRef, redoTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterSelectAll = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      selectAllRef.current = fn
-      selectAllPathRef.current = currentFile
-    } else if (!fn && currentFile && selectAllPathRef.current && sameDocumentPath(selectAllPathRef.current, currentFile)) {
-      selectAllRef.current = null
-      selectAllPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(selectAllRef, selectAllTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterCopy = useCallback((fn: (() => boolean) | null) => {
-    const activePath = useEditorStore.getState().currentFile
-    if (fn && currentFile && activePath && sameDocumentPath(activePath, currentFile)) {
-      copyRef.current = fn
-      copyPathRef.current = currentFile
-    } else if (!fn && currentFile && copyPathRef.current && sameDocumentPath(copyPathRef.current, currentFile)) {
-      copyRef.current = null
-      copyPathRef.current = null
-    }
-  }, [currentFile])
+    registerDocumentHandler(copyRef, copyTabIdRef, activeTabIdRef, resolvedTabId, fn)
+  }, [resolvedTabId])
 
   const handleRegisterWordShortcuts = useCallback((handlers: ShortcutHandlerMap | null) => {
-    registerDocumentHandler(wordShortcutsRef, wordShortcutsPathRef, currentFile, handlers)
-  }, [currentFile])
+    registerDocumentHandler(wordShortcutsRef, wordShortcutsTabIdRef, activeTabIdRef, resolvedTabId, handlers)
+  }, [resolvedTabId])
 
   const handleReady = useCallback(() => {
-    const activePath = useEditorStore.getState().currentFile
-    if (currentFile && activePath && sameDocumentPath(activePath, currentFile)) setEditorReady(true)
-  }, [currentFile, setEditorReady])
+    if (resolvedTabId && resolvedTabId === activeTabIdRef.current) {
+      setEditorReady(true)
+    }
+  }, [resolvedTabId, setEditorReady])
 
   useEffect(() => {
-    // Child effects may already have registered this file's handler.
-    if (clearMismatchedDocumentHandler(saveRef, savePathRef, currentFile)) {
+    // Child effects may already have registered this tab's handler.
+    if (clearMismatchedDocumentHandler(saveRef, saveTabIdRef, resolvedTabId)) {
       setEditorReady(false)
     }
-    clearMismatchedDocumentHandler(printRef, printPathRef, currentFile)
-    clearMismatchedDocumentHandler(undoRef, undoPathRef, currentFile)
-    clearMismatchedDocumentHandler(redoRef, redoPathRef, currentFile)
-    clearMismatchedDocumentHandler(selectAllRef, selectAllPathRef, currentFile)
-    clearMismatchedDocumentHandler(copyRef, copyPathRef, currentFile)
-    clearMismatchedDocumentHandler(wordShortcutsRef, wordShortcutsPathRef, currentFile)
-    const tab = tabsRef.current.find((item) => currentFile && sameDocumentPath(item.path, currentFile))
+    clearMismatchedDocumentHandler(printRef, printTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(undoRef, undoTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(redoRef, redoTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(selectAllRef, selectAllTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(copyRef, copyTabIdRef, resolvedTabId)
+    clearMismatchedDocumentHandler(wordShortcutsRef, wordShortcutsTabIdRef, resolvedTabId)
+    const tab = resolvedTabId
+      ? tabsRef.current.find((item) => item.id === resolvedTabId)
+      : undefined
     setIsDirty(tab?.dirty ?? false)
-  }, [currentFile, setEditorReady, setIsDirty])
+  }, [resolvedTabId, setEditorReady, setIsDirty])
 
   const openFilePaths = useMemo(() => {
     const seen = new Set<string>()
@@ -934,7 +1019,32 @@ export function LightweightDocumentEditor() {
   }, [openFilesSignature])
 
   // Shared Office shortcut dispatch for all document kinds
-  useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt)
+  useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt && !conflictPrompt)
+
+  const activeTab = useMemo(
+    () => tabs.find((tab) => tab.id === activeTabId) ?? null,
+    [activeTabId, tabs],
+  )
+  const externalChangeBannerMode = getExternalChangeBannerMode(activeTab, externalChangeNotices)
+
+  const handleReloadExternalChange = useCallback(() => {
+    if (!activeTab) {
+      return
+    }
+    invalidatePreparedFileCache(activeTab.path)
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, activeTab.id))
+    if (activeTab.dirty) {
+      updateDirty(false)
+    }
+    setEditorReset((reset) => reset + 1)
+  }, [activeTab, updateDirty])
+
+  const handleDismissExternalChange = useCallback(() => {
+    if (!activeTab) {
+      return
+    }
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, activeTab.id))
+  }, [activeTab])
 
   const kind = currentFile ? getDocKind(currentFile) : null
   const hasPdfTabs = useMemo(() => tabs.some((tab) => tab.kind === 'pdf'), [tabs])
@@ -1134,6 +1244,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1155,6 +1266,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1177,6 +1289,7 @@ export function LightweightDocumentEditor() {
               filePath={currentFile}
               onReady={handleReady}
               onDirty={handleDirty}
+              onDirtyChange={updateDirty}
               onSaveSuccess={handleSaveSuccess}
               onRegisterSave={handleRegisterSave}
               onRegisterPrint={handleRegisterPrint}
@@ -1199,6 +1312,7 @@ export function LightweightDocumentEditor() {
             filePath={currentFile}
             onReady={handleReady}
             onDirty={handleDirty}
+            onDirtyChange={updateDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
             onRegisterPrint={handleRegisterPrint}
@@ -1218,6 +1332,7 @@ export function LightweightDocumentEditor() {
             filePath={currentFile}
             onReady={handleReady}
             onDirty={handleDirty}
+            onDirtyChange={updateDirty}
             onSaveSuccess={handleSaveSuccess}
             onRegisterSave={handleRegisterSave}
             onRegisterPrint={handleRegisterPrint}
@@ -1237,6 +1352,7 @@ export function LightweightDocumentEditor() {
           filePath={currentFile}
           onReady={handleReady}
           onDirty={handleDirty}
+          onDirtyChange={updateDirty}
           onSaveSuccess={handleSaveSuccess}
           onRegisterSave={handleRegisterSave}
           showTabBar={false}
@@ -1262,6 +1378,48 @@ export function LightweightDocumentEditor() {
             showKindIcons
             testId="shell-document-tab-bar"
           />
+        )}
+        {externalChangeBannerMode && activeTab && (
+          <div
+            role="status"
+            data-testid={`external-change-banner-${externalChangeBannerMode}`}
+            className={
+              externalChangeBannerMode === 'dirty'
+                ? 'flex shrink-0 items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200'
+                : 'flex shrink-0 items-center justify-between gap-3 border-b border-blue-500/25 bg-blue-500/10 px-3 py-1.5 text-xs text-blue-900 dark:text-blue-200'
+            }
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {externalChangeBannerMode === 'dirty'
+                  ? t('appShell.externalChangeDirtyNotice')
+                  : t('appShell.externalChangeCleanNotice')}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="external-change-reload-btn"
+                onClick={handleReloadExternalChange}
+                className="inline-flex items-center gap-1 rounded border border-current/25 px-2 py-0.5 font-medium hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <RefreshCw className="h-3 w-3" />
+                {externalChangeBannerMode === 'dirty'
+                  ? t('appShell.externalChangeDiscardAndReload')
+                  : t('appShell.externalChangeReload')}
+              </button>
+              <button
+                type="button"
+                data-testid="external-change-dismiss-btn"
+                onClick={handleDismissExternalChange}
+                aria-label={t('appShell.externalChangeDismiss')}
+                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
         )}
         {/* Distinct editor engines own distinct DOM and observer lifetimes.
             Do not hide the previous engine inside a reused, suspended boundary. */}
@@ -1301,6 +1459,26 @@ export function LightweightDocumentEditor() {
           onSave={handleGuardSave}
           onDontSave={handleGuardDontSave}
           onCancel={handleGuardCancel}
+        />
+      )}
+      {conflictPrompt && (
+        <SaveConfirmDialog
+          key={`conflict:${conflictPrompt.filePath}`}
+          isOpen
+          fileName={conflictPrompt.fileName}
+          filePath={conflictPrompt.filePath}
+          onSave={() => finishConflictPrompt('overwrite')}
+          onDontSave={() => finishConflictPrompt('save-as')}
+          onCancel={() => finishConflictPrompt('cancel')}
+          customDialog={{
+            title: t('appShell.saveConflictTitle'),
+            message: t('appShell.saveConflictMessage', { name: conflictPrompt.fileName }),
+            primaryText: t('appShell.saveConflictOverwrite'),
+            secondaryText: t('appShell.saveConflictSaveAs'),
+            tertiaryText: t('appShell.externalChangeDiscardAndReload'),
+            disableLetterShortcuts: true,
+            onTertiary: () => finishConflictPrompt('reload'),
+          }}
         />
       )}
     </EditorPanel>

@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { registerCloseGuardHandler } from '../src/lib/close-guard'
 import {
   flushFileSession,
   installFileSessionPersistence,
+  restoreStartupFileSession,
 } from '../src/lib/file-session-persistence'
 import { parentDirectory } from '../src/lib/path'
 import {
@@ -514,7 +518,211 @@ await flushFileSession()
   }
 }
 
-console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, and draft-probe identity')
+// 10. Startup session restoration converges on FileSessionStore + drainStartupFiles
+// and never falls back to cross-window localStorage['notepad-last-file'].
+{
+  const resetStoresForStartup = () => {
+    useEditorStore.getState().setCurrentFile(null)
+    useFileSessionStore.setState({
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+      hydrated: false,
+    })
+  }
+
+  const createMemoryStorage = (initial: Record<string, string>) => {
+    const map = new Map(Object.entries(initial))
+    return {
+      get: (key: string) => map.get(key) ?? null,
+      removeItem: (key: string) => {
+        map.delete(key)
+      },
+    }
+  }
+
+  // (a) Secondary window: files_session_load returns empty snapshot while
+  // localStorage['notepad-last-file'] has main window's last text file -> stays blank.
+  resetStoresForStartup()
+  const secondaryStorage = createMemoryStorage({
+    'notepad-last-file': '/workspace/main-window-secret.txt',
+  })
+  const preloadedSecondary: string[] = []
+  let secondaryHydratedCallback = false
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => 0,
+    preloadEditor: (filePath) => preloadedSecondary.push(filePath),
+    onHydrated: () => {
+      secondaryHydratedCallback = true
+    },
+    storage: secondaryStorage,
+  })
+  assert.equal(secondaryHydratedCallback, true)
+  assert.equal(useEditorStore.getState().currentFile, null, 'Secondary window must remain blank despite notepad-last-file')
+  assert.deepEqual(useFileSessionStore.getState().openFiles, [])
+  assert.equal(useFileSessionStore.getState().activeFile, null)
+  assert.deepEqual(preloadedSecondary, [])
+  assert.equal(secondaryStorage.get('notepad-last-file'), null, 'Legacy notepad-last-file key should be cleaned up on startup')
+
+  // (b) Main window after closing all tabs: directories persist, openFiles/activeFile
+  // are empty, and stale notepad-last-file exists -> stays blank on restart.
+  resetStoresForStartup()
+  const closedAllStorage = createMemoryStorage({
+    'notepad-last-file': '/workspace/closed-doc.md',
+  })
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: '/workspace',
+      currentDirectory: '/workspace',
+      recentDirectories: ['/workspace'],
+      openFiles: [],
+      activeFile: null,
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => 0,
+    storage: closedAllStorage,
+  })
+  assert.equal(useEditorStore.getState().currentFile, null, 'Main window with all tabs closed must remain blank on restart')
+  assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
+  assert.deepEqual(useFileSessionStore.getState().openFiles, [])
+  assert.equal(useFileSessionStore.getState().activeFile, null)
+  assert.equal(closedAllStorage.get('notepad-last-file'), null)
+
+  // (c) Explicit startup file queue (e.g. app_window_new(path)) via drainStartupFiles()
+  // still opens the requested target file without clobbering it.
+  resetStoresForStartup()
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => {
+      useEditorStore.getState().setCurrentFile('/workspace/explicit-launch.txt')
+      return 1
+    },
+    storage: createMemoryStorage({ 'notepad-last-file': '/workspace/stale.txt' }),
+  })
+  assert.equal(
+    useEditorStore.getState().currentFile,
+    '/workspace/explicit-launch.txt',
+    'Explicit startup file from drainStartupFiles() must still open',
+  )
+
+  // (d) Normal main window session restoration still restores activeFile and preloads editor,
+  // while notepad-startup-behavior === 'new' (restoreDocuments === false) keeps documents blank.
+  resetStoresForStartup()
+  const preloadedMain: string[] = []
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: '/workspace',
+      currentDirectory: '/workspace',
+      recentDirectories: ['/workspace'],
+      openFiles: ['/workspace/first.txt', '/workspace/second.md'],
+      activeFile: '/workspace/second.md',
+    },
+    restoreDocuments: true,
+    drainStartupFiles: async () => 0,
+    preloadEditor: (filePath) => preloadedMain.push(filePath),
+    storage: createMemoryStorage({}),
+  })
+  assert.deepEqual(preloadedMain, ['/workspace/second.md'])
+  assert.equal(useEditorStore.getState().currentFile, '/workspace/second.md')
+  assert.deepEqual(useFileSessionStore.getState().openFiles, ['/workspace/first.txt', '/workspace/second.md'])
+  assert.equal(useFileSessionStore.getState().activeFile, '/workspace/second.md')
+
+  resetStoresForStartup()
+  await restoreStartupFileSession({
+    restoredSession: {
+      mainDirectory: '/workspace',
+      currentDirectory: '/workspace',
+      recentDirectories: ['/workspace'],
+      openFiles: ['/workspace/first.txt'],
+      activeFile: '/workspace/first.txt',
+    },
+    restoreDocuments: false,
+    drainStartupFiles: async () => 0,
+    storage: createMemoryStorage({}),
+  })
+  assert.equal(useEditorStore.getState().currentFile, null)
+  assert.deepEqual(useFileSessionStore.getState().openFiles, [])
+  assert.equal(useFileSessionStore.getState().activeFile, null)
+  assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
+
+  // (e) Restricted WebView safety (#727): throwing localStorage getter must not abort restoreStartupFileSession.
+  resetStoresForStartup()
+  const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const restrictedWindow = {}
+  Object.defineProperty(restrictedWindow, 'localStorage', {
+    configurable: true,
+    get() {
+      throw new DOMException('The operation is insecure.', 'SecurityError')
+    },
+  })
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: restrictedWindow,
+  })
+  try {
+    await restoreStartupFileSession({
+      restoredSession: {
+        mainDirectory: '/workspace',
+        currentDirectory: '/workspace',
+        recentDirectories: ['/workspace'],
+        openFiles: ['/workspace/safe.txt'],
+        activeFile: '/workspace/safe.txt',
+      },
+      restoreDocuments: true,
+      drainStartupFiles: async () => 0,
+    })
+    assert.equal(useEditorStore.getState().currentFile, '/workspace/safe.txt')
+  } finally {
+    if (originalWindowDescriptor) {
+      Object.defineProperty(globalThis, 'window', originalWindowDescriptor)
+    } else {
+      delete (globalThis as Record<string, unknown>).window
+    }
+  }
+
+  // (f) Source contract: no writer in TextEditor.tsx and no fallback reader in App.tsx.
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const appSource = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf8')
+  assert.equal(
+    appSource.includes("safeStorage.get('notepad-startup-behavior')"),
+    true,
+    'src/App.tsx must read notepad-startup-behavior through safeStorage',
+  )
+  const textEditorSource = fs.readFileSync(
+    path.join(repoRoot, 'src/lightweight-office/editors/TextEditor.tsx'),
+    'utf8',
+  )
+  assert.equal(
+    appSource.includes('notepad-last-file'),
+    false,
+    'src/App.tsx must not reference legacy notepad-last-file fallback',
+  )
+  assert.equal(
+    textEditorSource.includes('notepad-last-file'),
+    false,
+    'TextEditor.tsx must not write legacy notepad-last-file',
+  )
+}
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, and startup session isolation')
 }
 
 runCloseFlushTests().catch((error: unknown) => {
