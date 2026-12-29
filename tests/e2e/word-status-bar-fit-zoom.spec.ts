@@ -270,7 +270,7 @@ test('status-bar fit-zoom idempotence, stale expectedPercentRef, outline ResizeO
   const sanitizeCheck = await page.evaluate(async (modulePath: string) => {
     const win = window as unknown as { __waeStatusBarSanitizeCalls?: number }
     const mod = (await import(modulePath)) as {
-      sanitizeAlternateHtml: (rawHtml: string) => string
+      sanitizeWordAlternateViewHtml: (rawHtml: string) => string
     }
     const untrustedHtml =
       '<p>Safe paragraph</p><script>window.__waeXss=1</script>' +
@@ -279,11 +279,11 @@ test('status-bar fit-zoom idempotence, stale expectedPercentRef, outline ResizeO
       '<a href="https://example.com" onclick="window.__waeXss=3">Link</a>'
 
     win.__waeStatusBarSanitizeCalls = 0
-    const cleanFirst = mod.sanitizeAlternateHtml(untrustedHtml)
+    const cleanFirst = mod.sanitizeWordAlternateViewHtml(untrustedHtml)
     const callsOnFirst = win.__waeStatusBarSanitizeCalls ?? 0
 
     win.__waeStatusBarSanitizeCalls = 0
-    const cleanSecond = mod.sanitizeAlternateHtml(untrustedHtml)
+    const cleanSecond = mod.sanitizeWordAlternateViewHtml(untrustedHtml)
     const callsOnSecond = win.__waeStatusBarSanitizeCalls ?? 0
 
     const host = document.createElement('div')
