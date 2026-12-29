@@ -124,6 +124,8 @@ interface HarnessEnv {
   resetSpyCounts: () => void
 }
 
+let harnessInstanceCounter = 0
+
 async function loadAgentModelPickerHarness(env: HarnessEnv) {
   let hookStates: unknown[] = []
   let hookIndex = 0
@@ -264,7 +266,10 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
           export const computePopoverPosition = () => ({ left: 12, top: 40, width: 280 });
           export const isTriggerVisibleInViewport = () => true;
         `,
+        '@/platform/desktop': `export const onProviderCatalogMutated = () => () => {};`,
         '@/lib/agent-model': `export const { modelDisplayName, stripCustomPrefix } = globalThis.${globalRegistryKey}.agentModel;`,
+        '@/lib/cache-lifecycle': `export const registerCacheEvictionParticipant = () => () => {};`,
+        '@/lib/ime': `export const isImeComposing = () => false; export const ensureImeCompositionTracking = () => null;`,
         '@/lib/provider-catalog-cache': `export const { loadProviderCatalog } = globalThis.${globalRegistryKey}.catalogCache;`,
         '@/lib/provider-search': `export const { createProviderSearchIndex, searchProviderIndex, searchProviders } = globalThis.${globalRegistryKey}.providerSearch;`,
         '@/lib/i18n/runtime': `export const { useTranslation } = globalThis.${globalRegistryKey}.i18n;`,
@@ -300,9 +305,12 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
     plugins: [mockPlugin],
   })
 
-  const code = result.outputFiles[0].text
+  const code = `${result.outputFiles[0].text}\n// harness-instance-${++harnessInstanceCounter}\n`
   const moduleUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`
-  const mod = await import(moduleUrl) as { AgentModelPicker: (props: Record<string, unknown>) => unknown }
+  const mod = await import(moduleUrl) as {
+    AgentModelPicker: (props: Record<string, unknown>) => unknown
+    __setProviderSearchLoaderForTests: (loader: (() => Promise<typeof realProviderSearch>) | null) => void
+  }
 
   // Provide minimal browser globals used inside AgentModelPicker effects.
   const prevDocument = (globalThis as Record<string, unknown>).document
@@ -369,6 +377,8 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
     flushAsync,
     unmount,
     getTree: () => tree,
+    setProviderSearchLoader: mod.__setProviderSearchLoaderForTests,
+    providerSearchSpy,
   }
 }
 
@@ -639,6 +649,146 @@ function runABBenchmark(benchmarkCatalog: ProviderDefinition[]) {
   console.log(`  speedup: median=${medianSpeedup.toFixed(1)}x p95=${p95Speedup.toFixed(1)}x (cpuScale=${cpuScale.toFixed(2)}x)`)
 }
 
+async function runLazyProviderSearchTests(benchmarkCatalog: ProviderDefinition[]) {
+  const authStatus: Record<string, AuthStatus> = {}
+  for (const provider of benchmarkCatalog) {
+    authStatus[provider.id] = { configured: true, type: 'api' }
+  }
+
+  const createEnv = (): HarnessEnv => ({
+    providersToLoad: benchmarkCatalog,
+    authStatus,
+    language: 'zh-CN',
+    spyCounts: {
+      createProviderSearchIndex: 0,
+      searchProviderIndex: 0,
+      searchProviders: 0,
+    },
+    resetSpyCounts() {
+      this.spyCounts.createProviderSearchIndex = 0
+      this.spyCounts.searchProviderIndex = 0
+      this.spyCounts.searchProviders = 0
+    },
+  })
+
+  // 1. Closed picker does not load provider-search; early query typed while loading
+  //    is preserved and filtered with the latest query and language once resolved.
+  const env = createEnv()
+  const harness = await loadAgentModelPickerHarness(env)
+  try {
+    let loadCount = 0
+    let resolveSearchModule: ((mod: typeof realProviderSearch) => void) | null = null
+    harness.setProviderSearchLoader(() => {
+      loadCount += 1
+      return new Promise<typeof realProviderSearch>((resolve) => {
+        resolveSearchModule = resolve
+      })
+    })
+
+    const baseProps = {
+      providerId: benchmarkCatalog[0].id,
+      model: benchmarkCatalog[0].models[0]?.id ?? 'default-model',
+      disabled: false,
+      onSelect: async () => {},
+      onConfigureProviders: () => {},
+      onEditAgent: () => {},
+    }
+
+    harness.render(baseProps)
+    await harness.flushAsync()
+    assert.equal(loadCount, 0, 'closed picker must not dynamically import provider-search')
+    assert.equal(env.spyCounts.createProviderSearchIndex, 0)
+
+    const trigger = collectNodes(
+      harness.getTree(),
+      (n) => n.type === 'button' && n.props['data-testid'] === 'agent-model-picker-trigger',
+    )[0]
+    assert.ok(trigger, 'trigger button must render')
+    ;(trigger.props.onClick as () => void)()
+    harness.render()
+    await harness.flushAsync()
+
+    assert.equal(loadCount, 1, 'opening picker must trigger provider-search dynamic import once')
+    assert.equal(env.spyCounts.createProviderSearchIndex, 0, 'index must not build before module resolves')
+
+    // User types a query and language changes before provider-search finishes loading.
+    const searchInput = collectNodes(
+      harness.getTree(),
+      (n) => n.type === 'input' && n.props['data-testid'] === 'agent-model-search',
+    )[0]
+    assert.ok(searchInput, 'search input must be usable while provider-search is loading')
+    ;(searchInput.props.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: 'gpt' },
+    })
+    env.language = 'en'
+    harness.render(baseProps)
+
+    assert.ok(resolveSearchModule, 'deferred provider-search resolver must be registered')
+    ;(resolveSearchModule as (mod: typeof realProviderSearch) => void)(
+      {
+        ...realProviderSearch,
+        createProviderSearchIndex: harness.providerSearchSpy.createProviderSearchIndex,
+        searchProviderIndex: harness.providerSearchSpy.searchProviderIndex,
+        searchProviders: harness.providerSearchSpy.searchProviders,
+      },
+    )
+    await harness.flushAsync()
+
+    assert.equal(env.spyCounts.createProviderSearchIndex, 1, 'index must build once after module resolves')
+    assert.ok(env.spyCounts.searchProviderIndex >= 1, 'must search using latest query after module resolves')
+    const matchedButtons = collectNodes(
+      harness.getTree(),
+      (n) => n.type === 'button' && n.props.role === 'option',
+    )
+    assert.ok(matchedButtons.length > 0, 'early typed query "gpt" must yield matching options after async load')
+    const expectedFirst = realProviderSearch.searchProviders(benchmarkCatalog, 'gpt', 'en', {
+      scope: 'provider-names-and-models',
+    })
+    const expectedFirstProviderId = expectedFirst[0]?.provider.id
+    const expectedFirstModelId = (expectedFirst[0]?.matchedModels[0] ?? expectedFirst[0]?.provider.models[0])?.id
+    assert.equal(
+      matchedButtons[0]?.props['data-testid'],
+      `agent-model-option-${expectedFirstProviderId}-${expectedFirstModelId}`,
+      'resolved async search results must match the latest query and language',
+    )
+  } finally {
+    harness.setProviderSearchLoader(null)
+    harness.unmount()
+  }
+
+  // 2. Unmounting while provider-search is still loading cancels state updates safely.
+  const unmountEnv = createEnv()
+  const unmountHarness = await loadAgentModelPickerHarness(unmountEnv)
+  try {
+    let resolveAfterUnmount: ((mod: typeof realProviderSearch) => void) | null = null
+    unmountHarness.setProviderSearchLoader(() => new Promise<typeof realProviderSearch>((resolve) => {
+      resolveAfterUnmount = resolve
+    }))
+    unmountHarness.render({
+      providerId: benchmarkCatalog[0].id,
+      model: benchmarkCatalog[0].models[0]?.id ?? 'default-model',
+      disabled: false,
+      onSelect: async () => {},
+      onConfigureProviders: () => {},
+      onEditAgent: () => {},
+    })
+    const trigger = collectNodes(
+      unmountHarness.getTree(),
+      (n) => n.type === 'button' && n.props['data-testid'] === 'agent-model-picker-trigger',
+    )[0]
+    ;(trigger.props.onClick as () => void)()
+    unmountHarness.render()
+    unmountHarness.unmount()
+
+    assert.ok(resolveAfterUnmount, 'deferred loader should have started before unmount')
+    ;(resolveAfterUnmount as (mod: typeof realProviderSearch) => void)(realProviderSearch)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(unmountEnv.spyCounts.createProviderSearchIndex, 0, 'unmounted picker must not build search index')
+  } finally {
+    unmountHarness.setProviderSearchLoader(null)
+  }
+}
+
 async function main() {
   const benchmarkCatalog = buildBenchmarkCatalog(175, 5_425)
   assert.equal(benchmarkCatalog.length, 175, 'benchmark catalog must have 175 providers')
@@ -649,6 +799,7 @@ async function main() {
   )
 
   await runRegressionTests(benchmarkCatalog)
+  await runLazyProviderSearchTests(benchmarkCatalog)
   runABBenchmark(benchmarkCatalog)
   console.log('PASS agent model picker search memoization, open gate, render cap, and benchmark')
 }

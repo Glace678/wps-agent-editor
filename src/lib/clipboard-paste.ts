@@ -8,7 +8,36 @@
 // (canvas editors such as Excel, or clipboard permission denied), a transient
 // hint tells the user to press Ctrl+V — the one path that always works.
 
-import DOMPurify from 'dompurify'
+type DomPurifyModule = typeof import('dompurify')
+type DomPurifyInstance = DomPurifyModule['default']
+
+let domPurifyPromise: Promise<DomPurifyInstance> | null = null
+let domPurifyLoader: () => Promise<DomPurifyModule> = () => import('dompurify')
+
+async function loadDomPurify(): Promise<DomPurifyInstance> {
+  if (!domPurifyPromise) {
+    domPurifyPromise = domPurifyLoader()
+      .then((mod) => {
+        const instance = mod.default
+        if (!instance || typeof instance.sanitize !== 'function') {
+          throw new Error('DOMPurify sanitize function is unavailable')
+        }
+        return instance
+      })
+      .catch((error: unknown) => {
+        domPurifyPromise = null
+        throw error
+      })
+  }
+  return domPurifyPromise
+}
+
+export function __setDomPurifyLoaderForTests(
+  loader: (() => Promise<DomPurifyModule>) | null,
+): void {
+  domPurifyLoader = loader ?? (() => import('dompurify'))
+  domPurifyPromise = null
+}
 
 const HINT_ID = 'officeagentic-paste-hint'
 const HINT_VISIBLE_MS = 2500
@@ -218,9 +247,17 @@ export async function performClipboardPaste(
     try {
       if (!isPlainTextInput && !isPlainPdfAnnotation && target instanceof HTMLElement && target.isContentEditable) {
         if (payload.html) {
-          const safeHtml = DOMPurify.sanitize(payload.html, CLIPBOARD_INSERT_HTML_PURIFY_CONFIG)
-          if (safeHtml && document.execCommand('insertHTML', false, safeHtml)) {
-            return
+          let domPurify: DomPurifyInstance | null = null
+          try {
+            domPurify = await loadDomPurify()
+          } catch (error) {
+            console.error('[clipboard-paste] Failed to load DOMPurify; skipping HTML paste:', error)
+          }
+          if (domPurify) {
+            const safeHtml = domPurify.sanitize(payload.html, CLIPBOARD_INSERT_HTML_PURIFY_CONFIG)
+            if (safeHtml && document.execCommand('insertHTML', false, safeHtml)) {
+              return
+            }
           }
         }
         if (payload.text && payload.images.length === 0 && document.execCommand('insertText', false, payload.text)) {

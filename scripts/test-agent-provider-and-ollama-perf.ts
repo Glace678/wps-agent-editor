@@ -108,6 +108,9 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
       }
       return hookStates[idx] as { current: T }
     },
+    memo<T>(component: T): T {
+      return component
+    },
   }
 
   const jsxRuntime = {
@@ -163,7 +166,7 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
       popoverRef: { current: null },
       initialFocusRef: { current: null },
       optionsRef: { current: null },
-      keyboard: { focusOption: () => {}, onKeyDown: () => {} },
+      keyboard: { focusOption: () => {}, onKeyDown: () => {}, onSearchKeyDown: () => {} },
       show: () => {},
       close: () => {},
     }),
@@ -173,7 +176,7 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
     name: 'agent-provider-picker-mocks',
     setup(build) {
       const shims: Record<string, string> = {
-        react: `const m = globalThis.${globalKey}.react; export const { useState, useMemo, useCallback, useRef } = m; export default m;`,
+        react: `const m = globalThis.${globalKey}.react; export const { memo, useState, useMemo, useCallback, useRef } = m; export default m;`,
         'react/jsx-runtime': `const m = globalThis.${globalKey}.jsxRuntime; export const { jsx, jsxs, Fragment } = m;`,
         'react-dom': `export const createPortal = (node) => node;`,
         'lucide-react': `
@@ -368,7 +371,10 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
           export const computePopoverPosition = () => ({ left: 12, top: 40, width: 280 });
           export const isTriggerVisibleInViewport = () => true;
         `,
+        '@/platform/desktop': `export const onProviderCatalogMutated = () => () => {};`,
         '@/lib/agent-model': `export const { modelDisplayName, stripCustomPrefix } = globalThis.${globalKey}.agentModel;`,
+        '@/lib/cache-lifecycle': `export const registerCacheEvictionParticipant = () => () => {};`,
+        '@/lib/ime': `export const isImeComposing = () => false; export const ensureImeCompositionTracking = () => null;`,
         '@/lib/provider-catalog-cache': `export const { loadProviderCatalog } = globalThis.${globalKey}.catalogCache;`,
         '@/lib/provider-search': `export const { createProviderSearchIndex, searchProviderIndex, searchProviders } = globalThis.${globalKey}.providerSearch;`,
         '@/lib/i18n/runtime': `export const { useTranslation } = globalThis.${globalKey}.i18n;`,

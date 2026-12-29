@@ -1,11 +1,12 @@
 import { desktopApi } from '@/platform'
+import { onProviderCatalogMutated } from '@/platform/desktop'
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useLayoutEffect,
   type KeyboardEvent as ReactKeyboardEvent,
   type UIEvent,
 } from 'react'
@@ -26,10 +27,43 @@ import {
   type PopoverPosition,
 } from '@/hooks/use-popover'
 import { modelDisplayName, stripCustomPrefix } from '@/lib/agent-model'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import { isImeComposing } from '@/lib/ime'
 import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
-import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { AuthStatus, ProviderDefinition, ProviderModel } from '@/types/provider'
+
+type ProviderSearchModule = typeof import('@/lib/provider-search')
+
+let cachedProviderSearchModule: ProviderSearchModule | null = null
+let providerSearchModulePromise: Promise<ProviderSearchModule> | null = null
+let providerSearchLoader: () => Promise<ProviderSearchModule> = () => import('@/lib/provider-search')
+
+function loadProviderSearchModule(): Promise<ProviderSearchModule> {
+  if (cachedProviderSearchModule) {
+    return Promise.resolve(cachedProviderSearchModule)
+  }
+  if (!providerSearchModulePromise) {
+    providerSearchModulePromise = providerSearchLoader()
+      .then((mod) => {
+        cachedProviderSearchModule = mod
+        return mod
+      })
+      .catch((error: unknown) => {
+        providerSearchModulePromise = null
+        throw error
+      })
+  }
+  return providerSearchModulePromise
+}
+
+export function __setProviderSearchLoaderForTests(
+  loader: (() => Promise<ProviderSearchModule>) | null,
+): void {
+  providerSearchLoader = loader ?? (() => import('@/lib/provider-search'))
+  cachedProviderSearchModule = null
+  providerSearchModulePromise = null
+}
 
 export const HEADER_ROW_HEIGHT_PX = 28
 export const OPTION_ROW_HEIGHT_PX = 28
@@ -38,9 +72,11 @@ export const DEFAULT_LISTBOX_VIEWPORT_HEIGHT_PX = 320
 const POPUP_MIN_WIDTH_PX = 280
 const POPUP_MAX_HEIGHT_PX = 400
 const POPUP_GAP_PX = 8
-const OLLAMA_DETECT_CACHE_TTL_MS = 30_000
+export const OLLAMA_DETECT_CACHE_TTL_MS = 30_000
+export const OLLAMA_DETECT_NEGATIVE_CACHE_TTL_MS = 2_000
+export const OLLAMA_DETECT_CACHE_MAX_ENTRIES = 32
 
-interface OllamaDetectResult {
+export interface OllamaDetectResult {
   available: boolean
   models: string[]
 }
@@ -48,27 +84,54 @@ interface OllamaDetectResult {
 interface OllamaDetectCacheEntry {
   value: OllamaDetectResult
   expiresAt: number
+  lastAccessedAt: number
 }
 
 const ollamaDetectCache = new Map<string, OllamaDetectCacheEntry>()
 const ollamaDetectInFlight = new Map<string, Promise<OllamaDetectResult>>()
+let ollamaDetectGeneration = 0
 
 function getOllamaCacheKey(api: string | undefined): string {
   return api ?? ''
 }
 
-function getCachedOllamaDetection(api: string | undefined): OllamaDetectResult | null {
+function setCachedOllamaDetection(key: string, value: OllamaDetectResult, now: number): void {
+  const ttlMs = value.available
+    ? OLLAMA_DETECT_CACHE_TTL_MS
+    : OLLAMA_DETECT_NEGATIVE_CACHE_TTL_MS
+  ollamaDetectCache.delete(key)
+  ollamaDetectCache.set(key, {
+    value,
+    expiresAt: now + ttlMs,
+    lastAccessedAt: now,
+  })
+  while (ollamaDetectCache.size > OLLAMA_DETECT_CACHE_MAX_ENTRIES) {
+    const oldestKey = ollamaDetectCache.keys().next().value
+    if (oldestKey === undefined) break
+    ollamaDetectCache.delete(oldestKey)
+  }
+}
+
+export function getOllamaDetectCacheSize(): number {
+  return ollamaDetectCache.size
+}
+
+export function getCachedOllamaDetection(api: string | undefined): OllamaDetectResult | null {
   const key = getOllamaCacheKey(api)
   const entry = ollamaDetectCache.get(key)
   if (!entry) return null
-  if (entry.expiresAt <= Date.now()) {
+  const now = Date.now()
+  if (entry.expiresAt <= now) {
     ollamaDetectCache.delete(key)
     return null
   }
+  entry.lastAccessedAt = now
+  ollamaDetectCache.delete(key)
+  ollamaDetectCache.set(key, entry)
   return entry.value
 }
 
-function detectOllamaWithCache(
+export function detectOllamaWithCache(
   api: string | undefined,
   probe: () => Promise<OllamaDetectResult>,
 ): Promise<OllamaDetectResult> {
@@ -79,16 +142,16 @@ function detectOllamaWithCache(
   const existing = ollamaDetectInFlight.get(key)
   if (existing) return existing
 
+  const generation = ollamaDetectGeneration
   const promise = probe()
     .then((result) => {
       const normalized: OllamaDetectResult = {
         available: Boolean(result?.available),
         models: Array.isArray(result?.models) ? result.models : [],
       }
-      ollamaDetectCache.set(key, {
-        value: normalized,
-        expiresAt: Date.now() + OLLAMA_DETECT_CACHE_TTL_MS,
-      })
+      if (generation === ollamaDetectGeneration) {
+        setCachedOllamaDetection(key, normalized, Date.now())
+      }
       return normalized
     })
     .finally(() => {
@@ -100,6 +163,34 @@ function detectOllamaWithCache(
   ollamaDetectInFlight.set(key, promise)
   return promise
 }
+
+export function evictIdleOllamaDetectCache(
+  maxAgeMs: number,
+  now: number = Date.now(),
+): number {
+  let evicted = 0
+  for (const [key, entry] of [...ollamaDetectCache.entries()]) {
+    if (entry.expiresAt <= now || now - entry.lastAccessedAt >= maxAgeMs) {
+      ollamaDetectCache.delete(key)
+      evicted += 1
+    }
+  }
+  return evicted
+}
+
+export function invalidateOllamaDetectCache(): void {
+  ollamaDetectGeneration += 1
+  ollamaDetectCache.clear()
+  ollamaDetectInFlight.clear()
+}
+
+onProviderCatalogMutated(invalidateOllamaDetectCache)
+
+registerCacheEvictionParticipant({
+  id: 'ollamaDetectCache',
+  evictIdle: evictIdleOllamaDetectCache,
+  clear: invalidateOllamaDetectCache,
+})
 
 export interface ModelPickerGroup {
   provider: ProviderDefinition
@@ -136,18 +227,10 @@ export function flattenModelGroups(groups: readonly ModelPickerGroup[]): Flatten
   const rows: VirtualModelRow[] = []
   const optionRows: VirtualOptionRow[] = []
   let offset = 0
-
   for (const group of groups) {
     if (group.models.length === 0) continue
-    rows.push({
-      kind: 'header',
-      key: `header:${group.provider.id}`,
-      provider: group.provider,
-      top: offset,
-      height: HEADER_ROW_HEIGHT_PX,
-    })
+    rows.push({ kind: 'header', key: `header:${group.provider.id}`, provider: group.provider, top: offset, height: HEADER_ROW_HEIGHT_PX })
     offset += HEADER_ROW_HEIGHT_PX
-
     for (const item of group.models) {
       const optionRow: VirtualOptionRow = {
         kind: 'option',
@@ -163,7 +246,6 @@ export function flattenModelGroups(groups: readonly ModelPickerGroup[]): Flatten
       offset += OPTION_ROW_HEIGHT_PX
     }
   }
-
   return { rows, optionRows, totalHeight: offset }
 }
 
@@ -198,26 +280,18 @@ export function computeVirtualRange(
   viewportHeight: number,
   overscan = OVERSCAN_ROWS,
 ): VirtualRange {
-  if (rows.length === 0) {
-    return { startIndex: 0, endIndex: 0, topSpacerHeight: 0, bottomSpacerHeight: 0 }
-  }
+  if (rows.length === 0) return { startIndex: 0, endIndex: 0, topSpacerHeight: 0, bottomSpacerHeight: 0 }
   const safeViewportHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_LISTBOX_VIEWPORT_HEIGHT_PX
   const clampedScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - safeViewportHeight)))
   const firstVisible = findFirstVisibleRowIndex(rows, clampedScrollTop)
   const startIndex = Math.max(0, Math.min(rows.length - 1, firstVisible) - overscan)
-
   const viewportBottom = clampedScrollTop + safeViewportHeight
   let lastVisible = firstVisible
-  while (lastVisible < rows.length && rows[lastVisible].top < viewportBottom) {
-    lastVisible += 1
-  }
+  while (lastVisible < rows.length && rows[lastVisible].top < viewportBottom) lastVisible += 1
   const endIndex = Math.min(rows.length, lastVisible + overscan)
-
   const topSpacerHeight = rows[startIndex].top
   const lastRendered = rows[endIndex - 1]
-  const bottomSpacerHeight = Math.max(0, totalHeight - (lastRendered.top + lastRendered.height))
-
-  return { startIndex, endIndex, topSpacerHeight, bottomSpacerHeight }
+  return { startIndex, endIndex, topSpacerHeight, bottomSpacerHeight: Math.max(0, totalHeight - (lastRendered.top + lastRendered.height)) }
 }
 
 interface AgentModelPickerProps {
@@ -250,7 +324,6 @@ export function AgentModelPicker({
   const restoreFocusFrameRef = useRef<number | null>(null)
   const scrollFrameRef = useRef<number | null>(null)
   const repositionFrameRef = useRef<number | null>(null)
-
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<PopoverPosition | null>(null)
   const [query, setQuery] = useState('')
@@ -258,6 +331,10 @@ export function AgentModelPicker({
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_LISTBOX_VIEWPORT_HEIGHT_PX)
   const [providers, setProviders] = useState<ProviderDefinition[]>([])
   const [loading, setLoading] = useState(false)
+  const [providerSearchModule, setProviderSearchModule] = useState<ProviderSearchModule | null>(
+    () => cachedProviderSearchModule,
+  )
+  const [searchModuleFailed, setSearchModuleFailed] = useState(false)
   const [savingModel, setSavingModel] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -348,8 +425,31 @@ export function AgentModelPicker({
       if (!cancelled) setLoading(false)
     })
 
-    return () => { cancelled = true }
+  return () => { cancelled = true }
   }, [open])
+
+  useEffect(() => {
+    if (!open || providerSearchModule !== null) {
+      return
+    }
+    let cancelled = false
+    setSearchModuleFailed(false)
+    void loadProviderSearchModule()
+      .then((mod) => {
+        if (!cancelled) {
+          setProviderSearchModule(mod)
+        }
+      })
+      .catch((loadError: unknown) => {
+        console.error('[AgentModelPicker] Failed to load provider search module:', loadError)
+        if (!cancelled) {
+          setSearchModuleFailed(true)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, providerSearchModule])
 
   const normalizedModel = stripCustomPrefix(model)
 
@@ -369,34 +469,63 @@ export function AgentModelPicker({
   }, [normalizedModel, open, providerId, providers])
 
   const providerSearchIndex = useMemo(
-    () => (open && searchableProviders.length > 0
-      ? createProviderSearchIndex(searchableProviders, language)
+    () => (open && providerSearchModule && searchableProviders.length > 0
+      ? providerSearchModule.createProviderSearchIndex(searchableProviders, language)
       : null),
-    [language, open, searchableProviders],
+    [language, open, providerSearchModule, searchableProviders],
   )
 
   const groups = useMemo<ModelPickerGroup[]>(() => {
-    if (!open || !providerSearchIndex) return []
-    return searchProviderIndex(providerSearchIndex, query, { scope: 'provider-names-and-models' })
-      .map((result) => ({
-        provider: result.provider,
-        models: result.matchedModels.length > 0
-          ? result.matchedModels
-          : result.provider.models,
-      }))
+    if (!open) {
+      return []
+    }
+    if (providerSearchModule && providerSearchIndex) {
+      return providerSearchModule.searchProviderIndex(providerSearchIndex, query, { scope: 'provider-names-and-models' })
+        .map((result) => ({
+          provider: result.provider,
+          models: result.matchedModels.length > 0
+            ? result.matchedModels
+            : result.provider.models,
+        }))
+        .filter((group) => group.models.length > 0)
+    }
+    if (!searchModuleFailed) {
+      return []
+    }
+    const normalizedQuery = query.trim().toLowerCase()
+    if (!normalizedQuery) {
+      return searchableProviders
+        .filter((provider) => provider.models.length > 0)
+        .map((provider) => ({ provider, models: provider.models }))
+    }
+    return searchableProviders
+      .map((provider) => {
+        const providerMatches = provider.name.toLowerCase().includes(normalizedQuery)
+          || provider.id.toLowerCase().includes(normalizedQuery)
+        const matchedModels = providerMatches
+          ? provider.models
+          : provider.models.filter((item) => (
+            item.name.toLowerCase().includes(normalizedQuery)
+            || item.id.toLowerCase().includes(normalizedQuery)
+          ))
+        return { provider, models: matchedModels }
+      })
       .filter((group) => group.models.length > 0)
-  }, [open, providerSearchIndex, query])
+  }, [open, providerSearchIndex, providerSearchModule, query, searchModuleFailed, searchableProviders])
+
+  const searchModuleLoading = open
+    && searchableProviders.length > 0
+    && providerSearchModule === null
+    && !searchModuleFailed
 
   const { rows, optionRows, totalHeight } = useMemo(
     () => flattenModelGroups(groups),
     [groups],
   )
-
   const virtualRange = useMemo(
     () => computeVirtualRange(rows, totalHeight, scrollTop, viewportHeight),
     [rows, totalHeight, scrollTop, viewportHeight],
   )
-
   const visibleRows = useMemo(
     () => rows.slice(virtualRange.startIndex, virtualRange.endIndex),
     [rows, virtualRange.startIndex, virtualRange.endIndex],
@@ -420,13 +549,10 @@ export function AgentModelPicker({
     const popupEl = popupRef.current
     const measuredPopupHeight = popupEl ? popupEl.getBoundingClientRect().height : 0
     const listboxEl = listboxRef.current
-    const innerOverflow = listboxEl
-      ? Math.max(0, listboxEl.scrollHeight - listboxEl.clientHeight)
-      : 0
+    const innerOverflow = listboxEl ? Math.max(0, listboxEl.scrollHeight - listboxEl.clientHeight) : 0
     const desiredHeight = measuredPopupHeight > 0
       ? Math.min(maxPopupHeight, Math.max(measuredPopupHeight, popupEl?.scrollHeight ?? 0, measuredPopupHeight + innerOverflow))
       : Math.min(maxPopupHeight, Math.max(120, totalHeight + 64))
-
     const next = computePopoverPosition({
       triggerRect,
       popoverHeight: desiredHeight,
@@ -437,11 +563,7 @@ export function AgentModelPicker({
       gap: POPUP_GAP_PX,
     })
     setPosition((prev) => (
-      prev
-      && prev.left === next.left
-      && prev.top === next.top
-      && prev.width === next.width
-      && prev.maxHeight === next.maxHeight
+      prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.maxHeight === next.maxHeight
         ? prev
         : next
     ))
@@ -462,7 +584,7 @@ export function AgentModelPicker({
   useLayoutEffect(() => {
     if (!open) return
     updatePopupPosition(false)
-  }, [open, updatePopupPosition, loading, rows.length, error])
+  }, [open, updatePopupPosition, loading, searchModuleLoading, rows.length, error])
 
   useEffect(() => {
     if (!open) return
@@ -475,6 +597,7 @@ export function AgentModelPicker({
       }
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
         closePicker(true)
@@ -486,10 +609,7 @@ export function AgentModelPicker({
       }
       scheduleReposition(true)
     }
-    const handleResize = () => {
-      scheduleReposition(true)
-    }
-
+    const handleResize = () => scheduleReposition(true)
     document.addEventListener('pointerdown', handlePointerDown)
     document.addEventListener('keydown', handleKeyDown)
     if (typeof window !== 'undefined') {
@@ -500,7 +620,7 @@ export function AgentModelPicker({
       openFocusFrameRef.current = null
       searchRef.current?.focus()
     })
-    return () => {
+  return () => {
       cancelFrame(openFocusFrameRef)
       cancelFrame(scrollFrameRef)
       cancelFrame(repositionFrameRef)
@@ -517,9 +637,7 @@ export function AgentModelPicker({
     activeOptionIndexRef.current = -1
     pendingFocusOptionIndexRef.current = null
     setScrollTop(0)
-    if (listboxRef.current) {
-      listboxRef.current.scrollTop = 0
-    }
+    if (listboxRef.current) listboxRef.current.scrollTop = 0
   }, [open, query])
 
   useLayoutEffect(() => {
@@ -552,27 +670,19 @@ export function AgentModelPicker({
     const wrappedIndex = ((index % optionRows.length) + optionRows.length) % optionRows.length
     const targetRow = optionRows[wrappedIndex]
     activeOptionIndexRef.current = wrappedIndex
-
     const listboxEl = listboxRef.current
-    const effectiveHeight = (listboxEl && listboxEl.clientHeight > 0)
-      ? listboxEl.clientHeight
-      : viewportHeight
+    const effectiveHeight = listboxEl && listboxEl.clientHeight > 0 ? listboxEl.clientHeight : viewportHeight
     const currentScrollTop = listboxEl ? listboxEl.scrollTop : scrollTop
     let nextScrollTop = currentScrollTop
-
-    if (wrappedIndex === 0) {
-      nextScrollTop = 0
-    } else if (targetRow.top < currentScrollTop) {
-      nextScrollTop = targetRow.top
-    } else if (targetRow.top + targetRow.height > currentScrollTop + effectiveHeight) {
+    if (wrappedIndex === 0) nextScrollTop = 0
+    else if (targetRow.top < currentScrollTop) nextScrollTop = targetRow.top
+    else if (targetRow.top + targetRow.height > currentScrollTop + effectiveHeight) {
       nextScrollTop = Math.max(0, targetRow.top + targetRow.height - effectiveHeight)
     }
-
     if (nextScrollTop !== currentScrollTop) {
       if (listboxEl) listboxEl.scrollTop = nextScrollTop
       setScrollTop(nextScrollTop)
     }
-
     const mountedButton = optionButtonRefs.current.get(wrappedIndex)
     if (mountedButton && !mountedButton.disabled) {
       pendingFocusOptionIndexRef.current = null
@@ -588,26 +698,13 @@ export function AgentModelPicker({
     const attrIndex = activeEl instanceof HTMLElement ? activeEl.getAttribute('data-option-index') : null
     const parsedIndex = attrIndex !== null ? Number(attrIndex) : Number.NaN
     const currentIndex = Number.isInteger(parsedIndex) ? parsedIndex : activeOptionIndexRef.current
-
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown') { event.preventDefault(); focusOption(currentIndex + 1) }
+    else if (event.key === 'ArrowUp') {
       event.preventDefault()
-      focusOption(currentIndex + 1)
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault()
-      if (currentIndex <= 0) {
-        activeOptionIndexRef.current = -1
-        pendingFocusOptionIndexRef.current = null
-        searchRef.current?.focus()
-      } else {
-        focusOption(currentIndex - 1)
-      }
-    } else if (event.key === 'Home') {
-      event.preventDefault()
-      focusOption(0)
-    } else if (event.key === 'End') {
-      event.preventDefault()
-      focusOption(optionRows.length - 1)
-    }
+      if (currentIndex <= 0) { activeOptionIndexRef.current = -1; pendingFocusOptionIndexRef.current = null; searchRef.current?.focus() }
+      else focusOption(currentIndex - 1)
+    } else if (event.key === 'Home') { event.preventDefault(); focusOption(0) }
+    else if (event.key === 'End') { event.preventDefault(); focusOption(optionRows.length - 1) }
   }, [focusOption, optionRows.length])
 
   const handleListboxScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
@@ -645,6 +742,76 @@ export function AgentModelPicker({
     }
   }
 
+  const renderModelListContent = () => {
+    if (loading || searchModuleLoading) {
+      return (
+        <div className="flex h-20 items-center justify-center text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+        </div>
+      )
+    }
+    if (rows.length === 0) {
+      return (
+        <div className="flex h-20 items-center justify-center px-4 text-center text-xs text-muted-foreground">
+          {t('agentUi.noModelsAvailable')}
+        </div>
+      )
+    }
+    return (
+      <div>
+        {virtualRange.topSpacerHeight > 0 && (
+          <div aria-hidden="true" data-testid="agent-model-top-spacer" style={{ height: virtualRange.topSpacerHeight }} />
+        )}
+        {visibleRows.map((row) => {
+          if (row.kind === 'header') {
+            return (
+              <div
+                key={row.key}
+                className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
+                style={{ height: row.height }}
+              >
+                <ProviderLogo providerId={row.provider.id} providerName={row.provider.name} className="h-4 w-4 rounded-[3px]" decorative />
+                <span className="min-w-0 truncate">{row.provider.name}</span>
+              </div>
+            )
+          }
+          const item = row.model
+          const selected = Boolean(normalizedModel) && row.provider.id === providerId && stripCustomPrefix(item.id) === normalizedModel
+          const selectionKey = `${row.provider.id}/${item.id}`
+          const optionLabel = stripCustomPrefix(item.name || item.id)
+          return (
+            <button
+              key={row.key}
+              ref={(node) => {
+                if (node) optionButtonRefs.current.set(row.optionIndex, node)
+                else optionButtonRefs.current.delete(row.optionIndex)
+              }}
+              type="button"
+              role="option"
+              aria-selected={selected}
+              data-option-index={row.optionIndex}
+              className="flex h-7 w-full items-center gap-2 rounded-[3px] px-2 text-left text-xs outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
+              style={{ height: row.height }}
+              onFocus={() => { activeOptionIndexRef.current = row.optionIndex }}
+              onClick={() => void handleSelect(row.provider.id, item.id)}
+              disabled={Boolean(savingModel)}
+              title={item.id}
+              data-testid={`agent-model-option-${row.provider.id}-${item.id}`}
+            >
+              <span className="min-w-0 flex-1 truncate">{optionLabel}</span>
+              {savingModel === selectionKey
+                ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+                : selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
+            </button>
+          )
+        })}
+        {virtualRange.bottomSpacerHeight > 0 && (
+          <div aria-hidden="true" data-testid="agent-model-bottom-spacer" style={{ height: virtualRange.bottomSpacerHeight }} />
+        )}
+      </div>
+    )
+  }
+
   const popup = open && createPortal(
     <div
       ref={popupRef}
@@ -669,10 +836,8 @@ export function AgentModelPicker({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                focusOption(0)
-              }
+              if (isImeComposing(event)) return
+              if (event.key === 'ArrowDown') { event.preventDefault(); focusOption(0) }
             }}
             className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
             placeholder={t('agentUi.searchModels')}
@@ -707,7 +872,6 @@ export function AgentModelPicker({
           <TooltipContent side="top" className="whitespace-nowrap rounded-xl border bg-popover px-3.5 py-1.5 text-center text-[12px] font-medium text-popover-foreground shadow-md">{t('agentConfig.configAgent')}</TooltipContent>
         </Tooltip>
       </div>
-
       <div
         ref={listboxRef}
         className="min-h-0 flex-1 overflow-y-auto p-1.5"
@@ -716,91 +880,12 @@ export function AgentModelPicker({
         onScroll={handleListboxScroll}
         onKeyDown={handleListboxKeyDown}
       >
-        {loading ? (
-          <div className="flex h-20 items-center justify-center text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-          </div>
-        ) : rows.length === 0 ? (
-          <div className="flex h-20 items-center justify-center px-4 text-center text-xs text-muted-foreground">
-            {t('agentUi.noModelsAvailable')}
-          </div>
-        ) : (
-          <div>
-            {virtualRange.topSpacerHeight > 0 && (
-              <div
-                aria-hidden="true"
-                data-testid="agent-model-top-spacer"
-                style={{ height: virtualRange.topSpacerHeight }}
-              />
-            )}
-            {visibleRows.map((row) => {
-              if (row.kind === 'header') {
-                return (
-                  <div
-                    key={row.key}
-                    className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"
-                    style={{ height: row.height }}
-                  >
-                    <ProviderLogo
-                      providerId={row.provider.id}
-                      providerName={row.provider.name}
-                      className="h-4 w-4 rounded-[3px]"
-                      decorative
-                    />
-                    <span className="min-w-0 truncate">{row.provider.name}</span>
-                  </div>
-                )
-              }
-              const item = row.model
-              const selected = Boolean(normalizedModel)
-                && row.provider.id === providerId
-                && stripCustomPrefix(item.id) === normalizedModel
-              const selectionKey = `${row.provider.id}/${item.id}`
-              const optionLabel = stripCustomPrefix(item.name || item.id)
-              return (
-                <button
-                  key={row.key}
-                  ref={(node) => {
-                    if (node) {
-                      optionButtonRefs.current.set(row.optionIndex, node)
-                    } else {
-                      optionButtonRefs.current.delete(row.optionIndex)
-                    }
-                  }}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  data-option-index={row.optionIndex}
-                  className="flex h-7 w-full items-center gap-2 rounded-[3px] px-2 text-left text-xs outline-none transition-colors hover:bg-accent focus-visible:bg-accent"
-                  style={{ height: row.height }}
-                  onFocus={() => { activeOptionIndexRef.current = row.optionIndex }}
-                  onClick={() => void handleSelect(row.provider.id, item.id)}
-                  disabled={Boolean(savingModel)}
-                  title={item.id}
-                  data-testid={`agent-model-option-${row.provider.id}-${item.id}`}
-                >
-                  <span className="min-w-0 flex-1 truncate">{optionLabel}</span>
-                  {savingModel === selectionKey
-                    ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
-                    : selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" />}
-                </button>
-              )
-            })}
-            {virtualRange.bottomSpacerHeight > 0 && (
-              <div
-                aria-hidden="true"
-                data-testid="agent-model-bottom-spacer"
-                style={{ height: virtualRange.bottomSpacerHeight }}
-              />
-            )}
-          </div>
-        )}
+        {renderModelListContent()}
       </div>
       {error && <p className="border-t px-2.5 py-1.5 text-xs text-destructive" role="alert">{error}</p>}
     </div>,
     document.body,
   )
-
   return (
     <div ref={rootRef} className="min-w-0 flex-1">
       <button
