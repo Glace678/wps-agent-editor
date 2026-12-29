@@ -70,7 +70,7 @@ function createWordSaveHarness(options: HarnessOptions) {
     baselineStatRef.current = null
   }
 
-  const triggerSave = () => {
+  const triggerSave = (mode: 'save' | 'save-as' = 'save') => {
     const filePath = options.filePath
     const instance = instanceRef.current
     if (!instance) return Promise.resolve()
@@ -80,20 +80,23 @@ function createWordSaveHarness(options: HarnessOptions) {
       const blob = await instance.export({ triggerDownload: false })
       if (instanceRef.current !== instance) return
 
-      const decision = await checkSaveConflict({
-        filePath,
-        baseline: baselineStatRef.current,
-        stat: (p) => desktopApi.files.stat(p),
-        confirm: (message) => (options.confirmConflict ? options.confirmConflict(message) : true),
-        conflictMessage: 'externalSaveConflict',
-      })
-      if (instanceRef.current !== instance) return
-      if (decision === 'reload') {
-        saveSuccessCalls += 1
-        options.onSaveSuccess?.()
-        reloadCalls += 1
-        options.setReloadToken?.()
-        return
+      let decision: 'proceed' | 'reload' | 'save-as' = mode === 'save-as' ? 'save-as' : 'proceed'
+      if (mode === 'save') {
+        decision = await checkSaveConflict({
+          filePath,
+          baseline: baselineStatRef.current,
+          stat: (p) => desktopApi.files.stat(p),
+          confirm: (message) => (options.confirmConflict ? options.confirmConflict(message) : true),
+          conflictMessage: 'externalSaveConflict',
+        })
+        if (instanceRef.current !== instance) return
+        if (decision === 'reload') {
+          saveSuccessCalls += 1
+          options.onSaveSuccess?.()
+          reloadCalls += 1
+          options.setReloadToken?.()
+          return
+        }
       }
 
       let target = savePathRef.current
@@ -106,31 +109,46 @@ function createWordSaveHarness(options: HarnessOptions) {
         const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
         const selected = await desktopApi.files.selectSaveFile(defaultName)
         if (instanceRef.current !== instance) return
-        if (!selected) throw new Error('Operation cancelled')
+        if (!selected) {
+          if (mode === 'save-as') return
+          throw new Error('Operation cancelled')
+        }
         target = selected.path
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
       await saveFileBuffer(target, bytes)
       if (instanceRef.current !== instance) return
-      savePathRef.current = target
-      if (target === filePath) {
-        try {
-          const nextStat = await desktopApi.files.stat(target)
-          if (instanceRef.current === instance) baselineStatRef.current = nextStat
-        } catch {
-          if (instanceRef.current === instance) baselineStatRef.current = null
-        }
+      const previousBaselineStat = baselineStatRef.current
+      let nextBaselineStat: FileBaselineStat | null = null
+      try {
+        const nextStat = await desktopApi.files.stat(target)
+        if (instanceRef.current !== instance) return
+        nextBaselineStat = nextStat.exists ? nextStat : null
+      } catch {
+        if (instanceRef.current !== instance) return
+        nextBaselineStat = null
       }
-      if (instanceRef.current !== instance) return
+      if (target !== filePath) {
+        if (editEpochRef.current !== editEpochAtSaveStart) {
+          baselineStatRef.current = previousBaselineStat
+          dirtyCalls += 1
+          options.onDirty?.()
+          return
+        }
+        savePathRef.current = target
+        baselineStatRef.current = nextBaselineStat
+        saveSuccessCalls += 1
+        options.onSaveSuccess?.()
+        currentFileUpdates.push(target)
+        options.setCurrentFile?.(target)
+        return
+      }
+      baselineStatRef.current = nextBaselineStat
       if (editEpochRef.current !== editEpochAtSaveStart) {
         dirtyCalls += 1
         options.onDirty?.()
         return
-      }
-      if (target !== filePath) {
-        currentFileUpdates.push(target)
-        options.setCurrentFile?.(target)
       }
       saveSuccessCalls += 1
       options.onSaveSuccess?.()
@@ -266,6 +284,39 @@ async function runTests() {
         /resolveUniqueWordSavePath/,
         'WordEditor must not call resolveUniqueWordSavePath to probe ungranted paths',
       )
+
+      // Post-write Save As ref guards: savePathRef and baselineStatRef must not drift on in-flight edits.
+      const postWriteStart = wordEditorSrc.indexOf('await saveFileBuffer(target, bytes)')
+      const postWriteEnd = wordEditorSrc.indexOf('saveChainRef.current = save.catch', postWriteStart)
+      assert.ok(postWriteStart > 0 && postWriteEnd > postWriteStart, 'WordEditor must contain post-write save section')
+      const postWriteSection = wordEditorSrc.slice(postWriteStart, postWriteEnd)
+      assert.match(
+        postWriteSection,
+        /const previousBaselineStat = baselineStatRef\.current[\s\S]*?desktopApi\.files\.stat\(target\)/,
+        'WordEditor must snapshot previousBaselineStat before post-save stat(target)',
+      )
+      assert.match(
+        postWriteSection,
+        /nextStat\.exists \? nextStat : null/,
+        'WordEditor must normalize missing post-save stat to null',
+      )
+      assert.match(
+        postWriteSection,
+        /if \(!isSamePath\(target, filePath\)\)[\s\S]*?if \(dirtyStateRef\.current\.hasEditsSince\(saveEpoch\)\)[\s\S]*?baselineStatRef\.current = previousBaselineStat[\s\S]*?onDirtyRef\.current\(\)[\s\S]*?return/,
+        'WordEditor must restore previousBaselineStat and return early on Save As in-flight edits',
+      )
+      const hasEditsIdx = postWriteSection.indexOf('dirtyStateRef.current.hasEditsSince(saveEpoch)')
+      const savePathAssignIdx = postWriteSection.indexOf('savePathRef.current = target')
+      const setCurrentFileIdx = postWriteSection.indexOf('setCurrentFile(target)')
+      assert.ok(hasEditsIdx > 0, 'WordEditor must check hasEditsSince(saveEpoch) in Save As branch')
+      assert.ok(
+        savePathAssignIdx > hasEditsIdx,
+        'savePathRef.current = target must occur only after hasEditsSince(saveEpoch) early return',
+      )
+      assert.ok(
+        setCurrentFileIdx > savePathAssignIdx,
+        'setCurrentFile(target) must follow savePathRef.current = target',
+      )
     }
 
     // 2. Concurrent saves serialize strictly and a rejected save does not block the next save.
@@ -387,6 +438,60 @@ async function runTests() {
       assert.equal(harness.editEpochRef.current, 0)
     }
 
+    // 3b. Save As with in-flight edit preserves savePathRef and baselineStatRef so follow-up save on filePath succeeds without false conflict.
+    {
+      const originalPath = path.join(tempDir, 'save-as-source.docx')
+      const saveAsTarget = path.join(tempDir, 'save-as-copy.docx')
+      fs.writeFileSync(originalPath, 'source-v0')
+      grantPath(originalPath, 'grant-save-as-source')
+      const originalBaseline = statSyntheticFile(originalPath)
+
+      let confirmCalls = 0
+      let editDuringSaveAsWrite = true
+      let exportSeq = 0
+      selectSaveHandler = async () => ({ path: saveAsTarget, grantId: 'grant-save-as-copy' })
+
+      const harness = createWordSaveHarness({
+        filePath: originalPath,
+        baselineStat: originalBaseline,
+        confirmConflict: () => {
+          confirmCalls += 1
+          return false
+        },
+        instance: {
+          id: 'doc-save-as-inflight',
+          export: async () => {
+            exportSeq += 1
+            return new Blob([exportSeq === 1 ? 'copy-payload-longer-than-source' : 'source-v1-clean'])
+          },
+        },
+      })
+
+      writeHook = async (targetPath) => {
+        if (targetPath === saveAsTarget && editDuringSaveAsWrite) {
+          editDuringSaveAsWrite = false
+          harness.markDirty()
+        }
+      }
+
+      await harness.triggerSave('save-as')
+      writeHook = null
+
+      assert.equal(fs.readFileSync(saveAsTarget, 'utf8'), 'copy-payload-longer-than-source')
+      assert.equal(harness.saveSuccessCalls, 0, 'Save As with in-flight edit must not call onSaveSuccess')
+      assert.deepEqual(harness.currentFileUpdates, [], 'Save As with in-flight edit must not switch currentFile')
+      assert.equal(harness.savePathRef.current, originalPath, 'savePathRef must remain aligned with filePath')
+      assert.deepEqual(harness.baselineStatRef.current, originalBaseline, 'baselineStatRef must remain aligned with filePath')
+
+      // Follow-up normal save on originalPath must not falsely detect an external conflict and must write to originalPath.
+      await harness.triggerSave('save')
+      assert.equal(confirmCalls, 0, 'follow-up save on original filePath must not trigger false conflict confirm')
+      assert.equal(fs.readFileSync(originalPath, 'utf8'), 'source-v1-clean')
+      assert.equal(harness.saveSuccessCalls, 1)
+      assert.equal(harness.savePathRef.current, originalPath)
+      assert.equal(harness.baselineStatRef.current?.size, Buffer.byteLength('source-v1-clean'))
+    }
+
     // 4. Cancelled Save As throws errors.cancelled instead of resolving silently.
     {
       const ungrantedDocx = path.join(tempDir, 'ungranted.docx')
@@ -440,7 +545,7 @@ async function runTests() {
 
       await harness.triggerSave()
       assert.deepEqual(selectSaveCalls, [`legacy-${ext}.docx`])
-      assert.deepEqual(statCalls, [legacyPath], `must only stat granted source .${ext} file, never ungranted candidate paths`)
+      assert.deepEqual(statCalls, [legacyPath, chosenDocx], `must only stat granted source .${ext} and saved target, never ungranted candidate paths`)
       assert.equal(fs.readFileSync(chosenDocx, 'utf8'), `converted-${ext}`)
       assert.equal(fs.readFileSync(derivedDocx, 'utf8'), 'existing-docx-must-not-be-overwritten')
       assert.deepEqual(harness.currentFileUpdates, [chosenDocx])
@@ -464,7 +569,7 @@ async function runTests() {
 
       await harnessWithDerivedGrant.triggerSave()
       assert.deepEqual(selectSaveCalls, [`legacy-${ext}.docx`])
-      assert.deepEqual(statCalls, [legacyPath], `must not probe ungranted " (1).docx" candidates for .${ext}`)
+      assert.deepEqual(statCalls, [legacyPath, chosenDocx2], `must not probe ungranted " (1).docx" candidates for .${ext}`)
       assert.equal(fs.readFileSync(chosenDocx2, 'utf8'), `converted-2-${ext}`)
       assert.equal(fs.readFileSync(derivedDocx, 'utf8'), 'existing-docx-must-not-be-overwritten')
     }
