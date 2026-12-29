@@ -301,11 +301,123 @@ async function runTests() {
       assert.deepEqual(layoutModeCalls, ['book'])
       assert.equal(cloneNodeCalls, 0, 'effect-driven mode switch must never call cloneNode')
       assert.equal(document.querySelectorAll('[data-word-mode-swap-cover]').length, 0)
+
+      // Once pagination-update reports > 30 pages, useLayoutEffect must reconcile back to vertical.
+      await act(async () => {
+        root.render(
+          createElement(
+            DocumentZoom,
+            null,
+            createElement(
+              ZoomDriver,
+              null,
+              createElement(WordDocumentLayout, { superdoc, totalPages: 100 }, pagesContent),
+            ),
+          ),
+        )
+      })
+      assert.equal(
+        layoutEl.dataset.wordLayoutMode,
+        'vertical',
+        'updating totalPages from null to 100 at 60% zoom must reconcile back to vertical',
+      )
+      assert.deepEqual(layoutModeCalls, ['book', 'vertical'])
     } finally {
       await act(async () => {
         root.unmount()
       })
       env.dom.window.Node.prototype.cloneNode = origCloneNode
+      env.cleanup()
+    }
+  }
+
+  // 3. Auto book-mode page limit boundary:
+  //    totalPages=30 enters book mode at 60% zoom; totalPages=31 and 100 stay vertical
+  //    at 60% / 50% zoom without calling setLayoutMode('book').
+  for (const scenario of [
+    { totalPages: 30, expectBook: true },
+    { totalPages: 31, expectBook: false },
+    { totalPages: 100, expectBook: false },
+  ]) {
+    const env = installDomEnv()
+    const host = document.getElementById('root')
+    const root = createRoot(host)
+
+    try {
+      const { superdoc, layoutModeCalls } = createMockSuperDoc(100)
+      const pagesContent = createElement(
+        'div',
+        { className: 'super-editor-container contained' },
+        createElement('div', { className: 'presentation-editor__pages' }),
+      )
+
+      await act(async () => {
+        root.render(
+          createElement(
+            DocumentZoom,
+            null,
+            createElement(
+              WordDocumentLayout,
+              { superdoc, totalPages: scenario.totalPages },
+              pagesContent,
+            ),
+          ),
+        )
+      })
+
+      const layoutEl = host.querySelector('.word-document-layout')
+      const scrollEl = host.querySelector('.super-editor-container.contained')
+      const pagesHost = host.querySelector('.presentation-editor__pages')
+      assert.ok(layoutEl && scrollEl && pagesHost)
+
+      Object.defineProperty(layoutEl, 'clientWidth', { configurable: true, value: 1400 })
+      scrollEl.getBoundingClientRect = () => ({
+        top: 0,
+        bottom: 900,
+        left: 0,
+        right: 1400,
+        width: 1400,
+        height: 900,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+
+      for (let i = 0; i < 4; i += 1) {
+        pagesHost.appendChild(makeMockPage(document, i))
+      }
+
+      if (scenario.expectBook) {
+        await act(async () => {
+          const swapped = syncWordLayoutWithZoom(superdoc, { nextPercent: 60 })
+          assert.equal(swapped, true, 'totalPages=30 at 60% zoom must switch to book mode')
+        })
+        assert.equal(layoutEl.dataset.wordLayoutMode, 'book')
+        assert.deepEqual(layoutModeCalls, ['book'])
+      } else {
+        for (const nextPercent of [60, 50]) {
+          await act(async () => {
+            const swapped = syncWordLayoutWithZoom(superdoc, { nextPercent })
+            assert.equal(
+              swapped,
+              false,
+              `totalPages=${scenario.totalPages} at ${nextPercent}% zoom must stay vertical`,
+            )
+          })
+          assert.equal(layoutEl.dataset.wordLayoutMode, 'vertical')
+          assert.deepEqual(layoutModeCalls, [])
+        }
+        assert.equal(
+          layoutEl.querySelector('[role="status"]'),
+          null,
+          `totalPages=${scenario.totalPages} must not show two-page mode hint`,
+        )
+      }
+
+      await act(async () => {
+        root.unmount()
+      })
+    } finally {
       env.cleanup()
     }
   }
