@@ -7,6 +7,7 @@
 // out of the return value, so hiding is pinned by asserting the item key was
 // consumed (a gap in the `item-<n>` sequence) while later items still exist --
 // that distinguishes "created then hidden" from "never created".
+import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
 
@@ -596,6 +597,101 @@ const CASES = [
       ]
     },
   },
+
+  {
+    name: 'synthetic run-cancelled settles all active typing and streaming speech rows with warning line',
+    events: [
+      { type: 'run-start', runId: 'p-stop', content: '协作任务' },
+      { type: 'agent-start', runId: 'p-stop', operationId: 'start:a:inv1:0', agentId: 'a', agentName: '阿A' },
+      { type: 'agent-start', runId: 'p-stop', operationId: 'start:b:inv2:0', agentId: 'b', agentName: '阿B' },
+      { type: 'agent-stream', runId: 'p-stop', operationId: 'stream:b:inv2:0', agentId: 'b', agentName: '阿B', content: '阿B正在输出' },
+      { type: 'run-cancelled', runId: 'p-stop', windowLabel: 'main', timestamp: 999 },
+    ],
+    agents: AGENTS3,
+    mode: 'parallel',
+    expect: (items) => {
+      const typing = items.filter((i) => i.kind === 'typing')
+      const streamingSpeech = items.filter((i) => i.kind === 'speech' && i.streaming)
+      const bBubbles = speechOf(items, 'b')
+      const cancelLine = items.find((i) => i.kind === 'system' && i.messageKey === 'runCancelled')
+      return [
+        [typing.length === 0, 'all typing indicators are cleared on run-cancelled'],
+        [streamingSpeech.length === 0, 'no speech bubble remains streaming after run-cancelled'],
+        [bBubbles.length === 1 && bBubbles[0].text === '阿B正在输出' && bBubbles[0].streaming === false, 'partial streamed text is preserved as settled'],
+        [cancelLine !== undefined && cancelLine.tone === 'warning', 'runCancelled warning system line is emitted'],
+      ]
+    },
+  },
+
+  {
+    name: 'empty agent-message and agent-complete settle typing with no zombie rows',
+    events: [
+      { type: 'run-start', runId: 't3a', content: '执行工具' },
+      { type: 'agent-start', runId: 't3a', operationId: 'start:gpt:tok1:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-message', runId: 't3a', operationId: 'message:gpt:tok1:0', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+      { type: 'agent-complete', runId: 't3a', operationId: 'complete:gpt:tok1', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ],
+    expect: (items) => [
+      [!items.some((i) => i.kind === 'typing'), 'typing row is settled by empty agent-message / agent-complete'],
+      [!items.some((i) => i.kind === 'speech'), 'no empty speech bubble is created'],
+      [kinds(items).join() === 'task', 'only task row remains'],
+    ],
+  },
+
+  {
+    name: 'streamed prose followed by empty agent-message and agent-complete leaves no streaming or typing residue',
+    events: [
+      { type: 'run-start', runId: 't3b', content: '流式空结算' },
+      { type: 'agent-start', runId: 't3b', operationId: 'start:gpt:tok2:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-stream', runId: 't3b', operationId: 'stream:gpt:tok2:0', agentId: 'gpt', agentName: 'GPT助手', content: '临时流式草稿' },
+      { type: 'agent-message', runId: 't3b', operationId: 'message:gpt:tok2:0', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+      { type: 'agent-complete', runId: 't3b', operationId: 'complete:gpt:tok2', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ],
+    expect: (items) => [
+      [!items.some((i) => i.kind === 'typing'), 'no typing row survives empty agent-message + agent-complete'],
+      [!items.some((i) => i.kind === 'speech' && i.streaming), 'no streaming: true bubble survives'],
+      [!items.some((i) => i.kind === 'speech'), 'streamed bubble is hidden when finalized with empty message'],
+    ],
+  },
+
+  {
+    name: 'agent-complete settles still-streaming bubble and per-invocation typing without affecting concurrent invocation',
+    events: [
+      { type: 'agent-start', runId: 't3c', operationId: 'start:gpt:tokA:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-stream', runId: 't3c', operationId: 'stream:gpt:tokA:0', agentId: 'gpt', agentName: 'GPT助手', content: '已完成草稿' },
+      { type: 'agent-start', runId: 't3c', operationId: 'start:gpt:tokB:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-stream', runId: 't3c', operationId: 'stream:gpt:tokB:0', agentId: 'gpt', agentName: 'GPT助手', content: '并发进行中' },
+      { type: 'agent-complete', runId: 't3c', operationId: 'complete:gpt:tokA', agentId: 'gpt', agentName: 'GPT助手', content: '已完成草稿' },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'gpt')
+      return [
+        [bubbles.length === 2, 'both invocations retain their bubbles'],
+        [bubbles[0].text === '已完成草稿' && bubbles[0].streaming === false, 'tokA streaming bubble is settled by agent-complete'],
+        [bubbles[1].text === '并发进行中' && bubbles[1].streaming === true, 'concurrent tokB streaming bubble stays untouched'],
+        [!items.some((i) => i.kind === 'typing'), 'no typing rows remain'],
+      ]
+    },
+  },
+
+  {
+    name: 'agent-complete after an earlier finalized turn preserves prior speech and clears new turn typing',
+    events: [
+      { type: 'run-start', runId: 't3d', content: '多轮对话' },
+      { type: 'agent-start', runId: 't3d', operationId: 'start:gpt:tokPrev:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-message', runId: 't3d', operationId: 'message:gpt:tokPrev:0', agentId: 'gpt', agentName: 'GPT助手', content: '第一轮正常回复' },
+      { type: 'agent-complete', runId: 't3d', operationId: 'complete:gpt:tokPrev', agentId: 'gpt', agentName: 'GPT助手', content: '第一轮正常回复' },
+      { type: 'agent-start', runId: 't3d', operationId: 'start:gpt:tokNext:0', agentId: 'gpt', agentName: 'GPT助手' },
+      { type: 'agent-complete', runId: 't3d', operationId: 'complete:gpt:tokNext', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ],
+    expect: (items) => {
+      const bubbles = speechOf(items, 'gpt')
+      return [
+        [bubbles.length === 1 && bubbles[0].text === '第一轮正常回复' && bubbles[0].streaming === false, 'earlier finalized speech bubble is preserved'],
+        [!items.some((i) => i.kind === 'typing'), 'subsequent empty-turn typing row is settled by agent-complete'],
+      ]
+    },
+  },
 ]
 
 let failures = 0
@@ -682,6 +778,7 @@ const unitAssertions = [
   [normalizeInvocationKey('start:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips start: prefix'],
   [normalizeInvocationKey('question:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips question: prefix'],
   [normalizeInvocationKey('answer:writer:tokA:1') === 'writer:tokA:1', 'normalizeInvocationKey strips answer: prefix'],
+  [normalizeInvocationKey('complete:writer:tokA') === 'writer:tokA', 'normalizeInvocationKey strips complete: prefix'],
   [normalizeInvocationKey('op-1') === 'op-1', 'normalizeInvocationKey preserves unprefixed operationId'],
   [normalizeInvocationKey('') === undefined && normalizeInvocationKey(undefined) === undefined, 'normalizeInvocationKey returns undefined for empty or absent input'],
   [Math.abs(cacheSummaryWithWrite.hitRate - (100 / 600)) < 1e-9, 'summarizeCollaborationCacheUsage includes cacheWriteTokens in hitRate denominator'],
@@ -854,7 +951,205 @@ for (const testCase of CASES) {
   if (normalizeForCompare(afterReset) !== normalizeForCompare(pureReset)) {
     fail('incremental parity :: reset to new run must match buildCollaborationTranscript')
   }
-  console.log('PASS: incremental builder parity across all golden cases, in-place stream updates, truncation, and reset')
+  // Verify pure-tool invisible agent-stream fast path parity (deepStrictEqual)
+  // and cached output reuse without triggering fullRebuild.
+  {
+    const toolBuilder = createCollaborationTranscriptBuilder()
+    const baseEvents = [
+      { type: 'run-start', runId: 'r-tool', content: '纯工具流式' },
+      { type: 'agent-start', runId: 'r-tool', operationId: 'start:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手' },
+    ]
+    const chunks = [
+      '```tool',
+      '```tool\n{"tool":"doc_edit",',
+      '```tool\n{"tool":"doc_edit","args":{"text":"chunk-1"}}',
+      '```tool\n{"tool":"doc_edit","args":{"text":"chunk-1-chunk-2"}}\n```',
+    ]
+    let events = [
+      ...baseEvents,
+      { type: 'agent-stream', runId: 'r-tool', operationId: 'stream:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: chunks[0] },
+    ]
+    let prevOut = toolBuilder.update(events, AGENTS, 'directed')
+    totalAssertions++
+    assert.deepStrictEqual(prevOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+
+    for (let c = 1; c < chunks.length; c++) {
+      events = [
+        ...baseEvents,
+        { type: 'agent-stream', runId: 'r-tool', operationId: 'stream:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: chunks[c] },
+      ]
+      const nextOut = toolBuilder.update(events, AGENTS, 'directed')
+      totalAssertions += 2
+      if (nextOut !== prevOut) {
+        fail(`incremental parity :: invisible pure-tool stream chunk ${c} should reuse cached transcript without fullRebuild`)
+      }
+      assert.deepStrictEqual(nextOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+      prevOut = nextOut
+    }
+
+    // Transition from invisible tool fence to visible trailing prose must fall back cleanly.
+    events = [
+      ...baseEvents,
+      { type: 'agent-stream', runId: 'r-tool', operationId: 'stream:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: `${chunks.at(-1)}\n已完成编辑` },
+    ]
+    const visibleOut = toolBuilder.update(events, AGENTS, 'directed')
+    totalAssertions += 2
+    assert.deepStrictEqual(visibleOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+    if (speechOf(visibleOut, 'gpt')[0]?.text !== '已完成编辑') {
+      fail('incremental parity :: pure-tool stream transitioning to visible prose must materialize speech bubble')
+    }
+
+    // Finalize with empty agent-message + agent-complete and verify parity.
+    events = [
+      ...events,
+      { type: 'agent-message', runId: 'r-tool', operationId: 'message:gpt:tokT:0', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+      { type: 'agent-complete', runId: 'r-tool', operationId: 'complete:gpt:tokT', agentId: 'gpt', agentName: 'GPT助手', content: '' },
+    ]
+    const settledOut = toolBuilder.update(events, AGENTS, 'directed')
+    totalAssertions++
+    assert.deepStrictEqual(settledOut, buildCollaborationTranscript(events, AGENTS, 'directed'))
+  }
+  console.log('PASS: incremental builder parity across all golden cases, in-place stream updates, pure-tool fast path, truncation, and reset')
+}
+
+// ---- cache byte budget, oversized skip, empty reset, and idle eviction ------
+{
+  const runStart = { type: 'run-start', runId: 'cache-r', content: 'cache test' }
+  const agentStart = {
+    type: 'agent-start',
+    runId: 'cache-r',
+    operationId: 'start:gpt:c1:0',
+    agentId: 'gpt',
+    agentName: 'GPT助手',
+  }
+
+  // 1. Byte budget enforces UTF-16 byte cap ((key.length + value.length) * 2) via LRU eviction.
+  const byteBounded = createCollaborationTranscriptBuilder({
+    maxSanitizeCacheEntries: 32,
+    maxSanitizeCacheBytes: 160,
+    maxLiveSanitizeCacheBytes: 160,
+  })
+  const msgA = 'A'.repeat(20)
+  const msgB = 'B'.repeat(20)
+  const msgC = 'C'.repeat(20)
+  const msgD = 'D'.repeat(20)
+  byteBounded.update([
+    runStart,
+    agentStart,
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgA },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgB },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgC },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: msgD },
+  ], AGENTS, 'directed')
+  const retainedAfterByteCap = byteBounded.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions++
+  if (retainedAfterByteCap !== 2) {
+    fail(`cache byte budget :: expected 2 retained entries under 160-byte cap, got ${retainedAfterByteCap}`)
+  }
+
+  // 2. Oversized single entry skips cache write without evicting existing entries or looping.
+  const oversizeBuilder = createCollaborationTranscriptBuilder({
+    maxSanitizeCacheEntries: 32,
+    maxSanitizeCacheBytes: 160,
+    maxLiveSanitizeCacheBytes: 160,
+  })
+  const small1 = 'S'.repeat(15)
+  const small2 = 'T'.repeat(15)
+  const oversized = `${'X'.repeat(80)}\n\`\`\`tool {"tool":"web_search"}\n\`\`\``
+  const oversizeItems = oversizeBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: small1 },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: small2 },
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: oversized },
+  ], AGENTS, 'directed')
+  const oversizeBubbles = speechOf(oversizeItems, 'gpt')
+  const retainedAfterOversize = oversizeBuilder.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions += 2
+  if (oversizeBubbles.at(-1)?.text !== 'X'.repeat(80)) {
+    fail('cache oversized skip :: oversized entry must still return sanitized output accurately')
+  }
+  if (retainedAfterOversize !== 2) {
+    fail(`cache oversized skip :: oversized live entry must not evict existing 2 entries, got ${retainedAfterOversize}`)
+  }
+
+  // 3. update([], agents, mode) automatically resets and clears both caches.
+  const emptyResetBuilder = createCollaborationTranscriptBuilder()
+  emptyResetBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '流式前缀1' },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: '完成消息1' },
+  ], AGENTS, 'directed')
+  const emptyOut = emptyResetBuilder.update([], AGENTS, 'directed')
+  const remainingAfterEmpty = emptyResetBuilder.evictIdleCaches(0, Date.now() + 10)
+  const rebuiltAfterEmpty = emptyResetBuilder.update([runStart], AGENTS, 'directed')
+  totalAssertions += 3
+  if (emptyOut.length !== 0) {
+    fail('cache empty reset :: update([], agents, mode) must return an empty array')
+  }
+  if (remainingAfterEmpty !== 0) {
+    fail(`cache empty reset :: update([], agents, mode) must clear all caches, got ${remainingAfterEmpty} remaining`)
+  }
+  if (rebuiltAfterEmpty.length !== 1 || rebuiltAfterEmpty[0].kind !== 'task') {
+    fail('cache empty reset :: builder must rebuild cleanly after empty reset')
+  }
+
+  // 4. fullRebuild clears liveFenceCache while preserving correct output.
+  const rebuildBuilder = createCollaborationTranscriptBuilder()
+  const streamBase = [
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '流式帧1' },
+  ]
+  rebuildBuilder.update(streamBase, AGENTS, 'directed')
+  rebuildBuilder.update([
+    streamBase[0],
+    streamBase[1],
+    { ...streamBase[2], content: '流式帧1+2' },
+  ], AGENTS, 'directed')
+  rebuildBuilder.update([runStart], AGENTS, 'parallel')
+  const remainingAfterFullRebuild = rebuildBuilder.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions++
+  if (remainingAfterFullRebuild !== 0) {
+    fail(`cache fullRebuild :: liveFenceCache must be cleared on fullRebuild, got ${remainingAfterFullRebuild} remaining`)
+  }
+
+  // 5. evictIdleCaches respects maxAgeMs and clearCaches clears all entries.
+  const idleBuilder = createCollaborationTranscriptBuilder()
+  const nowBefore = Date.now()
+  idleBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '活跃流式内容' },
+    { type: 'agent-message', runId: 'cache-r', agentId: 'gpt', agentName: 'GPT助手', content: '活跃完成内容' },
+  ], AGENTS, 'directed')
+  const evictedFresh = idleBuilder.evictIdleCaches(60_000, nowBefore + 1_000)
+  const evictedStale = idleBuilder.evictIdleCaches(60_000, Date.now() + 120_000)
+  const evictedAfterStale = idleBuilder.evictIdleCaches(0, Date.now() + 120_000)
+  totalAssertions += 3
+  if (evictedFresh !== 0) {
+    fail(`cache idle eviction :: fresh entries should not be evicted, got ${evictedFresh}`)
+  }
+  if (evictedStale !== 2) {
+    fail(`cache idle eviction :: expected 2 stale entries evicted, got ${evictedStale}`)
+  }
+  if (evictedAfterStale !== 0) {
+    fail(`cache idle eviction :: expected 0 entries after stale eviction, got ${evictedAfterStale}`)
+  }
+
+  idleBuilder.update([
+    runStart,
+    agentStart,
+    { type: 'agent-stream', runId: 'cache-r', operationId: 'stream:gpt:c1:0', agentId: 'gpt', agentName: 'GPT助手', content: '待清空流式内容' },
+  ], AGENTS, 'directed')
+  idleBuilder.clearCaches()
+  const remainingAfterClear = idleBuilder.evictIdleCaches(0, Date.now() + 10)
+  totalAssertions++
+  if (remainingAfterClear !== 0) {
+    fail(`cache clearCaches :: expected 0 entries after clearCaches(), got ${remainingAfterClear}`)
+  }
+  console.log('PASS: cache byte budget, oversized skip, empty reset, fullRebuild live clear, and idle eviction')
 }
 
 console.log(`\n${CASES.length} golden cases, ${totalAssertions} assertions, ${failures} failure(s)`)

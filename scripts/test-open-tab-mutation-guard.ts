@@ -116,6 +116,31 @@ async function run(): Promise<void> {
     }
   })
 
+  // 3b. Degraded restore with historyWarning still invalidates prepared file cache and propagates warning.
+  await withPlatform('Linux x86_64', async () => {
+    resetStores()
+    const degradedDoc = '/tmp/wae-synthetic/degraded-restore.docx'
+    const invalidated: Array<string | undefined> = []
+    const unsub = onPreparedFileCacheInvalidate((path) => {
+      invalidated.push(path)
+    })
+    try {
+      const warningMessage = 'Document restored, but local version history index could not be updated'
+      const outcome = await executeHistoryRestore(degradedDoc, 'v3-degraded', {
+        restore: async () => ({ success: true, historyWarning: `  ${warningMessage}  ` }),
+        invalidateCache: invalidatePreparedFileCache,
+      })
+      assert.deepEqual(outcome, { ok: true, historyWarning: warningMessage })
+      assert.deepEqual(
+        invalidated,
+        [degradedDoc],
+        'degraded restore with historyWarning must still invalidate prepared file cache',
+      )
+    } finally {
+      unsub()
+    }
+  })
+
   // 4. Backend cross-window 'file-open' error maps to recentFiles.errorFileOpen and skips cache invalidation.
   await withPlatform('Linux x86_64', async () => {
     resetStores()
