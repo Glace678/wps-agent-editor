@@ -20,32 +20,36 @@ type CfBorderEdge = {
 type CfFormat = {
   textColor: string | null
   cellColor: string | null
-  bold?: boolean
-  italic?: boolean
-  underline?: boolean | string
-  strike?: boolean
-  border?: {
+  _dxfFont?: {
+    bold?: boolean
+    italic?: boolean
+    underline?: boolean | string
+    strike?: boolean
+  }
+  _dxfBorder?: {
     top?: CfBorderEdge
     bottom?: CfBorderEdge
     left?: CfBorderEdge
     right?: CfBorderEdge
     diagonal?: CfBorderEdge & { up?: boolean; down?: boolean }
   }
-  numFmt?: string
+  _dxfNumFmt?: string
 }
 
 type CfRule = {
   type?: string
   conditionName?: string
   conditionValue?: string[]
-  timePeriod?: string
-  formulae?: string[]
-  iconSet?: string
-  cfvo?: Array<{ type: string; value?: number }>
-  reverse?: boolean
-  showValue?: boolean
+  _xlsxRuleType?: string
+  _xlsxOperator?: string
+  _xlsxText?: string
+  _xlsxTimePeriod?: string
+  _xlsxIconSet?: string
+  _xlsxCfvo?: Array<{ type: string; value?: number | string; gte?: boolean }>
+  _xlsxReverse?: boolean
+  _xlsxShowValue?: boolean
   cellrange?: Array<{ row: number[]; column: number[] }>
-  format?: CfFormat | { iconSet?: string; cfvo?: Array<{ type: string; value?: number }> }
+  format?: CfFormat | unknown[]
 }
 
 async function testDxfStyleRoundTrip(): Promise<void> {
@@ -116,25 +120,25 @@ async function testDxfStyleRoundTrip(): Promise<void> {
   const fontRule = importedRules[0].format as CfFormat
   assert.equal(fontRule.textColor, null)
   assert.equal(fontRule.cellColor, null)
-  assert.equal(fontRule.bold, true)
-  assert.equal(fontRule.italic, true)
-  assert.equal(fontRule.underline, true)
-  assert.equal(fontRule.strike, true)
+  assert.equal(fontRule._dxfFont?.bold, true)
+  assert.equal(fontRule._dxfFont?.italic, true)
+  assert.equal(fontRule._dxfFont?.underline, true)
+  assert.equal(fontRule._dxfFont?.strike, true)
 
   const borderRule = importedRules[1].format as CfFormat
-  assert.equal(borderRule.border?.top?.style, 'thin')
-  assert.equal(borderRule.border?.top?.color, '#1F497D')
-  assert.equal(borderRule.border?.bottom?.style, 'double')
-  assert.equal(borderRule.border?.bottom?.color, '#C0504D')
-  assert.equal(borderRule.border?.left?.style, 'medium')
-  assert.equal(borderRule.border?.left?.color, '#00AA00')
-  assert.equal(borderRule.border?.right?.style, 'dashed')
-  assert.equal(borderRule.border?.right?.color, '#333333')
+  assert.equal(borderRule._dxfBorder?.top?.style, 'thin')
+  assert.equal(borderRule._dxfBorder?.top?.color, '#1F497D')
+  assert.equal(borderRule._dxfBorder?.bottom?.style, 'double')
+  assert.equal(borderRule._dxfBorder?.bottom?.color, '#C0504D')
+  assert.equal(borderRule._dxfBorder?.left?.style, 'medium')
+  assert.equal(borderRule._dxfBorder?.left?.color, '#00AA00')
+  assert.equal(borderRule._dxfBorder?.right?.style, 'dashed')
+  assert.equal(borderRule._dxfBorder?.right?.color, '#333333')
 
   const numFmtRule = importedRules[2].format as CfFormat
-  assert.equal(numFmtRule.bold, true)
+  assert.equal(numFmtRule._dxfFont?.bold, true)
   assert.equal(numFmtRule.textColor, '#006100')
-  assert.equal(numFmtRule.numFmt, '0.00%')
+  assert.equal(numFmtRule._dxfNumFmt, '0.00%')
 
   // Export and verify xl/styles.xml contains no empty <dxf/> and preserves font/border/numFmt
   const exportedBuf = await sheetsToXlsxBuffer(importedSheets)
@@ -153,21 +157,21 @@ async function testDxfStyleRoundTrip(): Promise<void> {
   assert.equal(reimportedRules.length, 3)
 
   const rtFont = reimportedRules[0].format as CfFormat
-  assert.equal(rtFont.bold, true)
-  assert.equal(rtFont.italic, true)
-  assert.equal(rtFont.underline, true)
-  assert.equal(rtFont.strike, true)
+  assert.equal(rtFont._dxfFont?.bold, true)
+  assert.equal(rtFont._dxfFont?.italic, true)
+  assert.equal(rtFont._dxfFont?.underline, true)
+  assert.equal(rtFont._dxfFont?.strike, true)
 
   const rtBorder = reimportedRules[1].format as CfFormat
-  assert.equal(rtBorder.border?.top?.style, 'thin')
-  assert.equal(rtBorder.border?.top?.color, '#1F497D')
-  assert.equal(rtBorder.border?.bottom?.style, 'double')
-  assert.equal(rtBorder.border?.bottom?.color, '#C0504D')
+  assert.equal(rtBorder._dxfBorder?.top?.style, 'thin')
+  assert.equal(rtBorder._dxfBorder?.top?.color, '#1F497D')
+  assert.equal(rtBorder._dxfBorder?.bottom?.style, 'double')
+  assert.equal(rtBorder._dxfBorder?.bottom?.color, '#C0504D')
 
   const rtNumFmt = reimportedRules[2].format as CfFormat
-  assert.equal(rtNumFmt.bold, true)
+  assert.equal(rtNumFmt._dxfFont?.bold, true)
   assert.equal(rtNumFmt.textColor, '#006100')
-  assert.equal(rtNumFmt.numFmt, '0.00%')
+  assert.equal(rtNumFmt._dxfNumFmt, '0.00%')
 }
 
 async function testFiveMissingOoxmlRulesRoundTrip(): Promise<void> {
@@ -213,29 +217,28 @@ async function testFiveMissingOoxmlRulesRoundTrip(): Promise<void> {
   const rules = (importedSheets[0].luckysheet_conditionformat_save ?? []) as CfRule[]
   assert.equal(rules.length, 6, `Expected 6 rules (5 new + 1 seed), got ${rules.length}`)
 
-  const notContains = rules.find((r) => r.conditionName === 'notContainsText')
+  const notContains = rules.find((r) => r._xlsxRuleType === 'notContainsText')
   assert.ok(notContains, 'notContainsText rule must be imported')
-  assert.deepEqual(notContains.conditionValue, ['err'])
+  assert.equal(notContains._xlsxText, 'err')
 
-  const beginsWith = rules.find((r) => r.conditionName === 'beginsWith')
+  const beginsWith = rules.find((r) => r._xlsxRuleType === 'beginsWith')
   assert.ok(beginsWith, 'beginsWith rule must be imported')
-  assert.deepEqual(beginsWith.conditionValue, ['pre'])
+  assert.equal(beginsWith._xlsxText, 'pre')
 
-  const endsWith = rules.find((r) => r.conditionName === 'endsWith')
+  const endsWith = rules.find((r) => r._xlsxRuleType === 'endsWith')
   assert.ok(endsWith, 'endsWith rule must be imported')
-  assert.deepEqual(endsWith.conditionValue, ['fix'])
+  assert.equal(endsWith._xlsxText, 'fix')
 
-  const timePeriod = rules.find((r) => r.conditionName === 'timePeriod')
+  const timePeriod = rules.find((r) => r._xlsxTimePeriod === 'thisMonth')
   assert.ok(timePeriod, 'timePeriod rule must be imported')
-  assert.equal(timePeriod.timePeriod, 'thisMonth')
-  assert.deepEqual(timePeriod.conditionValue, ['thisMonth'])
+  assert.equal(timePeriod._xlsxTimePeriod, 'thisMonth')
 
   const iconSet = rules.find((r) => r.type === 'icons')
   assert.ok(iconSet, 'iconSet rule must be imported')
-  assert.equal(iconSet.iconSet, '3Arrows')
-  assert.equal(iconSet.reverse, true)
-  assert.equal(iconSet.showValue, false)
-  assert.deepEqual(iconSet.cfvo, [
+  assert.equal(iconSet._xlsxIconSet, '3Arrows')
+  assert.equal(iconSet._xlsxReverse, true)
+  assert.equal(iconSet._xlsxShowValue, false)
+  assert.deepEqual(iconSet._xlsxCfvo, [
     { type: 'percent', value: 0 },
     { type: 'percent', value: 33 },
     { type: 'percent', value: 67 },
@@ -262,15 +265,15 @@ async function testFiveMissingOoxmlRulesRoundTrip(): Promise<void> {
   const reimportedSheets = await xlsxBufferToSheets(exportedBuf)
   const reimportedRules = (reimportedSheets[0].luckysheet_conditionformat_save ?? []) as CfRule[]
   assert.equal(reimportedRules.length, 6)
-  assert.deepEqual(reimportedRules.find((r) => r.conditionName === 'notContainsText')?.conditionValue, ['err'])
-  assert.deepEqual(reimportedRules.find((r) => r.conditionName === 'beginsWith')?.conditionValue, ['pre'])
-  assert.deepEqual(reimportedRules.find((r) => r.conditionName === 'endsWith')?.conditionValue, ['fix'])
-  assert.equal(reimportedRules.find((r) => r.conditionName === 'timePeriod')?.timePeriod, 'thisMonth')
+  assert.equal(reimportedRules.find((r) => r._xlsxRuleType === 'notContainsText')?._xlsxText, 'err')
+  assert.equal(reimportedRules.find((r) => r._xlsxRuleType === 'beginsWith')?._xlsxText, 'pre')
+  assert.equal(reimportedRules.find((r) => r._xlsxRuleType === 'endsWith')?._xlsxText, 'fix')
+  assert.equal(reimportedRules.find((r) => r._xlsxTimePeriod === 'thisMonth')?._xlsxTimePeriod, 'thisMonth')
   const rtIconSet = reimportedRules.find((r) => r.type === 'icons')
-  assert.equal(rtIconSet?.iconSet, '3Arrows')
-  assert.equal(rtIconSet?.reverse, true)
-  assert.equal(rtIconSet?.showValue, false)
-  assert.equal(rtIconSet?.cfvo?.length, 3)
+  assert.equal(rtIconSet?._xlsxIconSet, '3Arrows')
+  assert.equal(rtIconSet?._xlsxReverse, true)
+  assert.equal(rtIconSet?._xlsxShowValue, false)
+  assert.equal(rtIconSet?._xlsxCfvo?.length, 3)
 
   // Also verify direct in-memory import when only r.text is provided (no formulae)
   const textOnlyRules = collectFortuneConditionalFormats({
@@ -284,9 +287,9 @@ async function testFiveMissingOoxmlRulesRoundTrip(): Promise<void> {
     }],
   } as unknown as ExcelJS.Worksheet, []) as CfRule[] | undefined
   assert.equal(textOnlyRules?.length, 3)
-  assert.deepEqual(textOnlyRules?.[0].conditionValue, ['skip'])
-  assert.deepEqual(textOnlyRules?.[1].conditionValue, ['start'])
-  assert.deepEqual(textOnlyRules?.[2].conditionValue, ['done'])
+  assert.equal(textOnlyRules?.[0]._xlsxText, 'skip')
+  assert.equal(textOnlyRules?.[1]._xlsxText, 'start')
+  assert.equal(textOnlyRules?.[2]._xlsxText, 'done')
 }
 
 async function testContainsTextAttributePatchingAndXmlEscaping(): Promise<void> {
