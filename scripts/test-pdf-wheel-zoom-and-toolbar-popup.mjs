@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 import { act, createElement, useRef } from 'react'
-import { usePdfViewShortcuts } from '../src/lightweight-office/editors/use-pdf-shortcuts.ts'
+import {
+  isBlockedShortcutTarget,
+  usePdfEditShortcuts,
+  usePdfViewShortcuts,
+} from '../src/lightweight-office/editors/use-pdf-shortcuts.ts'
+import { registerDocumentZoomOverride } from '../src/components/layout/modules/document-zoom-bridge.ts'
+import { useGlobalOfficeShortcutListener } from '../src/lib/office-shortcuts/index.ts'
 import { useFixedToolbarPopup } from '../src/lightweight-office/components/PdfToolbar.tsx'
 
 function createRafController() {
@@ -122,9 +128,15 @@ async function withWheelHarness(fn) {
   const zoomOutPdf = () => { zoomOutCount++ }
   const zoomResetPdf = () => { zoomResetCount++ }
   const noop = () => {}
+  const disposeZoomOverride = registerDocumentZoomOverride({
+    zoomIn: zoomInPdf,
+    zoomOut: zoomOutPdf,
+    zoomReset: zoomResetPdf,
+  })
 
   function TestPdfShortcuts() {
     const rootRef = useRef(null)
+    useGlobalOfficeShortcutListener(true)
     usePdfViewShortcuts({
       rootRef,
       setLayoutMode: noop,
@@ -175,6 +187,7 @@ async function withWheelHarness(fn) {
       unmount,
     })
   } finally {
+    disposeZoomOverride()
     await unmount()
     dom.window.HTMLElement.prototype.addEventListener = origAddEventListener
     restore()
@@ -508,6 +521,263 @@ await runTest('useFixedToolbarPopup: coalesces scroll + resize into 1 update whe
     })
     assert.equal(h.getTotalRectReads(), 0, 'cancelled reposition rAF must not read layout after unmount')
   })
+})
+
+await runTest('isBlockedShortcutTarget, usePdfEditShortcuts, and usePdfViewShortcuts block shortcuts while an aria-modal dialog is open even with focus outside', async () => {
+  const { dom, restore } = createDomEnv('<div id="host"></div>')
+  const { createRoot } = await import('react-dom/client')
+  const host = dom.window.document.getElementById('host')
+  const root = createRoot(host)
+
+  const calls = []
+  let pdfRootNode = null
+  let pdfChildNode = null
+  const disposeZoomOverride = registerDocumentZoomOverride({
+    zoomIn: () => { calls.push('zoomIn'); return true },
+    zoomOut: () => { calls.push('zoomOut'); return true },
+    zoomReset: () => { calls.push('zoomReset'); return true },
+  })
+
+  function PdfModalGuardHarness() {
+    const rootRef = useRef(null)
+    useGlobalOfficeShortcutListener(true)
+    usePdfEditShortcuts({
+      rootRef,
+      enabled: () => true,
+      hasSelection: () => true,
+      clearSelection: () => { calls.push('clearSelection') },
+      removeSelectedAnnotation: () => { calls.push('delete') },
+      toggleBold: () => { calls.push('bold') },
+      toggleItalic: () => { calls.push('italic') },
+      toggleUnderline: () => { calls.push('underline') },
+      undoEdit: () => { calls.push('undo') },
+      redoEdit: () => { calls.push('redo') },
+    })
+    usePdfViewShortcuts({
+      rootRef,
+      setLayoutMode: (mode) => { calls.push(`layout:${mode}`) },
+      toggleFit: (fit) => { calls.push(`fit:${fit}`) },
+      rotateBy: (angle) => { calls.push(`rotate:${angle}`) },
+      focusPageInput: () => { calls.push('focusPage') },
+      openFind: () => { calls.push('openFind') },
+      isFindOpen: () => true,
+      closeFind: () => { calls.push('closeFind') },
+      zoomInPdf: () => { calls.push('zoomIn') },
+      zoomOutPdf: () => { calls.push('zoomOut') },
+      zoomResetPdf: () => { calls.push('zoomReset') },
+    })
+    return createElement(
+      'div',
+      {
+        id: 'pdf-root',
+        ref: (node) => {
+          rootRef.current = node
+          pdfRootNode = node
+        },
+      },
+      createElement('div', {
+        id: 'pdf-page',
+        ref: (node) => { pdfChildNode = node },
+      }),
+    )
+  }
+
+  try {
+    await act(async () => {
+      root.render(createElement(PdfModalGuardHarness))
+    })
+    assert.ok(pdfRootNode && pdfChildNode, 'PDF harness nodes should mount')
+
+    // 1. Without a modal, body and PDF viewer targets are not blocked
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, dom.window.document.body), false)
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, pdfChildNode), false)
+
+    // 2. Mount an aria-modal="true" dialog while focus stays outside (body / PDF viewer)
+    const modal = dom.window.document.createElement('div')
+    modal.setAttribute('role', 'dialog')
+    modal.setAttribute('aria-modal', 'true')
+    dom.window.document.body.appendChild(modal)
+
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, dom.window.document.body), true, 'body must be blocked while modal is open')
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, dom.window.document), true, 'document must be blocked while modal is open')
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, pdfChildNode), true, 'PDF viewer child must be blocked while modal is open')
+
+    for (const target of [dom.window.document.body, pdfChildNode]) {
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '-', code: 'Minus', ctrlKey: true, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true }))
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }))
+      target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    }
+    assert.deepEqual(calls, [], 'no PDF edit or view shortcuts may fire while modal is open')
+
+    // 3. Removing modal (even with a non-modal floating dialog present) resumes PDF shortcuts
+    modal.remove()
+    const nonModal = dom.window.document.createElement('div')
+    nonModal.setAttribute('role', 'dialog')
+    nonModal.setAttribute('aria-modal', 'false')
+    dom.window.document.body.appendChild(nonModal)
+
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, dom.window.document.body), false)
+    assert.equal(isBlockedShortcutTarget(pdfRootNode, pdfChildNode), false)
+
+    dom.window.document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+    dom.window.document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))
+    dom.window.document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true }))
+    pdfChildNode.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }))
+
+    assert.deepEqual(calls, ['openFind', 'rotate:90', 'zoomIn', 'delete'])
+  } finally {
+    disposeZoomOverride()
+    await act(async () => {
+      root.unmount()
+    })
+    restore()
+  }
+})
+
+await runTest('useFixedToolbarPopup ignores IME composing Escape, stops Escape propagation, and yields layered Escape priority (popup > find bar > selection)', async () => {
+  const { dom, raf, restore } = createDomEnv('<div id="host"></div>')
+  const { createRoot } = await import('react-dom/client')
+  const host = dom.window.document.getElementById('host')
+  const root = createRoot(host)
+
+  const calls = []
+  let findOpen = true
+  let popupApi = null
+  let pdfRootNode = null
+  let childEscapeCount = 0
+
+  function LayeredEscapeHarness() {
+    const rootRef = useRef(null)
+    const popup = useFixedToolbarPopup(192)
+    popupApi = popup
+
+    usePdfEditShortcuts({
+      rootRef,
+      enabled: () => true,
+      isFindOpen: () => findOpen,
+      hasSelection: () => true,
+      clearSelection: () => { calls.push('clearSelection') },
+      removeSelectedAnnotation: () => {},
+      toggleBold: () => {},
+      toggleItalic: () => {},
+      toggleUnderline: () => {},
+      undoEdit: () => {},
+      redoEdit: () => {},
+    })
+
+    usePdfViewShortcuts({
+      rootRef,
+      setLayoutMode: () => {},
+      toggleFit: () => {},
+      rotateBy: () => {},
+      focusPageInput: () => {},
+      isFindOpen: () => findOpen,
+      closeFind: () => {
+        findOpen = false
+        calls.push('closeFind')
+      },
+      zoomInPdf: () => {},
+      zoomOutPdf: () => {},
+    })
+
+    return createElement(
+      'div',
+      {
+        id: 'pdf-root',
+        ref: (node) => {
+          rootRef.current = node
+          pdfRootNode = node
+        },
+        onKeyDown: (event) => {
+          if (event.key === 'Escape') childEscapeCount += 1
+        },
+      },
+      createElement('button', {
+        id: 'color-trigger',
+        type: 'button',
+        ref: (node) => {
+          popup.triggerRef.current = node
+          if (node) {
+            node.getBoundingClientRect = () => ({ left: 100, top: 40, bottom: 72, width: 32, height: 32, right: 132 })
+          }
+        },
+      }, 'Color'),
+      popup.open && createElement(
+        'div',
+        {
+          id: 'color-popup',
+          role: 'listbox',
+          'data-pdf-toolbar-popup': 'true',
+          ref: (node) => {
+            popup.popupRef.current = node
+            if (node) {
+              node.getBoundingClientRect = () => ({ left: 100, top: 76, bottom: 200, width: 192, height: 124, right: 292 })
+            }
+          },
+        },
+        createElement('button', { type: 'button', role: 'option', 'aria-selected': 'true' }, '#ff0000'),
+      ),
+    )
+  }
+
+  try {
+    await act(async () => {
+      root.render(createElement(LayeredEscapeHarness))
+    })
+    assert.ok(pdfRootNode && popupApi, 'layered Escape harness should mount')
+
+    await act(async () => {
+      popupApi.toggle()
+      raf.flush()
+    })
+    assert.equal(popupApi.open, true, 'toolbar popup should be open')
+
+    // IME composing Escape must be ignored by toolbar popup, find bar, and edit shortcuts.
+    const imeEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(imeEsc)
+    })
+    assert.equal(popupApi.open, true, 'IME composing Escape must not close toolbar popup')
+    assert.equal(findOpen, true, 'IME composing Escape must not close find bar')
+    assert.deepEqual(calls, [], 'IME composing Escape must not fire closeFind or clearSelection')
+
+    // 1st Escape: closes ONLY toolbar popup, stops propagation to React children, keeps find bar open and selection intact.
+    childEscapeCount = 0
+    const firstEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(firstEsc)
+      raf.flush()
+    })
+    assert.equal(popupApi.open, false, '1st Escape must close toolbar popup')
+    assert.equal(firstEsc.defaultPrevented, true, '1st Escape must be defaultPrevented')
+    assert.equal(childEscapeCount, 0, '1st Escape must stopPropagation before reaching target/bubble handlers')
+    assert.equal(findOpen, true, '1st Escape must keep find bar open')
+    assert.deepEqual(calls, [], '1st Escape must not close find bar or clear selection')
+
+    // 2nd Escape: closes ONLY find bar, does not clear annotation selection.
+    const secondEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(secondEsc)
+    })
+    assert.equal(findOpen, false, '2nd Escape must close find bar')
+    assert.deepEqual(calls, ['closeFind'], '2nd Escape must only call closeFind without clearSelection')
+
+    // 3rd Escape: clears annotation selection.
+    const thirdEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      pdfRootNode.dispatchEvent(thirdEsc)
+    })
+    assert.deepEqual(calls, ['closeFind', 'clearSelection'], '3rd Escape must clear annotation selection')
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    restore()
+  }
 })
 
 if (failed > 0 || process.exitCode) {

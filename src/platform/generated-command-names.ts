@@ -14,6 +14,8 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'agents_run_task',
   'agents_save',
   'app_close_confirmed',
+  'app_dialog_alert',
+  'app_dialog_confirm',
   'app_i18n_set_language',
   'app_menu_perform',
   'app_open_url',
@@ -44,6 +46,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'documents_save_binary',
   'documents_save_text',
   'documents_set_current_file',
+  'documents_set_open_files',
   'documents_write_png_clipboard',
   'files_copy_to_clipboard',
   'files_delete',
@@ -86,6 +89,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'providers_get',
   'providers_list',
   'providers_set_base_url',
+  'sync_native_menu_accelerators',
 ] as const
 
 export type RegisteredDesktopCommand = (typeof REGISTERED_DESKTOP_COMMANDS)[number]
