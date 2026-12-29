@@ -18,6 +18,7 @@ const EXTENSION_ICON_MAP: Record<string, string> = {
   '.csv': excelIcon,
   '.pptx': powerpointIcon,
   '.ppt': powerpointIcon,
+  '.odp': powerpointIcon,
   '.pdf': pdfIcon,
   '.txt': textIcon,
   '.md': markdownIcon,

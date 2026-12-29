@@ -1,9 +1,70 @@
+import { AppError } from '@/platform/app-error'
+import type { SaveBaseline } from '@/types/desktop-api'
 import type { FileStatInfo } from '@/types/generated/FileStatInfo'
 
 /** The subset of file stat used to detect an external modification. */
 export type FileBaselineStat = Pick<FileStatInfo, 'size' | 'modifiedAt'>
 
 export type SaveConflictDecision = 'proceed' | 'reload' | 'save-as'
+
+export type SaveConflictResolution = 'overwrite' | 'save-as' | 'reload' | 'cancel'
+
+export interface SaveConflictDialogRequest {
+  fileName: string
+  filePath: string
+}
+
+export type SaveConflictDialogHandler = (
+  request: SaveConflictDialogRequest,
+) => Promise<SaveConflictResolution>
+
+let activeSaveConflictDialogHandler: SaveConflictDialogHandler | null = null
+
+export function registerSaveConflictDialogHandler(
+  handler: SaveConflictDialogHandler,
+): () => void {
+  activeSaveConflictDialogHandler = handler
+  return () => {
+    if (activeSaveConflictDialogHandler === handler) {
+      activeSaveConflictDialogHandler = null
+    }
+  }
+}
+
+export function toSaveBaseline(
+  stat: FileBaselineStat | null | undefined,
+): SaveBaseline | undefined {
+  if (!stat) {
+    return undefined
+  }
+  return {
+    modifiedAtMs: stat.modifiedAt,
+    size: stat.size,
+  }
+}
+
+export function isFileConflictError(error: unknown): boolean {
+  return AppError.from(error).code === 'file-conflict'
+}
+
+export async function resolveFileConflictChoice(args: {
+  fileName: string
+  filePath: string
+  confirm?: (message: string) => boolean | Promise<boolean>
+  conflictMessage?: string
+}): Promise<SaveConflictResolution> {
+  if (activeSaveConflictDialogHandler) {
+    return activeSaveConflictDialogHandler({
+      fileName: args.fileName,
+      filePath: args.filePath,
+    })
+  }
+  if (args.confirm && args.conflictMessage) {
+    const reload = await args.confirm(args.conflictMessage)
+    return reload ? 'reload' : 'save-as'
+  }
+  return 'cancel'
+}
 
 /**
  * Deferred handle tracking an in-flight external-conflict reload so an editor's
@@ -142,7 +203,7 @@ export async function checkSaveConflict(args: {
   filePath: string
   baseline: FileBaselineStat | null | undefined
   stat: (path: string) => Promise<FileStatInfo>
-  confirm: (message: string) => boolean
+  confirm: (message: string) => boolean | Promise<boolean>
   conflictMessage: string
 }): Promise<SaveConflictDecision> {
   if (!args.baseline) return 'proceed'
@@ -154,5 +215,5 @@ export async function checkSaveConflict(args: {
   ) {
     return 'proceed'
   }
-  return args.confirm(args.conflictMessage) ? 'reload' : 'save-as'
+  return (await args.confirm(args.conflictMessage)) ? 'reload' : 'save-as'
 }
