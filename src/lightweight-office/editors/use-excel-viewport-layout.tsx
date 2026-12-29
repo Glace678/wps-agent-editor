@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isImeComposing } from '@/lib/ime'
 import { decorateExcelToolbarShortcuts } from '../utils/excel-toolbar-shortcuts'
 import {
   createExcelLayoutSyncScheduler,
@@ -207,31 +208,6 @@ export function useExcelViewportLayout({
           preventDefault: () => {},
           stopPropagation: () => {},
         })
-      }
-    }
-
-    const handleNativeZoomKeyDown = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey) return
-
-      const zoomInPressed = event.key === '+'
-        || (!event.shiftKey && (event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'))
-      const zoomOutPressed = !zoomInPressed
-        && !event.shiftKey
-        && (event.key === '-' || event.code === 'Minus' || event.code === 'NumpadSubtract')
-      const zoomResetPressed = !zoomInPressed
-        && !zoomOutPressed
-        && !event.shiftKey
-        && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0')
-      if (!zoomInPressed && !zoomOutPressed && !zoomResetPressed) return
-
-      event.preventDefault()
-      event.stopPropagation()
-      if (zoomInPressed) {
-        triggerFortuneZoom(shell, 'zoomIn')
-      } else if (zoomOutPressed) {
-        triggerFortuneZoom(shell, 'zoomOut')
-      } else {
-        triggerFortuneZoom(shell, 'zoomReset')
       }
     }
 
@@ -461,7 +437,7 @@ export function useExcelViewportLayout({
         return
       }
 
-      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+      if (event.key !== 'Escape' || isImeComposing(event)) return
       const closeControl = findTopmostCloseControl()
       if (!closeControl) return
 
@@ -505,20 +481,23 @@ export function useExcelViewportLayout({
     }
     const isDialogRelevantNode = (node: Node): boolean => {
       if (!(node instanceof Element)) return false
-      return node.matches('.fortune-modal-container, .fortune-dialog, img')
-        || Boolean(node.closest('.fortune-modal-container, .fortune-dialog'))
-        || Boolean(node.querySelector('.fortune-modal-container, .fortune-dialog'))
+      return node.matches('.fortune-modal-container, .fortune-dialog, #fortune-search-replace, img')
+        || Boolean(node.closest('.fortune-modal-container, .fortune-dialog, #fortune-search-replace'))
+        || Boolean(node.querySelector('.fortune-modal-container, .fortune-dialog, #fortune-search-replace'))
     }
     const dialogObserver = new MutationObserver((records) => {
       for (const record of records) {
         if (record.type === 'attributes') {
-          if (record.target instanceof Element && record.target.closest('.fortune-dialog')) {
+          if (record.target instanceof Element && record.target.closest('.fortune-dialog, #fortune-search-replace')) {
             scheduleDialogDecoration()
             return
           }
           continue
         }
-        if (record.target instanceof Element && record.target.closest('.fortune-modal-container, .fortune-dialog')) {
+        if (
+          record.target instanceof Element
+          && record.target.closest('.fortune-modal-container, .fortune-dialog, #fortune-search-replace')
+        ) {
           scheduleDialogDecoration()
           return
         }
@@ -596,7 +575,6 @@ export function useExcelViewportLayout({
       capture: true,
       passive: false,
     })
-    shell.addEventListener('keydown', handleNativeZoomKeyDown, true)
     shell.addEventListener('keydown', handleDialogKeyDown, true)
     shell.addEventListener('click', handleDialogClick, true)
 
@@ -617,7 +595,6 @@ export function useExcelViewportLayout({
       if (toolbarShortcutLateB !== null) window.clearTimeout(toolbarShortcutLateB)
       if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer)
       shell.removeEventListener('wheel', handleNativeZoomWheel, true)
-      shell.removeEventListener('keydown', handleNativeZoomKeyDown, true)
       shell.removeEventListener('keydown', handleDialogKeyDown, true)
       shell.removeEventListener('click', handleDialogClick, true)
       disposeZoomBridge()

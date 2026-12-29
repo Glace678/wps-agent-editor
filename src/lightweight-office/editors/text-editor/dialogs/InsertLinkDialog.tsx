@@ -1,3 +1,4 @@
+import { isImeComposing } from '@/lib/ime'
 import { NotepadModal } from '../../../components/NotepadModal'
 import { dialogButtonClass, inputClass, primaryDialogButtonClass } from '../dialog-styles'
 
@@ -33,6 +34,11 @@ export function InsertLinkDialog({
   return (
     <NotepadModal title={title} onClose={onClose}>
       <form
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && isImeComposing(event)) {
+            event.preventDefault()
+          }
+        }}
         onSubmit={(event) => {
           event.preventDefault()
           onSubmit()
