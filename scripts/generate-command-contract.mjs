@@ -16,6 +16,25 @@ export function snakeToCamel(name) {
   return name.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase())
 }
 
+function formatCommandKey(rawName, renameAll, fnName) {
+  switch (renameAll) {
+    case 'camelCase':
+      return snakeToCamel(rawName)
+    case 'snake_case':
+      return rawName
+    case 'PascalCase': {
+      const camel = snakeToCamel(rawName)
+      return camel ? `${camel[0].toUpperCase()}${camel.slice(1)}` : camel
+    }
+    case 'kebab-case':
+      return rawName.replaceAll('_', '-')
+    case 'SCREAMING_SNAKE_CASE':
+      return rawName.toUpperCase()
+    default:
+      throw new Error(`Unsupported #[tauri::command(rename_all = "${renameAll}")] on ${fnName}`)
+  }
+}
+
 function skipString(source, index) {
   const quote = source[index]
   let i = index + 1
@@ -44,6 +63,11 @@ function findMatching(source, openIndex, openChar, closeChar) {
     }
     if (ch === openChar) depth += 1
     else if (ch === closeChar) {
+      // TypeScript arrow-function generics (`() => void`) and Rust return arrows
+      // (`fn() -> ()`) contain `>` that does not close an angle-bracket list.
+      if (openChar === '<' && closeChar === '>' && i > openIndex && (source[i - 1] === '=' || source[i - 1] === '-')) {
+        continue
+      }
       depth -= 1
       if (depth === 0) return i
     }
@@ -74,7 +98,7 @@ function splitTopLevel(text, delimiter, trackAngles) {
     else if (ch === '[') bracket += 1
     else if (ch === ']') bracket -= 1
     else if (trackAngles && ch === '<') angle += 1
-    else if (trackAngles && ch === '>') angle -= 1
+    else if (trackAngles && ch === '>' && text[i - 1] !== '=' && text[i - 1] !== '-') angle -= 1
     else if (ch === delimiter && paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
       parts.push(text.slice(start, i))
       start = i + 1
@@ -141,10 +165,13 @@ function extractRustBaseType(rawType) {
 export function extractRustCommandParams(rustSource, fnName) {
   const clean = stripComments(rustSource)
   const pattern = new RegExp(
-    `#\\[tauri::command(?:\\([^)]*\\))?\\](?:\\s*#\\[[^\\]]*\\])*\\s*pub\\s+(?:async\\s+)?fn\\s+${fnName}\\s*\\(`,
+    `#\\[tauri::command(?:\\(([^)]*)\\))?\\](?:\\s*#\\[[^\\]]*\\])*\\s*pub\\s+(?:async\\s+)?fn\\s+${fnName}\\s*\\(`,
   )
   const match = pattern.exec(clean)
   if (!match) return null
+  const attrArgs = match[1] ?? ''
+  const renameAllMatch = /\brename_all\s*=\s*"([^"]+)"/.exec(attrArgs)
+  const renameAll = renameAllMatch ? renameAllMatch[1] : 'camelCase'
   const openParen = match.index + match[0].length - 1
   const closeParen = findMatching(clean, openParen, '(', ')')
   if (closeParen < 0) return null
@@ -163,9 +190,9 @@ export function extractRustCommandParams(rustSource, fnName) {
       const rawName = trimmed.slice(0, colon).trim().replace(/^mut\s+/, '')
       const rawType = trimmed.slice(colon + 1).trim()
       const baseType = extractRustBaseType(rawType)
-      const camel = snakeToCamel(rawName)
+      const wireKey = formatCommandKey(rawName, renameAll, fnName)
       if (baseType === 'Channel') {
-        channelKeys.push(camel)
+        channelKeys.push(wireKey)
         continue
       }
       if (INJECTED_TAURI_TYPES.has(baseType)) continue
@@ -173,9 +200,9 @@ export function extractRustCommandParams(rustSource, fnName) {
         isRawRequest = true
         continue
       }
-      expectedKeys.push(camel)
+      expectedKeys.push(wireKey)
       if (baseType !== 'Option') {
-        requiredKeys.push(camel)
+        requiredKeys.push(wireKey)
       }
     }
   }

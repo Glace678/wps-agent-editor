@@ -108,7 +108,9 @@ pub(super) fn modify_relationships(
             "Relationships root element is missing",
         ));
     }
-    Ok(writer.into_inner())
+    let output = writer.into_inner();
+    ensure_xml_limit(&output)?;
+    Ok(output)
 }
 
 pub(super) fn write_relationship(
@@ -253,7 +255,9 @@ pub(super) fn modify_content_types(
             "Content types root element is missing",
         ));
     }
-    Ok(writer.into_inner())
+    let output = writer.into_inner();
+    ensure_xml_limit(&output)?;
+    Ok(output)
 }
 
 pub(super) fn replace_attribute(
@@ -378,5 +382,51 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn modify_relationships_rejects_output_exceeding_xml_limit() {
+        let base = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"/>"#
+        );
+        let long_target = format!("slides/{}.xml", "a".repeat(200));
+        let count = (MAX_XML_BYTES / long_target.len()) + 100;
+        let additions: Vec<Relationship> = (0..count)
+            .map(|i| Relationship {
+                id: format!("rId{i}"),
+                relationship_type: SLIDE_RELATIONSHIP_TYPE.to_owned(),
+                target: long_target.clone(),
+                target_mode: None,
+            })
+            .collect();
+
+        let Err(err) = modify_relationships(
+            base.as_bytes(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &additions,
+        ) else {
+            panic!("expected XML limit error");
+        };
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(err.message.contains("16 MiB XML parsing limit"));
+    }
+
+    #[test]
+    fn modify_content_types_rejects_output_exceeding_xml_limit() {
+        let base = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="{PACKAGE_CONTENT_TYPES_NS}"/>"#
+        );
+        let prefix = "ppt/slides/".to_owned() + &"s".repeat(200);
+        let count = (MAX_XML_BYTES / (prefix.len() + SLIDE_CONTENT_TYPE.len())) + 100;
+        let additions: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("{prefix}_{i}.xml"), SLIDE_CONTENT_TYPE.to_owned()))
+            .collect();
+
+        let Err(err) = modify_content_types(base.as_bytes(), &[], &additions) else {
+            panic!("expected XML limit error");
+        };
+        assert_eq!(err.code, "invalid-presentation");
+        assert!(err.message.contains("16 MiB XML parsing limit"));
     }
 }

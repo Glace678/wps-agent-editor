@@ -86,6 +86,8 @@ struct ChildExitState {
     exited: bool,
     stopped: bool,
     wait_error: Option<String>,
+    monitor_attached: bool,
+    readers_drained: bool,
 }
 
 #[derive(Default)]
@@ -117,6 +119,37 @@ impl ChildExitNotifier {
             state.wait_error = Some(error);
         }
         self.condvar.notify_all();
+    }
+
+    fn mark_monitor_attached(&self) {
+        let mut state = self.state.lock();
+        state.monitor_attached = true;
+        self.condvar.notify_all();
+    }
+
+    fn clear_monitor_attached(&self) {
+        let mut state = self.state.lock();
+        state.monitor_attached = false;
+        self.condvar.notify_all();
+    }
+
+    fn mark_readers_drained(&self) {
+        let mut state = self.state.lock();
+        state.readers_drained = true;
+        self.condvar.notify_all();
+    }
+
+    fn wait_for_readers_drained(&self, timeout: Duration) {
+        let mut state = self.state.lock();
+        if !state.monitor_attached || state.readers_drained {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        while state.monitor_attached && !state.readers_drained {
+            if self.condvar.wait_until(&mut state, deadline).timed_out() {
+                break;
+            }
+        }
     }
 }
 
@@ -218,6 +251,19 @@ fn sessions() -> &'static Mutex<HashMap<String, Arc<DebugSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn window_debug_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn latest_debug_gen(window_label: &str) -> u64 {
+    window_debug_generations()
+        .lock()
+        .get(window_label)
+        .copied()
+        .unwrap_or(0)
+}
+
 fn session_key(window_label: &str, session_id: &str) -> String {
     format!("{window_label}\u{1f}{session_id}")
 }
@@ -228,6 +274,7 @@ pub fn start(
     session_id: String,
     file_path: PathBuf,
     breakpoints: Vec<DebugBreakpoint>,
+    captured_epoch: u64,
 ) -> AppResult<DebugStartResult> {
     let session_id = normalize_session_id(&session_id)?;
     let metadata = std::fs::metadata(&file_path)?;
@@ -254,7 +301,7 @@ pub fn start(
     // previous debug session in this window is replaced when a new one starts.
     // The replacement happens only after every validation above has passed, so
     // an invalid request can no longer kill a running session (wps_10 B5).
-    stop_window(window.label());
+    let (_, my_gen) = stop_window_and_advance_gen(window.label());
 
     match extension.as_str() {
         "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => start_node(
@@ -263,6 +310,8 @@ pub fn start(
             session_id,
             runtime_path.to_path_buf(),
             allowed_breakpoints,
+            captured_epoch,
+            my_gen,
         ),
         "py" | "pyw" => start_python(
             window,
@@ -270,6 +319,8 @@ pub fn start(
             session_id,
             runtime_path.to_path_buf(),
             allowed_breakpoints,
+            captured_epoch,
+            my_gen,
         ),
         _ => Ok(start_failure("unsupported")),
     }
@@ -286,23 +337,97 @@ pub fn stop(window: &WebviewWindow, session_id: &str) -> AppResult<bool> {
     Ok(true)
 }
 
-pub fn stop_window(window_label: &str) -> usize {
-    let removed = {
+fn stop_window_and_advance_gen(window_label: &str) -> (usize, u64) {
+    let (removed, next_gen) = {
         let mut active = sessions().lock();
+        let next_gen = {
+            let mut gens = window_debug_generations().lock();
+            let entry = gens.entry(window_label.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
         let keys = active
             .iter()
             .filter_map(|(key, session)| {
                 (session.window_label == window_label).then_some(key.clone())
             })
             .collect::<Vec<_>>();
-        keys.into_iter()
+        let removed = keys
+            .into_iter()
             .filter_map(|key| active.remove(&key))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (removed, next_gen)
     };
     for session in &removed {
         stop_session(session);
     }
-    removed.len()
+    (removed.len(), next_gen)
+}
+
+pub fn stop_window(window_label: &str) -> usize {
+    stop_window_and_advance_gen(window_label).0
+}
+
+fn register_debug_session(
+    session: &Arc<DebugSession>,
+    state: &crate::state::AppState,
+    captured_epoch: u64,
+    my_gen: u64,
+) -> AppResult<()> {
+    let evicted = {
+        let mut active = sessions().lock();
+        if !state.is_window_epoch_current(&session.window_label, captured_epoch) {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed during debug startup",
+            ));
+        }
+        if latest_debug_gen(&session.window_label) != my_gen {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "debug session startup superseded by a newer session",
+            ));
+        }
+        let key = session_key(&session.window_label, &session.id);
+        if active.contains_key(&key) {
+            return Err(AppError::new(
+                codes::SESSION_ALREADY_ACTIVE,
+                "A debug session with this id is already active",
+            ));
+        }
+        let mut evicted = Vec::new();
+        active.retain(|_, existing| {
+            if existing.window_label == session.window_label {
+                evicted.push(existing.clone());
+                false
+            } else {
+                true
+            }
+        });
+        active.insert(key, session.clone());
+        evicted
+    };
+    for previous in &evicted {
+        stop_session(previous);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn insert_test_session(window_label: &str, session_id: &str) {
+    let session = tests::test_debug_session(window_label, session_id);
+    sessions()
+        .lock()
+        .insert(session_key(window_label, session_id), session);
+}
+
+#[cfg(test)]
+pub(crate) fn active_session_count_for_window(window_label: &str) -> usize {
+    sessions()
+        .lock()
+        .values()
+        .filter(|session| session.window_label == window_label)
+        .count()
 }
 
 /// Poll `try_wait` while holding `session.child`. Because termination also
@@ -405,16 +530,13 @@ fn stop_session(session: &DebugSession) {
     }
     let code = terminate_child(session);
     session.child_exit.notify_stopped();
+    session
+        .child_exit
+        .wait_for_readers_drained(READER_JOIN_TIMEOUT);
     emit_exit_once(session, code);
 }
 
-pub fn send_command(
-    window: &WebviewWindow,
-    session_id: &str,
-    command: DebugCommand,
-) -> AppResult<()> {
-    let session = find_session(window.label(), session_id)
-        .ok_or_else(|| AppError::not_found("Debug session was not found"))?;
+fn send_command_to_session(session: &DebugSession, command: DebugCommand) -> AppResult<()> {
     match &session.control {
         DebugControl::Node(sender) => {
             try_send_node_request(sender, NodeRequest::Command(command))?;
@@ -426,26 +548,55 @@ pub fn send_command(
                 DebugCommand::StepInto => "step",
                 DebugCommand::StepOut => "return",
             };
-            parser.lock().last_command = if matches!(command, DebugCommand::Continue) {
+            let next_command = if matches!(command, DebugCommand::Continue) {
                 PdbLastCommand::Continue
             } else {
                 PdbLastCommand::Step
             };
-            write_line(stdin, value)?;
+            let cancelled_eval = {
+                let mut parser = parser.lock();
+                let cancelled = parser.pending_eval.take();
+                parser.last_command = next_command;
+                cancelled
+            };
+            if let Some(eval_id) = cancelled_eval {
+                emit_event(
+                    session,
+                    json!({
+                        "event": "eval-result",
+                        "id": eval_id,
+                        "error": "Debug evaluation cancelled",
+                    }),
+                );
+            }
+            emit_event(session, json!({ "event": "resumed" }));
+            if let Err(error) = write_line(stdin, value) {
+                log::warn!(
+                    "failed to write python debug command '{value}' for session {}: {error}",
+                    session.id
+                );
+                let mut parser = parser.lock();
+                if parser.last_command == next_command {
+                    parser.last_command = PdbLastCommand::None;
+                }
+                return Err(error);
+            }
         }
-    }
-    if matches!(session.control, DebugControl::Python { .. }) {
-        emit_event(&session, json!({ "event": "resumed" }));
     }
     Ok(())
 }
 
-pub fn evaluate(
+pub fn send_command(
     window: &WebviewWindow,
     session_id: &str,
-    expression: String,
-    id: String,
+    command: DebugCommand,
 ) -> AppResult<()> {
+    let session = find_session(window.label(), session_id)
+        .ok_or_else(|| AppError::not_found("Debug session was not found"))?;
+    send_command_to_session(&session, command)
+}
+
+fn evaluate_in_session(session: &DebugSession, expression: String, id: String) -> AppResult<()> {
     let expression = expression.trim().to_owned();
     if expression.is_empty()
         || expression.len() > 16 * 1024
@@ -458,26 +609,52 @@ pub fn evaluate(
     if id.is_empty() || id.len() > 128 {
         return Err(AppError::invalid("Invalid evaluation id"));
     }
-    let session = find_session(window.label(), session_id)
-        .ok_or_else(|| AppError::not_found("Debug session was not found"))?;
     match &session.control {
         DebugControl::Node(sender) => {
             try_send_node_request(sender, NodeRequest::Evaluate { expression, id })
         }
         DebugControl::Python { stdin, parser } => {
-            let mut parser = parser.lock();
-            if parser.pending_eval.is_some() {
-                return Err(AppError::new(
-                    codes::DEBUGGER_BUSY,
-                    "A Python evaluation is already pending",
-                ));
+            let previous_last_command = {
+                let mut parser = parser.lock();
+                if parser.pending_eval.is_some() {
+                    return Err(AppError::new(
+                        codes::DEBUGGER_BUSY,
+                        "A Python evaluation is already pending",
+                    ));
+                }
+                let previous = parser.last_command;
+                parser.last_command = PdbLastCommand::Eval;
+                parser.pending_eval = Some(id.clone());
+                previous
+            };
+            if let Err(error) = write_line(stdin, &format!("p {expression}")) {
+                log::warn!(
+                    "failed to write python debug evaluation '{id}' for session {}: {error}",
+                    session.id
+                );
+                let mut parser = parser.lock();
+                if parser.pending_eval.as_deref() == Some(id.as_str()) {
+                    parser.pending_eval = None;
+                }
+                if parser.last_command == PdbLastCommand::Eval {
+                    parser.last_command = previous_last_command;
+                }
+                return Err(error);
             }
-            parser.last_command = PdbLastCommand::Eval;
-            parser.pending_eval = Some(id);
-            drop(parser);
-            write_line(stdin, &format!("p {expression}"))
+            Ok(())
         }
     }
+}
+
+pub fn evaluate(
+    window: &WebviewWindow,
+    session_id: &str,
+    expression: String,
+    id: String,
+) -> AppResult<()> {
+    let session = find_session(window.label(), session_id)
+        .ok_or_else(|| AppError::not_found("Debug session was not found"))?;
+    evaluate_in_session(&session, expression, id)
 }
 
 fn find_session(window_label: &str, session_id: &str) -> Option<Arc<DebugSession>> {

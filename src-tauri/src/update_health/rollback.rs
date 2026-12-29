@@ -9,7 +9,7 @@ pub(super) fn finalize_healthy(
     state.stage = HealthStage::Finalized;
     state.error = None;
     commit_state(state_path, &mut state, guardian_secret)?;
-    remove_path_logged(&state.backup_path);
+    remove_path_logged(backup_cleanup_target(&state.backup_path));
     Ok(())
 }
 
@@ -252,7 +252,7 @@ pub(super) fn clean_terminal_transaction(paths: &HealthPaths) -> AppResult<()> {
         let guardian_secret = read_guardian_secret(paths)?;
         verify_state_auth(&state, &guardian_secret)?;
         validate_storage_scope(&paths.state, &state)?;
-        remove_path(&state.backup_path)?;
+        remove_path(backup_cleanup_target(&state.backup_path))?;
         remove_path(&state.guardian_path)?;
         remove_path(&paths.state)?;
         remove_path(&paths.secret)?;
