@@ -1,13 +1,15 @@
 import { confirmDialog, desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import * as monaco from 'monaco-editor'
+import * as monaco from '../utils/monaco-core'
 import { Bug, ChevronRight, CornerDownRight, CornerUpLeft, FileCode2, MessageSquareCode, MousePointer2, Play, RotateCcw, Send, Square, StepForward, Terminal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { getCodeLanguage } from '@/lib/code-languages'
 import { openAgentAssistant } from '@/lib/code-editor-events'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -24,14 +26,21 @@ import './code-debug.css'
 import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
 import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
-import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import {
+  checkSaveConflict,
+  isFileConflictError,
+  readFileBaselineStat,
+  resolveFileConflictChoice,
+  toSaveBaseline,
+  type FileBaselineStat,
+} from '../utils/save-conflict'
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { invokeOfficeAction } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
-import { evictCachedCodeModel, isValidUtf8Bytes, useMonacoDocument } from './use-monaco-document'
+import { evictCachedCodeModel, isValidUtf8Bytes, readMonacoAlternativeVersionId, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
 import { createCodePrintController } from '../code-print'
 
@@ -65,6 +74,7 @@ interface CodeEditorProps {
   filePath: string
   onReady: () => void
   onDirty: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (save: (() => Promise<void>) | null) => void
   onRegisterPrint?: (print: (() => void) | null) => void
@@ -77,6 +87,7 @@ export function CodeEditor({
   filePath,
   onReady,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   onRegisterPrint,
@@ -91,6 +102,7 @@ export function CodeEditor({
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelRef = useRef<monaco.editor.ITextModel | null>(null)
   const onDirtyRef = useRef(onDirty)
+  const onDirtyChangeRef = useRef(onDirtyChange)
   const onReadyRef = useRef(onReady)
   const onShellNextTabRef = useRef(onShellNextTab)
   const onShellPreviousTabRef = useRef(onShellPreviousTab)
@@ -100,11 +112,13 @@ export function CodeEditor({
   // switch/unmount cannot mark the wrong document clean.
   const filePathRef = useRef(filePath)
   const unmountedRef = useRef(false)
+  const runRequestSeqRef = useRef(0)
   // True when the loaded bytes are not valid UTF-8; we then refuse to overwrite
   // (re-encoding as UTF-8 would irreversibly corrupt the file).
   const nonUtf8Ref = useRef(false)
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const suppressDirtyRef = useRef(false)
+  const savedAlternativeVersionIdRef = useRef<number | null>(null)
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -130,6 +144,7 @@ export function CodeEditor({
   const pendingNavigation = usePanelStore((s) => s.pendingNavigation)
 
   onDirtyRef.current = onDirty
+  onDirtyChangeRef.current = onDirtyChange
   onReadyRef.current = onReady
   onShellNextTabRef.current = onShellNextTab
   onShellPreviousTabRef.current = onShellPreviousTab
@@ -183,6 +198,11 @@ export function CodeEditor({
 
   useEffect(() => {
     setFontSize(CODE_FONT_SIZE_DEFAULT)
+    runRequestSeqRef.current += 1
+    setIsRunning(false)
+    return () => {
+      runRequestSeqRef.current += 1
+    }
   }, [filePath])
 
   useEffect(() => {
@@ -212,6 +232,29 @@ export function CodeEditor({
 
       let writePath = targetPath
       let cancelledSaveAs = false
+      const reloadCodeFromDisk = async (): Promise<void> => {
+        invalidatePreparedFileCache(targetPath)
+        evictCachedCodeModel(targetPath)
+        const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
+        const bytes = await readFileBytes(targetPath)
+        const nextStat = await statPromise
+        if (!isStillCurrent()) {
+          return
+        }
+        const nextNonUtf8 = !isValidUtf8Bytes(bytes)
+        const nextText = decodeSource(bytes)
+        nonUtf8Ref.current = nextNonUtf8
+        baselineStatRef.current = nextStat
+        suppressDirtyRef.current = true
+        try {
+          model.setValue(nextText)
+        } finally {
+          suppressDirtyRef.current = false
+        }
+        savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
+        documentBridge.setPlainText(nextText, targetPath, 'system')
+        onSaveSuccess()
+      }
       try {
         if (targetPath) {
           const decision = await checkSaveConflict({
@@ -223,24 +266,7 @@ export function CodeEditor({
           })
           if (!isStillCurrent()) return
           if (decision === 'reload') {
-            invalidatePreparedFileCache(targetPath)
-            evictCachedCodeModel(targetPath)
-            const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
-            const bytes = await readFileBytes(targetPath)
-            const nextStat = await statPromise
-            if (!isStillCurrent()) return
-            const nextNonUtf8 = !isValidUtf8Bytes(bytes)
-            const nextText = decodeSource(bytes)
-            nonUtf8Ref.current = nextNonUtf8
-            baselineStatRef.current = nextStat
-            suppressDirtyRef.current = true
-            try {
-              model.setValue(nextText)
-            } finally {
-              suppressDirtyRef.current = false
-            }
-            documentBridge.setPlainText(nextText, targetPath, 'system')
-            onSaveSuccess()
+            await reloadCodeFromDisk()
             return
           }
           if (decision === 'save-as') {
@@ -255,7 +281,49 @@ export function CodeEditor({
         }
 
         const savedValue = model.getValue()
-        await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+        const savedVersionId = readMonacoAlternativeVersionId(model)
+        const expectedBaseline = isSamePath(writePath, targetPath)
+          ? toSaveBaseline(baselineStatRef.current)
+          : undefined
+        try {
+          await desktopApi.documents.saveText(
+            writePath,
+            savedValue,
+            'utf-8',
+            expectedBaseline ? { expectedBaseline } : undefined,
+          )
+        } catch (error) {
+          if (!isFileConflictError(error) || !isSamePath(writePath, targetPath)) {
+            throw error
+          }
+          const choice = await resolveFileConflictChoice({
+            fileName: baseName(targetPath),
+            filePath: targetPath,
+            confirm: (message) => confirmDialog(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          if (!isStillCurrent()) {
+            return
+          }
+          if (choice === 'overwrite') {
+            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8', { forceOverwrite: true })
+          } else if (choice === 'reload') {
+            await reloadCodeFromDisk()
+            return
+          } else if (choice === 'save-as') {
+            const defaultName = baseName(targetPath) || 'file.txt'
+            const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
+            if (!selected || !isStillCurrent()) {
+              cancelledSaveAs = true
+              throw new Error(t('errors.cancelled'))
+            }
+            writePath = selected
+            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+          } else {
+            cancelledSaveAs = true
+            throw new Error(t('errors.cancelled'))
+          }
+        }
         invalidatePreparedFileCache(writePath)
         const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
@@ -266,11 +334,13 @@ export function CodeEditor({
         if (modelRef.current !== model || model.getValue() !== savedValue) {
           if (!isSaveAs) {
             baselineStatRef.current = nextBaseline
+            savedAlternativeVersionIdRef.current = savedVersionId
           }
           onDirtyRef.current()
           return
         }
         baselineStatRef.current = nextBaseline
+        savedAlternativeVersionIdRef.current = savedVersionId
         if (isSaveAs) {
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
@@ -308,24 +378,40 @@ export function CodeEditor({
         const defaultName = baseName(requestedPath) || 'file.txt'
         const selected = await selectGuardedSaveAsPath(defaultName, requestedPath)
         if (!selected || !isStillCurrent()) {
+          if (selected && !isSamePath(selected, requestedPath) && !isSamePath(filePathRef.current, selected)) {
+            releaseDocumentGrant(selected)
+          }
           throw new Error(t('errors.cancelled'))
         }
         const writePath = selected
         const savedValue = model.getValue()
+        const savedVersionId = readMonacoAlternativeVersionId(model)
         await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
         invalidatePreparedFileCache(writePath)
         const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
-        if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
-        baselineStatRef.current = nextBaseline
-        if (!isSamePath(writePath, requestedPath)) {
-          onSaveSuccess(writePath)
-          setCurrentFile(writePath, baseName(writePath))
-          if (modelRef.current !== model || model.getValue() !== savedValue) {
-            onDirtyRef.current()
+        const isDifferentPath = !isSamePath(writePath, requestedPath)
+        if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) {
+          if (isDifferentPath && !isSamePath(filePathRef.current, writePath)) {
+            releaseDocumentGrant(writePath)
           }
           return
         }
+        if (isDifferentPath) {
+          if (modelRef.current !== model || model.getValue() !== savedValue) {
+            onDirtyRef.current()
+            releaseDocumentGrant(writePath)
+            setStatus(t('codeEditor.saveAsKeptEdits', { name: baseName(writePath) }))
+            return
+          }
+          baselineStatRef.current = nextBaseline
+          savedAlternativeVersionIdRef.current = savedVersionId
+          onSaveSuccess(writePath)
+          setCurrentFile(writePath, baseName(writePath))
+          return
+        }
+        baselineStatRef.current = nextBaseline
+        savedAlternativeVersionIdRef.current = savedVersionId
         if (modelRef.current !== model || model.getValue() !== savedValue) {
           onDirtyRef.current()
           return
@@ -564,10 +650,22 @@ export function CodeEditor({
 
   const runCode = useCallback(async () => {
     if (isRunning || useDebugStore.getState().status !== 'idle') return
+    const reqSeq = ++runRequestSeqRef.current
+    const isStaleRun = () => (
+      unmountedRef.current
+      || runRequestSeqRef.current !== reqSeq
+      || !isSamePath(filePathRef.current, filePath)
+    )
     setIsRunning(true)
     try {
       await saveCurrent()
+      if (isStaleRun()) {
+        return
+      }
       const result = await desktopApi.process.runCode(filePath)
+      if (isStaleRun()) {
+        return
+      }
       const lines = [
         result.command ? `> ${result.command}` : '',
         result.stdout,
@@ -598,6 +696,9 @@ export function CodeEditor({
         duration: result.durationMs,
       }))
     } catch (error) {
+      if (isStaleRun()) {
+        return
+      }
       const text = errorMessage(error)
       // wps_10 D2: the raw backend message (paths, executable names, stderr
       // fragments) goes only into the output panel, which is the diagnostic
@@ -611,7 +712,9 @@ export function CodeEditor({
       })
       setStatus(t('codeEditor.runFailed'))
     } finally {
-      setIsRunning(false)
+      if (!isStaleRun()) {
+        setIsRunning(false)
+      }
     }
   }, [filePath, isRunning, saveCurrent, t])
 
@@ -819,8 +922,8 @@ export function CodeEditor({
 
   useMonacoDocument({
     editorHostRef, language, unmountedRef, filePath, modelRef, setLoadState, nonUtf8Ref,
-    baselineStatRef, suppressDirtyRef, editorRef,
-    decorationsRef, onDirtyRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
+    baselineStatRef, suppressDirtyRef, savedAlternativeVersionIdRef, editorRef,
+    decorationsRef, onDirtyRef, onDirtyChangeRef, setCursor, setContextMenu, debuggable, saveCurrentRef, printCurrentRef,
     onShellNextTabRef, onShellPreviousTabRef, onShellCloseTabRef, executeCommandRef, toggleDebugRef,
     stopDebugRef, restartDebugRef, debugCommandRef, onReadyRef, fontSize, changeFontSize
   })
@@ -876,6 +979,15 @@ export function CodeEditor({
     return () => observer.disconnect()
   }, [])
 
+  const scheduleEditorFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (hasOpenModalDialog()) return
+      const domNode = editorRef.current?.getDomNode?.()
+      if (domNode && !domNode.isConnected) return
+      editorRef.current?.focus()
+    })
+  }, [])
+
   useEffect(() => {
     if (!contextMenu) return
     const close = (event: MouseEvent) => {
@@ -889,6 +1001,7 @@ export function CodeEditor({
       event.preventDefault()
       event.stopPropagation()
       setContextMenu(null)
+      scheduleEditorFocus()
     }
     const closeOnScroll = (event: Event) => {
       const target = event.target
@@ -912,7 +1025,7 @@ export function CodeEditor({
       window.removeEventListener('blur', closeImmediately)
       scrollDisposable?.dispose()
     }
-  }, [contextMenu])
+  }, [contextMenu, scheduleEditorFocus])
 
   const submitInlineChat = () => {
     const instruction = inlineInstruction.trim()
@@ -1181,14 +1294,29 @@ export function CodeEditor({
                       event.preventDefault()
                       submitInlineChat()
                     }
-                    if (event.key === 'Escape') setInlineChatOpen(false)
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setInlineChatOpen(false)
+                      scheduleEditorFocus()
+                    }
                   }}
                 />
                 <Button type="button" size="sm" className="h-8 gap-1" onClick={submitInlineChat} disabled={!inlineInstruction.trim()}>
                   <Send className="h-3.5 w-3.5" />
                   {t('codeEditor.sendToChat')}
                 </Button>
-                <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => setInlineChatOpen(false)} aria-label={t('codeEditor.cancel')}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  onClick={() => {
+                    setInlineChatOpen(false)
+                    scheduleEditorFocus()
+                  }}
+                  aria-label={t('codeEditor.cancel')}
+                >
                   <X className="h-4 w-4" />
                 </Button>
               </div>
