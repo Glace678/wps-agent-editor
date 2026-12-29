@@ -288,6 +288,7 @@ test('Word agent ops protect atom/inline obstacles, detect SuperDoc headings/lis
     try {
       const initialRead = await documentBridge.execute({
         action: 'readDocument',
+        includeBlocksMetadata: true,
         runId,
       }) as Record<string, unknown>
 

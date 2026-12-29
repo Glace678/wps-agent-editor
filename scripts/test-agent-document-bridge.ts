@@ -3,20 +3,44 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
   documentBridge,
+  setDocumentBridgeModuleLoadersForTesting,
   type CodeEditorAdapter,
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
 import {
   classifyExcelWriteValue,
+  clearExcelWorkbookIndexCache,
+  EXCEL_SLICE_SAFE_BYTES,
+  excelWorkbookIndexCache,
   isExcelWorkbookEditingCell,
+  parseRangeRef,
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
-import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
+import {
+  AGENT_EDIT_META_KEY,
+  buildWordStructureIndex,
+  wordStructureIndexCache,
+} from '../src/lightweight-office/agent/word-document-ops'
+import {
+  applyProseMirrorLocateDecoration,
+  clearProseMirrorLocateDecoration,
+} from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
-import { createAgentCommandHandler } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createAgentCommandHandler,
+  createExecutionLedger,
+  recordLedgerEntry,
+  rollbackLedgerFile,
+} from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createReadonlyDocumentLocator,
+  readonlyDocumentLocator,
+} from '../src/lightweight-office/agent/readonly-locator'
+import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
+import { useFileSessionStore } from '../src/stores/file-session.store'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
@@ -28,8 +52,11 @@ import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
+  PDF_SLICE_SAFE_BYTES,
   remapPdfLineSpans,
+  utf8ByteLength,
   type PdfBodyDraftGuardEntry,
+  type PdfCachedExtractEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
 import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
@@ -3145,11 +3172,13 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
       ready?: boolean
       bodyText?: string
       failUndo?: boolean
+      failReplaceOnCall?: number
     } = {}) => {
       let annotations: PdfTextAnnotationRecord[] = []
       let bodyText = config.bodyText ?? 'Original PDF body text'
       const undoStack: Array<{ annotations: PdfTextAnnotationRecord[]; bodyText: string }> = []
       let undoCalls = 0
+      let replaceBodyCalls = 0
       const forcedRerenderRef = { current: new Set<number>() }
       const bodyEditedPagesRef = { current: new Set<number>() }
       const textLayersRef = { current: new Map<number, PdfTextLayer>() }
@@ -3183,6 +3212,10 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
         }),
         invalidateTextLayer: () => {},
         replaceBodyText: async (_pageIndex: number, _rect: unknown, record: PdfTextAnnotationRecord) => {
+          replaceBodyCalls += 1
+          if (config.failReplaceOnCall !== undefined && replaceBodyCalls === config.failReplaceOnCall) {
+            throw new Error('SIMULATED_WORKER_STEP_FAILURE')
+          }
           undoStack.push({ annotations: [...annotations], bodyText })
           bodyText = record.text
           return makeMutationResult()
@@ -3278,14 +3311,14 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.match(unreadyRes.error ?? '', /not ready/)
     assert.deepEqual(unreadyRes.results, [])
 
-    // (b) R4 scenario on PDF: step 1 insert_text('STEP1_NOTE'), step 2 replace_text misses -> rolled back cleanly.
-    const pdfR4 = createPdfHarness()
+    // (b) R4 scenario on PDF: step 1 insert_text('STEP1_NOTE'), step 2 runtime worker failure -> rolled back cleanly.
+    const pdfR4 = createPdfHarness({ failReplaceOnCall: 1 })
     documentBridge.setPdfAdapter(pdfR4.adapter, 'r4.pdf')
     const pdfR4Res = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'insert_text', args: { text: 'STEP1_NOTE', position: 'end' } },
-        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PDF_TEXT', replace: 'X' } },
+        { tool: 'replace_text', args: { search: 'Original PDF body text', replace: 'X' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number }
     assert.equal(pdfR4Res.success, false)
@@ -3298,13 +3331,13 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(documentBridge.getState().revision, 0)
 
     // (c) Body-page PDF rollback refreshes mutated body page 0.
-    const pdfBody = createPdfHarness({ bodyText: 'Contract Alpha clause' })
+    const pdfBody = createPdfHarness({ bodyText: 'Contract Alpha clause', failReplaceOnCall: 2 })
     documentBridge.setPdfAdapter(pdfBody.adapter, 'body.pdf')
     const pdfBodyRes = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'replace_text', args: { search: 'Alpha', replace: 'Beta' } },
-        { tool: 'replace_text', args: { search: 'MISSING_CLAUSE', replace: 'X' } },
+        { tool: 'replace_text', args: { search: 'clause', replace: 'section' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
     assert.equal(pdfBodyRes.success, false)
@@ -3316,13 +3349,13 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(documentBridge.getState().revision, 0)
 
     // (d) Degraded PDF worker fallback when client.undo() throws.
-    const pdfDegraded = createPdfHarness({ failUndo: true })
+    const pdfDegraded = createPdfHarness({ failUndo: true, failReplaceOnCall: 1 })
     documentBridge.setPdfAdapter(pdfDegraded.adapter, 'degraded.pdf')
     const pdfDegradedRes = await documentBridge.execute({
       action: 'batchEdits',
       edits: [
         { tool: 'insert_text', args: { text: 'STUCK_PDF_NOTE', position: 'end' } },
-        { tool: 'replace_text', args: { search: 'NON_EXISTENT_PDF_TEXT', replace: 'X' } },
+        { tool: 'replace_text', args: { search: 'Original PDF body text', replace: 'X' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
     assert.equal(pdfDegradedRes.success, false)
@@ -3370,6 +3403,7 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
         return { annotations: [], canUndo: remainingUndoable > 0, canRedo: true, dirty: true }
       },
     } as unknown as MuPdfWorkerClient
+    let lifecycleUpsertCount = 0
     const lifecycleAdapter = createPdfBridgeAdapter(() => ({
       filePath: 'empty-undo.pdf',
       pages: [{ index: 0, width: 612, height: 792 }],
@@ -3390,6 +3424,10 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
       eligibleFontFaces: [lifecycleFace],
       selectFontFace: () => lifecycleFace,
       upsertText: async () => {
+        lifecycleUpsertCount += 1
+        if (lifecycleUpsertCount === 2) {
+          throw new Error('SIMULATED_SECOND_STEP_FAILURE')
+        }
         lifecycleEvents.push('upsertText')
         return { annotations: [], canUndo: false, canRedo: false, dirty: true }
       },
@@ -3400,7 +3438,7 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
       action: 'batchEdits',
       edits: [
         { tool: 'insert_text', args: { text: 'NOTE_A', position: 'end' } },
-        { tool: 'replace_text', args: { search: 'MISSING_TEXT', replace: 'X' } },
+        { tool: 'insert_text', args: { text: 'NOTE_B', position: 'end' } },
       ],
     }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
     assert.equal(emptyUndoRes.success, false)
@@ -7095,10 +7133,2368 @@ async function verifyCase05And06RollbackHistoryIsolation(): Promise<void> {
   }
 }
 
+async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
+  const totalPages = 120
+  const pages = Array.from({ length: totalPages }, (_, index) => ({
+    index,
+    width: 612,
+    height: 792,
+  }))
+  const perPageBody = (pageNum: number): string => {
+    const repeated = `Section ${pageNum} analysis paragraph with deterministic content for budget testing. `.repeat(60)
+    return `Page ${pageNum} Heading\n${repeated}\nMARKER_PAGE_${pageNum}_END`
+  }
+
+  const extractCalls: Array<{ startPage?: number; endPage?: number; search?: string }> = []
+  let outlineCalls = 0
+  const searchCalls: Array<{ query: string; startPage?: number; endPage?: number }> = []
+  const locatedRegions: Array<{ page: number; bbox?: PdfNormalizedRect; rects?: PdfNormalizedRect[] }> = []
+
+  const mockOutline = [
+    {
+      title: 'Chapter 1: Overview',
+      pageIndex: 0,
+      children: [{ title: '1.1 Executive Summary', pageIndex: 1, children: [] }],
+    },
+    {
+      title: 'Chapter 9: Deep Dive',
+      pageIndex: 90,
+      children: [{ title: '9.7 Critical Clause', pageIndex: 96, children: [] }],
+    },
+  ]
+
+  const mockClient = {
+    async extractText(options?: { startPage?: number; endPage?: number; search?: string }): Promise<string> {
+      extractCalls.push({ ...options })
+      const start = Math.max(1, options?.startPage ?? 1)
+      const end = Math.min(totalPages, options?.endPage ?? totalPages)
+      const sections: string[] = []
+      for (let p = start; p <= end; p += 1) {
+        sections.push(`--- Page ${p} / ${totalPages} ---\n${perPageBody(p)}`)
+      }
+      return `[PDF Document: pages ${start}-${end} of ${totalPages}]\n\n${sections.join('\n\n')}`
+    },
+    async loadOutline() {
+      outlineCalls += 1
+      return mockOutline
+    },
+    async searchText(query: string, options?: { startPage?: number; endPage?: number; maxHits?: number }) {
+      searchCalls.push({ query, startPage: options?.startPage, endPage: options?.endPage })
+      if (query === 'MARKER_PAGE_97_END' && (!options?.startPage || (options.startPage <= 97 && (options.endPage ?? totalPages) >= 97))) {
+        return {
+          query,
+          matches: [
+            {
+              pageIndex: 96,
+              rects: [{ x: 0.12, y: 0.64, width: 0.31, height: 0.03 }],
+            },
+          ],
+          truncated: false,
+          hasSelectableText: true,
+        }
+      }
+      return {
+        query,
+        matches: [],
+        truncated: false,
+        hasSelectableText: true,
+      }
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const editEpochRef = { current: 1 }
+  const cachedExtractRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const adapter = createPdfBridgeAdapter(
+    () => ({
+      filePath: 'large-120-pages.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef: { current: mockClient },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+      locateRegion: (target) => {
+        locatedRegions.push(target)
+      },
+    }),
+    cachedExtractRef,
+  )
+
+  documentBridge.setPdfAdapter(adapter, 'large-120-pages.pdf')
+
+  // 1. Default read of 120-page PDF stays strictly <= 160 KiB, returns outline summary,
+  //    complete pages (no mid-page silent slicing), and explicit nextSuggestedRange + docVersion.
+  const defaultRead = await documentBridge.execute({ action: 'readDocument' }) as {
+    success: boolean
+    content: string
+    truncated: boolean
+    returnedPageRange: [number, number]
+    totalPages: number
+    nextSuggestedRange: [number, number]
+    outline: Array<{ title: string; page: number | null }>
+    docVersion: string
+  }
+  assert.equal(defaultRead.success, true)
+  assert.equal(defaultRead.truncated, true)
+  assert.equal(defaultRead.totalPages, 120)
+  assert.equal(defaultRead.returnedPageRange[0], 1)
+  assert.ok(defaultRead.returnedPageRange[1] >= 1 && defaultRead.returnedPageRange[1] <= 10)
+  const returnedEnd = defaultRead.returnedPageRange[1]
+  assert.deepEqual(defaultRead.nextSuggestedRange, [returnedEnd + 1, Math.min(120, returnedEnd + 10)])
+  assert.ok(Array.isArray(defaultRead.outline) && defaultRead.outline.length === 2)
+  assert.equal(defaultRead.outline[0].page, 1)
+  assert.equal(defaultRead.outline[1].page, 91)
+  assert.ok(defaultRead.content.includes('[PDF Outline]'))
+  assert.ok(defaultRead.content.includes(`MARKER_PAGE_${returnedEnd}_END`), 'returned pages must not be sliced mid-page')
+  assert.ok(utf8ByteLength(JSON.stringify(defaultRead)) <= PDF_SLICE_SAFE_BYTES, 'serialized JSON payload must stay within 160 KiB safe budget')
+  assert.ok(outlineCalls >= 1)
+  const initialDocVersion = defaultRead.docVersion
+  assert.ok(initialDocVersion.length > 0)
+
+  // 2. Ranged query startPage=91, endPage=100 populates page-level cache; second query hits cache
+  //    with 0 additional extractText calls; incrementing editEpochRef immediately invalidates cache.
+  const callsBeforeRange = extractCalls.length
+  const rangeFirst = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+  }) as {
+    success: boolean
+    content: string
+    returnedPageRange: [number, number]
+    truncated: boolean
+    docVersion: string
+  }
+  assert.equal(rangeFirst.success, true)
+  assert.deepEqual(rangeFirst.returnedPageRange, [91, 100])
+  assert.equal(rangeFirst.truncated, false)
+  assert.ok(rangeFirst.content.includes('MARKER_PAGE_97_END'))
+  assert.equal(extractCalls.length, callsBeforeRange + 1)
+
+  const rangeSecond = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+  }) as { success: boolean; content: string }
+  assert.equal(rangeSecond.success, true)
+  assert.equal(extractCalls.length, callsBeforeRange + 1, 'second query for pages 91-100 must hit page-level cache')
+
+  editEpochRef.current += 1
+  const rangeAfterEdit = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+  }) as { success: boolean; docVersion: string }
+  assert.equal(rangeAfterEdit.success, true)
+  assert.equal(extractCalls.length, callsBeforeRange + 2, 'incrementing editEpochRef must invalidate page-level cache')
+  assert.notEqual(rangeAfterEdit.docVersion, initialDocVersion)
+  const updatedDocVersion = rangeAfterEdit.docVersion
+
+  // Out-of-bounds page and 0-hit search return structured NOT_FOUND without fabricating success.
+  const outOfBoundsRead = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 121,
+    endPage: 125,
+  }) as { success: boolean; code?: string }
+  assert.equal(outOfBoundsRead.success, false)
+  assert.equal(outOfBoundsRead.code, 'NOT_FOUND')
+
+  const zeroHitSearch = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 91,
+    endPage: 100,
+    search: 'NON_EXISTENT_PHRASE_XYZ',
+  }) as { success: boolean; code?: string }
+  assert.equal(zeroHitSearch.success, false)
+  assert.equal(zeroHitSearch.code, 'NOT_FOUND')
+
+  // 3. getOutline, searchMatches, and locateDetailed/locate on page 97 with bbox/searchText + boundary checks.
+  const outlineNodes = await adapter.getOutline!()
+  assert.equal(outlineNodes.length, 2)
+  assert.equal(outlineNodes[1].children[0].page, 97)
+
+  const matches = await adapter.searchMatches!('MARKER_PAGE_97_END', { startPage: 91, endPage: 100 })
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0].page, 97)
+  assert.deepEqual(matches[0].bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.ok(matches[0].snippet.includes('MARKER_PAGE_97_END'))
+
+  const cursorEvents: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+    if (event.type === 'cursor-moved') {
+      cursorEvents.push(event)
+    }
+  })
+
+  const bboxLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 97 },
+    bbox: { x: 0.12, y: 0.64, width: 0.31, height: 0.03 },
+    docVersion: updatedDocVersion,
+  })
+  assert.equal(bboxLocate.ok, true)
+  assert.equal(bboxLocate.page, 97)
+  assert.deepEqual(bboxLocate.bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.equal(locatedRegions.length, 1)
+  assert.equal(locatedRegions[0].page, 97)
+  assert.deepEqual(locatedRegions[0].bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.equal(cursorEvents.length, 1)
+  assert.deepEqual(cursorEvents[0].bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+
+  const searchLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 97 },
+    searchText: 'MARKER_PAGE_97_END',
+    docVersion: updatedDocVersion,
+  })
+  assert.equal(searchLocate.ok, true)
+  assert.equal(searchLocate.page, 97)
+  assert.deepEqual(searchLocate.bbox, { x: 0.12, y: 0.64, width: 0.31, height: 0.03 })
+  assert.equal(locatedRegions.length, 2)
+  assert.ok(searchCalls.some((c) => c.query === 'MARKER_PAGE_97_END' && c.startPage === 97 && c.endPage === 97))
+
+  const outOfBoundsLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 121 },
+    docVersion: updatedDocVersion,
+  })
+  assert.equal(outOfBoundsLocate.ok, false)
+  assert.equal(outOfBoundsLocate.code, 'NOT_FOUND')
+
+  const staleVersionLocate = await documentBridge.locateDetailed({
+    filePath: 'large-120-pages.pdf',
+    engine: 'pdf',
+    position: { page: 97 },
+    bbox: { x: 0.12, y: 0.64, width: 0.31, height: 0.03 },
+    docVersion: initialDocVersion,
+  })
+  assert.equal(staleVersionLocate.ok, false)
+  assert.equal(staleVersionLocate.code, 'STALE_VERSION')
+  assert.equal(locatedRegions.length, 2, 'stale locate must not trigger region scroll/highlight')
+
+  unsubscribe()
+  documentBridge.clear()
+}
+
+async function verifyWordStructureCacheAndDuplicateParagraphLocate(): Promise<void> {
+  interface TestTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface TestBlockNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: Array<TestTextNode | TestBlockNode>
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: TestTextNode | TestBlockNode, offset: number, idx: number) => void) => void
+  }
+  const mkText = (text: string): TestTextNode => ({
+    isText: true,
+    text,
+    marks: [],
+    nodeSize: text.length,
+  })
+  const mkNode = (
+    name: string,
+    children: Array<TestTextNode | TestBlockNode>,
+    attrs?: Record<string, unknown>,
+    isTextblock = false,
+  ): TestBlockNode => {
+    const inner = children.reduce((acc, c) => acc + c.nodeSize, 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: inner + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i += 1) {
+          fn(this.children[i]!, offset, i)
+          offset += this.children[i]!.nodeSize
+        }
+      },
+    }
+  }
+  const mkDoc = (nodes: TestBlockNode[]) => {
+    const size = nodes.reduce((acc, n) => acc + n.nodeSize, 0)
+    return {
+      childCount: nodes.length,
+      content: { size },
+      textContent: '',
+      forEach(fn: (child: TestBlockNode, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < nodes.length; i += 1) {
+          fn(nodes[i]!, offset, i)
+          offset += nodes[i]!.nodeSize
+        }
+      },
+    }
+  }
+
+  // Build a 732-block Word document with 6 identical duplicate paragraphs,
+  // including the 1st at P96 and the 5th at P584 (split across multiple runs).
+  const duplicateSlots = new Set([96, 196, 312, 448, 584, 690])
+  const duplicateText = '本条款适用于所有受监管的数据处理节点，变更前须经安全架构委员会复核。'
+  const buildNodes = (extraIntroParagraphs: number): TestBlockNode[] => {
+    const nodes: TestBlockNode[] = []
+    nodes.push(mkNode('heading', [mkText('第 1 章 总则')], { level: 1 }, true))
+    for (let k = 0; k < extraIntroParagraphs; k += 1) {
+      nodes.push(mkNode('paragraph', [mkText(`新增引言段落 #${k + 1}`)], {}, true))
+    }
+    for (let blockIdx = 2; blockIdx <= 732; blockIdx += 1) {
+      if (blockIdx % 100 === 1) {
+        const ch = Math.floor(blockIdx / 100) + 1
+        nodes.push(mkNode('heading', [mkText(`第 ${ch} 章 专项规范`)], { level: 1 }, true))
+      } else if (duplicateSlots.has(blockIdx)) {
+        // Split across 2 text runs (cross-<span> scenario)
+        nodes.push(
+          mkNode(
+            'paragraph',
+            [
+              mkText('本条款适用于所有受监管的数据处理节点，'),
+              mkText('变更前须经安全架构委员会复核。'),
+            ],
+            {},
+            true,
+          ),
+        )
+      } else {
+        nodes.push(mkNode('paragraph', [mkText(`唯一业务正文块 #${blockIdx}`)], {}, true))
+      }
+    }
+    return nodes
+  }
+
+  const baseDoc = mkDoc(buildNodes(0))
+  const baseIndex = buildWordStructureIndex(baseDoc)
+  const p96 = baseIndex.blocks[95]!
+  const p584 = baseIndex.blocks[583]!
+  assert.equal(p96.blockIndex, 96)
+  assert.equal(p584.blockIndex, 584)
+  assert.equal(p96.text, duplicateText)
+  assert.equal(p584.text, duplicateText)
+  assert.equal(p96.occurrence, 1)
+  assert.equal(p584.occurrence, 5)
+  assert.notEqual(p96.contextHash, p584.contextHash)
+  assert.notEqual(p96.from, p584.from)
+
+  const editor = {
+    state: { doc: baseDoc, selection: { from: 1, to: 1 } },
+    view: {
+      dispatch: () => {
+        throw new Error('locate must never dispatch a ProseMirror transaction')
+      },
+    },
+    commands: {},
+  }
+
+  documentBridge.clear()
+  wordStructureIndexCache.clear()
+  wordStructureIndexCache.resetStats()
+  documentBridge.setWord(
+    { activeEditor: editor } as unknown as Parameters<typeof documentBridge.setWord>[0],
+    '/mock/dup-732.docx',
+  )
+
+  const locateEvents: DocumentEvent[] = []
+  const unsub = documentBridge.subscribeDocumentEvents((ev) => {
+    if (ev.type === 'cursor-moved') {
+      locateEvents.push(ev)
+    }
+  })
+
+  try {
+    const initialRev = documentBridge.getState().revision
+    const initialGen = documentBridge.getDocumentGeneration()
+
+    // 1. Locate 5th duplicate P584 by stableRef -> must hit P584 exact (from, to), NOT P96.
+    const byStableRef = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      docVersion: { filePath: '/mock/dup-732.docx', documentGeneration: initialGen, revision: initialRev },
+      stableRef: {
+        headingPath: p584.headingPath,
+        occurrence: p584.occurrence,
+        contextHash: p584.contextHash,
+      },
+      searchText: '安全架构委员会复核',
+    })
+    assert.equal(byStableRef, true)
+    assert.equal(locateEvents.length, 1)
+    const ev1 = locateEvents[0]!
+    assert.equal(ev1.position?.blockIndex, 584)
+    assert.ok(
+      (ev1.position?.offset ?? 0) >= p584.from && (ev1.position?.offset ?? 0) < p584.to,
+      `expected offset inside P584 [${p584.from}, ${p584.to}], got ${ev1.position?.offset}`,
+    )
+    assert.notEqual(ev1.position?.offset, p96.from, 'must not mis-locate to first duplicate P96')
+    assert.equal(documentBridge.getState().revision, initialRev, 'locate must not bump revision')
+
+    // 2. Locate P584 by blockIndex -> must also hit P584 exact (from, to).
+    const byBlockIndex = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(byBlockIndex, true)
+    assert.equal(locateEvents.length, 2)
+    assert.equal(locateEvents[1]!.position?.offset, p584.from)
+    assert.equal(locateEvents[1]!.position?.endOffset, p584.to)
+
+    // 3. Insert 2 paragraphs in Chapter 1, bump revision via markUserEdit().
+    editor.state.doc = mkDoc(buildNodes(2))
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, initialRev + 1)
+
+    // 3a. Calling locate with old docVersion MUST return STALE_VERSION and emit no event.
+    const staleByVersion = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      docVersion: { filePath: '/mock/dup-732.docx', documentGeneration: initialGen, revision: initialRev },
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(staleByVersion, 'STALE_VERSION')
+    assert.equal(locateEvents.length, 2)
+
+    // 3b. Calling locate with drifted blockIndex 584 (now shifted to 586) MUST return STALE_VERSION.
+    const staleByDrift = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(staleByDrift, 'STALE_VERSION')
+    assert.equal(locateEvents.length, 2)
+
+    // 3c. Calling locate with nonexistent blockIndex returns NOT_FOUND.
+    const missing = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 9999,
+    })
+    assert.equal(missing, 'NOT_FOUND')
+
+    // 4. Read-only ProseMirror decoration helper must use setProps without dispatch.
+    let dispatchCount = 0
+    let activeDecorationsProp: ((state: unknown) => unknown) | undefined
+    const createdDecorations: Array<{ kind: string; from: number; to: number }> = []
+    const fakeDecorationApi = {
+      Decoration: {
+        inline: (from: number, to: number, attrs: Record<string, string>) => {
+          createdDecorations.push({ kind: 'inline', from, to })
+          return { kind: 'inline', from, to, attrs }
+        },
+        node: (from: number, to: number, attrs: Record<string, string>) => {
+          createdDecorations.push({ kind: 'node', from, to })
+          return { kind: 'node', from, to, attrs }
+        },
+      },
+      DecorationSet: {
+        empty: { empty: true },
+        create: (_doc: unknown, decos: unknown[]) => ({ decos }),
+      },
+    }
+    const fakeView = {
+      state: { doc: { content: { size: baseDoc.content.size } } },
+      props: { decorations: undefined as ((state: unknown) => unknown) | undefined },
+      dispatch: () => {
+        dispatchCount += 1
+      },
+      setProps: (props: { decorations?: (state: unknown) => unknown }) => {
+        activeDecorationsProp = props.decorations
+        fakeView.props.decorations = props.decorations
+      },
+    }
+    const appliedInline = applyProseMirrorLocateDecoration(
+      fakeView,
+      { from: p584.from, to: p584.to, blockKind: 'paragraph' },
+      fakeDecorationApi,
+    )
+    assert.equal(appliedInline, true)
+    assert.equal(dispatchCount, 0, 'read-only highlight must never dispatch a ProseMirror transaction')
+    assert.ok(typeof activeDecorationsProp === 'function')
+    activeDecorationsProp!(fakeView.state)
+    assert.deepEqual(createdDecorations[0], { kind: 'inline', from: p584.from, to: p584.to })
+
+    const appliedTable = applyProseMirrorLocateDecoration(
+      fakeView,
+      { from: 100, to: 220, blockKind: 'table' },
+      fakeDecorationApi,
+    )
+    assert.equal(appliedTable, true)
+    activeDecorationsProp!(fakeView.state)
+    assert.deepEqual(createdDecorations[1], { kind: 'node', from: 100, to: 220 })
+
+    clearProseMirrorLocateDecoration(fakeView)
+    assert.equal(activeDecorationsProp, undefined)
+    assert.equal(dispatchCount, 0)
+  } finally {
+    unsub()
+    documentBridge.clear()
+  }
+}
+
+async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void> {
+  clearExcelWorkbookIndexCache()
+  assert.ok(
+    getRegisteredCacheParticipantIds().includes('excelWorkbookIndexCache'),
+    'excelWorkbookIndexCache must register with cache-lifecycle eviction',
+  )
+
+  // Unit-check parseRangeRef
+  const parsedStandard = parseRangeRef('A1845:T1860')
+  assert.deepEqual(parsedStandard, {
+    sheet: undefined,
+    startRow: 1844,
+    endRow: 1859,
+    startCol: 0,
+    endCol: 19,
+    ref: 'A1845:T1860',
+  })
+  const parsedQualified = parseRangeRef("'Q3_Ledger'!$T$1860:$A$1845")
+  assert.deepEqual(parsedQualified, {
+    sheet: 'Q3_Ledger',
+    startRow: 1844,
+    endRow: 1859,
+    startCol: 0,
+    endCol: 19,
+    ref: 'A1845:T1860',
+  })
+  assert.equal(parseRangeRef('not-a-range'), null)
+
+  // 1 & 2. 5-sheet x 2500-row workbook: second read hits ExcelWorkbookIndexCache
+  // without scanning the other 4 sheets; range A1845:T1860 reaches row 1850.
+  const sheetNames = ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q3_Ledger', 'Q4_Ledger']
+  const rowCounts = 2500
+  const colCounts = 20
+  const dataReadCounts = new Map<string, number>()
+
+  const backingMatrices = new Map<string, Array<Array<{ v: string | number; m: string }>>>()
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+    const rows: Array<Array<{ v: string | number; m: string }>> = []
+    const headerRow: Array<{ v: string | number; m: string }> = []
+    for (let c = 0; c < colCounts; c += 1) {
+      headerRow.push({ v: `Col_${c + 1}`, m: `Col_${c + 1}` })
+    }
+    rows.push(headerRow)
+    for (let r = 1; r < rowCounts; r += 1) {
+      const row: Array<{ v: string | number; m: string }> = []
+      for (let c = 0; c < colCounts; c += 1) {
+        if (name === 'Q3_Ledger' && r === 1849 && c === 0) {
+          row.push({ v: 'TARGET-ROW-1850-Q3', m: 'TARGET-ROW-1850-Q3' })
+        } else {
+          const val = `${name}_R${r + 1}_C${c + 1}`
+          row.push({ v: val, m: val })
+        }
+      }
+      rows.push(row)
+    }
+    backingMatrices.set(name, rows)
+  }
+
+  const instrumentedSheets = sheetNames.map((name, idx) => {
+    const sheetObj: Record<string, unknown> = {
+      id: `s_${idx}`,
+      name,
+      status: idx === 0 ? 1 : 0,
+    }
+    Object.defineProperty(sheetObj, 'data', {
+      enumerable: true,
+      get() {
+        dataReadCounts.set(name, (dataReadCounts.get(name) ?? 0) + 1)
+        return backingMatrices.get(name)
+      },
+    })
+    return sheetObj
+  })
+
+  const fiveSheetWorkbook = {
+    getAllSheets: () => instrumentedSheets,
+    getSheet: () => instrumentedSheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const idx = opts?.id ? Number.parseInt(opts.id.replace('s_', ''), 10) : 0
+      const matrix = backingMatrices.get(sheetNames[idx] ?? 'Overview')
+      const cell = matrix?.[r]?.[c]
+      if (!cell) {
+        return null
+      }
+      if (opts?.type === 'm') {
+        return cell.m
+      }
+      return cell.v
+    },
+    setCellValue: (r: number, c: number, value: unknown, opts?: { id?: string }) => {
+      const idx = opts?.id ? Number.parseInt(opts.id.replace('s_', ''), 10) : 0
+      const matrix = backingMatrices.get(sheetNames[idx] ?? 'Overview')
+      if (!matrix) {
+        return
+      }
+      while (matrix.length <= r) {
+        matrix.push([])
+      }
+      matrix[r][c] = { v: String(value), m: String(value) }
+    },
+  }
+
+  documentBridge.setExcel(fiveSheetWorkbook as never, 'multi-sheet-ledger.xlsx')
+  documentBridge.beginRun('excel-cache-run', 'multi-sheet-ledger.xlsx')
+
+  // First read builds workbook metadata cache across all 5 sheets.
+  const firstRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Overview',
+    startRow: 1,
+    endRow: 5,
+  }) as {
+    success: boolean
+    activeSheet: string
+    returnedRange: string
+    totalUsedRange: string
+    docVersion: string
+    sheets: Array<{ name: string; index: number; rowCount: number; colCount: number; headerRowPreview: string[] }>
+  }
+  assert.equal(firstRead.success, true)
+  assert.equal(firstRead.activeSheet, 'Overview')
+  assert.equal(firstRead.returnedRange, 'A1:T5')
+  assert.equal(firstRead.totalUsedRange, 'A1:T2500')
+  assert.equal(firstRead.sheets.length, 5)
+  assert.equal(firstRead.sheets[3].name, 'Q3_Ledger')
+  assert.equal(firstRead.sheets[3].index, 3)
+  assert.equal(firstRead.sheets[3].rowCount, 2500)
+  assert.equal(firstRead.sheets[3].colCount, 20)
+  assert.equal(firstRead.sheets[3].headerRowPreview[0], 'Col_1')
+  assert.ok(excelWorkbookIndexCache.size >= 1)
+
+  // Reset scan counters and read Q3_Ledger A1845:T1860 — must hit cache and NEVER scan the other 4 sheets.
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const secondRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1845:T1860',
+  }) as {
+    success: boolean
+    activeSheet: string
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    docVersion: string
+    truncated: boolean
+  }
+  assert.equal(secondRead.success, true)
+  assert.equal(secondRead.activeSheet, 'Q3_Ledger')
+  assert.equal(secondRead.returnedRange, 'A1845:T1860')
+  assert.equal(secondRead.totalUsedRange, 'A1:T2500')
+  assert.equal(secondRead.truncated, false)
+  assert.match(secondRead.content, /TARGET-ROW-1850-Q3/)
+  assert.equal(dataReadCounts.get('Overview'), 0, 'cached read must not scan Overview')
+  assert.equal(dataReadCounts.get('Q1_Ledger'), 0, 'cached read must not scan Q1_Ledger')
+  assert.equal(dataReadCounts.get('Q2_Ledger'), 0, 'cached read must not scan Q2_Ledger')
+  assert.equal(dataReadCounts.get('Q4_Ledger'), 0, 'cached read must not scan Q4_Ledger')
+  assert.ok((dataReadCounts.get('Q3_Ledger') ?? 0) > 0, 'target sheet Q3_Ledger should be read')
+
+  // Nonexistent sheet and out-of-bounds range must return structured NOT_FOUND (never silent fallback).
+  const missingSheet = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'NonExistentSheet',
+  }) as { success: boolean; code?: string; error?: string }
+  assert.equal(missingSheet.success, false)
+  assert.equal(missingSheet.code, 'NOT_FOUND')
+  assert.match(missingSheet.error ?? '', /NOT_FOUND/)
+  assert.match(missingSheet.error ?? '', /SHEET_NOT_FOUND/)
+
+  const outOfBoundsRange = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A3000:T3010',
+  }) as { success: boolean; code?: string; error?: string; totalUsedRange?: string }
+  assert.equal(outOfBoundsRange.success, false)
+  assert.equal(outOfBoundsRange.code, 'NOT_FOUND')
+  assert.match(outOfBoundsRange.error ?? '', /NOT_FOUND/)
+  assert.equal(outOfBoundsRange.totalUsedRange, 'A1:T2500')
+
+  // 4. Mutating a cell increments revision and immediately invalidates old cache version.
+  const revBeforeMutation = documentBridge.getState().revision
+  const cellWrite = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    ref: 'A2501',
+    value: 'NEW-ROW-2501',
+  }) as { success: boolean; revision: number }
+  assert.equal(cellWrite.success, true)
+  assert.equal(cellWrite.revision, revBeforeMutation + 1)
+
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const postEditRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A2500:B2501',
+  }) as {
+    success: boolean
+    content: string
+    totalUsedRange: string
+    docVersion: string
+  }
+  assert.equal(postEditRead.success, true)
+  assert.equal(postEditRead.totalUsedRange, 'A1:T2501')
+  assert.notEqual(postEditRead.docVersion, secondRead.docVersion)
+  assert.match(postEditRead.content, /NEW-ROW-2501/)
+  // Rebuild occurred after revision bump, so Overview was scanned once to refresh index.
+  assert.ok((dataReadCounts.get('Overview') ?? 0) > 0, 'revision increment must invalidate old cached metadata')
+
+  documentBridge.endRun('excel-cache-run')
+
+  // 3. 40-column x 1000-row wide sheet: protected by 160 KiB byte budget and column window (< 256 KiB JSON).
+  const wideRows = 1000
+  const wideCols = 40
+  const wideData: Array<Array<{ v: string; m: string }>> = []
+  for (let r = 0; r < wideRows; r += 1) {
+    const row: Array<{ v: string; m: string }> = []
+    for (let c = 0; c < wideCols; c += 1) {
+      const payload = `W_R${r + 1}_C${c + 1}_PAYLOAD_SEGMENT_1234567890_ABCDEFGH`
+      row.push({ v: payload, m: payload })
+    }
+    wideData.push(row)
+  }
+  const wideSheet = { id: 'w1', name: 'WideLedger', status: 1, data: wideData }
+  const wideWorkbook = {
+    getAllSheets: () => [wideSheet],
+    getSheet: () => wideSheet,
+  }
+
+  documentBridge.setExcel(wideWorkbook as never, 'wide-40x1000.xlsx')
+  documentBridge.beginRun('excel-wide-run', 'wide-40x1000.xlsx')
+
+  const wideRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-run',
+    sheet: 'WideLedger',
+    maxRows: 1000,
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    truncated: boolean
+    nextRowRange?: string
+    nextColRange?: string
+    docVersion: string
+  }
+  assert.equal(wideRead.success, true)
+  assert.equal(wideRead.totalUsedRange, 'A1:AN1000')
+  assert.equal(wideRead.truncated, true)
+  assert.ok(wideRead.nextRowRange, 'wide sheet read must provide nextRowRange')
+  assert.ok(wideRead.nextColRange, 'wide sheet read must provide nextColRange for columns beyond Z')
+  assert.match(wideRead.returnedRange, /^A1:Z\d+$/)
+  assert.match(wideRead.nextColRange ?? '', /^AA1:AN\d+$/)
+
+  const serializedWideJson = JSON.stringify(wideRead)
+  const serializedWideBytes = Buffer.byteLength(serializedWideJson, 'utf8')
+  assert.ok(
+    serializedWideBytes <= EXCEL_SLICE_SAFE_BYTES + 2048,
+    `wide sheet JSON (${serializedWideBytes} bytes) must stay near EXCEL_SLICE_SAFE_BYTES (${EXCEL_SLICE_SAFE_BYTES})`,
+  )
+  assert.ok(
+    serializedWideBytes < 256 * 1024,
+    `wide sheet JSON (${serializedWideBytes} bytes) must be strictly below 256 KiB IPC limit`,
+  )
+  // Verify complete row boundary: every table data row starts with "| <rowNum> |" and ends with " |".
+  const tableDataLines = wideRead.content
+    .split('\n')
+    .filter((line) => /^\|\s*\d+\s*\|/.test(line))
+  assert.ok(tableDataLines.length > 0 && tableDataLines.length < 1000)
+  for (const line of tableDataLines) {
+    assert.ok(line.endsWith(' |'), 'truncated output must end at complete row boundaries')
+    assert.equal(line.split(' | ').length, 27, 'each row must contain Row + 26 complete columns (A..Z)')
+  }
+
+  // Follow nextColRange to read columns AA..AN cleanly.
+  const nextColsRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-run',
+    sheet: 'WideLedger',
+    range: wideRead.nextColRange,
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+  }
+  assert.equal(nextColsRead.success, true)
+  assert.match(nextColsRead.returnedRange, /^AA1:AN\d+$/)
+  assert.match(nextColsRead.content, /W_R1_C40_PAYLOAD/)
+
+  documentBridge.endRun('excel-wide-run')
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
+}
+
+async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> {
+  // 1. Word outline + sectionHeading + tableIndex + expectedVersion STALE_VERSION guard
+  const makeTextNode = (text: string) => ({ isText: true, text, nodeSize: text.length, marks: [] })
+  const makeLeafForEach = (text: string) => (cb: (n: unknown, offset: number) => void) => {
+    cb(makeTextNode(text), 0)
+  }
+  const makeTableCell = (text: string) => ({
+    type: { name: 'tableCell' },
+    textContent: text,
+    nodeSize: text.length + 4,
+    forEach(cb: (n: unknown, offset: number) => void) {
+      cb(
+        {
+          type: { name: 'paragraph' },
+          textContent: text,
+          nodeSize: text.length + 2,
+          forEach: makeLeafForEach(text),
+          descendants: makeLeafForEach(text),
+        },
+        0,
+      )
+    },
+    descendants: makeLeafForEach(text),
+  })
+  const wordNodes = [
+    {
+      type: { name: 'heading' },
+      attrs: { level: 1 },
+      nodeSize: 'Introduction'.length + 2,
+      textContent: 'Introduction',
+      isText: false,
+      forEach: makeLeafForEach('Introduction'),
+      descendants: makeLeafForEach('Introduction'),
+    },
+    {
+      type: { name: 'paragraph' },
+      attrs: {},
+      nodeSize: 'Duplicate notice'.length + 2,
+      textContent: 'Duplicate notice',
+      isText: false,
+      forEach: makeLeafForEach('Duplicate notice'),
+      descendants: makeLeafForEach('Duplicate notice'),
+    },
+    {
+      type: { name: 'heading' },
+      attrs: { level: 1 },
+      nodeSize: 'Financials'.length + 2,
+      textContent: 'Financials',
+      isText: false,
+      forEach: makeLeafForEach('Financials'),
+      descendants: makeLeafForEach('Financials'),
+    },
+    {
+      type: { name: 'paragraph' },
+      attrs: {},
+      nodeSize: 'Q4 revenue reached 120M.'.length + 2,
+      textContent: 'Q4 revenue reached 120M.',
+      isText: false,
+      forEach: makeLeafForEach('Q4 revenue reached 120M.'),
+      descendants: makeLeafForEach('Q4 revenue reached 120M.'),
+    },
+    {
+      type: { name: 'table' },
+      attrs: {},
+      nodeSize: 60,
+      textContent: 'Metric Value Revenue 120M',
+      childCount: 2,
+      forEach(cb: (row: unknown, offset: number) => void) {
+        cb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 20,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Metric'), 0)
+              cellCb(makeTableCell('Value'), 8)
+            },
+          },
+          0,
+        )
+        cb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 22,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Revenue'), 0)
+              cellCb(makeTableCell('120M'), 10)
+            },
+          },
+          20,
+        )
+      },
+    },
+  ]
+  const structuredWordDoc = {
+    childCount: wordNodes.length,
+    forEach(cb: (node: unknown, offset: number) => void) {
+      let offset = 0
+      for (const node of wordNodes) {
+        cb(node, offset)
+        offset += node.nodeSize
+      }
+    },
+  }
+  const wordPath = 'pr3-report.docx'
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  documentBridge.setDocumentFileMeta({ fileLen: 4096, modifiedNanos: '1735000000000000000' })
+  const wordVersion = documentBridge.getDocVersion()
+
+  const outlineRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(outlineRes.success, true)
+  assert.equal(outlineRes.mode, 'outline')
+  assert.ok(String(outlineRes.content).includes('[Word Outline:'))
+  assert.ok(String(outlineRes.content).includes('Financials'))
+  assert.ok(!String(outlineRes.content).includes('Q4 revenue reached 120M.'))
+  assert.deepEqual(outlineRes.docVersion, wordVersion)
+
+  const sectionRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sectionHeading: 'Financials',
+    expectedVersion: wordVersion,
+  })) as Record<string, unknown>
+  assert.equal(sectionRes.success, true)
+  assert.ok(String(sectionRes.content).includes('Q4 revenue reached 120M.'))
+  assert.ok(!String(sectionRes.content).includes('Duplicate notice'))
+
+  const tableRes = (await documentBridge.execute({
+    action: 'readDocument',
+    tableIndex: 1,
+  })) as Record<string, unknown>
+  assert.equal(tableRes.success, true)
+  assert.ok(String(tableRes.content).includes('Revenue'))
+
+  const staleReadRes = (await documentBridge.execute({
+    action: 'readDocument',
+    expectedVersion: { ...wordVersion, revision: wordVersion.revision + 99 },
+  })) as Record<string, unknown>
+  assert.equal(staleReadRes.success, false)
+  assert.equal(staleReadRes.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleReadRes.currentVersion, wordVersion)
+
+  // 2. Excel outline + range + startRow/endRow slicing
+  const excelPath = 'pr3-budget.xlsx'
+  const excelWorkbook = {
+    getAllSheets: () => [
+      {
+        id: 's1',
+        name: 'Summary',
+        status: 1,
+        celldata: [
+          { r: 0, c: 0, v: { v: 'Item', m: 'Item' } },
+          { r: 0, c: 1, v: { v: 'Amount', m: 'Amount' } },
+          { r: 1, c: 0, v: { v: 'Cloud', m: 'Cloud' } },
+          { r: 1, c: 1, v: { v: 100, m: '100' } },
+          { r: 2, c: 0, v: { v: 'AI', m: 'AI' } },
+          { r: 2, c: 1, v: { v: 250, m: '250' } },
+          { r: 3, c: 0, v: { v: 'Ops', m: 'Ops' } },
+          { r: 3, c: 1, v: { v: 50, m: '50' } },
+        ],
+      },
+    ],
+    getSheet: () => ({ id: 's1', name: 'Summary', status: 1 }),
+    setSelection: () => {},
+    scroll: () => {},
+  }
+  documentBridge.setExcel(excelWorkbook as never, excelPath)
+  const excelOutline = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(excelOutline.success, true)
+  assert.equal(excelOutline.mode, 'outline')
+  assert.ok(String(excelOutline.content).includes('Summary'))
+  assert.ok(!String(excelOutline.content).includes('Cloud'))
+
+  const excelRange = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sheet: 'Summary',
+    range: 'A2:B3',
+  })) as Record<string, unknown>
+  assert.equal(excelRange.success, true)
+  assert.ok(String(excelRange.content).includes('Cloud'))
+  assert.ok(String(excelRange.content).includes('AI'))
+  assert.ok(!String(excelRange.content).includes('Ops'))
+
+  // 3. useAgentBridge exempts locateDocument under confirm policy
+  let approvalWaiterCalled = false
+  let sentResult: unknown = null
+  const confirmHandler = createAgentCommandHandler({
+    execute: async (cmd) => ({ success: true, action: cmd.action }),
+    sendDocumentResult: async (_reqId, res) => {
+      sentResult = res
+    },
+    getEditPolicy: () => 'confirm',
+    waitForProposalDecision: async () => {
+      approvalWaiterCalled = true
+      return 'rejected'
+    },
+  })
+  await confirmHandler({
+    requestId: 'req-locate-1',
+    command: { action: 'locateDocument', filePath: wordPath, blockIndex: 1 },
+  })
+  assert.equal(approvalWaiterCalled, false, 'locateDocument must bypass write approval under confirm policy')
+  assert.deepEqual(sentResult, { success: true, action: 'locateDocument' })
+
+  // 4. ReadonlyDocumentLocator strict error boundaries: UNAUTHORIZED, STALE_VERSION, NOT_FOUND, cross-tab
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  documentBridge.setDocumentFileMeta({ fileLen: 4096, modifiedNanos: '1735000000000000000' })
+  const activeWordVersion = documentBridge.getDocVersion()
+  forgetFileGrant(wordPath)
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath], wordPath)
+
+  // 4a. UNAUTHORIZED when grant is missing
+  const unauthNoGrant = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(unauthNoGrant.ok, false)
+  assert.equal(unauthNoGrant.errorCode, 'UNAUTHORIZED')
+
+  // Register grant for wordPath, test mismatched grantId
+  registerFileGrant({ path: wordPath, grantId: 'grant-word-1' }, 'document')
+  const unauthWrongGrant = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-wrong',
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(unauthWrongGrant.ok, false)
+  assert.equal(unauthWrongGrant.errorCode, 'UNAUTHORIZED')
+
+  // 4b. STALE_VERSION when expectedVersion mismatches
+  const staleLocate = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: { ...activeWordVersion, fileLen: 9999 },
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(staleLocate.ok, false)
+  assert.equal(staleLocate.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleLocate.resolvedVersion, activeWordVersion)
+
+  // 4c. NOT_FOUND for missing blockIndex / missing duplicate occurrence / missing heading
+  const notFoundBlock = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    fallback: { blockIndex: 999 },
+  })
+  assert.equal(notFoundBlock.ok, false)
+  assert.equal(notFoundBlock.errorCode, 'NOT_FOUND')
+
+  const notFoundOccurrence = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    stableRef: { kind: 'word-block', occurrence: 2 },
+    fallback: { searchText: 'Duplicate notice' },
+  })
+  assert.equal(notFoundOccurrence.ok, false)
+  assert.equal(notFoundOccurrence.errorCode, 'NOT_FOUND')
+
+  // Valid locate succeeds and returns resolvedAnchor
+  const okLocate = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    stableRef: { kind: 'word-heading', sectionHeading: 'Financials' },
+  })
+  assert.equal(okLocate.ok, true)
+  assert.equal(okLocate.resolvedAnchor?.blockIndex, 3)
+
+  // 4d. Cross-tab activateTabIfOpen (only for already-open & authorized tab)
+  let switchedTo: string | null = null
+  let activeTabPath = wordPath
+  const crossTabLocator = createReadonlyDocumentLocator({
+    getGrantId: (p) => (p === wordPath || p === excelPath ? `grant:${p}` : undefined),
+    getOpenFiles: () => [wordPath, excelPath],
+    getActiveState: () => {
+      if (activeTabPath === excelPath) {
+        return {
+          kind: 'excel',
+          filePath: excelPath,
+          superdoc: null,
+          workbook: excelWorkbook as never,
+          pdfAdapter: null,
+          pdfText: '',
+          plainText: '',
+        }
+      }
+      return {
+        kind: 'word',
+        filePath: wordPath,
+        superdoc: { activeEditor: { state: { doc: structuredWordDoc } } } as never,
+        workbook: null,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: '',
+      }
+    },
+    getDocVersion: () => ({ documentGeneration: 5, revision: 0 }),
+    activateOpenTab: (p) => {
+      switchedTo = p
+      activeTabPath = p
+    },
+    locateActive: async () => true,
+  })
+
+  // Without activateTabIfOpen, inactive open tab returns UNSUPPORTED_TARGET
+  const inactiveDenied = await crossTabLocator.locate({
+    filePath: excelPath,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(inactiveDenied.ok, false)
+  assert.equal(inactiveDenied.errorCode, 'UNSUPPORTED_TARGET')
+  assert.equal(switchedTo, null)
+
+  // With activateTabIfOpen: true, switches to already-open authorized tab and locates
+  const crossTabOk = await crossTabLocator.locate({
+    filePath: excelPath,
+    activateTabIfOpen: true,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(crossTabOk.ok, true)
+  assert.equal(switchedTo, excelPath)
+  assert.equal(crossTabOk.resolvedAnchor?.sheet, 'Summary')
+  assert.equal(crossTabOk.resolvedAnchor?.range, 'A2:B3')
+
+  // Unopened / unauthorized disk path is strictly rejected even with activateTabIfOpen: true
+  const unauthDisk = await crossTabLocator.locate({
+    filePath: 'secret-unopened.xlsx',
+    activateTabIfOpen: true,
+    fallback: { sheet: 'Sheet1', range: 'A1' },
+  })
+  assert.equal(unauthDisk.ok, false)
+  assert.equal(unauthDisk.errorCode, 'UNAUTHORIZED')
+
+  // 5. PDF outline + locateDocument out-of-range vs valid page
+  const pdfPath = 'pr3-deck.pdf'
+  const pdfContent = '--- Page 1 ---\nExecutive Summary\nKey takeaways\n\n--- Page 2 ---\nRisk Factors\nDetailed analysis'
+  let locatedPdfPage: number | null = null
+  documentBridge.setPdf(pdfContent, pdfPath)
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: () => pdfContent,
+      getPageCount: () => 2,
+      goToPage: (page: number) => {
+        locatedPdfPage = page
+      },
+    } as never,
+    pdfPath,
+  )
+  registerFileGrant({ path: pdfPath, grantId: 'grant-pdf-1' }, 'document')
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath, pdfPath], pdfPath)
+
+  const pdfOutline = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(pdfOutline.success, true)
+  assert.equal(pdfOutline.mode, 'outline')
+  assert.ok(String(pdfOutline.content).includes('Executive Summary'))
+  assert.ok(String(pdfOutline.content).includes('Risk Factors'))
+
+  const pdfOutOfRange = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { page: 9 },
+  })
+  assert.equal(pdfOutOfRange.ok, false)
+  assert.equal(pdfOutOfRange.errorCode, 'NOT_FOUND')
+
+  const pdfValidLocate = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { page: 2 },
+  })
+  assert.equal(pdfValidLocate.ok, true)
+  assert.equal(pdfValidLocate.resolvedAnchor?.page, 2)
+  assert.equal(locatedPdfPage, 2)
+
+  // Cleanup
+  forgetFileGrant(wordPath)
+  forgetFileGrant(pdfPath)
+  useFileSessionStore.getState().setDocuments([], null)
+  documentBridge.clear()
+}
+
+async function verifyMultiTargetRunBindingsExecutionLedgerAndRollback(): Promise<void> {
+  const runId = 'multi-target-ledger-run'
+  const fileA = '/tmp/wae-multi/doc-a.md'
+  const fileB = '/tmp/wae-multi/doc-b.md'
+  const fileC = '/tmp/wae-multi/doc-c.md'
+  const deckPath = '/tmp/wae-multi/slides.pptx'
+
+  // 1. Mount Tab A, begin run on A, and bind additional target B for the same run.
+  documentBridge.setPlainText('Initial A content', fileA)
+  documentBridge.beginRun(runId, fileA)
+  documentBridge.bindRunTarget(runId, fileB)
+
+  const editA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Updated A',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated A content')
+  assert.ok(
+    typeof editA.rollbackToken === 'string' && editA.rollbackToken.startsWith('bridge-rb-'),
+    'applied active-tab text write must return a rollbackToken',
+  )
+
+  // 2. Active-tab per-file rollback restores exact pre-edit content.
+  const ledger = createExecutionLedger(runId)
+  recordLedgerEntry(ledger, {
+    path: fileA,
+    role: 'write_target',
+    status: 'applied',
+    baseRevision: '0',
+    newRevision: String(editA.revision ?? 1),
+    rollbackToken: editA.rollbackToken,
+  })
+  recordLedgerEntry(ledger, {
+    path: fileB,
+    role: 'write_target',
+    status: 'failed',
+    errorCode: 'REVISION_CONFLICT',
+    errorMessage: 'Document revision conflict',
+  })
+  recordLedgerEntry(ledger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'skipped',
+  })
+  assert.equal(ledger.partialSuccess, true, 'applied + failed/skipped must set partialSuccess=true')
+
+  const rolledBackA = await rollbackLedgerFile(ledger, fileA)
+  assert.equal(rolledBackA.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Initial A content')
+  assert.equal(ledger.entries[0].status, 'rolled_back')
+
+  // 3. Switch active tab to B: targeting A returns STALE_DOCUMENT_TARGET while
+  // targeting B succeeds with its own independent generation and revision!
+  documentBridge.setPlainText('Initial B content', fileB)
+  const staleA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial A',
+    replace: 'Should Fail',
+    runId,
+    targetPath: fileA,
+    operationId: 'multi-op-a-stale',
+  }) as { success: boolean; stale?: boolean; error?: string }
+  assert.equal(staleA.success, false)
+  assert.equal(staleA.stale, true)
+  assert.equal(staleA.error, 'STALE_DOCUMENT_TARGET')
+
+  const editB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Initial B',
+    replace: 'Updated B',
+    runId,
+    targetPath: fileB,
+    operationId: 'multi-op-b1',
+  }) as { success: boolean; revision?: number; rollbackToken?: string }
+  assert.equal(editB.success, true)
+  assert.equal(documentBridge.getState().plainText, 'Updated B content')
+
+  // 4. Revision drift on B returns structured errorCode: 'REVISION_CONFLICT'.
+  documentBridge.markUserEdit()
+  const conflictB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Updated B',
+    replace: 'Drift Overwrite',
+    runId,
+    targetPath: fileB,
+    baseRevision: editB.revision,
+    operationId: 'multi-op-b-conflict',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(conflictB.success, false)
+  assert.equal(conflictB.errorCode, 'REVISION_CONFLICT')
+  assert.match(conflictB.error ?? '', /revision conflict/i)
+
+  // 5. Inactive file rollback routes through restoreInactiveFile callback.
+  const inactiveLedger = createExecutionLedger('inactive-rb-run')
+  recordLedgerEntry(inactiveLedger, {
+    path: fileC,
+    role: 'write_target',
+    status: 'applied',
+    rollbackToken: 'hist-snap-v1',
+  })
+  const restoredCalls: Array<{ filePath: string; versionId: string }> = []
+  const rbInactive = await rollbackLedgerFile(inactiveLedger, fileC, {
+    restoreInactiveFile: async (filePath, versionId) => {
+      restoredCalls.push({ filePath, versionId })
+      return { success: true }
+    },
+  })
+  assert.equal(rbInactive.success, true)
+  assert.deepEqual(restoredCalls, [{ filePath: fileC, versionId: 'hist-snap-v1' }])
+  assert.equal(inactiveLedger.entries[0].status, 'rolled_back')
+
+  // 6. Presentation (.pptx) write explicitly returns READ_ONLY_PRESENTATION + errorCode.
+  documentBridge.setPresentation('Slide 1', deckPath)
+  documentBridge.bindRunTarget(runId, deckPath)
+  const pptWrite = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'Slide 1',
+    replace: 'Hacked',
+    runId,
+    targetPath: deckPath,
+    operationId: 'multi-op-ppt',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(pptWrite.success, false)
+  assert.equal(pptWrite.errorCode, 'READ_ONLY_PRESENTATION')
+  assert.equal(pptWrite.error, 'READ_ONLY_PRESENTATION')
+
+  documentBridge.endRun(runId)
+  documentBridge.clear()
+}
+
+async function verifyLazyModuleLoadingAndRetryContracts(): Promise<void> {
+  const counts = {
+    documentPreview: 0,
+    wordDocumentOps: 0,
+    excelDocumentOps: 0,
+    virtualBatchState: 0,
+    excelDirty: 0,
+  }
+  const failOnce = {
+    documentPreview: false,
+    wordDocumentOps: false,
+    excelDocumentOps: false,
+    virtualBatchState: false,
+    excelDirty: false,
+  }
+
+  const installInstrumentedLoaders = (): void => {
+    setDocumentBridgeModuleLoadersForTesting({
+      documentPreview: async () => {
+        counts.documentPreview += 1
+        if (failOnce.documentPreview) {
+          failOnce.documentPreview = false
+          throw new Error('SIMULATED_PREVIEW_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/document-preview')
+      },
+      wordDocumentOps: async () => {
+        counts.wordDocumentOps += 1
+        if (failOnce.wordDocumentOps) {
+          failOnce.wordDocumentOps = false
+          throw new Error('SIMULATED_WORD_OPS_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/word-document-ops')
+      },
+      excelDocumentOps: async () => {
+        counts.excelDocumentOps += 1
+        if (failOnce.excelDocumentOps) {
+          failOnce.excelDocumentOps = false
+          throw new Error('SIMULATED_EXCEL_OPS_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/excel-document-ops')
+      },
+      virtualBatchState: async () => {
+        counts.virtualBatchState += 1
+        if (failOnce.virtualBatchState) {
+          failOnce.virtualBatchState = false
+          throw new Error('SIMULATED_VIRTUAL_BATCH_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/agent/virtual-batch-state')
+      },
+      excelDirty: async () => {
+        counts.excelDirty += 1
+        if (failOnce.excelDirty) {
+          failOnce.excelDirty = false
+          throw new Error('SIMULATED_EXCEL_DIRTY_LOAD_FAILURE')
+        }
+        return import('../src/lightweight-office/utils/excel-dirty')
+      },
+    })
+  }
+
+  try {
+    // 1. Plain-text operations must not load any Word/Excel/preview/batch/dirty modules.
+    installInstrumentedLoaders()
+    documentBridge.setPlainText('hello world', 'lazy-plain.txt', 'system')
+    documentBridge.beginRun('lazy-plain-run', 'lazy-plain.txt')
+    const plainRes = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'world',
+      replace: 'lazy',
+      runId: 'lazy-plain-run',
+    })
+    assert.equal((plainRes as { success: boolean }).success, true)
+    assert.deepEqual(counts, {
+      documentPreview: 0,
+      wordDocumentOps: 0,
+      excelDocumentOps: 0,
+      virtualBatchState: 0,
+      excelDirty: 0,
+    })
+    documentBridge.endRun('lazy-plain-run')
+
+    // 2. Preview load failure clears cache and succeeds on retry; second call hits cache.
+    failOnce.documentPreview = true
+    await assert.rejects(
+      documentBridge.preview({ action: 'replaceText', search: 'lazy', replace: 'cached' }),
+      /SIMULATED_PREVIEW_LOAD_FAILURE/,
+    )
+    assert.equal(counts.documentPreview, 1)
+    const previewOk = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'lazy',
+      replace: 'cached',
+    })
+    assert.equal(previewOk.canApply, true)
+    assert.equal(counts.documentPreview, 2)
+    await documentBridge.preview({
+      action: 'replaceText',
+      search: 'lazy',
+      replace: 'cached-again',
+    })
+    assert.equal(counts.documentPreview, 2, 'document-preview module promise must be cached after load')
+
+    // 3. Word ops load failure clears cache and retries cleanly; Word batch loads virtual-batch-state on demand.
+    const insertedHtml: string[] = []
+    const wordEditor = {
+      state: {
+        doc: {
+          content: { size: 10 },
+          textContent: 'Initial Word content',
+          descendants() {},
+        },
+        tr: {
+          insertText() {
+            return wordEditor.state.tr
+          },
+        },
+      },
+      view: {
+        dispatch() {},
+      },
+      commands: {
+        insertContent(html: string) {
+          insertedHtml.push(html)
+        },
+        insertContentAt(_pos: number, html: string) {
+          insertedHtml.push(html)
+        },
+      },
+    }
+    documentBridge.setWord({ activeEditor: wordEditor } as never, 'lazy-word.docx')
+    documentBridge.beginRun('lazy-word-run', 'lazy-word.docx')
+    failOnce.wordDocumentOps = true
+    const wordFail = await documentBridge.execute({
+      action: 'insertText',
+      text: 'First attempt',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordFail as { success: boolean }).success, false)
+    assert.match(String((wordFail as { error?: string }).error), /SIMULATED_WORD_OPS_LOAD_FAILURE/)
+    assert.equal(counts.wordDocumentOps, 1)
+
+    const wordRetry = await documentBridge.execute({
+      action: 'insertText',
+      text: 'Retry attempt',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordRetry as { success: boolean }).success, true)
+    assert.equal(counts.wordDocumentOps, 2)
+    assert.equal(counts.virtualBatchState, 0)
+    assert.deepEqual(insertedHtml, ['<p>Retry attempt</p>'])
+
+    // Cached word-document-ops reused on subsequent Word read.
+    const wordRead = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'lazy-word-run',
+    })
+    assert.equal((wordRead as { success: boolean }).success, true)
+    assert.equal(counts.wordDocumentOps, 2)
+    documentBridge.endRun('lazy-word-run')
+
+    // 4. Excel locate() A1 parsing + failure/retry + execute() positionForCommand + markUserEdit() echo absorption.
+    const sheetData: Array<Array<{ v?: unknown; m?: string } | null>> = [
+      [{ v: 'Header', m: 'Header' }, { v: 10, m: '10' }],
+      [{ v: 'Row1', m: 'Row1' }, { v: 20, m: '20' }],
+    ]
+    const selections: Array<Array<{ row: [number, number]; column: [number, number] }>> = []
+    const workbook = {
+      getAllSheets() {
+        return [{ id: 'sheet-1', name: 'Summary', status: 1, data: sheetData }]
+      },
+      setCellValue(row: number, col: number, value: unknown) {
+        while (sheetData.length <= row) {
+          sheetData.push([])
+        }
+        sheetData[row][col] = { v: value, m: String(value ?? '') }
+      },
+      setSelection(ranges: Array<{ row: [number, number]; column: [number, number] }>) {
+        selections.push(ranges)
+      },
+      scroll() {},
+    }
+
+    documentBridge.setExcel(workbook as never, 'lazy-excel.xlsx')
+    documentBridge.beginRun('lazy-excel-run', 'lazy-excel.xlsx')
+
+    const excelEvents: DocumentEvent[] = []
+    const unsubscribeExcel = documentBridge.subscribeDocumentEvents((event) => {
+      excelEvents.push(event)
+    })
+
+    // 4a. Excel locate() failure clears cache and succeeds on retry with A1 parsing.
+    failOnce.excelDocumentOps = true
+    await assert.rejects(
+      documentBridge.locate({ position: { ref: 'Summary!B2' } }),
+      /SIMULATED_EXCEL_OPS_LOAD_FAILURE/,
+    )
+    assert.equal(counts.excelDocumentOps, 1)
+
+    const located = await documentBridge.locate({ position: { ref: 'Summary!B2' } })
+    assert.equal(located, true)
+    assert.equal(counts.excelDocumentOps, 2)
+    assert.deepEqual(selections[selections.length - 1], [{ row: [1, 1], column: [1, 1] }])
+    const locateEvent = excelEvents.find((event) => event.type === 'cursor-moved')
+    assert.deepEqual(locateEvent?.position, { sheet: 'Summary', row: 1, col: 1, ref: 'Summary!B2' })
+
+    // 4b. excel-dirty failure clears cache and retries cleanly; write preloads fingerprintExcelSheets for markUserEdit echo absorption.
+    failOnce.excelDirty = true
+    await assert.rejects(
+      documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'Summary!B2',
+        value: 99,
+        runId: 'lazy-excel-run',
+        operationId: 'lazy-excel-dirty-fail',
+      }),
+      /SIMULATED_EXCEL_DIRTY_LOAD_FAILURE/,
+    )
+    assert.equal(counts.excelDirty, 1)
+    assert.equal(sheetData[1][1]?.v, 20, 'workbook must not be mutated when excel-dirty fails to load')
+
+    const writeRes = await documentBridge.execute({
+      action: 'setCellValue',
+      ref: 'Summary!B2',
+      value: 99,
+      runId: 'lazy-excel-run',
+      operationId: 'lazy-excel-write',
+    })
+    assert.equal((writeRes as { success: boolean }).success, true)
+    assert.equal(counts.excelDirty, 2)
+    assert.equal(counts.excelDocumentOps, 2, 'excel-document-ops must remain cached')
+    assert.equal(sheetData[1][1]?.v, 99)
+
+    const preparedEvent = excelEvents.find(
+      (event) => event.type === 'operation-prepared' && event.operationId === 'lazy-excel-write',
+    )
+    assert.deepEqual(preparedEvent?.position, { sheet: 'Summary', row: 1, col: 1, ref: 'B2' })
+
+    const revisionAfterWrite = documentBridge.getState().revision
+    // FortuneSheet async echo with unchanged content must be absorbed synchronously by markUserEdit().
+    documentBridge.markUserEdit()
+    assert.equal(
+      documentBridge.getState().revision,
+      revisionAfterWrite,
+      'markUserEdit() must absorb FortuneSheet async echo via preloaded fingerprintExcelSheets',
+    )
+
+    // Subsequent real user edit mutates sheet content and bumps revision.
+    sheetData[1][1] = { v: 100, m: '100' }
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, revisionAfterWrite + 1)
+
+    // 4c. Batch edits load virtual-batch-state on demand and recover after load failure.
+    documentBridge.endRun('lazy-excel-run')
+    documentBridge.beginRun('lazy-excel-batch-run', 'lazy-excel.xlsx')
+    failOnce.virtualBatchState = true
+    const batchFail = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ action: 'setCellValue', ref: 'Summary!B1', value: 42 }],
+      runId: 'lazy-excel-batch-run',
+    })
+    assert.equal((batchFail as { success: boolean }).success, false)
+    assert.match(String((batchFail as { error?: string }).error), /SIMULATED_VIRTUAL_BATCH_LOAD_FAILURE/)
+    assert.equal(counts.virtualBatchState, 1)
+
+    const batchRetry = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ action: 'setCellValue', ref: 'Summary!B1', value: 42 }],
+      runId: 'lazy-excel-batch-run',
+    })
+    assert.equal((batchRetry as { success: boolean }).success, true)
+    assert.equal(counts.virtualBatchState, 2)
+    assert.equal(sheetData[0][1]?.v, 42)
+
+    unsubscribeExcel()
+    documentBridge.endRun('lazy-excel-batch-run')
+    documentBridge.clear()
+  } finally {
+    setDocumentBridgeModuleLoadersForTesting(null)
+    documentBridge.clear()
+  }
+}
+
+async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  interface HarnessPageParagraph {
+    text: string
+    rect?: PdfNormalizedRect
+  }
+
+  const createRealPdfBatchHarness = (config: {
+    pageParagraphs: HarnessPageParagraph[][]
+    initialAnnotations?: Array<{ id: string; pageIndex: number; text: string }>
+    currentPage?: number
+    canAnnotate?: boolean
+    bodyDrafts?: Map<string, PdfBodyDraftGuardEntry>
+    onBeforeStepReplace?: (callIndex: number) => void
+  }) => {
+    let annotations: PdfTextAnnotationRecord[] = (config.initialAnnotations ?? []).map((item, idx) => ({
+      id: item.id,
+      type: 'text',
+      pageIndex: item.pageIndex,
+      rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
+      text: item.text,
+      font: {
+        fontId: fallbackFace.fontId,
+        familyName: fallbackFace.familyName,
+        faceIndex: fallbackFace.faceIndex,
+        weight: fallbackFace.weight,
+        style: fallbackFace.style,
+      },
+      fontSize: 12,
+      underline: false,
+      color: '#000000',
+    }))
+    let pagesBody: HarnessPageParagraph[][] = config.pageParagraphs.map((page) =>
+      page.map((p) => ({ text: p.text, rect: p.rect ? { ...p.rect } : undefined })),
+    )
+    const undoStack: Array<{
+      annotations: PdfTextAnnotationRecord[]
+      pagesBody: HarnessPageParagraph[][]
+    }> = []
+    let mutationCalls = 0
+    let replaceCallIndex = 0
+    let undoCalls = 0
+
+    const annotationsRef = { current: annotations as Array<PdfTextAnnotationRecord> }
+    const pagesRef = {
+      current: pagesBody.map((_, index) => ({ index, width: 612, height: 792 })),
+    }
+    const currentPageRef = { current: config.currentPage ?? 1 }
+    const editEpochRef = { current: 1 }
+    const queuedEditsRef = { current: 0 }
+    const mutationQueueRef = { current: Promise.resolve() }
+    const bodyEditedPagesRef = { current: new Set<number>() }
+    const forcedRerenderRef = { current: new Set<number>() }
+    const textLayersRef = { current: new Map<number, PdfTextLayer>() }
+
+    const makeResult = (): PdfMutationResult => ({
+      annotations: annotations.map((a) => ({ ...a })),
+      canUndo: undoStack.length > 0,
+      canRedo: false,
+      dirty: undoStack.length > 0,
+    })
+
+    const client = {
+      async extractText() {
+        return pagesBody
+          .map((page, idx) => `--- Page ${idx + 1} / ${pagesBody.length} ---\n${page.map((p) => p.text).join('\n')}`)
+          .join('\n\n')
+      },
+      async loadTextLayer(pageIndex: number): Promise<PdfTextLayer> {
+        const list = pagesBody[pageIndex] ?? []
+        const paragraphs: PdfTextParagraph[] = list.map((item, idx) => {
+          const rect = item.rect ?? { x: 0.1, y: 0.2 + idx * 0.1, width: 0.6, height: 0.05 }
+          return {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            text: item.text,
+            fontSize: 12,
+            lines: [{ x: rect.x, y: rect.y, width: rect.width, height: rect.height, text: item.text, fontSize: 12 }],
+          }
+        })
+        return {
+          pageIndex,
+          lines: paragraphs.flatMap((p) => p.lines),
+          paragraphs,
+          images: [],
+        }
+      },
+      invalidateTextLayer() {},
+      async replaceBodyText(pageIndex: number, redactionRect: PdfNormalizedRect, record: PdfTextAnnotationRecord) {
+        mutationCalls += 1
+        replaceCallIndex += 1
+        if (config.onBeforeStepReplace) {
+          config.onBeforeStepReplace(replaceCallIndex)
+        }
+        undoStack.push({
+          annotations: annotations.map((a) => ({ ...a })),
+          pagesBody: pagesBody.map((p) => p.map((item) => ({ ...item }))),
+        })
+        pagesBody[pageIndex] = (pagesBody[pageIndex] ?? []).filter((item, idx) => {
+          const rect = item.rect ?? { x: 0.1, y: 0.2 + idx * 0.1, width: 0.6, height: 0.05 }
+          return !(Math.abs(rect.x - redactionRect.x) < 1e-6 && Math.abs(rect.y - redactionRect.y) < 1e-6)
+        })
+        annotations = [...annotations, record]
+        return makeResult()
+      },
+      async undo() {
+        undoCalls += 1
+        const prev = undoStack.pop()
+        if (prev) {
+          annotations = prev.annotations
+          pagesBody = prev.pagesBody
+        }
+        return makeResult()
+      },
+    } as unknown as MuPdfWorkerClient
+
+    const clientRef = { current: client as MuPdfWorkerClient | null }
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: 'virtual-pdf-test.pdf',
+      pages: pagesRef.current,
+      canAnnotate: config.canAnnotate ?? true,
+      clientRef,
+      pagesRef,
+      currentPageRef,
+      annotationsRef: annotationsRef as UsePdfBridgeAdapterOptions['annotationsRef'],
+      bodyDraftsRef: config.bodyDrafts ? { current: config.bodyDrafts } : undefined,
+      editEpochRef,
+      queuedEditsRef,
+      mutationQueueRef,
+      bodyEditedPagesRef,
+      forcedRerenderRef,
+      textLayersRef,
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: (res) => {
+        annotations = res.annotations.filter((a): a is PdfTextAnnotationRecord => a.type === 'text')
+        annotationsRef.current = annotations
+      },
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_c, record) => {
+        mutationCalls += 1
+        undoStack.push({
+          annotations: annotations.map((a) => ({ ...a })),
+          pagesBody: pagesBody.map((p) => p.map((item) => ({ ...item }))),
+        })
+        const existingIdx = annotations.findIndex((a) => a.id === record.id)
+        if (existingIdx >= 0) {
+          annotations[existingIdx] = record
+        } else {
+          annotations = [...annotations, record]
+        }
+        return makeResult()
+      },
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }))
+
+    return {
+      adapter,
+      clientRef,
+      getMutationCalls: () => mutationCalls,
+      getUndoCalls: () => undoCalls,
+      getAnnotations: () => annotations,
+      getPagesBody: () => pagesBody,
+    }
+  }
+
+  // 1. Chained replacement A -> B -> C: preview matches execution, zero "not virtually simulated" warnings.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Header Page 1' }], [{ text: 'Clause A applies' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/chain-abc.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Clause A', replace: 'Clause B' } },
+        { tool: 'replace_text', args: { search: 'Clause B', replace: 'Clause C' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.warnings, undefined)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, 'Clause A applies')
+    assert.equal(preview.hunks[0]?.after, 'Clause B applies')
+    assert.equal(preview.hunks[0]?.target?.position?.page, 2)
+    assert.equal(preview.hunks[1]?.before, 'Clause B applies')
+    assert.equal(preview.hunks[1]?.after, 'Clause C applies')
+    assert.equal(preview.hunks[1]?.target?.position?.page, 2)
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 2)
+    assert.equal(h.getAnnotations()[0]?.text, 'Clause C applies')
+    documentBridge.clear()
+  }
+
+  // 2. Two consecutive replacements in the same paragraph.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Amount: 100 USD, Status: Draft' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/same-para.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: '100 USD', replace: '250 USD' } },
+        { tool: 'replace_text', args: { search: 'Draft', replace: 'Final' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[1]?.before, 'Amount: 250 USD, Status: Draft')
+    assert.equal(preview.hunks[1]?.after, 'Amount: 250 USD, Status: Final')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.text, 'Amount: 250 USD, Status: Final')
+    documentBridge.clear()
+  }
+
+  // 3. Step 1 creates a new anchor for Step 2 before/after disambiguation.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Alpha item' }, { text: 'Beta item' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/new-anchor.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha', replace: 'Primary' } },
+        { tool: 'replace_text', args: { search: 'item', replace: 'entry', before: 'Primary' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[1]?.after, 'Primary entry')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.text, 'Primary entry')
+    documentBridge.clear()
+  }
+
+  // 4. appendParagraph lands on last page (Page 3), then Step 2 replaces text inside it.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'P1' }], [{ text: 'P2' }], [{ text: 'P3' }]],
+      currentPage: 1,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/append-last-page.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'append_paragraph', args: { text: 'Closing note v1' } },
+        { tool: 'replace_text', args: { search: 'v1', replace: 'v2' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[0]?.target?.position?.page, 3)
+    assert.equal(preview.hunks[1]?.target?.position?.page, 3)
+    assert.equal(preview.hunks[1]?.before, 'Closing note v1')
+    assert.equal(preview.hunks[1]?.after, 'Closing note v2')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.pageIndex, 2)
+    assert.equal(h.getAnnotations()[0]?.text, 'Closing note v2')
+    documentBridge.clear()
+  }
+
+  // 5. Fuzzy matching (curly quotes, em-dash, collapsed spaces).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Section \u201CAlpha\u201D \u2014   ready' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/fuzzy.pdf')
+    const cmd = {
+      action: 'replaceText' as const,
+      search: '"Alpha" - ready',
+      replace: '"Beta" - done',
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[0]?.after, 'Section "Beta" - done')
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.equal(h.getAnnotations()[0]?.text, 'Section "Beta" - done')
+    documentBridge.clear()
+  }
+
+  // 6. Non-existent target (MATCH_NOT_FOUND) intercepted pre-write with zero mutations and zero undos.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Valid clause' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/not-found.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Valid', replace: 'Updated' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT', replace: 'X' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.appliedCount, 0)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+    assert.equal(h.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 7. Ambiguous match without disambiguation (AMBIGUOUS_MATCH) intercepted pre-write.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Token one' }, { text: 'Token two' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/ambiguous.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'Header note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Token', replace: 'Item' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'AMBIGUOUS_MATCH')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'AMBIGUOUS_MATCH')
+    assert.equal(h.getMutationCalls(), 0)
+    assert.equal(h.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 8. occurrence out of range after Step 1 consumes one occurrence (OCCURRENCE_OUT_OF_RANGE).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Tag first' }, { text: 'Tag second' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/occ-oor.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Tag', replace: 'Label', occurrence: 1 } },
+        { tool: 'replace_text', args: { search: 'Tag', replace: 'Label2', occurrence: 2 } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'OCCURRENCE_OUT_OF_RANGE')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'OCCURRENCE_OUT_OF_RANGE')
+    assert.equal(h.getMutationCalls(), 0)
+    assert.equal(h.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 9. Double-consumption conflict: Step 1 consumes only occurrence, Step 2 fails MATCH_NOT_FOUND pre-write.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Unique phrase' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/double-consume.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Unique', replace: 'Used' } },
+        { tool: 'replace_text', args: { search: 'Unique', replace: 'Again' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      changed?: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.changed, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 10. Step 1 insertText shifts annotation-first blockIndex by +1.
+  {
+    const h = createRealPdfBatchHarness({
+      initialAnnotations: [{ id: 'a1', pageIndex: 0, text: 'Existing note' }],
+      pageParagraphs: [[{ text: 'Target body line' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/block-shift.pdf')
+    // Before insertText: a1 = block 1, body = block 2. After insertText: a1 = 1, inserted = 2, body = 3.
+    const staleIndexCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'New note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'Shifted', blockIndex: 2 } },
+      ],
+    }
+    const stalePreview = await documentBridge.preview(staleIndexCmd)
+    assert.equal(stalePreview.canApply, false)
+    assert.equal(stalePreview.error, 'MATCH_NOT_FOUND')
+    const staleExec = await documentBridge.execute(staleIndexCmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(staleExec.success, false)
+    assert.equal(staleExec.failedIndex, 1)
+    assert.equal(staleExec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+
+    const shiftedIndexCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'New note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'Shifted', blockIndex: 3 } },
+      ],
+    }
+    const okPreview = await documentBridge.preview(shiftedIndexCmd)
+    assert.equal(okPreview.canApply, true)
+    assert.equal(okPreview.hunks[1]?.after, 'Shifted body line')
+    const okExec = await documentBridge.execute(shiftedIndexCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(okExec.success, true)
+    assert.equal(okExec.appliedCount, 2)
+    documentBridge.clear()
+  }
+
+  // 11. Step 1 destroys before/after anchor needed by Step 2 (MATCH_NOT_FOUND pre-write).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Prefix: Target value' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/anchor-broken.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Prefix:', replace: 'Header:' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'Result', before: 'Prefix:' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.failedIndex, 1)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 12. Active bodyDrafts overlap intercepted pre-write as ACTIVE_DRAFT_CONFLICT.
+  {
+    const drafts = new Map<string, PdfBodyDraftGuardEntry>([
+      [
+        'draft-1',
+        {
+          pageIndex: 0,
+          redactionRect: { x: 0.08, y: 0.18, width: 0.65, height: 0.08 },
+        },
+      ],
+    ])
+    const h = createRealPdfBatchHarness({
+      initialAnnotations: [{ id: 'draft-1', pageIndex: 0, text: 'Draft overlay text' }],
+      pageParagraphs: [[{ text: 'Protected draft body', rect: { x: 0.1, y: 0.2, width: 0.6, height: 0.05 } }]],
+      bodyDrafts: drafts,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/draft-conflict.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Protected draft body', replace: 'Overwrite' } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'ACTIVE_DRAFT_CONFLICT')
+    const exec = await documentBridge.execute(cmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(exec.success, false)
+    assert.equal(exec.failedIndex, 0)
+    assert.equal(exec.error, 'ACTIVE_DRAFT_CONFLICT')
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 13. Read-only PDF intercepted pre-write in both preview and execute.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Immutable clause' }]],
+      canAnnotate: false,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/readonly.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [{ tool: 'replace_text', args: { search: 'Immutable', replace: 'Mutable' } }],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false)
+    assert.match(preview.error ?? '', /read-only/)
+    const exec = await documentBridge.execute(cmd) as { success: boolean; error?: string }
+    assert.equal(exec.success, false)
+    assert.match(exec.error ?? '', /read-only/)
+    assert.equal(h.getMutationCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 14. Fallback text path (no captureVirtualSnapshot): strips MuPDF search header and parses "--- Page N / M ---".
+  {
+    documentBridge.setPdfAdapter({
+      readDocument: async (opts) => {
+        if (opts?.search === 'ABSENT_NEEDLE') {
+          return '[PDF Search "ABSENT_NEEDLE": 0 matching page(s) in pages 1-3 of 3]'
+        }
+        return [
+          '[PDF Search "Section Two": 1 matching page(s) in pages 1-3 of 3]',
+          '',
+          '--- Page 2 / 3 ---',
+          'Section Two details here',
+        ].join('\n')
+      },
+      canEdit: () => true,
+      isReady: () => true,
+    }, '/mock/mupdf-fallback.pdf')
+
+    const missPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'ABSENT_NEEDLE',
+      replace: 'REPLACED',
+    })
+    assert.equal(missPreview.canApply, false, 'MuPDF search header must never self-match')
+    assert.equal(missPreview.error, 'MATCH_NOT_FOUND')
+
+    const hitPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Section Two',
+      replace: 'Section II',
+    })
+    assert.equal(hitPreview.canApply, true)
+    assert.equal(hitPreview.target?.position?.page, 2)
+    assert.equal(hitPreview.locationLabel, 'Page 2')
+    assert.equal(hitPreview.hunks[0]?.before, 'Section Two details here')
+    assert.equal(hitPreview.hunks[0]?.after, 'Section II details here')
+    documentBridge.clear()
+  }
+
+  // 15. Stale baseRevision on documentBridge.preview() returns Document revision conflict.
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Rev target' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/preview-rev.pdf')
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    const staleSingle = await documentBridge.preview({
+      action: 'replaceText',
+      baseRevision: 0,
+      search: 'Rev target',
+      replace: 'Updated',
+    })
+    assert.equal(staleSingle.canApply, false)
+    assert.equal(staleSingle.baseRevision, 1)
+    assert.equal(staleSingle.error, 'Document revision conflict: expected 0, current 1')
+
+    const staleBatch = await documentBridge.preview({
+      action: 'batchEdits',
+      baseRevision: 0,
+      edits: [{ tool: 'replace_text', args: { search: 'Rev target', replace: 'Updated' } }],
+    })
+    assert.equal(staleBatch.canApply, false)
+    assert.equal(staleBatch.error, 'Document revision conflict: expected 0, current 1')
+    documentBridge.clear()
+  }
+
+  // 16. Concurrent markUserEdit() between Step 1 and Step 2 aborts Step 2 and rolls back Step 1 via undoSteps.
+  {
+    let step1Done = false
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'First item' }, { text: 'Second item' }]],
+    })
+    const baseReplace = h.adapter.replaceText!
+    let replaceCount = 0
+    const wrappedAdapter: PdfDocumentBridgeAdapter = {
+      ...h.adapter,
+      replaceText: async (search, replace, all, options) => {
+        replaceCount += 1
+        const res = await baseReplace(search, replace, all, options)
+        if (replaceCount === 1) {
+          step1Done = true
+          // Simulate user editing the PDF right after Step 1 finishes, before Step 2 starts.
+          documentBridge.markUserEdit()
+        }
+        return res
+      },
+    }
+    documentBridge.setPdfAdapter(wrappedAdapter, '/virtual/concurrent-rev.pdf')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'First item', replace: 'First updated' } },
+        { tool: 'replace_text', args: { search: 'Second item', replace: 'Second updated' } },
+      ],
+    }) as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(step1Done, true)
+    assert.equal(replaceCount, 1, 'Step 2 must not execute after concurrent user edit')
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.changed, false)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(res.failedIndex, 1)
+    assert.match(res.error ?? '', /Document revision conflict: expected 0, current 1/)
+    assert.equal(h.getUndoCalls(), 1)
+    assert.equal(h.getAnnotations().length, 0)
+    documentBridge.clear()
+  }
+
+  // 17. captureVirtualSnapshot throws if PDF client changes during snapshot capture (no error swallowing).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Page 1' }], [{ text: 'Page 2' }]],
+    })
+    const origClient = h.clientRef.current!
+    const origLoad = origClient.loadTextLayer.bind(origClient)
+    let loadCount = 0
+    origClient.loadTextLayer = async (pageIndex: number) => {
+      loadCount += 1
+      const layer = await origLoad(pageIndex)
+      if (loadCount === 1) {
+        h.clientRef.current = null
+      }
+      return layer
+    }
+    await assert.rejects(
+      () => Promise.resolve(h.adapter.captureVirtualSnapshot!()),
+      /PDF changed during snapshot capture/,
+    )
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
@@ -7124,6 +9520,12 @@ async function main(): Promise<void> {
   await verifyPreviewCancelBarrierAndEndRunCleanup()
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
+  await verifyPdfPageCacheBudgetOutlineAndLocate()
+  await verifyWordStructureCacheAndDuplicateParagraphLocate()
+  await verifyReadOutlineSliceVersionAndReadonlyLocator()
+  await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
+  await verifyLazyModuleLoadingAndRetryContracts()
+  await verifyPdfVirtualBatchStateAndRevisionGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

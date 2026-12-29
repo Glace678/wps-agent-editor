@@ -6,11 +6,13 @@ import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
 import { defaultSettings } from '@fortune-sheet/core'
 import {
+  detectUnmodeledXlsxParts,
   detectUnsupportedXlsxCharts,
   xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
 import {
   clearWorkbookSheetsCache,
+  estimateWorkbookSheetsBytes,
   getCachedWorkbookEntry,
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
@@ -169,8 +171,74 @@ async function run() {
   )
   assert.match(
     editorSource,
-    /confirmDialog\(t\('excelEditor\.unsupportedChartsSaveConfirm'\)\)/,
-    'ExcelEditor should prompt confirmation before overwriting a workbook with unsupported charts',
+    /t\('excelEditor\.unmodeledPartsSaveConfirm'/,
+    'ExcelEditor should prompt confirmation using unmodeledPartsSaveConfirm on degraded Save / Save As',
+  )
+  assert.doesNotMatch(
+    editorSource,
+    /if\s*\(\s*hasUnsupportedChartsRef\.current\s*&&\s*overwritesOriginal\s*\)/,
+    'ExcelEditor must not restrict unmodeled parts confirmation to overwritesOriginal only',
+  )
+
+  // 7. Unified detection covers pivotTables, pivotCache, tables, dynamic array metadata,
+  //    embedded charts, unmodeled drawings, and chartsheets.
+  const complexUnmodeledXlsx = await addZipEntries(plainXlsx, {
+    'xl/pivotTables/pivotTable1.xml': '<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    'xl/pivotCache/pivotCacheDefinition1.xml': '<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    'xl/tables/table1.xml': '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="SalesTable" displayName="SalesTable" ref="A1:B2"><tableColumns count="1"><tableColumn id="1" name="Revenue"/></tableColumns></table>',
+    'xl/metadata.xml': '<metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    'xl/charts/chart1.xml': '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>',
+    'xl/drawings/drawing1.xml': '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:twoCellAnchor><xdr:graphicFrame/></xdr:twoCellAnchor></xdr:wsDr>',
+    'xl/chartsheets/sheet1.xml': '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+  })
+  const complexDetection = await detectUnmodeledXlsxParts(complexUnmodeledXlsx)
+  assert.equal(complexDetection.hasUnmodeledParts, true)
+  assert.equal(complexDetection.counts.pivotTables, 1)
+  assert.equal(complexDetection.counts.tables, 1)
+  assert.equal(complexDetection.counts.dynamicArrayMetadata, 1)
+  assert.equal(complexDetection.counts.embeddedCharts, 1)
+  assert.equal(complexDetection.counts.drawings, 1)
+  assert.equal(complexDetection.counts.chartSheets, 1)
+  assert.equal(complexDetection.unsupportedChartCount, 2)
+
+  // 7b. Pure raster image drawing (<xdr:pic> only) is NOT flagged as unmodeled.
+  const pureImageDrawingXlsx = await addZipEntries(plainXlsx, {
+    'xl/drawings/drawing1.xml': '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"><xdr:twoCellAnchor><xdr:pic><xdr:nvPicPr/></xdr:pic></xdr:twoCellAnchor></xdr:wsDr>',
+  })
+  const pureImageDetection = await detectUnmodeledXlsxParts(pureImageDrawingXlsx)
+  assert.equal(pureImageDetection.hasUnmodeledParts, false)
+  assert.equal(pureImageDetection.counts.drawings, 0)
+
+  // 7c. Standalone detectUnmodeledXlsxParts rejects ZIP bombs before JSZip.loadAsync.
+  let standaloneBombJsZipCalls = 0
+  JSZip.loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
+    standaloneBombJsZipCalls += 1
+    return origLoadAsync.apply(JSZip, args)
+  }) as typeof JSZip.loadAsync
+  try {
+    await assert.rejects(
+      () => detectUnmodeledXlsxParts(bombBuf),
+      /ratio|compression/i,
+      'detectUnmodeledXlsxParts must reject high-ratio ZIP bomb before JSZip.loadAsync',
+    )
+    assert.equal(standaloneBombJsZipCalls, 0)
+  } finally {
+    JSZip.loadAsync = origLoadAsync
+  }
+
+  // 7d. Workbook memory estimator accounts for preservedParts byte size.
+  const complexImport = await xlsxBufferToSheetsWithMetadata(complexUnmodeledXlsx)
+  assert.ok(complexImport.workbookMetadata?.preservedParts)
+  const preservedBytes = complexImport.workbookMetadata.preservedParts.totalBytes
+  assert.ok(preservedBytes > 0)
+  const withoutPreserved = estimateWorkbookSheetsBytes(plainImport.sheets)
+  const withPreserved = estimateWorkbookSheetsBytes(
+    complexImport.sheets,
+    complexImport.workbookMetadata,
+  )
+  assert.ok(
+    withPreserved >= withoutPreserved + preservedBytes - 1024,
+    'estimateWorkbookSheetsBytes must include preservedParts.totalBytes',
   )
 }
 
