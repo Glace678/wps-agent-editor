@@ -83,7 +83,7 @@ export function delegateCodeEditorClipboardAction(
   const actionId = MONACO_CLIPBOARD_ACTIONS[action]
   const resolveEditors = loadEditors
     ?? (async () => {
-      const monaco = await import('./utils/code-monaco')
+      const monaco = await import('./utils/monaco-core')
       return monaco.editor.getEditors()
     })
 

@@ -101,6 +101,11 @@ import {
   recordWordExportException,
   type ActiveWordExport,
 } from '../word-save'
+import {
+  WordExportWorkerClient,
+  canUseWordExportWorker,
+  type WordExportSnapshotPayload,
+} from '../word/word-export-worker-client'
 import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
@@ -110,6 +115,17 @@ import {
   type WordViewMode,
   type WordViewSnapshot,
 } from '../components/WordViewStatusBar'
+import {
+  applyProseMirrorLocateDecoration,
+  clearProseMirrorLocateDecoration,
+  measureWordLocateHighlightRects,
+  resolveWordLocateRangeFromEvent,
+  type ProseMirrorDecorationApiLike,
+  type ProseMirrorViewLike,
+  type WordLocateBlockKind,
+  type WordLocateHighlightRect,
+  type WordLocateOffsetOutcome,
+} from './word-locate-highlight'
 import type { DocumentEvent } from '@/types/document'
 
 const LazyWordInsertTableDialog = lazy(async () => {
@@ -424,6 +440,7 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordFontColorPickerCleanup?: () => void
   __wordDocumentModeCleanup?: () => void
   __wordCommentsDirtyCleanup?: () => void
+  __wpsDocxPackager?: (payload: WordExportSnapshotPayload) => Promise<Blob | null>
   toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
     config?: { texts?: Record<string, string> }
     emitCommand?: (payload: {
@@ -640,7 +657,7 @@ interface WordSuperDocHostProps {
   modules: SuperDocConfig['modules']
   onReady?: (event: SuperDocReadyEvent) => void
   onEditorCreate?: (event: SuperDocEditorCreateEvent) => void
-  onPaginationUpdate?: (event: { totalPages?: number }) => void
+  onPaginationUpdate?: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => void
   onZoomChange?: (event: SuperDocZoomChangeEvent) => void
   onTransaction?: (event: SuperDocTransactionEvent) => void
   onEditorUpdate?: SuperDocConfig['onEditorUpdate']
@@ -648,7 +665,7 @@ interface WordSuperDocHostProps {
 }
 
 type WordSuperDocInitConfig = SuperDocConfig & {
-  onPaginationUpdate?: (event: { totalPages?: number }) => void
+  onPaginationUpdate?: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => void
 }
 
 function WordSuperDocHost({
@@ -750,7 +767,7 @@ function WordSuperDocHost({
               callbacksRef.current.onEditorCreate?.(event)
             }
           },
-          onPaginationUpdate: (event: { totalPages?: number }) => {
+          onPaginationUpdate: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => {
             if (!cancelled) {
               callbacksRef.current.onPaginationUpdate?.(event)
             }
@@ -852,6 +869,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const instanceRef = useRef<SuperDocInstance | null>(null)
   const [superdocInstance, setSuperdocInstance] = useState<SuperDocInstance | null>(null)
   const [totalPages, setTotalPages] = useState<number | null>(null)
+  const [isLayoutProgressive, setIsLayoutProgressive] = useState(false)
   const savePathRef = useRef(filePath)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   // Stat of the file as last loaded/saved; compared before overwriting to
@@ -877,6 +895,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const sourceDocumentWeakRef = useRef<WeakRef<File> | null>(null)
   const saveInFlightCountRef = useRef(0)
   const activeExportRef = useRef<ActiveWordExport | null>(null)
+  const exportWorkerClientRef = useRef<WordExportWorkerClient | null>(null)
   const [error, setError] = useState<WordLoadError>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
@@ -924,6 +943,21 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   })
   const editorRootRef = useRef<HTMLDivElement | null>(null)
   const [agentPointer, setAgentPointer] = useState<{ label: string; left: number; top: number } | null>(null)
+  const [locateHighlight, setLocateHighlight] = useState<{
+    rects: WordLocateHighlightRect[]
+    from: number
+    to: number
+    blockIndex?: number
+    blockKind?: WordLocateBlockKind
+  } | null>(null)
+  const locateHighlightViewRef = useRef<ProseMirrorViewLike | null>(null)
+  const clearLocateHighlight = useCallback(() => {
+    setLocateHighlight(null)
+    if (locateHighlightViewRef.current) {
+      clearProseMirrorLocateDecoration(locateHighlightViewRef.current)
+      locateHighlightViewRef.current = null
+    }
+  }, [])
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
   const editorRef = useRef<Editor | null>(null)
   const lastNonMenuFocusRef = useRef<Element | null>(null)
@@ -1147,41 +1181,201 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     return null
   }
 
+  useEffect(() => {
+    clearLocateHighlight()
+  }, [clearLocateHighlight, filePath, reloadToken])
+
+  useEffect(() => {
+    if (viewMode !== 'page') {
+      clearLocateHighlight()
+    }
+  }, [clearLocateHighlight, viewMode])
+
   const locateAgentOffset = async (
     offset: number | undefined,
     isStale?: () => boolean,
-  ): Promise<{ left: number; top: number } | null> => {
-    if (typeof offset !== 'number' || !Number.isFinite(offset)) return null
+    rangeEnd?: number,
+    blockKind?: WordLocateBlockKind,
+  ): Promise<WordLocateOffsetOutcome | null> => {
+    if (typeof offset !== 'number' || !Number.isFinite(offset)) {
+      return null
+    }
     const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
-    const view = (activeEditor as {
-      view?: {
-        state?: { doc?: { content?: { size?: number } } }
-      }
-    } | null)?.view
+    const view = (activeEditor as { view?: ProseMirrorViewLike } | null)?.view ?? null
     const maxPos = view?.state?.doc?.content?.size ?? offset
     const clamped = Math.max(0, Math.min(Math.floor(offset), maxPos))
+    const rawEnd = typeof rangeEnd === 'number' && Number.isFinite(rangeEnd) ? Math.floor(rangeEnd) : clamped
+    const clampedEnd = Math.max(clamped, Math.min(rawEnd, maxPos))
     const presentation =
       (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
       ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
-    const scrollOptions = { block: 'center' as const, behavior: 'auto' as const }
+    const scrollOptions = {
+      block: 'center' as const,
+      behavior: 'auto' as const,
+      suppressSelectionSyncScroll: true,
+    }
     let scrolled = false
     if (typeof presentation?.scrollToPositionAsync === 'function') {
       try {
         scrolled = Boolean(await presentation.scrollToPositionAsync(clamped, scrollOptions))
-      } catch {
-        /* Fall back to direct coords lookup when async presentation scroll fails. */
+      } catch (scrollError) {
+        console.debug('[WordEditor] Async presentation scroll failed, falling back to sync coords:', scrollError)
       }
-      if (isStale?.()) return null
+      if (isStale?.()) {
+        return null
+      }
     } else if (typeof presentation?.scrollToPosition === 'function') {
       try {
         scrolled = Boolean(presentation.scrollToPosition(clamped, scrollOptions))
-      } catch {
-        /* Fall back to direct coords lookup when presentation scroll fails. */
+      } catch (scrollError) {
+        console.debug('[WordEditor] Presentation scroll failed, falling back to sync coords:', scrollError)
       }
     }
-    if (scrolled) return null
-    return locateAgentOffsetSync(clamped)
+
+    const decorationApi = (activeEditor as {
+      prosemirrorDecorationApi?: ProseMirrorDecorationApiLike
+    } | null)?.prosemirrorDecorationApi ?? null
+    const root = editorRootRef.current
+    const centerAndMeasure = () => {
+      let current = measureWordLocateHighlightRects({
+        presentation,
+        view,
+        root,
+        from: clamped,
+        to: clampedEnd,
+      })
+      if (root && current.rangeRects.length > 0) {
+        const scrollEl = findWordScrollContainer(root)
+        if (scrollEl) {
+          const rootRect = root.getBoundingClientRect()
+          const scrollRect = scrollEl.getBoundingClientRect()
+          const firstRect = current.rangeRects[0]!
+          const visibleTop = scrollRect.top - rootRect.top
+          const visibleBottom = scrollRect.bottom - rootRect.top
+          if (firstRect.top < visibleTop + 24 || firstRect.top + firstRect.height > visibleBottom - 24) {
+            const desiredTop = visibleTop + Math.max(40, Math.round(scrollEl.clientHeight * 0.35))
+            const delta = firstRect.top - desiredTop
+            scrollEl.scrollTop = Math.max(0, Math.round(scrollEl.scrollTop + delta))
+            current = measureWordLocateHighlightRects({
+              presentation,
+              view,
+              root,
+              from: clamped,
+              to: clampedEnd,
+            })
+          }
+        }
+      }
+      return current
+    }
+
+    if (scrolled) {
+      // Wait for SuperDoc virtualized page layout to paint rects (up to ~6 frames) before centering & measuring.
+      let measured = centerAndMeasure()
+      for (let attempt = 0; attempt < 6 && measured.rangeRects.length === 0; attempt += 1) {
+        await new Promise<void>((resolveFrame) => {
+          requestAnimationFrame(() => resolveFrame())
+        })
+        if (isStale?.()) {
+          return null
+        }
+        measured = centerAndMeasure()
+      }
+      if (measured.rangeRects.length > 0) {
+        await new Promise<void>((resolveFrame) => {
+          requestAnimationFrame(() => resolveFrame())
+        })
+        if (isStale?.()) {
+          return null
+        }
+        measured = centerAndMeasure()
+      }
+      if (view) {
+        applyProseMirrorLocateDecoration(
+          view,
+          { from: clamped, to: clampedEnd, blockKind },
+          decorationApi,
+        )
+        locateHighlightViewRef.current = view
+      }
+      return {
+        located: true,
+        coords: measured.coords,
+        rangeRects: measured.rangeRects,
+        from: clamped,
+        to: clampedEnd,
+        blockKind,
+      }
+    }
+
+    const syncCoords = locateAgentOffsetSync(clamped)
+    if (!syncCoords) {
+      return null
+    }
+    const measured = centerAndMeasure()
+    if (view) {
+      applyProseMirrorLocateDecoration(
+        view,
+        { from: clamped, to: clampedEnd, blockKind },
+        decorationApi,
+      )
+      locateHighlightViewRef.current = view
+    }
+    return {
+      located: true,
+      coords: measured.coords ?? syncCoords,
+      rangeRects: measured.rangeRects,
+      from: clamped,
+      to: clampedEnd,
+      blockKind,
+    }
   }
+
+  useEffect(() => {
+    if (!locateHighlight) {
+      return
+    }
+    const root = editorRootRef.current
+    const scrollEl = findWordScrollContainer(root)
+    if (!root || !scrollEl) {
+      return
+    }
+    let rafId: number | null = null
+    const syncRects = () => {
+      rafId = null
+      const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+      const view = (activeEditor as { view?: ProseMirrorViewLike } | null)?.view ?? null
+      const presentation =
+        (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
+        ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
+      const measured = measureWordLocateHighlightRects({
+        presentation,
+        view,
+        root,
+        from: locateHighlight.from,
+        to: locateHighlight.to,
+      })
+      setLocateHighlight((current) => {
+        if (!current || current.from !== locateHighlight.from || current.to !== locateHighlight.to) {
+          return current
+        }
+        return { ...current, rects: measured.rangeRects }
+      })
+    }
+    const onScroll = () => {
+      if (rafId !== null) {
+        return
+      }
+      rafId = requestAnimationFrame(syncRects)
+    }
+    scrollEl.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      scrollEl.removeEventListener('scroll', onScroll)
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [locateHighlight?.from, locateHighlight?.to])
 
   useEffect(() => {
     let timer: number | null = null
@@ -1190,7 +1384,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
 
     const showPointer = (label: string, left: number, top: number) => {
       setAgentPointer({ label, left, top })
-      if (timer != null) clearTimeout(timer)
+      if (timer != null) {
+        clearTimeout(timer)
+      }
       timer = window.setTimeout(() => {
         timer = null
         setAgentPointer(null)
@@ -1198,49 +1394,95 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     }
 
     const unsubscribe = documentBridge.subscribeDocumentEvents((event: DocumentEvent) => {
-      if (event.engine !== 'superdoc' || !event.operationId) return
+      if (event.engine !== 'superdoc' || !event.operationId) {
+        return
+      }
       if (
         event.type !== 'operation-prepared'
         && event.type !== 'operation-applied'
         && event.type !== 'cursor-moved'
-      ) return
+      ) {
+        return
+      }
 
       const hasOffset = typeof event.position?.offset === 'number' && Number.isFinite(event.position.offset)
-      if (event.type === 'operation-prepared' && !hasOffset) return
-      if ((event.type === 'operation-applied' || event.type === 'cursor-moved') && !hasOffset && !event.text) return
+      if (event.type === 'operation-prepared' && !hasOffset) {
+        return
+      }
+      if ((event.type === 'operation-applied' || event.type === 'cursor-moved') && !hasOffset && !event.text) {
+        return
+      }
 
       const token = ++locateToken
       const isStale = () => disposed || locateToken !== token
+      const targetRange = resolveWordLocateRangeFromEvent(event)
 
       void (async () => {
-        let located: { left: number; top: number } | null = null
-        try {
-          located = await locateAgentOffset(event.position?.offset, isStale)
-        } catch {
-          /* Best-effort Word offset navigation must not reject. */
+        let offsetOutcome: WordLocateOffsetOutcome | null = null
+        if (hasOffset) {
+          try {
+            offsetOutcome = await locateAgentOffset(
+              targetRange?.from ?? event.position?.offset,
+              isStale,
+              targetRange?.to,
+              targetRange?.blockKind,
+            )
+          } catch (locateError) {
+            console.debug('[WordEditor] Word offset navigation failed:', locateError)
+          }
+          if (isStale()) {
+            return
+          }
+          if (offsetOutcome?.located) {
+            setLocateHighlight({
+              rects: offsetOutcome.rangeRects,
+              from: offsetOutcome.from,
+              to: offsetOutcome.to,
+              blockIndex: targetRange?.blockIndex,
+              blockKind: offsetOutcome.blockKind,
+            })
+            if (offsetOutcome.coords) {
+              showPointer(event.agentName || 'Agent', offsetOutcome.coords.left, offsetOutcome.coords.top)
+            } else {
+              setAgentPointer(null)
+            }
+            return
+          }
         }
-        if (isStale()) return
-        if (!located) {
-          located = locateAgentText(event.text)
-        }
-        if (!located) {
-          if (event.type === 'operation-prepared') return
+
+        const textCoords = !hasOffset ? locateAgentText(event.text) : null
+        if (!textCoords) {
+          if (event.type === 'operation-prepared') {
+            return
+          }
           const root = editorRootRef.current
-          if (!root) return
+          if (!root) {
+            return
+          }
           showPointer(event.agentName || 'Agent', root.clientWidth / 2, root.clientHeight / 2)
           return
         }
-        showPointer(event.agentName || 'Agent', located.left, located.top)
+        showPointer(event.agentName || 'Agent', textCoords.left, textCoords.top)
       })()
     })
+
+    const root = editorRootRef.current
+    const handlePointerDownClear = () => {
+      clearLocateHighlight()
+    }
+    root?.addEventListener('pointerdown', handlePointerDownClear, true)
 
     return () => {
       disposed = true
       locateToken += 1
       unsubscribe()
-      if (timer != null) clearTimeout(timer)
+      root?.removeEventListener('pointerdown', handlePointerDownClear, true)
+      clearLocateHighlight()
+      if (timer != null) {
+        clearTimeout(timer)
+      }
     }
-  }, [])
+  }, [clearLocateHighlight])
 
   useEffect(() => {
     const cached = getCachedSystemFontFaces(language)
@@ -1408,6 +1650,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     setSuperdocInstance(null)
     setEditorInstance(null)
     setTotalPages(null)
+    setIsLayoutProgressive(false)
     setDocumentMode('editing')
     setViewMode('page')
     setViewSnapshot({ html: '', outline: [] })
@@ -1497,7 +1740,15 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         initGateTimerRef.current = null
       }
       clearViewSnapshotTimer()
-      cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
+      if (exportWorkerClientRef.current) {
+        exportWorkerClientRef.current.dispose()
+        exportWorkerClientRef.current = null
+      }
+      const prevInstance = instanceRef.current as WordSuperdocWithCleanups | null
+      if (prevInstance) {
+        prevInstance.__wpsDocxPackager = undefined
+      }
+      cleanupWordInstanceHooks(prevInstance)
       sourceDocumentWeakRef.current = null
       activeExportRef.current = null
       instanceRef.current = null
@@ -1507,6 +1758,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   }, [clearViewSnapshotTimer, filePath, reloadToken])
 
   useEffect(() => () => {
+    if (exportWorkerClientRef.current) {
+      exportWorkerClientRef.current.dispose()
+      exportWorkerClientRef.current = null
+    }
     cancelPendingConflictReload(pendingConflictReloadRef, {
       reason: 'Conflict reload cancelled because editor unmounted',
     })
@@ -1985,6 +2240,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const sourceDocument = documentRef.current ?? sourceDocumentWeakRef.current?.deref() ?? null
+      if (canUseWordExportWorker()) {
+        if (!exportWorkerClientRef.current) {
+          exportWorkerClientRef.current = new WordExportWorkerClient()
+        }
+        const workerClient = exportWorkerClientRef.current
+        ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager = (payload) =>
+          workerClient.packageDocx(payload)
+      }
       const blob = await exportWordDocumentForSave({
         exportDocx: () => instance.export({ triggerDownload: false }),
         tracker: activeExportRef,
@@ -2684,7 +2947,11 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       data-word-eye-care={eyeCare ? 'true' : 'false'}
       data-manages-document-zoom
     >
-      <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
+      <WordDocumentLayout
+        superdoc={superdocInstance}
+        totalPages={totalPages}
+        isLayoutProgressive={isLayoutProgressive}
+      >
         <WordSuperDocHost
           key={`${filePath}:${reloadToken}:${currentLoadedDocument.displayName}:${currentLoadedDocument.fileSize}`}
           className="min-h-0 flex-1"
@@ -2700,11 +2967,25 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             editorRef.current = editor
             setEditorInstance(editor)
           }}
-          onPaginationUpdate={(event: { totalPages?: number }) => {
-            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+          onPaginationUpdate={(event: {
+            totalPages?: number
+            isProgressive?: boolean
+            isFinal?: boolean
+          }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) {
+              return
+            }
+            const progressive = event?.isProgressive === true && event?.isFinal !== true
+            setIsLayoutProgressive(progressive)
             // 构造期回调不会漏掉 onReady 前后的首轮分页事件。
-            if (typeof event?.totalPages === 'number' && event.totalPages > 0) {
-              setTotalPages(event.totalPages)
+            const nextTotalPages = event?.totalPages
+            if (typeof nextTotalPages === 'number' && nextTotalPages > 0) {
+              setTotalPages((prev) => {
+                if (progressive && prev !== null && nextTotalPages < prev) {
+                  return prev
+                }
+                return nextTotalPages
+              })
             }
           }}
           onZoomChange={(event: { zoom?: number }) => {
@@ -2862,6 +3143,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               armDirtyTracking()
             }
             if (result.shouldMarkUserEdit) {
+              clearLocateHighlight()
               documentBridge.markUserEdit()
             }
             if (result.shouldMarkDirty) {
@@ -2973,6 +3255,29 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         viewMode={viewMode}
         zoom={zoom}
       />
+      {viewMode === 'page' && locateHighlight && locateHighlight.rects.length > 0 && (
+        <div
+          className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
+          data-testid="agent-word-locate-highlight"
+          data-locate-from={locateHighlight.from}
+          data-locate-to={locateHighlight.to}
+          data-locate-block-index={locateHighlight.blockIndex ?? ''}
+          data-locate-block-kind={locateHighlight.blockKind ?? ''}
+        >
+          {locateHighlight.rects.map((rect, idx) => (
+            <div
+              key={`${locateHighlight.from}:${locateHighlight.to}:${idx}`}
+              className="absolute rounded-sm border border-fuchsia-500/70 bg-fuchsia-400/20"
+              style={{
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height,
+              }}
+            />
+          ))}
+        </div>
+      )}
       {viewMode === 'page' && agentPointer && (
         <div
           className="pointer-events-none absolute z-30"
