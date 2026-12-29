@@ -78,7 +78,7 @@ import { usePdfSave, type PdfExportFormat } from './use-pdf-save'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
-import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
+import { PdfBodyEditLayer, PdfLocateHighlightLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { PdfOutlinePanel } from './PdfOutlinePanel'
 import { PdfPageLinkLayer } from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
@@ -699,6 +699,18 @@ export function PdfViewer({
   // the resolution media query re-subscribes whenever the value changes.
   const [devicePixelRatio, setDevicePixelRatio] = useState(() => window.devicePixelRatio || 1)
   const [canAnnotate, setCanAnnotate] = useState(false)
+  const canAnnotateRef = useRef(false)
+  canAnnotateRef.current = canAnnotate
+  const [canEdit, setCanEdit] = useState(false)
+  const canEditRef = useRef(false)
+  canEditRef.current = canEdit
+  const [canAssemble, setCanAssemble] = useState(false)
+  const [canPrint, setCanPrint] = useState(false)
+  const canPrintRef = useRef(false)
+  canPrintRef.current = canPrint
+  const [canCopy, setCanCopy] = useState(false)
+  const canCopyRef = useRef(false)
+  canCopyRef.current = canCopy
   const [hasSignatures, setHasSignatures] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
 
@@ -754,6 +766,10 @@ export function PdfViewer({
   const [findTruncated, setFindTruncated] = useState(false)
   const [findHasSelectableText, setFindHasSelectableText] = useState(true)
   const [searchRevision, setSearchRevision] = useState(0)
+  const [locateHighlight, setLocateHighlight] = useState<{
+    pageIndex: number
+    rects: PdfNormalizedRect[]
+  } | null>(null)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -1442,6 +1458,14 @@ export function PdfViewer({
       setError(null)
       setErrorCode(null)
       setCanAnnotate(false)
+      canAnnotateRef.current = false
+      setCanEdit(false)
+      canEditRef.current = false
+      setCanAssemble(false)
+      setCanPrint(false)
+      canPrintRef.current = false
+      setCanCopy(false)
+      canCopyRef.current = false
       setHasSignatures(false)
       canUndoEditRef.current = false
       canRedoEditRef.current = false
@@ -1487,6 +1511,14 @@ export function PdfViewer({
       setPages(result.pages)
       installAnnotations(result.annotations)
       setCanAnnotate(result.canAnnotate)
+      canAnnotateRef.current = result.canAnnotate
+      setCanEdit(result.canEdit)
+      canEditRef.current = result.canEdit
+      setCanAssemble(result.canAssemble)
+      setCanPrint(result.canPrint)
+      canPrintRef.current = result.canPrint
+      setCanCopy(result.canCopy)
+      canCopyRef.current = result.canCopy
       setHasSignatures(result.hasSignatures)
       canUndoEditRef.current = result.canUndo
       canRedoEditRef.current = result.canRedo
@@ -2814,6 +2846,9 @@ export function PdfViewer({
   const removeSelectedAnnotation = useCallback(() => {
     const pageImgTarget = selectedPageImageRef.current
     if (pageImgTarget) {
+      if (!canEditRef.current) {
+        return
+      }
       const client = clientRef.current
       const { pageIndex, index: deletedImgIndex, rect } = pageImgTarget
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null
@@ -2851,7 +2886,9 @@ export function PdfViewer({
       return
     }
     const client = clientRef.current
-    if (!client) return
+    if (!client || !canAnnotateRef.current) {
+      return
+    }
     const targetPageIndex = annotationsRef.current.find((record) => record.id === id)?.pageIndex
     setSelectedAnnotationId(null)
     queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation', false, () => {
@@ -2986,6 +3023,7 @@ export function PdfViewer({
       const active = document.activeElement
       if (
         editModeRef.current
+        || !canCopyRef.current
         || pagesRef.current.length === 0
         || isEditableTarget(active)
         || isBlockedShortcutTarget(rootRef.current, active)
@@ -3006,13 +3044,20 @@ export function PdfViewer({
   useEffect(() => {
     if (!onRegisterCopy) return
     const handleCopy = (): boolean => {
-      if (!documentSelectAllActiveRef.current) return false
       const active = document.activeElement
       if (isEditableTarget(active) || isBlockedShortcutTarget(rootRef.current, active)) {
         return false
       }
+      if (!canCopyRef.current) {
+        return true
+      }
+      if (!documentSelectAllActiveRef.current) {
+        return false
+      }
       const client = clientRef.current
-      if (!client) return false
+      if (!client) {
+        return false
+      }
       void client.extractText({ plain: true })
         .then(async (text) => {
           if (clientRef.current !== client) return
@@ -3103,6 +3148,35 @@ export function PdfViewer({
     currentPageRef.current = pageNumber
     setCurrentPage(pageNumber)
   }, [])
+
+  const clearLocateHighlight = useCallback(() => {
+    setLocateHighlight(null)
+  }, [])
+
+  const locateRegion = useCallback((target: {
+    page: number
+    bbox?: PdfNormalizedRect
+    rects?: PdfNormalizedRect[]
+  }) => {
+    const totalPages = pagesRef.current.length
+    if (!Number.isInteger(target.page) || target.page < 1 || (totalPages > 0 && target.page > totalPages)) {
+      return
+    }
+    let resolvedRects: PdfNormalizedRect[] = []
+    if (target.rects && target.rects.length > 0) {
+      resolvedRects = target.rects
+    } else if (target.bbox) {
+      resolvedRects = [target.bbox]
+    }
+    if (resolvedRects.length > 0) {
+      const pageIndex = target.page - 1
+      setLocateHighlight({ pageIndex, rects: resolvedRects })
+      scrollToSearchMatch({ pageIndex, rects: resolvedRects })
+      return
+    }
+    setLocateHighlight(null)
+    goToPage(target.page)
+  }, [goToPage, scrollToSearchMatch])
 
   const capturePreviousFocus = useCallback((candidate?: HTMLElement | null) => {
     const active = candidate ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
@@ -3304,6 +3378,9 @@ export function PdfViewer({
       const prepared = await preparePdfImageBytes(file, language, current)
       if (!prepared || !current()) return
       if (target.kind === 'annotation') {
+        if (!canAnnotateRef.current) {
+          return
+        }
         const latestAnnotation = annotationsRef.current.find(
           (record): record is PdfUiImageAnnotation => (
             record.id === target.annotation.id && record.type === 'image'
@@ -3324,6 +3401,9 @@ export function PdfViewer({
           false,
           () => setThumbnailVersion((value) => value + 1),
         )
+        return
+      }
+      if (!canEditRef.current) {
         return
       }
       const record: PdfImageAnnotationRecord = {
@@ -3358,7 +3438,7 @@ export function PdfViewer({
 
   const rotatePagesPersistent = useCallback((pageIndices: number[], delta: 90 | 270) => {
     const client = clientRef.current
-    if (!canAnnotate || !client || pageIndices.length === 0) {
+    if (!canAssemble || !client || pageIndices.length === 0) {
       setRotation((value) => ((value + delta) % 360) as PdfRotation)
       return
     }
@@ -3373,11 +3453,13 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
 
   const handleInsertBlankPage = useCallback((index: number) => {
     const client = clientRef.current
-    if (!canAnnotate || !client) return
+    if (!canAssemble || !client) {
+      return
+    }
     discardFreshAnnotations()
     blurActiveTextEditor()
     flushBodyDrafts()
@@ -3389,11 +3471,13 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
 
   const handleDeletePages = useCallback((pageIndices: number[]) => {
     const client = clientRef.current
-    if (!canAnnotate || !client) return
+    if (!canAssemble || !client) {
+      return
+    }
     const unique = [...new Set(pageIndices)].filter((index) => index >= 0 && index < pagesRef.current.length)
     if (unique.length === 0) return
     if (unique.length >= pagesRef.current.length) {
@@ -3413,11 +3497,13 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, language, queueMutation, selectPageImage, setSelectedAnnotationId])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, language, queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const handleReorderPages = useCallback((order: number[]) => {
     const client = clientRef.current
-    if (!canAnnotate || !client) return
+    if (!canAssemble || !client) {
+      return
+    }
     discardFreshAnnotations()
     blurActiveTextEditor()
     flushBodyDrafts()
@@ -3429,19 +3515,23 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
 
   const handleTriggerMergePdf = useCallback((insertAt: number) => {
-    if (!canAnnotate) return
+    if (!canAssemble) {
+      return
+    }
     pendingMergeInsertAtRef.current = insertAt
     mergePdfInputRef.current?.click()
-  }, [canAnnotate])
+  }, [canAssemble])
 
   const handleMergePdfFile = useCallback(async (file: File) => {
     const client = clientRef.current
     const insertAt = pendingMergeInsertAtRef.current
     pendingMergeInsertAtRef.current = undefined
-    if (!client || !canAnnotate) return
+    if (!client || !canAssemble) {
+      return
+    }
     const current = () => clientRef.current === client
     try {
       const data = await file.arrayBuffer()
@@ -3449,18 +3539,20 @@ export function PdfViewer({
       discardFreshAnnotations()
       blurActiveTextEditor()
       flushBodyDrafts()
-      structureEditedRef.current = true
       queueMutation(
         client,
         () => client.mergePdf(data, insertAt),
         'merge pdf',
         false,
-        () => invalidatePagesAfterStructureChange(client),
+        () => {
+          structureEditedRef.current = true
+          invalidatePagesAfterStructureChange(client)
+        },
       )
     } catch (cause) {
       if (current()) showOperationError('merge pdf', cause)
     }
-  }, [blurActiveTextEditor, canAnnotate, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation, showOperationError])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation, showOperationError])
 
   // Toolbar and shortcut rotation remain view-only; persistent page rotation is
   // triggered explicitly from the Page Organizer panel.
@@ -3514,7 +3606,7 @@ export function PdfViewer({
   }, [])
   const getPageCount = useCallback(() => pagesRef.current.length, [])
   const { saving, saveInlineText, saveAsDocument, exportDocument } = usePdfSave({
-    filePath, language, hasSignatures, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
+    filePath, language, hasSignatures, canCopy, clientRef, dirtyRef, baselineRef, pendingConflictReloadRef,
     editEpochRef, queuedEditsRef, mutationQueueRef, hasUncommittedText, hasPendingCommentDraft,
     discardFreshAnnotations, blurActiveTextEditor, flushCommentDraft, flushBodyDrafts,
     preserveViewForReload, requestReload, getPageCount,
@@ -3564,6 +3656,7 @@ export function PdfViewer({
       getClient: () => clientRef.current,
       getPages: () => pagesRef.current,
       getRotation: () => rotationRef.current,
+      canPrint: () => canPrintRef.current,
       getScrollElement: () => scrollRef.current,
       flushBeforePrint: async () => {
         discardFreshAnnotations()
@@ -3574,6 +3667,10 @@ export function PdfViewer({
       },
       onProgress: (progress) => setPrintProgress(progress),
       onError: (cause) => {
+        if (cause instanceof MuPdfClientError && cause.code === 'print-not-permitted') {
+          void alertDialog(pdfMessage(language, 'printNotPermitted'))
+          return
+        }
         console.error('[PdfViewer] Print failed:', cause)
         void alertDialog(pdfMessage(language, 'printFailed'))
       },
@@ -3602,27 +3699,103 @@ export function PdfViewer({
   })
 
   usePdfBridgeAdapter({
-    filePath, pages, canAnnotate, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
+    filePath, pages, canAnnotate, canEdit, canCopy, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
     onJournalState: handleSaveJournalState, eligibleFontFaces,
-    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage,
+    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage, locateRegion,
   })
 
   useEffect(() => {
+    setLocateHighlight(null)
+  }, [filePath, reloadToken])
+
+  useEffect(() => {
+    if (!locateHighlight) {
+      return
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        clearLocateHighlight()
+      }
+    }
+    const scroller = scrollRef.current
+    const handlePointerDown = () => {
+      clearLocateHighlight()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    if (scroller) {
+      scroller.addEventListener('pointerdown', handlePointerDown)
+    }
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      if (scroller) {
+        scroller.removeEventListener('pointerdown', handlePointerDown)
+      }
+    }
+  }, [clearLocateHighlight, locateHighlight])
+
+  useEffect(() => {
     const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
-      if (event.engine !== 'pdf' || event.type !== 'operation-applied') return
+      if (event.engine !== 'pdf' || event.type !== 'operation-applied') {
+        return
+      }
       const page = event.position?.page
-      if (typeof page !== 'number' || !Number.isFinite(page)) return
+      if (typeof page !== 'number' || !Number.isFinite(page)) {
+        return
+      }
       try {
         goToPage(page)
-      } catch {
-        /* Best-effort PDF page navigation must not disrupt documentBridge.execute. */
+      } catch (cause) {
+        console.warn('[PdfViewer] Best-effort PDF page navigation failed:', cause)
       }
     })
     return unsubscribe
   }, [goToPage])
+
+  useEffect(() => {
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+      if (event.engine !== 'pdf' || event.type !== 'cursor-moved') {
+        return
+      }
+      const expectedVersion = `${filePath}:${documentBridge.getDocumentGeneration()}:${editEpochRef.current}`
+      if (event.docVersion !== undefined && event.docVersion !== expectedVersion) {
+        return
+      }
+      const page = event.position?.page
+      const totalPages = pagesRef.current.length
+      if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || (totalPages > 0 && page > totalPages)) {
+        return
+      }
+      if (event.bbox) {
+        locateRegion({ page, bbox: event.bbox })
+        return
+      }
+      if (event.text && event.text.trim().length > 0 && clientRef.current && typeof clientRef.current.searchText === 'function') {
+        const activeClient = clientRef.current
+        const matchIndex = event.matchIndex ?? 0
+        void activeClient.searchText(event.text.trim(), { startPage: page, endPage: page })
+          .then((result) => {
+            if (clientRef.current !== activeClient) {
+              return
+            }
+            const selected = result.matches[matchIndex]
+            if (selected && selected.rects.length > 0) {
+              locateRegion({ page, rects: selected.rects })
+              return
+            }
+            locateRegion({ page })
+          })
+          .catch((cause: unknown) => {
+            console.warn('[PdfViewer] Failed to resolve cursor-moved searchText:', cause)
+          })
+        return
+      }
+      locateRegion({ page })
+    })
+    return unsubscribe
+  }, [filePath, locateRegion])
 
   useEffect(() => {
     const tracker = deferredUserEditTrackerRef.current
@@ -3743,7 +3916,18 @@ export function PdfViewer({
   const isReviewToolActive = editMode && (isMarkupTool(currentTool) || currentTool === 'note')
 
   return (
-    <div ref={rootRef} tabIndex={-1} data-manages-document-zoom className="pdf-viewer-panel relative flex h-full min-h-0 flex-col focus:outline-none">
+    <div
+      ref={rootRef}
+      tabIndex={-1}
+      data-manages-document-zoom
+      className="pdf-viewer-panel relative flex h-full min-h-0 flex-col focus:outline-none"
+      onCopy={(event) => {
+        if (!canCopy && !isEditableTarget(event.target)) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+      }}
+    >
       <div data-pdf-print-hide className="shrink-0">
         <PdfToolbar
           currentPage={currentPage}
@@ -3752,7 +3936,9 @@ export function PdfViewer({
           fitMode={fitMode}
           layout={layout}
           editMode={editMode}
-          editEnabled={canAnnotate && !loading && !saving}
+          editEnabled={(canAnnotate || canEdit) && !loading && !saving}
+          canAnnotate={canAnnotate}
+          canEdit={canEdit}
           currentTool={currentTool}
           fontSize={editFontSize}
           fontWeight={editFontBold ? 700 : 400}
@@ -3763,14 +3949,15 @@ export function PdfViewer({
           fontFaces={eligibleFontFaces}
           canUndoEdit={canUndoEdit}
           canRedoEdit={canRedoEdit}
-          canDeleteSelection={Boolean(selectedAnnotId || selectedPageImage)}
-          canReplaceImage={Boolean(selectedPageImage || selectedImage)}
+          canDeleteSelection={Boolean((selectedAnnotId && canAnnotate) || (selectedPageImage && canEdit))}
+          canReplaceImage={Boolean((selectedPageImage && canEdit) || (selectedImage && canAnnotate))}
           organizerOpen={organizerOpen}
           sidebarTab={sidebarTab}
           annotationsOpen={annotationsOpen}
           annotationCount={reviewAnnotations.length}
           markupColor={selectedReviewAnnotation?.color ?? markupColor}
-          canExport={!loading && !saving && pages.length > 0}
+          canSaveAs={!loading && !saving && pages.length > 0}
+          canExport={canCopy && !loading && !saving && pages.length > 0}
           onPrevPage={() => goToPage(stepPdfPage(currentPageRef.current, -1, layout))}
           onNextPage={() => goToPage(stepPdfPage(currentPageRef.current, 1, layout))}
           onGoToPage={goToPage}
@@ -3801,7 +3988,7 @@ export function PdfViewer({
           }}
           onToggleAnnotations={() => setAnnotationsOpen((value) => !value)}
           onToggleEditMode={() => {
-            if (!canAnnotate) {
+            if (!canAnnotate && !canEdit) {
               void alertDialog(pdfMessage(language, 'readOnly'))
               return
             }
@@ -3902,7 +4089,7 @@ export function PdfViewer({
           {pdfMessage(language, workerWarning === 'fatal' ? 'workerDegraded' : 'workerEditsKept')}
         </p>
       )}
-      {(hasSignatures || (!loading && pages.length > 0 && !canAnnotate)) && (
+      {(hasSignatures || (!loading && pages.length > 0 && !canAnnotate && !canEdit)) && (
         <div data-pdf-print-hide className="shrink-0 border-b border-amber-300/70 bg-amber-50 px-3 py-1.5 text-xs text-amber-950 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-100">
           {hasSignatures ? pdfMessage(language, 'signed') : pdfMessage(language, 'readOnly')}
         </div>
@@ -3957,7 +4144,8 @@ export function PdfViewer({
                 pages={pages}
                 currentPage={currentPage}
                 selectedPages={selectedOrganizerPages}
-                canEdit={canAnnotate}
+                canAssemble={canAssemble}
+                canExport={canCopy}
                 busy={saving}
                 clientRef={clientRef}
                 thumbnailVersion={thumbnailVersion}
@@ -4099,6 +4287,14 @@ export function PdfViewer({
                         />
                       )}
 
+                      {isPageMounted && locateHighlight && locateHighlight.pageIndex === pageIndex && (
+                        <PdfLocateHighlightLayer
+                          pageIndex={pageIndex}
+                          rects={locateHighlight.rects}
+                          rotation={rotation}
+                        />
+                      )}
+
                       {isPageMounted && (
                       <div
                         className="absolute inset-0"
@@ -4164,6 +4360,7 @@ export function PdfViewer({
                               lines={textLayer.lines}
                               editMode={editMode}
                               allowSelection={editMode && isMarkupTool(currentTool)}
+                              canCopy={canCopy}
                               canonicalWidth={canonicalWidth}
                               canonicalHeight={canonicalHeight}
                               textEntryVisible={textEntryVisible}
@@ -4182,7 +4379,7 @@ export function PdfViewer({
                             />
                           )}
                           {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}
-                          {editMode && !isReviewToolActive && textLayer && textLayer.images?.length > 0 && (
+                          {editMode && canEdit && !isReviewToolActive && textLayer && textLayer.images?.length > 0 && (
                             <PdfPageImageLayer pageIndex={pageIndex} images={textLayer.images}
                               selectedIndex={selectedPageImage?.pageIndex === pageIndex ? selectedPageImage.index : null}
                               interactive={currentTool !== 'text'}
@@ -4198,7 +4395,7 @@ export function PdfViewer({
                             />
                           )}
                           {/* 编辑模式：每个正文段落只有一个编辑入口，可跨行修改。 */}
-                          {editMode && !isReviewToolActive && textLayer && (
+                          {editMode && canEdit && !isReviewToolActive && textLayer && (
                             <PdfBodyEditLayer pageIndex={pageIndex} paragraphs={textLayer.paragraphs}
                               textEntryVisible={textEntryVisible} interactive={currentTool !== 'text'}
                               hint={t('pdfViewer.bodyEditHint')} onStart={startBodyParagraphEdit}

@@ -103,6 +103,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src'),
+      '@hocuspocus/provider': resolve(__dirname, 'src/lightweight-office/stubs/hocuspocus-provider-stub.ts'),
+      yjs: resolve(__dirname, 'src/lightweight-office/stubs/yjs-stub.ts'),
     },
   },
   // Stamp-verified cache invalidation in scripts/clear-vite-cache.mjs automatically
@@ -162,6 +164,16 @@ export default defineConfig({
     rollupOptions: {
       input: resolve(__dirname, 'src/renderer/index.html'),
       output: {
+        chunkFileNames(chunkInfo) {
+          const isSuperdocMainChunk = chunkInfo.moduleIds.some((moduleId) => {
+            const normalized = moduleId.replaceAll('\\', '/')
+            return normalized.endsWith('/node_modules/superdoc/dist/superdoc.es.js')
+          })
+          if (isSuperdocMainChunk) {
+            return 'assets/superdoc-[hash].js'
+          }
+          return 'assets/[name]-[hash].js'
+        },
         manualChunks(id) {
           const normalized = id.replaceAll('\\', '/')
           if (!normalized.includes('/node_modules/')) return undefined
