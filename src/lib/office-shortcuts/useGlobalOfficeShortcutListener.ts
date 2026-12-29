@@ -1,12 +1,13 @@
 import { useEffect } from 'react'
+import { invokeDocumentZoomCommand, type DocumentZoomCommand } from '../../components/layout/modules/document-zoom-bridge'
 import { isImeComposing } from '../ime'
-import { resolveActionFromEvent } from './match'
 import {
-  dispatchOfficeShortcut,
   getActiveShortcutContext,
-  getChordOverrides,
+  hasActiveBareKeyBindings,
+  hasOfficeActionHandler,
   initChordOverridesFromStorage,
   invokeOfficeAction,
+  resolveActiveOfficeShortcut,
 } from './registry'
 import type { OfficeActionId } from './types'
 
@@ -79,9 +80,27 @@ const NATIVE_INPUT_ACTIONS = new Set<OfficeActionId>([
   'timeDate',
 ])
 
+const ZOOM_ACTIONS = new Set<OfficeActionId>(['zoomIn', 'zoomOut', 'zoomReset'])
+
+function isZoomAction(actionId: OfficeActionId): actionId is DocumentZoomCommand {
+  return ZOOM_ACTIONS.has(actionId)
+}
+
+function dispatchZoomAction(actionId: DocumentZoomCommand): boolean {
+  if (hasOfficeActionHandler(actionId)) {
+    return invokeOfficeAction(actionId, { source: 'keyboard' })
+  }
+  return invokeDocumentZoomCommand(actionId)
+}
+
+function isFormControlTag(target: HTMLElement): boolean {
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
 function isEditableElement(target: EventTarget | null): target is HTMLElement {
   if (!(target instanceof HTMLElement)) return false
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+  if (isFormControlTag(target)) {
     return true
   }
   return target.isContentEditable
@@ -89,7 +108,7 @@ function isEditableElement(target: EventTarget | null): target is HTMLElement {
 
 function isWordEditorContentTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
-  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+  if (isFormControlTag(target)) {
     return false
   }
   return Boolean(target.closest('.ProseMirror'))
@@ -127,9 +146,20 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         return
       }
 
-      // Never route global Office shortcuts into the background document while
-      // an active modal dialog is open.
+      // Do not dispatch background document shortcuts while any active modal dialog is open.
       if (hasActiveModalDialog()) {
+        return
+      }
+
+      // Fast-path guard: skip DOM walks and lookup when no modifier is held and
+      // the active compiled shortcut index has no bare-key bindings.
+      if (
+        !event.ctrlKey
+        && !event.metaKey
+        && !event.altKey
+        && !event.shiftKey
+        && !hasActiveBareKeyBindings()
+      ) {
         return
       }
 
@@ -137,10 +167,23 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
       if (target instanceof Element && target.closest('[data-shortcut-recorder]')) {
         return
       }
-      if (target instanceof Element && target.closest('[data-code-editor-root]')) {
+      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
         return
       }
-      if (target instanceof Element && target.closest('[data-testid="terminal-view"], .xterm')) {
+
+      if (target instanceof Element && target.closest('[data-code-editor-root]')) {
+        const resolved = resolveActiveOfficeShortcut(
+          event,
+          getActiveShortcutContext(),
+          true,
+        )
+        if (!resolved || !isZoomAction(resolved.actionId)) {
+          return
+        }
+        if (dispatchZoomAction(resolved.actionId)) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
         return
       }
 
@@ -148,26 +191,28 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         Boolean(target instanceof Element && target.closest('[data-notepad-surface]'))
         || (getActiveShortcutContext() === 'word' && isWordEditorContentTarget(target))
 
-      // Do not hijack native editing/formatting chords from non-editor inputs
-      // (Agent Chat, FindBar, Search, Debug Console, dialogs, etc.).
-      if (isEditableElement(target) && !isPrimaryEditorSurface) {
-        const resolved = resolveActionFromEvent(event, {
-          context: getActiveShortcutContext(),
-          chordOverrides: getChordOverrides(),
-          filterByContext: true,
-        })
-        if (!resolved || NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
-          return
-        }
-        if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
+      const resolved = resolveActiveOfficeShortcut(
+        event,
+        getActiveShortcutContext(),
+        true,
+      )
+      if (!resolved) {
+        return
+      }
+
+      if (isEditableElement(target) && !isPrimaryEditorSurface && NATIVE_INPUT_ACTIONS.has(resolved.actionId)) {
+        return
+      }
+
+      if (isZoomAction(resolved.actionId)) {
+        if (dispatchZoomAction(resolved.actionId)) {
           event.preventDefault()
           event.stopPropagation()
         }
         return
       }
 
-      const result = dispatchOfficeShortcut(event)
-      if (result.handled) {
+      if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
         event.preventDefault()
         event.stopPropagation()
       }
