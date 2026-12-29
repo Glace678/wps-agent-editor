@@ -198,8 +198,18 @@ function calculateAnchoredScroll(params: {
     )
     assert.match(
       code,
-      /setLayoutMode\(mode\)\s*\{[\s\S]{0,600}if \(this\.#repaintCurrentLayout\(\)\)/,
+      /setLayoutMode\(mode(?:,\s*options\s*=\s*\{\})?\)\s*\{[\s\S]{0,600}if \(this\.#repaintCurrentLayout\(\)\)/,
       `${chunk}: setLayoutMode must repaint existing layout synchronously via #repaintCurrentLayout()`,
+    )
+    assert.match(
+      code,
+      /#virtualizationSuspendedByLayoutMode = false;/,
+      `${chunk}: PresentationEditor must track virtualization suspended by non-vertical layout mode`,
+    )
+    assert.match(
+      code,
+      /#syncVirtualizationForMode\(mode, options\)[\s\S]{0,500}options\?\.restoreVirtualization !== false/,
+      `${chunk}: setLayoutMode must restore suspended virtualization on return to vertical unless opted out`,
     )
     assert.doesNotMatch(
       code,
@@ -231,8 +241,23 @@ function calculateAnchoredScroll(params: {
   )
   assert.doesNotMatch(
     layout,
-    /coverWithPagesClone|cloneNode\(true\)|data-word-mode-swap-cover|wordModeSwapCover/,
-    'WordDocumentLayout must not mount an invisible deep-cloned swap cover overlay',
+    /coverWithPagesClone/,
+    'WordDocumentLayout must not clone pages into a dead opacity: 0 cover overlay',
+  )
+  assert.doesNotMatch(
+    layout,
+    /cloneNode\(true\)/,
+    'WordDocumentLayout must not deep-clone the pages host on mode switches',
+  )
+  assert.doesNotMatch(
+    layout,
+    /data-word-mode-swap-cover|wordModeSwapCover/,
+    'WordDocumentLayout must not create data-word-mode-swap-cover nodes',
+  )
+  assert.doesNotMatch(
+    layout,
+    /containerRef\.current\?\.clientWidth/,
+    'WordDocumentLayout must not read containerRef.current?.clientWidth synchronously during render',
   )
   assert.match(
     layout,
@@ -243,6 +268,17 @@ function calculateAnchoredScroll(params: {
   assert.match(layout, /restoreScrollAnchor/, 'WordDocumentLayout must restore the scroll anchor after switching')
   assert.match(layout, /syncWordLayoutWithZoom/, 'WordDocumentLayout must export syncWordLayoutWithZoom for atomic threshold transitions')
   assert.match(layout, /\.super-editor-container\.contained/, 'WordDocumentLayout must target the real scroll container .super-editor-container.contained')
+  assert.match(
+    layout,
+    /if \(next !== 'vertical'\)[\s\S]{0,200}stitchResetRef\.current\?\.\(\)/,
+    'WordDocumentLayout must synchronously reset stitch gap before leaving vertical mode',
+  )
+  const css = read('src/lightweight-office/word-editor.css')
+  assert.doesNotMatch(
+    css,
+    /data-word-mode-swap-cover/,
+    'word-editor.css must not retain unused data-word-mode-swap-cover print rules',
+  )
 }
 
 console.log('PASS  Word seamless zoom and anti-jitter / anti-blackscreen assertions passed')

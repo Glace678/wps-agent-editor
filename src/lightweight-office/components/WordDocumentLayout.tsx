@@ -23,10 +23,18 @@ interface WordDocumentLayoutProps {
   superdoc: SuperDocInstance | null
   /** 由 pagination-update 事件上报的总页数；null = 尚未知晓 */
   totalPages: number | null
+  /** 渐进分页仍在进行中；收敛前暂缓自动双页切换以免闪动 */
+  isLayoutProgressive?: boolean
 }
 
 /** Word 的多页视图会同时参考缩放和可用宽度；本应用从 60% 起允许自动双页。 */
 const BOOK_MODE_MAX_ZOOM = 0.6
+/** SuperDoc 底层 book 模式会禁用虚拟分页并全量挂载页面，超过该页数时保持 vertical 虚拟分页。 */
+const BOOK_MODE_MAX_AUTO_PAGES = 30
+
+function isAutoBookModeEligible(pageCount: number): boolean {
+  return pageCount >= 2 && pageCount <= BOOK_MODE_MAX_AUTO_PAGES
+}
 /** SuperDoc 默认 A4 页宽约 816px；真实页面尚未绘制时用于首轮测量。 */
 const DEFAULT_PAGE_WIDTH = 816
 const BOOK_PAGE_GAP = 24
@@ -241,12 +249,18 @@ export function syncWordLayoutWithZoom(
  * 隐藏宿主，可见页面只是绘制镜像；外部 CSS 缩放/排版会破坏它的指针坐标
  * 换算（点击错位，表现为「无法编辑」）。
  */
-export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocumentLayoutProps) {
+export function WordDocumentLayout({
+  children,
+  superdoc,
+  totalPages,
+  isLayoutProgressive = false,
+}: WordDocumentLayoutProps) {
   const { t } = useTranslation()
   const { zoom } = useDocumentZoom()
   const containerRef = useRef<HTMLDivElement>(null)
   const [containerWidth, setContainerWidth] = useState(0)
   const [twoPageBaseWidth, setTwoPageBaseWidth] = useState(DEFAULT_TWO_PAGE_BASE_WIDTH)
+  const [mountedPageCount, setMountedPageCount] = useState(0)
   const fitsTwoPagesRef = useRef(false)
   const [hint, setHint] = useState<string | null>(null)
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -259,6 +273,8 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
   const modeRef = useRef<WordPageLayoutMode>('vertical')
   const twoPageBaseWidthRef = useRef(DEFAULT_TWO_PAGE_BASE_WIDTH)
   const savedVirtualizationEnabledRef = useRef<boolean | null>(null)
+  const stitchResetRef = useRef<(() => void) | null>(null)
+  const paginationListenerCleanupRef = useRef<(() => void) | null>(null)
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
   zoomFactorRef.current = zoom
   totalPagesRef.current = totalPages
@@ -322,17 +338,71 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
     }
   }, [totalPages])
 
-  const liveClientWidth = containerRef.current?.clientWidth ?? 0
-  const effectiveContainerWidth = liveClientWidth > 0 ? liveClientWidth : containerWidth
-  const effectiveBaseWidth = twoPageBaseWidthRef.current || twoPageBaseWidth
+  // 总页数尚未知晓（pagination-update 未到达）时，在 effect 与 rAF 合并的 MutationObserver 内追踪已挂载页数，
+  // 避免在渲染函数体内同步执行 querySelectorAll，并在页面宿主挂载后收窄观察范围。
+  useLayoutEffect(() => {
+    if (totalPages != null) return
+    const el = containerRef.current
+    if (!el) return
+
+    let rafId: number | null = null
+    let observedTarget: HTMLElement | null = null
+
+    const syncMountedPages = () => {
+      const pagesHost = el.querySelector<HTMLElement>('.presentation-editor__pages')
+      const scope = pagesHost ?? el
+      const nextCount = scope.querySelectorAll('.superdoc-page[data-page-index]').length
+      setMountedPageCount((prev) => (prev === nextCount ? prev : nextCount))
+      if (nextCount >= 2 && twoPageBaseWidthRef.current === DEFAULT_TWO_PAGE_BASE_WIDTH) {
+        const nextBase = measureTwoPageBaseWidth(el)
+        twoPageBaseWidthRef.current = nextBase
+        setTwoPageBaseWidth((prev) => (prev === nextBase ? prev : nextBase))
+      }
+      if (pagesHost && observedTarget !== pagesHost) {
+        observer.disconnect()
+        observedTarget = pagesHost
+        observer.observe(pagesHost, { childList: true, subtree: true })
+      }
+    }
+
+    const scheduleSync = () => {
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        syncMountedPages()
+      })
+    }
+
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.addedNodes.length > 0 || record.removedNodes.length > 0) {
+          scheduleSync()
+          return
+        }
+      }
+    })
+    observedTarget = el.querySelector<HTMLElement>('.presentation-editor__pages') ?? el
+    observer.observe(observedTarget, { childList: true, subtree: true })
+    syncMountedPages()
+
+    return () => {
+      observer.disconnect()
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+    }
+  }, [totalPages])
+
+  const effectiveContainerWidth = containerWidth
+  const effectiveBaseWidth = twoPageBaseWidth
   const fitsTwoPages =
     effectiveContainerWidth > 0 && effectiveContainerWidth >= effectiveBaseWidth * zoom
   fitsTwoPagesRef.current = fitsTwoPages
 
-  // 页数未知（事件未到）时回退读取已挂载页数，少于 2 页时保持 vertical。
-  const effectivePageCount =
-    totalPages ?? (containerRef.current ? getOrderedPages(containerRef.current).length : 0)
-  const bookEligible = effectivePageCount >= 2
+  // 页数未知（事件未到）时使用 effect 追踪的已挂载页数；少于 2 页或超过自动双页上限时保持 vertical。
+  const effectivePageCount = totalPages ?? mountedPageCount
+  const bookEligible = isAutoBookModeEligible(effectivePageCount)
   const mode: WordPageLayoutMode =
     zoom <= BOOK_MODE_MAX_ZOOM && fitsTwoPages && bookEligible ? 'book' : 'vertical'
   modeRef.current = mode
@@ -389,7 +459,14 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         }
       }
 
+      paginationListenerCleanupRef.current?.()
+      paginationListenerCleanupRef.current = null
       try {
+        if (next !== 'vertical') {
+          // 离开 vertical 前同步恢复被拼接改写为 0 的 virtualization.gap，
+          // 防止快速缩放 book -> vertical 在 passive effect 之前绘制出 0px 页距。
+          stitchResetRef.current?.()
+        }
         if (Math.round(superdoc.getZoom()) !== targetPercent) {
           superdoc.setZoom(targetPercent)
         }
@@ -418,12 +495,13 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       modeRef.current = next
       showHint(next === 'book' ? t('wordLayout.twoPages') : t('wordLayout.singlePage'))
 
-      const later = (fn: () => void, ms: number) => {
+      const later = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
         const id = setTimeout(() => {
           timersRef.current.delete(id)
           fn()
         }, ms)
         timersRef.current.add(id)
+        return id
       }
 
       const correct = (): boolean => {
@@ -480,16 +558,37 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
 
       let settled = false
       let paginationHandler: (() => void) | null = null
+      let fallbackTimerId: ReturnType<typeof setTimeout> | null = null
       let rafId: number | null = null
-      const finish = () => {
-        if (settled) return
-        settled = true
-        if (paginationHandler) presentation.off?.('paginationUpdate', paginationHandler)
-        paginationHandler = null
+
+      const unbindPagination = () => {
+        if (paginationHandler) {
+          presentation.off?.('paginationUpdate', paginationHandler)
+          paginationHandler = null
+        }
+        if (fallbackTimerId !== null) {
+          clearTimeout(fallbackTimerId)
+          timersRef.current.delete(fallbackTimerId)
+          fallbackTimerId = null
+        }
         if (rafId !== null) {
           cancelAnimationFrame(rafId)
           rafId = null
         }
+        if (paginationListenerCleanupRef.current === cancelPendingSwap) {
+          paginationListenerCleanupRef.current = null
+        }
+      }
+
+      const cancelPendingSwap = () => {
+        settled = true
+        unbindPagination()
+      }
+
+      const finish = () => {
+        if (settled) return
+        settled = true
+        unbindPagination()
         if (!anchoredImmediately) {
           correct()
         }
@@ -515,8 +614,9 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
         paginationHandler = () => {
           if (correct()) finish()
         }
+        paginationListenerCleanupRef.current = cancelPendingSwap
         presentation.on?.('paginationUpdate', paginationHandler)
-        later(finish, MODE_SWAP_FALLBACK_MS)
+        fallbackTimerId = later(finish, MODE_SWAP_FALLBACK_MS)
       }
 
       return true
@@ -534,12 +634,17 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       if (!container.closest('[data-panel-resizing="true"]')) {
         const measuredBase = measureTwoPageBaseWidth(container)
         twoPageBaseWidthRef.current = measuredBase
+        setTwoPageBaseWidth((prev) => (prev === measuredBase ? prev : measuredBase))
+      }
+      if (container.clientWidth > 0) {
+        const nextWidth = container.clientWidth
+        setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth))
       }
       const nextFits =
         container.clientWidth > 0 &&
         container.clientWidth >= twoPageBaseWidthRef.current * nextZoom
       const pageCount = totalPagesRef.current ?? getOrderedPages(container).length
-      const nextEligible = pageCount >= 2
+      const nextEligible = isAutoBookModeEligible(pageCount)
       const nextMode: WordPageLayoutMode =
         nextZoom <= BOOK_MODE_MAX_ZOOM && nextFits && nextEligible ? 'book' : 'vertical'
 
@@ -581,6 +686,9 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       appliedRef.current = { superdoc, mode: 'vertical' }
       savedVirtualizationEnabledRef.current = null
     }
+    if (isLayoutProgressive) {
+      return
+    }
 
     let cancelled = false
     let modeAttempts = 0
@@ -613,11 +721,21 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       cancelled = true
       for (const id of retryTimers) clearTimeout(id)
     }
-  }, [superdoc, mode, swapModeInternal])
+  }, [superdoc, mode, isLayoutProgressive, swapModeInternal])
+
+  useEffect(
+    () => () => {
+      paginationListenerCleanupRef.current?.()
+      paginationListenerCleanupRef.current = null
+    },
+    [superdoc],
+  )
 
   useEffect(
     () => () => {
       if (hintTimerRef.current) clearTimeout(hintTimerRef.current)
+      paginationListenerCleanupRef.current?.()
+      paginationListenerCleanupRef.current = null
       for (const id of timersRef.current) clearTimeout(id)
       timersRef.current.clear()
     },
@@ -629,12 +747,18 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       ref={containerRef}
       className="word-document-layout relative min-h-0 w-full flex-1 overflow-hidden"
       data-word-layout-mode={mode}
+      data-word-layout-progressive={isLayoutProgressive ? 'true' : 'false'}
       data-word-page-count={totalPages ?? undefined}
       data-word-two-page-fit={fitsTwoPages ? 'true' : 'false'}
     >
       {children}
       {/* 双击页间黑边拼接所有页面 / 双击接缝恢复（Word「隐藏空白」） */}
-      <WordPageStitch superdoc={superdoc} active={mode === 'vertical'} showHint={showHint} />
+      <WordPageStitch
+        superdoc={superdoc}
+        active={mode === 'vertical'}
+        showHint={showHint}
+        resetRef={stitchResetRef}
+      />
       {/* 挂左下角：右下角被快捷键设置悬浮按钮（z-20）占用，会盖住本气泡 */}
       {hint && (
         <div

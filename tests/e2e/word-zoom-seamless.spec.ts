@@ -8,7 +8,7 @@ import { e2eTestTimeout } from './support/timeouts'
  * Word 无感缩放端到端验证：
  * - Ctrl+滚轮 跨 60% 双页阈值缩放，期间页面 DOM 不得被整批重建（整批重绘=闪烁根源）；
  * - book（双页）排版从第 1 页起两页一排（无「封面单页」闪现）；
- * - 双页↔单页切换同步完成重绘（不再挂载无用的 [data-word-mode-swap-cover] 克隆覆盖层），
+ * - 双页↔单页切换同步完成重绘，期间不得挂载任何克隆覆盖层（[data-word-mode-swap-cover]），
  *   且切换后滚动锚点页保持在视口顶部附近。
  *
  * 注意：Playwright 的 page.mouse.wheel 在按住 Control 时，部分平台/浏览器
@@ -74,7 +74,8 @@ async function installDesktopMock(page: Page): Promise<void> {
       if (command === 'app_i18n_set_language'
         || command === 'app_theme_set'
         || command === 'app_startup_healthy'
-        || command === 'documents_set_current_file') {
+        || command === 'documents_set_current_file'
+        || command === 'documents_set_open_files') {
         return { success: true }
       }
       if (command === 'agents_conversations_list') return []
@@ -373,11 +374,13 @@ async function measureBlankBelowLastPage(page: Page): Promise<number> {
                 sc.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom,
               )
             : Number.NaN
-          // 恢复原滚动位置并等待虚拟窗重绘，避免干扰后续锚点断言
+          // 恢复原滚动位置，触发 scroll 并等两个 rAF 让虚拟窗把原视口页面重新挂回，避免干扰后续锚点断言
           sc.scrollTop = previousScrollTop
           sc.dispatchEvent(new Event('scroll'))
           requestAnimationFrame(() => {
-            requestAnimationFrame(() => resolve(blank))
+            requestAnimationFrame(() => {
+              resolve(blank)
+            })
           })
         })
       })
@@ -658,11 +661,11 @@ test('Word zoom across the two-page threshold is seamless (no page rebuild, pair
     `expected exactly 2 page-rebuild episodes (mode switches), got ${JSON.stringify(rebuildEpisodes)}`,
   ).toBe(2)
 
-  // 覆盖层已移除：整个缩放与模式切换窗口内不得挂载任何 [data-word-mode-swap-cover] 克隆节点。
+  // 覆盖层：引擎已同步完成模式切换与滚动锚定，不得再挂载任何克隆覆盖层节点。
   const coverFrames = summary.frames.filter((f) => f.cover > 0)
   expect(
     coverFrames.length,
-    `mode switches must not mount invisible [data-word-mode-swap-cover] clones, got ${JSON.stringify(coverFrames)}`,
+    `mode switches must not mount any [data-word-mode-swap-cover] clone overlay, got ${JSON.stringify(coverFrames)}`,
   ).toBe(0)
 
   // 滚动锚点：放大回单页后，视口顶部页与双页时锚定页一致（±3 页容差）
