@@ -1,4 +1,8 @@
-import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
+import {
+  bindPrintMediaLifecycle,
+  isPrintMediaActive,
+  scheduleAsyncPrintRestore,
+} from './utils/print-media-lifecycle'
 
 export interface CodePrintOptions {
   /** Maximum number of source lines rendered before truncating to protect WebView responsiveness. */
@@ -41,7 +45,6 @@ export interface CodePrintController {
 
 export const DEFAULT_MAX_CODE_PRINT_LINES = 5_000
 export const DEFAULT_MAX_CODE_PRINT_CHARS = 500_000
-const FALLBACK_RESTORE_MS = 1000
 
 function normalizePositiveLimit(value: number | undefined, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
@@ -236,17 +239,17 @@ export function createCodePrintController(options: {
   maxChars?: number
   showLineNumbers?: boolean
   fallbackRestoreMs?: number
+  focusGraceMs?: number
 }): CodePrintController {
-  const fallbackRestoreMs = options.fallbackRestoreMs ?? FALLBACK_RESTORE_MS
   let mountedContainer: HTMLDivElement | null = null
   let pendingRaf: number | null = null
-  let fallbackTimer: number | null = null
+  let cancelAsyncRestore: (() => void) | null = null
   let disposed = false
 
-  const clearFallbackTimer = () => {
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer)
-      fallbackTimer = null
+  const clearAsyncRestore = () => {
+    if (cancelAsyncRestore !== null) {
+      cancelAsyncRestore()
+      cancelAsyncRestore = null
     }
   }
 
@@ -269,8 +272,10 @@ export function createCodePrintController(options: {
   }
 
   const prepareForPrint = (): boolean => {
-    if (disposed || typeof document === 'undefined' || !document.body) return false
-    clearFallbackTimer()
+    if (disposed || typeof document === 'undefined' || !document.body) {
+      return false
+    }
+    clearAsyncRestore()
 
     let content: string | null = null
     try {
@@ -309,27 +314,42 @@ export function createCodePrintController(options: {
   }
 
   const restoreAfterPrint = () => {
-    clearFallbackTimer()
+    clearAsyncRestore()
     removeMountedContainer()
   }
 
   const scheduleFallbackRestore = () => {
-    clearFallbackTimer()
-    fallbackTimer = window.setTimeout(() => {
-      fallbackTimer = null
-      if (disposed || isPrintMediaActive()) return
-      restoreAfterPrint()
-    }, fallbackRestoreMs)
+    clearAsyncRestore()
+    if (disposed || mountedContainer === null) {
+      return
+    }
+    cancelAsyncRestore = scheduleAsyncPrintRestore({
+      onRestore: () => {
+        if (disposed) {
+          return
+        }
+        restoreAfterPrint()
+      },
+      isPrintMediaActive,
+      fallbackMs: options.fallbackRestoreMs,
+      focusGraceMs: options.focusGraceMs,
+    })
   }
 
   const triggerPrint = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     clearPendingRaf()
-    clearFallbackTimer()
-    if (!prepareForPrint()) return
+    clearAsyncRestore()
+    if (!prepareForPrint()) {
+      return
+    }
     pendingRaf = window.requestAnimationFrame(() => {
       pendingRaf = null
-      if (disposed) return
+      if (disposed) {
+        return
+      }
       try {
         window.print()
       } finally {
@@ -344,10 +364,12 @@ export function createCodePrintController(options: {
   })
 
   const dispose = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     disposed = true
     clearPendingRaf()
-    clearFallbackTimer()
+    clearAsyncRestore()
     unbindPrintMedia()
     restoreAfterPrint()
   }

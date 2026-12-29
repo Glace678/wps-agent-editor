@@ -10,6 +10,7 @@ import {
   type RefObject,
 } from 'react'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import {
   BookOpen,
   ChevronDown,
@@ -462,6 +463,24 @@ export function WordViewStatusBar({
   const customInputRef = useRef<HTMLInputElement>(null)
   const expectedPercentRef = useRef<number | null>(null)
   const applyFitRef = useRef<(choice: FitZoomChoice) => void>(() => {})
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const viewModeRef = useRef(viewMode)
+  viewModeRef.current = viewMode
+
+  const restoreFocusAfterZoomClose = () => {
+    requestAnimationFrame(() => {
+      if (hasOpenModalDialog()) return
+      const editorSurface = editorRootRef.current?.querySelector<HTMLElement>('.ProseMirror')
+        ?? document.querySelector<HTMLElement>('.ProseMirror')
+      if (viewModeRef.current === 'page' && editorSurface?.isConnected) {
+        editorSurface.focus({ preventScroll: true })
+        return
+      }
+      if (triggerRef.current?.isConnected) {
+        triggerRef.current.focus({ preventScroll: true })
+      }
+    })
+  }
   const sliderFrameRef = useRef<number | null>(null)
   const pendingSliderIndex = useRef(0)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -510,7 +529,9 @@ export function WordViewStatusBar({
       if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         event.preventDefault()
+        event.stopPropagation()
         setMenuOpen(false)
+        restoreFocusAfterZoomClose()
         return
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return
@@ -671,6 +692,7 @@ export function WordViewStatusBar({
 
           <div className="word-zoom-menu-anchor" ref={menuRef}>
             <button
+              ref={triggerRef}
               type="button"
               className="word-zoom-trigger"
               data-testid="word-zoom-trigger"
@@ -731,8 +753,10 @@ export function WordViewStatusBar({
                       onKeyDown={(event) => {
                         if (isImeComposing(event)) return
                         if (event.key === 'Enter') {
+                          event.preventDefault()
                           commitCustomPercent()
                           setMenuOpen(false)
+                          restoreFocusAfterZoomClose()
                         }
                       }}
                     />
