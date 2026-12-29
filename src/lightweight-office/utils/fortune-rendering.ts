@@ -12,6 +12,11 @@ import {
   type SystemFontFace,
 } from './system-fonts'
 import { getCappedExcelDevicePixelRatio } from './excel-viewport-lifecycle'
+import {
+  isAuthoredExcelCellColor,
+  isImplicitFortuneFontColor,
+  isPureBlackExcelColor,
+} from './excel-color'
 
 const PATCH_FLAG = Symbol.for('officeagentic.fortune.worksheet-dark-defaults-v2')
 const GET_CONTEXT_PATCH_FLAG = Symbol.for('officeagentic.fortune.opaque-worksheet-canvas-v1')
@@ -63,6 +68,7 @@ type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
   [ACTIVE_DARK_BASE_CONTEXT]?: CanvasRenderingContext2D | null
 }
+type AffineTransformTuple = [number, number, number, number, number, number]
 interface WorksheetContextState {
   opaqueActive: boolean
   baseFill: string
@@ -72,6 +78,8 @@ interface WorksheetContextState {
   darkHeaderActive: boolean
   inlineText: boolean
   transformDirty: boolean
+  transformStack: Array<AffineTransformTuple | null>
+  transformStackValid: boolean
   a: number
   b: number
   c: number
@@ -136,6 +144,7 @@ export interface FortuneLiveContextLike {
 }
 
 const liveContextByElement = new WeakMap<Element, FortuneLiveContextLike>()
+const shellByCanvas = new WeakMap<HTMLCanvasElement, HTMLElement>()
 
 export function getFortuneLiveContext(element: Element | null | undefined): FortuneLiveContextLike | null {
   if (!element) return null
@@ -149,22 +158,44 @@ function syncResizeGuideLineWithCanvas(
   canvas: HTMLCanvasElement,
   sheetCtx: FortuneLiveContextLike | null | undefined,
 ) {
-  if (!sheetCtx) return
-  const shell = canvas.closest<HTMLElement>('.excel-editor-shell')
-  if (!shell) return
-  liveContextByElement.set(canvas, sheetCtx)
-  liveContextByElement.set(shell, sheetCtx)
+  if (!sheetCtx) {
+    return
+  }
+  let shell = shellByCanvas.get(canvas)
+  if (!shell || !shell.isConnected) {
+    const resolvedShell = canvas.closest<HTMLElement>('.excel-editor-shell')
+    if (!resolvedShell) {
+      return
+    }
+    shell = resolvedShell
+    shellByCanvas.set(canvas, shell)
+  }
+  if (liveContextByElement.get(canvas) !== sheetCtx) {
+    liveContextByElement.set(canvas, sheetCtx)
+    liveContextByElement.set(shell, sheetCtx)
+  }
+
+  const isResizingCols = Boolean(
+    sheetCtx.luckysheet_cols_change_size && Array.isArray(sheetCtx.luckysheet_cols_change_size_start),
+  )
+  const isResizingRows = Boolean(
+    sheetCtx.luckysheet_rows_change_size && Array.isArray(sheetCtx.luckysheet_rows_change_size_start),
+  )
+  if (!isResizingCols && !isResizingRows) {
+    return
+  }
 
   const activeSheet = sheetCtx.luckysheetfile?.find((s) => s.id === sheetCtx.currentSheetId)
     ?? sheetCtx.luckysheetfile?.[0]
   const frozen = activeSheet?.frozen
   const liveTag = shell.dataset.excelLiveResize ?? ''
 
-  if (sheetCtx.luckysheet_cols_change_size && Array.isArray(sheetCtx.luckysheet_cols_change_size_start)) {
+  if (isResizingCols) {
+    const colStart = sheetCtx.luckysheet_cols_change_size_start!
     const parsedFromTag = liveTag.startsWith('col:') ? Number.parseInt(liveTag.slice(4), 10) : Number.NaN
     const colIndex = Number.isInteger(parsedFromTag) && parsedFromTag >= 0
       ? parsedFromTag
-      : Number(sheetCtx.luckysheet_cols_change_size_start[1])
+      : Number(colStart[1])
     const edge = sheetCtx.visibledatacolumn?.[colIndex]
     if (typeof edge === 'number' && Number.isFinite(edge)) {
       const hasColFreeze = frozen?.type === 'column'
@@ -177,16 +208,21 @@ function syncResizeGuideLineWithCanvas(
       const domEdge = edge + (inVerticalFreeze ? (sheetCtx.scrollLeft ?? 0) : 0)
       const line = shell.querySelector<HTMLElement>('.fortune-change-size-line')
       const handle = shell.querySelector<HTMLElement>('.fortune-cols-change-size')
-      if (line) line.style.left = `${domEdge - 3}px`
-      if (handle) handle.style.left = `${domEdge - 4}px`
+      if (line) {
+        line.style.left = `${domEdge - 3}px`
+      }
+      if (handle) {
+        handle.style.left = `${domEdge - 4}px`
+      }
     }
   }
 
-  if (sheetCtx.luckysheet_rows_change_size && Array.isArray(sheetCtx.luckysheet_rows_change_size_start)) {
+  if (isResizingRows) {
+    const rowStart = sheetCtx.luckysheet_rows_change_size_start!
     const parsedFromTag = liveTag.startsWith('row:') ? Number.parseInt(liveTag.slice(4), 10) : Number.NaN
     const rowIndex = Number.isInteger(parsedFromTag) && parsedFromTag >= 0
       ? parsedFromTag
-      : Number(sheetCtx.luckysheet_rows_change_size_start[1])
+      : Number(rowStart[1])
     const edge = sheetCtx.visibledatarow?.[rowIndex]
     if (typeof edge === 'number' && Number.isFinite(edge)) {
       const hasRowFreeze = frozen?.type === 'row'
@@ -199,8 +235,12 @@ function syncResizeGuideLineWithCanvas(
       const domEdge = edge + (inHorizontalFreeze ? (sheetCtx.scrollTop ?? 0) : 0)
       const line = shell.querySelector<HTMLElement>('.fortune-change-size-line')
       const handle = shell.querySelector<HTMLElement>('.fortune-rows-change-size')
-      if (line) line.style.top = `${domEdge - 3}px`
-      if (handle) handle.style.top = `${domEdge - 4}px`
+      if (line) {
+        line.style.top = `${domEdge - 3}px`
+      }
+      if (handle) {
+        handle.style.top = `${domEdge - 4}px`
+      }
     }
   }
 }
@@ -211,22 +251,29 @@ const frameDarkModeByCanvas = new WeakMap<Canvas, boolean>()
 function isWorksheetCanvas(canvas: HTMLCanvasElement) {
   if (canvas.isConnected) {
     const cached = worksheetCanvasCache.get(canvas)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      return cached
+    }
   }
-  const result = canvas.classList.contains('fortune-sheet-canvas')
-    && canvas.closest('.excel-editor-shell') !== null
+  if (!canvas.classList.contains('fortune-sheet-canvas')) {
+    if (canvas.isConnected) {
+      worksheetCanvasCache.set(canvas, false)
+    }
+    return false
+  }
+  const shell = canvas.closest<HTMLElement>('.excel-editor-shell')
+  const result = shell !== null
   if (canvas.isConnected) {
     worksheetCanvasCache.set(canvas, result)
+    if (shell) {
+      shellByCanvas.set(canvas, shell)
+    }
   }
   return result
 }
 
 function isDarkMode() {
   return document.documentElement.classList.contains('dark')
-}
-
-function isColor(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0
 }
 
 function normalizedCanvasColor(value: CanvasRenderingContext2D['fillStyle']) {
@@ -256,24 +303,6 @@ function isDefaultCanvasTextColor(value: CanvasRenderingContext2D['fillStyle']) 
     || color === 'rgba(51,51,51,1)'
 }
 
-function isFortuneImplicitFontColor(value: unknown) {
-  if (!isColor(value)) return true
-  const color = value.trim().toLowerCase().replace(/\s+/g, '')
-  // Fortune clones this value into newly typed cells even though the user did
-  // not choose a font color. A user-picked #333333 remains explicit.
-  return color === 'rgb(51,51,51)' || color === 'rgba(51,51,51,1)'
-}
-
-function isPureBlackCanvasColor(value: CanvasRenderingContext2D['fillStyle'] | unknown) {
-  if (typeof value !== 'string') return false
-  const color = normalizedCanvasColor(value)
-  return color === '#000'
-    || color === '#000000'
-    || color === 'black'
-    || color === 'rgb(0,0,0)'
-    || color === 'rgba(0,0,0,1)'
-}
-
 function getCellPaintState(
   canvas: Canvas,
   row: number,
@@ -286,18 +315,18 @@ function getCellPaintState(
       ? (conditionalFormats as ConditionalFormatMap)[`${row}_${column}`]
       : undefined
   )
-  const hasAuthoredBackground = isColor(cell?.bg)
-  const hasConditionalBackground = isColor(conditional?.cellColor)
+  const hasAuthoredBackground = isAuthoredExcelCellColor(cell?.bg)
+  const hasConditionalBackground = isAuthoredExcelCellColor(conditional?.cellColor)
   const useDarkDefaultBackground = !hasAuthoredBackground && !hasConditionalBackground
-  const hasAuthoredText = !isFortuneImplicitFontColor(cell?.fc)
-  const hasConditionalText = isColor(conditional?.textColor)
+  const hasAuthoredText = !isImplicitFortuneFontColor(cell?.fc)
+  const hasConditionalText = isAuthoredExcelCellColor(conditional?.textColor)
 
   return {
     useDarkDefaultBackground,
     useDarkDefaultText:
       useDarkDefaultBackground && !hasAuthoredText && !hasConditionalText,
     liftInvisibleBlackText:
-      useDarkDefaultBackground && !hasConditionalText && isPureBlackCanvasColor(cell?.fc),
+      useDarkDefaultBackground && !hasConditionalText && isPureBlackExcelColor(cell?.fc),
     paintsCellBackground: true,
   }
 }
@@ -344,6 +373,10 @@ function withDarkCellPaint(
     }
 
     const previousFillStyle = context.fillStyle
+    if (!isWhiteCanvasColor(previousFillStyle)) {
+      originalFillRect.call(context, x, y, width, height)
+      return
+    }
     context.fillStyle = DARK_WORKSHEET_BACKGROUND
     try {
       originalFillRect.call(context, x, y, width, height)
@@ -358,7 +391,7 @@ function withDarkCellPaint(
     const previousFillStyle = context.fillStyle
     const replaceDefault = (state.useDarkDefaultText
       && isDefaultCanvasTextColor(previousFillStyle))
-      || (state.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
+      || (state.liftInvisibleBlackText && isPureBlackExcelColor(previousFillStyle))
     if (replaceDefault) context.fillStyle = DARK_WORKSHEET_TEXT
     try {
       if (maxWidth === undefined) originalFillText.call(context, text, x, y)
@@ -380,6 +413,31 @@ function withDarkCellPaint(
 }
 
 const worksheetContextStates = new WeakMap<CanvasRenderingContext2D, WorksheetContextState>()
+
+function syncTransformFromContext(
+  context: CanvasRenderingContext2D,
+  state: WorksheetContextState,
+): void {
+  if (typeof context.getTransform === 'function') {
+    const m = context.getTransform()
+    state.a = m.a
+    state.b = m.b
+    state.c = m.c
+    state.d = m.d
+    state.e = m.e
+    state.f = m.f
+    state.transformStackValid = true
+  } else {
+    state.a = 0
+    state.b = 0
+    state.c = 0
+    state.d = 0
+    state.e = 0
+    state.f = 0
+    state.transformStackValid = false
+  }
+  state.transformDirty = false
+}
 
 function ensureWorksheetContextState(
   context: CanvasRenderingContext2D,
@@ -407,6 +465,8 @@ function ensureWorksheetContextState(
     darkHeaderActive: false,
     inlineText: false,
     transformDirty: true,
+    transformStack: [],
+    transformStackValid: false,
     a: 0,
     b: 0,
     c: 0,
@@ -482,6 +542,10 @@ function ensureWorksheetContextState(
           return
         }
         const previousFillStyle = this.fillStyle
+        if (!isWhiteCanvasColor(previousFillStyle)) {
+          state.originalFillRect.call(this, x, y, width, height)
+          return
+        }
         this.fillStyle = DARK_WORKSHEET_BACKGROUND
         try {
           state.originalFillRect.call(this, x, y, width, height)
@@ -533,7 +597,7 @@ function ensureWorksheetContextState(
         previousFillStyle = this.fillStyle
         replaceDefault = (cellState.useDarkDefaultText
           && isDefaultCanvasTextColor(previousFillStyle))
-          || (cellState.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle))
+          || (cellState.liftInvisibleBlackText && isPureBlackExcelColor(previousFillStyle))
       }
     }
 
@@ -543,23 +607,7 @@ function ensureWorksheetContextState(
       let drawY = y
       if (state.opaqueActive) {
         if (state.transformDirty) {
-          if (typeof this.getTransform === 'function') {
-            const m = this.getTransform()
-            state.a = m.a
-            state.b = m.b
-            state.c = m.c
-            state.d = m.d
-            state.e = m.e
-            state.f = m.f
-          } else {
-            state.a = 0
-            state.b = 0
-            state.c = 0
-            state.d = 0
-            state.e = 0
-            state.f = 0
-          }
-          state.transformDirty = false
+          syncTransformFromContext(this, state)
         }
         if (state.b === 0 && state.c === 0 && state.d > 0 && state.a > 0) {
           drawY = (Math.round(y * state.d + state.f) - state.f) / state.d
@@ -586,7 +634,7 @@ function ensureWorksheetContextState(
       return
     }
     const previousStrokeStyle = this.strokeStyle
-    const liftBlackBorder = isPureBlackCanvasColor(previousStrokeStyle)
+    const liftBlackBorder = isPureBlackExcelColor(previousStrokeStyle)
     if (liftBlackBorder) this.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
     try {
       if (path === undefined) (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
@@ -599,13 +647,107 @@ function ensureWorksheetContextState(
 
   for (const methodName of TRANSFORM_MUTATION_METHODS) {
     const original = context[methodName] as ((...args: unknown[]) => unknown) | undefined
-    if (typeof original !== 'function') continue
-    ;(context as unknown as Record<string, unknown>)[methodName] = function trackedTransformMethod(
-      this: CanvasRenderingContext2D,
-      ...args: unknown[]
-    ) {
-      state.transformDirty = true
-      return original.apply(this, args)
+    if (typeof original !== 'function') {
+      continue
+    }
+    if (methodName === 'save') {
+      ;(context as unknown as Record<string, unknown>).save = function trackedSave(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        if (state.opaqueActive) {
+          if (state.transformDirty && typeof this.getTransform === 'function') {
+            syncTransformFromContext(this, state)
+          }
+          if (!state.transformDirty && state.transformStackValid) {
+            state.transformStack.push([state.a, state.b, state.c, state.d, state.e, state.f])
+          } else {
+            state.transformStack.push(null)
+            state.transformDirty = true
+          }
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else if (methodName === 'restore') {
+      ;(context as unknown as Record<string, unknown>).restore = function trackedRestore(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        if (state.opaqueActive) {
+          const popped = state.transformStack.pop()
+          if (popped != null) {
+            state.a = popped[0]
+            state.b = popped[1]
+            state.c = popped[2]
+            state.d = popped[3]
+            state.e = popped[4]
+            state.f = popped[5]
+            state.transformDirty = false
+          } else {
+            state.transformDirty = true
+            state.transformStackValid = false
+          }
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else if (methodName === 'scale') {
+      ;(context as unknown as Record<string, unknown>).scale = function trackedScale(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        const sx = args[0]
+        const sy = args[1]
+        if (
+          state.opaqueActive
+          && !state.transformDirty
+          && typeof sx === 'number'
+          && typeof sy === 'number'
+          && Number.isFinite(sx)
+          && Number.isFinite(sy)
+        ) {
+          state.a *= sx
+          state.b *= sx
+          state.c *= sy
+          state.d *= sy
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else if (methodName === 'translate') {
+      ;(context as unknown as Record<string, unknown>).translate = function trackedTranslate(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        const tx = args[0]
+        const ty = args[1]
+        if (
+          state.opaqueActive
+          && !state.transformDirty
+          && typeof tx === 'number'
+          && typeof ty === 'number'
+          && Number.isFinite(tx)
+          && Number.isFinite(ty)
+        ) {
+          state.e += state.a * tx + state.c * ty
+          state.f += state.b * tx + state.d * ty
+        } else {
+          state.transformDirty = true
+        }
+        return original.apply(this, args)
+      }
+    } else {
+      ;(context as unknown as Record<string, unknown>)[methodName] = function trackedTransformMethod(
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        state.transformDirty = true
+        return original.apply(this, args)
+      }
     }
   }
 
@@ -666,25 +808,63 @@ function withDarkWorksheetHeader(
   }
 }
 
+const MAX_CANVAS_DPR_RESYNC_RETRIES = 2
+
+type CanvasDprResyncCallback = (liveDpr: number) => void
+
+interface CanvasDprResyncRetryState {
+  targetDpr: number
+  attempts: number
+}
+
 const dprResyncFrames = new Map<HTMLCanvasElement, number>()
+const dprResyncCallbacksByShell = new Map<HTMLElement, CanvasDprResyncCallback>()
+const dprResyncRetryState = new WeakMap<HTMLCanvasElement, CanvasDprResyncRetryState>()
 
 function cancelCanvasDprResyncForShell(shell: HTMLElement) {
   for (const [canvas, frameId] of Array.from(dprResyncFrames)) {
     if (shell.contains(canvas) || !canvas.isConnected) {
       cancelAnimationFrame(frameId)
       dprResyncFrames.delete(canvas)
+      dprResyncRetryState.delete(canvas)
     }
   }
 }
 
-function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
+export function scheduleCanvasDprResync(canvas: HTMLCanvasElement, sheetDpr: number | undefined) {
   const liveDpr = getCappedExcelDevicePixelRatio()
-  if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) return
-  if (dprResyncFrames.has(canvas)) return
+  if (!sheetDpr || Math.abs(sheetDpr - liveDpr) <= 0.001) {
+    dprResyncRetryState.delete(canvas)
+    return
+  }
+  if (dprResyncFrames.has(canvas)) {
+    return
+  }
+  const prevState = dprResyncRetryState.get(canvas)
+  const sameTarget = prevState !== undefined && Math.abs(prevState.targetDpr - liveDpr) <= 0.001
+  if (sameTarget && prevState.attempts >= MAX_CANVAS_DPR_RESYNC_RETRIES) {
+    return
+  }
+  const shell = canvas.closest<HTMLElement>('.excel-editor-shell')
+  const onDprResync = shell ? dprResyncCallbacksByShell.get(shell) : undefined
+  if (!onDprResync) {
+    return
+  }
+  dprResyncRetryState.set(canvas, {
+    targetDpr: liveDpr,
+    attempts: sameTarget ? prevState.attempts + 1 : 1,
+  })
   const frameId = requestAnimationFrame(() => {
     dprResyncFrames.delete(canvas)
-    if (!canvas.isConnected) return
-    window.dispatchEvent(new Event('resize'))
+    if (!canvas.isConnected) {
+      return
+    }
+    const activeShell = canvas.closest<HTMLElement>('.excel-editor-shell')
+    const activeCallback = activeShell ? dprResyncCallbacksByShell.get(activeShell) : undefined
+    if (!activeCallback) {
+      return
+    }
+    activeCallback(getCappedExcelDevicePixelRatio())
   })
   dprResyncFrames.set(canvas, frameId)
 }
@@ -732,14 +912,22 @@ function withOpaqueWorksheetDraw(
 
   state.opaqueActive = true
   state.baseFill = darkMode ? DARK_WORKSHEET_BACKGROUND : LIGHT_WORKSHEET_BACKGROUND
-  state.transformDirty = true
+  if (!prevOpaqueActive) {
+    state.transformDirty = true
+    state.transformStack.length = 0
+    state.transformStackValid = false
+  }
 
   try {
     return draw()
   } finally {
     state.opaqueActive = prevOpaqueActive
     state.baseFill = prevBaseFill
-    state.transformDirty = true
+    if (!prevOpaqueActive) {
+      state.transformDirty = true
+      state.transformStack.length = 0
+      state.transformStackValid = false
+    }
   }
 }
 
@@ -817,8 +1005,14 @@ function ensureContainerOriginInvalidation(container: HTMLElement): void {
  * `ResizeObserver` registrations, and pending DPR resync animation frames
  * are cleanly released when the tab unmounts (ref-counted across open tabs).
  */
-export function registerExcelRenderingShell(shell: HTMLElement): () => void {
+export function registerExcelRenderingShell(
+  shell: HTMLElement,
+  onDprResync?: CanvasDprResyncCallback,
+): () => void {
   activeRenderingShells.add(shell)
+  if (onDprResync) {
+    dprResyncCallbacksByShell.set(shell, onDprResync)
+  }
   installContainerViewportResizeListener()
 
   let disposed = false
@@ -826,6 +1020,7 @@ export function registerExcelRenderingShell(shell: HTMLElement): () => void {
     if (disposed) return
     disposed = true
 
+    dprResyncCallbacksByShell.delete(shell)
     cancelCanvasDprResyncForShell(shell)
 
     const trackedNodes = observedContainersByShell.get(shell)
@@ -1039,7 +1234,7 @@ function installNativeDarkCanvasRendering() {
       const previousFillStyle = shouldOverrideColor ? context!.fillStyle : undefined
       const replaceFill = shouldOverrideColor && (
         (state!.useDarkDefaultText && isDefaultCanvasTextColor(previousFillStyle!))
-        || (state!.liftInvisibleBlackText && isPureBlackCanvasColor(previousFillStyle!))
+        || (state!.liftInvisibleBlackText && isPureBlackExcelColor(previousFillStyle!))
       )
       if (replaceFill) {
         context!.fillStyle = DARK_WORKSHEET_TEXT

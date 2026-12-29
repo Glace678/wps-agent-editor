@@ -166,10 +166,10 @@ fn analyze_table(
     if rows.is_empty() {
         return None;
     }
-    // Reject tables with row-wrapping containers (content controls, tracked
-    // changes, custom XML): wiping w:tblBorders without materializing those
-    // wrapped rows would strip their borders.
-    const ROW_WRAPPER_ELEMENTS: [&str; 6] = [
+    // Reject tables with row- or cell-wrapping containers (content controls,
+    // tracked changes, custom XML): wiping w:tblBorders without materializing
+    // those wrapped rows or cells would strip their borders.
+    const TABLE_WRAPPER_ELEMENTS: [&str; 6] = [
         "w:sdt",
         "w:ins",
         "w:del",
@@ -177,10 +177,13 @@ fn analyze_table(
         "w:moveFrom",
         "w:moveTo",
     ];
-    if table.children.iter().any(|node| match node {
-        XmlNode::Element(element) => ROW_WRAPPER_ELEMENTS.iter().any(|name| element.is(name)),
-        XmlNode::Raw(_) => false,
-    }) {
+    let has_wrapper_child = |parent: &XmlElement| {
+        parent.children.iter().any(|node| match node {
+            XmlNode::Element(element) => TABLE_WRAPPER_ELEMENTS.iter().any(|name| element.is(name)),
+            XmlNode::Raw(_) => false,
+        })
+    };
+    if has_wrapper_child(table) {
         return None;
     }
     let mut projected_bytes = 0_usize;
@@ -197,6 +200,9 @@ fn analyze_table(
     let mut row_spans = Vec::with_capacity(row_count);
     let mut needs_normalization = false;
     for (row_index, row) in rows.into_iter().enumerate() {
+        if has_wrapper_child(row) {
+            return None;
+        }
         if row.direct_element("w:trPr").is_some_and(|properties| {
             properties.direct_element("w:gridBefore").is_some()
                 || properties.direct_element("w:gridAfter").is_some()
@@ -353,7 +359,7 @@ fn materialize_cell_borders(
         return;
     }
 
-    const FOLLOWING_PROPERTIES: [&str; 9] = [
+    const FOLLOWING_PROPERTIES: [&str; 12] = [
         "w:shd",
         "w:noWrap",
         "w:tcMar",
@@ -362,6 +368,9 @@ fn materialize_cell_borders(
         "w:vAlign",
         "w:hideMark",
         "w:headers",
+        "w:cellIns",
+        "w:cellDel",
+        "w:cellMerge",
         "w:tcPrChange",
     ];
     let insertion = properties
@@ -564,6 +573,72 @@ mod tests {
                 "w:tl2br",
                 "w:tr2bl",
             ]
+        );
+    }
+
+    #[test]
+    fn skips_tables_with_cell_wrappers_in_tr() {
+        let cases = [
+            (
+                "del",
+                r#"<w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc><w:del w:id="1" w:author="a"><w:tc><w:p/></w:tc></w:del></w:tr>"#,
+            ),
+            (
+                "sdt",
+                r#"<w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc><w:sdt><w:sdtContent><w:tc><w:p/></w:tc></w:sdtContent></w:sdt></w:tr>"#,
+            ),
+            (
+                "ins",
+                r#"<w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc><w:ins w:id="2" w:author="a"><w:tc><w:p/></w:tc></w:ins></w:tr>"#,
+            ),
+        ];
+
+        for (label, row_xml) in cases {
+            let source = format!(
+                r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>{row_xml}</w:tbl></w:body></w:document>"#,
+            );
+
+            let mut doc = XmlDocument::parse(source.as_bytes()).expect("valid input xml");
+            let normalized = normalize_tables(&mut doc.nodes);
+            assert_eq!(
+                normalized, 0,
+                "table with {label} cell wrapper in w:tr must skip border wiping"
+            );
+
+            let serialized = String::from_utf8(doc.serialize().expect("valid serialized xml"))
+                .expect("utf8 xml");
+            assert_eq!(
+                serialized, source,
+                "table with {label} cell wrapper in w:tr must remain unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn inserts_tcborders_before_cell_markup_elements_in_tcpr() {
+        let source = format!(
+            r#"<w:document xmlns:w="{WORD_NS}"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/><w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:cellIns w:id="1" w:author="a"/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:cellDel w:id="2" w:author="a"/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/><w:cellMerge w:id="3" w:author="a" w:vMerge="cont"/></w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+        );
+
+        let mut doc = XmlDocument::parse(source.as_bytes()).expect("valid input xml");
+        assert_eq!(normalize_tables(&mut doc.nodes), 1);
+
+        let serialized_bytes = doc.serialize().expect("valid serialized xml");
+        let reparsed = XmlDocument::parse(&serialized_bytes).expect("serialized xml must reparse");
+        let cells = descendants(reparsed.root(), "w:tc");
+        assert_eq!(cells.len(), 4);
+
+        assert_eq!(
+            child_tag_names(cells[1].direct_element("w:tcPr").unwrap()),
+            vec!["w:tcBorders", "w:cellIns"]
+        );
+        assert_eq!(
+            child_tag_names(cells[2].direct_element("w:tcPr").unwrap()),
+            vec!["w:tcBorders", "w:cellDel"]
+        );
+        assert_eq!(
+            child_tag_names(cells[3].direct_element("w:tcPr").unwrap()),
+            vec!["w:tcW", "w:tcBorders", "w:cellMerge"]
         );
     }
 }

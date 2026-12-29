@@ -1,6 +1,30 @@
 use super::*;
 
 #[cfg(windows)]
+struct OwnedWindowsHandle(WindowsProcessHandle);
+
+#[cfg(windows)]
+impl OwnedWindowsHandle {
+    fn as_raw(&self) -> WindowsProcessHandle {
+        self.0
+    }
+
+    fn into_raw(self) -> WindowsProcessHandle {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OwnedWindowsHandle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn windows_process_identity_from_handle(
     pid: u32,
     process: WindowsProcessHandle,
@@ -45,11 +69,8 @@ pub(super) fn query_process_identity(pid: u32) -> AppResult<ProcessIdentity> {
     if process.is_null() {
         return Err(std::io::Error::last_os_error().into());
     }
-    let result = windows_process_identity_from_handle(pid, process);
-    unsafe {
-        CloseHandle(process);
-    }
-    result
+    let process = OwnedWindowsHandle(process);
+    windows_process_identity_from_handle(pid, process.as_raw())
 }
 
 #[cfg(windows)]
@@ -179,33 +200,26 @@ fn open_windows_tree_process(pid: u32, depth: usize) -> AppResult<Option<Windows
             Err(error.into())
         };
     }
-    let result = (|| -> AppResult<Option<WindowsTreeProcess>> {
-        if windows_process_has_exited(process)? {
-            return Ok(None);
-        }
-        let identity = match windows_process_identity_from_handle(pid, process) {
-            Ok(identity) => identity,
-            Err(_) if windows_process_has_exited(process)? => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let parent_pid = windows_process_parent_pid(process)?;
-        let creation_ticks = windows_process_creation_ticks(process)?;
-        Ok(Some(WindowsTreeProcess {
-            identity,
-            handle: process,
-            parent_pid,
-            creation_ticks,
-            depth,
-            suspended: false,
-            terminated: false,
-        }))
-    })();
-    if !matches!(&result, Ok(Some(_))) {
-        unsafe {
-            CloseHandle(process);
-        }
+    let process = OwnedWindowsHandle(process);
+    if windows_process_has_exited(process.as_raw())? {
+        return Ok(None);
     }
-    result
+    let identity = match windows_process_identity_from_handle(pid, process.as_raw()) {
+        Ok(identity) => identity,
+        Err(_) if windows_process_has_exited(process.as_raw())? => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let parent_pid = windows_process_parent_pid(process.as_raw())?;
+    let creation_ticks = windows_process_creation_ticks(process.as_raw())?;
+    Ok(Some(WindowsTreeProcess {
+        identity,
+        handle: process.into_raw(),
+        parent_pid,
+        creation_ticks,
+        depth,
+        suspended: false,
+        terminated: false,
+    }))
 }
 
 #[cfg(windows)]
@@ -273,40 +287,35 @@ fn snapshot_windows_process_links() -> AppResult<Vec<ProcessLink>> {
     if snapshot == invalid_handle {
         return Err(std::io::Error::last_os_error().into());
     }
-    let result = (|| -> AppResult<Vec<ProcessLink>> {
-        let mut entry: WindowsProcessEntry32 = unsafe { std::mem::zeroed() };
+    let snapshot = OwnedWindowsHandle(snapshot);
+    let mut entry: WindowsProcessEntry32 = unsafe { std::mem::zeroed() };
+    entry.size = u32::try_from(std::mem::size_of::<WindowsProcessEntry32>())
+        .map_err(|_| AppError::internal("Windows process snapshot entry size overflow"))?;
+    if unsafe { Process32FirstW(snapshot.as_raw(), &mut entry) } == 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+            Ok(Vec::new())
+        } else {
+            Err(error.into())
+        };
+    }
+    let mut links = Vec::new();
+    loop {
+        links.push(ProcessLink {
+            pid: entry.process_id,
+            parent_pid: entry.parent_process_id,
+        });
         entry.size = u32::try_from(std::mem::size_of::<WindowsProcessEntry32>())
             .map_err(|_| AppError::internal("Windows process snapshot entry size overflow"))?;
-        if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+        if unsafe { Process32NextW(snapshot.as_raw(), &mut entry) } == 0 {
             let error = std::io::Error::last_os_error();
-            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
-                Ok(Vec::new())
-            } else {
-                Err(error.into())
-            };
-        }
-        let mut links = Vec::new();
-        loop {
-            links.push(ProcessLink {
-                pid: entry.process_id,
-                parent_pid: entry.parent_process_id,
-            });
-            entry.size = u32::try_from(std::mem::size_of::<WindowsProcessEntry32>())
-                .map_err(|_| AppError::internal("Windows process snapshot entry size overflow"))?;
-            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
-                    break;
-                }
-                return Err(error.into());
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                break;
             }
+            return Err(error.into());
         }
-        Ok(links)
-    })();
-    unsafe {
-        CloseHandle(snapshot);
     }
-    result
+    Ok(links)
 }
 
 #[cfg(windows)]
