@@ -254,7 +254,11 @@ async function runProbeP5ThreeDSheetRefs(): Promise<void> {
   ]
   const ctx3d = mountWorkbook(sheet1To3Fixture)
 
-  assert.equal(getcellrange(ctx3d, 'Sheet1:Sheet3!A1'), null)
+  assert.deepEqual(getcellrange(ctx3d, 'Sheet1:Sheet3!A1'), {
+    row: [0, 0],
+    column: [0, 0],
+    sheetId: 'sheet-1',
+  })
   assert.equal(getcellrange(ctx3d, "'Sheet 1:Sheet 3'!A1"), null)
   assert.equal(getcellrange(ctx3d, "'Sheet 1':'Sheet 3'!A1"), null)
   assert.equal(getcellrange(ctx3d, 'Alpha:Gamma!A1:B2'), null)
