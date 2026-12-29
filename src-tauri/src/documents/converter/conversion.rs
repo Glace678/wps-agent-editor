@@ -61,7 +61,7 @@ where
                 })
             }
             Err(error) => {
-                if error["code"] == "conversion-start-failed" {
+                if should_invalidate_backend_cache(&error) {
                     invalidate_backend_cache_for(target.kind);
                 }
                 attempts.push(error);
@@ -98,6 +98,18 @@ where
         "totalTimeLimitSeconds": total_timeout.as_secs(),
         "outputLimitBytes": MAX_DOCUMENT_INPUT_BYTES,
     })))
+}
+
+fn should_invalidate_backend_cache(error: &Value) -> bool {
+    matches!(
+        error["code"].as_str(),
+        Some(
+            "conversion-start-failed"
+                | "timeout"
+                | "conversion-failed"
+                | "invalid-conversion-output"
+        )
+    )
 }
 
 pub(super) fn conversion_destination(
@@ -457,5 +469,96 @@ mod tests {
 
         assert_eq!(error.code, codes::TIMEOUT);
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn convert_with_backends_invalidates_cache_on_timeout_and_failure() {
+        let backends = vec![ConverterBackend::LibreOffice {
+            executable: PathBuf::from("/fake/soffice"),
+        }];
+
+        // Timeout invalidates backend discovery cache
+        seed_backend_cache_for_test(DocumentKind::Word, backends.clone());
+        assert!(has_cached_backends_for_test(DocumentKind::Word));
+        let err = convert_with_backends(
+            Path::new("legacy.doc"),
+            "doc",
+            DOCX_TARGET,
+            &backends,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            |_src, _target, backend, _timeout| async move {
+                Err(attempt_error(
+                    backend.id(),
+                    "timeout",
+                    "Converter exceeded the remaining time limit",
+                    None,
+                    None,
+                ))
+            },
+        )
+        .await
+        .expect_err("timeout should fail conversion");
+        assert_eq!(err.code, codes::TIMEOUT);
+        assert!(
+            !has_cached_backends_for_test(DocumentKind::Word),
+            "backend cache must be invalidated on timeout"
+        );
+
+        // Converter execution failure invalidates backend discovery cache
+        seed_backend_cache_for_test(DocumentKind::Spreadsheet, backends.clone());
+        assert!(has_cached_backends_for_test(DocumentKind::Spreadsheet));
+        let err = convert_with_backends(
+            Path::new("legacy.xls"),
+            "xls",
+            XLSX_TARGET,
+            &backends,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            |_src, _target, backend, _timeout| async move {
+                Err(attempt_error(
+                    backend.id(),
+                    "conversion-failed",
+                    "Converter exited with non-zero status",
+                    None,
+                    None,
+                ))
+            },
+        )
+        .await
+        .expect_err("conversion-failed should fail conversion");
+        assert_eq!(err.code, codes::CONVERSION_FAILED);
+        assert!(
+            !has_cached_backends_for_test(DocumentKind::Spreadsheet),
+            "backend cache must be invalidated on conversion-failed"
+        );
+
+        // Output size limit error does not invalidate a healthy backend cache
+        seed_backend_cache_for_test(DocumentKind::Presentation, backends.clone());
+        assert!(has_cached_backends_for_test(DocumentKind::Presentation));
+        let err = convert_with_backends(
+            Path::new("huge.ppt"),
+            "ppt",
+            PPTX_TARGET,
+            &backends,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            |_src, _target, backend, _timeout| async move {
+                Err(attempt_error(
+                    backend.id(),
+                    "file-too-large",
+                    "Converted document exceeds output limit",
+                    None,
+                    None,
+                ))
+            },
+        )
+        .await
+        .expect_err("file-too-large should fail conversion");
+        assert_eq!(err.code, codes::FILE_TOO_LARGE);
+        assert!(
+            has_cached_backends_for_test(DocumentKind::Presentation),
+            "file-too-large should not invalidate a healthy backend cache"
+        );
     }
 }
