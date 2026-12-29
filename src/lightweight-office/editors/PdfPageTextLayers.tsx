@@ -11,6 +11,7 @@ export function PdfSelectableTextLayer({
   lines,
   editMode,
   allowSelection = false,
+  canCopy = true,
   canonicalWidth,
   canonicalHeight,
   textEntryVisible,
@@ -20,21 +21,29 @@ export function PdfSelectableTextLayer({
   lines: PdfTextLine[]
   editMode: boolean
   allowSelection?: boolean
+  canCopy?: boolean
   canonicalWidth?: number
   canonicalHeight: number
   textEntryVisible: InViewport
   documentSelected?: boolean
 }) {
-  const interactive = !editMode || allowSelection
+  const interactive = (!editMode && canCopy) || allowSelection
   const verticalFontRefWidth = canonicalWidth ?? canonicalHeight
   return (
     <div
       className="absolute inset-0"
       data-testid={`pdf-text-layer-${pageIndex}`}
-      data-pdf-document-selected={documentSelected ? 'true' : undefined}
+      data-pdf-document-selected={documentSelected && canCopy ? 'true' : undefined}
       style={{
         pointerEvents: interactive ? 'auto' : 'none',
         cursor: interactive ? 'text' : 'default',
+        userSelect: canCopy ? undefined : 'none',
+      }}
+      onCopy={(event) => {
+        if (!canCopy) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
       }}
     >
       {lines
@@ -47,12 +56,13 @@ export function PdfSelectableTextLayer({
             <div
               key={lineIndex}
               data-pdf-text-line
-              data-pdf-selected-all={documentSelected ? 'true' : undefined}
+              data-pdf-selected-all={documentSelected && canCopy ? 'true' : undefined}
               data-pdf-text-vertical={isVerticalBox ? 'true' : undefined}
               data-pdf-text-angle={line.angle !== undefined ? String(line.angle) : undefined}
               className={cn(
-                'absolute select-text whitespace-pre text-transparent [&::selection]:bg-blue-600/25',
-                documentSelected && 'bg-blue-600/25',
+                'absolute whitespace-pre text-transparent [&::selection]:bg-blue-600/25',
+                canCopy ? 'select-text' : 'select-none',
+                documentSelected && canCopy && 'bg-blue-600/25',
               )}
               style={{
                 left: `${line.x * 100}%`,
@@ -237,6 +247,43 @@ export function PdfMatchHighlightLayer({
             />
           )
         })
+      })}
+    </div>
+  )
+}
+
+export function PdfLocateHighlightLayer({
+  pageIndex,
+  rects,
+  rotation,
+}: {
+  pageIndex: number
+  rects: readonly PdfNormalizedRect[]
+  rotation: PdfRotation
+}) {
+  if (rects.length === 0) {
+    return null
+  }
+  return (
+    <div
+      className="pointer-events-none absolute inset-0"
+      data-testid={`pdf-locate-highlight-${pageIndex}`}
+    >
+      {rects.map((rect, rectIndex) => {
+        const viewRect = pdfCanonicalToViewRect(rect, rotation)
+        return (
+          <div
+            key={`locate-${pageIndex}-${rectIndex}`}
+            data-pdf-locate-highlight="true"
+            className="absolute rounded-[2px] bg-sky-400/35 ring-2 ring-sky-500/85"
+            style={{
+              left: `${viewRect.x * 100}%`,
+              top: `${viewRect.y * 100}%`,
+              width: `${viewRect.width * 100}%`,
+              height: `${viewRect.height * 100}%`,
+            }}
+          />
+        )
       })}
     </div>
   )
