@@ -164,17 +164,29 @@ const RUSSIAN_FONT_LANGUAGES: &[Language] = &[Language::Russian_Russia];
 const ARABIC_FONT_LANGUAGES: &[Language] = &[Language::Arabic_SaudiArabia];
 
 fn preferred_font_languages(language: Option<&str>) -> &'static [Language] {
-    match language.unwrap_or("en").to_ascii_lowercase().as_str() {
-        "zh-cn" | "zh" | "zh-hans" => CHINESE_FONT_LANGUAGES,
-        "zh-tw" | "zh-hk" | "zh-hant" => TRADITIONAL_CHINESE_FONT_LANGUAGES,
-        "ko" | "ko-kr" => KOREAN_FONT_LANGUAGES,
-        "ja" | "ja-jp" => JAPANESE_FONT_LANGUAGES,
-        "es" | "es-es" => SPANISH_FONT_LANGUAGES,
-        "pt" | "pt-br" => PORTUGUESE_FONT_LANGUAGES,
-        "de" | "de-de" => GERMAN_FONT_LANGUAGES,
-        "fr" | "fr-fr" => FRENCH_FONT_LANGUAGES,
-        "ru" | "ru-ru" => RUSSIAN_FONT_LANGUAGES,
-        "ar" | "ar-sa" => ARABIC_FONT_LANGUAGES,
+    let raw = language.unwrap_or("en").trim();
+    let without_suffix = raw.split(['.', '@']).next().unwrap_or("");
+    let normalized = without_suffix.to_ascii_lowercase();
+    let mut subtags = normalized
+        .split(['-', '_'])
+        .filter(|subtag| !subtag.is_empty());
+
+    match subtags.next() {
+        Some("zh") => {
+            if subtags.any(|subtag| matches!(subtag, "hant" | "tw" | "hk" | "mo")) {
+                TRADITIONAL_CHINESE_FONT_LANGUAGES
+            } else {
+                CHINESE_FONT_LANGUAGES
+            }
+        }
+        Some("ko") => KOREAN_FONT_LANGUAGES,
+        Some("ja") => JAPANESE_FONT_LANGUAGES,
+        Some("es") => SPANISH_FONT_LANGUAGES,
+        Some("pt") => PORTUGUESE_FONT_LANGUAGES,
+        Some("de") => GERMAN_FONT_LANGUAGES,
+        Some("fr") => FRENCH_FONT_LANGUAGES,
+        Some("ru") => RUSSIAN_FONT_LANGUAGES,
+        Some("ar") => ARABIC_FONT_LANGUAGES,
         _ => ENGLISH_FONT_LANGUAGES,
     }
 }
@@ -505,6 +517,13 @@ pub fn list_system_fonts(language: Option<String>) -> Vec<SystemFont> {
         .collect()
 }
 
+fn font_cache_key(font_id: &str, source: &Source) -> String {
+    match source {
+        Source::File(path) | Source::SharedFile(path, _) => format!("file:{}", path_key(path)),
+        Source::Binary(_) => format!("binary:{font_id}"),
+    }
+}
+
 pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
     let font_id = font_id.trim();
     if font_id.len() != 64 || !font_id.bytes().all(|value| value.is_ascii_hexdigit()) {
@@ -514,6 +533,13 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
         .by_id
         .get(font_id)
         .ok_or_else(|| AppError::not_found("Font was not found"))?;
+    read_font_face(face, font_bytes_cache())
+}
+
+fn read_font_face(
+    face: &CachedFontFace,
+    cache: &parking_lot::Mutex<FontBytesCache>,
+) -> AppResult<Vec<u8>> {
     if !matches!(face.embedding, "installable" | "editable")
         || !face.subset_allowed
         || !face.outline_embedding_allowed
@@ -522,7 +548,8 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             "This font does not permit editable outline subset embedding",
         ));
     }
-    if let Some(cached) = font_bytes_cache().lock().get(font_id) {
+    let cache_key = font_cache_key(&face.font_id, &face.source);
+    if let Some(cached) = cache.lock().get(&cache_key) {
         return Ok(cached.to_vec());
     }
     let data = match &face.source {
@@ -560,21 +587,17 @@ pub fn read_font(font_id: &str) -> AppResult<Vec<u8>> {
             data
         }
     };
-    Ok(cache_font_bytes_if_within_budget(
-        font_bytes_cache(),
-        font_id,
-        data,
-    ))
+    Ok(cache_font_bytes_if_within_budget(cache, &cache_key, data))
 }
 
 fn cache_font_bytes_if_within_budget(
     cache: &parking_lot::Mutex<FontBytesCache>,
-    font_id: &str,
+    cache_key: &str,
     data: Vec<u8>,
 ) -> Vec<u8> {
     if cache.lock().can_cache(data.len()) {
         let shared = Arc::from(data.as_slice());
-        cache.lock().insert(font_id.to_owned(), shared);
+        cache.lock().insert(cache_key.to_owned(), shared);
     }
     data
 }
@@ -1098,5 +1121,360 @@ mod tests {
         assert_eq!(cached.as_ref(), returned_small.as_slice());
         assert_eq!(cache.lock().entries.len(), 1);
         assert_eq!(cache.lock().total_bytes, 512);
+    }
+
+    fn make_test_cached_face(
+        source: Source,
+        face_index: u32,
+        post_script_name: &str,
+        embedding: &'static str,
+        subset_allowed: bool,
+        outline_embedding_allowed: bool,
+    ) -> CachedFontFace {
+        let font_id = opaque_font_id(&source, face_index, post_script_name);
+        CachedFontFace {
+            font_id,
+            source,
+            families: vec![("TestFont".to_owned(), Language::English_UnitedStates)],
+            family_name: "TestFont".to_owned(),
+            face_name: "Regular".to_owned(),
+            face_index,
+            weight: 400,
+            style: "normal",
+            stretch: 5,
+            embedding,
+            subset_allowed,
+            outline_embedding_allowed,
+        }
+    }
+
+    #[test]
+    fn ttc_faces_share_single_cache_entry_without_eviction() {
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        let ttc_path = PathBuf::from("/fonts/NotoSansCJK-Regular.ttc");
+        let face0_source = Source::File(ttc_path.clone());
+        let face1_source = Source::SharedFile(ttc_path.clone(), Arc::new(Vec::<u8>::new()));
+        let face0_id = opaque_font_id(&face0_source, 0, "NotoSansCJKsc-Regular");
+        let face1_id = opaque_font_id(&face1_source, 1, "NotoSansCJKjp-Regular");
+        assert_ne!(face0_id, face1_id);
+
+        let key0 = font_cache_key(&face0_id, &face0_source);
+        let key1 = font_cache_key(&face1_id, &face1_source);
+        assert_eq!(key0, key1);
+        assert!(key0.starts_with("file:"));
+
+        let ttc_bytes = Arc::<[u8]>::from(vec![0x5Au8; TEN_MIB]);
+        for max_total_bytes in [32 * 1024 * 1024, 16 * 1024 * 1024] {
+            let mut cache = FontBytesCache::with_budget(FontCacheBudget {
+                max_entries: 8,
+                max_total_bytes,
+            });
+            cache.insert(key0.clone(), Arc::clone(&ttc_bytes));
+            let hit = cache.get(&key1);
+            assert!(
+                hit.is_some(),
+                "face 1 must hit face 0's cached .ttc buffer under {max_total_bytes} byte budget"
+            );
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.total_bytes, TEN_MIB);
+            assert!(cache.get(&key0).is_some());
+        }
+
+        // In-memory binary sources stay isolated by face ID.
+        let bin0 = Source::Binary(Arc::new(vec![1u8; 64]));
+        let bin1 = Source::Binary(Arc::new(vec![2u8; 64]));
+        let bin0_id = opaque_font_id(&bin0, 0, "MemFont-Regular");
+        let bin1_id = opaque_font_id(&bin1, 1, "MemFont-Bold");
+        let bin0_key = font_cache_key(&bin0_id, &bin0);
+        let bin1_key = font_cache_key(&bin1_id, &bin1);
+        assert_ne!(bin0_key, bin1_key);
+        assert!(bin0_key.starts_with("binary:"));
+        assert!(bin1_key.starts_with("binary:"));
+
+        let mut bin_cache = FontBytesCache::with_budget(FontCacheBudget {
+            max_entries: 8,
+            max_total_bytes: 16 * 1024 * 1024,
+        });
+        bin_cache.insert(bin0_key.clone(), Arc::from(vec![1u8; 64]));
+        bin_cache.insert(bin1_key.clone(), Arc::from(vec![2u8; 64]));
+        assert_eq!(bin_cache.entries.len(), 2);
+        assert_eq!(bin_cache.get(&bin0_key).as_deref(), Some(&[1u8; 64][..]));
+        assert_eq!(bin_cache.get(&bin1_key).as_deref(), Some(&[2u8; 64][..]));
+    }
+
+    #[test]
+    fn preferred_font_languages_handles_bcp47_script_region_and_posix_tags() {
+        for tag in [
+            "zh",
+            "zh-CN",
+            "zh-Hans",
+            "zh-Hans-CN",
+            "zh_CN",
+            "zh_CN.UTF-8",
+            "zh-SG",
+            "zh-",
+            "  ZH_Hans_SG  ",
+        ] {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                CHINESE_FONT_LANGUAGES,
+                "expected Simplified Chinese for {tag:?}"
+            );
+        }
+
+        for tag in [
+            "zh-Hant",
+            "zh-Hant-TW",
+            "zh-Hant-HK",
+            "zh-TW",
+            "zh_TW",
+            "zh_TW.UTF-8",
+            "zh-HK",
+            "zh-MO",
+            "ZH_Hant_MO",
+        ] {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                TRADITIONAL_CHINESE_FONT_LANGUAGES,
+                "expected Traditional Chinese for {tag:?}"
+            );
+        }
+
+        let regional_cases = [
+            ("es-MX", SPANISH_FONT_LANGUAGES),
+            ("es_419", SPANISH_FONT_LANGUAGES),
+            ("pt-PT", PORTUGUESE_FONT_LANGUAGES),
+            ("pt_BR.UTF-8", PORTUGUESE_FONT_LANGUAGES),
+            ("fr-CA", FRENCH_FONT_LANGUAGES),
+            ("fr_FR.UTF-8@euro", FRENCH_FONT_LANGUAGES),
+            ("de-AT", GERMAN_FONT_LANGUAGES),
+            ("de_CH", GERMAN_FONT_LANGUAGES),
+            ("ja_JP", JAPANESE_FONT_LANGUAGES),
+            ("ja-JP.UTF-8", JAPANESE_FONT_LANGUAGES),
+            ("ko_KR", KOREAN_FONT_LANGUAGES),
+            ("ko-Hang-KR", KOREAN_FONT_LANGUAGES),
+            ("ru-UA", RUSSIAN_FONT_LANGUAGES),
+            ("ar-EG", ARABIC_FONT_LANGUAGES),
+        ];
+        for (tag, expected) in regional_cases {
+            assert_eq!(
+                preferred_font_languages(Some(tag)),
+                expected,
+                "unexpected preference list for {tag:?}"
+            );
+        }
+
+        for fallback in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("en_US.UTF-8"),
+            Some("xx-YY"),
+        ] {
+            assert_eq!(
+                preferred_font_languages(fallback),
+                ENGLISH_FONT_LANGUAGES,
+                "expected English fallback for {fallback:?}"
+            );
+        }
+
+        let zh_families = vec![
+            ("SimSun".to_owned(), Language::English_UnitedStates),
+            ("宋体".to_owned(), Language::Chinese_PeoplesRepublicOfChina),
+            ("宋體".to_owned(), Language::Chinese_Taiwan),
+        ];
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-Hans-CN")),
+            Some("宋体")
+        );
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh_CN")),
+            Some("宋体")
+        );
+        assert_eq!(
+            localized_family_name(&zh_families, Some("zh-Hant-TW")),
+            Some("宋體")
+        );
+
+        let es_families = vec![
+            ("Sample Serif".to_owned(), Language::English_UnitedStates),
+            (
+                "Muestra Serif".to_owned(),
+                Language::Spanish_ModernSort_Spain,
+            ),
+        ];
+        assert_eq!(
+            localized_family_name(&es_families, Some("es-MX")),
+            Some("Muestra Serif")
+        );
+    }
+
+    #[test]
+    fn restricted_face_in_cached_ttc_remains_denied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ttc_path = dir.path().join("mixed-permissions.ttc");
+        let ttc_bytes = build_minimal_ttc(&[
+            (3, 0x0000, 96), // face 0: installable
+            (3, 0x0002, 96), // face 1: restricted
+        ]);
+        std::fs::write(&ttc_path, &ttc_bytes).expect("write ttc");
+
+        let permitted_face = make_test_cached_face(
+            Source::File(ttc_path.clone()),
+            0,
+            "MixedTTC-Permitted",
+            "installable",
+            true,
+            true,
+        );
+        let restricted_face = make_test_cached_face(
+            Source::File(ttc_path),
+            1,
+            "MixedTTC-Restricted",
+            "restricted",
+            false,
+            false,
+        );
+
+        let cache = parking_lot::Mutex::new(FontBytesCache::with_budget(FontCacheBudget {
+            max_entries: 8,
+            max_total_bytes: 16 * 1024 * 1024,
+        }));
+
+        let loaded = read_font_face(&permitted_face, &cache).expect("permitted face should load");
+        assert_eq!(loaded, ttc_bytes);
+        assert_eq!(cache.lock().entries.len(), 1);
+
+        let err = read_font_face(&restricted_face, &cache)
+            .expect_err("restricted face in cached .ttc must still be denied");
+        assert_eq!(err.code, crate::error::codes::PERMISSION_DENIED);
+    }
+
+    #[test]
+    fn ttc_path_key_release_ab_benchmark() {
+        use std::time::Instant;
+
+        const TEN_MIB: usize = 10 * 1024 * 1024;
+        const TRIALS: usize = 7;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ttc_path = dir.path().join("synthetic-10mib.ttc");
+        let mut ttc_bytes = build_minimal_ttc(&[(3, 0x0000, 96), (3, 0x0000, 96)]);
+        ttc_bytes.resize(TEN_MIB, 0x42);
+        std::fs::write(&ttc_path, &ttc_bytes).expect("write 10 MiB synthetic .ttc");
+
+        let face0 = make_test_cached_face(
+            Source::File(ttc_path.clone()),
+            0,
+            "SyntheticCJK-Regular",
+            "installable",
+            true,
+            true,
+        );
+        let face1 = make_test_cached_face(
+            Source::File(ttc_path.clone()),
+            1,
+            "SyntheticCJK-Bold",
+            "installable",
+            true,
+            true,
+        );
+
+        let budget_16mib = FontCacheBudget {
+            max_entries: 8,
+            max_total_bytes: 16 * 1024 * 1024,
+        };
+
+        let read_per_face_baseline = |face: &CachedFontFace,
+                                      cache: &parking_lot::Mutex<FontBytesCache>,
+                                      disk_reads: &mut usize|
+         -> Vec<u8> {
+            if let Some(cached) = cache.lock().get(&face.font_id) {
+                return cached.to_vec();
+            }
+            *disk_reads += 1;
+            let Source::File(path) = &face.source else {
+                unreachable!()
+            };
+            let mut file = File::open(path).expect("open ttc");
+            let mut data = Vec::with_capacity(TEN_MIB);
+            file.read_to_end(&mut data).expect("read ttc");
+            cache
+                .lock()
+                .insert(face.font_id.clone(), Arc::from(data.as_slice()));
+            data
+        };
+
+        let mut baseline_ns = Vec::with_capacity(TRIALS);
+        let mut path_key_ns = Vec::with_capacity(TRIALS);
+
+        for trial in 0..TRIALS {
+            let run_baseline = || {
+                let cache = parking_lot::Mutex::new(FontBytesCache::with_budget(budget_16mib));
+                let mut disk_reads = 0usize;
+                let b0 = read_per_face_baseline(&face0, &cache, &mut disk_reads);
+                assert_eq!(b0.len(), TEN_MIB);
+                assert_eq!(disk_reads, 1);
+
+                let start = Instant::now();
+                let b1 = read_per_face_baseline(&face1, &cache, &mut disk_reads);
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(b1.len(), TEN_MIB);
+                assert_eq!(disk_reads, 2, "per-face baseline misses cache on face 1");
+                assert!(
+                    cache.lock().get(&face0.font_id).is_none(),
+                    "per-face baseline evicts face 0 under 16 MiB budget"
+                );
+                elapsed
+            };
+
+            let run_path_keyed = || {
+                let cache = parking_lot::Mutex::new(FontBytesCache::with_budget(budget_16mib));
+                let b0 = read_font_face(&face0, &cache).expect("load face 0");
+                assert_eq!(b0.len(), TEN_MIB);
+                {
+                    let guard = cache.lock();
+                    assert_eq!(guard.entries.len(), 1);
+                    assert_eq!(guard.total_bytes, TEN_MIB);
+                }
+
+                // Confirm face 1's key is already resident before timing so a
+                // second disk read is impossible.
+                let key1 = font_cache_key(&face1.font_id, &face1.source);
+                assert!(cache.lock().get(&key1).is_some());
+
+                let start = Instant::now();
+                let b1 = read_font_face(&face1, &cache).expect("load face 1");
+                let elapsed = start.elapsed().as_nanos();
+                assert_eq!(b1.len(), TEN_MIB);
+                {
+                    let guard = cache.lock();
+                    assert_eq!(guard.entries.len(), 1);
+                    assert_eq!(guard.total_bytes, TEN_MIB);
+                }
+                elapsed
+            };
+
+            if trial % 2 == 0 {
+                baseline_ns.push(run_baseline());
+                path_key_ns.push(run_path_keyed());
+            } else {
+                path_key_ns.push(run_path_keyed());
+                baseline_ns.push(run_baseline());
+            }
+        }
+
+        baseline_ns.sort_unstable();
+        path_key_ns.sort_unstable();
+        let median_baseline = baseline_ns[TRIALS / 2];
+        let median_path_key = path_key_ns[TRIALS / 2];
+        eprintln!(
+            "TTC 10 MiB face-1 median latency ({TRIALS} alternating trials): per-face={median_baseline}ns, path-key={median_path_key}ns"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            median_path_key < median_baseline,
+            "expected path-keyed cache hit ({median_path_key}ns) to beat per-face disk miss ({median_baseline}ns)"
+        );
     }
 }
