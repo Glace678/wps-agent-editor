@@ -7,19 +7,23 @@ use std::{
     time::Duration,
 };
 
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     agents::provider,
     error::{codes, AppError, AppResult},
-    process::reaper,
+    process::{join_capped_output, read_capped_stream, reaper},
 };
 
 use super::{truncate_chars, MAX_ATTACHMENT_CHARS_PER_FILE, MAX_ATTACHMENT_EXTRACTION_TIME};
 
 pub(crate) const PDF_WORKER_FLAG: &str = "--wae-pdf-extract-worker";
 pub(crate) const PDF_WORKER_PATH_FLAG: &str = "--wae-pdf-path";
+pub(crate) const PDF_WORKER_PAGES_FLAG: &str = "--wae-pdf-pages";
+pub(crate) const PDF_WORKER_START_PAGE_FLAG: &str = "--wae-pdf-start-page";
+pub(crate) const PDF_WORKER_END_PAGE_FLAG: &str = "--wae-pdf-end-page";
+pub(crate) const PDF_WORKER_SEARCH_FLAG: &str = "--wae-pdf-search";
 
 /// Upper bound on worker stdout bytes read by the host process.
 ///
@@ -29,6 +33,9 @@ pub(crate) const PDF_WORKER_PATH_FLAG: &str = "--wae-pdf-path";
 /// so `(MAX_ATTACHMENT_CHARS_PER_FILE + 1) * 4` bytes is the exact worst-case
 /// payload for valid worker output while keeping host memory strictly bounded.
 const MAX_PDF_WORKER_STDOUT_BYTES: usize = (MAX_ATTACHMENT_CHARS_PER_FILE + 1) * 4;
+const MAX_PDF_WORKER_PAGES_CHARS: usize = 256 * 1024;
+#[cfg(not(test))]
+const MAX_PDF_WORKER_PAGES_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PDF_WORKER_STDERR_BYTES: usize = 16 * 1024;
 /// Grace period for draining stdout/stderr after the worker process exits.
 const PDF_WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,6 +55,56 @@ fn run_pdf_worker_from_args<W: Write>(args: &[OsString], stdout: &mut W) -> AppR
         return Ok(false);
     }
     let pdf_path = required_worker_value(args, PDF_WORKER_PATH_FLAG)?;
+    let pages_mode = args
+        .iter()
+        .any(|argument| argument == PDF_WORKER_PAGES_FLAG);
+    let start_page = optional_worker_u32(args, PDF_WORKER_START_PAGE_FLAG)?;
+    let end_page = optional_worker_u32(args, PDF_WORKER_END_PAGE_FLAG)?;
+    let search = optional_worker_string(args, PDF_WORKER_SEARCH_FLAG)?;
+
+    if pages_mode {
+        let parsed = super::attachments::extract_pdf_pages_structured(
+            Path::new(&pdf_path),
+            start_page,
+            end_page,
+            search.as_deref(),
+            MAX_PDF_WORKER_PAGES_CHARS,
+            &AtomicBool::new(false),
+        )?;
+        let encoded = serde_json::to_vec(&parsed).map_err(|error| {
+            AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+        })?;
+        stdout.write_all(&encoded)?;
+        stdout.flush()?;
+        return Ok(true);
+    }
+
+    if start_page.is_some() || end_page.is_some() || search.is_some() {
+        let parsed = super::attachments::extract_pdf_pages_structured(
+            Path::new(&pdf_path),
+            start_page,
+            end_page,
+            search.as_deref(),
+            MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1),
+            &AtomicBool::new(false),
+        )?;
+        let mut combined = String::new();
+        for page in &parsed.pages {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(&format!("[Page {}]\n{}", page.page_number, page.text));
+            for annot in &page.annotations {
+                combined.push_str("\n\n");
+                combined.push_str(annot);
+            }
+        }
+        let bounded = truncate_chars(&combined, MAX_ATTACHMENT_CHARS_PER_FILE.saturating_add(1));
+        stdout.write_all(bounded.as_bytes())?;
+        stdout.flush()?;
+        return Ok(true);
+    }
+
     let extracted = super::attachments::extract_pdf_attachment_text(
         Path::new(&pdf_path),
         MAX_ATTACHMENT_CHARS_PER_FILE,
@@ -57,6 +114,58 @@ fn run_pdf_worker_from_args<W: Write>(args: &[OsString], stdout: &mut W) -> AppR
     stdout.write_all(bounded.as_bytes())?;
     stdout.flush()?;
     Ok(true)
+}
+
+fn optional_worker_value(arguments: &[OsString], flag: &str) -> AppResult<Option<OsString>> {
+    let positions = arguments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, argument)| (argument == flag).then_some(index))
+        .collect::<Vec<_>>();
+    if positions.is_empty() {
+        return Ok(None);
+    }
+    if positions.len() > 1 {
+        return Err(AppError::invalid(format!(
+            "PDF worker argument {flag} must occur at most once"
+        )));
+    }
+    let value = arguments
+        .get(positions[0] + 1)
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .ok_or_else(|| AppError::invalid(format!("PDF worker argument {flag} has no value")))?;
+    Ok(Some(value))
+}
+
+fn optional_worker_u32(arguments: &[OsString], flag: &str) -> AppResult<Option<u32>> {
+    let Some(raw) = optional_worker_value(arguments, flag)? else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| AppError::invalid(format!("PDF worker argument {flag} must be UTF-8")))?;
+    let value = text.parse::<u32>().map_err(|_| {
+        AppError::invalid(format!(
+            "PDF worker argument {flag} must be a positive integer"
+        ))
+    })?;
+    if value == 0 {
+        return Err(AppError::invalid(format!(
+            "PDF worker argument {flag} must be >= 1"
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn optional_worker_string(arguments: &[OsString], flag: &str) -> AppResult<Option<String>> {
+    let Some(raw) = optional_worker_value(arguments, flag)? else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .ok_or_else(|| AppError::invalid(format!("PDF worker argument {flag} must be UTF-8")))?;
+    Ok(Some(text.to_owned()))
 }
 
 fn required_worker_value(arguments: &[OsString], flag: &str) -> AppResult<OsString> {
@@ -101,6 +210,78 @@ pub(super) async fn extract_pdf_text_via_worker(
         cancellation,
     )
     .await
+}
+
+/// Extracts structured per-page text and annotations from a validated local PDF
+/// using an isolated worker subprocess in production (and a cooperatively
+/// cancellable blocking task under `cargo test` where `current_exe()` is the
+/// test harness binary).
+pub(super) async fn extract_pdf_pages_via_worker(
+    path: &Path,
+    start_page: Option<u32>,
+    end_page: Option<u32>,
+    search: Option<&str>,
+    cancellation: &CancellationToken,
+) -> AppResult<super::attachments::ParsedPdfDocument> {
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
+    #[cfg(test)]
+    {
+        let path = path.to_path_buf();
+        let search_owned = search.map(str::to_owned);
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_for_task = std::sync::Arc::clone(&cancel);
+        let task = tokio::task::spawn_blocking(move || {
+            super::attachments::extract_pdf_pages_structured(
+                &path,
+                start_page,
+                end_page,
+                search_owned.as_deref(),
+                MAX_PDF_WORKER_PAGES_CHARS,
+                &cancel_for_task,
+            )
+        });
+        super::attachments::await_attachment_extraction(task, Some(cancel), cancellation).await
+    }
+    #[cfg(not(test))]
+    {
+        let executable = current_worker_executable()?;
+        let mut command = Command::new(executable);
+        command
+            .arg(PDF_WORKER_FLAG)
+            .arg(PDF_WORKER_PATH_FLAG)
+            .arg(path)
+            .arg(PDF_WORKER_PAGES_FLAG);
+        if let Some(sp) = start_page {
+            command.arg(PDF_WORKER_START_PAGE_FLAG).arg(sp.to_string());
+        }
+        if let Some(ep) = end_page {
+            command.arg(PDF_WORKER_END_PAGE_FLAG).arg(ep.to_string());
+        }
+        if let Some(query) = search.filter(|value| !value.trim().is_empty()) {
+            command.arg(PDF_WORKER_SEARCH_FLAG).arg(query);
+        }
+        let (stdout, stdout_truncated) = run_pdf_worker_command(
+            command,
+            MAX_ATTACHMENT_EXTRACTION_TIME,
+            MAX_PDF_WORKER_PAGES_STDOUT_BYTES,
+            cancellation,
+        )
+        .await?;
+        if stdout_truncated {
+            return Err(AppError::new(
+                codes::INVALID_ATTACHMENT,
+                "PDF worker structured page payload exceeded stdout limit",
+            ));
+        }
+        serde_json::from_str(&stdout).map_err(|error| {
+            AppError::new(
+                codes::INVALID_ATTACHMENT,
+                format!("Cannot decode PDF worker page payload: {error}"),
+            )
+        })
+    }
 }
 
 fn current_worker_executable() -> AppResult<PathBuf> {
@@ -208,11 +389,11 @@ async fn run_pdf_worker_command(
     let stdout_task = child
         .stdout
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream, max_stdout_bytes)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, max_stdout_bytes)));
     let stderr_task = child
         .stderr
         .take()
-        .map(|stream| tokio::spawn(read_capped(stream, MAX_PDF_WORKER_STDERR_BYTES)));
+        .map(|stream| tokio::spawn(read_capped_stream(stream, MAX_PDF_WORKER_STDERR_BYTES)));
 
     let mut guard = WorkerChildGuard::new(child, pid, stdout_task, stderr_task);
 
@@ -241,8 +422,9 @@ async fn run_pdf_worker_command(
     };
 
     let (stdout_task, stderr_task) = guard.disarm_after_exit();
-    let (stdout_bytes, stdout_truncated) = join_capped_stream(stdout_task).await;
-    let (stderr_bytes, _) = join_capped_stream(stderr_task).await;
+    let (stdout_bytes, stdout_truncated) =
+        join_capped_output(stdout_task, PDF_WORKER_DRAIN_TIMEOUT).await;
+    let (stderr_bytes, _) = join_capped_output(stderr_task, PDF_WORKER_DRAIN_TIMEOUT).await;
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -259,42 +441,6 @@ async fn run_pdf_worker_command(
 
     let extracted = decode_capped_utf8(&stdout_bytes, stdout_truncated);
     Ok((extracted, stdout_truncated))
-}
-
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    limit_bytes: usize,
-) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = limit_bytes.saturating_sub(kept.len());
-                kept.extend_from_slice(&buffer[..count.min(remaining)]);
-                truncated |= count > remaining;
-            }
-        }
-    }
-    (kept, truncated)
-}
-
-async fn join_capped_stream(
-    task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
-) -> (Vec<u8>, bool) {
-    let Some(mut task) = task else {
-        return (Vec::new(), false);
-    };
-    match tokio::time::timeout(PDF_WORKER_DRAIN_TIMEOUT, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            task.abort();
-            (Vec::new(), true)
-        }
-    }
 }
 
 fn decode_capped_utf8(bytes: &[u8], truncated: bool) -> String {
@@ -715,5 +861,109 @@ mod tests {
             after_start.elapsed() < Duration::from_secs(1),
             "Tokio blocking pool remained blocked after repeated PDF timeouts"
         );
+    }
+
+    fn build_multipage_pdf(pages: &[&str]) -> Vec<u8> {
+        let mut objects: Vec<String> = Vec::new();
+        // 1: Catalog, 2: Pages, 3: Font
+        objects.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_owned());
+        let kids: Vec<String> = (0..pages.len())
+            .map(|idx| format!("{} 0 R", 4 + idx * 2))
+            .collect();
+        objects.push(format!(
+            "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+            kids.join(" "),
+            pages.len()
+        ));
+        objects.push(
+            "3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_owned(),
+        );
+        for (idx, text) in pages.iter().enumerate() {
+            let page_obj = 4 + idx * 2;
+            let content_obj = page_obj + 1;
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            let stream = format!("BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n");
+            objects.push(format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_obj} 0 R /Resources << /Font << /F1 3 0 R >> >> >>\nendobj\n"
+            ));
+            objects.push(format!(
+                "{content_obj} 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream.len(),
+                stream
+            ));
+        }
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for object in &objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn pdf_worker_cli_supports_page_range_search_and_structured_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let pdf_path = temp.path().join("contract.pdf");
+        let bytes = build_multipage_pdf(&[
+            "Page 1 intro",
+            "Page 2 terms",
+            "Page 3 penalty clause ALPHA-99",
+            "Page 4 signature",
+        ]);
+        std::fs::write(&pdf_path, &bytes).unwrap();
+
+        let args = vec![
+            OsString::from(PDF_WORKER_FLAG),
+            OsString::from(PDF_WORKER_PATH_FLAG),
+            pdf_path.as_os_str().to_os_string(),
+            OsString::from(PDF_WORKER_PAGES_FLAG),
+            OsString::from(PDF_WORKER_START_PAGE_FLAG),
+            OsString::from("2"),
+            OsString::from(PDF_WORKER_END_PAGE_FLAG),
+            OsString::from("3"),
+        ];
+        let mut out = Vec::new();
+        assert!(run_pdf_worker_from_args(&args, &mut out).unwrap());
+        let parsed: super::super::attachments::ParsedPdfDocument =
+            serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed.total_pages, 4);
+        assert_eq!(parsed.pages.len(), 2);
+        assert_eq!(parsed.pages[0].page_number, 2);
+        assert_eq!(parsed.pages[1].page_number, 3);
+        assert!(parsed.pages[1].text.contains("ALPHA-99"));
+
+        let search_args = vec![
+            OsString::from(PDF_WORKER_FLAG),
+            OsString::from(PDF_WORKER_PATH_FLAG),
+            pdf_path.as_os_str().to_os_string(),
+            OsString::from(PDF_WORKER_SEARCH_FLAG),
+            OsString::from("ALPHA-99"),
+        ];
+        let mut search_out = Vec::new();
+        assert!(run_pdf_worker_from_args(&search_args, &mut search_out).unwrap());
+        let search_text = String::from_utf8(search_out).unwrap();
+        assert!(search_text.contains("[Page 3]"));
+        assert!(search_text.contains("ALPHA-99"));
+        assert!(!search_text.contains("Page 1 intro"));
     }
 }
