@@ -140,6 +140,12 @@ export function estimatePayloadBytes(value: unknown, maxBytes?: number): number 
   return total
 }
 
+function isFailedOperationResult(value: unknown): boolean {
+  return typeof value === 'object'
+    && value !== null
+    && (value as { success?: unknown }).success === false
+}
+
 type SettledOperationResult =
   | { status: 'fulfilled'; value: unknown; estimatedBytes: number; lastAccessedAt: number }
   | { status: 'rejected'; reason: unknown; estimatedBytes: number; lastAccessedAt: number }
@@ -228,7 +234,10 @@ export class LiveOperationQueue {
           if (this.inFlight.get(operationKey) === result) {
             this.inFlight.delete(operationKey)
           }
-          if (epoch === this.invalidationEpoch) {
+          if (
+            epoch === this.invalidationEpoch
+            && (this.cacheRejections || !isFailedOperationResult(value))
+          ) {
             this.recordSettled(operationKey, 'fulfilled', value)
           }
         },
@@ -325,6 +334,12 @@ export class LiveOperationQueue {
 
   clearRun(runId: string): void {
     this.cancelledRuns.delete(runId)
+  }
+
+  clearOperation(operationId?: string): void {
+    const key = typeof operationId === 'string' ? operationId.trim() : ''
+    if (!key) return
+    this.cancelledOperations.delete(key)
   }
 
   isCancelled(runId?: string): boolean {
